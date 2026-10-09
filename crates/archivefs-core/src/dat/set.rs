@@ -405,7 +405,7 @@ pub fn classify_rom_member(rom: &DatRomEntry) -> MemberClass {
     }
 }
 
-/// Classifies one disk using the Stage 2b disk precedence table.
+/// Classifies one disk's dump status, physical requirement and borrowing role.
 pub fn classify_disk_member(disk: &DatDiskEntry) -> MemberClass {
     match ordinary_status(&disk.status) {
         StatusValue::NoDump => return MemberClass::UnverifiableNodump,
@@ -414,16 +414,13 @@ pub fn classify_disk_member(disk: &DatDiskEntry) -> MemberClass {
         StatusValue::Ordinary => {}
     }
 
-    match nonempty_marker(&disk.merge) {
-        MarkerValue::Present => return MemberClass::Borrowed,
-        MarkerValue::Malformed => return MemberClass::Contradictory,
-        MarkerValue::Absent => {}
-    }
-
-    match yes_no_marker(&disk.optional) {
-        MarkerValue::Present => MemberClass::OptionalPhysical,
-        MarkerValue::Malformed => MemberClass::Contradictory,
-        MarkerValue::Absent => MemberClass::PhysicalRequired,
+    // A merge describes where an image may be supplied; it does not make
+    // optional storage required. Validate both markers before using either.
+    match (nonempty_marker(&disk.merge), yes_no_marker(&disk.optional)) {
+        (MarkerValue::Malformed, _) | (_, MarkerValue::Malformed) => MemberClass::Contradictory,
+        (_, MarkerValue::Present) => MemberClass::OptionalPhysical,
+        (MarkerValue::Present, MarkerValue::Absent) => MemberClass::Borrowed,
+        (MarkerValue::Absent, MarkerValue::Absent) => MemberClass::PhysicalRequired,
     }
 }
 
@@ -1691,7 +1688,7 @@ mod tests {
         }
 
         #[test]
-        fn disk_classification_uses_status_merge_optional_precedence() {
+        fn disk_status_warnings_precede_optional_and_required_borrowing() {
             assert_eq!(
                 classify_disk_member(&classified_disk(None, None, None)),
                 MemberClass::PhysicalRequired
@@ -1702,6 +1699,10 @@ mod tests {
             );
             assert_eq!(
                 classify_disk_member(&classified_disk(None, Some("parent.chd"), Some("yes"))),
+                MemberClass::OptionalPhysical
+            );
+            assert_eq!(
+                classify_disk_member(&classified_disk(None, Some("parent.chd"), Some("no"))),
                 MemberClass::Borrowed
             );
             assert_eq!(
@@ -1730,6 +1731,8 @@ mod tests {
                 classified_disk(None, None, Some("")),
                 classified_disk(None, None, Some("maybe")),
                 classified_disk(None, Some(""), None),
+                classified_disk(None, Some(""), Some("yes")),
+                classified_disk(None, Some("parent.chd"), Some("maybe")),
             ] {
                 assert_eq!(classify_disk_member(&disk), MemberClass::Contradictory);
             }

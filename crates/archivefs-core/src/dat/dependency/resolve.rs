@@ -1216,6 +1216,11 @@ impl<'a> Resolver<'a> {
         let game = self.graph.game(index);
         let mut out = Vec::new();
         for (key, disk) in declared_disks(index, game) {
+            // An optional image's delta parent is optional for this set too.
+            // A required borrow still checks that parent in disk_outcome.
+            if classify_disk_member(disk) == MemberClass::OptionalPhysical {
+                continue;
+            }
             if !self.evidence.verified_disks.contains(&key) {
                 continue;
             }

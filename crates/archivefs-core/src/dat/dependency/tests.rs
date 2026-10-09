@@ -2169,6 +2169,48 @@ mod disks_and_chd {
     }
 
     #[test]
+    fn required_borrow_of_optional_disk_still_requires_its_chd_parent() {
+        for parent_present in [false, true] {
+            let mut provider_disk = disk("shared.chd", 'a');
+            provider_disk.optional = Some("yes".into());
+            let mut child = with_disk("child", vec![merged_disk("shared.chd", 'a', "shared.chd")]);
+            child.rom_of = Some("parent".into());
+            let games = vec![with_disk("parent", vec![provider_disk]), child];
+            let mut disks = vec![chd(
+                "shared.chd",
+                'a',
+                Some('z'),
+                vec![disk_ref(0, &games, 0)],
+            )];
+            if parent_present {
+                disks.push(chd("root.chd", 'z', None, Vec::new()));
+            }
+            let evidence = CollectionEvidence::build(&[], &disks, &games, true);
+            let resolved = resolve(&games, &evidence);
+            // Optionality belongs to the provider's declaration. It does not
+            // make the child's required borrow, or its delta parent, optional.
+            assert_eq!(resolved["parent"].0, SetState::Complete);
+            assert!(requirements(&resolved, "parent", DependencyKind::ChdParent).is_empty());
+            assert_eq!(
+                only_outcome(&resolved, "child", DependencyKind::MergedDisk),
+                if parent_present {
+                    DependencyOutcome::Satisfied
+                } else {
+                    DependencyOutcome::Missing
+                }
+            );
+            assert_eq!(
+                resolved["child"].0,
+                if parent_present {
+                    SetState::Complete
+                } else {
+                    SetState::Incomplete
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_disk_merge_naming_a_disk_the_provider_does_not_declare_is_contradictory() {
         let mut child = with_disk("child", vec![merged_disk("x.chd", 'a', "missing.chd")]);
         child.rom_of = Some("parent".into());

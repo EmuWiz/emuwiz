@@ -230,6 +230,27 @@ fn attr(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
         .map(|v| v.into_owned())
         .filter(|v| !v.is_empty())
 }
+
+fn disk_optional_attr(e: &quick_xml::events::BytesStart<'_>) -> Result<Option<String>, ParseError> {
+    let malformed = |detail| ParseError::MalformedXml {
+        detail,
+        byte_offset: None,
+    };
+    let mut optional = None;
+    // Unlike absent (default "no"), an explicit empty value is malformed.
+    // Consume all attributes so duplicate optional markers cannot be hidden.
+    for attribute in e.attributes() {
+        let attribute = attribute.map_err(|error| malformed(error.to_string()))?;
+        if attribute.key.as_ref() == b"optional" {
+            let value = attribute
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|error| malformed(error.to_string()))?;
+            optional = Some(value.into_owned());
+        }
+    }
+    Ok(optional)
+}
+
 fn bounded(value: &str, max: usize) -> Result<String, ParseError> {
     if value.len() > max {
         Err(ParseError::DescriptionTooLong {
@@ -375,6 +396,7 @@ fn handle_empty_like(
             sha1: attr(e, b"sha1").and_then(|v| normalise_sha1(&v)),
             status: attr(e, b"status"),
             merge: attr(e, b"merge"),
+            optional: disk_optional_attr(e)?,
             ..Default::default()
         }),
         "device_ref" => m.device_refs.push(DatDeviceRefEntry {
@@ -455,6 +477,10 @@ fn raw_attributes(
     }
     Ok(attributes)
 }
+
+#[cfg(test)]
+#[path = "mame_listxml/disk_optional_tests.rs"]
+mod disk_optional_tests;
 
 #[cfg(test)]
 mod tests {
