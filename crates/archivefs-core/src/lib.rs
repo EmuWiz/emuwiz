@@ -89,6 +89,8 @@ pub mod job_progress;
 pub mod library_visibility;
 /// Read-only impact projection for refreshed imported MAME authority.
 pub mod mame_authority_impact;
+/// Read-only guard against combining MAME evidence from different catalogues.
+pub mod mame_catalogue_identity;
 /// Read-only MAME collection health, completeness and update-readiness analysis.
 pub mod mame_collection_analyser;
 /// Deterministic collection statistics over evaluated MAME evidence.
