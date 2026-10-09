@@ -11,6 +11,9 @@
 
 #![cfg(test)]
 
+#[path = "optional_disk_merge_tests.rs"]
+mod optional_disk_merge_tests;
+
 use std::collections::BTreeMap;
 
 use super::graph::MAX_DEPENDENCY_DEPTH;

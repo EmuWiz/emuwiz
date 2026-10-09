@@ -1,5 +1,8 @@
 //! Synthetic listxml regressions through the production parser and audit pipeline.
 
+#[path = "optional_merge_audit_tests.rs"]
+mod optional_merge_audit_tests;
+
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;

@@ -610,8 +610,16 @@ impl<'a> Resolver<'a> {
                 return DependencyOutcome::Contradictory;
             }
 
-            match classify_disk_member(declaration) {
-                MemberClass::Borrowed => {
+            // Optionality belongs to the declaring set. Once a required
+            // borrower reaches this declaration, its explicit merge still
+            // identifies the provider; local alias evidence cannot replace
+            // that relationship or discharge it before reaching the owner.
+            match (
+                classify_disk_member(declaration),
+                declared_name(&declaration.merge),
+            ) {
+                (MemberClass::Borrowed, _)
+                | (MemberClass::OptionalPhysical, DeclaredName::Named(_)) => {
                     let next_name = match declared_name(&declaration.merge) {
                         DeclaredName::Named(name) => name,
                         DeclaredName::Absent | DeclaredName::Malformed => {
@@ -635,14 +643,17 @@ impl<'a> Resolver<'a> {
                     wanted = next_name.to_string();
                     borrower = Some(declaration);
                 }
-                MemberClass::PhysicalRequired | MemberClass::OptionalPhysical => {
+                (MemberClass::PhysicalRequired | MemberClass::OptionalPhysical, _) => {
                     return self.disk_outcome(provider_game, key);
                 }
-                MemberClass::NonFile
-                | MemberClass::UnverifiableNodump
-                | MemberClass::KnownBad
-                | MemberClass::Contradictory
-                | MemberClass::UnknownLoadflag => return DependencyOutcome::Unsupported,
+                (
+                    MemberClass::NonFile
+                    | MemberClass::UnverifiableNodump
+                    | MemberClass::KnownBad
+                    | MemberClass::Contradictory
+                    | MemberClass::UnknownLoadflag,
+                    _,
+                ) => return DependencyOutcome::Unsupported,
             }
         }
     }
