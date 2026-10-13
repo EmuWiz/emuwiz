@@ -37,6 +37,7 @@
 //! exchange preserves the exact original at the staged source path. Both file
 //! identities are journalled and checked for publication, recovery and undo.
 
+pub mod compact_recovery;
 pub mod exact_resume;
 pub mod executor;
 pub mod history;
