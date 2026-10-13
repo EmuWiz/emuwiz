@@ -309,6 +309,10 @@ pub fn apply_transaction(execution: &mut ApplyExecution<'_>) -> Result<ApplyOutc
         }
     }
 
+    let _journal_lease =
+        super::journal_store::lease(&execution.journal_dir, &transaction.transaction_id)
+            .map_err(|e| ApplyError::Journal(e.to_string()))?;
+
     // Journal the exact batch before the first mutation.
     write_journal(&execution.journal_dir, transaction)
         .map_err(|error| ApplyError::Journal(error.to_string()))?;

@@ -245,7 +245,7 @@ impl Directory {
         let mut records = Vec::new();
         // Enumeration and reads refer to the same pinned directory object.
         let anchor = PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
-        for entry in std::fs::read_dir(anchor).map_err(|e| e.to_string())? {
+        for entry in std::fs::read_dir(&anchor).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             if !entry.path().extension().is_some_and(|e| e == "json") {
                 continue;
@@ -257,6 +257,13 @@ impl Directory {
             let value = self.read_json(leaf).map_err(|e| format!("unreadable recovery journal {}: {e}; inspect Recovery before publishing; publication refused", self.path.join(leaf).display()))?;
             let record = serde_json::from_value(value).map_err(|e| format!("malformed recovery journal {}: {e}; inspect Recovery before publishing; publication refused", self.path.join(leaf).display()))?;
             records.push(record);
+        }
+        let (_, problems) = crate::dat::rename_apply::list_journals(&anchor.join("."));
+        if !problems.is_empty() {
+            return Err(format!(
+                "interrupted or conflicting recovery publication: {}; inspect Recovery before publishing",
+                problems.join("; ")
+            ));
         }
         self.require_binding()?;
         Ok(records)
@@ -628,23 +635,22 @@ impl PublicationGuard {
         journals.require_binding()?;
         for _ in 0..64 {
             transaction.transaction_id = format!("mame-{}", token()?);
-            let leaf = format!("{}.json", transaction.transaction_id);
-            let mut file = match journals.create(&leaf) {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("could not exclusively reserve MAME journal: {e}")),
-            };
-            file.write_all(
-                serde_json::to_string_pretty(transaction)
-                    .map_err(|e| e.to_string())?
-                    .as_bytes(),
-            )
-            .and_then(|()| file.sync_all())
-            .map_err(|e| {
-                format!("reserved journal could not be completed: {e}; Recovery must inspect it")
-            })?;
-            journals.require_file_binding(&leaf, &file)?;
-            journals.file.sync_all().map_err(|e| e.to_string())?;
+            // Reserve through shared R2 persistence so the executor receives
+            // the ownership receipt; keep this guard's pinned-directory boundary.
+            let anchor = PathBuf::from(format!("/proc/self/fd/{}/.", journals.file.as_raw_fd()));
+            match crate::dat::rename_apply::write_journal(&anchor, transaction) {
+                Ok(()) => (),
+                Err(crate::ArchiveFsError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "could not exclusively reserve MAME journal: {e}; Recovery must inspect retained evidence"
+                    ));
+                }
+            }
             return journals.require_binding();
         }
         Err(

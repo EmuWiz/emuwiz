@@ -349,6 +349,12 @@ pub fn inspect_exact_resume(
 pub fn resume_exact_transaction(
     execution: &mut ExactResumeExecution<'_>,
 ) -> Result<ExactResumeOutcome, ExactResumeError> {
+    let _journal_lease = super::journal_store::lease(
+        &execution.journal_dir,
+        &execution.transaction.transaction_id,
+    )
+    .map_err(|e| ExactResumeError::Journal(e.to_string()))?;
+
     let envelope = match read_envelope(execution.transaction) {
         Ok(Some(envelope)) => envelope,
         Ok(None) => {
@@ -506,7 +512,7 @@ pub fn resume_exact_transaction(
     })
 }
 
-fn persist(execution: &ExactResumeExecution<'_>) -> Result<(), ExactResumeError> {
+fn persist(execution: &mut ExactResumeExecution<'_>) -> Result<(), ExactResumeError> {
     write_journal(&execution.journal_dir, execution.transaction)
         .map_err(|error| ExactResumeError::Journal(error.to_string()))
 }
@@ -778,7 +784,7 @@ mod tests {
         let first_identity = fixture.transaction.entries[0].identity.clone();
         std::fs::rename(&first_source, &first_destination).unwrap();
         fixture.transaction.entries[0].state = EntryState::Applied;
-        write_journal(&fixture.journal, &fixture.transaction).unwrap();
+        write_journal(&fixture.journal, &mut fixture.transaction).unwrap();
         assert_eq!(
             inspect_exact_resume(&fixture.transaction, 7, "digest"),
             ExactResumeInspection::Available {

@@ -627,22 +627,29 @@ pub fn apply_plan_transaction_with_mode(
     allow_symlink_source: bool,
     hard_conflict_mode: HardConflictMode,
 ) -> Result<ApplyOutcome, ApplyError> {
+    let _journal_lease = crate::dat::rename_apply::journal::operation_lease(
+        journal_dir,
+        &transaction.transaction_id,
+    )
+    .map_err(|e| ApplyError::Journal(e.to_string()))?;
+
     validate_classifier_version(transaction.classifier_version.as_deref())?;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ApplyError::Cancelled);
     }
-    // Batch 15 finding: once a transaction has entered or completed
-    // rollback, its entries' source paths are restored to their original,
-    // recorded identity - which the shared executor's own preflight would
-    // otherwise treat as fresh and safe to reapply, silently resurrecting
-    // an already-reversed transaction. Refused here, before the shared
-    // executor is ever invoked. `Applied`/`ApplyFailed`/`Planned` are not
-    // guarded here: a second apply on those is already safely refused by
-    // the shared executor's own preflight (the source is gone or already
-    // failed), which existing tests already rely on.
+    if transaction.plan_generation != current_generation {
+        return Err(ApplyError::StalePlan {
+            plan: transaction.plan_generation,
+            current: current_generation,
+        });
+    }
+    // A repeated Apply must not advance the journal receipt of a completed
+    // operation before the executor refuses it, stranding the original Undo
+    // handle. Resume of interrupted work uses the explicit recovery path.
     if matches!(
         transaction.state,
-        TransactionState::RolledBack
+        TransactionState::Applied
+            | TransactionState::RolledBack
             | TransactionState::RollingBack
             | TransactionState::RollbackFailed
     ) {
@@ -764,6 +771,12 @@ pub fn rollback_plan_transaction(
     cancel: &AtomicBool,
     trusted: &TrustedRoots,
 ) -> Result<PlanRollbackOutcome, String> {
+    let _journal_lease = crate::dat::rename_apply::journal::operation_lease(
+        journal_dir,
+        &transaction.transaction_id,
+    )
+    .map_err(|e| e.to_string())?;
+
     let rollback = rollback_transaction_confined(transaction, journal_dir, cancel, trusted)?;
 
     let mut directories_removed = Vec::new();

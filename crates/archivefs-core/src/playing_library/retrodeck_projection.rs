@@ -565,7 +565,7 @@ mod tests {
         let mut transaction = build_retrodeck_projection_transaction(&projection, 9).unwrap();
         std::fs::create_dir_all(&projection.retrodeck_rom_root).unwrap();
         let journal = fixture.path().join("journal");
-        write_journal(&journal, &transaction).unwrap();
+        write_journal(&journal, &mut transaction).unwrap();
         let approved_paths = transaction
             .entries
             .iter()
@@ -651,7 +651,7 @@ mod tests {
         std::fs::write(target, b"unrelated").unwrap();
         let mut transaction = build_retrodeck_projection_transaction(&projection, 1).unwrap();
         let journal = fixture.path().join("journal");
-        write_journal(&journal, &transaction).unwrap();
+        write_journal(&journal, &mut transaction).unwrap();
         let approved_paths = transaction
             .entries
             .iter()

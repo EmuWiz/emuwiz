@@ -1264,7 +1264,7 @@ fn publish_staged(
                 e.state = EntryState::ApplyFailed;
                 e.failure_reason = Some(reason.clone());
             }
-            crate::dat::rename_apply::journal::write_journal(journal_dir, &transaction)
+            crate::dat::rename_apply::journal::write_journal(journal_dir, &mut transaction)
                 .map_err(|e| format!("{reason}; reservation requires Recovery: {e}"))?;
         }
     }

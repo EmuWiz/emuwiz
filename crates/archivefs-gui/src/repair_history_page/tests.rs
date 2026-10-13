@@ -320,12 +320,12 @@ fn stale_record_can_be_archived_without_rewriting_the_journal_or_game_file() {
     std::fs::create_dir_all(&journal_dir).unwrap();
     let game_file = dir.path().join("game.bin");
     std::fs::write(&game_file, b"untouched game data").unwrap();
-    let stale = bare_transaction(
+    let mut stale = bare_transaction(
         "legacy-stale",
         TransactionState::ApplyFailed,
         EntryState::ApplyFailed,
     );
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &stale).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut stale).unwrap();
     let journal_path =
         archivefs_core::dat::rename_apply::journal_path(&journal_dir, &stale.transaction_id)
             .unwrap();
@@ -365,7 +365,7 @@ fn resumable_and_rollbackable_records_are_rejected_by_stale_archive() {
         "emuwiz_exact_resume_envelope".to_string(),
         serde_json::json!({"format_version": 1}),
     );
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &resumable).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut resumable).unwrap();
 
     let mut state = RepairHistoryPageState::load_with_journal_dir(journal_dir);
     state.archive_one("resumable-gated");
@@ -381,8 +381,9 @@ fn bulk_archive_freezes_exact_count_requires_confirmation_and_survives_restart()
     let journal_dir = dir.path().join("journal");
     std::fs::create_dir_all(&journal_dir).unwrap();
     for id in ["stale-one", "stale-two"] {
-        let stale = bare_transaction(id, TransactionState::ApplyFailed, EntryState::ApplyFailed);
-        archivefs_core::dat::rename_apply::write_journal(&journal_dir, &stale).unwrap();
+        let mut stale =
+            bare_transaction(id, TransactionState::ApplyFailed, EntryState::ApplyFailed);
+        archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut stale).unwrap();
     }
 
     let mut state = RepairHistoryPageState::load_with_journal_dir(journal_dir.clone());
@@ -416,12 +417,12 @@ fn stale_card_uses_beginner_archive_wording_and_keeps_record_available() {
     let dir = TestDir::new("archive-wording");
     let journal_dir = dir.path().join("journal");
     std::fs::create_dir_all(&journal_dir).unwrap();
-    let stale = bare_transaction(
+    let mut stale = bare_transaction(
         "stale-wording",
         TransactionState::ApplyFailed,
         EntryState::ApplyFailed,
     );
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &stale).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut stale).unwrap();
     let mut state = RepairHistoryPageState::load_with_journal_dir(journal_dir);
     state.hide_settled = false;
     let output = render(&mut state);
@@ -505,12 +506,12 @@ fn undo_is_disabled_for_a_transaction_with_nothing_applied() {
     // An `Applied`-state transaction whose entries never actually applied
     // has nothing to reverse - `RenameTransaction::is_rollbackable` must
     // refuse it, and so must the page.
-    let tx = bare_transaction(
+    let mut tx = bare_transaction(
         "nothing-applied",
         TransactionState::Applied,
         EntryState::Planned,
     );
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &tx).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut tx).unwrap();
 
     let state = RepairHistoryPageState::load_with_journal_dir(journal_dir);
     assert!(!state.can_undo("nothing-applied"));
@@ -568,8 +569,8 @@ fn clearable_ids_include_only_transactions_that_are_not_rollbackable() {
         TransactionState::Applying,
         EntryState::Applying,
     );
-    for transaction in [&rolled_back, &never_applied, &still_applied, &interrupted] {
-        archivefs_core::dat::rename_apply::write_journal(&journal_dir, transaction).unwrap();
+    for mut transaction in [rolled_back, never_applied, still_applied, interrupted] {
+        archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut transaction).unwrap();
     }
 
     let state = RepairHistoryPageState::load_with_journal_dir(journal_dir);
@@ -584,18 +585,18 @@ fn confirming_clear_removes_only_the_frozen_ids_and_leaves_the_rest() {
     let journal_dir = dir.path().join("journal");
     std::fs::create_dir_all(&journal_dir).unwrap();
 
-    let rolled_back = bare_transaction(
+    let mut rolled_back = bare_transaction(
         "rolled-back",
         TransactionState::RolledBack,
         EntryState::RolledBack,
     );
-    let still_applied = bare_transaction(
+    let mut still_applied = bare_transaction(
         "still-applied",
         TransactionState::Applied,
         EntryState::Applied,
     );
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &rolled_back).unwrap();
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &still_applied).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut rolled_back).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut still_applied).unwrap();
 
     let mut state = RepairHistoryPageState::load_with_journal_dir(journal_dir.clone());
     state.open_clear_confirmation();
@@ -625,12 +626,12 @@ fn opening_the_clear_confirmation_is_a_no_op_when_nothing_is_clearable() {
     let dir = TestDir::new("clear-noop");
     let journal_dir = dir.path().join("journal");
     std::fs::create_dir_all(&journal_dir).unwrap();
-    let still_applied = bare_transaction(
+    let mut still_applied = bare_transaction(
         "still-applied",
         TransactionState::Applied,
         EntryState::Applied,
     );
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &still_applied).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut still_applied).unwrap();
 
     let mut state = RepairHistoryPageState::load_with_journal_dir(journal_dir);
     state.open_clear_confirmation();
@@ -642,12 +643,12 @@ fn cancelling_the_clear_confirmation_never_touches_the_filesystem() {
     let dir = TestDir::new("clear-cancel");
     let journal_dir = dir.path().join("journal");
     std::fs::create_dir_all(&journal_dir).unwrap();
-    let rolled_back = bare_transaction(
+    let mut rolled_back = bare_transaction(
         "rolled-back",
         TransactionState::RolledBack,
         EntryState::RolledBack,
     );
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &rolled_back).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut rolled_back).unwrap();
 
     let mut state = RepairHistoryPageState::load_with_journal_dir(journal_dir.clone());
     state.open_clear_confirmation();
@@ -665,12 +666,12 @@ fn the_clear_history_button_and_dialog_render_with_plain_wording() {
     let dir = TestDir::new("clear-render");
     let journal_dir = dir.path().join("journal");
     std::fs::create_dir_all(&journal_dir).unwrap();
-    let rolled_back = bare_transaction(
+    let mut rolled_back = bare_transaction(
         "rolled-back",
         TransactionState::RolledBack,
         EntryState::RolledBack,
     );
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &rolled_back).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut rolled_back).unwrap();
 
     let mut state = RepairHistoryPageState::load_with_journal_dir(journal_dir);
     let output = render(&mut state);
@@ -690,7 +691,7 @@ fn repair_history_shows_resolved_status_without_claiming_applied() {
     interrupted.recovery_resolution =
         Some(archivefs_core::dat::rename_apply::RecoveryResolution::LeaveUntouched);
     interrupted.recovery_resolved_at_unix = Some(123);
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &interrupted).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut interrupted).unwrap();
 
     let mut state = RepairHistoryPageState::load_with_journal_dir(journal_dir);
     let output = render(&mut state);

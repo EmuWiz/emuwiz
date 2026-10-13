@@ -1462,7 +1462,7 @@ fn a_crash_between_create_dir_and_ownership_journal_is_conservative() {
         build_organisation_transaction(&plan, &approved_of(&[&cand.source_path]), 1).unwrap();
     // The journal that was durable before the ownership write: created_directories empty.
     tx.state = crate::dat::rename_apply::TransactionState::Applying;
-    crate::dat::rename_apply::journal::write_journal(&journal, &tx).unwrap();
+    crate::dat::rename_apply::journal::write_journal(&journal, &mut tx).unwrap();
     assert!(tx.created_directories.is_empty());
 
     let cancel = no_cancel();

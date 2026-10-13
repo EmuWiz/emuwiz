@@ -882,12 +882,12 @@ fn an_interrupted_transaction_is_recognized() {
     let dir = tempfile::tempdir().unwrap();
     write_journal(
         dir.path(),
-        &journaled_transaction(TransactionState::Applying),
+        &mut journaled_transaction(TransactionState::Applying),
     )
     .unwrap();
     write_journal(
         dir.path(),
-        &journaled_transaction(TransactionState::Planned),
+        &mut journaled_transaction(TransactionState::Planned),
     )
     .unwrap();
     let report = classify_persisted_transactions(dir.path());
@@ -900,12 +900,12 @@ fn a_completed_transaction_is_not_replayed() {
     let dir = tempfile::tempdir().unwrap();
     write_journal(
         dir.path(),
-        &journaled_transaction(TransactionState::Applied),
+        &mut journaled_transaction(TransactionState::Applied),
     )
     .unwrap();
     write_journal(
         dir.path(),
-        &journaled_transaction(TransactionState::RolledBack),
+        &mut journaled_transaction(TransactionState::RolledBack),
     )
     .unwrap();
     let report = classify_persisted_transactions(dir.path());

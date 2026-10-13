@@ -210,14 +210,14 @@ fn interrupted_exchange_and_undo_are_reconciled_from_both_identities() {
     let mut f = Fixture::new();
     f.tx.state = TransactionState::Applying;
     f.tx.entries[0].state = EntryState::Applying;
-    write_journal(&f.journal(), &f.tx).unwrap();
+    write_journal(&f.journal(), &mut f.tx).unwrap();
     apply(&f.tx.entries[0]).unwrap();
     let journal = f.journal();
     super::super::reconcile::reconcile_recovery(&mut f.tx, &journal).unwrap();
     assert_eq!(f.tx.entries[0].state, EntryState::Applied);
     f.tx.state = TransactionState::RollingBack;
     f.tx.entries[0].state = EntryState::RollingBack;
-    write_journal(&f.journal(), &f.tx).unwrap();
+    write_journal(&f.journal(), &mut f.tx).unwrap();
     undo(&f.tx.entries[0]).unwrap();
     let journal = f.journal();
     super::super::reconcile::reconcile_recovery(&mut f.tx, &journal).unwrap();

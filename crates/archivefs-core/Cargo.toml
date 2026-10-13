@@ -157,6 +157,8 @@ xdvdfs = { version = "0.8.3", default-features = false, features = ["read", "std
 # backs with positional reads and a hard read budget.
 affs-read = "0.4.1"
 tempfile = "3"
+# OS entropy for transaction identities; publication still uses exclusive creation.
+getrandom = "0.3"
 
 [features]
 default = ["dreamcast-cdi"]

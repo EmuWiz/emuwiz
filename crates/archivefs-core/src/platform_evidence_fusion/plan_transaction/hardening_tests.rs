@@ -348,8 +348,8 @@ fn tampering_with_plan_generation_in_the_journal_is_caught_on_reapply() {
     std::fs::write(&source, b"data").unwrap();
     let destination = fx.root.join("ps").join("a.bin");
     let export = ready_export(source.to_str().unwrap(), destination.to_str().unwrap());
-    let (_, transaction) = build_and_approve(&export);
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    let (_, mut transaction) = build_and_approve(&export);
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
 
     // Hand-tamper the on-disk journal's plan_generation.
     let path = journal_path(&fx.journal_dir, &transaction.transaction_id).unwrap();
@@ -414,7 +414,7 @@ fn tampering_with_an_entrys_destination_path_is_not_cryptographically_prevented_
     transaction.entries[0].destination_path = unrelated.clone();
     transaction.entries[0].state = crate::dat::rename_apply::model::EntryState::Applied;
     transaction.state = TransactionState::Applied;
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
 
     // A rollback replayed against the tampered journal must still refuse:
     // the recorded identity for this entry does not match the unrelated
@@ -604,8 +604,8 @@ fn a_corrupt_journal_alongside_a_valid_one_is_reported_not_silently_skipped() {
     std::fs::write(&source, b"data").unwrap();
     let destination = fx.root.join("ps").join("a.bin");
     let export = ready_export(source.to_str().unwrap(), destination.to_str().unwrap());
-    let (_, transaction) = build_and_approve(&export);
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    let (_, mut transaction) = build_and_approve(&export);
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
     std::fs::write(fx.journal_dir.join("corrupt.json"), "not json {{").unwrap();
 
     let (recovery, problems) =
@@ -647,7 +647,7 @@ fn mid_mutation_crash_state_intent_recorded_mutation_not_performed_reconciles_to
     // written, rename syscall never ran.
     transaction.entries[0].state = crate::dat::rename_apply::model::EntryState::Applying;
     transaction.state = TransactionState::Applying;
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
 
     let issues = reconcile_recovery(&mut transaction, &fx.journal_dir).unwrap();
     assert_eq!(issues[0].kind, RecoveryIssueKind::RenameDidNotHappen);
@@ -672,7 +672,7 @@ fn mid_mutation_crash_state_mutation_performed_result_not_recorded_reconciles_to
     let (_, mut transaction) = build_and_approve(&export);
     transaction.entries[0].state = crate::dat::rename_apply::model::EntryState::Applying;
     transaction.state = TransactionState::Applying;
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
 
     // Perform the mutation directly (bypassing apply_transaction, exactly
     // simulating "the rename ran, but the process died before the result
@@ -709,7 +709,7 @@ fn mid_mutation_crash_state_rollback_intent_recorded_rollback_not_performed_stay
     transaction.entries[0].state = crate::dat::rename_apply::model::EntryState::RollingBack;
     transaction.state = TransactionState::RollingBack;
     std::fs::remove_file(&source).unwrap();
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
 
     let issues = reconcile_recovery(&mut transaction, &fx.journal_dir).unwrap();
     assert_eq!(issues[0].kind, RecoveryIssueKind::RenameConfirmed);
@@ -734,7 +734,7 @@ fn mid_mutation_crash_state_rollback_performed_result_not_recorded_reconciles_to
     transaction.entries[0].state = crate::dat::rename_apply::model::EntryState::RollingBack;
     transaction.state = TransactionState::RollingBack;
     std::fs::remove_file(&source).unwrap();
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
 
     // The reverse rename actually ran; the journal never recorded it.
     std::fs::rename(&destination, &source).unwrap();
@@ -1017,7 +1017,7 @@ fn manual_recovery_required_when_source_and_destination_both_exist_blocks_rollba
     transaction.entries[0].state = crate::dat::rename_apply::model::EntryState::Applying;
     transaction.state = TransactionState::Applying;
     std::fs::hard_link(&destination, &source).unwrap();
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
 
     let cancel = AtomicBool::new(false);
     let outcome = rollback_transaction(&mut transaction, &fx.journal_dir, &cancel).unwrap();

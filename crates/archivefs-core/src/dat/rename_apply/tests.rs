@@ -1056,7 +1056,7 @@ fn crash_after_journal_write_before_first_rename_is_recoverable() {
     let journal = dir.path().join("journal");
     std::fs::create_dir_all(&journal).unwrap();
     // Simulate a crash: journal written, state Planned, nothing renamed.
-    let tx = RenameTransaction {
+    let mut tx = RenameTransaction {
         transaction_id: "crash1".to_string(),
         plan_generation: 1,
         classifier_version: Some(crate::dat::classification::CLASSIFIER_VERSION.to_string()),
@@ -1092,7 +1092,7 @@ fn crash_after_journal_write_before_first_rename_is_recoverable() {
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
 
     let (recovery, problems) = find_recovery_transactions(&journal);
     assert!(problems.is_empty());
@@ -1148,7 +1148,7 @@ fn crash_after_first_of_n_renames_is_recoverable() {
     };
     tx.entries.push(mk("/tmp/roms/a.bin", EntryState::Applied));
     tx.entries.push(mk("/tmp/roms/b.bin", EntryState::Planned));
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
 
     let (recovery, _) = find_recovery_transactions(&journal);
     assert_eq!(recovery.len(), 1);
@@ -1167,7 +1167,7 @@ fn recovery_never_auto_resumes() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("journal");
     std::fs::create_dir_all(&journal).unwrap();
-    let tx = RenameTransaction {
+    let mut tx = RenameTransaction {
         transaction_id: "nore".to_string(),
         plan_generation: 1,
         classifier_version: Some(crate::dat::classification::CLASSIFIER_VERSION.to_string()),
@@ -1180,7 +1180,7 @@ fn recovery_never_auto_resumes() {
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
     let (recovery, _) = find_recovery_transactions(&journal);
     assert_eq!(recovery.len(), 1);
     // A recovery journal is never acted on without an explicit rollback call.
@@ -1589,7 +1589,7 @@ fn a_rolled_back_journal_contradicted_by_its_entries_is_refused_and_left_unchang
         let roms = dir.path().join("roms");
         tx.state = TransactionState::RolledBack;
         tx.entries[0].state = contradicting;
-        write_journal(&journal, &tx).unwrap();
+        write_journal(&journal, &mut tx).unwrap();
         let before = journal_bytes(&journal, &tx.transaction_id);
         let cancel = no_cancel();
 
@@ -1969,7 +1969,7 @@ fn crash_reconciled_applied_entry_with_cancellation_is_never_full() {
     let mut tx = build_transaction(&plan, &approved, 1).unwrap();
     let destination = tx.entries[0].destination_path.clone();
     tx.entries[0].state = ApplyEntryState::Applying;
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
     // The rename happened but the journal was never updated: the crash.
     super::noclobber::rename_noreplace(&source, &destination).unwrap();
 
@@ -2393,7 +2393,7 @@ fn stress_crash_recovery_fixtures_are_detected() {
             rolled_back_at_unix: None,
             unknown: Default::default(),
         });
-        write_journal(&journal, &tx).unwrap();
+        write_journal(&journal, &mut tx).unwrap();
         let (recovery, problems) = find_recovery_transactions(&journal);
         assert!(problems.is_empty());
         assert_eq!(recovery.len(), 1);
@@ -2432,7 +2432,7 @@ fn crash_before_the_rename_syscall_is_reconciled_as_not_applied() {
     let approved = approved_of(&[&source]);
     let mut tx = build_transaction(&plan, &approved, 1).unwrap();
     tx.entries[0].state = ApplyEntryState::Applying;
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
 
     let issues = reconcile_recovery(&mut tx, &journal).unwrap();
     assert_eq!(tx.entries[0].state, ApplyEntryState::Skipped, "not applied");
@@ -2471,7 +2471,7 @@ fn crash_after_the_rename_syscall_is_reconciled_as_applied_and_rollback_restores
     let mut tx = build_transaction(&plan, &approved, 1).unwrap();
     let destination = tx.entries[0].destination_path.clone();
     tx.entries[0].state = ApplyEntryState::Applying;
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
 
     // Real production mutation (the syscall the executor would have made).
     super::noclobber::rename_noreplace(&source, &destination).unwrap();
@@ -2529,7 +2529,7 @@ fn crash_after_syscall_with_wrong_destination_identity_is_not_classified_as_appl
     let mut tx = build_transaction(&plan, &approved, 1).unwrap();
     let destination = tx.entries[0].destination_path.clone();
     tx.entries[0].state = ApplyEntryState::Applying;
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
 
     // The rename happened, then the destination was replaced with a different
     // object before recovery ran.
@@ -2580,7 +2580,7 @@ fn applying_with_both_present_is_refused_not_guessed() {
     let mut tx = build_transaction(&plan, &approved, 1).unwrap();
     let destination = tx.entries[0].destination_path.clone();
     tx.entries[0].state = ApplyEntryState::Applying;
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
     // The same object appears at both paths (a hard link) - indeterminate.
     std::fs::hard_link(&source, &destination).unwrap();
 
@@ -2619,7 +2619,7 @@ fn applying_with_both_absent_reports_manual_review() {
     let approved = approved_of(&[&source]);
     let mut tx = build_transaction(&plan, &approved, 1).unwrap();
     tx.entries[0].state = ApplyEntryState::Applying;
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
     // Both paths vanished externally.
     std::fs::remove_file(&source).unwrap();
 
@@ -2712,7 +2712,7 @@ fn crash_during_rollback_is_reconciled_honestly() {
     // Simulate a crash during rollback: the durable RollingBack checkpoint was
     // written, the reverse rename happened, but RolledBack was never persisted.
     tx.entries[0].state = ApplyEntryState::RollingBack;
-    write_journal(&journal, &tx).unwrap();
+    write_journal(&journal, &mut tx).unwrap();
     super::noclobber::rename_noreplace(&destination, &source).unwrap();
     // No journal write after the reverse rename: the crash.
 

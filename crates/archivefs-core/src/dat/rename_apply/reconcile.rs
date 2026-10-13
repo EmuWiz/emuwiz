@@ -80,6 +80,9 @@ pub fn reconcile_recovery(
     transaction: &mut RenameTransaction,
     journal_dir: &Path,
 ) -> Result<Vec<RecoveryIssue>, String> {
+    let _journal_lease = super::journal_store::lease(journal_dir, &transaction.transaction_id)
+        .map_err(|e| e.to_string())?;
+
     let mut issues = Vec::new();
     let mut changed = false;
 
@@ -597,7 +600,7 @@ mod tests {
 
         let journal = dir.path().join("journal");
         std::fs::create_dir_all(&journal).unwrap();
-        write_journal(&journal, &tx).unwrap();
+        write_journal(&journal, &mut tx).unwrap();
 
         let issues = reconcile_recovery(&mut tx, &journal).unwrap();
 

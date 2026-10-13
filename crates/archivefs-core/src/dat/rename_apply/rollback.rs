@@ -83,6 +83,9 @@ fn rollback_transaction_inner(
     cancel: &AtomicBool,
     trusted: Option<&TrustedRoots>,
 ) -> Result<RollbackOutcome, String> {
+    let _journal_lease = super::journal_store::lease(journal_dir, &transaction.transaction_id)
+        .map_err(|e| e.to_string())?;
+
     if transaction.state == TransactionState::RolledBack {
         // A `RolledBack` journal is a finished rollback only when its entries
         // agree. One that still records an applied, in-flight or failed-undo

@@ -556,7 +556,7 @@ fn staging_repair_applying_without_stage_is_not_bypassed() {
     std::fs::rename(&first.entries[0].source_path, lab.root().join("held-stage")).unwrap();
     first.state = TransactionState::Applying;
     first.entries[0].state = EntryState::Applying;
-    journal::write_journal(&lab.journal(), &first).unwrap();
+    journal::write_journal(&lab.journal(), &mut first).unwrap();
     let old_path = journal::journal_path(&lab.journal(), &first.transaction_id).unwrap();
     let before = std::fs::read(&old_path).unwrap();
     let error =
@@ -586,7 +586,7 @@ fn staging_repair_in_flight_entry_cannot_hide_in_a_settled_journal() {
     )
     .unwrap();
     first.entries[0].state = EntryState::Applying;
-    journal::write_journal(&lab.journal(), &first).unwrap();
+    journal::write_journal(&lab.journal(), &mut first).unwrap();
     let before =
         std::fs::read(journal::journal_path(&lab.journal(), &first.transaction_id).unwrap())
             .unwrap();

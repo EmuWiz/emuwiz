@@ -798,7 +798,7 @@ impl PlayingLibraryPageState {
             self.retrodeck_error = Some(error.to_string());
             return;
         }
-        if let Err(error) = write_journal(&self.journal_dir, &transaction) {
+        if let Err(error) = write_journal(&self.journal_dir, &mut transaction) {
             self.retrodeck_error = Some(error.to_string());
             return;
         }
@@ -904,7 +904,7 @@ impl PlayingLibraryPageState {
             self.romm_error = Some(format!("could not create the RomM destination: {error}"));
             return;
         }
-        if let Err(error) = write_journal(&self.journal_dir, &transaction) {
+        if let Err(error) = write_journal(&self.journal_dir, &mut transaction) {
             self.romm_error = Some(format!("could not journal the RomM transaction: {error}"));
             return;
         }
@@ -979,7 +979,7 @@ impl PlayingLibraryPageState {
             self.pending_apply = None;
             return;
         }
-        if let Err(error) = write_journal(&self.journal_dir, &transaction) {
+        if let Err(error) = write_journal(&self.journal_dir, &mut transaction) {
             self.apply_error = Some(format!("could not journal the transaction: {error}"));
             self.pending_apply = None;
             return;

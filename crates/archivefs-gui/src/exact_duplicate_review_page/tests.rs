@@ -580,7 +580,7 @@ fn recovery_state_appears_after_interrupted_transaction() {
 
     // Simulate an interruption: the journal is left mid-flight.
     transaction.state = TransactionState::Applying;
-    write_journal(&state_journal_dir(&state), &transaction).expect("write journal");
+    write_journal(&state_journal_dir(&state), &mut transaction).expect("write journal");
 
     // A fresh scan (as if the app were restarted) picks the interrupted
     // journal back up.

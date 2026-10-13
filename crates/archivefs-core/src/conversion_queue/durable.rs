@@ -761,17 +761,24 @@ fn publication_settled_without_output(directory: &Path) -> bool {
     let Ok(entries) = fs::read_dir(directory) else {
         return false;
     };
-    let entries: Vec<_> = entries.take(2).collect();
+    let entries: Vec<_> = entries.take(4).collect();
+    if entries.len() > 3 {
+        return false;
+    }
     if entries.is_empty() {
         return true;
     }
-    if entries.len() != 1 {
-        return false;
-    }
-    let Ok(entry) = &entries[0] else {
+    let Ok(entries) = entries.into_iter().collect::<std::io::Result<Vec<_>>>() else {
         return false;
     };
-    let path = entry.path();
+    let public: Vec<_> = entries
+        .iter()
+        .filter(|e| e.path().extension().is_some_and(|e| e == "json"))
+        .collect();
+    if public.len() != 1 {
+        return false;
+    }
+    let path = public[0].path();
     if path.extension().is_none_or(|e| e != "json")
         || !fs::symlink_metadata(&path)
             .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_QUEUE_BYTES)
@@ -794,6 +801,29 @@ fn publication_settled_without_output(directory: &Path) -> bool {
     let Some(transaction) = transaction else {
         return false;
     };
+    // R2 journals have an ownership lease and retained snapshots. Accept only
+    // those exact auxiliary names, and only with conflict-free discovery.
+    let store = format!(".r2-journal-{}", transaction.transaction_id);
+    let lease = format!(".r2-lease-{}", transaction.transaction_id);
+    if entries.iter().any(|entry| {
+        if entry.path() == path {
+            return false;
+        }
+        let Ok(kind) = entry.file_type() else {
+            return true;
+        };
+        !((entry.file_name() == store.as_str() && kind.is_dir())
+            || (entry.file_name() == lease.as_str() && kind.is_file()))
+    }) {
+        return false;
+    }
+    let (discovered, problems) = crate::dat::rename_apply::list_journals(directory);
+    if !problems.is_empty()
+        || discovered.len() != 1
+        || discovered[0].transaction_id != transaction.transaction_id
+    {
+        return false;
+    }
     transaction.state == TransactionState::RolledBack
         && transaction.entries.iter().all(|e| {
             matches!(

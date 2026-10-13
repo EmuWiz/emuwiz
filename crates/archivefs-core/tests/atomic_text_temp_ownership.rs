@@ -42,15 +42,19 @@ fn fixture_child() {
         std::process::id()
     ));
     let unrelated = root.join("unrelated.txt");
-    let destination = root.join(if case == "journal" {
+    let destination = root.join(if case.starts_with("journal") {
         "transaction.json"
     } else {
         "config.toml"
     });
-    fs::write(&destination, b"original destination\n").unwrap();
+    if case != "journal" {
+        fs::write(&destination, b"original destination\n").unwrap();
+    }
     fs::write(&unrelated, b"unrelated sentinel\n").unwrap();
     match case {
-        "regular" | "journal" => fs::write(&temporary, b"foreign temporary sentinel\n").unwrap(),
+        "regular" | "journal" | "journal_collision" => {
+            fs::write(&temporary, b"foreign temporary sentinel\n").unwrap()
+        }
         "symlink" => symlink(&unrelated, &temporary).unwrap(),
         "hardlink" => fs::hard_link(&unrelated, &temporary).unwrap(),
         "failed_creation" => {
@@ -68,8 +72,8 @@ fn fixture_child() {
         "temporary": snapshot(&temporary), "unrelated": snapshot(&unrelated),
         "destination": snapshot(&destination),
     });
-    let result = if case == "journal" {
-        let transaction = RenameTransaction {
+    let result = if case.starts_with("journal") {
+        let mut transaction = RenameTransaction {
             transaction_id: "transaction".into(),
             plan_generation: 1,
             classifier_version: None,
@@ -82,7 +86,7 @@ fn fixture_child() {
             recovery_resolved_at_unix: None,
             unknown: BTreeMap::from([("synthetic_marker".into(), json!("preserved"))]),
         };
-        journal::write_journal(&root, &transaction)
+        journal::write_journal(&root, &mut transaction)
     } else {
         archivefs_core::save_source_folder_configs_to(
             &destination,
@@ -144,12 +148,23 @@ fn run_case(case: &str) {
         evidence["before"]["unrelated"], evidence["after"]["unrelated"],
         "unrelated object was changed"
     );
+    if case == "journal_collision" {
+        assert_eq!(
+            evidence["success"], false,
+            "an initial journal must never overwrite a foreign leaf"
+        );
+        assert_eq!(
+            evidence["before"]["destination"],
+            evidence["after"]["destination"]
+        );
+        return;
+    }
     assert_eq!(
         evidence["success"], true,
         "a legacy temporary name must not prevent legitimate publication"
     );
     assert_eq!(evidence["after"]["destination"]["symlink"], false);
-    if case == "journal" {
+    if case.starts_with("journal") {
         let transaction = journal::read_journal(&fixture.path().join("transaction.json")).unwrap();
         assert_eq!(transaction.unknown["synthetic_marker"], "preserved");
     } else {
@@ -176,4 +191,9 @@ fn failed_legacy_stage_creation_does_not_delete_foreign_entry() {
 #[test]
 fn representative_journal_preserves_foreign_temporary() {
     run_case("journal");
+}
+
+#[test]
+fn representative_journal_refuses_foreign_destination_without_touching_temporary() {
+    run_case("journal_collision");
 }

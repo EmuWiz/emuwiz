@@ -927,12 +927,12 @@ fn quarantine_sources(
     link.source_quarantine_id = Some(tx.transaction_id.clone());
     // Both identity and pairing must survive restart BEFORE the first source
     // move. A failed checkpoint refuses source mutation, keeping the CHD.
-    write_journal(&options.journal_dir, &tx).map_err(|error| untouched(error.to_string()))?;
+    write_journal(&options.journal_dir, &mut tx).map_err(|error| untouched(error.to_string()))?;
     output.transaction.unknown.insert(
         CHD_RECOVERY_KEY.into(),
         serde_json::to_value(link).map_err(|error| untouched(error.to_string()))?,
     );
-    write_journal(&options.journal_dir, &output.transaction)
+    write_journal(&options.journal_dir, &mut output.transaction)
         .map_err(|error| untouched(error.to_string()))?;
     let outcome = apply_repair_transaction(&mut RepairApplyExecution {
         transaction: &mut tx,

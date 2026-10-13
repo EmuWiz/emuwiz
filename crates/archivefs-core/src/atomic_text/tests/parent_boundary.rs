@@ -195,7 +195,7 @@ fn journal_writer_propagates_boundary_refusal() {
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    write_journal(&parent, &transaction).unwrap();
+    write_journal(&parent, &mut transaction).unwrap();
     let before = tree(&parent);
     let original = snapshot(&parent.join("destination.json"));
     let (p, a) = (parent.clone(), parked.clone());
@@ -209,7 +209,7 @@ fn journal_writer_propagates_boundary_refusal() {
         Ok(())
     });
     transaction.state = TransactionState::Applied;
-    let result = write_journal(&parent, &transaction);
+    let result = write_journal(&parent, &mut transaction);
     evidence(
         "journal-result",
         before,

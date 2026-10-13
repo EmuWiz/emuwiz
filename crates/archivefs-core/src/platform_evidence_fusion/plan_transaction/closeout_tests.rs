@@ -418,13 +418,13 @@ fn set_label_survives_a_journal_round_trip() {
             "game",
         )],
     };
-    let (_, transaction) = build_and_approve(&export);
+    let (_, mut transaction) = build_and_approve(&export);
     assert_eq!(
         set_label_of(&transaction.entries[0]),
         Some("game".to_string())
     );
 
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
     let path = journal_path(&fx.journal_dir, &transaction.transaction_id).unwrap();
     let persisted = read_journal(&path).unwrap();
     assert_eq!(
@@ -2377,13 +2377,13 @@ fn a_tampered_plan_generation_in_a_reloaded_journal_is_caught_as_stale_at_apply(
     write_rom(&source);
     let destination = fx.root.join("lib").join("game.bin");
     let export = ready_export_local(source.to_str().unwrap(), destination.to_str().unwrap());
-    let (_, transaction) = build_and_approve(&export);
+    let (_, mut transaction) = build_and_approve(&export);
     let real_generation = plan_generation_of(&export);
-    write_journal(&fx.journal_dir, &transaction).unwrap();
+    write_journal(&fx.journal_dir, &mut transaction).unwrap();
     let path = journal_path(&fx.journal_dir, &transaction.transaction_id).unwrap();
     let mut reloaded = read_journal(&path).unwrap();
     reloaded.plan_generation = real_generation.wrapping_add(1);
-    write_journal(&fx.journal_dir, &reloaded).unwrap();
+    write_journal(&fx.journal_dir, &mut reloaded).unwrap();
 
     let mut tampered = read_journal(&path).unwrap();
     let cancel = AtomicBool::new(false);

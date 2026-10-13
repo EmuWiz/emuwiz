@@ -1400,10 +1400,9 @@ fn subset_execution_uses_the_normal_transaction_and_reverify_path() {
     let result = result.rename.expect("a rename batch ran");
 
     // A real journaled transaction was written.
-    let journal_entries = std::fs::read_dir(&journal_dir)
-        .map(|entries| entries.count())
-        .unwrap_or(0);
-    assert_eq!(journal_entries, 1, "a journal file was written");
+    let (journal_entries, problems) = crate::dat::rename_apply::list_journals(&journal_dir);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(journal_entries.len(), 1, "one logical journal was written");
 
     // Reverify ran and confirmed the applied destination.
     assert_eq!(result.reverify.len(), 1);

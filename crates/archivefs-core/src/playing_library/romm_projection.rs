@@ -722,7 +722,7 @@ mod tests {
         let journal_dir = temp.path().join("journal");
         std::fs::create_dir_all(&journal_dir).unwrap();
         std::fs::create_dir_all(&projection.romm_root).unwrap();
-        write_journal(&journal_dir, &transaction).unwrap();
+        write_journal(&journal_dir, &mut transaction).unwrap();
         let approved_paths = transaction
             .entries
             .iter()
@@ -772,7 +772,7 @@ mod tests {
         let mut transaction = build_romm_projection_transaction(&projection, 1).unwrap();
         let journal_dir = temp.path().join("journal");
         std::fs::create_dir_all(&journal_dir).unwrap();
-        write_journal(&journal_dir, &transaction).unwrap();
+        write_journal(&journal_dir, &mut transaction).unwrap();
         let approved_paths = transaction
             .entries
             .iter()
@@ -831,7 +831,7 @@ mod tests {
         for generation in [1, 2] {
             let mut transaction =
                 build_romm_projection_transaction(&projection, generation).unwrap();
-            write_journal(&journal_dir, &transaction).unwrap();
+            write_journal(&journal_dir, &mut transaction).unwrap();
             let approved_paths = transaction
                 .entries
                 .iter()

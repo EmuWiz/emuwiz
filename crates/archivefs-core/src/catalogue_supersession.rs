@@ -652,7 +652,7 @@ mod tests {
                 "state": state
             })
         };
-        let transaction: RenameTransaction = serde_json::from_value(serde_json::json!({
+        let mut transaction: RenameTransaction = serde_json::from_value(serde_json::json!({
             "transaction_id": "1-0", "plan_generation": 0, "created_at_unix": 1,
             "source_scan_root": "/games", "state": "applied",
             "entries": [
@@ -662,7 +662,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        write_journal(dir.path(), &transaction).unwrap();
+        write_journal(dir.path(), &mut transaction).unwrap();
         let renames = applied_renames_from_journals(dir.path());
         assert_eq!(
             renames,

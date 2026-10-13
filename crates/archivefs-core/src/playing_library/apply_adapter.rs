@@ -218,7 +218,7 @@ mod tests {
 
         let plan = plan_with_one_operation(source.clone(), destination_root.clone());
         let mut transaction = build_playing_library_transaction(&plan, 1).expect("transaction");
-        write_journal(&journal_dir, &transaction).unwrap();
+        write_journal(&journal_dir, &mut transaction).unwrap();
 
         let outcome = apply_transaction(&mut ApplyExecution {
             transaction: &mut transaction,
@@ -350,7 +350,7 @@ mod tests {
             destination_root.clone(),
         );
         let mut transaction = build_playing_library_transaction(&plan, 1).expect("transaction");
-        write_journal(&journal_dir, &transaction).unwrap();
+        write_journal(&journal_dir, &mut transaction).unwrap();
 
         let approved_paths = [&cue, &track1, &track2]
             .iter()
@@ -412,7 +412,7 @@ mod tests {
             destination_root.clone(),
         );
         let mut transaction = build_playing_library_transaction(&plan, 1).expect("transaction");
-        write_journal(&journal_dir, &transaction).unwrap();
+        write_journal(&journal_dir, &mut transaction).unwrap();
 
         let approved_paths = [&cue, &track1, &track2]
             .iter()
@@ -464,7 +464,7 @@ mod tests {
             destination_root.clone(),
         );
         let mut transaction = build_playing_library_transaction(&plan, 1).expect("transaction");
-        write_journal(&journal_dir, &transaction).unwrap();
+        write_journal(&journal_dir, &mut transaction).unwrap();
         let approved_paths = [&cue, &track1, &track2]
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -534,7 +534,7 @@ mod tests {
 
         // First apply.
         let mut first = build_playing_library_transaction(&plan, 1).expect("transaction");
-        write_journal(&journal_dir, &first).unwrap();
+        write_journal(&journal_dir, &mut first).unwrap();
         let outcome = apply_transaction(&mut ApplyExecution {
             transaction: &mut first,
             approved_paths: approved_paths.clone(),
@@ -553,7 +553,7 @@ mod tests {
         // election) must succeed again rather than treating the
         // already-correct symlinks as a conflict.
         let mut second = build_playing_library_transaction(&plan, 2).expect("transaction");
-        write_journal(&journal_dir, &second).unwrap();
+        write_journal(&journal_dir, &mut second).unwrap();
         let outcome = apply_transaction(&mut ApplyExecution {
             transaction: &mut second,
             approved_paths,

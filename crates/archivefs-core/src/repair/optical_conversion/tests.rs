@@ -1433,9 +1433,10 @@ fn missing_corrupt_or_contradictory_source_journal_cannot_authorize_output_undo(
     contradictory
         .unknown
         .insert(CHD_OUTPUT_ID_KEY.into(), "different-output".into());
-    write_journal(&journal, &contradictory).unwrap();
+    // Deliberate disk corruption bypasses the ownership-aware publisher.
+    std::fs::write(&source_path, serde_json::to_vec(&contradictory).unwrap()).unwrap();
     assert!(load_chd_conversion_transaction(&journal, &result.transaction_id).is_err());
-    write_journal(&journal, source).unwrap();
+    std::fs::write(&source_path, serde_json::to_vec(source).unwrap()).unwrap();
     assert!(load_chd_conversion_transaction(&journal, &result.transaction_id).is_ok());
     assert_eq!(std::fs::read(&result.target_path).unwrap(), before);
     assert!(!dir.path().join("Track space ü.bin").exists());

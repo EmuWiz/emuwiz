@@ -461,7 +461,7 @@ mod tests {
         let mut transaction = build_playing_library_transaction(&plan, 1).unwrap();
         transaction.state = TransactionState::Applied;
         transaction.entries[0].state = EntryState::Applied;
-        write_journal(&journal_dir, &transaction).unwrap();
+        write_journal(&journal_dir, &mut transaction).unwrap();
         (temp, plan, journal_dir)
     }
 

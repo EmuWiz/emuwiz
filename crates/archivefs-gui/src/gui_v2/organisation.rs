@@ -1850,7 +1850,8 @@ mod tests {
                 )
                 .unwrap();
             }
-            archivefs_core::dat::rename_apply::write_journal(&self.journal(), &combined).unwrap();
+            archivefs_core::dat::rename_apply::write_journal(&self.journal(), &mut combined)
+                .unwrap();
             combined
         }
 
@@ -2249,7 +2250,7 @@ mod tests {
         // unverified, and a rollback pass neither accepts nor rewrites it.
         let mut legacy = restarted.mame_history[0].clone();
         legacy.state = TransactionState::RolledBack;
-        archivefs_core::dat::rename_apply::write_journal(&fixture.journal(), &legacy).unwrap();
+        archivefs_core::dat::rename_apply::write_journal(&fixture.journal(), &mut legacy).unwrap();
         let journal_before = fixture.journal_file(&transaction_id);
         let mut restarted = OrganisationState {
             mame_history: fixture.journaled(),

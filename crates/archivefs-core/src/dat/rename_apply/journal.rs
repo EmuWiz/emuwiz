@@ -1,10 +1,11 @@
 //! Atomic text journal persistence for rename transactions.
 //!
-//! A journal is the source of truth for a rename batch: it is written before
-//! the first mutation and updated after state transitions. The shared publisher
-//! syncs the owned staging file and atomically replaces the journal, but parent
-//! directory sync is best effort: success does not certify universal power-loss
-//! durability. Recovery reads these journals; it never resumes automatically.
+//! A journal is written before the first mutation and checkpointed after state
+//! transitions. Publication is exclusive and every complete revision has an
+//! independent, synced recovery snapshot. Checkpoints never overwrite a leaf;
+//! a competing writer or stale receipt causes refusal. Discovery also reports
+//! retained snapshots when publication was interrupted. Recovery never resumes
+//! filesystem mutations automatically.
 //!
 //! # Format and privacy
 //!
@@ -14,6 +15,8 @@
 //! General History & Logs never sees them. Unknown fields written by a future
 //! build round-trip verbatim rather than failing the read. No secrets are ever
 //! written here.
+
+pub(crate) use super::journal_store::lease as operation_lease;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -44,10 +47,14 @@ pub fn rename_transaction_dir_in(home: Option<OsString>) -> Result<PathBuf, Arch
     Ok(crate::app_dirs::data_dir_in(Path::new(&home)).join(RENAME_TRANSACTIONS_DIRECTORY))
 }
 
-/// A stable, unique transaction id: `<unix_seconds>-<sequence>`.
+/// Collision-resistant identity; exclusive publication remains the authority.
 pub fn new_transaction_id(now_unix: u64) -> String {
     let sequence = TRANSACTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    format!("{now_unix}-{sequence}")
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .expect("OS randomness unavailable; refusing to mint a transaction id");
+    let nonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{now_unix}-{sequence}-{nonce}")
 }
 
 /// The journal filename for a transaction id, or `None` when the id is not a
@@ -69,35 +76,19 @@ pub fn journal_path(dir: &Path, transaction_id: &str) -> Option<PathBuf> {
     journal_file_name(transaction_id).map(|name| dir.join(name))
 }
 
-/// Writes (or rewrites) a transaction journal through owned exclusive staging,
-/// file `sync_all`, atomic replacement and best-effort parent-directory sync.
-/// This is not a universal durable-commit or cross-process exclusion guarantee.
-pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), ArchiveFsError> {
-    let name = journal_file_name(&transaction.transaction_id).ok_or_else(|| {
-        ArchiveFsError::Config(format!(
-            "transaction id '{}' cannot name a journal file",
-            transaction.transaction_id
-        ))
-    })?;
-    let path = dir.join(name);
-    let body = serde_json::to_string_pretty(transaction).map_err(|error| {
-        ArchiveFsError::Config(format!(
-            "failed to serialize rename transaction journal: {error}"
-        ))
-    })?;
-    crate::atomic_write_text(&path, &format!("{body}\n"))
+/// Publishes a new journal exclusively or checkpoints an owned revision.
+/// The mutable receipt advances only after publication and directory sync.
+/// Failed/competing publications preserve complete recovery snapshots.
+pub fn write_journal(
+    dir: &Path,
+    transaction: &mut RenameTransaction,
+) -> Result<(), ArchiveFsError> {
+    super::journal_store::write(dir, transaction)
 }
 
 /// Reads a journal back, tolerating unknown fields written by a future build.
 pub fn read_journal(path: &Path) -> Result<RenameTransaction, ArchiveFsError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|source| ArchiveFsError::io(path.to_path_buf(), source))?;
-    serde_json::from_str(&text).map_err(|error| {
-        ArchiveFsError::Config(format!(
-            "failed to parse rename transaction journal {}: {error}",
-            path.display()
-        ))
-    })
+    super::journal_store::read(path)
 }
 
 /// Every transaction journal in `dir`, parsed, in a stable order.
@@ -123,6 +114,7 @@ pub fn list_journals(dir: &Path) -> (Vec<RenameTransaction>, Vec<String>) {
             Err(error) => problems.push(format!("{}: {error}", path.display())),
         }
     }
+    super::journal_store::recover(dir, &mut transactions, &mut problems);
     transactions.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
     (transactions, problems)
 }
@@ -185,21 +177,15 @@ pub fn resolve_leave_untouched(
     transaction.recovery_resolution =
         Some(crate::dat::rename_apply::model::RecoveryResolution::LeaveUntouched);
     transaction.recovery_resolved_at_unix = Some(crate::dat::sources::now_unix());
-    write_journal(dir, &transaction)?;
+    write_journal(dir, &mut transaction)?;
     Ok(transaction)
 }
 
-/// Removes a transaction's journal. Used only after a transaction is fully
-/// settled and the user has dismissed it from recovery.
+/// Dismisses a transaction's public journal while retaining recovery evidence.
+/// The reserved identity is never reused. Used only after a transaction is
+/// fully settled and the user has dismissed it from recovery.
 pub fn remove_journal(dir: &Path, transaction_id: &str) -> Result<(), ArchiveFsError> {
-    let Some(path) = journal_path(dir, transaction_id) else {
-        return Ok(());
-    };
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(ArchiveFsError::io(path, source)),
-    }
+    super::journal_store::dismiss(dir, transaction_id)
 }
 
 /// Counts applied entries in a state persisted to the journal.
@@ -269,7 +255,7 @@ mod tests {
 
         let mut tx = transaction(TransactionState::Applying);
         tx.transaction_id = "legacy-in-flight".to_string();
-        write_journal(&legacy_dir, &tx).unwrap();
+        write_journal(&legacy_dir, &mut tx).unwrap();
 
         // Resolve the same way `default_rename_transaction_dir` does for a
         // real upgrade: same underlying helper, injected home instead of the
@@ -298,11 +284,12 @@ mod tests {
             "resolution must not create or write a second, EmuWiz-named journal directory"
         );
 
-        // Not duplicated: exactly one journal file exists anywhere under the
-        // legacy directory - discovery read it, it did not get copied.
+        // Exactly one public journal is discovered. R2 also retains private
+        // recovery snapshots and a persistent lease beside that public leaf.
         let journal_files: Vec<_> = std::fs::read_dir(&legacy_dir)
             .unwrap()
             .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
             .collect();
         assert_eq!(
             journal_files.len(),
@@ -359,8 +346,8 @@ mod tests {
     #[test]
     fn a_journal_round_trips_through_the_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let tx = transaction(TransactionState::Planned);
-        write_journal(dir.path(), &tx).unwrap();
+        let mut tx = transaction(TransactionState::Planned);
+        write_journal(dir.path(), &mut tx).unwrap();
         let loaded = read_journal(&journal_path(dir.path(), "1-0").unwrap()).unwrap();
         assert_eq!(loaded, tx);
     }
@@ -429,7 +416,7 @@ mod tests {
         ] {
             let mut tx = transaction(state);
             tx.transaction_id = id.to_string();
-            write_journal(dir.path(), &tx).unwrap();
+            write_journal(dir.path(), &mut tx).unwrap();
         }
         let (recovery, problems) = find_recovery_transactions(dir.path());
         assert!(problems.is_empty(), "{problems:?}");
@@ -465,7 +452,7 @@ mod tests {
             if state == TransactionState::Applied {
                 tx.entries[0].state = EntryState::Applied;
             }
-            write_journal(dir.path(), &tx).unwrap();
+            write_journal(dir.path(), &mut tx).unwrap();
         }
         let (rollbackable, problems) = find_rollbackable_transactions(dir.path());
         assert!(problems.is_empty(), "{problems:?}");
@@ -481,8 +468,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // A settled Applied transaction whose entries are not Applied has
         // nothing to reverse; it must not be offered for rollback.
-        let tx = transaction(TransactionState::Applied);
-        write_journal(dir.path(), &tx).unwrap();
+        let mut tx = transaction(TransactionState::Applied);
+        write_journal(dir.path(), &mut tx).unwrap();
         let (rollbackable, _) = find_rollbackable_transactions(dir.path());
         assert!(rollbackable.is_empty());
     }

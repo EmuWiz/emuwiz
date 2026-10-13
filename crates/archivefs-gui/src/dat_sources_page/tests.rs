@@ -5660,7 +5660,10 @@ fn an_approved_apply_renames_and_the_outcome_is_visible() {
 
     let view = page.view();
     let apply = &view.rename_apply;
-    let outcome = apply.outcome.as_ref().expect("an apply outcome");
+    let outcome = apply
+        .outcome
+        .as_ref()
+        .unwrap_or_else(|| panic!("an apply outcome: {:?}", apply.apply_error));
     assert_eq!(outcome.applied, 2);
     assert_eq!(outcome.failed, 0);
     assert!(!roms.join("game0.bin").exists());
@@ -5784,7 +5787,7 @@ fn chd_recovery_undo_after_restart_keeps_output_and_partial_source_state() {
 fn an_interrupted_transaction_is_offered_for_recovery_and_never_auto_resumes() {
     let (_fixture, _roms, mut page) = page_with_apply_plan(0);
     // Write an interrupted journal directly into the page's temp journal dir.
-    let tx = archivefs_core::dat::rename_apply::RenameTransaction {
+    let mut tx = archivefs_core::dat::rename_apply::RenameTransaction {
         transaction_id: "interrupted-test".to_string(),
         plan_generation: 1,
         classifier_version: Some(
@@ -5824,7 +5827,7 @@ fn an_interrupted_transaction_is_offered_for_recovery_and_never_auto_resumes() {
     };
     archivefs_core::dat::rename_apply::write_journal(
         Path::new(&page.view().rename_apply.journal_dir),
-        &tx,
+        &mut tx,
     )
     .unwrap();
     page.refresh_recovery();
@@ -5855,7 +5858,7 @@ fn an_interrupted_transaction_is_offered_for_recovery_and_never_auto_resumes() {
 fn a_transaction_stuck_applying_with_an_applied_entry_loads_as_applied_after_restart() {
     let fixture = Fixture::new();
     let journal = fixture.dir("journal");
-    let tx = archivefs_core::dat::rename_apply::RenameTransaction {
+    let mut tx = archivefs_core::dat::rename_apply::RenameTransaction {
         transaction_id: "stuck-applying-test".to_string(),
         plan_generation: 1,
         classifier_version: Some(
@@ -5893,7 +5896,7 @@ fn a_transaction_stuck_applying_with_an_applied_entry_loads_as_applied_after_res
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    archivefs_core::dat::rename_apply::write_journal(&journal, &tx).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal, &mut tx).unwrap();
 
     // A fresh page load, exactly what a real restart does - never a running
     // page's own `refresh_recovery`.
@@ -7587,7 +7590,7 @@ fn quick_rename_hides_settled_history_but_surfaces_blocking_recovery() {
     let journal_dir = PathBuf::from(page.view().rename_apply.journal_dir.clone());
     let roms_str = roms.to_string_lossy().into_owned();
 
-    let settled = archivefs_core::dat::rename_apply::RenameTransaction {
+    let mut settled = archivefs_core::dat::rename_apply::RenameTransaction {
         transaction_id: "settled-old-one".to_string(),
         plan_generation: 1,
         classifier_version: Some(
@@ -7625,9 +7628,9 @@ fn quick_rename_hides_settled_history_but_surfaces_blocking_recovery() {
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &settled).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut settled).unwrap();
 
-    let interrupted = archivefs_core::dat::rename_apply::RenameTransaction {
+    let mut interrupted = archivefs_core::dat::rename_apply::RenameTransaction {
         transaction_id: "interrupted-current".to_string(),
         plan_generation: 1,
         classifier_version: Some(
@@ -7667,7 +7670,7 @@ fn quick_rename_hides_settled_history_but_surfaces_blocking_recovery() {
     };
     std::fs::write(roms.join("mid-a.bin"), b"source").unwrap();
     std::fs::write(roms.join("mid-alpha.bin"), b"destination").unwrap();
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &interrupted).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut interrupted).unwrap();
     page.refresh_recovery();
 
     let view = page.view();
@@ -7951,7 +7954,7 @@ fn quick_rename_reset_clears_only_session_state_and_preserves_config_and_history
 
     // An unrelated, already-settled transaction from some earlier session -
     // durable history that must survive a Quick Rename reset untouched.
-    let unrelated_settled = archivefs_core::dat::rename_apply::RenameTransaction {
+    let mut unrelated_settled = archivefs_core::dat::rename_apply::RenameTransaction {
         transaction_id: "unrelated-settled".to_string(),
         plan_generation: 1,
         classifier_version: Some(
@@ -7989,7 +7992,7 @@ fn quick_rename_reset_clears_only_session_state_and_preserves_config_and_history
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &unrelated_settled).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut unrelated_settled).unwrap();
 
     // Run a real, successful apply for this session.
     page.apply(DatSourcesPageAction::QuickRenamePrepareApply);
@@ -8104,16 +8107,16 @@ fn unrelated_unresolved_transaction_does_not_dominate_current_library_recovery()
     }
 
     let roms_str = roms.to_string_lossy().into_owned();
-    let current = interrupted_transaction("current-library-interrupted", &roms_str);
+    let mut current = interrupted_transaction("current-library-interrupted", &roms_str);
     let other_root = fixture.dir("other-library");
     let other_root_str = other_root.to_string_lossy().into_owned();
-    let other = interrupted_transaction("other-library-interrupted", &other_root_str);
+    let mut other = interrupted_transaction("other-library-interrupted", &other_root_str);
     std::fs::write(roms.join("a.bin"), b"source").unwrap();
     std::fs::write(roms.join("alpha.bin"), b"destination").unwrap();
     std::fs::write(other_root.join("a.bin"), b"source").unwrap();
     std::fs::write(other_root.join("alpha.bin"), b"destination").unwrap();
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &current).unwrap();
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &other).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut current).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut other).unwrap();
     page.refresh_recovery();
     assert_eq!(page.view().rename_apply.recovery.len(), 2);
 
@@ -8187,7 +8190,7 @@ fn resolved_leave_untouched_no_longer_blocks_but_unresolved_still_does() {
         &interrupted.entries[0].destination_path,
     )
     .unwrap();
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &interrupted).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut interrupted).unwrap();
     page.refresh_recovery();
 
     // Unresolved: still blocks.
@@ -8260,7 +8263,7 @@ fn resolved_leave_untouched_no_longer_blocks_but_unresolved_still_does() {
 fn leave_untouched_removes_needs_attention_state_across_subsequent_polls() {
     let (fixture, roms, mut page) = page_with_apply_plan(0);
     let journal_dir = PathBuf::from(page.view().rename_apply.journal_dir.clone());
-    let tx = archivefs_core::dat::rename_apply::RenameTransaction {
+    let mut tx = archivefs_core::dat::rename_apply::RenameTransaction {
         transaction_id: "leave-untouched-test".to_string(),
         plan_generation: 1,
         classifier_version: Some(
@@ -8298,7 +8301,7 @@ fn leave_untouched_removes_needs_attention_state_across_subsequent_polls() {
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &tx).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut tx).unwrap();
     page.refresh_recovery();
     assert_eq!(page.view().rename_apply.recovery.len(), 1);
     let before = &page.view().rename_apply.recovery[0];
@@ -8441,7 +8444,7 @@ fn old_journal_without_resolution_field_still_loads() {
 fn applied_journals_are_never_touched_by_recovery_resolution() {
     let fixture = Fixture::new();
     let journal_dir = fixture.dir("journal");
-    let applied = archivefs_core::dat::rename_apply::RenameTransaction {
+    let mut applied = archivefs_core::dat::rename_apply::RenameTransaction {
         transaction_id: "already-applied".to_string(),
         plan_generation: 1,
         classifier_version: None,
@@ -8477,7 +8480,7 @@ fn applied_journals_are_never_touched_by_recovery_resolution() {
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &applied).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut applied).unwrap();
     assert!(
         !applied.needs_attention(),
         "a settled transaction never needs attention"
@@ -8531,7 +8534,7 @@ fn settled_history_remains_available_once_expanded() {
 fn hide_settled_history_never_deletes_a_journal() {
     let (_fixture, roms, mut page) = page_with_apply_plan(0);
     let journal_dir = PathBuf::from(page.view().rename_apply.journal_dir.clone());
-    let settled = archivefs_core::dat::rename_apply::RenameTransaction {
+    let mut settled = archivefs_core::dat::rename_apply::RenameTransaction {
         transaction_id: "settled-to-hide".to_string(),
         plan_generation: 1,
         classifier_version: Some(
@@ -8569,7 +8572,7 @@ fn hide_settled_history_never_deletes_a_journal() {
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
     };
-    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &settled).unwrap();
+    archivefs_core::dat::rename_apply::write_journal(&journal_dir, &mut settled).unwrap();
     page.refresh_recovery();
     assert_eq!(page.view().rename_apply.recovery.len(), 1);
 

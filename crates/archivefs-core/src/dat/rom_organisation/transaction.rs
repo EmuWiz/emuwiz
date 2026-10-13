@@ -270,6 +270,12 @@ pub fn apply_organisation_transaction(
     mode: OrganisationMode,
     master_root: &Path,
 ) -> Result<ApplyOutcome, ApplyError> {
+    let _journal_lease = crate::dat::rename_apply::journal::operation_lease(
+        journal_dir,
+        &transaction.transaction_id,
+    )
+    .map_err(|e| ApplyError::Journal(e.to_string()))?;
+
     crate::dat::rename_apply::executor::validate_classifier_version(
         transaction.classifier_version.as_deref(),
     )?;
@@ -421,6 +427,12 @@ pub fn rollback_organisation_transaction(
     cancel: &AtomicBool,
     master_root: &Path,
 ) -> Result<OrganisationRollbackOutcome, String> {
+    let _journal_lease = crate::dat::rename_apply::journal::operation_lease(
+        journal_dir,
+        &transaction.transaction_id,
+    )
+    .map_err(|e| e.to_string())?;
+
     let rollback = rollback_transaction(transaction, journal_dir, cancel)?;
 
     let mut directories_removed = Vec::new();

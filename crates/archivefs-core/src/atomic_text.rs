@@ -260,3 +260,10 @@ enum Event {
 
 #[cfg(test)]
 mod tests;
+
+// Keep the existing journal parent-rebinding probe at the new publisher's
+// equivalent boundary. Production builds contain no hook.
+#[cfg(test)]
+pub(crate) fn journal_publication_test_hook(path: &Path) -> io::Result<()> {
+    tests::event(Event::BeforePublish, path)
+}

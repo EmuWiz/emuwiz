@@ -1595,8 +1595,8 @@ mod tests {
     #[test]
     fn registry_projects_existing_journals_and_preserves_parse_problems() {
         let temp = tempfile::tempdir().unwrap();
-        let valid = transaction(TransactionState::Applied);
-        crate::dat::rename_apply::write_journal(temp.path(), &valid).unwrap();
+        let mut valid = transaction(TransactionState::Applied);
+        crate::dat::rename_apply::write_journal(temp.path(), &mut valid).unwrap();
         std::fs::write(temp.path().join("broken.json"), "not json").unwrap();
         let registry = OperationRegistry::from_rename_journals(temp.path());
         assert_eq!(registry.records.len(), 1);
@@ -1936,8 +1936,8 @@ mod tests {
     #[test]
     fn registry_classifies_disc_conversion_transactions_ahead_of_the_dat_rename_fallback() {
         let temp = tempfile::tempdir().unwrap();
-        let output = disc_conversion_output_transaction(TransactionState::Applied);
-        crate::dat::rename_apply::write_journal(temp.path(), &output).unwrap();
+        let mut output = disc_conversion_output_transaction(TransactionState::Applied);
+        crate::dat::rename_apply::write_journal(temp.path(), &mut output).unwrap();
         let registry = OperationRegistry::from_rename_journals(temp.path());
         assert_eq!(registry.records.len(), 1);
         assert_eq!(registry.records[0].kind, OperationKind::DiscConversion);

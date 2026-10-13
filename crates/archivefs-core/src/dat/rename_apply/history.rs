@@ -468,12 +468,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal_dir = dir.path().join("journals");
         std::fs::create_dir_all(&journal_dir).unwrap();
-        let tx = transaction(
+        let mut tx = transaction(
             "legacy-archive",
             TransactionState::ApplyFailed,
             EntryState::ApplyFailed,
         );
-        super::super::write_journal(&journal_dir, &tx).unwrap();
+        super::super::write_journal(&journal_dir, &mut tx).unwrap();
         let journal_path = super::super::journal_path(&journal_dir, &tx.transaction_id).unwrap();
         let journal_before = std::fs::read_to_string(&journal_path).unwrap();
 

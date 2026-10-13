@@ -952,10 +952,14 @@ fn second_apply_of_an_already_applied_transaction_is_a_safe_no_op() {
     .unwrap();
     assert_eq!(transaction.state, TransactionState::Applied);
 
-    // Re-running apply on the same (already-settled) transaction object:
-    // every entry's own preflight now fails (source is gone, having
-    // already moved), so nothing is applied a second time and the file is
-    // not duplicated or mangled.
+    // Refuse before a checkpoint can invalidate the original Undo receipt.
+    let mut original_undo = transaction.clone();
+    let journal_path = crate::dat::rename_apply::journal::journal_path(
+        &fx.journal_dir,
+        &transaction.transaction_id,
+    )
+    .unwrap();
+    let journal_before = std::fs::read(&journal_path).unwrap();
     let result2 = apply_plan_transaction(
         &mut transaction,
         generation,
@@ -965,12 +969,20 @@ fn second_apply_of_an_already_applied_transaction_is_a_safe_no_op() {
         &cancel,
         false,
     );
-    // The second run's whole-batch preflight finds the entry unsafe
-    // (source is gone, having already moved) and refuses before touching
-    // anything - a safe no-op, not a second mutation.
-    assert!(matches!(result2, Err(ApplyError::HardConflicts(_))));
+    assert!(matches!(result2, Err(ApplyError::AlreadySettled { .. })));
+    assert_eq!(std::fs::read(journal_path).unwrap(), journal_before);
+    assert_eq!(transaction, original_undo);
     assert!(destination.exists());
     assert_eq!(std::fs::read(&destination).unwrap(), b"data");
+    rollback_plan_transaction(
+        &mut original_undo,
+        &fx.journal_dir,
+        &cancel,
+        &TrustedRoots::from_paths([fx.root.as_path()]),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), b"data");
+    assert!(!destination.exists());
 }
 
 #[test]

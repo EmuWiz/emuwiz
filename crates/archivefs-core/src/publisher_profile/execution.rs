@@ -825,7 +825,7 @@ mod tests {
         let mut transaction = build_publisher_transaction(&plan, 7).unwrap();
         let journal = temp.path().join("journal");
         std::fs::create_dir_all(&journal).unwrap();
-        write_journal(&journal, &transaction).unwrap();
+        write_journal(&journal, &mut transaction).unwrap();
         let cancel = AtomicBool::new(false);
         let outcome = apply_transaction(&mut ApplyExecution {
             transaction: &mut transaction,

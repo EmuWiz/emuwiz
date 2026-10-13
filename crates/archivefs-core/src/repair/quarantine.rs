@@ -650,6 +650,12 @@ fn apply_quarantine_transaction_checkpointed(
     cache: &mut DuplicateHashCache,
     checkpoint: &mut dyn FnMut(ApplyCheckpoint),
 ) -> Result<ApplyOutcome, ApplyError> {
+    let _journal_lease = crate::dat::rename_apply::journal::operation_lease(
+        journal_dir,
+        &transaction.transaction_id,
+    )
+    .map_err(|e| ApplyError::Journal(e.to_string()))?;
+
     if cancel.load(Ordering::Relaxed) {
         return Err(ApplyError::Cancelled);
     }
@@ -678,12 +684,13 @@ fn apply_quarantine_transaction_checkpointed(
         if let Err(detail) =
             reprove_entry_against_survivor(entry, survivor_path, cache, &trusted, cancel)
         {
+            let source = entry.source_path.clone();
             transaction.state = TransactionState::ApplyFailed;
             write_journal(journal_dir, transaction)
                 .map_err(|error| ApplyError::Journal(error.to_string()))?;
             return Err(ApplyError::Journal(format!(
                 "'{}' failed the whole-batch pre-proof: {detail}",
-                entry.source_path.display()
+                source.display()
             )));
         }
     }
@@ -961,6 +968,12 @@ pub fn rollback_quarantine_transaction(
     cancel: &AtomicBool,
     trusted_root: &Path,
 ) -> Result<QuarantineRollbackOutcome, String> {
+    let _journal_lease = crate::dat::rename_apply::journal::operation_lease(
+        journal_dir,
+        &transaction.transaction_id,
+    )
+    .map_err(|e| e.to_string())?;
+
     let rollback = rollback_transaction(transaction, journal_dir, cancel)?;
     let quarantine_root = trusted_root.join(QUARANTINE_DIRECTORY_NAME);
 
