@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 mod recovery;
 use recovery::PublicationFault;
 mod approval;
+mod legacy;
 mod restart;
 use restart::{Confirmation, RequestedAction};
 use std::rc::Rc;
@@ -54,10 +55,13 @@ impl Bridge {
     fn create(root: &Path, base: Authority) -> io::Result<Rc<Self>> {
         Self::supported(&base)?;
         Self::confined(root, &base)?;
+        Self::allocate(root, base, false)
+    }
+    fn allocate(root: &Path, base: Authority, restarted: bool) -> io::Result<Rc<Self>> {
         let store = Store::reserve(root, &base, CAP, &mut Real)?;
         store.publish_base(&base, &mut Real)?;
         Ok(Rc::new(Self {
-            restarted: false,
+            restarted,
             issuer: RefCell::new(None),
             confirmation: RefCell::new(None),
             base,
@@ -80,7 +84,11 @@ impl Bridge {
         base: Authority,
     ) -> io::Result<Rc<Self>> {
         let ticket = context.ticket(trusted)?;
-        Self::supported(&base)?;
+        if base.transaction.state == TransactionState::Applied {
+            legacy::supported(&base)?;
+        } else {
+            Self::supported(&base)?;
+        }
         Self::confined(&ticket.root, &base)?;
         let store = Store::reopen(&ticket, &base, CAP)?;
         context.check(trusted, &store, &base)?;

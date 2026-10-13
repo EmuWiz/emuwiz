@@ -450,3 +450,6 @@ fn empty_caller_prefix_is_not_a_trusted_restart_context() {
 
 #[path = "protected_service.rs"]
 mod protected_service;
+
+#[path = "legacy_tests.rs"]
+mod legacy_tests;

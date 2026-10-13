@@ -18,6 +18,18 @@ use sha2::{Digest, Sha256};
 #[path = "journal_capacity.rs"]
 mod capacity;
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn compact_legacy_limit() -> u64 {
+    capacity::MAX_RETAINED
+}
+
+// Synthetic compact-continuation admission reuses the existing retained and
+// free-space limits. It does not enable a production migration entry point.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn compact_legacy_budget(root: &Path, retained: u64, growth: u64) -> io::Result<()> {
+    capacity::require_budget(&Directory::open(root)?, retained, growth)
+}
+
 const RECEIPT: &str = "_emuwiz_journal_receipt";
 const PREFIX: &str = ".r2-journal-";
 
