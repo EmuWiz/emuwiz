@@ -447,3 +447,6 @@ fn empty_caller_prefix_is_not_a_trusted_restart_context() {
         .is_err()
     );
 }
+
+#[path = "protected_service.rs"]
+mod protected_service;

@@ -88,7 +88,7 @@ impl Verifier {
         Ok(())
     }
 }
-fn read_record(dir: &File, name: &str) -> io::Result<Vec<u8>> {
+pub(super) fn read_record(dir: &File, name: &str) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let mut f = OpenOptions::new()
         .read(true)
@@ -108,7 +108,7 @@ fn read_record(dir: &File, name: &str) -> io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn publish(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn publish(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
     if bytes.len() as u64 > LIMIT {
         return Err(fail("approval size limit"));
     }
