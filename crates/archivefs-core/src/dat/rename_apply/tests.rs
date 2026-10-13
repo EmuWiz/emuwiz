@@ -2928,3 +2928,90 @@ fn an_outer_archive_rename_refuses_safely_on_an_existing_destination() {
         "the pre-existing destination archive must not be overwritten"
     );
 }
+
+#[test]
+fn completed_move_with_syscall_error_keeps_recoverable_applying_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = write(dir.path(), "before.bin");
+    let journal = dir.path().join("journal");
+    let plan = plan(
+        vec![proposal(
+            source.to_str().unwrap(),
+            "before.bin",
+            "after.bin",
+            ProposalState::Suggested,
+        )],
+        1,
+        dir.path(),
+    );
+    let trusted = TrustedRoots::from_paths([dir.path()]);
+    super::executor::set_test_before_rename_hook(Some(|source| {
+        // Same filesystem result as the inherited-syscall fork reproducer:
+        // the original invocation resumes after another invocation moved it.
+        std::fs::rename(source, source.with_file_name("after.bin")).unwrap();
+    }));
+    let result = apply(
+        &plan,
+        approved_of(&[&source]),
+        trusted.clone(),
+        &journal,
+        HardConflictMode::AbortAll,
+        &no_cancel(),
+    );
+    super::executor::set_test_before_rename_hook(None);
+    let outcome = result.unwrap();
+    assert_eq!(outcome.transaction.state, TransactionState::ApplyFailed);
+    assert_eq!(outcome.transaction.entries[0].state, EntryState::Applying);
+    let mut tx =
+        read_journal(&journal.join(format!("{}.json", outcome.transaction.transaction_id)))
+            .unwrap();
+    assert_eq!(tx.entries[0].state, EntryState::Applying);
+    let undo = rollback_transaction_confined(&mut tx, &journal, &no_cancel(), &trusted).unwrap();
+    assert_eq!(undo.result, RollbackResult::FullyRolledBack);
+    assert_eq!(std::fs::read(source).unwrap(), b"fixture contents");
+    assert!(!dir.path().join("after.bin").exists());
+}
+
+#[test]
+fn bounded_journal_cannot_grow_past_admitted_batch_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let proposals: Vec<_> = (0..51)
+        .map(|i| {
+            let name = format!("source-{i}.bin");
+            let source = write(dir.path(), &name);
+            proposal(
+                source.to_str().unwrap(),
+                &name,
+                &format!("target-{i}.bin"),
+                ProposalState::Suggested,
+            )
+        })
+        .collect();
+    let plan = plan(proposals, 1, dir.path());
+    let approved = plan
+        .proposals
+        .iter()
+        .map(|p| p.source_path.display().to_string())
+        .collect();
+    let mut tx = build_transaction(&plan, &approved, 1).unwrap();
+    let entries = std::mem::take(&mut tx.entries);
+    let journal = dir.path().join("journal");
+    write_journal(&journal, &mut tx).unwrap();
+    let path = journal.join(format!("{}.json", tx.transaction_id));
+    let before = std::fs::read(&path).unwrap();
+    tx.entries = entries;
+    assert!(
+        write_journal(&journal, &mut tx)
+            .unwrap_err()
+            .to_string()
+            .contains("at most 50 entries")
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    for entry in &tx.entries {
+        assert_eq!(
+            std::fs::read(&entry.source_path).unwrap(),
+            b"fixture contents"
+        );
+        assert!(!entry.destination_path.exists());
+    }
+}

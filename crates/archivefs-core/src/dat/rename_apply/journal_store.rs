@@ -15,6 +15,9 @@ use crate::ArchiveFsError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "journal_capacity.rs"]
+mod capacity;
+
 const RECEIPT: &str = "_emuwiz_journal_receipt";
 const PREFIX: &str = ".r2-journal-";
 
@@ -24,6 +27,8 @@ struct Receipt {
     revision: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bounded: bool,
 }
 
 fn failure(message: impl std::fmt::Display) -> io::Error {
@@ -53,6 +58,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<RenameTransaction> {
                 owner: hash(bytes),
                 revision: 0,
                 legacy: true,
+                bounded: false,
             })
             .map_err(failure)?,
         );
@@ -66,6 +72,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<RenameTransaction> {
 struct Directory {
     file: File,
     path: PathBuf,
+    process: u32,
 }
 impl Directory {
     fn open(path: &Path) -> io::Result<Self> {
@@ -76,12 +83,14 @@ impl Directory {
         Ok(Self {
             file,
             path: path.into(),
+            process: std::process::id(),
         })
     }
     fn at(&self, name: &str) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd())).join(name)
     }
     fn bound(&self) -> io::Result<()> {
+        process_bound(self.process)?;
         let named = fs::symlink_metadata(&self.path)?;
         let held = self.file.metadata()?;
         if !named.is_dir() || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
@@ -92,21 +101,34 @@ impl Directory {
         Ok(())
     }
     fn lock(&self) -> io::Result<()> {
+        process_bound(self.process)?;
         // SAFETY: the directory fd remains owned by self. Nonblocking flock
-        // serializes processes/threads; process death releases it automatically.
+        // serializes processes/threads. Inherited descriptors can outlive a killed owner.
         if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(failure("journal is owned by another active writer"));
         }
         self.bound()
     }
     fn sync(&self) -> io::Result<()> {
+        process_bound(self.process)?;
         self.file.sync_all()
     }
 }
 
 // Explicit unlock prevents an unrelated fork/exec child that inherited an
 // open description from extending the parent's lease until its exec completes.
-fn unlock(file: &File) {
+fn process_bound(process: u32) -> io::Result<()> {
+    if process != std::process::id() {
+        return Err(failure(
+            "inherited transaction authority refused after fork",
+        ));
+    }
+    Ok(())
+}
+fn unlock(file: &File, process: u32) {
+    if process != std::process::id() {
+        return;
+    }
     // SAFETY: file owns a live descriptor; LOCK_UN changes only its flock.
     unsafe {
         libc::flock(file.as_raw_fd(), libc::LOCK_UN);
@@ -114,13 +136,16 @@ fn unlock(file: &File) {
 }
 impl Drop for Directory {
     fn drop(&mut self) {
-        unlock(&self.file);
+        unlock(&self.file, self.process);
     }
 }
-struct LeaseFile(File);
+struct LeaseFile {
+    file: File,
+    process: u32,
+}
 impl Drop for LeaseFile {
     fn drop(&mut self) {
-        unlock(&self.0);
+        unlock(&self.file, self.process);
     }
 }
 
@@ -188,7 +213,13 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
     let expected = receipt(tx)?;
     let store_name = format!("{PREFIX}{}", tx.transaction_id);
     let store_path = root.at(&store_name);
+    if expected.as_ref().is_some_and(|r| r.bounded) {
+        capacity::check_entries(tx.entries.len())?;
+    }
     let initial = expected.as_ref().is_none_or(|r| r.legacy);
+    if expected.is_none() {
+        capacity::admit(&root, tx.entries.len())?;
+    }
     if initial {
         match fs::create_dir(&store_path) {
             Ok(()) => root.sync()?,
@@ -224,6 +255,7 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
                 owner: super::journal::new_transaction_id(0),
                 revision: 0,
                 legacy: false,
+                bounded: true,
             }
         }
         Some(r) if r.legacy => {
@@ -244,6 +276,13 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
                     return Err(failure("legacy migration conflicts with retained evidence"));
                 }
                 None => {
+                    capacity::checkpoint(
+                        &root,
+                        &store,
+                        &name,
+                        &format!(".r2-stage-{}-", tx.transaction_id),
+                        bytes.len(),
+                    )?;
                     let pending = store.at(&format!(
                         "pending-legacy-{}",
                         super::journal::new_transaction_id(0)
@@ -257,6 +296,7 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
                 owner: super::journal::new_transaction_id(0),
                 revision: 1,
                 legacy: false,
+                bounded: false,
             }
         }
         Some(r) => {
@@ -278,6 +318,7 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
                     .checked_add(1)
                     .ok_or_else(|| failure("journal revision exhausted"))?,
                 legacy: false,
+                bounded: r.bounded,
             }
         }
     };
@@ -292,7 +333,9 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
     )
     .into_bytes();
     let nonce = super::journal::new_transaction_id(0);
-    let stage = root.at(&format!(".r2-stage-{nonce}"));
+    let stage_prefix = format!(".r2-stage-{}-", tx.transaction_id);
+    capacity::checkpoint(&root, &store, &name, &stage_prefix, bytes.len())?;
+    let stage = root.at(&format!("{stage_prefix}{nonce}"));
     create_file(&stage, &bytes)?;
     #[cfg(test)]
     crate::atomic_text::journal_publication_test_hook(&stage)?;
@@ -416,6 +459,7 @@ pub(crate) fn lease(dir: &Path, id: &str) -> Result<OperationLease, ArchiveFsErr
         if let Some(file) =
             LEASES.with(|leases| leases.borrow().get(&key).and_then(std::rc::Weak::upgrade))
         {
+            process_bound(file.process)?;
             return Ok(OperationLease { _file: file });
         }
         let path = root.at(&format!(".r2-lease-{id}"));
@@ -443,7 +487,10 @@ pub(crate) fn lease(dir: &Path, id: &str) -> Result<OperationLease, ArchiveFsErr
             return Err(failure("journal lease identity changed"));
         }
         root.bound()?;
-        let file = std::rc::Rc::new(LeaseFile(file));
+        let file = std::rc::Rc::new(LeaseFile {
+            file,
+            process: std::process::id(),
+        });
         LEASES.with(|leases| {
             leases.borrow_mut().retain(|_, v| v.strong_count() != 0);
             leases

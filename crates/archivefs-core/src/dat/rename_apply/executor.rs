@@ -517,6 +517,14 @@ pub(crate) fn apply_mutation(entry: &TransactionEntry) -> Result<(), (EntryState
                 Err(reason) => restore_failed_rename(entry, reason),
             }
         }
+        // A fork inside an interposed syscall (or another actor moving the
+        // proven source) may complete the move while this invocation reports
+        // an error. Never turn its durable Applying record into "not moved".
+        // Recovery must inspect identities before Undo can claim completion.
+        Err(error) if std::fs::symlink_metadata(&entry.source_path).is_err() => Err((
+            EntryState::Applying,
+            format!("rename completion is uncertain; recovery required: {error}"),
+        )),
         Err(NoClobberError::DestinationExists) => Err((
             EntryState::ApplyFailed,
             "the destination appeared during apply and was never overwritten".to_string(),
