@@ -203,6 +203,7 @@ fn inherited_lease_and_directory_destructors_do_not_unlock_shared_descriptions()
     drop(LeaseFile {
         file: operation._file.file.try_clone().unwrap(),
         process: 0,
+        recovery_checkpoints: std::cell::Cell::new(None),
     });
     drop(Directory {
         file: directory.file.try_clone().unwrap(),
@@ -220,4 +221,28 @@ fn inherited_lease_and_directory_destructors_do_not_unlock_shared_descriptions()
     drop(directory);
     assert!(lease(root.path(), "destructor").is_ok());
     assert!(Directory::open(root.path()).unwrap().lock().is_ok());
+}
+
+#[test]
+fn recovery_allowance_arithmetic_rejects_overflow() {
+    assert!(capacity::allowance(u64::MAX).is_err());
+    assert_eq!(capacity::allowance(0).unwrap(), 0);
+}
+
+#[test]
+fn recovery_pass_does_not_survive_lease_release_or_fork_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tx = empty_transaction();
+    write(root.path(), &mut tx).unwrap();
+    let pass = recovery_capacity(root.path(), &tx).unwrap().unwrap();
+    assert!(pass.0._file.recovery_checkpoints.get().is_some());
+    assert!(recovery_capacity(root.path(), &tx).is_err());
+    let file = pass.0._file.clone();
+    drop(pass);
+    assert_eq!(file.recovery_checkpoints.get(), None);
+    // A fork-inherited pass cannot pass the existing process binding. The
+    // real fork/destructor coverage remains in the existing regression suite.
+    assert!(process_bound(0).is_err());
+    drop(file);
+    assert!(recovery_capacity(root.path(), &tx).is_ok());
 }

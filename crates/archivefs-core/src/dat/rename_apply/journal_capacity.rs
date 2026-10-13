@@ -1,5 +1,6 @@
 //! Conservative admission for the retained full-snapshot protocol. No reclamation.
 use super::{Directory, failure};
+use crate::dat::rename_apply::model::{EntryState, RenameTransaction, TransactionState};
 use std::{fs, io, os::fd::AsRawFd, os::unix::fs::MetadataExt};
 
 pub(super) const MAX_ENTRIES: usize = 50;
@@ -64,21 +65,44 @@ fn charge(path: &std::path::Path) -> io::Result<u64> {
         .max(md.blocks().saturating_mul(512))
         .saturating_add(FILE_OVERHEAD))
 }
-pub(super) fn checkpoint(
+// Headroom is an accounting hold, NOT a durable free-space reservation. A pass
+// checks the whole allowance before reconciliation or filesystem mutation.
+// Six extra checkpoints cover reconciliation, migration, begin/end and failure.
+// Retries reacquire the allowance; no unbounded promise is made for repeated I/O
+// failure. A refusal preserves every earlier record and changes no ROM object.
+pub(super) fn recovery_checkpoints(tx: &RenameTransaction) -> io::Result<u64> {
+    if tx.state == TransactionState::RolledBack
+        && !tx.entries.iter().any(|e| e.blocks_full_rollback())
+    {
+        return Ok(0);
+    }
+    let count = tx
+        .entries
+        .iter()
+        .filter(|e| !matches!(e.state, EntryState::RolledBack | EntryState::Skipped))
+        .count();
+    u64::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(6))
+        .ok_or_else(|| failure("journal capacity: recovery checkpoint count overflow"))
+}
+pub(super) fn allowance(checkpoints: u64) -> io::Result<u64> {
+    checkpoints
+        .checked_mul(2 * (MAX_SNAPSHOT + FILE_OVERHEAD))
+        .ok_or_else(|| failure("journal capacity: recovery allowance overflow"))
+}
+pub(super) fn retained(
     root: &Directory,
-    store: &Directory,
+    store: Option<&Directory>,
     public_name: &str,
     stage_prefix: &str,
-    bytes: usize,
-) -> io::Result<()> {
-    if bytes as u64 > MAX_SNAPSHOT {
-        return Err(failure(format!(
-            "journal capacity: snapshot exceeds {MAX_SNAPSHOT} bytes; preserve existing evidence"
-        )));
-    }
+) -> io::Result<u64> {
     let mut retained = 0u64;
-    for entry in fs::read_dir(store.at("."))? {
-        retained = retained.saturating_add(charge(&entry?.path())?);
+    if let Some(store) = store {
+        for entry in fs::read_dir(store.at("."))? {
+            retained = retained.saturating_add(charge(&entry?.path())?);
+        }
     }
     for entry in fs::read_dir(root.at("."))? {
         let entry = entry?;
@@ -88,13 +112,38 @@ pub(super) fn checkpoint(
             retained = retained.saturating_add(charge(&entry.path())?);
         }
     }
-    let growth = 2 * ((bytes as u64 + 4095) / 4096 * 4096 + FILE_OVERHEAD);
-    if retained.saturating_add(growth) > MAX_RETAINED {
-        return Err(failure(format!(
-            "journal capacity: retained evidence would exceed {MAX_RETAINED} bytes; preserve snapshots, no automatic deletion"
-        )));
+    Ok(retained)
+}
+pub(super) fn require_budget(root: &Directory, retained: u64, growth: u64) -> io::Result<()> {
+    if retained
+        .checked_add(growth)
+        .is_none_or(|total| total > MAX_RETAINED)
+    {
+        return Err(failure(
+            "journal capacity: retained evidence plus complete recovery allowance exceeds the bounded budget; recovery refused before further file mutation; preserve all evidence, do not delete snapshots or split an existing transaction",
+        ));
     }
     require_free(root, growth)
+}
+pub(super) fn checkpoint(
+    root: &Directory,
+    store: &Directory,
+    public_name: &str,
+    stage_prefix: &str,
+    bytes: usize,
+    reserved: u64,
+) -> io::Result<()> {
+    if bytes as u64 > MAX_SNAPSHOT {
+        return Err(failure(format!(
+            "journal capacity: snapshot exceeds {MAX_SNAPSHOT} bytes; preserve existing evidence"
+        )));
+    }
+    let retained = retained(root, Some(store), public_name, stage_prefix)?;
+    let growth = 2 * ((bytes as u64 + 4095) / 4096 * 4096 + FILE_OVERHEAD);
+    let required = growth
+        .checked_add(reserved)
+        .ok_or_else(|| failure("journal capacity: checkpoint allowance overflow"))?;
+    require_budget(root, retained, required)
 }
 
 #[cfg(test)]

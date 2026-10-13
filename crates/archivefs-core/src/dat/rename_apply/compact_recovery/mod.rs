@@ -325,6 +325,8 @@ mod storage;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use storage::integration::checkpoint as synthetic_checkpoint;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use storage::integration::storage_installed as synthetic_storage_installed;
 
 /// Read-only reporting for consumers; does not activate the synthetic writer.
 pub mod runtime;

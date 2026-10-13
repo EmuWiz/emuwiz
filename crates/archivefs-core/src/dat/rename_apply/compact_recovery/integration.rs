@@ -20,6 +20,9 @@ thread_local! { static ACTIVE: RefCell<Option<Rc<Bridge>>> = const { RefCell::ne
 pub(crate) fn checkpoint(dir: &Path, tx: &mut RenameTransaction) -> Option<io::Result<()>> {
     ACTIVE.with(|active| active.borrow().clone().map(|b| b.checkpoint(dir, tx)))
 }
+pub(crate) fn storage_installed() -> bool {
+    ACTIVE.with(|active| active.borrow().is_some())
+}
 struct Installed;
 impl Drop for Installed {
     fn drop(&mut self) {

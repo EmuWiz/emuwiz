@@ -509,7 +509,12 @@ pub(crate) fn apply_mutation(entry: &TransactionEntry) -> Result<(), (EntryState
         }
     }
     run_test_before_rename(&entry.source_path, &entry.destination_path);
-    match rename_noreplace(&entry.source_path, &entry.destination_path) {
+    let moved = if entry.identity.kind == super::model::ObjectKind::RegularFile {
+        super::durability::rename(&entry.source_path, &entry.destination_path)
+    } else {
+        super::durability::rename_object(&entry.source_path, &entry.destination_path)
+    };
+    match moved {
         Ok(()) => {
             // The filesystem must confirm the rename before Applied.
             match confirm_rename(entry) {
@@ -521,11 +526,19 @@ pub(crate) fn apply_mutation(entry: &TransactionEntry) -> Result<(), (EntryState
         // proven source) may complete the move while this invocation reports
         // an error. Never turn its durable Applying record into "not moved".
         // Recovery must inspect identities before Undo can claim completion.
-        Err(error) if std::fs::symlink_metadata(&entry.source_path).is_err() => Err((
+        Err(super::durability::MoveError::Before(error))
+            if std::fs::symlink_metadata(&entry.source_path).is_err() =>
+        {
+            Err((
+                EntryState::Applying,
+                format!("rename completion is uncertain; recovery required: {error}"),
+            ))
+        }
+        Err(super::durability::MoveError::After(error)) => Err((
             EntryState::Applying,
-            format!("rename completion is uncertain; recovery required: {error}"),
+            format!("rename completion or durability is uncertain; recovery required: {error}"),
         )),
-        Err(NoClobberError::DestinationExists) => Err((
+        Err(super::durability::MoveError::Before(NoClobberError::DestinationExists)) => Err((
             EntryState::ApplyFailed,
             "the destination appeared during apply and was never overwritten".to_string(),
         )),
@@ -549,14 +562,14 @@ fn restore_failed_rename(
             Ok(current) if !super::identity::identity_matches(&entry.identity, &current)
         );
     if moved_foreign_object {
-        return match rename_noreplace(&entry.destination_path, &entry.source_path) {
+        return match super::durability::rename_object(&entry.destination_path, &entry.source_path) {
             Ok(()) => Err((
                 EntryState::ApplyFailed,
                 format!("{reason}; the replacement object was restored to the source path"),
             )),
             Err(error) => Err((
-                EntryState::ApplyFailed,
-                format!("{reason}; could not restore the moved replacement: {error}"),
+                EntryState::Applying,
+                format!("{reason}; restoration requires reconciliation: {error}"),
             )),
         };
     }

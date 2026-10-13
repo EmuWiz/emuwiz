@@ -3015,3 +3015,462 @@ fn bounded_journal_cannot_grow_past_admitted_batch_limit() {
         assert!(!entry.destination_path.exists());
     }
 }
+
+#[test]
+fn capacity_repeated_checkpoints_leave_room_for_restart_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    std::fs::create_dir(&roms).unwrap();
+    let source = write(&roms, "source.bin");
+    let journals = dir.path().join("journals");
+    let p = plan(
+        vec![proposal(
+            source.to_str().unwrap(),
+            "source.bin",
+            "dest.bin",
+            ProposalState::Suggested,
+        )],
+        1,
+        &roms,
+    );
+    let mut tx = apply(
+        &p,
+        approved_of(&[&source]),
+        TrustedRoots::from_paths([&roms]),
+        &journals,
+        HardConflictMode::AbortAll,
+        &no_cancel(),
+    )
+    .unwrap()
+    .transaction;
+    tx.unknown
+        .insert("preserved_metadata".into(), "x".repeat(235000).into());
+    journal::write_journal(&journals, &mut tx).unwrap();
+    let mut refused = false;
+    for _ in 0..400 {
+        if journal::write_journal(&journals, &mut tx).is_err() {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "checkpoint growth must remain bounded");
+    assert!(!source.exists());
+    assert_eq!(
+        std::fs::read(roms.join("dest.bin")).unwrap(),
+        b"fixture contents"
+    );
+    let path = journal::journal_path(&journals, &tx.transaction_id).unwrap();
+    let mut restarted = journal::read_journal(&path).unwrap();
+    let outcome = rollback_transaction(&mut restarted, &journals, &no_cancel())
+        .expect("checkpoint policy must leave room for Undo after restart");
+    assert_eq!(outcome.result, RollbackResult::FullyRolledBack);
+    assert_eq!(std::fs::read(&source).unwrap(), b"fixture contents");
+    assert!(!roms.join("dest.bin").exists());
+    assert_eq!(
+        journal::read_journal(&path).unwrap().state,
+        TransactionState::RolledBack
+    );
+}
+
+fn capacity_applied_fixture() -> (tempfile::TempDir, RenameTransaction, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    std::fs::create_dir(&roms).unwrap();
+    let source = write(&roms, "source.bin");
+    let journals = dir.path().join("journals");
+    let p = plan(
+        vec![proposal(
+            source.to_str().unwrap(),
+            "source.bin",
+            "dest.bin",
+            ProposalState::Suggested,
+        )],
+        1,
+        &roms,
+    );
+    let tx = apply(
+        &p,
+        approved_of(&[&source]),
+        TrustedRoots::from_paths([&roms]),
+        &journals,
+        HardConflictMode::AbortAll,
+        &no_cancel(),
+    )
+    .unwrap()
+    .transaction;
+    (dir, tx, source, journals)
+}
+
+#[test]
+fn capacity_insufficient_space_refuses_before_undo_and_preserves_restart_evidence() {
+    let (_dir, tx, source, journals) = capacity_applied_fixture();
+    let path = journal::journal_path(&journals, &tx.transaction_id).unwrap();
+    let before = snapshot(&journals);
+    for _ in 0..2 {
+        let mut restarted = journal::read_journal(&path).unwrap();
+        let original = restarted.clone();
+        let result = super::journal_store::with_test_free_bytes(0, || {
+            rollback_transaction(&mut restarted, &journals, &no_cancel())
+        });
+        assert!(result.unwrap_err().contains("insufficient free space"));
+        assert_eq!(restarted, original);
+        assert_eq!(snapshot(&journals), before);
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read(source.with_file_name("dest.bin")).unwrap(),
+            b"fixture contents"
+        );
+    }
+    let mut restarted = journal::read_journal(&path).unwrap();
+    assert_eq!(
+        rollback_transaction(&mut restarted, &journals, &no_cancel())
+            .unwrap()
+            .result,
+        RollbackResult::FullyRolledBack
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), b"fixture contents");
+}
+
+#[test]
+fn capacity_interrupted_apply_and_undo_without_space_preserve_evidence_and_allow_retry() {
+    for interrupted_undo in [false, true] {
+        let (_dir, mut tx, source, journals) = capacity_applied_fixture();
+        tx.state = if interrupted_undo {
+            TransactionState::RollingBack
+        } else {
+            TransactionState::Applying
+        };
+        tx.entries[0].state = if interrupted_undo {
+            EntryState::RollingBack
+        } else {
+            EntryState::Applying
+        };
+        journal::write_journal(&journals, &mut tx).unwrap();
+        if interrupted_undo {
+            std::fs::rename(source.with_file_name("dest.bin"), &source).unwrap();
+        }
+        let before = snapshot(&journals);
+        let path = journal::journal_path(&journals, &tx.transaction_id).unwrap();
+        let mut restarted = journal::read_journal(&path).unwrap();
+        let original = restarted.clone();
+        let result = super::journal_store::with_test_free_bytes(0, || {
+            rollback_transaction(&mut restarted, &journals, &no_cancel())
+        });
+        assert!(result.unwrap_err().contains("insufficient free space"));
+        assert_eq!(restarted, original);
+        assert_eq!(snapshot(&journals), before);
+        let actual = if interrupted_undo {
+            &source
+        } else {
+            &source.with_file_name("dest.bin")
+        };
+        assert_eq!(std::fs::read(actual).unwrap(), b"fixture contents");
+        let mut restarted = journal::read_journal(&path).unwrap();
+        let outcome = rollback_transaction(&mut restarted, &journals, &no_cancel()).unwrap();
+        assert_eq!(outcome.result, RollbackResult::FullyRolledBack);
+        assert_eq!(std::fs::read(&source).unwrap(), b"fixture contents");
+        assert!(!source.with_file_name("dest.bin").exists());
+    }
+}
+
+#[test]
+fn capacity_legacy_75_and_100_entry_refusals_precede_every_reverse_mutation() {
+    for count in [75, 100] {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("roms");
+        let journals = dir.path().join("journals");
+        std::fs::create_dir(&roms).unwrap();
+        std::fs::create_dir(&journals).unwrap();
+        let mut proposals = Vec::new();
+        let mut sources = Vec::new();
+        for i in 0..count {
+            let name = format!("source-{i}.bin");
+            let source = write(&roms, &name);
+            proposals.push(proposal(
+                source.to_str().unwrap(),
+                &name,
+                &format!("dest-{i}.bin"),
+                ProposalState::Suggested,
+            ));
+            sources.push(source);
+        }
+        let p = plan(proposals, 1, &roms);
+        let approved = sources.iter().map(|s| s.display().to_string()).collect();
+        let mut tx = build_transaction(&p, &approved, 1).unwrap();
+        tx.state = TransactionState::Applied;
+        for entry in &mut tx.entries {
+            std::fs::rename(&entry.source_path, &entry.destination_path).unwrap();
+            entry.state = EntryState::Applied;
+        }
+        // Synthetic old owned evidence, produced before the new admission
+        // restriction. Preserve the exact historical JSON and every operation.
+        tx.unknown.insert(
+            "_emuwiz_journal_receipt".into(),
+            serde_json::json!({"owner":"historical-owner", "revision":0}),
+        );
+        if count == 100 {
+            tx.unknown
+                .insert("historical_metadata".into(), "x".repeat(256 * 1024).into());
+        }
+        let bytes = serde_json::to_vec_pretty(&tx).unwrap();
+        let path = journal::journal_path(&journals, &tx.transaction_id).unwrap();
+        let store = journals.join(format!(".r2-journal-{}", tx.transaction_id));
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let saved = store.join("0000000000000000.json");
+        std::fs::write(&saved, &bytes).unwrap();
+        if count == 75 {
+            std::fs::File::create(store.join("pending-historical-crash"))
+                .unwrap()
+                .set_len(96 * 1024 * 1024)
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let mut restarted = journal::read_journal(&path).unwrap();
+            let unchanged = restarted.clone();
+            let error = rollback_transaction(&mut restarted, &journals, &no_cancel()).unwrap_err();
+            assert!(error.contains("journal capacity"), "{error}");
+            assert_eq!(restarted, unchanged);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+            assert_eq!(
+                std::fs::read_dir(&store).unwrap().count(),
+                if count == 75 { 2 } else { 1 }
+            );
+            for entry in &tx.entries {
+                assert!(!entry.source_path.exists());
+                assert_eq!(
+                    std::fs::read(&entry.destination_path).unwrap(),
+                    b"fixture contents"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn durability_parent_sync_happens_while_apply_and_undo_intents_are_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    let journals = dir.path().join("journals");
+    std::fs::create_dir(&roms).unwrap();
+    let source = write(&roms, "source.bin");
+    let p = plan(
+        vec![proposal(
+            source.to_str().unwrap(),
+            "source.bin",
+            "dest.bin",
+            ProposalState::Suggested,
+        )],
+        1,
+        &roms,
+    );
+    let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let trace = observed.clone();
+    let inspected_journals = journals.clone();
+    let inspected_roms = roms.clone();
+    let mut tx = super::durability::with_test_sync_hook(
+        move |parent| {
+            assert_eq!(parent, &inspected_roms);
+            let path = std::fs::read_dir(&inspected_journals)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "json"))
+                .unwrap();
+            let durable = journal::read_journal(&path).unwrap();
+            assert_eq!(durable.entries[0].state, EntryState::Applying);
+            assert!(!durable.entries[0].source_path.exists());
+            assert_eq!(
+                std::fs::read(&durable.entries[0].destination_path).unwrap(),
+                b"fixture contents"
+            );
+            trace.borrow_mut().push("apply");
+            Ok(())
+        },
+        || {
+            apply(
+                &p,
+                approved_of(&[&source]),
+                TrustedRoots::from_paths([&roms]),
+                &journals,
+                HardConflictMode::AbortAll,
+                &no_cancel(),
+            )
+            .unwrap()
+            .transaction
+        },
+    );
+    let trace = observed.clone();
+    let inspected_journals = journals.clone();
+    super::durability::with_test_sync_hook(
+        move |_| {
+            let path = std::fs::read_dir(&inspected_journals)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "json"))
+                .unwrap();
+            let durable = journal::read_journal(&path).unwrap();
+            assert_eq!(durable.entries[0].state, EntryState::RollingBack);
+            assert_eq!(
+                std::fs::read(&durable.entries[0].source_path).unwrap(),
+                b"fixture contents"
+            );
+            assert!(!durable.entries[0].destination_path.exists());
+            trace.borrow_mut().push("undo");
+            Ok(())
+        },
+        || {
+            assert_eq!(
+                rollback_transaction(&mut tx, &journals, &no_cancel())
+                    .unwrap()
+                    .result,
+                RollbackResult::FullyRolledBack
+            )
+        },
+    );
+    assert_eq!(*observed.borrow(), vec!["apply", "undo"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn durability_apply_sync_failure_keeps_intent_and_retry_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    let journals = dir.path().join("journals");
+    std::fs::create_dir(&roms).unwrap();
+    let source = write(&roms, "source.bin");
+    let p = plan(
+        vec![proposal(
+            source.to_str().unwrap(),
+            "source.bin",
+            "dest.bin",
+            ProposalState::Suggested,
+        )],
+        1,
+        &roms,
+    );
+    let tx = super::durability::with_test_sync_hook(
+        |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        || {
+            apply(
+                &p,
+                approved_of(&[&source]),
+                TrustedRoots::from_paths([&roms]),
+                &journals,
+                HardConflictMode::AbortAll,
+                &no_cancel(),
+            )
+            .unwrap()
+            .transaction
+        },
+    );
+    assert_eq!(tx.state, TransactionState::ApplyFailed);
+    assert_eq!(tx.entries[0].state, EntryState::Applying);
+    assert!(!source.exists());
+    assert_eq!(
+        std::fs::read(roms.join("dest.bin")).unwrap(),
+        b"fixture contents"
+    );
+    let path = journal::journal_path(&journals, &tx.transaction_id).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut restarted = journal::read_journal(&path).unwrap();
+    let refused = super::durability::with_test_sync_hook(
+        |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        || rollback_transaction(&mut restarted, &journals, &no_cancel()),
+    );
+    assert!(refused.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(restarted.entries[0].state, EntryState::Applying);
+    let mut restarted = journal::read_journal(&path).unwrap();
+    assert_eq!(
+        rollback_transaction(&mut restarted, &journals, &no_cancel())
+            .unwrap()
+            .result,
+        RollbackResult::FullyRolledBack
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), b"fixture contents");
+    assert!(!roms.join("dest.bin").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn durability_undo_sync_failure_keeps_rolling_back_and_restart_finishes() {
+    let (_dir, mut tx, source, journals) = capacity_applied_fixture();
+    let outcome = super::durability::with_test_sync_hook(
+        |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        || rollback_transaction(&mut tx, &journals, &no_cancel()),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome.result,
+        RollbackResult::RollbackFailed { .. }
+    ));
+    assert_eq!(tx.entries[0].state, EntryState::RollingBack);
+    assert_eq!(std::fs::read(&source).unwrap(), b"fixture contents");
+    assert!(!source.with_file_name("dest.bin").exists());
+    let path = journal::journal_path(&journals, &tx.transaction_id).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut restarted = journal::read_journal(&path).unwrap();
+    let refused = super::durability::with_test_sync_hook(
+        |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        || rollback_transaction(&mut restarted, &journals, &no_cancel()),
+    );
+    assert!(refused.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(restarted.entries[0].state, EntryState::RollingBack);
+    let mut restarted = journal::read_journal(&path).unwrap();
+    assert_eq!(
+        rollback_transaction(&mut restarted, &journals, &no_cancel())
+            .unwrap()
+            .result,
+        RollbackResult::FullyRolledBack
+    );
+    assert_eq!(
+        journal::read_journal(&path).unwrap().state,
+        TransactionState::RolledBack
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn durability_move_syncs_both_distinct_parent_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::create_dir(&to).unwrap();
+    let source = write(&from, "source.bin");
+    let destination = to.join("dest.bin");
+    let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let trace = observed.clone();
+    super::durability::with_test_sync_hook(
+        move |p| {
+            trace.borrow_mut().push(p.to_path_buf());
+            Ok(())
+        },
+        || super::durability::rename(&source, &destination).unwrap(),
+    );
+    assert_eq!(*observed.borrow(), vec![from, to]);
+    assert_eq!(std::fs::read(destination).unwrap(), b"fixture contents");
+    assert!(!source.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn durability_restoration_moves_a_symlink_without_following_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = write(dir.path(), "foreign-target.bin");
+    let source = dir.path().join("displaced-link");
+    let restored = dir.path().join("restored-link");
+    std::os::unix::fs::symlink(&target, &source).unwrap();
+    let before = std::fs::symlink_metadata(&source).unwrap();
+    super::durability::rename_object(&source, &restored).unwrap();
+    assert!(!source.exists());
+    assert_eq!(std::fs::read_link(&restored).unwrap(), target);
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(&restored).unwrap()),
+        std::os::unix::fs::MetadataExt::ino(&before)
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"fixture contents");
+}

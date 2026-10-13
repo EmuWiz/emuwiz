@@ -92,6 +92,35 @@ pub fn reconcile_recovery(
             continue;
         }
         let issue = classify_entry(&transaction.entries[index], index);
+        // A completed regular move observed after interruption still needs its
+        // file and parent directories synchronized before a completion fact.
+        if matches!(
+            transaction.entries[index].operation,
+            TransactionOperation::RenameMove
+        ) && transaction.entries[index].identity.kind == super::model::ObjectKind::RegularFile
+            && matches!(
+                (state, issue.kind),
+                (EntryState::Applying, RecoveryIssueKind::RenameConfirmed)
+                    | (
+                        EntryState::RollingBack,
+                        RecoveryIssueKind::RenameDidNotHappen
+                    )
+            )
+        {
+            let entry = &transaction.entries[index];
+            let (present, other) = if state == EntryState::Applying {
+                (&entry.destination_path, &entry.source_path)
+            } else {
+                (&entry.source_path, &entry.destination_path)
+            };
+            super::durability::reconcile(present, other)?;
+            if classify_entry(entry, index).kind != issue.kind {
+                return Err(
+                    "recovery filesystem identity changed during synchronization; intent preserved"
+                        .into(),
+                );
+            }
+        }
         match issue.kind {
             RecoveryIssueKind::RenameDidNotHappen => {
                 // Applying: the rename did not happen. RollingBack: the reverse

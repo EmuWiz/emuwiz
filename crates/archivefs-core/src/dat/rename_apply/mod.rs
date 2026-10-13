@@ -38,6 +38,7 @@
 //! identities are journalled and checked for publication, recovery and undo.
 
 pub mod compact_recovery;
+mod durability;
 pub mod exact_resume;
 pub mod executor;
 pub mod history;

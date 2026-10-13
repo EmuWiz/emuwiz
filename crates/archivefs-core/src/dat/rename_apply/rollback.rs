@@ -27,7 +27,7 @@ use super::journal::write_journal;
 use super::model::{
     EntryState, RenameTransaction, RollbackResult, TransactionOperation, TransactionState,
 };
-use super::noclobber::{NoClobberError, rename_noreplace};
+use super::noclobber::NoClobberError;
 use crate::safe_read::TrustedRoots;
 
 /// The outcome of a rollback pass (fully / partially / failed).
@@ -123,6 +123,11 @@ fn rollback_transaction_inner(
         });
     }
 
+    // Refuse before reconciliation, journal transitions or ROM mutations if
+    // this entire bounded pass cannot fit. This is not free-space reservation:
+    // genuine I/O failures still preserve in-flight evidence for explicit retry.
+    let _capacity = super::journal_store::recovery_capacity(journal_dir, transaction)?;
+
     // Reconcile any in-flight entries first: a crash can have left an entry
     // `Applying` (rename may or may not have run) or `RollingBack` (reverse
     // rename may or may not have run). The filesystem decides which. An entry
@@ -201,11 +206,13 @@ fn rollback_transaction_inner(
                 transaction.entries[index].failure_reason = None;
                 rolled_back.push(transaction.entries[index].source_path.clone());
             }
-            Err(reason) => {
-                transaction.entries[index].state = if matches!(
-                    transaction.entries[index].operation,
-                    TransactionOperation::ReplaceExisting { .. }
-                ) {
+            Err(failure) => {
+                let reason = failure.reason;
+                transaction.entries[index].state = if failure.uncertain
+                    || matches!(
+                        transaction.entries[index].operation,
+                        TransactionOperation::ReplaceExisting { .. }
+                    ) {
                     EntryState::RollingBack
                 } else {
                     EntryState::RollbackFailed
@@ -304,9 +311,23 @@ fn rollback_transaction_inner(
 /// destination to still be the recorded object and the original source path
 /// to be free. Called only after the entry's `RollingBack` state has been
 /// durably persisted.
+struct MutationFailure {
+    reason: String,
+    uncertain: bool,
+}
 fn rollback_mutation(
     entry: &super::model::TransactionEntry,
     trusted: Option<&TrustedRoots>,
+) -> Result<(), MutationFailure> {
+    let mut uncertain = false;
+    rollback_mutation_inner(entry, trusted, &mut uncertain)
+        .map_err(|reason| MutationFailure { reason, uncertain })
+}
+
+fn rollback_mutation_inner(
+    entry: &super::model::TransactionEntry,
+    trusted: Option<&TrustedRoots>,
+    uncertain: &mut bool,
 ) -> Result<(), String> {
     if matches!(
         entry.operation,
@@ -449,14 +470,19 @@ fn rollback_mutation(
         if !destination_confined || !source_confined {
             return Err(
                 "rollback refused: an ancestor directory has been replaced (e.g. with a \
-                 symlink) and is no longer a plain directory confined to the trusted root - \
-                 manual recovery required"
+             symlink) and is no longer a plain directory confined to the trusted root - \
+             manual recovery required"
                     .to_string(),
             );
         }
     }
 
-    match rename_noreplace(&entry.destination_path, &entry.source_path) {
+    let moved = if entry.identity.kind == super::model::ObjectKind::RegularFile {
+        super::durability::rename(&entry.destination_path, &entry.source_path)
+    } else {
+        super::durability::rename_object(&entry.destination_path, &entry.source_path)
+    };
+    match moved {
         Ok(()) => {
             // Confirm the source was restored with the recorded identity.
             match capture_identity(&entry.source_path) {
@@ -469,8 +495,14 @@ fn rollback_mutation(
                 }
             }
         }
-        Err(NoClobberError::DestinationExists) => {
+        Err(super::durability::MoveError::Before(NoClobberError::DestinationExists)) => {
             Err("rollback refused: the original source path is occupied (no-overwrite)".to_string())
+        }
+        Err(super::durability::MoveError::After(error)) => {
+            *uncertain = true;
+            Err(format!(
+                "rollback move completion or durability is uncertain; recovery required: {error}"
+            ))
         }
         Err(error) => Err(format!("rollback rename failed: {error}")),
     }

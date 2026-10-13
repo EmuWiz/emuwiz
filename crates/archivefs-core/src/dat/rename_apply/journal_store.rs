@@ -142,6 +142,7 @@ impl Drop for Directory {
 struct LeaseFile {
     file: File,
     process: u32,
+    recovery_checkpoints: std::cell::Cell<Option<u64>>,
 }
 impl Drop for LeaseFile {
     fn drop(&mut self) {
@@ -206,6 +207,17 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
         return Err(failure("safe journal publication requires Linux"));
     }
     let _lease = lease(dir, &tx.transaction_id).map_err(failure)?;
+    // A recovery pass holds the existing process-bound operation lease. Only
+    // that pass may spend the headroom withheld from ordinary checkpoints.
+    let reserved = match _lease._file.recovery_checkpoints.get() {
+        Some(left) => {
+            process_bound(_lease._file.process)?;
+            _lease._file.recovery_checkpoints.set(Some(left.checked_sub(1)
+                .ok_or_else(|| failure("journal capacity: recovery pass checkpoint allowance exhausted; preserve evidence and retry explicitly"))?));
+            0
+        }
+        None => capacity::allowance(capacity::recovery_checkpoints(tx)?)?,
+    };
     let name = super::journal::journal_file_name(&tx.transaction_id)
         .ok_or_else(|| failure("unsafe transaction id"))?;
     fs::create_dir_all(dir)?;
@@ -282,6 +294,7 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
                         &name,
                         &format!(".r2-stage-{}-", tx.transaction_id),
                         bytes.len(),
+                        reserved,
                     )?;
                     let pending = store.at(&format!(
                         "pending-legacy-{}",
@@ -334,7 +347,7 @@ fn write_inner(dir: &Path, tx: &mut RenameTransaction) -> io::Result<()> {
     .into_bytes();
     let nonce = super::journal::new_transaction_id(0);
     let stage_prefix = format!(".r2-stage-{}-", tx.transaction_id);
-    capacity::checkpoint(&root, &store, &name, &stage_prefix, bytes.len())?;
+    capacity::checkpoint(&root, &store, &name, &stage_prefix, bytes.len(), reserved)?;
     let stage = root.at(&format!("{stage_prefix}{nonce}"));
     create_file(&stage, &bytes)?;
     #[cfg(test)]
@@ -490,6 +503,7 @@ pub(crate) fn lease(dir: &Path, id: &str) -> Result<OperationLease, ArchiveFsErr
         let file = std::rc::Rc::new(LeaseFile {
             file,
             process: std::process::id(),
+            recovery_checkpoints: std::cell::Cell::new(None),
         });
         LEASES.with(|leases| {
             leases.borrow_mut().retain(|_, v| v.strong_count() != 0);
@@ -500,6 +514,93 @@ pub(crate) fn lease(dir: &Path, id: &str) -> Result<OperationLease, ArchiveFsErr
         Ok(OperationLease { _file: file })
     };
     acquire().map_err(|e| ArchiveFsError::io(dir, e))
+}
+
+/// Accounting permission only: never grants receipt, filesystem or mutation
+/// authority. The existing lease and per-checkpoint ownership checks still run.
+pub(super) struct RecoveryCapacity(OperationLease);
+impl Drop for RecoveryCapacity {
+    fn drop(&mut self) {
+        if self.0._file.process == std::process::id() {
+            self.0._file.recovery_checkpoints.set(None);
+        }
+    }
+}
+pub(super) fn recovery_capacity(
+    dir: &Path,
+    tx: &RenameTransaction,
+) -> Result<Option<RecoveryCapacity>, String> {
+    // The isolated V2 harness reserves its own fixed container, and never
+    // writes this legacy store. This branch is absent from production builds.
+    #[cfg(all(test, target_os = "linux"))]
+    if super::compact_recovery::synthetic_storage_installed() {
+        return Ok(None);
+    }
+    let run = || -> io::Result<RecoveryCapacity> {
+        let lease = lease(dir, &tx.transaction_id).map_err(failure)?;
+        if lease._file.recovery_checkpoints.get().is_some() {
+            return Err(failure("nested recovery capacity pass refused"));
+        }
+        let root = Directory::open(dir)?;
+        let name = super::journal::journal_file_name(&tx.transaction_id)
+            .ok_or_else(|| failure("unsafe transaction id"))?;
+        // Validate ownership before capacity inspection. Preserve the existing
+        // semantics for stale in-memory state: the ownership receipt must match
+        // the latest durable revision, while reconciliation checks file facts.
+        let expected =
+            receipt(tx)?.ok_or_else(|| failure("recovery requires an existing journal receipt"))?;
+        let store_path = root.at(&format!("{PREFIX}{}", tx.transaction_id));
+        let store = match Directory::open(&store_path) {
+            Ok(store) => {
+                store.lock()?;
+                Some(store)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && expected.legacy => None,
+            Err(e) => return Err(e),
+        };
+        let current = match read_file(&root.at(&name)) {
+            Ok((_, bytes)) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let saved = store.as_ref().map(latest).transpose()?.flatten();
+        let bytes = current
+            .as_ref()
+            .or_else(|| saved.as_ref().map(|(_, b)| b))
+            .ok_or_else(|| failure("recovery evidence missing"))?;
+        if expected.legacy {
+            if hash(bytes) != expected.owner {
+                return Err(failure("legacy journal changed since it was read"));
+            }
+        } else {
+            let (saved_receipt, saved_bytes) = saved
+                .as_ref()
+                .ok_or_else(|| failure("owned recovery snapshot missing"))?;
+            if saved_receipt != &expected || bytes != saved_bytes {
+                return Err(failure("stale or foreign journal checkpoint receipt"));
+            }
+        }
+        if bytes.len() as u64 > capacity::MAX_SNAPSHOT {
+            return Err(failure(
+                "journal capacity: snapshot exceeds bounded checkpoint size; recovery refused before further file mutation; preserve evidence",
+            ));
+        }
+        let count = capacity::recovery_checkpoints(tx)?;
+        let retained = capacity::retained(
+            &root,
+            store.as_ref(),
+            &name,
+            &format!(".r2-stage-{}-", tx.transaction_id),
+        )?;
+        capacity::require_budget(&root, retained, capacity::allowance(count)?)?;
+        root.bound()?;
+        if let Some(store) = &store {
+            store.bound()?;
+        }
+        lease._file.recovery_checkpoints.set(Some(count));
+        Ok(RecoveryCapacity(lease))
+    };
+    run().map(Some).map_err(|e| e.to_string())
 }
 
 pub(super) fn dismiss(dir: &Path, id: &str) -> Result<(), ArchiveFsError> {
@@ -584,3 +685,15 @@ pub(super) fn read(path: &Path) -> Result<RenameTransaction, ArchiveFsError> {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "journal_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn with_test_free_bytes<T>(bytes: u64, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u64>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            capacity::FREE_BYTES.with(|v| v.set(self.0));
+        }
+    }
+    let _reset = Reset(capacity::FREE_BYTES.with(|v| v.replace(Some(bytes))));
+    run()
+}
