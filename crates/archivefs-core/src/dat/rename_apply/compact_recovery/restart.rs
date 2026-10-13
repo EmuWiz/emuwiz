@@ -5,7 +5,7 @@ use super::*;
 use crate::dat::rename_apply::identity::capture_identity;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum RequestedAction {
     Apply,
     Undo,
@@ -19,7 +19,9 @@ pub(super) struct Confirmation {
 }
 
 impl Bridge {
-    fn observations(&self) -> io::Result<Vec<(Option<ObjectIdentity>, Option<ObjectIdentity>)>> {
+    pub(super) fn observations(
+        &self,
+    ) -> io::Result<Vec<(Option<ObjectIdentity>, Option<ObjectIdentity>)>> {
         self.store.bound()?;
         let capture = |p: &Path| match capture_identity(p) {
             Ok(i) => Ok(Some(i)),
@@ -37,65 +39,86 @@ impl Bridge {
         Ok(values)
     }
 
-    /// Explicit caller confirmation, NEVER called by reopen/load/materialize.
-    /// selected_id and digest must come from the independently trusted selection,
-    /// not be copied automatically from the journal being inspected. The fixture
-    /// supervisor plays the user; production UI/authentication is not enabled.
+    /// Retained refusal for old callers: journal fields cannot issue approval.
     pub(super) fn confirm_restart(
         &self,
-        selected_id: &str,
-        digest: [u8; 32],
-        receipt: &Receipt,
-        approved_paths: &BTreeSet<String>,
+        _id: &str,
+        _digest: [u8; 32],
+        _receipt: &Receipt,
+        _paths: &BTreeSet<String>,
+        _action: RequestedAction,
+    ) -> io::Result<()> {
+        self.confirmation.borrow_mut().take();
+        Err(fail(
+            "journal-derived confirmation disabled; distinct trusted issuer required",
+        ))
+    }
+    pub(super) fn accept_approval(
+        &self,
+        grant: &approval::Approval,
         action: RequestedAction,
     ) -> io::Result<()> {
-        // A failed replacement confirmation revokes the earlier one too.
+        self.accept_approval_with(grant, action, &mut Real, || Ok(()))
+    }
+    pub(super) fn accept_approval_with(
+        &self,
+        grant: &approval::Approval,
+        action: RequestedAction,
+        io: &mut impl Io,
+        after_consumption: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.confirmation.borrow_mut().take();
-        self.verify(receipt)?;
-        if selected_id != self.base.transaction_id() || digest != self.base.binding() {
-            return Err(fail(
-                "selected transaction or immutable authority digest differs",
-            ));
+        if self.store.process != std::process::id() {
+            return Err(fail("inherited issuer handoff refused"));
         }
-        let operations: Vec<ExactResumeOperation> = self
-            .base
-            .transaction
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, e)| ExactResumeOperation {
-                index,
-                source_path: e.source_path.clone(),
-                destination_path: e.destination_path.clone(),
-                operation: e.operation.clone(),
-                identity: e.identity.clone(),
-                original_basename: e.original_basename.clone(),
-                proposed_basename: e.proposed_basename.clone(),
-            })
-            .collect();
-        let expected: BTreeSet<String> = operations
-            .iter()
-            .map(|e| e.source_path.to_string_lossy().into_owned())
-            .collect();
-        if expected.len() != operations.len() || &expected != approved_paths {
-            return Err(fail(
-                "exact approved operation set differs; renewed review required",
-            ));
+        let trusted = self
+            .issuer
+            .borrow()
+            .clone()
+            .ok_or_else(|| fail("no independently configured issuer"))?;
+        grant.context.require_issuer(&trusted)?;
+        let observed = self.observations();
+        let bytes = observed
+            .as_ref()
+            .ok()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(fail)?
+            .unwrap_or_default();
+        grant.consume(&trusted, action, &bytes)?; // fsync record AND directory before any repair/mutation
+        let observations = observed?;
+        self.store.bound()?;
+        let _lease = crate::dat::rename_apply::journal_store::lease(
+            &self.store.ticket.root,
+            self.base.transaction_id(),
+        )
+        .map_err(fail)?;
+        after_consumption()?;
+        grant.context.check(&trusted, &self.store, &self.base)?;
+        if observations != self.observations()? {
+            return Err(fail("filesystem changed while consuming approval"));
+        }
+        self.repair_pending(io)?;
+        let receipt = self.load()?;
+        if observations != self.observations()? {
+            return Err(fail("filesystem changed during checkpoint repair"));
         }
         if action == RequestedAction::Apply
             && (!receipt.prefix.is_empty()
                 || receipt.transaction.state != TransactionState::Planned)
         {
-            return Err(fail(
-                "restart cannot resume Apply; only a fresh approved transaction is eligible",
-            ));
+            return Err(fail("spent transaction cannot resume Apply"));
         }
-        let observations = self.observations()?;
-        self.verify(receipt)?;
+        for e in &receipt.transaction.entries {
+            if e.state == EntryState::RolledBack && capture_identity(&e.source_path)? != e.identity
+            {
+                return Err(fail("completed rollback no longer matches original object"));
+            }
+        }
         *self.confirmation.borrow_mut() = Some(Confirmation {
             process: std::process::id(),
             action,
-            receipt: receipt.clone(),
+            receipt,
             observations,
         });
         Ok(())
@@ -105,16 +128,19 @@ impl Bridge {
         &self,
         receipt: &Receipt,
         action: RequestedAction,
-    ) -> io::Result<()> {
+    ) -> io::Result<crate::dat::rename_apply::journal_store::OperationLease> {
+        let approval = self.confirmation.borrow_mut().take();
         self.store.bound()?;
+        let lease = crate::dat::rename_apply::journal_store::lease(
+            &self.store.ticket.root,
+            self.base.transaction_id(),
+        )
+        .map_err(fail)?;
         if !self.restarted {
-            return Ok(());
+            return Ok(lease);
         }
-        let approval = self
-            .confirmation
-            .borrow_mut()
-            .take()
-            .ok_or_else(|| fail("restart requires explicit transaction-bound confirmation"))?;
+        let approval = approval
+            .ok_or_else(|| fail("restart requires a newly issued, durably consumed grant"))?;
         if approval.process != std::process::id()
             || approval.action != action
             || approval.receipt.transaction != receipt.transaction
@@ -122,10 +148,11 @@ impl Bridge {
             || approval.observations != self.observations()?
         {
             return Err(fail(
-                "restart confirmation is stale or belongs to another action/process; review again",
+                "consumed execution handoff is stale or foreign; issuer must review again",
             ));
         }
-        self.verify(receipt)
+        self.verify(receipt)?;
+        Ok(lease)
     }
 }
 

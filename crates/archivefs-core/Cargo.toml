@@ -177,6 +177,8 @@ chd-optical-specialist = ["dep:opticaldiscs", "opticaldiscs/chd"]
 test-support = []
 
 [dev-dependencies]
+# Synthetic recovery issuer only; production remains disabled.
+ring = "0.17.14"
 # Integration tests link the library without `cfg(test)`; this self-dependency
 # turns on the test-support feature for them (and only for test builds).
 archivefs-core = { path = ".", features = ["test-support"] }

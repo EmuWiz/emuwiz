@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 #[path = "integration_recovery.rs"]
 mod recovery;
 use recovery::PublicationFault;
+mod approval;
 mod restart;
 use restart::{Confirmation, RequestedAction};
 use std::rc::Rc;
@@ -34,6 +35,7 @@ struct Receipt {
 }
 struct Bridge {
     restarted: bool,
+    issuer: RefCell<Option<approval::Verifier>>,
     confirmation: RefCell<Option<Confirmation>>,
     base: Authority,
     store: Store,
@@ -53,6 +55,7 @@ impl Bridge {
         store.publish_base(&base, &mut Real)?;
         Ok(Rc::new(Self {
             restarted: false,
+            issuer: RefCell::new(None),
             confirmation: RefCell::new(None),
             base,
             store,
@@ -63,20 +66,26 @@ impl Bridge {
             publication_fault: RefCell::new(None),
         }))
     }
-    fn reopen(ticket: &Ticket, base: Authority, prefix: Vec<u8>) -> io::Result<Rc<Self>> {
-        Self::reopen_with(ticket, base, prefix, &mut Real)
+    fn reopen(_ticket: &Ticket, _base: Authority, _prefix: Vec<u8>) -> io::Result<Rc<Self>> {
+        Err(fail(
+            "caller prefixes, empty or otherwise, are not trusted recovery context",
+        ))
     }
-    fn reopen_with(
-        ticket: &Ticket,
+    fn reopen_trusted(
+        trusted: &approval::Verifier,
+        context: &approval::Context,
         base: Authority,
-        prefix: Vec<u8>,
-        io: &mut impl Io,
     ) -> io::Result<Rc<Self>> {
+        let ticket = context.ticket(trusted)?;
         Self::supported(&base)?;
         Self::confined(&ticket.root, &base)?;
-        let store = Store::reopen(ticket, &base, CAP)?;
-        let b = Rc::new(Self {
+        let store = Store::reopen(&ticket, &base, CAP)?;
+        context.check(trusted, &store, &base)?;
+        let prefix = store.scan(&base)?.stream;
+        context.check(trusted, &store, &base)?;
+        Ok(Rc::new(Self {
             restarted: true,
+            issuer: RefCell::new(Some(trusted.clone())),
             confirmation: RefCell::new(None),
             base,
             store,
@@ -85,10 +94,7 @@ impl Bridge {
             checkpoint_count: Cell::new(0),
             checkpoint_fault: RefCell::new(None),
             publication_fault: RefCell::new(None),
-        });
-        b.repair_pending(io)?;
-        b.snapshot()?;
-        Ok(b)
+        }))
     }
     fn supported(base: &Authority) -> io::Result<()> {
         let tx = &base.transaction;
@@ -238,11 +244,11 @@ impl Bridge {
         })
     }
     fn apply(self: &Rc<Self>, receipt: &Receipt) -> io::Result<executor::ApplyOutcome> {
+        let _lease = self.consume_confirmation(receipt, RequestedAction::Apply)?;
         self.verify(receipt)?;
         if receipt.transaction.state != TransactionState::Planned || !receipt.prefix.is_empty() {
             return Err(fail("only fresh explicitly approved Apply is supported"));
         }
-        self.consume_confirmation(receipt, RequestedAction::Apply)?;
         let _installed = self.installed()?;
         let mut tx = receipt.transaction.clone();
         let approved_paths = tx
@@ -269,7 +275,7 @@ impl Bridge {
         receipt: &Receipt,
         cancel: &AtomicBool,
     ) -> io::Result<rollback::RollbackOutcome> {
-        self.consume_confirmation(receipt, RequestedAction::Undo)?;
+        let _lease = self.consume_confirmation(receipt, RequestedAction::Undo)?;
         self.verify(receipt)?; // Must precede the core's already-rolled-back fast path.
         let _installed = self.installed()?;
         let mut tx = receipt.transaction.clone();

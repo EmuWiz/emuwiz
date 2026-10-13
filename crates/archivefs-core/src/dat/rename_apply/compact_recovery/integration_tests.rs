@@ -48,7 +48,9 @@ fn fixture(n: usize) -> Rc<Bridge> {
         )]),
     };
     let base = Authority::decode_legacy(&serde_json::to_vec(&tx).unwrap(), usize::MAX).unwrap();
-    Bridge::create(&root, base).unwrap()
+    let b = Bridge::create(&root, base).unwrap();
+    issuer_fixture::register(&b, serde_json::to_vec(&tx).unwrap());
+    b
 }
 fn identity_and_states(a: &RenameTransaction, b: &RenameTransaction) {
     assert_eq!(a.transaction_id, b.transaction_id);
@@ -91,16 +93,14 @@ fn save_supervisor(b: &Bridge) {
 fn from_supervisor(root: &Path) -> io::Result<Rc<Bridge>> {
     let bytes = fs::read(root.join("supervisor-base"))?;
     let base = Authority::decode_legacy(&bytes, usize::MAX).map_err(protocol)?;
-    let ticket =
-        serde_json::from_slice(&fs::read(root.join("supervisor-ticket"))?).map_err(fail)?;
-    let b = Bridge::reopen(&ticket, base, fs::read(root.join("supervisor-anchor"))?)?;
+    let b = issuer_fixture::open(root, base)?;
     // This test helper simulates an explicit user decision, not journal loading.
     confirm_fixture(&b, RequestedAction::Undo)?;
     Ok(b)
 }
 fn child(root: &Path, mode: &str) -> std::process::Output {
     Command::new(std::env::current_exe().unwrap()).args(["--exact", "dat::rename_apply::compact_recovery::storage::integration::tests::fresh_process_driver", "--nocapture"])
-        .env("EMUWIZ_V2_E2E_ROOT",root).env("EMUWIZ_V2_E2E_MODE",mode).output().unwrap()
+        .env("EMUWIZ_SYNTHETIC_ISSUER_CONFIG",issuer_fixture::config_path(root).unwrap()).env("EMUWIZ_V2_E2E_ROOT",root).env("EMUWIZ_V2_E2E_MODE",mode).output().unwrap()
 }
 #[test]
 fn fresh_process_driver() {
@@ -389,7 +389,7 @@ fn restart_without_confirmation_cannot_undo() {
     let bytes = b.base.original_bytes().to_vec();
     let prefix = b.prefix.borrow().clone();
     drop(b);
-    let b = Bridge::reopen(
+    let b = trusted_fixture_restart(
         &ticket,
         Authority::decode_legacy(&bytes, usize::MAX).unwrap(),
         prefix,
@@ -415,21 +415,35 @@ fn restart_without_confirmation_cannot_undo() {
 // Explicit synthetic UI confirmation. Real callers must obtain the selected
 // id/digest and approval set independently; fixture files are not authentication.
 fn confirm_fixture(b: &Bridge, action: RequestedAction) -> io::Result<()> {
-    let receipt = b.load()?;
-    let paths = b
-        .base
-        .transaction
-        .entries
-        .iter()
-        .map(|e| e.source_path.to_string_lossy().into_owned())
-        .collect();
-    b.confirm_restart(
-        b.base.transaction_id(),
-        b.base.binding(),
-        &receipt,
-        &paths,
-        action,
-    )
+    let grant = issuer_fixture::grant(b, action)?;
+    b.accept_approval(&grant, action)
 }
+fn trusted_fixture_restart(
+    ticket: &Ticket,
+    base: Authority,
+    _old_prefix: Vec<u8>,
+) -> io::Result<Rc<Bridge>> {
+    issuer_fixture::open(&ticket.root, base)
+}
+#[path = "durable_tests.rs"]
+mod durable;
+#[path = "issuer_fixture.rs"]
+mod issuer_fixture;
 #[path = "restart_tests.rs"]
 mod restart_tests;
+
+#[test]
+fn empty_caller_prefix_is_not_a_trusted_restart_context() {
+    let b = fixture(1);
+    let ticket = b.store.ticket.clone();
+    let bytes = b.base.original_bytes().to_vec();
+    drop(b);
+    assert!(
+        Bridge::reopen(
+            &ticket,
+            Authority::decode_legacy(&bytes, usize::MAX).unwrap(),
+            Vec::new()
+        )
+        .is_err()
+    );
+}

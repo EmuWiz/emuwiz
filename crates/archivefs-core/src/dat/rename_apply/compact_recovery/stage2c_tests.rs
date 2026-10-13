@@ -29,7 +29,7 @@ fn interrupted_intent_restarts_and_undoes_without_growth() {
 fn run(root: &Path, mode: &str) -> std::process::Output {
     Command::new(std::env::current_exe().unwrap()).args(["--exact",
         "dat::rename_apply::compact_recovery::storage::integration::tests::stage2c::checkpoint_child", "--nocapture"])
-        .env("EMUWIZ_V2_STAGE2C_ROOT",root).env("EMUWIZ_V2_STAGE2C_MODE",mode).output().unwrap()
+        .env("EMUWIZ_SYNTHETIC_ISSUER_CONFIG",issuer_fixture::config_path(root).unwrap()).env("EMUWIZ_V2_STAGE2C_ROOT",root).env("EMUWIZ_V2_STAGE2C_MODE",mode).output().unwrap()
 }
 #[test]
 fn checkpoint_child() {
@@ -65,6 +65,9 @@ fn checkpoint_child() {
         // Recovered evidence cannot turn a spent transaction into fresh Apply.
         if !receipt.prefix.is_empty() {
             assert!(b.apply(&receipt).is_err());
+            // Failed execution attempts spend the handoff too. Explicitly renew
+            // the fixture controller's Undo decision after the negative probe.
+            confirm_fixture(&b, RequestedAction::Undo).unwrap();
         }
         let outcome = b.undo(&receipt, &AtomicBool::new(false)).unwrap();
         assert_eq!(outcome.result, RollbackResult::FullyRolledBack);
@@ -230,15 +233,23 @@ fn repair_retries_are_bounded_and_conflicts_preserved() {
     );
     save_supervisor(&b);
     let root = b.store.ticket.root.clone();
-    let ticket = b.store.ticket.clone();
     let raw = b.base.original_bytes().to_vec();
-    let prefix = b.prefix.borrow().clone();
     let before = fs::read(root.join(NAMESPACE).join(LEAF)).unwrap();
     let blocks = b.store.allocation().unwrap();
     drop(b);
     for _ in 0..10 {
         let base = Authority::decode_legacy(&raw, usize::MAX).unwrap();
-        assert!(Bridge::reopen_with(&ticket, base, prefix.clone(), &mut Interrupted(0)).is_err());
+        let b = issuer_fixture::open(&root, base).unwrap();
+        let grant = issuer_fixture::grant(&b, RequestedAction::Undo).unwrap();
+        assert!(
+            b.accept_approval_with(
+                &grant,
+                RequestedAction::Undo,
+                &mut Interrupted(0),
+                || Ok(())
+            )
+            .is_err()
+        );
         assert_eq!(before, fs::read(root.join(NAMESPACE).join(LEAF)).unwrap());
     }
     recover_and_verify(&root, blocks, "repeated-repair-enospc");
@@ -304,7 +315,7 @@ fn restart_cannot_expand_operation_or_approval_authority() {
     foreign.transaction_id = "foreign".into();
     let base =
         Authority::decode_legacy(&serde_json::to_vec(&foreign).unwrap(), usize::MAX).unwrap();
-    assert!(Bridge::reopen(&ticket, base, Vec::new()).is_err());
+    assert!(issuer_fixture::open(&ticket.root, base).is_err());
     let b = from_supervisor(&root).unwrap();
     let destination = &receipt.transaction.entries[0].destination_path;
     fs::write(destination, b"changed after restart").unwrap();

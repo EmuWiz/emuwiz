@@ -9,7 +9,7 @@ fn reopened(n: usize) -> Rc<Bridge> {
     let bytes = b.base.original_bytes().to_vec();
     let prefix = b.prefix.borrow().clone();
     drop(b);
-    Bridge::reopen(
+    trusted_fixture_restart(
         &ticket,
         Authority::decode_legacy(&bytes, usize::MAX).unwrap(),
         prefix,
@@ -218,7 +218,7 @@ fn fresh_apply_after_restart_requires_its_own_confirmation() {
     let ticket = b.store.ticket.clone();
     let bytes = b.base.original_bytes().to_vec();
     drop(b);
-    let b = Bridge::reopen(
+    let b = trusted_fixture_restart(
         &ticket,
         Authority::decode_legacy(&bytes, usize::MAX).unwrap(),
         Vec::new(),
