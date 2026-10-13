@@ -40,6 +40,9 @@ fn checkpoint_child() {
     let mode = std::env::var("EMUWIZ_V2_STAGE2C_MODE").unwrap();
     let b = from_supervisor(&root).unwrap();
     let args: Vec<_> = mode.split(':').collect();
+    if args[0] == "apply" || args[0] == "failed-apply" {
+        confirm_fixture(&b, RequestedAction::Apply).unwrap();
+    }
     if args[0] == "refuse" {
         let result = b.undo(&b.load().unwrap(), &AtomicBool::new(false)).unwrap();
         assert_ne!(result.result, RollbackResult::FullyRolledBack);
@@ -305,6 +308,9 @@ fn restart_cannot_expand_operation_or_approval_authority() {
     let b = from_supervisor(&root).unwrap();
     let destination = &receipt.transaction.entries[0].destination_path;
     fs::write(destination, b"changed after restart").unwrap();
+    // Explicitly review the changed observation; the core must still refuse
+    // to restore foreign bytes. Separate tests assert stale approval refusal.
+    confirm_fixture(&b, RequestedAction::Undo).unwrap();
     let outcome = b.undo(&b.load().unwrap(), &AtomicBool::new(false)).unwrap();
     assert_ne!(outcome.result, RollbackResult::FullyRolledBack);
     assert_eq!(fs::read(destination).unwrap(), b"changed after restart");

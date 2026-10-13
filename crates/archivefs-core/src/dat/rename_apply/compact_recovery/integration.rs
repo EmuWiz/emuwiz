@@ -8,6 +8,8 @@ use std::cell::{Cell, RefCell};
 #[path = "integration_recovery.rs"]
 mod recovery;
 use recovery::PublicationFault;
+mod restart;
+use restart::{Confirmation, RequestedAction};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
@@ -31,6 +33,8 @@ struct Receipt {
     prefix: Vec<u8>,
 }
 struct Bridge {
+    restarted: bool,
+    confirmation: RefCell<Option<Confirmation>>,
     base: Authority,
     store: Store,
     // In this experiment the supervisor retains this anchor independently.
@@ -48,6 +52,8 @@ impl Bridge {
         let store = Store::reserve(root, &base, CAP, &mut Real)?;
         store.publish_base(&base, &mut Real)?;
         Ok(Rc::new(Self {
+            restarted: false,
+            confirmation: RefCell::new(None),
             base,
             store,
             prefix: RefCell::new(Vec::new()),
@@ -70,6 +76,8 @@ impl Bridge {
         Self::confined(&ticket.root, &base)?;
         let store = Store::reopen(ticket, &base, CAP)?;
         let b = Rc::new(Self {
+            restarted: true,
+            confirmation: RefCell::new(None),
             base,
             store,
             prefix: RefCell::new(prefix),
@@ -234,6 +242,7 @@ impl Bridge {
         if receipt.transaction.state != TransactionState::Planned || !receipt.prefix.is_empty() {
             return Err(fail("only fresh explicitly approved Apply is supported"));
         }
+        self.consume_confirmation(receipt, RequestedAction::Apply)?;
         let _installed = self.installed()?;
         let mut tx = receipt.transaction.clone();
         let approved_paths = tx
@@ -260,6 +269,7 @@ impl Bridge {
         receipt: &Receipt,
         cancel: &AtomicBool,
     ) -> io::Result<rollback::RollbackOutcome> {
+        self.consume_confirmation(receipt, RequestedAction::Undo)?;
         self.verify(receipt)?; // Must precede the core's already-rolled-back fast path.
         let _installed = self.installed()?;
         let mut tx = receipt.transaction.clone();

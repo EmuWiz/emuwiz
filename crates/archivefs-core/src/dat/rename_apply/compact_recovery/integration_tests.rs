@@ -93,7 +93,10 @@ fn from_supervisor(root: &Path) -> io::Result<Rc<Bridge>> {
     let base = Authority::decode_legacy(&bytes, usize::MAX).map_err(protocol)?;
     let ticket =
         serde_json::from_slice(&fs::read(root.join("supervisor-ticket"))?).map_err(fail)?;
-    Bridge::reopen(&ticket, base, fs::read(root.join("supervisor-anchor"))?)
+    let b = Bridge::reopen(&ticket, base, fs::read(root.join("supervisor-anchor"))?)?;
+    // This test helper simulates an explicit user decision, not journal loading.
+    confirm_fixture(&b, RequestedAction::Undo)?;
+    Ok(b)
 }
 fn child(root: &Path, mode: &str) -> std::process::Output {
     Command::new(std::env::current_exe().unwrap()).args(["--exact", "dat::rename_apply::compact_recovery::storage::integration::tests::fresh_process_driver", "--nocapture"])
@@ -123,6 +126,7 @@ fn fresh_process_driver() {
     *b.fault.borrow_mut() = fault;
     let receipt = b.load().unwrap();
     if mode.starts_with("apply") {
+        confirm_fixture(&b, RequestedAction::Apply).unwrap();
         b.apply(&receipt).unwrap();
     } else {
         let result = b.undo(&receipt, &AtomicBool::new(false)).unwrap();
@@ -376,3 +380,56 @@ fn outside_fixture_and_corrupt_record_cannot_reach_mutation() {
 
 #[path = "stage2c_tests.rs"]
 mod stage2c;
+
+#[test]
+fn restart_without_confirmation_cannot_undo() {
+    let b = fixture(1);
+    b.apply(&b.load().unwrap()).unwrap();
+    let ticket = b.store.ticket.clone();
+    let bytes = b.base.original_bytes().to_vec();
+    let prefix = b.prefix.borrow().clone();
+    drop(b);
+    let b = Bridge::reopen(
+        &ticket,
+        Authority::decode_legacy(&bytes, usize::MAX).unwrap(),
+        prefix,
+    )
+    .unwrap();
+    let receipt = b.load().unwrap();
+    let journal = fs::read(ticket.root.join(NAMESPACE).join(LEAF)).unwrap();
+    assert!(
+        b.undo(&receipt, &AtomicBool::new(false)).is_err(),
+        "restart requires renewed confirmation"
+    );
+    assert_eq!(
+        fs::read(ticket.root.join(NAMESPACE).join(LEAF)).unwrap(),
+        journal
+    );
+    assert!(!receipt.transaction.entries[0].source_path.exists());
+    assert_eq!(
+        fs::read(&receipt.transaction.entries[0].destination_path).unwrap(),
+        b"synthetic original bytes 0"
+    );
+}
+
+// Explicit synthetic UI confirmation. Real callers must obtain the selected
+// id/digest and approval set independently; fixture files are not authentication.
+fn confirm_fixture(b: &Bridge, action: RequestedAction) -> io::Result<()> {
+    let receipt = b.load()?;
+    let paths = b
+        .base
+        .transaction
+        .entries
+        .iter()
+        .map(|e| e.source_path.to_string_lossy().into_owned())
+        .collect();
+    b.confirm_restart(
+        b.base.transaction_id(),
+        b.base.binding(),
+        &receipt,
+        &paths,
+        action,
+    )
+}
+#[path = "restart_tests.rs"]
+mod restart_tests;
