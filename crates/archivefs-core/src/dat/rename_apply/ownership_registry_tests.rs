@@ -49,8 +49,48 @@ fn child(root: &Path, role: &str) -> std::process::Child {
 
 #[test]
 fn non_administrator_cannot_issue_ownership() {
-    if unsafe { libc::geteuid() } != 0 {
-        assert!(Approval::provision("a".repeat(32), "untrusted".into(), vec![]).is_err());
+    // A VALID synthetic approval context, so a refusal can only be the authority
+    // check and not rejection of an empty or malformed approval.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::write(&source, b"synthetic approved bytes").unwrap();
+    let moved = ApprovedMove::observe(&source, &dir.path().join("destination")).unwrap();
+    let valid = Approval {
+        version: 1,
+        registration: "a".repeat(32),
+        original_transaction: "original transaction".into(),
+        moves: vec![moved.clone()],
+    };
+    valid
+        .validate()
+        .expect("the synthetic context must itself be valid");
+    if administrator().is_err() {
+        let error = Approval::provision("a".repeat(32), "original transaction".into(), vec![moved])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("trusted ownership requires"),
+            "refused for the wrong reason: {error}"
+        );
+    }
+}
+
+#[test]
+fn only_the_initial_user_namespace_map_is_host_authority() {
+    assert!(initial_user_namespace("         0          0 4294967295\n"));
+    assert!(initial_user_namespace("0 0 4294967295"));
+    // `unshare -Ur` for uid 1000, a delegated range, partial range and malformed maps.
+    for map in [
+        "         0       1000          1\n",
+        "         0     100000      65536\n",
+        "         0          0          1\n",
+        "         0          0 4294967295\n         0       1000          1\n",
+        "         0          0 4294967295 extra\n",
+        "         1          0 4294967295\n",
+        "",
+        "\n",
+        "not a map",
+    ] {
+        assert!(!initial_user_namespace(map), "accepted {map:?}");
     }
 }
 

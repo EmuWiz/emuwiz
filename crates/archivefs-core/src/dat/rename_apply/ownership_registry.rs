@@ -22,13 +22,35 @@ const NAME: &str = "ownership-v1.bin";
 fn refuse(message: &str) -> io::Error {
     io::Error::other(message)
 }
+/// True only for the host's initial user namespace identity map: exactly one
+/// line mapping inside 0 to outside 0 across the full 32-bit range. A
+/// namespaced "root" (for example `unshare -Ur`) maps a real unprivileged uid
+/// to 0 and must never be accepted as host authority.
+fn initial_user_namespace(map: &str) -> bool {
+    let mut lines = map.lines().map(str::trim).filter(|line| !line.is_empty());
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    let mut fields = line.split_whitespace();
+    matches!(
+        (fields.next(), fields.next(), fields.next(), fields.next()),
+        (Some("0"), Some("0"), Some("4294967295"), None)
+    )
+}
 fn administrator() -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(refuse(
             "trusted ownership requires an administrator service",
         ));
     }
-    Ok(())
+    // Effective UID 0 alone is not host authority: refuse unless the identity map
+    // proves the initial user namespace. Unreadable or unusual maps fail closed.
+    match std::fs::read_to_string("/proc/self/uid_map") {
+        Ok(map) if initial_user_namespace(&map) => Ok(()),
+        _ => Err(refuse(
+            "trusted ownership requires the host's initial user namespace",
+        )),
+    }
 }
 fn protected(file: &File, directory: bool) -> io::Result<()> {
     administrator()?;
