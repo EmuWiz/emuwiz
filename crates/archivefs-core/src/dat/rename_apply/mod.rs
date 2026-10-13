@@ -94,3 +94,10 @@ mod integrity_audit_tests;
 
 /// Read-only evidence inspection; never grants recovery authority.
 pub mod compact_recovery;
+
+/// Isolated administrator-owned registration; no runtime or recovery callers.
+#[cfg(all(
+    target_os = "linux",
+    any(test, feature = "experimental-ownership-registry")
+))]
+pub mod ownership_registry;

@@ -159,6 +159,8 @@ affs-read = "0.4.1"
 tempfile = "3"
 
 [features]
+# Disabled foundation only; never wires legacy or V2 mutation.
+experimental-ownership-registry = []
 default = ["dreamcast-cdi"]
 # Pure-Rust Dreamcast DiscJuggler `.cdi` identity support - see
 # `crate::dreamcast_cdi`'s module documentation and the `opticaldiscs`
