@@ -86,6 +86,8 @@ fn rollback_transaction_inner(
     cancel: &AtomicBool,
     trusted: Option<&TrustedRoots>,
 ) -> Result<RollbackOutcome, String> {
+    super::production_boundary::require_legacy(journal_dir, transaction)
+        .map_err(|e| e.to_string())?;
     if transaction.state == TransactionState::RolledBack {
         // A `RolledBack` journal is a finished rollback only when its entries
         // agree. One that still records an applied, in-flight or failed-undo

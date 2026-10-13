@@ -2931,3 +2931,6 @@ fn an_outer_archive_rename_refuses_safely_on_an_existing_destination() {
 
 #[path = "dirsync_tests.rs"]
 mod dirsync_tests;
+
+#[path = "production_boundary_tests.rs"]
+mod production_boundary_tests;

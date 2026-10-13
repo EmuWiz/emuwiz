@@ -246,7 +246,7 @@ pub(super) fn write(path: &Path, contents: &str) -> Result<()> {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Event {
+pub(crate) enum Event {
     BeforeStageCreate,
     Created,
     BeforePermissions,
@@ -259,4 +259,4 @@ enum Event {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

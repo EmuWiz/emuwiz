@@ -46,6 +46,7 @@ pub mod journal;
 pub mod model;
 pub mod noclobber;
 pub mod preflight;
+mod production_boundary;
 pub mod reconcile;
 mod replacement;
 pub mod rollback;

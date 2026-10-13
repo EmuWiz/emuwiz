@@ -85,6 +85,8 @@ pub fn reconcile_recovery(
     transaction: &mut RenameTransaction,
     journal_dir: &Path,
 ) -> Result<Vec<RecoveryIssue>, String> {
+    super::production_boundary::require_legacy(journal_dir, transaction)
+        .map_err(|e| e.to_string())?;
     super::journal::verify_applied_containment(transaction).map_err(|e| e.to_string())?;
     let mut issues = Vec::new();
     let mut changed = false;

@@ -73,6 +73,7 @@ pub fn journal_path(dir: &Path, transaction_id: &str) -> Option<PathBuf> {
 /// file `sync_all`, atomic replacement and best-effort parent-directory sync.
 /// This is not a universal durable-commit or cross-process exclusion guarantee.
 pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), ArchiveFsError> {
+    super::production_boundary::require_legacy(dir, transaction)?;
     let name = journal_file_name(&transaction.transaction_id).ok_or_else(|| {
         ArchiveFsError::Config(format!(
             "transaction id '{}' cannot name a journal file",
@@ -98,6 +99,8 @@ pub fn read_journal(path: &Path) -> Result<RenameTransaction, ArchiveFsError> {
             path.display()
         ))
     })?;
+    super::production_boundary::require_legacy_record(&transaction)?;
+    super::production_boundary::require_legacy_path(path)?;
     verify_applied_containment(&transaction)?;
     Ok(transaction)
 }
@@ -228,6 +231,7 @@ pub fn remove_journal(dir: &Path, transaction_id: &str) -> Result<(), ArchiveFsE
     let Some(path) = journal_path(dir, transaction_id) else {
         return Ok(());
     };
+    super::production_boundary::require_legacy_path(&path)?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),

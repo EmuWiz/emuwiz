@@ -36,7 +36,7 @@ pub(super) fn event(event: Event, path: &Path) -> io::Result<()> {
     })
 }
 
-struct Reset;
+pub(crate) struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
         HOOK.with_borrow_mut(|hook| *hook = None);
@@ -44,7 +44,7 @@ impl Drop for Reset {
     }
 }
 
-fn install_hook(hook: impl FnMut(Event, &Path) -> io::Result<()> + 'static) -> Reset {
+pub(crate) fn install_hook(hook: impl FnMut(Event, &Path) -> io::Result<()> + 'static) -> Reset {
     HOOK.with_borrow_mut(|slot| {
         assert!(slot.is_none());
         *slot = Some(Box::new(hook));

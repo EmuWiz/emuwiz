@@ -259,6 +259,8 @@ pub struct ApplyExecution<'a> {
 
 /// Applies a prebuilt transaction. This is the only place a rename happens.
 pub fn apply_transaction(execution: &mut ApplyExecution<'_>) -> Result<ApplyOutcome, ApplyError> {
+    super::production_boundary::require_legacy(&execution.journal_dir, execution.transaction)
+        .map_err(|e| ApplyError::Journal(e.to_string()))?;
     validate_classifier_version(execution.transaction.classifier_version.as_deref())?;
     if cancelled(execution.cancel) {
         return Err(ApplyError::Cancelled);
