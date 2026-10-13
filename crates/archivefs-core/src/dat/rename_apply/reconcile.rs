@@ -171,7 +171,7 @@ fn reconcile_transaction_level_state(transaction: &mut RenameTransaction) -> boo
 }
 
 /// Classifies one in-flight entry against the live filesystem.
-fn classify_entry(entry: &TransactionEntry, index: usize) -> RecoveryIssue {
+pub(super) fn classify_entry(entry: &TransactionEntry, index: usize) -> RecoveryIssue {
     if matches!(
         entry.operation,
         TransactionOperation::ReplaceExisting { .. }

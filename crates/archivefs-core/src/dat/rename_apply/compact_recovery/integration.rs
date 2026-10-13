@@ -4,7 +4,10 @@
 use super::*;
 use crate::dat::rename_apply::{executor, model::*, preflight::DirectoryPolicy, rollback};
 use crate::safe_read::TrustedRoots;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+#[path = "integration_recovery.rs"]
+mod recovery;
+use recovery::PublicationFault;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
@@ -34,6 +37,9 @@ struct Bridge {
     // A production restart trust root remains an activation prerequisite.
     prefix: RefCell<Vec<u8>>,
     fault: RefCell<Option<(EntryState, usize, bool)>>,
+    checkpoint_count: Cell<usize>,
+    checkpoint_fault: RefCell<Option<(usize, bool)>>,
+    publication_fault: RefCell<Option<(Fact, PublicationFault)>>,
 }
 impl Bridge {
     fn create(root: &Path, base: Authority) -> io::Result<Rc<Self>> {
@@ -46,9 +52,20 @@ impl Bridge {
             store,
             prefix: RefCell::new(Vec::new()),
             fault: RefCell::new(None),
+            checkpoint_count: Cell::new(0),
+            checkpoint_fault: RefCell::new(None),
+            publication_fault: RefCell::new(None),
         }))
     }
     fn reopen(ticket: &Ticket, base: Authority, prefix: Vec<u8>) -> io::Result<Rc<Self>> {
+        Self::reopen_with(ticket, base, prefix, &mut Real)
+    }
+    fn reopen_with(
+        ticket: &Ticket,
+        base: Authority,
+        prefix: Vec<u8>,
+        io: &mut impl Io,
+    ) -> io::Result<Rc<Self>> {
         Self::supported(&base)?;
         Self::confined(&ticket.root, &base)?;
         let store = Store::reopen(ticket, &base, CAP)?;
@@ -57,7 +74,11 @@ impl Bridge {
             store,
             prefix: RefCell::new(prefix),
             fault: RefCell::new(None),
+            checkpoint_count: Cell::new(0),
+            checkpoint_fault: RefCell::new(None),
+            publication_fault: RefCell::new(None),
         });
+        b.repair_pending(io)?;
         b.snapshot()?;
         Ok(b)
     }
@@ -118,13 +139,10 @@ impl Bridge {
         for (i, (e, state)) in tx.entries.iter_mut().zip(obs.entries).enumerate() {
             e.state = match state {
                 ObservedEntry::Pending => EntryState::Planned,
-                ObservedEntry::ApplyUnresolved => {
-                    if s.facts.contains_key(&(i as u64, Fact::ApplyFailure as u8)) {
-                        EntryState::ApplyFailed
-                    } else {
-                        EntryState::Applying
-                    }
-                }
+                // Failure does not prove whether rename occurred. Preserve
+                // the core reconciler's in-flight state until identity checks
+                // establish Applied or Skipped; never bypass reconciliation.
+                ObservedEntry::ApplyUnresolved => EntryState::Applying,
                 ObservedEntry::Applied => EntryState::Applied,
                 ObservedEntry::UndoUnresolved => {
                     if s.facts.contains_key(&(i as u64, Fact::UndoFailure as u8)) {
@@ -141,7 +159,9 @@ impl Bridge {
             if matches!(
                 e.state,
                 EntryState::ApplyFailed | EntryState::RollbackFailed
-            ) {
+            ) || (e.state == EntryState::Applying
+                && s.facts.contains_key(&(i as u64, Fact::ApplyFailure as u8)))
+            {
                 e.failure_reason =
                     Some("recorded operation failure; explicit inspection required".into());
             }
@@ -270,6 +290,7 @@ impl Bridge {
         if fixed != self.base.transaction {
             return Err(fail("immutable operation authority changed"));
         }
+        self.checkpoint_edge(false);
         let fault = *self.fault.borrow();
         let trigger = fault.is_some_and(|(state, index, _)| tx.entries[index].state == state);
         if trigger && !fault.unwrap().2 {
@@ -329,8 +350,9 @@ impl Bridge {
             }
             facts.push((u64::MAX, Fact::RollbackSeal));
         }
-        self.store.publish(&self.base, &facts, &mut Real)?;
+        self.publish_checkpoint(&facts)?;
         self.snapshot()?;
+        self.checkpoint_edge(true);
         if trigger && fault.unwrap().2 {
             unsafe { libc::_exit(73) }
         }

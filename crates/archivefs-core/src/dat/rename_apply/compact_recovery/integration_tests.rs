@@ -373,3 +373,6 @@ fn outside_fixture_and_corrupt_record_cannot_reach_mutation() {
         b"synthetic original bytes 0"
     );
 }
+
+#[path = "stage2c_tests.rs"]
+mod stage2c;
