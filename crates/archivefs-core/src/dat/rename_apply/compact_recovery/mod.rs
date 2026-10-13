@@ -322,3 +322,6 @@ mod tests;
 // Stage 2A is deliberately unavailable to production callers.
 #[cfg(all(test, target_os = "linux"))]
 mod storage;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use storage::integration::checkpoint as synthetic_checkpoint;

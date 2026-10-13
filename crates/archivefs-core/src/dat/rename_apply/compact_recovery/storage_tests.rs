@@ -3,12 +3,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 const CAP: u64 = 64 * 1024 * 1024;
-fn base(n: usize, extra: usize) -> Authority {
+pub(super) fn base(n: usize, extra: usize) -> Authority {
     let entries:Vec<_>=(0..n).map(|i|serde_json::json!({"source_path":format!("/synthetic/{i}/{}","é".repeat(100)),"destination_path":format!("/synthetic/out/{i}"),"original_basename":"old","proposed_basename":"new","identity":{"size_bytes":1,"modified_unix":1,"kind":"regular_file","dev":1,"ino":i},"preflight_passed":true,"preflight_failures":[],"state":"applied","failure_reason":null,"applied_at_unix":null,"rolled_back_at_unix":null})).collect();
     let bytes=serde_json::to_vec(&serde_json::json!({"transaction_id":"synthetic","plan_generation":1,"classifier_version":null,"created_at_unix":1,"source_scan_root":"/synthetic","state":"applied","entries":entries,"created_directories":[],"recovery_resolution":null,"recovery_resolved_at_unix":null,"unknown_metadata":"x".repeat(extra)})).unwrap();
     Authority::decode_legacy(&bytes, 16 * 1024 * 1024).unwrap()
 }
-fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
     tempfile::Builder::new()
         .prefix("emuwiz-v2-storage-")
         .permissions(fs::Permissions::from_mode(0o700))

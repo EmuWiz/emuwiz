@@ -83,6 +83,10 @@ pub fn write_journal(
     dir: &Path,
     transaction: &mut RenameTransaction,
 ) -> Result<(), ArchiveFsError> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(result) = super::compact_recovery::synthetic_checkpoint(dir, transaction) {
+        return result.map_err(|e| ArchiveFsError::Config(e.to_string()));
+    }
     super::journal_store::write(dir, transaction)
 }
 

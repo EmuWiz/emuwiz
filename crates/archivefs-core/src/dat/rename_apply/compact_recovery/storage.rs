@@ -1,5 +1,7 @@
-//! Synthetic-only Linux storage experiment. No ROM or migration API.
+//! Synthetic-only Linux storage experiment. No production or migration API.
 use super::*;
+#[path = "integration.rs"]
+pub(super) mod integration;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
