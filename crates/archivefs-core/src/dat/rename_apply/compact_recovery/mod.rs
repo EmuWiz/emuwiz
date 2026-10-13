@@ -1,5 +1,5 @@
-//! Stage-1 read-only recovery evidence. No filesystem access, lease, writer or
-//! conversion into a mutation-capable receipt is provided by this module.
+//! Read-only recovery evidence in production. A Linux test-only storage
+//! experiment is isolated below; no production writer or mutation receipt exists.
 use super::model::{EntryState, RenameTransaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -318,3 +318,7 @@ pub fn budget(base_bytes: u64, entries: u64, directories: u64, cap: u64) -> Resu
 }
 #[cfg(test)]
 mod tests;
+
+// Stage 2A is deliberately unavailable to production callers.
+#[cfg(all(test, target_os = "linux"))]
+mod storage;
