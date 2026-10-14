@@ -23,7 +23,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::identity::{capture_identity, content_identity_matches, identity_matches};
-use super::journal::write_journal;
 use super::model::{
     EntryState, RenameTransaction, RollbackResult, TransactionOperation, TransactionState,
 };
@@ -157,7 +156,8 @@ fn rollback_transaction_inner(
             .collect::<Vec<_>>()
             .join("; ");
         transaction.state = TransactionState::RollbackFailed;
-        write_journal(journal_dir, transaction).map_err(|error| error.to_string())?;
+        super::journal::write_journal_checkpointed(journal_dir, transaction)
+            .map_err(|error| error.to_string())?;
         return Ok(RollbackOutcome {
             result: RollbackResult::RollbackFailed {
                 failed: vec![(
@@ -174,7 +174,8 @@ fn rollback_transaction_inner(
     }
 
     transaction.state = TransactionState::RollingBack;
-    write_journal(journal_dir, transaction).map_err(|error| error.to_string())?;
+    super::journal::write_journal_checkpointed(journal_dir, transaction)
+        .map_err(|error| error.to_string())?;
 
     let mut rolled_back: Vec<std::path::PathBuf> = Vec::new();
     let mut failed: Vec<(std::path::PathBuf, String)> = Vec::new();
@@ -192,7 +193,8 @@ fn rollback_transaction_inner(
 
         // Durable `RollingBack` checkpoint BEFORE the reverse rename syscall.
         transaction.entries[index].state = EntryState::RollingBack;
-        write_journal(journal_dir, transaction).map_err(|error| error.to_string())?;
+        super::journal::write_journal_checkpointed(journal_dir, transaction)
+            .map_err(|error| error.to_string())?;
 
         // The reverse rename must have durable directory entries before
         // `RolledBack` is recorded. A sync failure leaves the entry in flight
@@ -231,7 +233,8 @@ fn rollback_transaction_inner(
                 break;
             }
         }
-        write_journal(journal_dir, transaction).map_err(|error| error.to_string())?;
+        super::journal::write_journal_checkpointed(journal_dir, transaction)
+            .map_err(|error| error.to_string())?;
     }
 
     // A rollback is complete only when no entry is left Applied or in-flight
@@ -276,7 +279,8 @@ fn rollback_transaction_inner(
     } else {
         TransactionState::RollbackFailed
     };
-    write_journal(journal_dir, transaction).map_err(|error| error.to_string())?;
+    super::journal::write_journal_checkpointed(journal_dir, transaction)
+        .map_err(|error| error.to_string())?;
 
     let result = if fully_rolled_back {
         RollbackResult::FullyRolledBack

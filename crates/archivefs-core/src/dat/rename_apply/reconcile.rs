@@ -21,6 +21,7 @@
 use std::path::Path;
 
 use super::identity::{capture_identity, content_identity_matches, identity_matches};
+#[cfg(test)]
 use super::journal::write_journal;
 use super::model::{
     EntryState, RenameTransaction, TransactionEntry, TransactionOperation, TransactionState,
@@ -209,7 +210,8 @@ pub fn reconcile_recovery(
     changed |= reconcile_transaction_level_state(transaction);
 
     if changed {
-        write_journal(journal_dir, transaction).map_err(|error| error.to_string())?;
+        super::journal::write_journal_checkpointed(journal_dir, transaction)
+            .map_err(|error| error.to_string())?;
         #[cfg(test)]
         AFTER_PUBLICATION.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -239,7 +241,7 @@ pub fn reconcile_recovery(
             // One correction attempt, never a claim of atomic exclusion. If it
             // fails, return an error with unresolved in-memory state. Reload
             // checks redirected Applied paths independently of this write.
-            write_journal(journal_dir, transaction).map_err(|error| format!(
+            super::journal::write_journal_checkpointed(journal_dir, transaction).map_err(|error| format!(
                 "recovery containment lost; unresolved correction could not be persisted; journal may still record historical completion: {error}"
             ))?;
         }

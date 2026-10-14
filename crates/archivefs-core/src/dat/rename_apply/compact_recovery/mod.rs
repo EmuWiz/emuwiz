@@ -332,8 +332,16 @@ pub(super) fn journal_checkpoint(
     dir: &std::path::Path,
     tx: &mut RenameTransaction,
 ) -> Option<std::io::Result<()>> {
-    JOURNAL_HOOK.with(|h| h.borrow_mut().as_mut().and_then(|hook| hook(dir, tx)))
+    let hooked = JOURNAL_HOOK.with(|h| h.borrow_mut().as_mut().map(|hook| hook(dir, tx)));
+    match hooked {
+        Some(result) => result,
+        #[cfg(test)]
+        None if journal_connection::enabled_by_env() => Some(journal_connection::checkpoint(dir, tx)),
+        None => None,
+    }
 }
+#[cfg(test)]
+pub(super) mod journal_connection;
 #[cfg(test)]
 pub(super) struct HookGuard;
 #[cfg(test)]

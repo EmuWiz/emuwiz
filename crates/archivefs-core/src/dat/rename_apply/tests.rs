@@ -3024,3 +3024,107 @@ fn seam_legacy_75_and_100_entries_match_unhooked_behaviour() {
         assert_eq!(foreign, 0, "foreign-directory hook never intercepts");
     }
 }
+
+// EXPERIMENTAL: the same legacy Apply/Undo with the compact connection actually
+// enabled (it owns every checkpoint; the legacy JSON is written once as base).
+#[test]
+fn compact_connection_enabled_legacy_75_and_100_entries() {
+    use super::compact_recovery::{journal_connection as jc, ObservedEntry};
+    use std::os::unix::fs::MetadataExt;
+    for count in [1usize, 75, 100] {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("roms");
+        let journal = dir.path().join("journal");
+        std::fs::create_dir_all(&roms).unwrap();
+        std::fs::create_dir_all(&journal).unwrap();
+        let mut proposals = Vec::new();
+        let mut paths = Vec::new();
+        let mut originals = Vec::new();
+        for i in 0..count {
+            let p = roms.join(format!("s{i:03}.bin"));
+            std::fs::write(&p, format!("LEGACY-{i}")).unwrap();
+            let m = std::fs::metadata(&p).unwrap();
+            originals.push((m.dev(), m.ino()));
+            proposals.push(proposal(
+                p.to_str().unwrap(),
+                &format!("s{i:03}.bin"),
+                &format!("d{i:03}.bin"),
+                ProposalState::Suggested,
+            ));
+            paths.push(p);
+        }
+        let plan = plan(proposals, 1, &roms);
+        let approved: BTreeSet<String> =
+            paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut tx = build_transaction(&plan, &approved, 1).unwrap();
+        tx.unknown.insert(
+            "opaque_preserved".into(),
+            serde_json::Value::String("x".repeat(300_000)),
+        );
+        let txid = tx.transaction_id.clone();
+        let _guard = super::compact_recovery::install_journal_hook(Box::new(|d, tx| {
+            Some(jc::checkpoint(d, tx))
+        }));
+        let cancel = no_cancel();
+        let outcome = apply_exec(
+            tx,
+            approved,
+            TrustedRoots::from_paths([&roms]),
+            &journal,
+            HardConflictMode::AbortAll,
+            &cancel,
+            1,
+        )
+        .unwrap();
+        let mut tx = outcome.transaction;
+        assert_eq!(tx.state, TransactionState::Applied);
+        for i in 0..count {
+            assert!(roms.join(format!("d{i:03}.bin")).exists());
+        }
+        let applied_obs = {
+            let conn = jc::take(&journal, &txid).unwrap();
+            let obs = jc::observe(&conn).unwrap();
+            // Put it back for the Undo leg.
+            let restored = conn;
+            assert!(obs.entries.iter().all(|e| *e == ObservedEntry::Applied));
+            restore(&journal, &txid, restored);
+            obs
+        };
+        assert!(!applied_obs.rollback_recorded);
+        rollback_transaction(&mut tx, &journal, &cancel).unwrap();
+        assert_eq!(tx.state, TransactionState::RolledBack);
+        let conn = jc::take(&journal, &txid).unwrap();
+        let obs = jc::observe(&conn).unwrap();
+        assert!(obs.entries.iter().all(|e| *e == ObservedEntry::Undone));
+        assert!(obs.rollback_recorded);
+        for (i, p) in paths.iter().enumerate() {
+            let m = std::fs::metadata(p).unwrap();
+            assert_eq!((m.dev(), m.ino()), originals[i]);
+            assert_eq!(std::fs::read_to_string(p).unwrap(), format!("LEGACY-{i}"));
+            assert!(!roms.join(format!("d{i:03}.bin")).exists());
+        }
+        // The legacy JSON stays at base: legacy readers see stale state.
+        let file = journal.join(crate::dat::rename_apply::journal::journal_file_name(&txid).unwrap());
+        let legacy = crate::dat::rename_apply::journal::read_journal(&file).unwrap();
+        let base_len = std::fs::metadata(&file).unwrap().len();
+        eprintln!(
+            "COMPACT count={count} checkpoints={} base_bytes={base_len} frame_bytes={} \
+             legacy_equiv_bytes~{} dropped_updates={} legacy_on_disk_state={:?}",
+            conn.checkpoints,
+            conn.frame_bytes,
+            base_len * conn.checkpoints as u64,
+            conn.dropped_updates,
+            legacy.state,
+        );
+        assert_eq!(legacy.unknown["opaque_preserved"].as_str().unwrap().len(), 300_000);
+        assert_ne!(legacy.state, TransactionState::RolledBack, "legacy JSON is not advanced");
+    }
+}
+
+fn restore(
+    dir: &Path,
+    txid: &str,
+    conn: super::compact_recovery::journal_connection::Connection,
+) {
+    super::compact_recovery::journal_connection::put(dir, txid, conn);
+}
