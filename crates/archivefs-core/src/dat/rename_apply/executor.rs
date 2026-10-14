@@ -24,7 +24,7 @@ use crate::dat::rename_plan::{RenamePlan, RenameProposal};
 use crate::safe_read::TrustedRoots;
 
 use super::identity::capture_identity;
-use super::journal::{new_transaction_id, write_journal};
+use super::journal::{new_transaction_id, write_journal_checkpointed as write_journal};
 use super::model::{
     EntryState, RenameTransaction, TransactionEntry, TransactionOperation, TransactionState,
     TransactionSummary,

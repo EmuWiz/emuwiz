@@ -73,6 +73,22 @@ pub fn journal_path(dir: &Path, transaction_id: &str) -> Option<PathBuf> {
 /// file `sync_all`, atomic replacement and best-effort parent-directory sync.
 /// This is not a universal durable-commit or cross-process exclusion guarantee.
 pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), ArchiveFsError> {
+    write_journal_legacy(dir, transaction)
+}
+
+/// Executor entry point. EXPERIMENTAL seam: when no compact hook is installed
+/// (always, in production) this is byte-for-byte the legacy write.
+pub(super) fn write_journal_checkpointed(
+    dir: &Path,
+    transaction: &mut RenameTransaction,
+) -> Result<(), ArchiveFsError> {
+    if let Some(result) = super::compact_recovery::journal_checkpoint(dir, transaction) {
+        return result.map_err(|error| ArchiveFsError::Config(error.to_string()));
+    }
+    write_journal_legacy(dir, transaction)
+}
+
+fn write_journal_legacy(dir: &Path, transaction: &RenameTransaction) -> Result<(), ArchiveFsError> {
     let name = journal_file_name(&transaction.transaction_id).ok_or_else(|| {
         ArchiveFsError::Config(format!(
             "transaction id '{}' cannot name a journal file",

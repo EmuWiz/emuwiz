@@ -319,3 +319,31 @@ pub fn budget(base_bytes: u64, entries: u64, directories: u64, cap: u64) -> Resu
 }
 #[cfg(test)]
 mod tests;
+
+/// EXPERIMENTAL write_journal seam. No production code installs a hook, so the
+/// default is `None` and the legacy journal write is unchanged.
+type JournalHook =
+    Box<dyn FnMut(&std::path::Path, &mut RenameTransaction) -> Option<std::io::Result<()>>>;
+thread_local! {
+    static JOURNAL_HOOK: std::cell::RefCell<Option<JournalHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+pub(super) fn journal_checkpoint(
+    dir: &std::path::Path,
+    tx: &mut RenameTransaction,
+) -> Option<std::io::Result<()>> {
+    JOURNAL_HOOK.with(|h| h.borrow_mut().as_mut().and_then(|hook| hook(dir, tx)))
+}
+#[cfg(test)]
+pub(super) struct HookGuard;
+#[cfg(test)]
+pub(super) fn install_journal_hook(hook: JournalHook) -> HookGuard {
+    JOURNAL_HOOK.with(|h| *h.borrow_mut() = Some(hook));
+    HookGuard
+}
+#[cfg(test)]
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        JOURNAL_HOOK.with(|h| h.borrow_mut().take());
+    }
+}

@@ -2930,3 +2930,97 @@ fn an_outer_archive_rename_refuses_safely_on_an_existing_destination() {
 
 #[path = "dirsync_tests.rs"]
 mod dirsync_tests;
+
+// EXPERIMENTAL: legacy Apply/Undo with the compact write_journal seam enabled.
+// Mode 0 = no hook; 1 = enrolled-style hook that observes and declines;
+// 2 = hook scoped to a different directory (must never intercept).
+fn seam_round_trip(count: usize, mode: u8) -> (usize, Vec<(u64, u64)>) {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&roms).unwrap();
+    std::fs::create_dir_all(&journal).unwrap();
+    let mut originals = Vec::new();
+    let mut proposals = Vec::new();
+    let mut paths = Vec::new();
+    for i in 0..count {
+        let p = roms.join(format!("s{i:03}.bin"));
+        std::fs::write(&p, format!("LEGACY-{i}")).unwrap();
+        let m = std::fs::metadata(&p).unwrap();
+        originals.push((m.dev(), m.ino()));
+        proposals.push(proposal(
+            p.to_str().unwrap(),
+            &format!("s{i:03}.bin"),
+            &format!("d{i:03}.bin"),
+            ProposalState::Suggested,
+        ));
+        paths.push(p);
+    }
+    let plan = plan(proposals, 1, &roms);
+    let approved: BTreeSet<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let mut tx = build_transaction(&plan, &approved, 1).unwrap();
+    tx.unknown.insert(
+        "opaque_preserved".into(),
+        serde_json::Value::String("x".repeat(300_000)),
+    );
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let _guard = match mode {
+        0 => None,
+        _ => {
+            let seen = calls.clone();
+            let scoped = if mode == 2 { Some(PathBuf::from("/nonexistent-enrolled")) } else { None };
+            Some(super::compact_recovery::install_journal_hook(Box::new(
+                move |d, _tx| {
+                    if scoped.as_deref().is_none_or(|s| s == d) {
+                        seen.set(seen.get() + 1);
+                    }
+                    None
+                },
+            )))
+        }
+    };
+    let cancel = no_cancel();
+    let outcome = apply_exec(
+        tx,
+        approved,
+        TrustedRoots::from_paths([&roms]),
+        &journal,
+        HardConflictMode::AbortAll,
+        &cancel,
+        1,
+    )
+    .unwrap();
+    let mut tx = outcome.transaction;
+    assert_eq!(tx.state, TransactionState::Applied);
+    let size = std::fs::read_dir(&journal).unwrap().next().unwrap().unwrap().metadata().unwrap().len();
+    assert!(size > 256 * 1024, "journal is large");
+    rollback_transaction(&mut tx, &journal, &cancel).unwrap();
+    let file = std::fs::read_dir(&journal).unwrap().next().unwrap().unwrap().path();
+    let back = crate::dat::rename_apply::journal::read_journal(&file).unwrap();
+    assert!(back.entries.iter().all(|e| e.state == EntryState::RolledBack));
+    assert_eq!(back.entries.len(), count);
+    assert_eq!(back.unknown["opaque_preserved"].as_str().unwrap().len(), 300_000);
+    for (i, p) in paths.iter().enumerate() {
+        let m = std::fs::metadata(p).unwrap();
+        assert_eq!((m.dev(), m.ino()), originals[i]);
+        assert_eq!(std::fs::read_to_string(p).unwrap(), format!("LEGACY-{i}"));
+        assert!(!roms.join(format!("d{i:03}.bin")).exists());
+    }
+    (calls.get(), originals)
+}
+
+#[test]
+fn seam_legacy_75_and_100_entries_match_unhooked_behaviour() {
+    for count in [1usize, 75, 100] {
+        let (none, _) = seam_round_trip(count, 0);
+        assert_eq!(none, 0);
+        let (observed, _) = seam_round_trip(count, 1);
+        assert!(observed >= 2 * count, "hook really invoked: {observed}");
+        let (foreign, _) = seam_round_trip(count, 2);
+        assert_eq!(foreign, 0, "foreign-directory hook never intercepts");
+    }
+}
