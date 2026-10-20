@@ -293,7 +293,7 @@ fn expand_directory(value: &str, home: Option<&Path>) -> Result<PathBuf, &'stati
 /// followed only if it resolves (no loop, not broken) to a regular file inside
 /// `home` that the user owns and others cannot write, and the opened file is
 /// verified to be the one inspected. `Ok(None)` means there is no file.
-fn read_configuration(
+pub(super) fn read_configuration(
     path: &Path,
     home: Option<&Path>,
 ) -> Result<Option<(String, ConfigBinding)>, String> {

@@ -861,3 +861,167 @@ fn a_successful_handoff_says_only_that_cheats_were_prepared_not_that_they_work()
     wait_finished(&mut launched);
     assert!(!workspace(&id).exists());
 }
+
+// ---------------------------------------------------------------------
+// retroarch.cfg: one trusted-file resolution for discovery and the profile
+// ---------------------------------------------------------------------
+//
+// The canonical environment discovery does not follow a linked retroarch.cfg
+// at all, so a linked file never reaches the profile builder through a full
+// launch today; the builder's reader is therefore tested directly, and the
+// refusals that are reachable through a launch are tested end to end.
+
+/// Moves the world's real settings to `target` and leaves a link in their place.
+fn link_settings_to(world: &World, target: &std::path::Path) {
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::rename(world.real_config(), target).unwrap();
+    std::os::unix::fs::symlink(target, world.real_config()).unwrap();
+}
+
+fn read_seed(world: &World) -> Result<SeedConfig, String> {
+    read_seed_config(&world.real_config(), Some(&world.root))
+}
+
+fn assert_nothing_started(world: &World, id: &str) {
+    assert!(
+        !world.root.join("record/args.txt").exists(),
+        "RetroArch must not have been started"
+    );
+    assert!(!workspace(id).exists(), "no workspace may be left behind");
+}
+
+#[test]
+fn a_trusted_settings_link_keeps_the_users_settings_in_the_cheat_profile() {
+    let world = World::new("link-trusted", true);
+    let target = world.root.join("dotfiles/retroarch/retroarch.cfg");
+    let mut text = fs::read_to_string(world.real_config()).unwrap();
+    text.push_str("audio_driver = \"pipewire\"\nvideo_fullscreen = \"true\"\ninput_joypad_driver = \"udev\"\n");
+    fs::write(world.real_config(), &text).unwrap();
+    link_settings_to(&world, &target);
+    let seed = read_seed(&world).unwrap();
+    assert!(seed.binding.as_ref().unwrap().was_link);
+    let (cfg, kept) =
+        compose_base_config(seed.text.as_deref(), "config_save_on_exit = \"false\"\n");
+    for expected in [
+        "video_driver = \"vulkan\"",
+        "input_player1_a = \"x\"",
+        "audio_driver = \"pipewire\"",
+        "video_fullscreen = \"true\"",
+        "input_joypad_driver = \"udev\"",
+        "config_save_on_exit = \"false\"",
+    ] {
+        assert!(cfg.contains(expected), "{expected} was dropped:\n{cfg}");
+    }
+    assert!(!cfg.contains("config_save_on_exit = \"true\""));
+    assert!(kept > 0);
+    // Identical to what the same settings give as a regular file.
+    fs::remove_file(world.real_config()).unwrap();
+    fs::write(world.real_config(), &text).unwrap();
+    let regular = read_seed(&world).unwrap();
+    assert!(!regular.binding.unwrap().was_link);
+    assert_eq!(regular.text, seed.text);
+}
+
+#[test]
+fn broken_escaping_looping_and_non_file_settings_links_are_refused_with_a_reason() {
+    let world = World::new("link-bad", true);
+    let outside = tempfile::tempdir().unwrap();
+    let escaped = outside.path().join("retroarch.cfg");
+    fs::write(&escaped, "video_driver = \"gl\"\n").unwrap();
+    fs::create_dir_all(world.root.join("dotfiles/dir")).unwrap();
+    let a = world.root.join("dotfiles/a.cfg");
+    let b = world.root.join("dotfiles/b.cfg");
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    let cases: [(PathBuf, &str); 4] = [
+        (world.root.join("dotfiles/gone.cfg"), "broken"),
+        (escaped, "leaves your home folder"),
+        (world.root.join("dotfiles/dir"), "regular file"),
+        (a, "loops"),
+    ];
+    for (target, expect) in cases {
+        fs::remove_file(world.real_config()).unwrap();
+        std::os::unix::fs::symlink(&target, world.real_config()).unwrap();
+        let why = read_seed(&world).unwrap_err();
+        assert!(
+            why.contains(expect) && why.contains("retroarch.cfg"),
+            "{expect}: {why}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_oversized_or_non_text_settings_file_is_refused_not_defaulted() {
+    let world = World::new("cfg-unreadable", true);
+    let id = unique("cfg-unreadable");
+    let original = fs::read(world.real_config()).unwrap();
+
+    fs::set_permissions(world.real_config(), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(world.real_config()).is_err() {
+        assert!(read_seed(&world).is_err());
+        assert!(matches!(
+            launch(&world, &selection(), &id),
+            Err(RetroArchCheatLaunchError::Facts(_)) | Err(RetroArchCheatLaunchError::Preflight(_))
+        ));
+    }
+    fs::set_permissions(world.real_config(), fs::Permissions::from_mode(0o644)).unwrap();
+
+    for (bytes, expect) in [
+        (vec![b'#'; 300 * 1024], "larger than EmuWiz reads"),
+        (vec![0xff, 0xfe, 0x00, 0x80], "not text"),
+    ] {
+        fs::write(world.real_config(), bytes).unwrap();
+        assert!(read_seed(&world).unwrap_err().contains(expect));
+        // Refused by the canonical preflight or by the seed reader; either way
+        // cheats are refused and RetroArch is never started on default settings.
+        assert!(matches!(
+            launch(&world, &selection(), &id),
+            Err(RetroArchCheatLaunchError::Facts(_)) | Err(RetroArchCheatLaunchError::Preflight(_))
+        ));
+        assert_nothing_started(&world, &id);
+    }
+
+    // The same settings, restored, launch again: nothing was left half-done.
+    fs::write(world.real_config(), original).unwrap();
+    let mut launched = launch(&world, &selection(), &id).unwrap();
+    wait_finished(&mut launched);
+}
+
+#[test]
+fn a_settings_file_that_changes_after_it_was_read_is_noticed_before_launch() {
+    let world = World::new("link-swap", true);
+    let target = world.root.join("dotfiles/retroarch.cfg");
+    link_settings_to(&world, &target);
+    let seed = read_seed(&world).unwrap();
+    let binding = seed.binding.expect("a link is bound");
+    binding.ensure_unchanged().unwrap();
+
+    let original = fs::read(&target).unwrap();
+    fs::write(&target, b"video_driver = \"gl\"\n").unwrap();
+    assert!(binding.ensure_unchanged().unwrap_err().contains("changed"));
+    fs::write(&target, &original).unwrap();
+
+    let other = world.root.join("dotfiles/other.cfg");
+    fs::write(&other, &original).unwrap();
+    fs::remove_file(world.real_config()).unwrap();
+    std::os::unix::fs::symlink(&other, world.real_config()).unwrap();
+    assert!(binding.ensure_unchanged().unwrap_err().contains("changed"));
+
+    let outside = tempfile::tempdir().unwrap();
+    let elsewhere = outside.path().join("retroarch.cfg");
+    fs::write(&elsewhere, &original).unwrap();
+    fs::remove_file(world.real_config()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, world.real_config()).unwrap();
+    assert!(binding.ensure_unchanged().is_err());
+}
+
+#[test]
+fn a_regular_settings_file_and_a_missing_one_behave_as_before() {
+    let world = World::new("cfg-regular", true);
+    let seed = read_seed(&world).unwrap();
+    assert!(seed.text.unwrap().contains("input_player1_a = \"x\""));
+    assert!(!seed.binding.unwrap().was_link);
+    fs::remove_file(world.real_config()).unwrap();
+    let none = read_seed(&world).unwrap();
+    assert!(none.text.is_none() && none.binding.is_none());
+}

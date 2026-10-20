@@ -58,6 +58,7 @@ use super::retroarch_launch_visibility::{
     FlatpakHost, RetroArchLaunchResources, RetroArchRootError, ensure_retroarch_resources_visible,
     select_retroarch_approved_root,
 };
+use super::retroarch_overrides::{ConfigBinding, read_configuration};
 use super::retroarch_resource_projection::approved_retroarch_data_launch_root;
 use crate::emulator_environment::retroarch::{
     DiscoveryEnvironment, DiscoveryError, PathPurpose, discover_retroarch_environment,
@@ -66,9 +67,6 @@ use crate::emulator_environment::{EncodedPath, ReadOnlyHostFilesystem};
 
 /// The adapter id the planner and the runtime use for RetroArch.
 pub const RETROARCH_ADAPTER_ID: &str = "retroarch";
-
-/// Largest real `retroarch.cfg` that will be seeded.
-const MAX_SEED_CONFIG_BYTES: u64 = 256 * 1024;
 
 impl RuntimeProcess for LaunchedRetroArchProcess {
     fn pid(&self) -> u32 {
@@ -94,77 +92,33 @@ impl RuntimeProcess for LaunchedRetroArchProcess {
 // Seeding the scratch config from the real one (read-only)
 // ---------------------------------------------------------------------
 
-/// What happened when the real settings were read for seeding.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SeedOutcome {
-    Seeded {
-        lines: usize,
-    },
-    /// No real config exists yet; RetroArch's own defaults apply.
-    NoRealConfig,
-    /// A real config exists but was not used; settings are not inherited.
-    Unusable {
-        why: String,
-    },
+/// The user's real settings, read for seeding the scratch profile.
+///
+/// This is the same trusted-file resolution the override discovery uses
+/// ([`read_configuration`]): a regular file is read as is, and a link is
+/// followed only to a regular file the user owns inside their home folder. The
+/// binding records the opened file's identity so it is re-checked before launch.
+#[derive(Debug)]
+pub struct SeedConfig {
+    /// `None` when RetroArch has no settings file yet (its defaults apply).
+    pub text: Option<String>,
+    pub binding: Option<ConfigBinding>,
 }
 
-/// Reads the real config for seeding. The file is only read: a symlink, a
-/// non-regular file, an oversized file or invalid UTF-8 is refused rather than
-/// followed or truncated.
-#[must_use]
-pub fn read_seed_config(real_config: &Path) -> (Option<String>, SeedOutcome) {
-    let metadata = match fs::symlink_metadata(real_config) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (None, SeedOutcome::NoRealConfig);
-        }
-        Err(e) => {
-            return (
-                None,
-                SeedOutcome::Unusable {
-                    why: format!("cannot inspect real config: {e}"),
-                },
-            );
-        }
-    };
-    if metadata.file_type().is_symlink() {
-        return (
-            None,
-            SeedOutcome::Unusable {
-                why: "real config is a symbolic link, which is not followed here".into(),
-            },
-        );
-    }
-    if !metadata.is_file() {
-        return (
-            None,
-            SeedOutcome::Unusable {
-                why: "real config is not a regular file".into(),
-            },
-        );
-    }
-    if metadata.len() > MAX_SEED_CONFIG_BYTES {
-        return (
-            None,
-            SeedOutcome::Unusable {
-                why: "real config is larger than the seeding limit".into(),
-            },
-        );
-    }
-    let mut bytes = Vec::new();
-    // Non-blocking and no-follow: a path swapped for a pipe or a link after the
-    // check above is refused rather than waited on or followed.
-    let read = super::process_spawn::open_regular_file_nonblocking(real_config)
-        .and_then(|f| f.take(MAX_SEED_CONFIG_BYTES + 1).read_to_end(&mut bytes));
-    match (read, String::from_utf8(bytes)) {
-        (Ok(_), Ok(text)) => (Some(text), SeedOutcome::Seeded { lines: 0 }),
-        _ => (
-            None,
-            SeedOutcome::Unusable {
-                why: "real config could not be read as text".into(),
-            },
-        ),
-    }
+/// Reads the real config for seeding, read-only. Anything that cannot be read
+/// safely is an error: a cheat launch never silently falls back to defaults,
+/// because that would change the user's controller, video and audio settings.
+pub fn read_seed_config(real_config: &Path, home: Option<&Path>) -> Result<SeedConfig, String> {
+    Ok(match read_configuration(real_config, home)? {
+        Some((text, binding)) => SeedConfig {
+            text: Some(text),
+            binding: Some(binding),
+        },
+        None => SeedConfig {
+            text: None,
+            binding: None,
+        },
+    })
 }
 
 fn config_key(line: &str) -> Option<&str> {
@@ -639,12 +593,26 @@ pub fn launch_prepared_command(
     };
     let plan = plan_cheat_launch(&planner_request);
 
-    let (seed_text, seed_outcome) = match &seed_path {
-        Some(path) => read_seed_config(path),
-        None => (None, SeedOutcome::NoRealConfig),
+    let home = environment.home.as_ref().map(PathBuf::from);
+    let seed = match &seed_path {
+        Some(path) => {
+            read_seed_config(path, home.as_deref()).map_err(RetroArchCheatLaunchError::Facts)?
+        }
+        None => SeedConfig {
+            text: None,
+            binding: None,
+        },
     };
+    let seed_text = seed.text;
     let runtime = retroarch_runtime_plan(&plan, &launch_root, seed_text.as_deref())
         .map_err(RetroArchCheatLaunchError::Cheats)?;
+    // The settings that were composed into the profile must still be the file
+    // on disk (same target, identity and contents metadata) at hand-off.
+    if let Some(binding) = &seed.binding {
+        binding
+            .ensure_unchanged()
+            .map_err(RetroArchCheatLaunchError::Facts)?;
+    }
     let Some((runtime, seeded)) = runtime else {
         // The planner found nothing to apply: the launch is the canonical one.
         let process = spawn_retroarch(command).map_err(RetroArchCheatLaunchError::Spawn)?;
@@ -666,11 +634,6 @@ pub fn launch_prepared_command(
         },
         |command| spawn_retroarch(command).map_err(|e| format!("{e:?}")),
     );
-    if let SeedOutcome::Unusable { why } = seed_outcome {
-        session.note(format!(
-            "your RetroArch settings were not inherited for this launch ({why})"
-        ));
-    }
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".
     match session.receipt().handoff.clone() {
