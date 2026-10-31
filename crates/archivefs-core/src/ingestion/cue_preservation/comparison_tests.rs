@@ -262,3 +262,208 @@ fn missing_operand_immediately_before_final_verification_is_indeterminate() {
         std::fs::remove_file(&right.bin).unwrap()
     }));
 }
+
+// ---- Writable shared mappings: a content change that no metadata can show ----
+
+/// A pre-existing `MAP_SHARED | PROT_WRITE` mapping of a file. A store through
+/// it changes the page cache without a new device/inode/size/mtime/ctime, so
+/// no metadata sweep can see it.
+struct SharedWriteMap {
+    base: *mut libc::c_void,
+    len: usize,
+    _file: File,
+}
+impl SharedWriteMap {
+    fn new(path: &Path) -> Self {
+        use std::os::fd::AsRawFd;
+        let file = File::options().read(true).write(true).open(path).unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        // SAFETY: a fresh mapping of an open regular file; length from its metadata.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED, "mmap failed");
+        Self {
+            base,
+            len,
+            _file: file,
+        }
+    }
+    fn store(&self, offset: usize, byte: u8) {
+        assert!(offset < self.len);
+        // SAFETY: offset is inside the live mapping created above.
+        unsafe { (self.base as *mut u8).add(offset).write_volatile(byte) };
+    }
+}
+impl Drop for SharedWriteMap {
+    fn drop(&mut self) {
+        // SAFETY: unmapping exactly the region mapped in `new`.
+        unsafe { libc::munmap(self.base, self.len) };
+    }
+}
+
+/// Fire `mutation` on the SECOND full read of `trigger`: the first is the
+/// initial validation, the second is the final content pass of the pair.
+fn on_second_read(trigger: PathBuf, mut mutation: impl FnMut() + 'static) -> HookGuard {
+    let mut reads = 0u32;
+    HookGuard::install(move |path, _| {
+        if path == trigger {
+            reads += 1;
+            if reads == 2 {
+                mutation();
+            }
+        }
+    })
+}
+
+#[test]
+fn mapped_write_between_left_final_read_and_right_final_read_is_never_equivalent() {
+    // Regression for the independent review's remaining P1: a store through a
+    // pre-existing writable shared mapping lands after left's final content
+    // read, while right's final read is in progress. Metadata is unchanged, so
+    // before the fix this returned Equivalent / programs_match Some(true).
+    let left = Fixture::new(1);
+    let right = Fixture::new(1);
+    // Map and dirty the page BEFORE the evidence is captured: the first store
+    // after mapping legitimately updates mtime/ctime (page_mkwrite); later
+    // stores to the already-dirty page do not until writeback.
+    let map = SharedWriteMap::new(&left.bin);
+    map.store(4096, 1);
+    let a = left.evidence();
+    let b = right.evidence();
+    let before = std::fs::metadata(&left.bin).unwrap();
+    let _hook = on_second_read(right.bin.clone(), move || map.store(4096, 9));
+    let result = compare_cue_evidence(&a, &b);
+    let after = std::fs::metadata(&left.bin).unwrap();
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            (
+                before.ino(),
+                before.len(),
+                before.mtime(),
+                before.ctime(),
+                before.ctime_nsec()
+            ),
+            (
+                after.ino(),
+                after.len(),
+                after.mtime(),
+                after.ctime(),
+                after.ctime_nsec()
+            ),
+            "the mapped store must be invisible to metadata for this regression to mean anything"
+        );
+    }
+    assert_ne!(result.outcome, CueComparisonOutcome::Equivalent);
+    assert_ne!(result.programs_match, Some(true));
+}
+
+fn mapped_fixture_pair() -> (Fixture, Fixture, SharedWriteMap) {
+    let left = Fixture::new(1);
+    let right = Fixture::new(1);
+    let map = SharedWriteMap::new(&left.bin);
+    map.store(4096, 1); // dirty the page before capture, as in the regression
+    (left, right, map)
+}
+
+#[test]
+fn a_writable_shared_mapping_makes_equivalence_unprovable_even_without_a_store() {
+    let (left, right, map) = mapped_fixture_pair();
+    let (a, b) = (left.evidence(), right.evidence());
+    let result = compare_cue_evidence(&a, &b);
+    assert_indeterminate(CuePreservationComparison {
+        // `assert_indeterminate` also requires empty differences, which holds.
+        ..result.clone()
+    });
+    assert!(matches!(
+        result.refusals.as_slice(),
+        [CuePreservationError::FreshnessUnprovable { path, .. }] if *path == left.bin
+    ));
+    assert_eq!(result.programs_match, None);
+    // Once the mapping is gone the same evidence compares normally again.
+    drop(map);
+    let again = compare_cue_evidence(&a, &b);
+    assert_eq!(again.outcome, CueComparisonOutcome::Equivalent);
+    assert_eq!(again.programs_match, Some(true));
+}
+
+#[test]
+fn mappings_that_cannot_alter_the_file_do_not_block_equivalence() {
+    use std::os::fd::AsRawFd;
+    let left = Fixture::new(1);
+    let right = Fixture::new(1);
+    let (a, b) = (left.evidence(), right.evidence());
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(&left.bin)
+        .unwrap();
+    let readonly = File::open(&left.bin).unwrap();
+    let map = |prot, flags, fd: &File| {
+        // SAFETY: fresh mapping of an open file, unmapped below.
+        let base =
+            unsafe { libc::mmap(std::ptr::null_mut(), 8192, prot, flags, fd.as_raw_fd(), 0) };
+        assert_ne!(base, libc::MAP_FAILED);
+        base
+    };
+    let private_writable = map(libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE, &file);
+    let shared_readonly = map(libc::PROT_READ, libc::MAP_SHARED, &readonly);
+    let result = compare_cue_evidence(&a, &b);
+    // SAFETY: unmapping exactly what was mapped above.
+    unsafe {
+        libc::munmap(private_writable, 8192);
+        libc::munmap(shared_readonly, 8192);
+    }
+    assert_eq!(result.outcome, CueComparisonOutcome::Equivalent);
+    assert_eq!(result.programs_match, Some(true));
+}
+
+#[test]
+fn a_difference_is_still_reported_when_a_mapping_makes_sameness_unprovable() {
+    let left = Fixture::new(1);
+    let right = Fixture::new(2);
+    let _map = SharedWriteMap::new(&left.bin);
+    let (a, b) = (left.evidence(), right.evidence());
+    let result = compare_cue_evidence(&a, &b);
+    assert_eq!(result.outcome, CueComparisonOutcome::Different);
+    assert!(!result.differences.is_empty());
+    assert_ne!(result.programs_match, Some(true));
+}
+
+#[test]
+fn maps_lines_are_classified_by_permissions_device_and_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f");
+    std::fs::write(&path, b"x").unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+    let files = [(meta.dev(), meta.ino(), path.clone())];
+    let dev = format!(
+        "{:02x}:{:02x}",
+        libc::major(meta.dev()),
+        libc::minor(meta.dev())
+    );
+    let line = |perms: &str, dev: &str, inode: u64| {
+        format!("7f0000000000-7f0000001000 {perms} 00000000 {dev} {inode}   /some/file")
+    };
+    let hit = |l: String| maps_line_writes_shared(&l, &files).is_some();
+    assert!(hit(line("rw-s", &dev, meta.ino())));
+    assert!(hit(line("-w-s", &dev, meta.ino())));
+    assert!(!hit(line("rw-p", &dev, meta.ino())), "private mapping");
+    assert!(
+        !hit(line("r--s", &dev, meta.ino())),
+        "read-only shared mapping"
+    );
+    assert!(!hit(line("rw-s", &dev, meta.ino() + 1)), "other inode");
+    assert!(!hit(line("rw-s", "ff:ff", meta.ino())), "other device");
+    assert!(!hit(line("rw-s", &dev, 0)), "anonymous");
+    assert!(!hit("garbage".into()));
+}

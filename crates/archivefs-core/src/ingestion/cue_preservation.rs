@@ -44,6 +44,13 @@ pub enum CuePreservationError {
     Unsupported {
         detail: String,
     },
+    /// Byte freshness cannot be established, because a content change could
+    /// leave every metadata field untouched (a writable shared mapping), or
+    /// because that could not be ruled out. Never a statement that bytes changed.
+    FreshnessUnprovable {
+        path: PathBuf,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +191,11 @@ impl std::fmt::Display for CuePreservationError {
             Self::Unsupported { detail } => {
                 write!(f, "Unsupported preservation evidence: {detail}")
             }
+            Self::FreshnessUnprovable { path, detail } => write!(
+                f,
+                "Cannot prove the bytes are current for {}: {detail}",
+                path.display()
+            ),
         }
     }
 }
@@ -896,6 +908,7 @@ fn is_unsupported(error: &CuePreservationError) -> bool {
     match error {
         CuePreservationError::Cue(CueError::Io(_) | CueError::MissingDataFile(_))
         | CuePreservationError::ChangedSource { .. }
+        | CuePreservationError::FreshnessUnprovable { .. }
         | CuePreservationError::Io { .. }
         | CuePreservationError::SafeRead {
             refusal:
@@ -906,6 +919,116 @@ fn is_unsupported(error: &CuePreservationError) -> bool {
             ..
         } => false,
         _ => true,
+    }
+}
+
+/// Every file whose bytes a comparison relied on: (device, inode, path).
+fn compared_files(evidence: &DiscLayoutEvidence, out: &mut Vec<(u64, u64, PathBuf)>) {
+    let cue = evidence.cue_identity();
+    out.push((
+        cue.file.device,
+        cue.file.inode,
+        evidence.layout.cue_path.clone(),
+    ));
+    for source in &evidence.sources {
+        out.push((
+            source.identity.file.device,
+            source.identity.file.inode,
+            source.path.clone(),
+        ));
+    }
+}
+
+/// Whether one `/proc/<pid>/maps` line is a writable SHARED mapping (`perms`
+/// `?w?s`) of one of `files`. A store through such a mapping changes the
+/// file's bytes without changing its device, inode, size, mtime or ctime, so
+/// no metadata comparison can reveal it. Private mappings and read-only
+/// shared mappings cannot alter the file and are ignored.
+#[cfg(target_os = "linux")]
+fn maps_line_writes_shared(line: &str, files: &[(u64, u64, PathBuf)]) -> Option<usize> {
+    let mut fields = line.split_whitespace();
+    let (_range, perms, _offset, dev, inode) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    let perms = perms.as_bytes();
+    if perms.len() < 4 || perms[1] != b'w' || perms[3] != b's' {
+        return None;
+    }
+    let inode: u64 = inode.parse().ok()?;
+    if inode == 0 {
+        return None;
+    }
+    let (major, minor) = dev.split_once(':')?;
+    let (major, minor) = (
+        u32::from_str_radix(major, 16).ok()?,
+        u32::from_str_radix(minor, 16).ok()?,
+    );
+    files.iter().position(|(device, file_inode, _)| {
+        *file_inode == inode && libc::major(*device) == major && libc::minor(*device) == minor
+    })
+}
+
+/// The point-in-time census behind every positive comparison result: is any
+/// compared file mapped writable and shared by a process we can observe?
+/// Returns the first offending file, or why the census could not be completed.
+/// Processes whose maps are unreadable (other users, privileged) are not
+/// observed; that limit is part of the documented contract, not hidden.
+fn freshness_obstacle(
+    left: &DiscLayoutEvidence,
+    right: &DiscLayoutEvidence,
+) -> Option<CuePreservationError> {
+    let mut files = Vec::new();
+    compared_files(left, &mut files);
+    compared_files(right, &mut files);
+    let fallback = left.layout.cue_path.clone();
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{BufRead, BufReader};
+        let processes = match std::fs::read_dir("/proc") {
+            Ok(processes) => processes,
+            Err(error) => {
+                return Some(CuePreservationError::FreshnessUnprovable {
+                    path: fallback,
+                    detail: format!("the process mapping table is unavailable: {error}"),
+                });
+            }
+        };
+        for process in processes.flatten() {
+            let name = process.file_name();
+            if !name
+                .to_str()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+            // A process that exited or is not ours cannot be read; skip it.
+            let Ok(maps) = File::open(process.path().join("maps")) else {
+                continue;
+            };
+            for line in BufReader::new(maps).lines().map_while(Result::ok) {
+                if let Some(index) = maps_line_writes_shared(&line, &files) {
+                    return Some(CuePreservationError::FreshnessUnprovable {
+                        path: files[index].2.clone(),
+                        detail: format!(
+                            "process {} holds a writable shared mapping of it, so its bytes can change with no metadata change",
+                            name.to_string_lossy()
+                        ),
+                    });
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(CuePreservationError::FreshnessUnprovable {
+            path: fallback,
+            detail: "writable shared mappings cannot be enumerated on this platform".into(),
+        })
     }
 }
 
@@ -940,12 +1063,26 @@ fn revalidate_comparison_pair(
 /// against itself. Absolute paths, names and machine-local identities remain
 /// provenance, not comparison facts. After initial validation, reread both
 /// operands against their captured digests, then check both operands' source
-/// relationships and pathname identities again. This catches changes to one
-/// operand during the other's initial validation, even with equal timestamps.
+/// relationships and pathname identities again.
 ///
-/// All observations are sequential. A mutation after a source's final content
-/// read that leaves its final metadata indistinguishable, or after its last
-/// identity check, can still escape. No atomic snapshot or file lock is promised.
+/// # What `Equivalent` means, and what it does not
+/// `Equivalent` (and `programs_match == Some(true)`) is a point-in-time
+/// statement: during this call each operand's bytes were read and matched the
+/// digests captured earlier, no changed metadata was seen, and no process whose
+/// mappings we can read held a writable shared mapping of any compared file.
+/// A store through such a mapping changes bytes with no metadata change, so
+/// when one is found, or the census cannot be completed, the result is
+/// `Indeterminate` (refusal `FreshnessUnprovable`), never `Equivalent` and
+/// never `programs_match == Some(true)`. A difference established from the
+/// revalidated bytes is still reported as `Different`.
+///
+/// # Limits (not guarantees)
+/// All observations are sequential. No lock, lease or atomic snapshot is taken.
+/// A mutation after a source's final read, or by a mechanism this module cannot
+/// observe (a process whose maps are unreadable to us, direct device writes,
+/// kernel or filesystem faults), can still escape. A positive result is not
+/// durable freshness; callers must not treat it as authority to delete,
+/// quarantine or convert anything.
 pub fn compare_cue_evidence(
     left: &Result<DiscLayoutEvidence, CuePreservationError>,
     right: &Result<DiscLayoutEvidence, CuePreservationError>,
@@ -973,12 +1110,18 @@ fn compare_with(
             }
         }
     }
+    let mut freshness_unprovable = None;
     if refusals.is_empty() {
         before_final_verification();
         let (Ok(a), Ok(b)) = (left, right) else {
             unreachable!("successful validation requires two evidence objects");
         };
         refusals.extend(revalidate_comparison_pair(a, b));
+        if refusals.is_empty() {
+            // Last observation before the verdict: metadata cannot show a store
+            // through a writable shared mapping, so that case is not "equal".
+            freshness_unprovable = freshness_obstacle(a, b);
+        }
     }
     if !refusals.is_empty() {
         return CuePreservationComparison {
@@ -1083,6 +1226,26 @@ fn compare_with(
                         && a_track.program.physical_sha256 == b_track.program.physical_sha256
                 }),
     );
+    if let Some(obstacle) = freshness_unprovable {
+        // No positive claim without defensible byte evidence. A difference
+        // established from the revalidated bytes is kept; an affirmation of
+        // sameness is withheld.
+        return if differences.is_empty() {
+            CuePreservationComparison {
+                outcome: CueComparisonOutcome::Indeterminate,
+                differences: vec![],
+                refusals: vec![obstacle],
+                programs_match: None,
+            }
+        } else {
+            CuePreservationComparison {
+                outcome: CueComparisonOutcome::Different,
+                differences,
+                refusals: vec![],
+                programs_match: programs_match.filter(|matched| !matched),
+            }
+        };
+    }
     CuePreservationComparison {
         outcome: if differences.is_empty() {
             CueComparisonOutcome::Equivalent

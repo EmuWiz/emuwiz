@@ -568,3 +568,70 @@ fn maximum_file_track_and_alias_records_add_no_payload_reads_to_adapter() {
     std::fs::remove_file(&cue).unwrap();
     assert_matching_observation(&record, &record);
 }
+
+/// A writable shared mapping changes bytes with no metadata change, so the
+/// production adapter must never report matching bytes (or a positive
+/// programs-match) for it.
+struct SharedWriteMap(*mut libc::c_void, usize, File);
+impl SharedWriteMap {
+    fn new(path: &Path) -> Self {
+        use std::os::fd::AsRawFd;
+        let file = File::options().read(true).write(true).open(path).unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        // SAFETY: fresh mapping of an open regular file, unmapped in Drop.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        Self(base, len, file)
+    }
+}
+impl Drop for SharedWriteMap {
+    fn drop(&mut self) {
+        // SAFETY: unmapping exactly the region mapped in `new`.
+        unsafe { libc::munmap(self.0, self.1) };
+    }
+}
+
+#[test]
+fn production_adapter_never_reports_matching_bytes_under_a_writable_shared_mapping() {
+    let (_a, a) = fixture(SINGLE, &[1, 2, 3]);
+    let (_b, b) = fixture(SINGLE, &[1, 2, 3]);
+    let left = collect_cue_preservation(&a);
+    let right = collect_cue_preservation(&b);
+    let map = SharedWriteMap::new(&a.with_file_name("disc.bin"));
+    let held = assess_cue_observations(&left, &right);
+    assert_eq!(held.relation(), ObservedRelation::NotCompared);
+    assert_eq!(held.observed_programs_match(), None);
+    assert!(held.differences().is_empty());
+    assert!(held.refusals().count() > 0, "the reason must be visible");
+    // Not a fabricated "changed" verdict on either operand.
+    for side in [OperandSide::Left, OperandSide::Right] {
+        assert_eq!(
+            held.operand(side).source_assessment(),
+            SourceAssessment::IndeterminateSource(SourceUncertainty::ContinuousStabilityUnproven)
+        );
+    }
+    drop(map);
+    assert_matching_observation(&left, &right);
+}
+
+#[test]
+fn production_adapter_keeps_a_different_verdict_without_a_positive_programs_match() {
+    let (_a, a) = fixture(SINGLE, &[1, 2, 3]);
+    let (_b, b) = fixture(SINGLE, &[1, 2, 4]);
+    let left = collect_cue_preservation(&a);
+    let right = collect_cue_preservation(&b);
+    let _map = SharedWriteMap::new(&a.with_file_name("disc.bin"));
+    let held = assess_cue_observations(&left, &right);
+    assert_eq!(held.relation(), ObservedRelation::DifferentBytesObserved);
+    assert!(!held.differences().is_empty());
+    assert_ne!(held.observed_programs_match(), Some(true));
+}
