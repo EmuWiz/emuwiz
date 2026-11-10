@@ -454,6 +454,200 @@ class Registry:
             os.close(fd)
 
 
+# ------------------------------------------------------------------- maintenance window
+# A window tells cooperating tooling (cargo-iso builds) not to START new work in selected
+# worktrees while an authorised retirement runs.  It is a courtesy lease, not a lock: it
+# expires by itself, never kills or signals anything, and is not a safety gate.  The
+# retirement tool's own per-path process/mmap checks stay the only authority, so an
+# uncoordinated reader or writer (an editor's rust-analyzer, plain cargo) is still refused
+# at the deletion boundary.  `window status` only reports who holds a leased worktree.
+
+WINDOW_DEFAULT_MINUTES = 60
+WINDOW_MAX_MINUTES = 240
+
+
+def window_dir(registry):
+    return os.path.join(registry.root, "windows")
+
+
+def read_windows(registry):
+    """[(path, record or None)] for every file in windows/; unreadable files give None."""
+    out = []
+    try:
+        names = sorted(os.listdir(window_dir(registry)))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json") or name.startswith(".tmp-"):
+            continue
+        path = os.path.join(window_dir(registry), name)
+        try:
+            with open(path) as handle:
+                rec = json.load(handle)
+            ok = (isinstance(rec, dict) and isinstance(rec.get("target"), str)
+                  and isinstance(rec.get("worktree"), str) and isinstance(rec.get("expires"), (int, float)))
+        except (OSError, ValueError, UnicodeDecodeError):
+            ok = False
+        out.append((path, rec if ok else None))
+    return out
+
+
+def open_window_for(registry, key, worktree=""):
+    """The unexpired window record covering this target or worktree, else None.  Any
+    problem reading windows returns None: a broken lease directory must never block a build."""
+    try:
+        t = now()
+        wt = canon(worktree) if worktree else ""
+        for _path, rec in read_windows(registry):
+            if rec is None or rec["expires"] <= t:
+                continue
+            if rec.get("key") == key or (wt and rec["worktree"] and canon(rec["worktree"]) == wt):
+                return rec
+    except Exception:  # noqa: BLE001 - lease reading is advisory
+        return None
+    return None
+
+
+def cmd_window_open(args):
+    minutes = args.ttl_minutes
+    if not 1 <= minutes <= WINDOW_MAX_MINUTES:
+        raise SystemExit(f"--ttl-minutes must be between 1 and {WINDOW_MAX_MINUTES}; "
+                         "a window is a short lease and cannot be made permanent")
+    registry = Registry(create=True)
+    os.makedirs(window_dir(registry), mode=0o700, exist_ok=True)
+    owner = effective_owner(args)
+    items = [resolve_target(spec, args) for spec in args.target]
+    meta = registry.meta_lock()
+    try:
+        for item in items:
+            wt = (item["record"] or {}).get("worktree") or (item["inferred"] or {}).get("worktree") or ""
+            rec = {"key": item["key"], "target": item["target"], "worktree": wt, "owner": owner,
+                   "opened": now(), "expires": now() + minutes * 60, "reason": args.reason or "",
+                   "nonce": f"{os.getpid()}-{int(now() * 1000)}"}
+            atomic_write(os.path.join(window_dir(registry), f"{item['key']}.json"), rec)
+            registry.log_event({"event": "window-open", "target": item["target"], "minutes": minutes})
+            print(f"window open for {item['name']} until {time.strftime('%H:%M:%SZ', time.gmtime(rec['expires']))} "
+                  f"(cargo-iso will not start builds there)")
+    finally:
+        meta.close()
+    return 0
+
+
+def cmd_window_close(args):
+    registry = Registry(create=False)
+    owner = effective_owner(args)
+    if args.all == bool(args.target):
+        raise SystemExit("give targets or --all (not both, not neither)")
+    wanted = None if args.all else {resolve_target(spec, args)["key"] for spec in args.target}
+    meta = registry.meta_lock()
+    closed = 0
+    try:
+        for path, rec in read_windows(registry):
+            key = os.path.basename(path)[:-5]
+            if wanted is not None and key not in wanted:
+                continue
+            if rec is not None and rec.get("owner") != owner:
+                print(f"not closing {rec['target']}: opened by {rec.get('owner')!r}", file=sys.stderr)
+                continue
+            os.unlink(path)
+            closed += 1
+            registry.log_event({"event": "window-close", "key": key})
+    finally:
+        meta.close()
+    print(f"closed {closed} window(s)")
+    return 0
+
+
+def process_start_ticks(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            return int(handle.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def window_holders(worktree):
+    """Read-only: own-user processes with cwd/exe/fd/mapping under `worktree`.  A holder is
+    identified by (pid, start time), so a recycled PID is never confused with the original."""
+    prefix = canon(worktree)
+    me = os.getuid()
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != me:
+                continue
+            ticks = process_start_ticks(pid)
+            hit = []
+            for sub in ("cwd", "exe"):
+                try:
+                    t = os.readlink(f"/proc/{pid}/{sub}")
+                    if t == prefix or t.startswith(prefix + "/"):
+                        hit.append(sub)
+                except OSError:
+                    pass
+            try:
+                for fd in os.listdir(f"/proc/{pid}/fd"):
+                    try:
+                        t = os.readlink(f"/proc/{pid}/fd/{fd}")
+                    except OSError:
+                        continue
+                    if t == prefix or t.startswith(prefix + "/"):
+                        hit.append("fd")
+                        break
+            except OSError:
+                pass
+            try:
+                with open(f"/proc/{pid}/maps") as handle:
+                    if any(prefix + "/" in line for line in handle):
+                        hit.append("mapped")
+            except OSError:
+                pass
+            if not hit:
+                continue
+            with open(f"/proc/{pid}/comm") as handle:
+                comm = handle.read().strip()
+            chain, cur = [], pid
+            for _ in range(6):
+                with open(f"/proc/{cur}/stat") as handle:
+                    cur = int(handle.read().rsplit(")", 1)[1].split()[1])
+                if cur <= 1:
+                    break
+                with open(f"/proc/{cur}/comm") as handle:
+                    chain.append(f"{handle.read().strip()}[{cur}]")
+            found.append({"pid": pid, "start_ticks": ticks, "comm": comm, "holds": sorted(set(hit)), "ancestors": chain})
+        except (OSError, ValueError, IndexError):
+            continue
+    return found
+
+
+def cmd_window_status(args):
+    registry = Registry(create=False)
+    rows = []
+    for path, rec in read_windows(registry):
+        if rec is None:
+            rows.append({"file": os.path.basename(path), "state": "INVALID"})
+            continue
+        state = "OPEN" if rec["expires"] > now() else "EXPIRED"
+        row = {"target": rec["target"], "worktree": rec["worktree"], "owner": rec.get("owner"),
+               "state": state, "expires": rec["expires"], "reason": rec.get("reason", "")}
+        if state == "OPEN" and rec["worktree"]:
+            row["holders"] = window_holders(rec["worktree"])
+        rows.append(row)
+    if args.json:
+        print(json.dumps(rows, indent=1, sort_keys=True))
+        return 0
+    if not rows:
+        print("no maintenance windows")
+    for row in rows:
+        print(f"{row['state']:8} {row.get('worktree') or row.get('file')}")
+        for h in row.get("holders", []):
+            print(f"         holder {h['comm']}[{h['pid']}] {','.join(h['holds'])}  via {' < '.join(h['ancestors'])}")
+    return 0
+
+
 # --------------------------------------------------------------------------- run
 
 
@@ -470,6 +664,15 @@ def cmd_run(args):
     key = key_for(args.target)
     try:
         registry = Registry(create=True)
+        window = open_window_for(registry, key, args.worktree)
+        if window is not None:
+            print(
+                "cargo-iso: a maintenance window is open for this worktree "
+                f"(authorised cache retirement; until {time.strftime('%H:%M:%SZ', time.gmtime(window['expires']))}); "
+                "nothing was built. Retry after it closes or expires.",
+                file=sys.stderr,
+            )
+            return 75
         lock_fd = open_lock_file(registry.lifecycle_lock_path(key), os.O_RDWR | os.O_CREAT)
         deadline = time.time() + LOCK_WAIT_SECONDS
         while True:
@@ -2223,6 +2426,24 @@ def build_parser():
     reo.add_argument("target")
     reo.add_argument("--owner")
     reo.set_defaults(func=cmd_reopen)
+    win = sub.add_parser("window", help="maintenance window: cooperating builds do not start in leased worktrees")
+    wsub = win.add_subparsers(dest="window_command", required=True)
+    wo = wsub.add_parser("open", help="lease worktrees/targets for an authorised retirement (expires by itself)")
+    common(wo)
+    wo.add_argument("target", nargs="+", help="exact target directory, name or worktree path")
+    wo.add_argument("--ttl-minutes", type=int, default=WINDOW_DEFAULT_MINUTES)
+    wo.add_argument("--reason")
+    wo.add_argument("--owner")
+    wo.set_defaults(func=cmd_window_open)
+    wc = wsub.add_parser("close", help="end your windows")
+    common(wc)
+    wc.add_argument("target", nargs="*")
+    wc.add_argument("--all", action="store_true")
+    wc.add_argument("--owner")
+    wc.set_defaults(func=cmd_window_close)
+    ws = wsub.add_parser("status", help="open windows and the processes that hold the leased worktrees (read-only)")
+    common(ws)
+    ws.set_defaults(func=cmd_window_status)
     ad = sub.add_parser("adopt", help="record an owner for an untracked target")
     common(ad)
     ad.add_argument("target")

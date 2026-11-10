@@ -1175,6 +1175,92 @@ def evaluate_entry(entry_path, group, dev_expect):
 # ------------------------------------------------------------------- run
 
 
+# ------------------------------------------------------------ bounded authorization ticket
+# One explicit owner decision may cover several runs of the SAME unchanged manifest (a run can
+# end PARTIAL/HELD because something started meanwhile).  The ticket never widens what a run may
+# delete: every gate and per-path check still runs each time and --approved-sha256 is still
+# required.  It only bounds retries: exact digest, expiry, a run count, owner-only file.
+AUTH_DEFAULT_MINUTES = 240
+AUTH_MAX_MINUTES = 480
+AUTH_DEFAULT_RUNS = 3
+AUTH_MAX_RUNS = 10
+
+
+def auth_path(digest):
+    return os.path.join(F.registry_dir(), "authorizations", f"{digest}.json")
+
+
+def read_ticket(digest):
+    path = auth_path(digest)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise Refusal("AUTHORIZATION_MISSING", f"no authorization ticket for this digest ({error.strerror})")
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise Refusal("AUTHORIZATION_UNSAFE", "ticket must be owned by the cache owner with mode 0600")
+        with os.fdopen(fd, "r") as handle:
+            fd = None
+            ticket = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise Refusal("AUTHORIZATION_UNREADABLE", str(error))
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return path, ticket
+
+
+def write_ticket(path, ticket):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    F.atomic_write(path, ticket)
+    os.chmod(path, 0o600)
+
+
+def create_authorization(args):
+    """Owner action (never root): record one bounded authorization for this exact manifest."""
+    if os.geteuid() == 0 or args.as_user:
+        raise SystemExit("--authorize is an owner action: run it as the cache owner, not through --as-user/root")
+    if not 1 <= args.authorization_ttl_minutes <= AUTH_MAX_MINUTES:
+        raise SystemExit(f"--authorization-ttl-minutes must be 1..{AUTH_MAX_MINUTES}")
+    if not 1 <= args.authorization_max_runs <= AUTH_MAX_RUNS:
+        raise SystemExit(f"--authorization-max-runs must be 1..{AUTH_MAX_RUNS}")
+    try:
+        _data, digest, groups = load_manifest(args.manifest, args.approved_sha256)
+    except Refusal as refusal:
+        raise SystemExit(f"{refusal.code}: {refusal.detail}")
+    ticket = {"digest": digest, "manifest": os.path.realpath(args.manifest), "uid": os.getuid(),
+              "created": real_now(), "expires": real_now() + args.authorization_ttl_minutes * 60,
+              "max_runs": args.authorization_max_runs, "runs": [],
+              "targets": sorted(os.path.realpath(g["group"]["directory"]) for g in groups)}
+    write_ticket(auth_path(digest), ticket)
+    print(f"authorization recorded for {digest}: {len(groups)} targets, {args.authorization_max_runs} run(s), "
+          f"{args.authorization_ttl_minutes} min; nothing was deleted")
+    return 0
+
+
+def check_authorization(args, digest):
+    path, ticket = read_ticket(digest)
+    if ticket.get("digest") != digest or ticket.get("manifest") != os.path.realpath(args.manifest) \
+            or ticket.get("uid") != os.getuid():
+        raise Refusal("AUTHORIZATION_MISMATCH", "ticket is for a different manifest or owner")
+    if real_now() >= float(ticket.get("expires", 0)):
+        raise Refusal("AUTHORIZATION_EXPIRED", "the owner's authorization has expired")
+    runs = ticket.get("runs")
+    if not isinstance(runs, list) or len(runs) >= int(ticket.get("max_runs", 0)):
+        raise Refusal("AUTHORIZATION_EXHAUSTED", "no authorized runs left; the owner must authorize again")
+    return path, ticket
+
+
+def consume_authorization(args, digest):
+    """Record this run in the ticket BEFORE anything is deleted (a crashed run still counts, so
+    retries stay bounded).  Re-validates, because the ticket may have changed since the check."""
+    path, ticket = check_authorization(args, digest)
+    ticket["runs"].append({"at": real_now(), "pid": os.getpid(), "receipt_dir": os.path.realpath(args.receipt_dir)})
+    write_ticket(path, ticket)
+    return {"ticket": path, "run": len(ticket["runs"]), "of": ticket["max_runs"], "expires": ticket["expires"]}
+
+
 def run(args):
     execute = args.execute
     if execute:
@@ -1209,6 +1295,15 @@ def run(args):
         finish(args, receipt)
         return 3
     receipt["manifest_sha256"] = digest
+    if args.use_authorization:
+        if not execute:
+            raise SystemExit("--use-authorization applies to --execute only")
+        try:
+            check_authorization(args, digest)  # read-only; the run is spent just before deletion starts
+        except Refusal as refusal:
+            receipt["refused"] = {"code": refusal.code, "detail": refusal.detail}
+            finish(args, receipt)
+            return 3
     RESIDUE.clear()
     if args.resume_journal:
         try:
@@ -1223,6 +1318,13 @@ def run(args):
                                      "journal_sha256": journal_digest}
     directories = [os.path.realpath(g["group"]["directory"]) for g in groups]
     sources = [os.path.realpath(s) for g in groups for s in g["sources"]]
+    try:  # informational only: a window is a courtesy lease and never a safety gate
+        leased = {os.path.realpath(r["target"]) for _p, r in F.read_windows(F.Registry(create=False))
+                  if r and r["expires"] > F.now()}
+        receipt["maintenance_window"] = {"leased_targets": sum(1 for d in directories if d in leased),
+                                         "of": len(directories)}
+    except Exception:  # noqa: BLE001
+        receipt["maintenance_window"] = {"leased_targets": None, "of": len(directories)}
     journal = None
     if execute:
         refusal = prepare_execution(args, groups, directories, sources)
@@ -1238,6 +1340,13 @@ def run(args):
             finish(args, receipt)
             return 6
         receipt["reconciled_interrupted"] = backlog[1]
+        if args.use_authorization:
+            try:
+                receipt["authorization"] = consume_authorization(args, digest)
+            except Refusal as refusal:
+                receipt["refused"] = {"code": refusal.code, "detail": refusal.detail}
+                finish(args, receipt)
+                return 3
         try:
             journal = Journal.create(args.receipt_dir, exec_id)
             journal.write({
@@ -2504,6 +2613,13 @@ def main(argv=None):
                    help="journal of an earlier PARTIAL run of THIS approved manifest: lets its incremental "
                         "directory be recognised despite the lock/session residue that run left (see "
                         "residue_from_journal); changes nothing else")
+    p.add_argument("--authorize", action="store_true",
+                   help="OWNER action, deletes nothing: record one bounded authorization (exact digest, expiry, "
+                        "run count) so an unchanged manifest can be re-run after a PARTIAL/HELD outcome")
+    p.add_argument("--authorization-ttl-minutes", type=int, default=AUTH_DEFAULT_MINUTES)
+    p.add_argument("--authorization-max-runs", type=int, default=AUTH_DEFAULT_RUNS)
+    p.add_argument("--use-authorization", action="store_true",
+                   help="with --execute: spend one run of the recorded authorization (all gates still run)")
     p.add_argument("--receipt-dir", help="where the receipt JSON goes (required with --execute)")
     p.add_argument("--maintenance-window-attested", action="store_true",
                    help="you attest no non-cargo-iso build can write these targets right now")
@@ -2514,6 +2630,10 @@ def main(argv=None):
     p.add_argument("--as-user", metavar="OWNER",
                    help="required when started as root: do all file work as OWNER (root is kept only for the process census)")
     args = p.parse_args(argv)
+    if args.authorize:
+        if not args.manifest or not args.approved_sha256:
+            p.error("--authorize needs --manifest and --approved-sha256")
+        return create_authorization(args)
     enter_privileged(args.as_user)
     if args.inspect_journal:
         print(json.dumps(inspect_journal(args.inspect_journal), indent=1, sort_keys=True))

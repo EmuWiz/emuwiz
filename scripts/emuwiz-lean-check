@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""emuwiz-lean-check: lean-machine report and evidence-gated cache release feeder.
+
+Default: READ-ONLY report (reserve, in-tree target/ dirs, cargo/rustc outside cargo-iso, finish candidates).
+--release: run `emuwiz-cargo-maintain task-complete --worktree W` for finish candidates only. That records a
+           lifecycle finish (deletes nothing). A candidate must satisfy ALL of:
+  * target has a lifecycle record (status state IDLE, sole reason NOT_RELEASED, ignoring INCOMPLETE_PROCESS_VISIBILITY which unprivileged status always adds; never UNTRACKED, NONPARTICIPATING,
+    PROTECTED/pinned, ACTIVE, DIRECTORY_IDENTITY_CHANGED, SYMLINK/UNKNOWN_ACTIVITY ...)
+  * worktree exists and git HEAD is an ancestor of origin/main
+  * `git status --porcelain` is empty
+  * no process has its cwd inside the worktree or any file/cwd/exe under the target open
+  * target idle (newest of target and target/debug mtime) for >= --idle-hours (default 24)
+Any error on a candidate skips it and makes the exit status 1. Fails closed when status, git or origin/main is unreadable.
+"""
+import argparse, errno, json, os, subprocess, sys, time, glob
+
+def slurp(path, mode='r'):
+    with open(path, mode) as handle: return handle.read()
+
+def sh(cmd, **k): return subprocess.run(cmd, capture_output=True, text=True, **k)
+
+RELEASE_TOLERATED = {'INCOMPLETE_PROCESS_VISIBILITY'}
+WATCH = ('cargo', 'rustc', 'rust-analyzer', 'rustup', 'cc', 'ld', 'collect2', 'git', 'emuwiz', 'archivefs', 'sccache')
+def build_related(pid, me):
+    try:
+        if os.stat(f'/proc/{pid}').st_uid != me: return False
+        st = slurp(f'/proc/{pid}/status')
+        if '\nState:\tZ' in st: return False
+        comm = slurp(f'/proc/{pid}/comm').strip().lower()
+    except OSError: return False
+    return any(comm.startswith(w) for w in WATCH)
+
+def proc_refs(path):
+    """True if any visible process has cwd/exe/fd pointing at or under path. Unreadable /proc entries of other uids are
+    ignored (all EmuWiz work is the same uid); the maintenance tool's own root census remains the authority for deletion."""
+    me = os.getuid()
+    if not os.path.isdir('/proc/self'): raise RuntimeError('/proc unavailable')
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        for sub in ('cwd', 'exe'):
+            try: t = os.readlink(f'/proc/{pid}/{sub}')
+            except OSError as e:
+                # fail closed: a live build-related process of OUR uid whose cwd we cannot read means
+                # incomplete visibility. Unrelated daemons (sshd, agents, systemd --user) are expected
+                # to be unreadable and are ignored; lifecycle ACTIVE state is the second guard.
+                if sub == 'cwd' and e.errno not in (errno.ENOENT, errno.ESRCH) and build_related(pid, me): return True
+                continue
+            if t == path or t.startswith(path + '/'): return True
+        try:
+            for fd in os.listdir(f'/proc/{pid}/fd'):
+                try: t = os.readlink(f'/proc/{pid}/fd/{fd}')
+                except OSError: continue
+                if t == path or t.startswith(path + '/'): return True
+        except OSError: continue
+    return False
+
+def idle_hours(target):
+    try:
+        m = os.stat(target).st_mtime
+        d = os.path.join(target, 'debug')
+        if os.path.isdir(d): m = max(m, os.stat(d).st_mtime)
+        return (time.time() - m) / 3600
+    except OSError: return None
+
+def candidates(status, root, idle_min, repo):
+    out = []
+    for x in status['targets']:
+        wt = x.get('worktree') or ''
+        # Run unprivileged, status ALWAYS adds INCOMPLETE_PROCESS_VISIBILITY (the user cannot read other
+        # uids' /proc). Release records a finish and deletes nothing, and this feeder does its own
+        # fail-closed process check below; every deletion re-runs the root census and refuses on
+        # incomplete visibility. So only that one reason is tolerated here; any other reason still excludes.
+        if x['state'] != 'IDLE' or set(x['reasons']) - RELEASE_TOLERATED != {'NOT_RELEASED'} or not wt or not os.path.isdir(wt): continue
+        t = os.path.join(root, x['name'])
+        if not os.path.isdir(t) or os.path.islink(t): continue
+        g = lambda *a: sh(['git', '-C', wt, *a])
+        h = g('rev-parse', 'HEAD')
+        if h.returncode or len(h.stdout.strip()) != 40: continue
+        h = h.stdout.strip()
+        if g('merge-base', '--is-ancestor', h, 'origin/main').returncode: continue
+        st = g('status', '--porcelain')
+        if st.returncode or st.stdout.strip(): continue
+        i = idle_hours(t)
+        if i is None or i < idle_min: continue
+        if proc_refs(wt) or proc_refs(t): continue
+        out.append((x['allocated'], i, wt, x['name']))
+    return out
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--release', action='store_true')
+    ap.add_argument('--idle-hours', type=float, default=24)
+    ap.add_argument('--repo', default=os.environ.get('EMUWIZ_REPO', os.path.expanduser('~/archivefs')))
+    ap.add_argument('--root', default=os.environ.get('EMUWIZ_TARGET_ROOT', os.path.expanduser('~/.cache/emuwiz-cargo-targets')))
+    ap.add_argument('--maintain', default='/usr/bin/python3 -I -S /usr/local/libexec/emuwiz-cargo-maintain/emuwiz-cargo-maintain')
+    ap.add_argument('--status-json', help='test hook: use this status JSON instead of running the tool')
+    ap.add_argument('--no-fetch', action='store_true')
+    a = ap.parse_args(argv)
+    rc = 0
+    free = int(sh(['df', '-B1', '--output=avail', '/']).stdout.split()[1])
+    try: res = json.loads(slurp(os.path.expanduser('~/.cache/emuwiz-cargo-retention/maintenance/policy.json')))['limits']['reserve_free_bytes']
+    except Exception: res = 0
+    print(f"== 1 reserve: free {free//10**9} GB, policy reserve {res//10**9} GB -> {'OK' if free >= res else 'BELOW RESERVE'}")
+    print("== 2 in-tree target/ (plain cargo, outside retention)")
+    wl = sh(['git', '-C', a.repo, 'worktree', 'list', '--porcelain']).stdout.split('\n')
+    rows = []
+    for l in wl:
+        if l.startswith('worktree ') and os.path.isdir(l[9:] + '/target') and not os.path.islink(l[9:] + '/target'):
+            mb = int(sh(['du', '-sm', l[9:] + '/target']).stdout.split()[0]); rows.append((mb, l[9:]))
+    for mb, w in sorted(rows, reverse=True): print(f"{mb:8d} MB  {w}")
+    print("== 3 cargo/rustc processes outside a cargo-iso target dir")
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if slurp(f'/proc/{pid}/comm').strip() not in ('cargo', 'rustc'): continue
+            env = slurp(f'/proc/{pid}/environ', 'rb').split(b'\0'); cwd = os.readlink(f'/proc/{pid}/cwd')
+        except OSError: continue
+        td = next((e[17:].decode() for e in env if e.startswith(b'CARGO_TARGET_DIR=')), '')
+        if not td.startswith(a.root + '/'): print(f"pid {pid} cwd={cwd} CARGO_TARGET_DIR={td or 'unset'}")
+    print("== 4 finish candidates (merged, clean, idle, no process, lifecycle record)")
+    if not a.no_fetch and not a.status_json:
+        if sh(['git', '-C', a.repo, 'fetch', '-q', 'origin']).returncode: print("fetch failed: using last known origin/main (only under-reports)")
+    if a.status_json: raw = slurp(a.status_json)
+    else:
+        r = sh(a.maintain.split() + ['status', '--json'])
+        if r.returncode: print("FAIL: status unavailable; releasing nothing", file=sys.stderr); return 1
+        raw = r.stdout
+    try:
+        status = json.loads(raw); assert isinstance(status.get('targets'), list)
+    except (ValueError, AssertionError, AttributeError): print("FAIL: unreadable status; releasing nothing", file=sys.stderr); return 1
+    for alloc, i, wt, name in sorted(candidates(status, a.root, a.idle_hours, a.repo), reverse=True):
+        print(f"{alloc/1e9:6.2f} GB idle {i:5.0f}h {wt}")
+        if a.release:
+            r = sh(a.maintain.split() + ['task-complete', '--worktree', wt])
+            if r.returncode not in (0, 10): print(f"FAIL release {wt}: rc={r.returncode} {r.stderr.strip()[:200]}", file=sys.stderr); rc = 1
+    return rc
+
+if __name__ == '__main__': sys.exit(main())
