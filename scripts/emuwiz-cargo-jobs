@@ -31,7 +31,9 @@
 # Not covered: a cargo started by its full path, or with EMUWIZ_CARGO naming one.
 import ctypes, fcntl, json, os, re, secrets, signal, stat, subprocess, sys, time
 
-SLOT_DIR = "/run/lock/emuwiz-cargo-build-slots"
+# Only the launcher makes this folder. cargo-iso makes its own (EMUWIZ_CARGO_SLOT_DIR) group-writable
+# under umask 002, so that setting must not name it.
+SLOT_DIR = "/run/lock/emuwiz-cargo-jobs"
 SLOTS, JOBS = 2, 8
 # building the library tests of archivefs-core / -gui; all tests of archivefs-cli; the whole
 # workspace's check and clippy with --all-targets

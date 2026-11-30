@@ -16,7 +16,7 @@ if sys.argv[1:2] != ["--inside"]:
     os.execvp("bwrap", box(["--bind", mem, "/proc/meminfo", "--bind", mem, "/tmp/meminfo"], *sys.argv[1:]))
 TOP = os.environ["TOP_CHECKOUT"]; OLD = sys.argv[2:]
 assert not os.access(TOP, os.W_OK) and not os.access("/home", os.W_OK), "not in the sandbox"
-SLOTS = "/run/lock/emuwiz-cargo-build-slots"; MOST = min(8, os.cpu_count())
+SLOTS = os.environ.get("SLOTS_UNDER_TEST", "/run/lock/emuwiz-cargo-jobs"); OLDDIR = "/run/lock/emuwiz-cargo-build-slots"; MOST = min(8, os.cpu_count())
 passed = failed = 0
 def ok(name, got, want=True):
     global passed, failed
@@ -76,6 +76,24 @@ if OLD == ["own-list"]:  # a build inside a build in its own process list; nothi
     ok("the other slot is taken", len(held), 1); rc = done(p)[0]
     ok("a build inside a build in its own process list does not wait, with both slots taken", (rc, open(f"/tmp/log/{p.call}.nestrc").read().strip() if there(p, "nestrc") else None), (0, "0"))
     sys.exit(failed > 0)
+# --- the folder under the real umask 002, whoever starts first (2026-11-30: cargo-iso, told to use the
+# launcher's folder, made it group-writable first and the launcher rightly refused every build)
+os.umask(0o002)
+def private(): s = os.stat(SLOTS); return (s.st_uid, s.st_mode & 0o777)
+def fresh_lock():
+    for d in (SLOTS, OLDDIR): shutil.rmtree(d, ignore_errors=True)  # inside the sandbox's own /run/lock only
+for iso_env in ({}, {"EMUWIZ_CARGO_SLOT_DIR": OLDDIR}):  # unset, or a session that inherited the first install's setting
+    why = "inherited setting" if iso_env else "no setting"
+    for order in ("cargo-iso first", "launcher first"):
+        fresh_lock(); steps = [ISO + ["check"], ["cargo", "check"]]
+        if order == "launcher first": steps.reverse()
+        for i, cmd in enumerate(steps):
+            p = run(cmd, home="/tmp/homeU", **iso_env); ok(f"umask 002, {why}, {order}: build {i + 1}", (p.rc, there(p, "run")), (0, True))
+            ok(f"umask 002, {why}, {order}: the folder is private after {i + 1}", private(), (os.getuid(), 0o700))
+    if iso_env: ok("cargo-iso did make its own folder group-writable", os.stat(OLDDIR).st_mode & 0o777, 0o775)
+fresh_lock(); both = [start(ISO + ["check"], home="/tmp/homeU"), start(["cargo", "check"], home="/tmp/homeV")]
+ok("umask 002, both at once on an empty /run/lock (as after a restart)", [done(p)[0] for p in both], [0, 0]); ok("and the folder is private", private(), (os.getuid(), 0o700))
+os.chmod(SLOTS, 0o775); p = run(ISO + ["check"], home="/tmp/homeU"); ok("a group-writable folder is still refused through cargo-iso", (p.rc, there(p, "run")), (75, False)); ok("and not changed to fit", os.stat(SLOTS).st_mode & 0o777, 0o775); fresh_lock()
 # --- jobs, in every checkout
 for w in [TOP, *OLD]:
     n = os.path.basename(w)
