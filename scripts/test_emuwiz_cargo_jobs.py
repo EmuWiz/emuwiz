@@ -1,0 +1,154 @@
+#!/usr/bin/python3 -I
+# Tests for scripts/emuwiz-cargo-jobs: scripts/test_emuwiz_cargo_jobs.py [other checkouts...]
+# It starts itself again in a sandbox: the whole disk read-only, /tmp and /run/lock private
+# memory filesystems, no network, its own process list. It builds nothing, uses a fake
+# cargo, and stops only processes it started.
+import fcntl, os, signal, subprocess, sys, time
+HERE = os.path.dirname(os.path.realpath(__file__)); TOP = os.path.dirname(HERE)
+LAUNCHER = os.environ.get("LAUNCHER_UNDER_TEST", HERE + "/emuwiz-cargo-jobs")
+if sys.argv[1:2] != ["--inside"]:
+    os.execvp("bwrap", ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/lock",
+        "--ro-bind", LAUNCHER, "/tmp/launcher", "--ro-bind", os.path.realpath(__file__), "/tmp/tests.py", "--unshare-net", "--unshare-pid",
+        "--die-with-parent", "--chdir", "/tmp", "--setenv", "TOP_CHECKOUT", os.environ.get("TOP_CHECKOUT", TOP), "/usr/bin/python3", "-I", "/tmp/tests.py", "--inside", *sys.argv[1:]])
+TOP = os.environ["TOP_CHECKOUT"]; OLD = sys.argv[2:]
+assert not os.access(TOP, os.W_OK) and not os.access("/home", os.W_OK), "not in the sandbox"
+SLOTS = "/run/lock/emuwiz-cargo-build-slots"; MOST = min(8, os.cpu_count())
+passed = failed = 0
+def ok(name, got, want=True):
+    global passed, failed
+    if got == want: passed += 1; print("ok   -", name)
+    else: failed += 1; print(f"FAIL - {name}: got {got!r}, expected {want!r}")
+for d in ("first", "real", "log", "targets/emuwiz-cargo-targets", "other"): os.makedirs("/tmp/" + d)
+os.symlink("/tmp/launcher", "/tmp/first/cargo")
+with open("/tmp/real/cargo", "w") as f: f.write(r'''#!/bin/bash
+n=/tmp/log/$CALL
+{ echo "jobs=${CARGO_BUILD_JOBS-unset}"; echo "make=${MAKEFLAGS-}${CARGO_MAKEFLAGS-}"; echo "args=$*"; } > "$n.out"
+echo $$ > "$n.pid"
+trap 'echo TERM > "$n.sig"; exit 143' TERM
+trap 'echo INT > "$n.sig"; exit 130' INT
+touch "$n.run"
+if [ -n "${DAEMON:-}" ]; then (trap - TERM; exec setsid sleep 30) >/dev/null 2>&1 & fi
+if [ -n "${NEST:-}" ]; then c=$NEST; unset NEST; CALL=$CALL.nested bash -c "$c"; echo $? > "$n.nestrc"; fi
+if [ -n "${HOLD:-}" ]; then while [ ! -e "$n.go" ]; do sleep 0.05; done; fi
+touch "$n.end"; exit "${EXIT:-0}"
+''')
+os.chmod("/tmp/real/cargo", 0o755); os.chmod("/tmp/launcher", 0o755) if os.access("/tmp/launcher", os.W_OK) else None
+num = 0
+def start(cmd, cwd=TOP, home="/tmp/homeA", **kw):
+    global num; num += 1; call = f"c{num}"
+    os.makedirs(home, exist_ok=True)
+    e = {"PATH": "/tmp/first:/tmp/real:/usr/bin:/bin", "HOME": home, "EMUWIZ_TARGET_ROOT": "/tmp/targets/emuwiz-cargo-targets", "CALL": call,
+         "EMUWIZ_CARGO_LOW_DEBUG": "0", **{k: v for k, v in kw.items() if v is not None}}
+    p = subprocess.Popen(cmd, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    p.call = call; return p
+def there(p, what): return os.path.exists(f"/tmp/log/{p.call}.{what}")
+def until(f, sec=15):
+    end = time.time() + sec
+    while time.time() < end:
+        if f(): return True
+        time.sleep(0.02)
+    return bool(f())
+def out(call, key):
+    try: return next(l[len(key) + 1:] for l in open(f"/tmp/log/{call}.out").read().split("\n") if l.startswith(key + "="))
+    except OSError: return None
+def go(*ps):
+    for p in ps: open(f"/tmp/log/{p.call}.go", "w").close()
+def done(p, sec=20):
+    try: o, e = p.communicate(timeout=sec); return p.returncode, e
+    except subprocess.TimeoutExpired: p.kill(); p.communicate(); return "stuck", ""
+def run(cmd, **kw): p = start(cmd, **kw); rc, e = done(p); p.err = e; p.rc = rc; return p
+ISO = ["scripts/cargo-iso"]
+# --- jobs, in every checkout
+for w in [TOP, *OLD]:
+    n = os.path.basename(w)
+    ok(f"{n}: no setting", out(run(ISO + ["check"], cwd=w).call, "jobs"), str(MOST))
+    ok(f"{n}: 24 is lowered", out(run(ISO + ["check"], cwd=w, CARGO_BUILD_JOBS="24").call, "jobs"), str(MOST))
+    ok(f"{n}: 3 is kept", out(run(ISO + ["check"], cwd=w, CARGO_BUILD_JOBS="3").call, "jobs"), "3")
+    ok(f"{n}: -j 24 is lowered, the test's own is not", out(run(ISO + ["test", "-j", "24", "--", "-j", "24"], cwd=w).call, "args"), f"test -j {MOST} -- -j 24")
+    ok(f"{n}: exit status", run(ISO + ["check"], cwd=w, EXIT="7").rc, 7)
+    p = run(ISO + ["check"], cwd=w, NEST="scripts/cargo-iso check -j 24", CARGO_BUILD_JOBS="24")
+    ok(f"{n}: a nested cargo-iso", (p.rc, out(p.call + ".nested", "jobs"), out(p.call + ".nested", "args")), (0, str(MOST), f"check -j {MOST}"))
+for j in ("0", "-1", "default", "9x", "008", "9" * 20): ok(f"CARGO_BUILD_JOBS={j}", out(run(["cargo", "check"], CARGO_BUILD_JOBS=j).call, "jobs"), str(MOST))
+ok("quiet when nothing is lowered", run(["cargo", "check"]).err, "")
+ok("says what it lowered", "at most" in run(["cargo", "check"], CARGO_BUILD_JOBS="20").err)
+for a, want in (("build -j24", f"build -j{MOST}"), ("build -j=24", f"build -j{MOST}"), ("build --jobs 24", f"build --jobs {MOST}"), ("build --jobs=24", f"build --jobs={MOST}"),
+                ("build -vj24", f"build -vj{MOST}"), ("build -j default", f"build -j {MOST}"), ("build -j 2", "build -j 2"), ("build --config build.jobs=24", f"build -j {MOST} --config build.jobs=24"),
+                ("+stable --config=build.jobs=24 test --lib", f"+stable --config=build.jobs=24 test -j {MOST} --lib"), ("build --config x=1 -j 2", "build --config x=1 -j 2"),
+                ("test -p jobs -pj24 -F j24", "test -p jobs -pj24 -F j24"), ("run x -j 24", "run x -j 24"), ("metadata --config a=1", "metadata --config a=1")):
+    ok(a, out(run(["cargo", *a.split()]).call, "args"), want)
+ok("a make's job server is not used", out(run(["cargo", "check"], MAKEFLAGS="-j24", CARGO_MAKEFLAGS="-j24").call, "make"), "")
+p = run(["cargo", "check"], NEST="CARGO_MAKEFLAGS=-j8 cargo check"); ok("an outer build's job server is", out(p.call + ".nested", "make"), "-j8")
+# --- one queue: different HOMEs, sessions, checkouts, and everything that could move or lift it
+old = (OLD + [TOP])[0]
+a = start(ISO + ["check"], cwd=old, home="/tmp/homeA", HOLD="1"); b = start(ISO + ["check"], cwd=TOP, home="/tmp/homeB", HOLD="1", EMUWIZ_CARGO_SLOT_DIR="/tmp/elsewhere")
+ok("two builds from two homes run", until(lambda: there(a, "run") and there(b, "run")))
+more = [start(ISO + ["check"], cwd=TOP, home="/tmp/homeC", HOLD="1"), start(ISO + ["test"], cwd=old, home="/tmp/homeD", HOLD="1", EMUWIZ_CARGO_MAX_BUILDS="0"),
+        start(ISO + ["check"], cwd=TOP, home="/tmp/homeE", HOLD="1", EMUWIZ_CARGO_SLOT="0", EMUWIZ_CARGO_GLOBAL="0 " + "0" * 32), start(["cargo", "clippy"], home="/tmp/homeF", HOLD="1"),
+        start(ISO + ["--rust-analyzer", "check"], cwd=TOP, home="/tmp/homeG", HOLD="1"),
+        start(["env", "-i", "PATH=/tmp/first:/tmp/real:/usr/bin:/bin", "HOME=/tmp/homeH", "CALL=bare", "HOLD=1", "cargo", "build"], home="/tmp/homeH")]
+more[-1].call = "bare"
+time.sleep(2.5)
+ok("six more, however started, all wait", [there(p, "run") for p in more], [False] * 6)
+ok("exactly the two slots are locked", sorted(os.listdir(SLOTS)), ["global-0.lock", "global-1.lock"])
+light = run(["cargo", "metadata"]); ok("a command that builds nothing does not wait", light.rc, 0)
+other = run(["cargo", "build", "-j", "24"], cwd="/tmp/other", CARGO_BUILD_JOBS="24"); ok("another project does not wait and is untouched", (other.rc, out(other.call, "jobs"), out(other.call, "args")), (0, "24", "build -j 24"))
+go(a); ok("a finished build ends with its status", done(a)[0], 0)
+ok("one waiting build starts, and only one", until(lambda: sum(there(p, "run") for p in more) == 1) and (time.sleep(1.2) or sum(there(p, "run") for p in more)), 1)
+most_at_once = 0
+def running(): return sum(there(p, "run") and not there(p, "end") for p in [b, *more])
+go(b); done(b)
+end = time.time() + 40
+while time.time() < end and not all(there(p, "end") for p in more):
+    most_at_once = max(most_at_once, running())
+    for p in more:
+        if there(p, "run") and not there(p, "go"): time.sleep(0.4); most_at_once = max(most_at_once, running()); go(p)
+    time.sleep(0.05)
+ok("all six finish", [done(p)[0] for p in more], [0] * 6); ok("never more than two at once", most_at_once, 2)
+# --- release and failures
+def free():
+    n = 0
+    for i in (0, 1):
+        with open(f"{SLOTS}/global-{i}.lock") as f:
+            try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); n += 1
+            except BlockingIOError: pass
+    return n
+ok("both slots are free at the end", free(), 2)
+a = start(["cargo", "check"], HOLD="1"); until(lambda: there(a, "run")); ok("a build holds one slot", free(), 1)
+os.kill(a.pid, signal.SIGTERM); rc = done(a)[0]; ok("TERM reaches cargo, whose status is returned", (open(f"/tmp/log/{a.call}.sig").read().strip(), rc), ("TERM", 143)); ok("and the slot is free", free(), 2)
+a = start(["cargo", "check"], HOLD="1"); until(lambda: there(a, "run")); os.kill(a.pid, signal.SIGINT); ok("INT too", (done(a)[0], free()), (130, 2))
+a = start(["cargo", "check"], HOLD="1"); until(lambda: there(a, "run")); os.killpg(a.pid, signal.SIGINT); ok("Ctrl-C (the whole group) too", (done(a)[0], free()), (130, 2))
+a = start(["cargo", "check"], HOLD="1"); until(lambda: there(a, "run")); cp = int(open(f"/tmp/log/{a.call}.pid").read()); os.kill(a.pid, signal.SIGKILL); a.wait()
+def alive(pid):
+    try: return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError: return False
+ok("killed outright: cargo ends and the slot is free", until(lambda: not alive(cp)) and free(), 2)
+a = start(["cargo", "check"], HOLD="1"); until(lambda: there(a, "run")); cp = int(open(f"/tmp/log/{a.call}.pid").read()); os.kill(cp, signal.SIGKILL); ok("cargo killed: the same signal is reported, slot free", (done(a)[0], free()), (-9, 2))
+a = start(["cargo", "check"], HOLD="1"); b = start(["cargo", "check"], HOLD="1"); until(lambda: there(a, "run") and there(b, "run")); c = start(["cargo", "check"]); time.sleep(0.8)
+os.kill(c.pid, signal.SIGINT); rc = done(c)[0]; ok("a waiting build can be interrupted and starts nothing", (rc != 0, there(c, "run")), (True, False))
+c = start(["cargo", "check"]); time.sleep(0.8); os.kill(a.pid, signal.SIGKILL); a.wait(); ok("a waiting build starts after a holder is killed", done(c)[0], 0); go(b); done(b)
+p = run(["cargo", "check"], DAEMON="1"); ok("a daemon left behind keeps no slot", (p.rc, free()), (0, 2))
+a = start(["cargo", "check"], HOLD="1"); until(lambda: there(a, "run"))
+for name, nest in (("a build inside a build", "cargo check"), ("with an empty environment", "env -i PATH=$PATH HOME=/tmp/x CALL=$CALL cargo check"), ("with another HOME", "HOME=/tmp/y scripts/cargo-iso check"),
+                   ("in its own process list", "unshare -Urpf --mount-proc env cargo check" if os.path.exists("/usr/bin/unshare") else "cargo check")):
+    p = run(["cargo", "check"], NEST=nest); ok(f"{name} does not wait, with both slots taken", (p.rc, open(f"/tmp/log/{p.call}.nestrc").read().strip() if there(p, "nestrc") else None), (0, "0"))
+go(a); done(a)
+# --- cargo-iso's own queue pointed at the same folder: no waiting for itself, still two
+same = {"EMUWIZ_CARGO_SLOT_DIR": SLOTS}
+a, b = (start(ISO + ["check"], home=f"/tmp/homeS{i}", HOLD="1", **same) for i in (1, 2))
+ok("the same folder for cargo-iso's own queue: two run", until(lambda: there(a, "run") and there(b, "run")))
+c, d = start(ISO + ["check"], cwd=old, home="/tmp/homeS3", HOLD="1", **same), start(ISO + ["check"], home="/tmp/homeS4", HOLD="1"); time.sleep(1.5)
+ok("and two more wait", [there(c, "run"), there(d, "run")], [False, False]); go(a, b, c, d); ok("all four finish", [done(p)[0] for p in (a, b, c, d)], [0] * 4)
+p = run(ISO + ["check"], NEST="scripts/cargo-iso check", **same); ok("and a nested one does not wait", (p.rc, open(f"/tmp/log/{p.call}.nestrc").read().strip()), (0, "0"))
+# --- a folder that cannot be trusted refuses, never builds outside the queue
+def refused(name):
+    p = run(["cargo", "check"]); ok(name, (p.rc, there(p, "run")), (75, False))
+os.rename(SLOTS, SLOTS + ".kept"); os.symlink("/tmp/other", SLOTS); refused("a link for the folder is refused"); os.unlink(SLOTS)
+open(SLOTS, "w").close(); refused("a file for the folder is refused"); os.unlink(SLOTS)
+os.mkdir(SLOTS); os.chmod(SLOTS, 0o777); refused("a folder others can write is refused"); os.chmod(SLOTS, 0o700)
+os.symlink("/tmp/other/x", SLOTS + "/global-0.lock"); refused("a link for a slot is refused"); os.unlink(SLOTS + "/global-0.lock")
+os.mkfifo(SLOTS + "/global-0.lock"); refused("a pipe for a slot is refused, not waited for"); os.unlink(SLOTS + "/global-0.lock")
+os.mkdir(SLOTS + "/global-0.lock"); refused("a folder for a slot is refused"); os.rmdir(SLOTS + "/global-0.lock")
+os.chmod(SLOTS, 0o500); refused("a folder it cannot write is refused"); os.chmod(SLOTS, 0o700)
+ok("and builds again once it is sound", run(["cargo", "check"]).rc, 0)
+ok("no cargo behind it", run(["cargo", "check"], PATH="/tmp/first:/usr/bin:/bin").rc, 127)
+print(f"\nemuwiz-cargo-jobs tests: {passed} passed, {failed} failed"); sys.exit(failed != 0)

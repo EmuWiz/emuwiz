@@ -1,85 +1,241 @@
-#!/usr/bin/env bash
-# emuwiz-cargo-jobs - stands in front of cargo on PATH (installed as ~/.local/bin/cargo)
-# and gives every EmuWiz build at most 8 jobs, whichever worktree or copy of cargo-iso it
-# comes from. Lower settings are kept. Any other project's cargo is started unchanged.
-# It only sets CARGO_BUILD_JOBS / lowers -j and then becomes the real cargo (exec), so
-# exit status, signals, process identity and cargo-iso's own locks are as before.
+#!/usr/bin/python3 -I
+# emuwiz-cargo-jobs - stands in front of cargo on PATH (installed as ~/.local/bin/cargo).
+#
+# Every EmuWiz build, whichever worktree, session, HOME or copy of cargo-iso it comes
+# from (many copies have no queue, and a queue under HOME is another one in a scratch
+# profile), gets:
+#   * one of TWO global build slots, in one fixed folder outside every home;
+#   * at most 8 jobs. Lower settings are kept.
 # An EmuWiz build: CARGO_TARGET_DIR lies in a folder named emuwiz-cargo-targets, or the
-# working directory is inside a checkout that has scripts/cargo-iso.
-# Not covered: a cargo started by its full path.
-set -u
-self=$(readlink -f -- "${BASH_SOURCE[0]}")
-real=
-IFS=: read -r -a dirs <<<"$PATH"
-for d in "${dirs[@]}"; do
-  if [ -x "${d:-.}/cargo" ] && [ ! -d "${d:-.}/cargo" ] && [ "$(readlink -f -- "${d:-.}/cargo")" != "$self" ]; then real=${d:-.}/cargo; break; fi
-done
-[ -n "$real" ] || { echo "emuwiz-cargo-jobs: no cargo found on PATH" >&2; exit 127; }
+# working directory is inside a checkout with scripts/cargo-iso. Any other project's
+# cargo, and commands that build nothing, are started unchanged and take no slot.
+#
+# The slot is held by this process, which waits for cargo: a daemon cargo leaves behind
+# never keeps it. Signals are passed on; if this process is killed outright, the kernel
+# frees the slot and ends cargo, so cargo never builds without one. A build inside a
+# build (an ancestor holds a slot, or the slot's token was handed down into another
+# process list) waits for nothing. Nothing in the environment moves the folder, raises
+# the number of slots or skips the queue, and a folder that cannot be used safely
+# refuses the build (exit 75) instead of building outside the queue.
+# Not covered: a cargo started by its full path, or with EMUWIZ_CARGO naming one.
+import ctypes, fcntl, os, re, secrets, signal, stat, subprocess, sys, time
 
-emuwiz=0
-case "${CARGO_TARGET_DIR:-}/" in */emuwiz-cargo-targets/*) emuwiz=1 ;; esac
-d=$PWD
-while [ "$emuwiz" -eq 0 ] && [ -n "$d" ]; do
-  [ -f "$d/scripts/cargo-iso" ] && [ -f "$d/Cargo.toml" ] && emuwiz=1
-  d=${d%/*}
-done
-[ "$emuwiz" -eq 1 ] || exec "$real" "$@"
+SLOT_DIR = "/run/lock/emuwiz-cargo-build-slots"
+SLOTS, JOBS = 2, 8
+LIGHT = {"fmt", "metadata", "tree", "version", "help", "search", "info", "login", "logout", "init", "new",
+         "add", "remove", "rm", "update", "fetch", "vendor", "generate-lockfile", "locate-project", "pkgid",
+         "read-manifest", "verify-project", "clean", "config", "owner", "yank", "uninstall"}
+TAKES_J = {"build", "b", "check", "c", "test", "t", "run", "r", "clippy", "doc", "d", "bench", "rustc", "rustdoc",
+           "fix", "install", "package", "publish"}
+VALUE = {"--color", "--manifest-path", "--package", "--bin", "--example", "--test", "--bench", "--features",
+         "--target", "--target-dir", "--profile", "--exclude", "--message-format", "--explain", "-p", "-F", "-Z", "-C"}
+env = os.environ
 
-most=8
-cpus=$(nproc 2>/dev/null) && [ "$cpus" -lt "$most" ] && most=$cpus
-# A whole number from 1 to the limit is kept; anything else becomes the limit.
-within() { [[ "$1" =~ ^[1-9][0-9]?$ ]] && [ "$1" -le "$most" ]; }
-note() { echo "emuwiz-cargo-jobs: $1 lowered: at most $most jobs per EmuWiz build" >&2; }
 
-if ! within "${CARGO_BUILD_JOBS:-}"; then
-  [ -z "${CARGO_BUILD_JOBS:-}" ] || [ "${EMUWIZ_CARGO_JOBS:-}" = "$most" ] || note "CARGO_BUILD_JOBS"
-  export CARGO_BUILD_JOBS=$most
-fi
-# A job server handed down by a make, not by a cargo this launcher started, has its own
-# number of jobs.
-[ -n "${EMUWIZ_CARGO_JOBS:-}" ] || unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
-export EMUWIZ_CARGO_JOBS=$most
+def say(text):
+    print(f"emuwiz-cargo-jobs: {text}", file=sys.stderr, flush=True)
 
-args=() sub= config=0 own=0 value=
-while [ $# -gt 0 ]; do
-  a=$1; shift
-  if [ -n "$value" ]; then
-    case "$value" in
-      jobs) own=1; within "$a" || { note "-j"; a=$most; } ;;
-      config) config=1 ;;
-    esac
-    value=; args+=("$a"); continue
-  fi
-  case "$a" in
-    --) args+=("$a" "$@"); break ;;
-    --jobs) value=jobs ;;
-    --jobs=*) own=1; within "${a#*=}" || { note "-j"; a=--jobs=$most; } ;;
-    --config) value=config ;;
-    --config=*) config=1 ;;
-    --color|--manifest-path|--package|--bin|--example|--test|--bench|--features|--target|--target-dir|--profile|--exclude|--message-format|--explain) value=other ;;
-    --*) ;;
-    -p|-F|-Z|-C) value=other ;;
-    -[pFZC]*) ;;
-    -*j*)
-      # -j N, -jN, -j=N, and behind flags without a value (-vj N).
-      if [[ "$a" =~ ^(-[vqrhVnk]*j)=?(.*)$ ]]; then
-        flag=${BASH_REMATCH[1]} number=${BASH_REMATCH[2]}
-        if [ -z "$number" ]; then value=jobs
-        else own=1; within "$number" || { note "-j"; a=$flag$most; }; fi
-      fi ;;
-    -*|+*) ;;
-    *)
-      if [ -z "$sub" ]; then sub=${#args[@]}
-      # What follows the first plain word of "run" is for the program.
-      elif [[ "${args[$sub]}" =~ ^(run|r)$ ]]; then args+=("$a" "$@"); break; fi ;;
-  esac
-  args+=("$a")
-done
-# --config may set build.jobs and beats the environment; -j beats --config.
-if [ "$config" -eq 1 ] && [ "$own" -eq 0 ] && [ -n "$sub" ]; then
-  case "${args[$sub]}" in
-    build|b|check|c|test|t|run|r|clippy|doc|d|bench|rustc|rustdoc|fix|install|package|publish)
-      args=("${args[@]:0:$sub+1}" -j "$CARGO_BUILD_JOBS" "${args[@]:$sub+1}") ;;
-  esac
-fi
-exec "$real" "${args[@]}"
+
+def real_cargo():
+    me = os.path.realpath(__file__)
+    for d in env.get("PATH", "").split(":"):
+        p = os.path.join(d or ".", "cargo")
+        if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.realpath(p) != me:
+            return p
+    say("no cargo found on PATH")
+    sys.exit(127)
+
+
+def is_emuwiz():
+    if "/emuwiz-cargo-targets/" in env.get("CARGO_TARGET_DIR", "") + "/":
+        return True
+    d = os.getcwd()
+    while True:
+        if os.path.isfile(d + "/scripts/cargo-iso") and os.path.isfile(d + "/Cargo.toml"):
+            return True
+        if d in ("/", ""):
+            return False
+        d = os.path.dirname(d)
+
+
+def within(text, most):
+    """A whole number from 1 to the limit is kept; anything else becomes the limit."""
+    return bool(re.fullmatch(r"[1-9][0-9]?", text)) and int(text) <= most
+
+
+def limited(argv, most):
+    """The arguments with -j at most `most`, and the subcommand."""
+    out, sub, config, own, value = [], None, False, False, None
+
+    def cap(text):
+        nonlocal own
+        own = True
+        if within(text, most):
+            return text
+        say(f"-j {text} lowered: at most {most} jobs per EmuWiz build")
+        return str(most)
+
+    for i, a in enumerate(argv):
+        if value:
+            if value == "jobs":
+                a = cap(a)
+            config = config or value == "config"
+            value = None
+        elif a == "--":
+            out += argv[i:]
+            break
+        elif a in ("--jobs", "--config"):
+            value = a[2:]
+        elif a.startswith("--jobs="):
+            a = "--jobs=" + cap(a[7:])
+        elif a.startswith("--config="):
+            config = True
+        elif a in VALUE:
+            value = "other"
+        elif a.startswith("--") or re.match(r"-[pFZC]", a):
+            pass
+        elif m := re.fullmatch(r"(-[vqrhVnk]*j)=?(.*)", a):  # -j N, -jN, -j=N, -vj N
+            if m[2]:
+                a = m[1] + cap(m[2])
+            else:
+                value = "jobs"
+        elif a[:1] in ("-", "+"):
+            pass
+        elif sub is None:
+            sub = len(out)
+        elif out[sub] in ("run", "r"):  # the rest is for the program
+            out += argv[i:]
+            break
+        out.append(a)
+    # --config may set build.jobs and beats the environment; -j beats --config.
+    if config and not own and sub is not None and out[sub] in TAKES_J:
+        out[sub + 1:sub + 1] = ["-j", env["CARGO_BUILD_JOBS"]]
+    return out, (out[sub] if sub is not None else None)
+
+
+def refuse(why):
+    say(f"the build queue cannot be used ({why}); not building outside it")
+    sys.exit(75)
+
+
+def open_slot(i):
+    """The folder and the slot file must be ours and not links."""
+    try:
+        try:
+            os.mkdir(SLOT_DIR, 0o700)
+        except FileExistsError:
+            pass
+        d = os.open(SLOT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        s = os.fstat(d)
+        if s.st_uid != os.getuid() or s.st_mode & 0o022:
+            refuse(f"{SLOT_DIR} is not a private folder of this user")
+        f = os.open(f"global-{i}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=d)
+        os.close(d)
+        s = os.fstat(f)
+        if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid():
+            refuse(f"{SLOT_DIR}/global-{i}.lock is not a plain file of this user")
+        return f
+    except OSError as e:
+        refuse(str(e))
+
+
+def started(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+
+
+def nested():
+    """An ancestor holds a slot: by the record in the locked slot file, or by its token
+    when the holder is outside this process list."""
+    me, ours = os.getpid(), set()
+    while me > 0 and (s := started(me)):
+        ours.add(f"{me}:{s[19]}")
+        me = int(s[1])
+    for i in range(SLOTS):
+        f = open_slot(i)
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            who, _, token = os.read(f, 200).decode("ascii", "replace").strip().partition(" ")
+            if who in ours or (token and env.get("EMUWIZ_CARGO_GLOBAL") == f"{i} {token}"):
+                return True
+        finally:
+            os.close(f)
+    return False
+
+
+def take():
+    told = False
+    while True:
+        for i in range(SLOTS):
+            f = open_slot(i)
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(f)
+                continue
+            token = secrets.token_hex(16)
+            s = started(os.getpid())
+            os.ftruncate(f, 0)
+            os.pwrite(f, f"{os.getpid()}:{s[19]} {token}\n".encode(), 0)
+            env["EMUWIZ_CARGO_GLOBAL"] = f"{i} {token}"
+            if told:
+                say("build slot free; starting")
+            return f
+        if not told:
+            say(f"{SLOTS} EmuWiz builds are already running on this machine; this one starts as soon as one finishes")
+            told = True
+        time.sleep(0.3)
+
+
+def main():
+    cargo, argv = real_cargo(), sys.argv[1:]
+    if not is_emuwiz():
+        os.execv(cargo, [cargo, *argv])
+    most = min(JOBS, os.cpu_count() or JOBS)
+    asked = env.get("CARGO_BUILD_JOBS", "")
+    if not within(asked, most):
+        if asked:
+            say(f"CARGO_BUILD_JOBS={asked} lowered: at most {most} jobs per EmuWiz build")
+        env["CARGO_BUILD_JOBS"] = str(most)
+    argv, sub = limited(argv, most)
+    if sub is None or sub in LIGHT:
+        os.execv(cargo, [cargo, *argv])
+    if nested():  # its job server, if any, is the outer build's, already limited
+        os.execv(cargo, [cargo, *argv])
+    for k in ("MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"):  # a make's job server has its own number
+        env.pop(k, None)
+    slot = take()
+    me, libc = os.getpid(), ctypes.CDLL(None)
+
+    def in_child():
+        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+        if os.getppid() != me:
+            os._exit(143)
+
+    passed = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2)
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, passed)
+    try:
+        child = subprocess.Popen([cargo, *argv], preexec_fn=in_child)
+    except OSError as e:
+        say(f"{cargo} could not be started: {e}")
+        sys.exit(126)
+    for s in passed:
+        signal.signal(s, lambda n, _: child.poll() is None and child.send_signal(n))
+    signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    rc = child.wait()
+    os.ftruncate(slot, 0)
+    os.close(slot)
+    if rc < 0:
+        if -rc != signal.SIGKILL:
+            signal.signal(-rc, signal.SIG_DFL)
+        os.kill(me, -rc)
+        sys.exit(128 - rc)
+    sys.exit(rc)
+
+
+main()
