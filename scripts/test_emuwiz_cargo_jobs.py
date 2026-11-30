@@ -3,13 +3,17 @@
 # It starts itself again in a sandbox: the whole disk read-only, /tmp and /run/lock private
 # memory filesystems, no network, its own process list. It builds nothing, uses a fake
 # cargo, and stops only processes it started.
-import fcntl, os, signal, subprocess, sys, time
+import fcntl, os, shutil, signal, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.realpath(__file__)); TOP = os.path.dirname(HERE)
 LAUNCHER = os.environ.get("LAUNCHER_UNDER_TEST", HERE + "/emuwiz-cargo-jobs")
 if sys.argv[1:2] != ["--inside"]:
-    os.execvp("bwrap", ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/lock",
+    mem = tempfile.NamedTemporaryFile(prefix="meminfo-", delete=False).name  # the sandbox's /proc/meminfo
+    with open(mem, "w") as f: f.write("MemAvailable: 209715200 kB\n")
+    def box(fake, *args): return ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/lock", *fake,
         "--ro-bind", LAUNCHER, "/tmp/launcher", "--ro-bind", os.path.realpath(__file__), "/tmp/tests.py", "--unshare-net", "--unshare-pid",
-        "--die-with-parent", "--chdir", "/tmp", "--setenv", "TOP_CHECKOUT", os.environ.get("TOP_CHECKOUT", TOP), "/usr/bin/python3", "-I", "/tmp/tests.py", "--inside", *sys.argv[1:]])
+        "--die-with-parent", "--chdir", "/tmp", "--setenv", "TOP_CHECKOUT", os.environ.get("TOP_CHECKOUT", TOP), "/usr/bin/python3", "-I", "/tmp/tests.py", "--inside", *args]
+    if subprocess.call(box([], "own-list")): sys.exit(1)
+    os.execvp("bwrap", box(["--bind", mem, "/proc/meminfo", "--bind", mem, "/tmp/meminfo"], *sys.argv[1:]))
 TOP = os.environ["TOP_CHECKOUT"]; OLD = sys.argv[2:]
 assert not os.access(TOP, os.W_OK) and not os.access("/home", os.W_OK), "not in the sandbox"
 SLOTS = "/run/lock/emuwiz-cargo-build-slots"; MOST = min(8, os.cpu_count())
@@ -27,6 +31,11 @@ echo $$ > "$n.pid"
 trap 'echo TERM > "$n.sig"; exit 143' TERM
 trap 'echo INT > "$n.sig"; exit 130' INT
 touch "$n.run"
+case "${ROLE:-}" in
+  compile) /tmp/real/rustc -I -c "import time; b = bytearray(${ALLOC:-0} << 20); b[::4096] = b'x' * len(b[::4096]); open('$n.up', 'w'); time.sleep(60)" & kid=$! ;;
+  tests) /tmp/t/deps/archivefs_core-1 60 & kid=$!; touch "$n.up" ;;
+esac
+trap '[ -z "${kid:-}" ] || kill $kid' EXIT
 if [ -n "${DAEMON:-}" ]; then (trap - TERM; exec setsid sleep 30) >/dev/null 2>&1 & fi
 if [ -n "${NEST:-}" ]; then c=$NEST; unset NEST; CALL=$CALL.nested bash -c "$c"; echo $? > "$n.nestrc"; fi
 if [ -n "${HOLD:-}" ]; then while [ ! -e "$n.go" ]; do sleep 0.05; done; fi
@@ -58,6 +67,15 @@ def done(p, sec=20):
     except subprocess.TimeoutExpired: p.kill(); p.communicate(); return "stuck", ""
 def run(cmd, **kw): p = start(cmd, **kw); rc, e = done(p); p.err = e; p.rc = rc; return p
 ISO = ["scripts/cargo-iso"]
+if OLD == ["own-list"]:  # a build inside a build in its own process list; nothing is mounted over /proc here
+    p = start(["cargo", "check"], NEST="sleep 1; unshare -Urpf --mount-proc env cargo check"); until(lambda: there(p, "run")); held = []
+    for i in (0, 1):
+        f = open(f"{SLOTS}/global-{i}.lock", "a") if os.path.exists(f"{SLOTS}/global-{i}.lock") else open(os.open(f"{SLOTS}/global-{i}.lock", os.O_RDWR | os.O_CREAT, 0o600), "r+")
+        try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); held.append(f)
+        except BlockingIOError: pass
+    ok("the other slot is taken", len(held), 1); rc = done(p)[0]
+    ok("a build inside a build in its own process list does not wait, with both slots taken", (rc, open(f"/tmp/log/{p.call}.nestrc").read().strip() if there(p, "nestrc") else None), (0, "0"))
+    sys.exit(failed > 0)
 # --- jobs, in every checkout
 for w in [TOP, *OLD]:
     n = os.path.basename(w)
@@ -89,7 +107,7 @@ more = [start(ISO + ["check"], cwd=TOP, home="/tmp/homeC", HOLD="1"), start(ISO 
 more[-1].call = "bare"
 time.sleep(2.5)
 ok("six more, however started, all wait", [there(p, "run") for p in more], [False] * 6)
-ok("exactly the two slots are locked", sorted(os.listdir(SLOTS)), ["global-0.lock", "global-1.lock"])
+ok("exactly the two slots are locked", sorted(x for x in os.listdir(SLOTS) if x.startswith("global")), ["global-0.lock", "global-1.lock"])
 light = run(["cargo", "metadata"]); ok("a command that builds nothing does not wait", light.rc, 0)
 other = run(["cargo", "build", "-j", "24"], cwd="/tmp/other", CARGO_BUILD_JOBS="24"); ok("another project does not wait and is untouched", (other.rc, out(other.call, "jobs"), out(other.call, "args")), (0, "24", "build -j 24"))
 go(a); ok("a finished build ends with its status", done(a)[0], 0)
@@ -128,10 +146,70 @@ os.kill(c.pid, signal.SIGINT); rc = done(c)[0]; ok("a waiting build can be inter
 c = start(["cargo", "check"]); time.sleep(0.8); os.kill(a.pid, signal.SIGKILL); a.wait(); ok("a waiting build starts after a holder is killed", done(c)[0], 0); go(b); done(b)
 p = run(["cargo", "check"], DAEMON="1"); ok("a daemon left behind keeps no slot", (p.rc, free()), (0, 2))
 a = start(["cargo", "check"], HOLD="1"); until(lambda: there(a, "run"))
-for name, nest in (("a build inside a build", "cargo check"), ("with an empty environment", "env -i PATH=$PATH HOME=/tmp/x CALL=$CALL cargo check"), ("with another HOME", "HOME=/tmp/y scripts/cargo-iso check"),
-                   ("in its own process list", "unshare -Urpf --mount-proc env cargo check" if os.path.exists("/usr/bin/unshare") else "cargo check")):
+for name, nest in (("a build inside a build", "cargo check"), ("with an empty environment", "env -i PATH=$PATH HOME=/tmp/x CALL=$CALL cargo check"), ("with another HOME", "HOME=/tmp/y scripts/cargo-iso check")):
     p = run(["cargo", "check"], NEST=nest); ok(f"{name} does not wait, with both slots taken", (p.rc, open(f"/tmp/log/{p.call}.nestrc").read().strip() if there(p, "nestrc") else None), (0, "0"))
 go(a); done(a)
+# --- memory: which two builds run together
+os.makedirs("/tmp/t/deps"); shutil.copy("/usr/bin/sleep", "/tmp/t/deps/archivefs_core-1"); os.symlink("/usr/bin/python3", "/tmp/real/rustc")
+def mem(gib):
+    with open("/tmp/meminfo", "w") as f: f.write(f"MemTotal: 1 kB\nMemAvailable: {int(gib * 2**20)} kB\n" if gib is not None else "nothing\n")
+K = ["cargo", "check", "--workspace", "--all-targets"]; Y = ["cargo", "clippy", "--workspace", "--all-targets"]; I = ["cargo", "test", "-p", "archivefs-cli"]
+C = ["cargo", "test", "-p", "archivefs-core", "--lib"]; G = ["cargo", "test", "-p", "archivefs-gui", "--lib"]; X = ["cargo", "clippy"]
+LOW = {"CARGO_PROFILE_TEST_DEBUG": "0", "CARGO_PROFILE_DEV_DEBUG": "0"}
+def pair(name, first, role, second, gib, want, alloc="0", after=None, **kw):
+    mem(200); a = start(first, HOLD="1", ROLE=role, ALLOC=alloc, **LOW); until(lambda: there(a, "up" if role else "run"))
+    mem(gib); b = start(second, HOLD="1", **{**LOW, **kw}); time.sleep(2.2 if not want else 0.2)
+    got = until(lambda: there(b, "run"), 4) if want else there(b, "run"); ok(f"{name}, {gib} GiB free: {'start' if want else 'wait'}", got, want)
+    if after: after(a, b)
+    go(a); done(a); ok(f"{name}: the second runs once the first has ended", until(lambda: there(b, "run"), 5)); go(b); ok(f"{name}: both slots free", (done(b)[0], free()), (0, 2))
+for name, cmd in (("core", C), ("GUI", G), ("unmeasured", X)):
+    for gib in (0.3, None):
+        mem(gib); t0 = time.time(); p = run(cmd, **LOW); ok(f"alone, {name}, {gib} GiB free: starts at once", (p.rc, there(p, "run"), time.time() - t0 < 2, "memory" in p.err), (0, True, True, False))
+for gib, want in ((26.8, True), (22.5, True), (22.3, False)): pair("GUI beside GUI just begun", G, "compile", G, gib, want)
+for gib, want in ((23.6, False), (26.8, False), (32.9, False), (190, False)): pair("core beside core just begun", C, "compile", C, gib, want)
+for a1, b1 in ((C, X), (X, C)): pair("core and unmeasured, plenty free", a1, None, b1, 190, False)
+for nm, cmd, need in (("check", K, 9.0), ("clippy", Y, 9.1), ("CLI", I, 7.7)):
+    for d, want in ((0.2, True), (-0.2, False)):
+        pair(f"{nm} beside GUI", G, "compile", cmd, round(7.7 + need + 7 + d, 1), want); pair(f"GUI beside {nm}", cmd, "compile", G, round(7.7 + need + 7 + d, 1), want)
+        pair(f"{nm} beside core", C, "compile", cmd, round(12.9 + need + 7 + d, 1), want); pair(f"{nm} beside core tests", C, "tests", cmd, round(5.3 + need + 7 + d, 1), want)
+        pair(f"{nm} beside itself", cmd, "compile", cmd, round(2 * need + 7 + d, 1), want)
+pair("GUI beside CLI tests", I, "tests", G, 15.5, True); pair("GUI beside CLI tests", I, "tests", G, 15.1, False)
+pair("a check has no test phase", K, "tests", G, 22.0, False); pair("the ratchet's clippy", G, "compile", [*Y, "--locked", "--message-format=json"], 24.1, True)
+for cmd in (K[:2], K[:3], K + ["-p", "archivefs-core"], K + ["--release"], K + ["--features", "x"], Y[:2], ["cargo", "clippy", "-p", "archivefs-gui"], I + ["--lib"], I + ["--release"], I + ["-p", "archivefs-core"]):
+    pair(f"unmeasured: {' '.join(cmd[1:])}", G, "compile", cmd, 30.0, False)
+pair("check with full debug info is unmeasured", G, "compile", K, 30.0, False, CARGO_PROFILE_DEV_DEBUG="2")
+for gib, want in ((26.8, False), (27.7, True)): pair("core beside GUI just begun", G, "compile", C, gib, want); pair("GUI beside core just begun", C, "compile", G, gib, want)
+for gib, want in ((22.3, False), (25.3, True)): pair("core beside tests", C, "tests", C, gib, want)
+for gib, want in ((20.1, True), (19.9, False)): pair("GUI beside tests", C, "tests", G, gib, want)
+for gib, want in ((20.1, True), (19.9, False)): pair("GUI beside GUI tests", G, "tests", G, gib, want)
+pair("what the first already uses is not counted twice", G, "compile", G, 21.5, True, alloc="1200")
+for gib, want in ((46.0, False), (48.0, False), (48.4, True)): pair("unmeasured beside unmeasured", X, None, X, gib, want)
+pair("unmeasured beside core", C, "compile", X, 30.0, False); pair("core beside unmeasured", X, None, C, 30.0, False)
+pair("GUI with full debug info is unmeasured", G, "compile", G, 26.8, False, CARGO_PROFILE_TEST_DEBUG="2")
+for cmd in (G + ["--release"], G[:-1], G + ["--features", "x"], ["cargo", "test", "--workspace"], ["cargo", "test", "--lib"], ["cargo", "test", "--config", "a=1", *G[2:]], ["cargo", "+nightly", *G[1:]]):
+    pair(f"unmeasured: {' '.join(cmd[1:])}", G, "compile", cmd, 26.8, False)
+pair("with RUSTFLAGS it is unmeasured", G, "compile", G, 26.8, False, RUSTFLAGS="-g")
+pair("memory unreadable", G, "compile", G, None, False)
+pair("tests that are unmeasured", X, "tests", G, 26.8, False)
+def more_free(a, b): mem(40); ok("a waiting build starts when memory frees", until(lambda: there(b, "run"), 5))
+pair("GUI beside core, then memory frees", C, "compile", G, 26.8, False, after=more_free)
+# The record of the running build cannot be used: the second waits.
+for name, spoiled in (("garbage", b"{"), ("another build's", b'{"who": "1:1", "state": "runs", "class": "gui"}'), ("empty", b"")):
+    mem(200); a = start(G, HOLD="1", **LOW); until(lambda: there(a, "run")); n = next(i for i in (0, 1) if open(f"{SLOTS}/global-{i}.lock").read().startswith(str(a.pid) + ":"))
+    with open(f"{SLOTS}/build-{n}.json", "wb") as f: f.write(spoiled)
+    b = start(G, HOLD="1", **LOW); time.sleep(2); ok(f"a record that is {name}: the second waits", there(b, "run"), False); go(a); done(a); ok("and then runs", until(lambda: there(b, "run"), 5)); go(b); done(b)
+# A first build that was killed outright leaves no memory claim.
+mem(200); a = start(C, HOLD="1", **LOW); until(lambda: there(a, "run")); os.kill(a.pid, signal.SIGKILL); a.wait(); until(lambda: free() == 2)
+mem(1); t0 = time.time(); p = run(C, **LOW); ok("after a kill the next build is alone and starts at once", (p.rc, time.time() - t0 < 2), (0, True))
+# First come, first served among those waiting for memory; a stopped one does not block the other.
+mem(200); a = start(C, HOLD="1", **LOW); until(lambda: there(a, "run")); mem(10); b = start(C, HOLD="1", **LOW); time.sleep(1.2); os.kill(b.pid, signal.SIGSTOP); go(a); done(a)
+c = start(G, HOLD="1", **LOW); ok("a stopped waiting build does not block the next for long", until(lambda: there(c, "run"), 9)); os.kill(b.pid, signal.SIGCONT); time.sleep(1.5); ok("continued, it waits its turn", there(b, "run"), False); go(c); done(c); ok("then runs", until(lambda: there(b, "run"), 5)); go(b); done(b)
+mem(200); a = start(C, HOLD="1", **LOW); until(lambda: there(a, "run")); mem(10); b = start(C, HOLD="1", **LOW); time.sleep(1.2); c = start(G, HOLD="1", **LOW); time.sleep(0.6); go(a); done(a)
+ok("the one that waited longer goes first", until(lambda: there(b, "run"), 5) and not there(c, "run")); go(b); done(b); ok("and then the other", until(lambda: there(c, "run"), 5)); go(c); done(c)
+mem(200); a = start(C, HOLD="1", **LOW); until(lambda: there(a, "run")); mem(10); b = start(C, **LOW); time.sleep(1.2); os.kill(b.pid, signal.SIGINT); rc = done(b)[0]; ok("a build waiting for memory can be interrupted", (rc != 0, there(b, "run"), free()), (True, False, 1)); go(a); done(a)
+mem(200); a = start(C, HOLD="1", **LOW); until(lambda: there(a, "run")); mem(1); p = run(["cargo", "metadata"]); ok("a command that builds nothing ignores memory", p.rc, 0); go(a); done(a)
+mem(200); p = run(C, NEST="cargo check", **LOW); ok("a build inside a build ignores memory", p.rc, 0)
+mem(200)
 # --- cargo-iso's own queue pointed at the same folder: no waiting for itself, still two
 same = {"EMUWIZ_CARGO_SLOT_DIR": SLOTS}
 a, b = (start(ISO + ["check"], home=f"/tmp/homeS{i}", HOLD="1", **same) for i in (1, 2))

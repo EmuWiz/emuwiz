@@ -17,11 +17,28 @@
 # process list) waits for nothing. Nothing in the environment moves the folder, raises
 # the number of slots or skips the queue, and a folder that cannot be used safely
 # refuses the build (exit 75) instead of building outside the queue.
+#
+# Memory: two builds run together only if both fit. A build alone is never held back. The
+# second one, already holding its slot, starts when
+#   MemAvailable - what the first may still grow by - what the second needs >= HEADROOM
+# with the peaks measured on Saltbox 2026-11-30 (PEAK, GiB; low debug info). A first build
+# that has reached its tests counts with the measured test peak, not a compiler's. A build
+# that was not measured counts as everything compiling at once (UNKNOWN). Two core builds
+# never compile together, whatever is free: that pair was not measured; nor does a core
+# build beside one that was not measured, which may be one. A first build whose processes
+# cannot be seen counts with its whole peak. Where free memory or the other build's record
+# cannot be read, the second waits for the first.
 # Not covered: a cargo started by its full path, or with EMUWIZ_CARGO naming one.
-import ctypes, fcntl, os, re, secrets, signal, stat, subprocess, sys, time
+import ctypes, fcntl, json, os, re, secrets, signal, stat, subprocess, sys, time
 
 SLOT_DIR = "/run/lock/emuwiz-cargo-build-slots"
 SLOTS, JOBS = 2, 8
+# building the library tests of archivefs-core / -gui; all tests of archivefs-cli; the whole
+# workspace's check and clippy with --all-targets
+PEAK = {"core": 12.9, "gui": 7.7, "cli": 7.7, "check": 9.0, "clippy": 9.1}
+TESTS = {"core": 5.3, "gui": 5.3, "cli": 0.6}  # running them (core and gui together: 5.3)
+UNKNOWN = PEAK["core"] + PEAK["gui"]
+HEADROOM = 7.0  # free memory fell by up to 6.8 more than the measured build itself used
 LIGHT = {"fmt", "metadata", "tree", "version", "help", "search", "info", "login", "logout", "init", "new",
          "add", "remove", "rm", "update", "fetch", "vendor", "generate-lockfile", "locate-project", "pkgid",
          "read-manifest", "verify-project", "clean", "config", "owner", "yank", "uninstall"}
@@ -139,6 +156,182 @@ def open_slot(i):
         refuse(str(e))
 
 
+def size_class(args, sub):
+    """A name in PEAK when exactly that was measured, else "unknown"."""
+    if sub not in ("test", "t", "check", "c", "clippy") or args[0] != sub or env.get("CARGO_PROFILE_TEST_DEBUG") != "0":
+        return "unknown"
+    whole = sub in ("check", "c", "clippy")
+    if whole and env.get("CARGO_PROFILE_DEV_DEBUG") != "0":
+        return "unknown"
+    if any(k.startswith("CARGO_PROFILE_") and k not in ("CARGO_PROFILE_TEST_DEBUG", "CARGO_PROFILE_DEV_DEBUG")
+           or k.endswith("RUSTFLAGS") for k in env):
+        return "unknown"
+    packages, lib, seen, a = set(), False, set(), args[args.index(sub) + 1:]
+    a = a[:a.index("--")] if "--" in a else a
+    i = 0
+    while i < len(a):
+        x = a[i]
+        if x in ("-p", "--package", "-j", "--jobs"):
+            i += 1
+            if i == len(a):
+                return "unknown"
+            if x in ("-p", "--package"):
+                packages.add(a[i])
+        elif x.startswith("--package="):
+            packages.add(x[10:])
+        elif x == "--lib":
+            lib = True
+        elif whole and x in ("--workspace", "--all", "--all-targets"):
+            seen.add(x)
+        elif whole and x.startswith("--message-format="):
+            pass
+        elif whole and not x.startswith("-"):
+            return "unknown"
+        elif x in ("--no-run", "--no-fail-fast", "--locked", "--offline", "--frozen", "-q", "-v") or not x.startswith("-"):
+            pass
+        elif not re.match(r"(-j|--jobs=)", x):
+            return "unknown"
+        i += 1
+    if whole:
+        ok = "--all-targets" in seen and seen & {"--workspace", "--all"} and not packages and not lib
+        return ("clippy" if sub == "clippy" else "check") if ok else "unknown"
+    if packages == {"archivefs-cli"} and not lib:
+        return "cli"
+    if not lib or not packages or packages - {"archivefs-core", "archivefs-gui"}:
+        return "unknown"
+    return "core" if "archivefs-core" in packages else "gui"
+
+
+def in_folder(name, flags):
+    """A file of ours in the queue's folder (which open_slot has checked)."""
+    d = os.open(SLOT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        f = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=d)
+    finally:
+        os.close(d)
+    st = os.fstat(f)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        os.close(f)
+        raise OSError(f"{name} is not a plain file of this user")
+    return f
+
+
+def pid_list():
+    return os.readlink("/proc/self/ns/pid")
+
+
+def put_record(i, who, **more):
+    f = in_folder(f"build-{i}.json", os.O_WRONLY | os.O_CREAT)
+    os.ftruncate(f, 0)
+    os.pwrite(f, json.dumps({"who": who, "list": pid_list(), **more}).encode(), 0)
+    os.close(f)
+
+
+def other_build(i):
+    """None: the slot is free. Else the build's record, {} when it cannot be read."""
+    f = open_slot(i)
+    try:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return None
+        except BlockingIOError:
+            who = os.read(f, 200).decode("ascii", "replace").split(" ")[0].strip()
+    finally:
+        os.close(f)
+    try:
+        f = in_folder(f"build-{i}.json", os.O_RDONLY)
+    except OSError:
+        return {}
+    try:
+        r = json.loads(os.read(f, 4096))
+        return r if r["who"] == who and r["state"] in ("runs", "waits") else {}
+    except (ValueError, KeyError, TypeError):
+        return {}
+    finally:
+        os.close(f)
+
+
+def available():
+    with open("/proc/meminfo") as f:
+        return next(int(x.split()[1]) for x in f if x.startswith("MemAvailable:")) / 2**20
+
+
+def growth(r):
+    """What a running build may still grow by (GiB), and whether only its tests run."""
+    kind = r.get("class")
+    peak = PEAK.get(kind, UNKNOWN)
+    pid, _, start = r["who"].partition(":")
+    if r.get("list") != pid_list() or not (st := started(pid)) or st[19] != start:
+        return peak, False  # its processes cannot be seen from here
+    kids, names = {}, {}
+    for d in os.listdir("/proc"):
+        if d.isdigit() and (st := started(d)):
+            kids.setdefault(st[1], []).append(d)
+    todo, used, compiles, tests = [pid], 0, False, False
+    while todo:
+        p = todo.pop()
+        todo += kids.get(p, [])
+        try:
+            with open(f"/proc/{p}/comm") as f:
+                name = f.read().strip()
+            exe = os.readlink(f"/proc/{p}/exe")
+        except OSError:
+            continue
+        compiles = compiles or name in ("rustc", "clippy-driver", "rustdoc", "cc", "ld", "lld", "ld.lld", "mold", "collect2", "clang")
+        tests = tests or "/deps/" in exe
+        try:
+            with open(f"/proc/{p}/smaps_rollup") as f:
+                used += next((int(x.split()[1]) for x in f if x.startswith("Pss_Anon:")), 0)
+        except OSError:
+            pass
+    if tests and not compiles and kind in TESTS:
+        peak = TESTS[kind]
+    return max(0.0, peak - used / 2**20), tests and not compiles and kind in TESTS
+
+
+def fits(r, kind):
+    try:
+        more, testing = growth(r)
+        pair = {kind, r["class"]}
+        if "core" in pair and pair <= {"core", "unknown"} and not testing:
+            return False  # two core builds, or what may be two
+        return available() - more - PEAK.get(kind, UNKNOWN) >= HEADROOM
+    except (OSError, StopIteration, ValueError, KeyError, IndexError, AttributeError):
+        return False
+
+
+def admit(slot_number, kind):
+    """Returns when this build may start. Alone: at once."""
+    who = f"{os.getpid()}:{started(os.getpid())[19]}"
+    since, told = time.monotonic(), False
+    while True:
+        try:
+            gate = in_folder("admission.lock", os.O_RDWR | os.O_CREAT)
+        except OSError as e:
+            refuse(str(e))
+        try:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            others = [r for i in range(SLOTS) if i != slot_number and (r := other_build(i)) is not None]
+            runs = [r for r in others if r.get("state") != "waits"]
+            # One that has waited longer goes first; it starts within a second.
+            now = time.monotonic()
+            earlier = any(r.get("state") == "waits" and r["since"] < since and now - r["seen"] < 5 for r in others)
+            if not earlier and all(fits(r, kind) if r else False for r in runs):
+                put_record(slot_number, who, state="runs", **{"class": kind})
+                break
+            put_record(slot_number, who, state="waits", since=since, seen=now)
+        except (OSError, KeyError, TypeError) as e:
+            refuse(f"the build's record: {e}")
+        finally:
+            os.close(gate)
+        if runs and not told:
+            say("not enough free memory beside the other EmuWiz build; this one starts when it fits or that one ends")
+            told = True
+        time.sleep(0.5)
+    if told:
+        say("starting")
+
+
 def started(pid):
     try:
         with open(f"/proc/{pid}/stat") as f:
@@ -184,7 +377,7 @@ def take():
             env["EMUWIZ_CARGO_GLOBAL"] = f"{i} {token}"
             if told:
                 say("build slot free; starting")
-            return f
+            return f, i
         if not told:
             say(f"{SLOTS} EmuWiz builds are already running on this machine; this one starts as soon as one finishes")
             told = True
@@ -208,7 +401,8 @@ def main():
         os.execv(cargo, [cargo, *argv])
     for k in ("MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"):  # a make's job server has its own number
         env.pop(k, None)
-    slot = take()
+    slot, number = take()
+    admit(number, size_class(argv, sub))
     me, libc = os.getpid(), ctypes.CDLL(None)
 
     def in_child():
