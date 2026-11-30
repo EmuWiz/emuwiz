@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# emuwiz-cargo-jobs - stands in front of cargo on PATH (installed as ~/.local/bin/cargo)
+# and gives every EmuWiz build at most 8 jobs, whichever worktree or copy of cargo-iso it
+# comes from. Lower settings are kept. Any other project's cargo is started unchanged.
+# It only sets CARGO_BUILD_JOBS / lowers -j and then becomes the real cargo (exec), so
+# exit status, signals, process identity and cargo-iso's own locks are as before.
+# An EmuWiz build: CARGO_TARGET_DIR lies in a folder named emuwiz-cargo-targets, or the
+# working directory is inside a checkout that has scripts/cargo-iso.
+# Not covered: a cargo started by its full path.
+set -u
+self=$(readlink -f -- "${BASH_SOURCE[0]}")
+real=
+IFS=: read -r -a dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+  if [ -x "${d:-.}/cargo" ] && [ ! -d "${d:-.}/cargo" ] && [ "$(readlink -f -- "${d:-.}/cargo")" != "$self" ]; then real=${d:-.}/cargo; break; fi
+done
+[ -n "$real" ] || { echo "emuwiz-cargo-jobs: no cargo found on PATH" >&2; exit 127; }
+
+emuwiz=0
+case "${CARGO_TARGET_DIR:-}/" in */emuwiz-cargo-targets/*) emuwiz=1 ;; esac
+d=$PWD
+while [ "$emuwiz" -eq 0 ] && [ -n "$d" ]; do
+  [ -f "$d/scripts/cargo-iso" ] && [ -f "$d/Cargo.toml" ] && emuwiz=1
+  d=${d%/*}
+done
+[ "$emuwiz" -eq 1 ] || exec "$real" "$@"
+
+most=8
+cpus=$(nproc 2>/dev/null) && [ "$cpus" -lt "$most" ] && most=$cpus
+# A whole number from 1 to the limit is kept; anything else becomes the limit.
+within() { [[ "$1" =~ ^[1-9][0-9]?$ ]] && [ "$1" -le "$most" ]; }
+note() { echo "emuwiz-cargo-jobs: $1 lowered: at most $most jobs per EmuWiz build" >&2; }
+
+if ! within "${CARGO_BUILD_JOBS:-}"; then
+  [ -z "${CARGO_BUILD_JOBS:-}" ] || [ "${EMUWIZ_CARGO_JOBS:-}" = "$most" ] || note "CARGO_BUILD_JOBS"
+  export CARGO_BUILD_JOBS=$most
+fi
+# A job server handed down by a make, not by a cargo this launcher started, has its own
+# number of jobs.
+[ -n "${EMUWIZ_CARGO_JOBS:-}" ] || unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
+export EMUWIZ_CARGO_JOBS=$most
+
+args=() sub= config=0 own=0 value=
+while [ $# -gt 0 ]; do
+  a=$1; shift
+  if [ -n "$value" ]; then
+    case "$value" in
+      jobs) own=1; within "$a" || { note "-j"; a=$most; } ;;
+      config) config=1 ;;
+    esac
+    value=; args+=("$a"); continue
+  fi
+  case "$a" in
+    --) args+=("$a" "$@"); break ;;
+    --jobs) value=jobs ;;
+    --jobs=*) own=1; within "${a#*=}" || { note "-j"; a=--jobs=$most; } ;;
+    --config) value=config ;;
+    --config=*) config=1 ;;
+    --color|--manifest-path|--package|--bin|--example|--test|--bench|--features|--target|--target-dir|--profile|--exclude|--message-format|--explain) value=other ;;
+    --*) ;;
+    -p|-F|-Z|-C) value=other ;;
+    -[pFZC]*) ;;
+    -*j*)
+      # -j N, -jN, -j=N, and behind flags without a value (-vj N).
+      if [[ "$a" =~ ^(-[vqrhVnk]*j)=?(.*)$ ]]; then
+        flag=${BASH_REMATCH[1]} number=${BASH_REMATCH[2]}
+        if [ -z "$number" ]; then value=jobs
+        else own=1; within "$number" || { note "-j"; a=$flag$most; }; fi
+      fi ;;
+    -*|+*) ;;
+    *)
+      if [ -z "$sub" ]; then sub=${#args[@]}
+      # What follows the first plain word of "run" is for the program.
+      elif [[ "${args[$sub]}" =~ ^(run|r)$ ]]; then args+=("$a" "$@"); break; fi ;;
+  esac
+  args+=("$a")
+done
+# --config may set build.jobs and beats the environment; -j beats --config.
+if [ "$config" -eq 1 ] && [ "$own" -eq 0 ] && [ -n "$sub" ]; then
+  case "${args[$sub]}" in
+    build|b|check|c|test|t|run|r|clippy|doc|d|bench|rustc|rustdoc|fix|install|package|publish)
+      args=("${args[@]:0:$sub+1}" -j "$CARGO_BUILD_JOBS" "${args[@]:$sub+1}") ;;
+  esac
+fi
+exec "$real" "${args[@]}"
