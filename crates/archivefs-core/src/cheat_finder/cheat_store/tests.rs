@@ -26,6 +26,7 @@ fn cheat(name: &str) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        revisions: Vec::new(),
         more: Vec::new(),
     }
 }
@@ -1003,4 +1004,56 @@ fn an_import_wider_than_measured_is_refused_whole() {
         Err(e) => assert!(e.contains("nothing added") || e.contains("wider"), "{e}"),
     }
     assert!(store.list(&key()).unwrap().is_empty());
+}
+
+/// CALIBURN: revisions round-trip, are never taken from an imported file,
+/// and a confirmation adds this revision once (an imported cheat becomes
+/// verified, as `verify`).
+#[test]
+fn revisions_round_trip_are_not_imported_and_confirm_once() {
+    let d = tempfile::tempdir().unwrap();
+    let store = CheatStore::open(&d.path().join("s")).unwrap();
+    let mut c = cheat("Lives");
+    c.revisions = vec!["exe-crc32=0badf00d".into()];
+    let back = SavedCheat::from_json(&c.to_json()).unwrap();
+    assert_eq!(back.revisions, c.revisions);
+    // Older files without the field keep their bytes.
+    let mut plain = cheat("Coins");
+    plain.revisions.clear();
+    assert!(plain.to_json().get("verified_on_revisions").is_none());
+    for bad in [
+        json!([]),
+        json!(["a|b"]),
+        json!([""]),
+        json!(vec!["x"; 17]),
+        json!("x"),
+    ] {
+        let mut v = c.to_json();
+        v["verified_on_revisions"] = bad.clone();
+        assert!(SavedCheat::from_json(&v).is_err(), "{bad}");
+    }
+    // An imported file's revisions are a claim: dropped.
+    let text = export_text(&key(), &[c.clone()]);
+    let other = key();
+    store.import(&other, text.as_bytes()).unwrap();
+    let imported = &store.list(&other).unwrap()[0];
+    assert!(imported.revisions.is_empty());
+    assert_eq!(imported.stage, Stage::Imported);
+    // Confirmed on a revision: added once; the stage becomes verified.
+    store
+        .confirm_revision(&other, &imported.id, "exe-crc32=1a2b3c4d", "seen here")
+        .unwrap();
+    let now = &store.list(&other).unwrap()[0];
+    assert_eq!(now.revisions, ["exe-crc32=1a2b3c4d"]);
+    assert_eq!(now.stage, Stage::BehaviourVerified);
+    assert!(
+        store
+            .confirm_revision(&other, &imported.id, "exe-crc32=1a2b3c4d", "again")
+            .is_err()
+    );
+    assert!(
+        store
+            .confirm_revision(&other, &imported.id, "", "x")
+            .is_err()
+    );
 }

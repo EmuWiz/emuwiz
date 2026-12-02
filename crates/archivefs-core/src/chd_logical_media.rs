@@ -240,6 +240,86 @@ pub fn open_chd_track_logical_media_file(
     build_chd_track_logical_media(chd, &identity)
 }
 
+/// A CHD file read through a hard cap: every byte taken from the file is
+/// counted (shared with the caller through [`CappedChdFile::counter`]), and a
+/// read that would pass `cap` fails instead. Used where identity needs only a
+/// few sectors of a large image: the header, the hunk map and the hunks
+/// those sectors live in are read, nothing else, and never more than the
+/// caller's budget.
+#[derive(Debug)]
+pub struct CappedChdFile {
+    file: File,
+    read: std::rc::Rc<std::cell::Cell<u64>>,
+    cap: u64,
+}
+
+impl CappedChdFile {
+    pub fn open(path: &std::path::Path, cap: u64) -> std::io::Result<Self> {
+        Ok(Self {
+            file: File::open(path)?,
+            read: std::rc::Rc::default(),
+            cap,
+        })
+    }
+
+    /// The bytes read so far, also after the reader is moved into a CHD.
+    pub fn counter(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
+        std::rc::Rc::clone(&self.read)
+    }
+}
+
+impl Read for CappedChdFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let used = self.read.get();
+        let left = self.cap.saturating_sub(used);
+        if left == 0 && !buf.is_empty() {
+            return Err(std::io::Error::other(
+                "the read budget for this disc was reached",
+            ));
+        }
+        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let got = self.file.read(&mut buf[..want])?;
+        self.read.set(used + got as u64);
+        Ok(got)
+    }
+}
+
+impl Seek for CappedChdFile {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// [`open_chd_track_logical_media_file`] through a [`CappedChdFile`]: the
+/// same checks, with every byte read from the file counted and capped.
+/// Returns the reader and the shared byte counter.
+pub fn open_chd_track_logical_media_file_capped(
+    path: &std::path::Path,
+    cap: u64,
+) -> Result<
+    (
+        ChdTrackLogicalMediaReader<CappedChdFile>,
+        std::rc::Rc<std::cell::Cell<u64>>,
+    ),
+    ChdLogicalMediaError,
+> {
+    let identity = crate::chd_identity::observe_chd_identity_file(path)
+        .map_err(ChdLogicalMediaError::Header)?;
+    let file = CappedChdFile::open(path, cap).map_err(|error| ChdLogicalMediaError::Codec {
+        detail: error.to_string(),
+    })?;
+    let counter = file.counter();
+    let chd = Chd::open(file, None).map_err(|error| match error {
+        chd::Error::RequiresParent => ChdLogicalMediaError::NeedsParent {
+            parent_sha1: identity.parent_sha1,
+        },
+        other => ChdLogicalMediaError::Codec {
+            detail: format!("{other:?}"),
+        },
+    })?;
+    Ok((build_chd_track_logical_media(chd, &identity)?, counter))
+}
+
 fn build_chd_track_logical_media<R: Read + Seek>(
     chd: Chd<R>,
     identity: &crate::chd_identity::ChdIdentityObservation,

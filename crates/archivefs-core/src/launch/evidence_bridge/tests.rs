@@ -255,6 +255,49 @@ fn verified_ps1_serial_resolves_to_duckstation_fact() {
     );
 }
 
+/// CALIBURN / PLAN-1 (davedap-bd's condition): the PS1 boot-executable
+/// CRC is revision evidence only. With the serial it resolves exactly as the
+/// serial alone; two different CRCs never make a conflict here; alone it
+/// confers nothing.
+#[test]
+fn ps1_boot_executable_crc_never_changes_canonical_identity() {
+    let serial = || {
+        evidence(
+            IdentityKind::Ps1Serial,
+            IdentityStatus::Verified,
+            Some("SLUS-12345"),
+            IdentityConfidence::StructuredMetadata,
+        )
+    };
+    let crc = |value| {
+        evidence(
+            IdentityKind::Ps1BootExecutableCrc32,
+            IdentityStatus::Verified,
+            Some(value),
+            IdentityConfidence::ExactBytes,
+        )
+    };
+    let alone =
+        canonical_identity_from_game_report(&report(IdentityPlatform::PlayStation, vec![serial()]));
+    for extra in [
+        vec![crc("1a2b3c4d")],
+        vec![crc("1a2b3c4d"), crc("deadbeef")],
+    ] {
+        let mut list = vec![serial()];
+        list.extend(extra);
+        assert_eq!(
+            canonical_identity_from_game_report(&report(IdentityPlatform::PlayStation, list)),
+            alone
+        );
+    }
+    let (status, facts) = canonical_identity_from_game_report(&report(
+        IdentityPlatform::PlayStation,
+        vec![crc("1a2b3c4d")],
+    ));
+    assert_eq!(status, CanonicalIdentityStatus::Unknown);
+    assert!(facts.is_empty());
+}
+
 #[test]
 fn verified_saturn_product_number_resolves_to_saturn_fact() {
     let source = report(

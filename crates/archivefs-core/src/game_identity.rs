@@ -21,8 +21,7 @@ use crate::commodore_tape::{
     inspect_t64_file, observe_commodore_tap_evidence, observe_t64_evidence,
 };
 use crate::disc_evidence_collector::{
-    DiscCollectionRefusal, chd_needs_specialist_optical_backend, open_chd_iso9660,
-    open_chd_raw_track, read_bounded_chd_bytes,
+    DiscCollectionRefusal, open_chd_iso9660_file, open_chd_raw_track_file,
 };
 use crate::dreamcast_boot_evidence::{IP_BIN_META_BYTES, parse_ip_bin_meta};
 use crate::executable_signatures::{
@@ -36,7 +35,6 @@ use crate::header_normalization::{
 use crate::ingestion::cue_bin::{CueDataTrackMode, resolve_data_track};
 use crate::ingestion::gdi::{GdiDataTrackMode, resolve_gdi_data_track};
 use crate::iso9660::find_path;
-use crate::logical_media::LogicalMedia as _;
 use crate::lynx_header_evidence::{LYNX_HEADER_BYTES, parse_lynx_header};
 use crate::n64_byte_order::{detect_n64_byte_order, normalize_to_z64};
 use crate::n64_cic_evidence::{cic_lookup, validate_crc1_crc2};
@@ -215,6 +213,11 @@ pub enum IdentityKind {
     /// content identity, never a filename or package-name guess.
     AmigaWHDLoad,
     Ps1Serial,
+    /// CRC-32 (lowercase 8-hex) of the exact bytes of the boot executable
+    /// SYSTEM.CNF names, read from the disc: revision evidence for a PS1
+    /// serial (Rev 0 and Rev 1 share serials). Never identity-conferring;
+    /// persisted only as a qualifier, like the Dolphin revision.
+    Ps1BootExecutableCrc32,
     Ps2Serial,
     PspDiscId,
     /// SHA-256 of a positively classified standalone PSP executable PBP.
@@ -312,6 +315,7 @@ impl fmt::Display for IdentityKind {
             Self::Platform => "Platform",
             Self::AmigaWHDLoad => "Amiga WHDLoad slave",
             Self::Ps1Serial => "PS1 serial",
+            Self::Ps1BootExecutableCrc32 => "PS1 boot executable CRC-32",
             Self::Ps2Serial => "PS2 serial",
             Self::PspDiscId => "PSP disc ID",
             Self::PspStandalonePbp => "PSP standalone executable PBP",
@@ -6308,13 +6312,72 @@ fn inspect_ps1_iso(
         IdentityStatus::Verified,
         Some(serial),
         IdentityConfidence::StructuredMetadata,
-        member_path,
+        member_path.clone(),
         member_index,
         "SYSTEM.CNF BOOT plus PS-X EXE on ISO 9660",
         "serial derived from the exact boot executable path and corroborated by its PS-X EXE header",
     );
+    let crc = ps1_boot_executable_crc32(u64::from(executable.size), |buffer| {
+        read_iso_record_prefix(source, executable, buffer).map_err(|error| error.to_string())
+    });
+    push_ps1_boot_executable_crc32(report, crc, member_path, member_index);
     report.bytes_read = report.bytes_read.max(source.bytes_read());
     report.complete = true;
+}
+
+/// The largest PS1 boot executable whose CRC is taken: the console's 2 MiB
+/// of main RAM plus headroom. Anything larger is not a loadable executable.
+const PS1_BOOT_EXECUTABLE_MAX_BYTES: u64 = 4 << 20;
+
+/// CRC-32 of the whole boot executable, read through `read` into one
+/// buffer of `size` bytes, as lowercase 8-hex; or why not.
+fn ps1_boot_executable_crc32(
+    size: u64,
+    read: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> Result<String, (IdentityStatus, String)> {
+    if size < PSX_EXECUTABLE_HEADER_BYTES as u64 || size > PS1_BOOT_EXECUTABLE_MAX_BYTES {
+        return Err((
+            IdentityStatus::Invalid,
+            format!("boot executable size {size} is outside a PS1 executable's range"),
+        ));
+    }
+    let mut bytes = vec![0_u8; size as usize];
+    read(&mut bytes).map_err(|error| (IdentityStatus::Missing, error))?;
+    let mut crc = flate2::Crc::new();
+    crc.update(&bytes);
+    Ok(format!("{:08x}", crc.sum()))
+}
+
+fn push_ps1_boot_executable_crc32(
+    report: &mut GameIdentityReport,
+    crc: Result<String, (IdentityStatus, String)>,
+    member_path: Option<Vec<u8>>,
+    member_index: Option<usize>,
+) {
+    match crc {
+        Ok(value) => push_with_source(
+            report,
+            IdentityKind::Ps1BootExecutableCrc32,
+            IdentityStatus::Verified,
+            Some(value),
+            IdentityConfidence::ExactBytes,
+            member_path,
+            member_index,
+            "CRC-32 of the SYSTEM.CNF BOOT executable",
+            "the whole boot executable was read from the disc and hashed",
+        ),
+        Err((status, diagnostic)) => push_with_source(
+            report,
+            IdentityKind::Ps1BootExecutableCrc32,
+            status,
+            None,
+            IdentityConfidence::Unavailable,
+            member_path,
+            member_index,
+            "CRC-32 of the SYSTEM.CNF BOOT executable",
+            &diagnostic,
+        ),
+    }
 }
 
 /// Authoritative PS1 identity for a `.chd` - the exact same standard as
@@ -6353,39 +6416,17 @@ fn inspect_disc_chd(
         inspect_dreamcast_gdrom_chd(report);
         return;
     }
-    let bytes = match aggregate_budget.map_or_else(
-        || read_bounded_chd_bytes(&report.archive_path),
-        |budget| {
-            crate::disc_evidence_collector::read_bounded_chd_bytes_with_limit(
-                &report.archive_path,
-                budget,
-            )
-        },
-    ) {
-        Ok(bytes) => bytes,
-        Err(refusal) => {
-            push_disc_chd_refusal(report, &refusal);
-            return;
-        }
-    };
-    report.bytes_read = report.bytes_read.max(bytes.len() as u64);
-
-    if report.platform == IdentityPlatform::Dreamcast {
-        match chd_needs_specialist_optical_backend(&bytes) {
-            Ok(true) => {
-                inspect_dreamcast_gdrom_chd(report);
-                return;
-            }
-            Ok(false) => {
-                // Falls through to the existing single-track path below,
-                // exactly as before this branch existed.
-            }
-            Err(refusal) => {
-                push_disc_chd_refusal(report, &refusal);
-                return;
-            }
-        }
-    }
+    // The CHD is read in place: its header, hunk map and only the hunks
+    // that hold the sectors each platform's identity needs (SYSTEM.CNF, the
+    // boot executable, IP.BIN, ...), never the whole image, so a disc is
+    // identified the same way whatever its size or container. Every byte
+    // taken from the file is counted against the caller's budget (or the
+    // historical per-image ceiling) and a read past it fails closed.
+    let cap = aggregate_budget.unwrap_or(crate::disc_evidence_collector::MAX_CHD_BYTES);
+    let path = report.archive_path.clone();
+    // A GD-ROM that needs the specialist backend is refused by the openers
+    // below (as the in-memory path refused it); the branch above already
+    // took every GD-ROM whose metadata could be read.
 
     if report.platform == IdentityPlatform::ThreeDo {
         // 3DO discs carry a Panasonic OperaFS volume, not ISO 9660, so the
@@ -6396,8 +6437,8 @@ fn inspect_disc_chd(
         // `inspect_threedo_source` the raw ISO/CUE paths already use, so a
         // 3DO `.chd` and a plain 3DO disc produce an equivalent
         // `ThreeDoDiscId`.
-        let media = match open_chd_raw_track(&bytes) {
-            Ok(media) => media,
+        let (media, counter) = match open_chd_raw_track_file(&path, cap) {
+            Ok(pair) => pair,
             Err(refusal) => {
                 push_disc_chd_refusal(report, &refusal);
                 return;
@@ -6405,15 +6446,15 @@ fn inspect_disc_chd(
         };
         let mut source = MediaSource::new(media);
         inspect_threedo_source(report, &mut source, None, None);
-        report.bytes_read = report.bytes_read.max(source.bytes_read());
+        report.bytes_read = report.bytes_read.max(counter.get());
         return;
     }
 
     if report.platform == IdentityPlatform::PcEngineCd {
         // PC Engine CD discs predate ISO 9660, so use the bounded raw data
         // track reader and the same IPL inspection as ISO/CUE inputs.
-        let media = match open_chd_raw_track(&bytes) {
-            Ok(media) => media,
+        let (media, counter) = match open_chd_raw_track_file(&path, cap) {
+            Ok(pair) => pair,
             Err(refusal) => {
                 push_disc_chd_refusal(report, &refusal);
                 return;
@@ -6421,18 +6462,30 @@ fn inspect_disc_chd(
         };
         let mut source = MediaSource::new(media);
         inspect_pcengine_cd_source(report, &mut source, None, None);
-        report.bytes_read = report.bytes_read.max(source.bytes_read());
+        report.bytes_read = report.bytes_read.max(counter.get());
         return;
     }
 
-    let (media, filesystem) = match open_chd_iso9660(&bytes) {
-        Ok(pair) => pair,
+    let (media, filesystem, counter) = match open_chd_iso9660_file(&path, cap) {
+        Ok(opened) => opened,
         Err(refusal) => {
             push_disc_chd_refusal(report, &refusal);
             return;
         }
     };
+    // Whatever path is taken, the report states the bytes really read
+    // from the file.
+    inspect_chd_iso9660_identity(report, media, &filesystem);
+    report.bytes_read = report.bytes_read.max(counter.get());
+}
 
+/// The platform identity read over an opened CHD's ISO 9660 track (the
+/// in-place reader of [`inspect_disc_chd`]).
+fn inspect_chd_iso9660_identity<M: crate::logical_media::LogicalMedia>(
+    report: &mut GameIdentityReport,
+    media: M,
+    filesystem: &crate::iso9660::DiscFilesystemObservation,
+) {
     if matches!(
         report.platform,
         IdentityPlatform::Saturn
@@ -6477,7 +6530,6 @@ fn inspect_disc_chd(
         } else {
             inspect_pcfx_source(report, &mut source, None, None);
         }
-        report.bytes_read = report.bytes_read.max(source.bytes_read());
         return;
     }
 
@@ -6685,6 +6737,13 @@ fn inspect_disc_chd(
         "SYSTEM.CNF BOOT plus PS-X EXE on CHD-decoded ISO 9660",
         "serial derived from the exact boot executable path and corroborated by its PS-X EXE header",
     );
+    let crc = ps1_boot_executable_crc32(u64::from(executable.size), |buffer| {
+        media
+            .read_at(executable_offset, buffer)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+    push_ps1_boot_executable_crc32(report, crc, None, None);
     report.complete = true;
 }
 
@@ -8681,6 +8740,13 @@ mod tests {
     /// while a caller whose on-disc structure is not ISO 9660 (3DO OperaFS -
     /// see [`threedo_chd`]) wraps the image verbatim.
     fn uncompressed_mode1_raw_chd(image: &[u8]) -> Vec<u8> {
+        uncompressed_mode1_raw_chd_hunked(image, None)
+    }
+
+    /// [`uncompressed_mode1_raw_chd`] with `frames_per_hunk` sectors per
+    /// hunk (`None`: the whole image in one hunk), as real CHDs are made
+    /// (chdman uses 8 frames per hunk for CDs).
+    fn uncompressed_mode1_raw_chd_hunked(image: &[u8], frames_per_hunk: Option<u32>) -> Vec<u8> {
         use crate::dat::archive::chd::CHD_MAGIC;
         use crate::raw_cd_sector::{LOGICAL_BLOCK_BYTES, MODE1_USER_DATA_OFFSET, RAW_SECTOR_BYTES};
 
@@ -8701,7 +8767,7 @@ mod tests {
             })
             .collect();
         let frames = sectors.len() as u32;
-        let frames_per_hunk = frames.max(1);
+        let frames_per_hunk = frames_per_hunk.unwrap_or(frames).clamp(1, frames.max(1));
         let unit_bytes = RAW_SECTOR_BYTES as u32;
         let hunk_bytes = unit_bytes * frames_per_hunk;
         let logical_bytes = frames as u64 * unit_bytes as u64;
@@ -8740,6 +8806,11 @@ mod tests {
         for sector in &sectors {
             data.extend_from_slice(sector);
         }
+        // The last hunk is whole, as in a real file.
+        data.resize(
+            (hunk_data_start + hunk_count as u64 * hunk_bytes as u64) as usize,
+            0,
+        );
 
         put_u64(&mut data, 40, map_offset);
         put_u64(&mut data, 48, meta_offset);
@@ -8756,13 +8827,17 @@ mod tests {
     /// insists this field says 2048 both-endian. Completing it here is
     /// filling in a real ISO 9660 field, not working around a bug.
     fn ps1_chd(image: &[u8]) -> Vec<u8> {
+        ps1_chd_hunked(image, None)
+    }
+
+    fn ps1_chd_hunked(image: &[u8], frames_per_hunk: Option<u32>) -> Vec<u8> {
         use crate::raw_cd_sector::LOGICAL_BLOCK_BYTES;
 
         let mut image = image.to_vec();
         let pvd = 16 * LOGICAL_BLOCK_BYTES;
         image[pvd + 128..pvd + 130].copy_from_slice(&(LOGICAL_BLOCK_BYTES as u16).to_le_bytes());
         image[pvd + 130..pvd + 132].copy_from_slice(&(LOGICAL_BLOCK_BYTES as u16).to_be_bytes());
-        uncompressed_mode1_raw_chd(&image)
+        uncompressed_mode1_raw_chd_hunked(&image, frames_per_hunk)
     }
 
     /// Wraps a 3DO OperaFS image (e.g. from [`threedo_fixture`]) into the
@@ -11109,6 +11184,99 @@ mod tests {
 
             assert_eq!(report.verified_ps1_serial(), Some(expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn a_chd_larger_than_the_budget_is_identified_from_the_sectors_it_needs() {
+        // CALIBURN: the same disc as an ISO and as a CHD far larger than the
+        // caller's budget gives the same serial, reading only the header,
+        // the map and the hunks holding the sectors identity needs. Before,
+        // the CHD was refused unread (its whole file did not fit).
+        let directory = FixtureDir::new("ps1-chd-in-place");
+        let mut image = ps1_iso(b"SLUS_123.45;1", b"BOOT=cdrom:\\SLUS_123.45;1\r\n", true);
+        image.resize(3000 * ISO_SECTOR_SIZE as usize, 0);
+        // A realistic boot executable: the 2048-byte PS-X EXE header and
+        // 2 KiB of code (sectors 22-23), so its CRC can be taken; the shared
+        // fixture's is a 12-byte stub.
+        let root = 20 * ISO_SECTOR_SIZE as usize;
+        let name = image[root..root + ISO_SECTOR_SIZE as usize]
+            .windows(13)
+            .position(|w| w == b"SLUS_123.45;1")
+            .unwrap();
+        let record = root + name - 33;
+        image[record + 10..record + 14].copy_from_slice(&4096_u32.to_le_bytes());
+        image[record + 14..record + 18].copy_from_slice(&4096_u32.to_be_bytes());
+        let exe = 22 * ISO_SECTOR_SIZE as usize;
+        for (i, b) in image[exe + 12..exe + 4096].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        // Eight frames per hunk, as chdman makes CD images.
+        let chd = write_fixture(&directory, "game.chd", &ps1_chd_hunked(&image, Some(8)));
+        let iso = write_fixture(&directory, "game.iso", &image);
+        let size = fs::metadata(&chd).unwrap().len();
+        let budget = 1 << 20;
+        assert!(size > 6 * budget, "{size}");
+        // The in-place opener itself takes this CHD within the budget.
+        if let Err(error) =
+            crate::chd_logical_media::open_chd_track_logical_media_file_capped(&chd, budget)
+        {
+            panic!("capped CHD reader refused: {error:?}");
+        }
+        if let Err(refusal) = crate::disc_evidence_collector::open_chd_iso9660_file(&chd, budget) {
+            panic!("in-place open refused: {refusal:?}");
+        }
+        let from_chd = inspect_catalogued_game_identity_in_roots_with_budget(
+            &chd,
+            Some("PS1"),
+            &TrustedRoots::none(),
+            budget,
+        );
+        assert_eq!(
+            from_chd.verified_ps1_serial(),
+            Some("SLUS-12345"),
+            "warnings {:?}; read {}; unverified {:?}",
+            from_chd.warnings,
+            from_chd.bytes_read,
+            from_chd
+                .evidence
+                .iter()
+                .map(|e| (e.kind, e.status, e.value.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            from_chd.bytes_read > 0 && from_chd.bytes_read <= budget,
+            "{}",
+            from_chd.bytes_read
+        );
+        let from_iso = inspect_game_identity(&iso, Some("PS1"));
+        assert_eq!(
+            from_iso.verified_ps1_serial(),
+            from_chd.verified_ps1_serial()
+        );
+        // The revision evidence is the same bytes in both containers:
+        // lowercase 8-hex CRC-32 of the boot executable.
+        let crc = |r: &GameIdentityReport| {
+            r.verified_value(IdentityKind::Ps1BootExecutableCrc32)
+                .map(str::to_string)
+        };
+        let chd_crc = crc(&from_chd).expect("the CHD's boot executable CRC");
+        assert_eq!(crc(&from_iso), Some(chd_crc.clone()));
+        assert!(
+            chd_crc.len() == 8
+                && chd_crc
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "{chd_crc}"
+        );
+        // A budget too small for even the map fails closed, unidentified.
+        let tiny = inspect_catalogued_game_identity_in_roots_with_budget(
+            &chd,
+            Some("PS1"),
+            &TrustedRoots::none(),
+            256,
+        );
+        assert_eq!(tiny.verified_ps1_serial(), None);
+        assert!(tiny.bytes_read <= 256, "{}", tiny.bytes_read);
     }
 
     #[test]

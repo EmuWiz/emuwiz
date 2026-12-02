@@ -387,6 +387,7 @@ fn snapshot_reconstructs_the_captured_file_identity() {
 fn identity_kind_db_names_round_trip_for_every_persistable_kind() {
     for kind in [
         IdentityKind::Ps1Serial,
+        IdentityKind::Ps1BootExecutableCrc32,
         IdentityKind::Ps2Serial,
         IdentityKind::Pcsx2ExecutableCrc,
         IdentityKind::PspDiscId,

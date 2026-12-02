@@ -206,6 +206,64 @@ pub fn open_chd_raw_track(bytes: &[u8]) -> Result<ChdTrackLogicalMedia<'_>, Disc
     open_chd_track_logical_media(bytes).map_err(|_| DiscCollectionRefusal::NoLogicalReaderAvailable)
 }
 
+/// A `.chd` read in place, through [`crate::chd_logical_media::CappedChdFile`]:
+/// what the file-backed openers below return, with the counter of bytes
+/// taken from the file.
+pub type ChdFileMedia =
+    crate::chd_logical_media::ChdTrackLogicalMediaReader<crate::chd_logical_media::CappedChdFile>;
+
+/// The checks [`open_chd_raw_track`] makes on bytes in memory, made on the
+/// file in place: CHD magic, header and metadata, a known data track, no
+/// specialist optical layout. Then the track is opened file-backed, reading
+/// at most `cap` bytes from the file in all, so a large image is never
+/// loaded; only the hunks a later read needs are read.
+pub fn open_chd_raw_track_file(
+    path: &Path,
+    cap: u64,
+) -> Result<(ChdFileMedia, std::rc::Rc<std::cell::Cell<u64>>), DiscCollectionRefusal> {
+    use std::io::Read as _;
+    let mut magic = [0_u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map_err(|error| DiscCollectionRefusal::NotReadable(error.to_string()))?;
+    if !looks_like_chd(&magic) {
+        return Err(DiscCollectionRefusal::NotRecognizedContainer);
+    }
+    let observation = crate::chd_identity::observe_chd_identity_file(path)
+        .map_err(|error| DiscCollectionRefusal::ChdHeaderDidNotParse(error.to_string()))?;
+    let ChdMetadataOutcome::Observed(chd_metadata) = &observation.metadata else {
+        return Err(DiscCollectionRefusal::NoLogicalReaderAvailable);
+    };
+    if needs_specialist_optical_backend(chd_metadata) {
+        return Err(DiscCollectionRefusal::NoLogicalReaderAvailable);
+    }
+    let _ = select_candidate_data_track(chd_metadata);
+    crate::chd_logical_media::open_chd_track_logical_media_file_capped(path, cap)
+        .map_err(|_| DiscCollectionRefusal::NoLogicalReaderAvailable)
+}
+
+/// [`open_chd_iso9660`] for a file read in place: [`open_chd_raw_track_file`]
+/// then the same ISO 9660 recognition.
+pub fn open_chd_iso9660_file(
+    path: &Path,
+    cap: u64,
+) -> Result<
+    (
+        ChdFileMedia,
+        DiscFilesystemObservation,
+        std::rc::Rc<std::cell::Cell<u64>>,
+    ),
+    DiscCollectionRefusal,
+> {
+    let (media, counter) = open_chd_raw_track_file(path, cap)?;
+    if !looks_like_iso9660(&media) {
+        return Err(DiscCollectionRefusal::NotIso9660);
+    }
+    let filesystem = observe_iso9660(&media)
+        .map_err(|error| DiscCollectionRefusal::Iso9660DidNotParse(error.to_string()))?;
+    Ok((media, filesystem, counter))
+}
+
 /// Whether `bytes` (not yet known to be readable by [`open_chd_iso9660`])
 /// is a multi-track GD-ROM CHD whose real game data lives in a
 /// high-density track beyond the low-density track

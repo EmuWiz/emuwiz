@@ -10,10 +10,14 @@
 //! number and revision). Only verified facts from the disc's own structures
 //! count; filename or catalogue guesses never do.
 //!
-//! Reads stay bounded: at most [`BUDGET`] bytes through the inspector. A CHD
-//! larger than that is never loaded; its header's raw-data SHA-1 (header and
-//! metadata only, never hunks) keys it instead, so it is the same game only
-//! in the same CHD.
+//! Reads stay bounded: at most [`BUDGET`] bytes through the inspector, which
+//! reads a CHD in place (header, map and only the hunks holding the sectors
+//! identity needs), so a CHD gets the same key as the ISO or CUE/BIN of the
+//! same disc. Without verified disc identity there is no disc key: the
+//! caller keys by the file's own fingerprint instead
+//! ([`super::cheat_store::GameKey::of_file`]). A container's header hash is
+//! never used: it is a hint written by whoever made the file, not evidence
+//! read from the disc (review 2026-12-02).
 
 use std::path::Path;
 
@@ -28,10 +32,46 @@ pub const BUDGET: u64 = 64 << 20;
 /// A disc's identity as cheats are keyed by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscKey {
-    /// `disc:ps2|SLUS-21041|crc=1A2B3C4D`: platform, then its facts.
+    /// `disc:ps2|SLUS-21041`: platform, then the facts that name the game
+    /// (serial or game ID, GameCube disc number). The revision is not part
+    /// of it, so every revision of a game finds the same cheats.
     pub canonical: String,
     /// For people: what identified it.
     pub how: String,
+    /// The disc's revision. A cheat proven on one revision is only a
+    /// candidate on another or an unreadable one (owner 2026-12-02).
+    pub revision: Revision,
+}
+
+/// What is known of a disc's revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revision {
+    /// The platform has no revision evidence here (PSP, Dreamcast): the
+    /// serial or product code alone names the disc and the revision rule
+    /// does not apply.
+    NotApplicable,
+    /// Read from the disc (PS1 boot-executable CRC, PS2 executable CRC,
+    /// GameCube revision).
+    Known(String),
+    /// The platform has revisions, but this disc's could not be read: its
+    /// cheats stay candidates (fails closed).
+    Unreadable,
+}
+
+impl Revision {
+    /// For the workshop's rule: `None` = does not apply, `Some(None)` =
+    /// unreadable, `Some(Some(r))` = known.
+    pub fn as_rule(&self) -> Option<Option<String>> {
+        match self {
+            Self::NotApplicable => None,
+            Self::Known(r) => Some(Some(r.clone())),
+            Self::Unreadable => Some(None),
+        }
+    }
+
+    fn of(value: Option<String>) -> Self {
+        value.map_or(Self::Unreadable, Self::Known)
+    }
 }
 
 impl DiscKey {
@@ -81,35 +121,14 @@ pub fn identify(path: &Path, system: &str) -> Result<DiscKey, String> {
     if let Some(key) = from_facts(system, &fact) {
         return Ok(key);
     }
-    if is_chd(path) {
-        return chd_key(path);
-    }
     Err(format!(
         "this disc's own identity could not be read (the {hint} serial or game ID), so its \
          cheats cannot be kept"
     ))
 }
 
-fn is_chd(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("chd"))
-}
-
-fn chd_key(path: &Path) -> Result<DiscKey, String> {
-    let o = crate::chd_identity::observe_chd_identity_file(path)
-        .map_err(|e| format!("the CHD header could not be read ({e})"))?;
-    let sha: String = o.raw_sha1.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(DiscKey {
-        canonical: format!("disc:chd|raw-sha1={sha}"),
-        how: format!("CHD data SHA-1 {sha} (from its header)"),
-    })
-}
-
-/// The key from verified facts, platform by platform. Revision facts are
-/// part of the key where the disc has them (PS2 executable CRC, GameCube
-/// disc number and revision): cheats for one revision are not offered for
-/// another.
+/// The key from verified facts, platform by platform, with the revision
+/// beside it where the disc has one.
 fn from_facts(system: &str, fact: &dyn Fn(IdentityKind) -> Option<String>) -> Option<DiscKey> {
     let clean = |v: String| -> Option<String> {
         let v = v.trim().to_string();
@@ -119,44 +138,64 @@ fn from_facts(system: &str, fact: &dyn Fn(IdentityKind) -> Option<String>) -> Op
             && !v.contains('|'))
         .then_some(v)
     };
-    let (canonical, how) = match system {
+    let (canonical, how, revision) = match system {
         "ps1" => {
             let s = clean(fact(IdentityKind::Ps1Serial)?)?;
-            (format!("disc:ps1|{s}"), format!("PlayStation serial {s}"))
+            let rev = fact(IdentityKind::Ps1BootExecutableCrc32)
+                .and_then(clean)
+                .map(|c| format!("exe-crc32={}", c.to_ascii_lowercase()));
+            (
+                format!("disc:ps1|{s}"),
+                format!("PlayStation serial {s}"),
+                Revision::of(rev),
+            )
         }
         "ps2" => {
             let s = clean(fact(IdentityKind::Ps2Serial)?)?;
-            match fact(IdentityKind::Pcsx2ExecutableCrc).and_then(clean) {
-                Some(crc) => (
-                    format!("disc:ps2|{s}|crc={}", crc.to_ascii_uppercase()),
-                    format!("PlayStation 2 serial {s}, executable CRC {crc}"),
-                ),
-                None => (format!("disc:ps2|{s}"), format!("PlayStation 2 serial {s}")),
-            }
+            let rev = fact(IdentityKind::Pcsx2ExecutableCrc)
+                .and_then(clean)
+                .map(|c| format!("elf-crc={}", c.to_ascii_uppercase()));
+            (
+                format!("disc:ps2|{s}"),
+                format!("PlayStation 2 serial {s}"),
+                Revision::of(rev),
+            )
         }
         "psp" => {
             let s = clean(fact(IdentityKind::PspDiscId)?)?;
-            (format!("disc:psp|{s}"), format!("PSP disc ID {s}"))
+            (
+                format!("disc:psp|{s}"),
+                format!("PSP disc ID {s}"),
+                Revision::NotApplicable,
+            )
         }
         "dreamcast" => {
             let s = clean(fact(IdentityKind::DreamcastProductCode)?)?;
             (
                 format!("disc:dreamcast|{s}"),
                 format!("Dreamcast product {s}"),
+                Revision::NotApplicable,
             )
         }
         "gamecube" => {
             let id = clean(fact(IdentityKind::DolphinGameId)?)?;
             let disc = fact(IdentityKind::DolphinDiscNumber).and_then(clean)?;
-            let rev = fact(IdentityKind::DolphinRevision).and_then(clean)?;
+            let rev = fact(IdentityKind::DolphinRevision)
+                .and_then(clean)
+                .map(|r| format!("rev={r}"));
             (
-                format!("disc:gamecube|{id}|disc={disc}|rev={rev}"),
-                format!("GameCube game {id}, disc {disc}, revision {rev}"),
+                format!("disc:gamecube|{id}|disc={disc}"),
+                format!("GameCube game {id}, disc {disc}"),
+                Revision::of(rev),
             )
         }
         _ => return None,
     };
-    Some(DiscKey { canonical, how })
+    Some(DiscKey {
+        canonical,
+        how,
+        revision,
+    })
 }
 
 #[cfg(test)]

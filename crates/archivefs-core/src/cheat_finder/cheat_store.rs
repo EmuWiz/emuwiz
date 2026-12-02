@@ -228,6 +228,13 @@ pub struct SavedCheat {
     /// first). Stored as `verified_on_cores` only when present, so older
     /// files keep their bytes.
     pub also_verified: Vec<CoreRecord>,
+    /// CALIBURN: the disc revisions this cheat was seen to work on here
+    /// (first: where it was made), for discs keyed by their own identity.
+    /// On another or an uncertain revision it is only a candidate until
+    /// confirmed there (owner 2026-12-02). Stored as
+    /// `verified_on_revisions` only when present, so other files keep their
+    /// bytes; never taken from an imported file.
+    pub revisions: Vec<String>,
     /// CALIBURN: the further changes of a cheat that makes several (a
     /// multi-line published code), applied, verified, enabled, exported and
     /// deleted together with the first (`address`/`ty`/`value`). Stored as
@@ -343,6 +350,9 @@ impl SavedCheat {
                     .map(|o| json!({"address": o.address, "type": o.ty, "value": o.value}))
                     .collect::<Vec<_>>()
             );
+        }
+        if !self.revisions.is_empty() {
+            v["verified_on_revisions"] = json!(self.revisions);
         }
         if !self.also_verified.is_empty() {
             v["verified_on_cores"] = json!(
@@ -499,9 +509,29 @@ impl SavedCheat {
                     .collect::<Result<_, _>>()?,
                 _ => return Err("cheat field verified_on_cores is not valid".into()),
             },
+            revisions: match &v["verified_on_revisions"] {
+                Json::Null => Vec::new(),
+                Json::Array(rows) if !rows.is_empty() && rows.len() <= MAX_REVISIONS => rows
+                    .iter()
+                    .map(|r| match r {
+                        Json::String(r) if is_revision(r) => Ok(r.clone()),
+                        _ => Err("cheat field verified_on_revisions is not valid".to_string()),
+                    })
+                    .collect::<Result<_, _>>()?,
+                _ => return Err("cheat field verified_on_revisions is not valid".into()),
+            },
             more,
         })
     }
+}
+
+/// The most revisions one cheat records.
+pub const MAX_REVISIONS: usize = 16;
+
+/// A revision as [`super::disc_key::DiscKey::revision`] writes it:
+/// printable, short, no separator.
+pub fn is_revision(r: &str) -> bool {
+    !r.is_empty() && r.len() <= 48 && r.chars().all(|c| c.is_ascii_graphic() && c != '|')
 }
 
 /// The value fits the stored type, and the type is known.
@@ -625,8 +655,10 @@ fn same_cheat(a: &SavedCheat, b: &SavedCheat) -> bool {
             m.remove("enabled");
             m.remove("saved_at");
             m.remove("carried_evidence");
-            // What this store learned on other cores is not the file's.
+            // What this store learned on other cores and revisions is not
+            // the file's.
             m.remove("verified_on_cores");
+            m.remove("verified_on_revisions");
         }
         v
     };
@@ -1072,6 +1104,48 @@ impl CheatStore {
         })
     }
 
+    /// CALIBURN: a cheat proven on another (or no recorded) revision of this
+    /// disc was written here on this revision and the person answered Yes
+    /// under the usual rules: this revision is added, the rest kept. An
+    /// imported cheat also becomes verified here, as `verify`.
+    pub fn confirm_revision(
+        &self,
+        key: &GameKey,
+        id: &str,
+        revision: &str,
+        evidence: &str,
+    ) -> Result<(), String> {
+        if !is_revision(revision) {
+            return Err("this disc's revision is not known".into());
+        }
+        if evidence.len() > MAX_EVIDENCE_BYTES {
+            return Err("the evidence is too long".into());
+        }
+        self.modify(key, "confirm-revision", |cheats| {
+            let c = cheats
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or("that cheat is no longer saved")?;
+            if c.stage == Stage::WriteTested {
+                return Err("only a verified or imported cheat can be confirmed here".into());
+            }
+            if c.revisions.iter().any(|r| r == revision) {
+                return Err("that cheat is already confirmed on this revision".into());
+            }
+            if c.revisions.len() >= MAX_REVISIONS {
+                return Err(format!(
+                    "that cheat was already confirmed on {MAX_REVISIONS} revisions"
+                ));
+            }
+            c.revisions.push(revision.to_string());
+            if c.stage == Stage::Imported {
+                c.stage = Stage::BehaviourVerified;
+                c.evidence = evidence.to_string();
+            }
+            Ok(())
+        })
+    }
+
     /// W6 (F-w6-reverify): a cheat recorded for another core build was
     /// written here on the running one and the person answered Yes under
     /// the usual rules: adds a record for THIS cheat and that core. A
@@ -1211,6 +1285,7 @@ impl CheatStore {
                     // Another store's re-verifications are not checked
                     // here: never carried over.
                     also_verified: Vec::new(),
+                    revisions: Vec::new(),
                     saved_at: now_secs(),
                     ..c
                 });

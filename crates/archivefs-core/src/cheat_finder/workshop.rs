@@ -94,6 +94,10 @@ pub struct Workshop {
     kept_logs: Result<PathBuf, String>,
     store_root: Result<PathBuf, String>,
     key: Option<GameKey>,
+    /// CALIBURN: for a disc keyed by its own identity, its revision as read
+    /// (`Some(None)`: uncertain); `None`: not a disc key (a cartridge or a
+    /// file fingerprint), where revisions do not apply.
+    disc_revision: Option<Option<String>>,
     /// True once a change was stopped: the session's lock is closed.
     stopped: Option<String>,
     /// W3: the places held now (the session holds the same list).
@@ -497,6 +501,17 @@ fn take_back(
 
 /// The byte order 16- and 32-bit values use on this machine (Big for the
 /// N64 and Mega Drive); little-endian where the profile says nothing.
+/// The revision rule (owner 2026-12-02): no disc key, always; a known
+/// revision, only one the cheat was seen to work on; an uncertain one,
+/// never.
+fn revision_matches(disc: Option<&Option<String>>, proven: &[String]) -> bool {
+    match disc {
+        None => true,
+        Some(Some(r)) => proven.iter().any(|p| p == r),
+        Some(None) => false,
+    }
+}
+
 fn machine_order(profile_id: &str) -> Option<Order> {
     super::profiles::by_id(profile_id).and_then(|p| Order::from_memscan(p.byte_order.0))
 }
@@ -638,6 +653,7 @@ impl Workshop {
             kept_logs,
             store_root,
             key: None,
+            disc_revision: None,
             stopped: None,
             frozen: BTreeMap::new(),
             last_tick: None,
@@ -1912,18 +1928,20 @@ impl Workshop {
     fn store(&mut self) -> Result<(CheatStore, GameKey), String> {
         let root = self.store_root.clone()?;
         if self.key.is_none() {
-            // A disc is keyed by its own identity (serial, game ID), read
-            // within a small budget; anything else by its whole file.
+            // A disc is keyed by its own verified identity (serial, game
+            // ID, revision), read within a small budget, so ISO, CUE/BIN and
+            // CHD of the same disc share cheats. Without it (and for every
+            // cartridge) the key is the file's own fingerprint (owner
+            // 2026-12-02: file fingerprints stay the fallback).
             let disc = super::core_ram::binding(self.profile_id)
                 .map(|b| b.system)
-                .filter(|s| super::disc_key::platform_hint(s).is_some());
-            self.key = Some(match disc {
-                Some(system) => GameKey::of_disc(
-                    &self.content,
-                    &super::disc_key::identify(&self.content, system)?,
-                )?,
+                .filter(|s| super::disc_key::platform_hint(s).is_some())
+                .and_then(|system| super::disc_key::identify(&self.content, system).ok());
+            self.key = Some(match &disc {
+                Some(key) => GameKey::of_disc(&self.content, key)?,
                 None => GameKey::of_file(&self.content)?,
             });
+            self.disc_revision = disc.and_then(|k| k.revision.as_rule());
         }
         let store = CheatStore::open(&root)?;
         Ok((store, self.key.clone().unwrap_or_else(|| unreachable!())))
@@ -2029,6 +2047,7 @@ impl Workshop {
             saved_at: cheat_store::now_secs(),
             carried: None,
             also_verified: Vec::new(),
+            revisions: self.revision_here(),
             more: Vec::new(),
         };
         let label = cheat.memory_label();
@@ -2212,7 +2231,22 @@ impl Workshop {
     /// §9.3: recorded with the running core, or one measured compatible,
     /// or (W6) re-verified here on it, for this cheat only.
     fn offered(&self, c: &SavedCheat) -> bool {
-        c.verified_for(self.running_core.as_deref())
+        c.verified_for(self.running_core.as_deref()) && self.on_this_revision(c)
+    }
+
+    /// CALIBURN: a disc cheat counts as proven here only on a revision it
+    /// was seen to work on; another or an uncertain revision makes it a
+    /// candidate (owner 2026-12-02). Not a disc key: always.
+    fn on_this_revision(&self, c: &SavedCheat) -> bool {
+        revision_matches(self.disc_revision.as_ref(), &c.revisions)
+    }
+
+    /// The revisions a cheat made here records.
+    fn revision_here(&self) -> Vec<String> {
+        match &self.disc_revision {
+            Some(Some(r)) => vec![r.clone()],
+            _ => Vec::new(),
+        }
     }
 
     /// W6: may this cheat be chosen for play here? Verified, this machine,
@@ -2612,7 +2646,14 @@ impl Workshop {
                 v = c.value
             ),
         };
-        match store.verify(&key, &id, &evidence) {
+        let verified =
+            store
+                .verify(&key, &id, &evidence)
+                .and_then(|()| match &self.disc_revision {
+                    Some(Some(r)) => store.confirm_revision(&key, &id, r, &evidence),
+                    _ => Ok(()),
+                });
+        match verified {
             Ok(()) => {
                 self.trying.remove(&address);
                 ok(
@@ -2670,6 +2711,29 @@ impl Workshop {
         };
         self.trying.remove(&address);
         self.reverifying.remove(&c.id);
+        // Offered for this core already: what was missing is this revision.
+        if c.verified_for(Some(&core)) && !self.on_this_revision(c) {
+            let Some(Some(revision)) = self.disc_revision.clone() else {
+                return refused(
+                    "seen",
+                    "this disc's revision could not be read, so the cheat stays a candidate \
+                     here: a yes cannot be recorded for an unknown revision",
+                );
+            };
+            return match store.confirm_revision(key, &c.id, &revision, &evidence) {
+                Ok(()) => ok(
+                    format!(
+                        "Confirmed \"{}\" on this revision of the disc ({revision}): it is \
+                         offered here now. Its other revisions are kept.",
+                        c.name
+                    ),
+                    json!({"event": "seen", "address": format!("{address:#06x}"),
+                           "seen": "yes", "verified": true, "revision": revision,
+                           "name": c.name}),
+                ),
+                Err(why) => refused("seen", &why),
+            };
+        }
         match store.reverify(key, &c.id, &core, &evidence) {
             Ok(()) => ok(
                 if c.stage == Stage::Imported {
@@ -3168,6 +3232,7 @@ impl Workshop {
             saved_at: cheat_store::now_secs(),
             carried: Some(carried),
             also_verified: Vec::new(),
+            revisions: Vec::new(),
             more: writes[1..]
                 .iter()
                 .map(|w| cheat_store::Op {
@@ -3383,6 +3448,7 @@ mod tests {
             kept_logs: Err("none".into()),
             store_root: Err("none".into()),
             key: None,
+            disc_revision: None,
             stopped: None,
             frozen: BTreeMap::new(),
             last_tick: None,
@@ -4263,6 +4329,57 @@ mod tests {
         ]
     }
 
+    /// Owner 2026-12-02 / davedap-bd's condition 4: a different or an
+    /// uncertain revision (unreadable, or conflicting values the identity
+    /// view withholds) makes every disc cheat a candidate only.
+    #[test]
+    fn disc_cheats_are_offered_only_on_a_revision_they_were_seen_to_work_on() {
+        let proven = vec!["exe-crc32=0badf00d".to_string()];
+        assert!(revision_matches(None, &proven), "not a disc key");
+        assert!(revision_matches(None, &[]), "a cartridge cheat");
+        let same = Some("exe-crc32=0badf00d".to_string());
+        let other = Some("exe-crc32=1a2b3c4d".to_string());
+        assert!(revision_matches(Some(&same), &proven));
+        assert!(!revision_matches(Some(&other), &proven), "another revision");
+        assert!(!revision_matches(Some(&None), &proven), "uncertain");
+        assert!(!revision_matches(Some(&same), &[]), "none recorded");
+        // In the workshop: not offered, so not playable, on another
+        // revision; offered once the revision is the one recorded.
+        let d = tempfile::tempdir().unwrap();
+        let mut w = with_store(d.path());
+        w.running_core = None;
+        let mut c = SavedCheat {
+            id: SavedCheat::new_id().unwrap(),
+            name: "Lives".into(),
+            stage: Stage::BehaviourVerified,
+            evidence: String::new(),
+            profile: w.profile_id.into(),
+            region: String::new(),
+            address: 0x5000,
+            ty: "u8".into(),
+            value: 9,
+            kind: KIND_SET_ONCE.into(),
+            enabled: false,
+            core_sha256: String::new(),
+            saved_at: 0,
+            carried: None,
+            also_verified: Vec::new(),
+            revisions: proven.clone(),
+            more: Vec::new(),
+        };
+        let core_ok = c.verified_for(None);
+        w.disc_revision = Some(other);
+        assert!(!w.offered(&c));
+        assert!(w.playable(&c).is_err());
+        w.disc_revision = Some(None);
+        assert!(!w.offered(&c));
+        w.disc_revision = Some(same);
+        assert_eq!(w.offered(&c), core_ok);
+        assert_eq!(w.revision_here(), proven);
+        c.revisions.clear();
+        assert!(!w.offered(&c));
+    }
+
     #[test]
     fn a_cheat_of_several_changes_is_all_or_nothing() {
         // All made, in order, each value whole.
@@ -4405,6 +4522,7 @@ mod tests {
             saved_at: 0,
             carried: None,
             also_verified: Vec::new(),
+            revisions: Vec::new(),
             more: vec![cheat_store::Op {
                 address: 0x33_B218,
                 ty: "u16be".into(),
@@ -4496,6 +4614,7 @@ mod tests {
             saved_at: 1,
             carried: None,
             also_verified: Vec::new(),
+            revisions: Vec::new(),
             more: Vec::new(),
         }
     }

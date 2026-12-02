@@ -19,6 +19,7 @@ pub(in crate::gui_v2) fn cheat(name: &str, address: u32) -> SavedCheat {
         saved_at: 1,
         carried: None,
         also_verified: Vec::new(),
+        revisions: Vec::new(),
         more: Vec::new(),
     }
 }

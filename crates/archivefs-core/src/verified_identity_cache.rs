@@ -73,6 +73,9 @@ pub fn is_persistable_verified_identity_kind(kind: IdentityKind) -> bool {
             IdentityKind::DolphinRevision
                 | IdentityKind::DolphinDiscNumber
                 | IdentityKind::DolphinRegion
+                // CALIBURN, agreed with davedap-bd (PLAN-1): revision
+                // evidence only, never identity-conferring.
+                | IdentityKind::Ps1BootExecutableCrc32
         )
 }
 
