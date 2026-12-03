@@ -44,10 +44,10 @@ fn a_recognised_save_is_a_candidate_with_its_integrity_kept_apart() {
     };
     assert!(game.contains("Pok"), "{game}");
     assert_eq!(integrity, Integrity::ChecksumsMatch);
-    // The same game with a checksum that no longer matches is still that
-    // game's structure, but never reported as intact.
+    // The same game with a stored checksum that no longer matches is still
+    // that game's structure, but never reported as intact.
     let mut changed = red();
-    changed[0x2F2C + 1] ^= 0x01;
+    changed[0x3523] ^= 0x01;
     match content_evidence(changed) {
         SaveContentEvidence::Recognised { integrity, .. } => {
             assert_eq!(integrity, Integrity::ChecksumsDiffer)
