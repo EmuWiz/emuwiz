@@ -31,7 +31,7 @@ use super::{
     format_platform_detection, inspect_catalogued_game_identity_in_roots,
 };
 
-const USAGE: &str = "usage: inspect <path> [--identity] [--evidence] [--readiness] [--media] [--provenance] [--platform NAME] [--root DIR] [--json]";
+pub(crate) const USAGE: &str = "usage: inspect <path> [--identity] [--evidence] [--readiness] [--media] [--provenance] [--platform NAME] [--root DIR] [--json]";
 
 #[derive(Clone, Copy, Default)]
 struct Views {

@@ -1136,6 +1136,36 @@ fn source_requires_dat_identity_stale_mark(
 /// managed catalogue's audit results are persisted under (see
 /// [`archivefs_core::dat::catalogue_selection::managed_dat_audit_source_id`]),
 /// never `ManagedDatSourceId`'s own `Display`.
+/// Marks the saved identity and set-audit results checked against
+/// `source_id` stale unless they were checked against `current_revision`:
+/// what a person's own Update does after a catalogue changes.
+fn mark_dat_source_stale(
+    database_path: &std::path::Path,
+    source_id: &str,
+    current_revision: Option<&str>,
+) -> archivefs_core::Result<()> {
+    let mut database = archivefs_core::Database::open_or_create(database_path)?;
+    database.mark_library_dat_identity_stale_for_source_revision(source_id, current_revision)?;
+    database.mark_dat_set_results_stale(source_id, current_revision)?;
+    Ok(())
+}
+
+/// After an update of managed source `source_id` (manual or automatic):
+/// when it installed a new revision, the results saved against the old one
+/// are marked stale, exactly as the DAT page does.
+pub(crate) fn mark_stale_after_managed_update(
+    database_path: &std::path::Path,
+    source_id: &ManagedDatSourceId,
+    result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
+) -> archivefs_core::Result<()> {
+    match managed_update_stale_mark_target(source_id, result) {
+        Some((dat_source_id, revision)) => {
+            mark_dat_source_stale(database_path, &dat_source_id, Some(&revision))
+        }
+        None => Ok(()),
+    }
+}
+
 fn managed_update_stale_mark_target(
     source_id: &ManagedDatSourceId,
     result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
@@ -2243,6 +2273,12 @@ pub(crate) enum DatSourcesPageAction {
     },
     RemoveManagedRedumpBios {
         system: RedumpBiosSystem,
+    },
+    /// The person switched automatic updates for one configured source on
+    /// (automatic) or off (manual: updated only when they press Update).
+    SetManagedUpdatePolicy {
+        source_id: ManagedDatSourceId,
+        policy: ManagedDatUpdatePolicy,
     },
     AddManagedRedumpGames {
         system: RedumpGameSystem,
@@ -4506,6 +4542,9 @@ impl DatSourcesPageState {
             DatSourcesPageAction::RemoveManagedRedumpBios { system } => {
                 self.remove_managed_redump_bios(system);
             }
+            DatSourcesPageAction::SetManagedUpdatePolicy { source_id, policy } => {
+                self.set_managed_update_policy(&source_id, policy);
+            }
             DatSourcesPageAction::AddManagedRedumpGames { system } => {
                 self.add_managed_redump_games(system);
             }
@@ -5478,7 +5517,7 @@ impl DatSourcesPageState {
         }
         let mut next = self.managed_sources.clone();
         if let Err(error) =
-            next.add_mame_software_list(authoritative_name, ManagedDatUpdatePolicy::Manual)
+            next.add_mame_software_list(authoritative_name, ManagedDatUpdatePolicy::Automatic)
         {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -5519,6 +5558,22 @@ impl DatSourcesPageState {
         }
     }
 
+    fn set_managed_update_policy(
+        &mut self,
+        source_id: &ManagedDatSourceId,
+        policy: ManagedDatUpdatePolicy,
+    ) {
+        if !self.can_change_managed_sources() {
+            return;
+        }
+        let mut next = self.managed_sources.clone();
+        match next.set_update_policy(source_id, policy) {
+            Ok(true) => self.save_managed_sources(next),
+            Ok(false) => {}
+            Err(error) => self.managed_action_error = Some(error.to_string()),
+        }
+    }
+
     fn save_managed_sources(&mut self, next: ManagedDatSources) {
         match save_managed_dat_sources_to(&self.managed_config_path, &next) {
             Ok(()) => self.managed_sources = next,
@@ -5545,7 +5600,7 @@ impl DatSourcesPageState {
             return;
         }
         let mut next = self.managed_sources.clone();
-        if let Err(error) = next.add_redump_bios(system, ManagedDatUpdatePolicy::Manual) {
+        if let Err(error) = next.add_redump_bios(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
         }
@@ -5571,7 +5626,7 @@ impl DatSourcesPageState {
             return;
         }
         let mut next = self.managed_sources.clone();
-        if let Err(error) = next.add_redump_games(system, ManagedDatUpdatePolicy::Manual) {
+        if let Err(error) = next.add_redump_games(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
         }
@@ -6182,16 +6237,7 @@ impl DatSourcesPageState {
         let Some(database_path) = self.database_path.clone() else {
             return;
         };
-        let result =
-            archivefs_core::Database::open_or_create(database_path).and_then(|mut database| {
-                database.mark_library_dat_identity_stale_for_source_revision(
-                    source_id,
-                    current_revision,
-                )?;
-                database.mark_dat_set_results_stale(source_id, current_revision)?;
-                Ok(())
-            });
-        if let Err(error) = result {
+        if let Err(error) = mark_dat_source_stale(&database_path, source_id, current_revision) {
             self.managed_action_error = Some(format!(
                 "Managed DAT updated, but existing audit results could not be marked stale: {error}"
             ));
@@ -11396,6 +11442,29 @@ fn show_managed_dat_source_row(
             _ => {}
         }
 
+        if remote_acquisition
+            && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+            && row.update_policy != ManagedDatUpdatePolicy::Disabled
+        {
+            let mut automatic = row.update_policy == ManagedDatUpdatePolicy::Automatic;
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Checkbox::new(&mut automatic, MANAGED_AUTOMATIC_TOGGLE),
+                )
+                .changed()
+                && action.is_none()
+            {
+                action = Some(DatSourcesPageAction::SetManagedUpdatePolicy {
+                    source_id: row.source_id.clone(),
+                    policy: if automatic {
+                        ManagedDatUpdatePolicy::Automatic
+                    } else {
+                        ManagedDatUpdatePolicy::Manual
+                    },
+                });
+            }
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if row.provider == ManagedDatProvider::Fbneo
@@ -11590,10 +11659,15 @@ fn managed_provider_short_label(provider: ManagedDatProvider) -> &'static str {
     }
 }
 
+/// The switch on each configured source EmuWiz can fetch. Check and Update
+/// stay available either way.
+const MANAGED_AUTOMATIC_TOGGLE: &str = "Update automatically (checked about once a week)";
+
 fn managed_update_policy_label(policy: ManagedDatUpdatePolicy) -> &'static str {
     match policy {
         ManagedDatUpdatePolicy::Disabled => "disabled",
         ManagedDatUpdatePolicy::Manual => "manual",
+        ManagedDatUpdatePolicy::Automatic => "automatic",
     }
 }
 

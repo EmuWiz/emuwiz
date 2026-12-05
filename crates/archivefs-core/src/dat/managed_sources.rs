@@ -35,6 +35,13 @@ type ResolvedFbneoSource = (
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedDatSourcesConfig {
+    /// Every update policy below is the person's own choice. Files saved
+    /// before automatic updates existed lack it: their `manual` was written
+    /// for every source added (it was the only setting that used a source),
+    /// so it is read as automatic for sources EmuWiz can fetch. Every save
+    /// writes it, so a choice made since is never converted.
+    #[serde(default)]
+    pub policies_explicit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mame_software_lists: Vec<ManagedMameSoftwareListConfigEntry>,
     /// Persists only the fixed typed system and Disabled/Manual policy -
@@ -135,14 +142,25 @@ impl ManagedDatSources {
 
     pub fn from_config(config: ManagedDatSourcesConfig) -> Result<Self> {
         let mut sources = Self::new();
-        for entry in config.mame_software_lists {
-            sources.add_mame_software_list(entry.authoritative_name, entry.update_policy)?;
+        // A `manual` saved before policies were chosen means "on".
+        let fetchable = |policy: ManagedDatUpdatePolicy| {
+            if !config.policies_explicit && policy == ManagedDatUpdatePolicy::Manual {
+                ManagedDatUpdatePolicy::Automatic
+            } else {
+                policy
+            }
+        };
+        for entry in &config.mame_software_lists {
+            sources.add_mame_software_list(
+                entry.authoritative_name.clone(),
+                fetchable(entry.update_policy),
+            )?;
         }
-        for entry in config.redump_bios {
-            sources.add_redump_bios(entry.system, entry.update_policy)?;
+        for entry in &config.redump_bios {
+            sources.add_redump_bios(entry.system, fetchable(entry.update_policy))?;
         }
-        for entry in config.redump_games {
-            sources.add_redump_games(entry.system, entry.update_policy)?;
+        for entry in &config.redump_games {
+            sources.add_redump_games(entry.system, fetchable(entry.update_policy))?;
         }
         if let Some(entry) = config.fbneo {
             sources.add_fbneo(entry.update_policy)?;
@@ -152,6 +170,7 @@ impl ManagedDatSources {
 
     pub fn to_config(&self) -> ManagedDatSourcesConfig {
         ManagedDatSourcesConfig {
+            policies_explicit: true,
             mame_software_lists: self.entries.clone(),
             redump_bios: self.redump_bios_entries.clone(),
             redump_games: self.redump_games_entries.clone(),
@@ -320,6 +339,48 @@ impl ManagedDatSources {
             .iter()
             .position(|entry| entry.system == system)?;
         Some(self.redump_games_entries.remove(index))
+    }
+
+    /// Sets the update policy of the configured source `source`, as the
+    /// person chose it. Refuses automatic updates for a source EmuWiz cannot
+    /// fetch (FBNeo). Returns whether such a source is configured.
+    pub fn set_update_policy(
+        &mut self,
+        source: &crate::dat::updates::ManagedDatSourceId,
+        policy: ManagedDatUpdatePolicy,
+    ) -> Result<bool> {
+        if policy == ManagedDatUpdatePolicy::Automatic
+            && !ManagedDatUpdatePolicy::automatic_possible(source.provider)
+        {
+            return Err(ArchiveFsError::Config(
+                "FBNeo DATs are imported from a local file and cannot update automatically".into(),
+            ));
+        }
+        for entry in &mut self.entries {
+            if entry.descriptor()?.source_id() == source {
+                entry.update_policy = policy;
+                return Ok(true);
+            }
+        }
+        for entry in &mut self.redump_bios_entries {
+            if entry.descriptor()?.source_id() == source {
+                entry.update_policy = policy;
+                return Ok(true);
+            }
+        }
+        for entry in &mut self.redump_games_entries {
+            if entry.descriptor()?.source_id() == source {
+                entry.update_policy = policy;
+                return Ok(true);
+            }
+        }
+        if let Some(entry) = &mut self.fbneo_entry
+            && entry.descriptor()?.source_id() == source
+        {
+            entry.update_policy = policy;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Produces typed descriptors for every configured source of all four
@@ -1169,5 +1230,99 @@ mod tests {
         )
         .unwrap();
         assert_eq!(evidence.len(), 1);
+    }
+
+    /// A file saved before update policies were chosen has `manual` on every
+    /// source added: those sources become automatic where EmuWiz can fetch
+    /// them (FBNeo stays manual: it is imported from a local file), and a
+    /// disabled one stays disabled.
+    #[test]
+    fn legacy_manual_sources_become_automatic_except_local_import_and_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANAGED_DAT_SOURCES_CONFIG_FILE);
+        fs::write(
+            &path,
+            "[[mame_software_lists]]\nauthoritative_name = \"gamecom\"\nupdate_policy = \"manual\"\n\n\
+             [[redump_bios]]\nsystem = \"play_station\"\nupdate_policy = \"disabled\"\n\n\
+             [fbneo]\nupdate_policy = \"manual\"\n",
+        )
+        .unwrap();
+        let sources = load_managed_dat_sources_from(&path).unwrap();
+        assert_eq!(
+            sources.entries()[0].update_policy,
+            ManagedDatUpdatePolicy::Automatic
+        );
+        assert_eq!(
+            sources.redump_bios_entries()[0].update_policy,
+            ManagedDatUpdatePolicy::Disabled
+        );
+        assert_eq!(
+            sources.fbneo_entry().unwrap().update_policy,
+            ManagedDatUpdatePolicy::Manual
+        );
+    }
+
+    /// Every save records that its policies are the person's own choices, so
+    /// a source set to manual since is read back as manual, never converted.
+    #[test]
+    fn a_saved_choice_is_explicit_and_never_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANAGED_DAT_SOURCES_CONFIG_FILE);
+        let mut sources = manual_sources();
+        let id = sources.entries()[0]
+            .descriptor()
+            .unwrap()
+            .source_id()
+            .clone();
+        save_managed_dat_sources_to(&path, &sources).unwrap();
+        let read = load_managed_dat_sources_from(&path).unwrap();
+        assert_eq!(
+            read.entries()[0].update_policy,
+            ManagedDatUpdatePolicy::Manual
+        );
+        assert_eq!(read, sources);
+
+        assert!(
+            sources
+                .set_update_policy(&id, ManagedDatUpdatePolicy::Automatic)
+                .unwrap()
+        );
+        save_managed_dat_sources_to(&path, &sources).unwrap();
+        assert_eq!(
+            load_managed_dat_sources_from(&path).unwrap().entries()[0].update_policy,
+            ManagedDatUpdatePolicy::Automatic
+        );
+        assert!(
+            sources
+                .set_update_policy(&id, ManagedDatUpdatePolicy::Manual)
+                .unwrap()
+        );
+        save_managed_dat_sources_to(&path, &sources).unwrap();
+        assert_eq!(
+            load_managed_dat_sources_from(&path).unwrap().entries()[0].update_policy,
+            ManagedDatUpdatePolicy::Manual
+        );
+    }
+
+    #[test]
+    fn fbneo_cannot_be_set_to_update_automatically() {
+        let mut sources = ManagedDatSources::new();
+        sources.add_fbneo(ManagedDatUpdatePolicy::Manual).unwrap();
+        let id = sources
+            .fbneo_entry()
+            .unwrap()
+            .descriptor()
+            .unwrap()
+            .source_id()
+            .clone();
+        assert!(
+            sources
+                .set_update_policy(&id, ManagedDatUpdatePolicy::Automatic)
+                .is_err()
+        );
+        assert_eq!(
+            sources.fbneo_entry().unwrap().update_policy,
+            ManagedDatUpdatePolicy::Manual
+        );
     }
 }

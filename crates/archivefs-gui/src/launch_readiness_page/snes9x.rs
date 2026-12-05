@@ -2,8 +2,12 @@
 use super::*;
 use archivefs_core::launch::process_spawn::{CapturedFileIdentity, WatchedProcess};
 use archivefs_core::launch::snes9x_saves::{
-    BesideItem, BesideKind, BesideNotes, Snes9xSaveRoots, beside_game_items, beside_game_notes,
-    export_save, keep_emuwiz_item, use_beside_item,
+    BesideItem, BesideKind, BesideNotes, Snes9xSaveRoots, StandaloneFolders, beside_game_items,
+    beside_game_notes, export_save, export_saves_to, keep_emuwiz_item, standalone_save_folders,
+    use_beside_item,
+};
+use archivefs_core::launch::standalone_save_export::{
+    ExportDone, ExportStopped, remember_folder, remembered_folder,
 };
 use archivefs_core::launch::{Snes9xLaunchRequest, preflight_snes9x_launch, spawn_snes9x};
 use archivefs_core::patch_manager::{
@@ -335,21 +339,7 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
             undo.display()
         ));
     }
-    if ui
-        .button("Export save for Snes9x on its own")
-        .on_hover_text("Copies EmuWiz's battery save and save states for this game into a new folder in EmuWiz's save-exports folder, each named as Snes9x expects. Nothing is overwritten.")
-        .clicked()
-    {
-        let result = Snes9xSaveRoots::from_environment().and_then(|roots| {
-            let folder = archivefs_core::save_library::preserve::default_export_root()
-                .map_err(|error| error.to_string())?;
-            export_save(rom, key, &roots, &folder)
-        });
-        note(
-            ui,
-            result.map(|path| format!("Exported to {}, named as Snes9x expects.", path.display())),
-        );
-    }
+    show_export(ui, request, rom, key, &note);
     let shown: Option<Result<String, String>> = ui
         .ctx()
         .data(|data| data.get_temp(egui::Id::new(("snes9x-save-note", rom))));
@@ -497,6 +487,216 @@ fn used_message(name: &str, kept: Option<&Path>) -> String {
         ),
         None => format!("{name} copied in. Your file was not changed."),
     }
+}
+
+/// An export waiting for the person: where, and what was already allowed.
+#[derive(Clone)]
+struct PendingExport {
+    folders: StandaloneFolders,
+    stopped: ExportStopped,
+    allow_game_folder: bool,
+}
+
+fn same_folder(folder: &Path) -> StandaloneFolders {
+    StandaloneFolders {
+        battery: folder.to_path_buf(),
+        states: folder.to_path_buf(),
+    }
+}
+
+fn written(done: &[ExportDone]) -> String {
+    let mut lines = Vec::new();
+    for done in done {
+        match done {
+            ExportDone::Written(path) => lines.push(format!("Exported {}", path.display())),
+            ExportDone::Replaced { path, backup } => lines.push(format!(
+                "Replaced {} (the earlier file was kept in {})",
+                path.display(),
+                backup.display()
+            )),
+        }
+    }
+    lines.join("\n")
+}
+
+/// Export: to the remembered folder (a new folder in EmuWiz's save-exports
+/// until one is chosen), a folder chosen now, or where Snes9x on its own
+/// reads saves and states. Whatever is in the way is asked about first;
+/// nothing is overwritten silently and the game's folder needs permission.
+fn show_export(
+    ui: &mut egui::Ui,
+    request: &Request,
+    rom: &Path,
+    key: &str,
+    note: &dyn Fn(&mut egui::Ui, Result<String, String>),
+) {
+    let pending_id = egui::Id::new(("snes9x-export-pending", rom));
+    let config_dir = archivefs_core::app_dirs::config_dir().ok();
+    let remembered = config_dir
+        .as_deref()
+        .and_then(|dir| remembered_folder(dir, "Snes9x"));
+    let executable = match &request.candidate.target {
+        LaunchTarget::Standalone { profile_id, .. } => {
+            profile_id.strip_prefix("snes9x:").map(PathBuf::from)
+        }
+        _ => None,
+    };
+    let run = |ui: &mut egui::Ui, folders: StandaloneFolders, allow: bool, replace: bool| {
+        let result = Snes9xSaveRoots::from_environment()
+            .map_err(ExportStopped::Refused)
+            .and_then(|roots| export_saves_to(rom, key, &roots, &folders, allow, replace));
+        let pending = match result {
+            Ok(done) => {
+                note(ui, Ok(written(&done)));
+                None
+            }
+            Err(stopped @ (ExportStopped::Exists(_) | ExportStopped::GameFolder(_))) => {
+                Some(PendingExport {
+                    folders,
+                    stopped,
+                    allow_game_folder: allow,
+                })
+            }
+            Err(ExportStopped::Refused(why)) => {
+                note(ui, Err(why));
+                None
+            }
+        };
+        ui.ctx().data_mut(|data| {
+            if let Some(pending) = pending {
+                data.insert_temp(pending_id, pending);
+            } else {
+                data.remove::<PendingExport>(pending_id);
+            }
+        });
+    };
+    let choose_and_run = |ui: &mut egui::Ui| {
+        let chosen = rfd::FileDialog::new()
+            .set_title("Export the Snes9x saves to")
+            .pick_folder();
+        if let Some(folder) = chosen {
+            if let Some(dir) = config_dir.as_deref()
+                && let Err(why) = remember_folder(dir, "Snes9x", &folder)
+            {
+                note(ui, Err(why));
+            }
+            run(ui, same_folder(&folder), false, false);
+        }
+    };
+    let cancel = |ui: &mut egui::Ui| {
+        ui.ctx()
+            .data_mut(|data| data.remove::<PendingExport>(pending_id));
+    };
+
+    let pending: Option<PendingExport> = ui.ctx().data(|data| data.get_temp(pending_id));
+    if let Some(pending) = pending {
+        let (question, go) = match &pending.stopped {
+            ExportStopped::Exists(path) => (
+                format!(
+                    "{} is already there. Replace it (EmuWiz keeps a backup of it first), export somewhere else, or cancel?",
+                    path.display()
+                ),
+                "Replace (keeps a backup)",
+            ),
+            ExportStopped::GameFolder(path) => (
+                format!(
+                    "{} is the game's own folder. EmuWiz writes there only if you allow it, for this export only.",
+                    path.display()
+                ),
+                "Allow and export beside the game",
+            ),
+            ExportStopped::Refused(_) => {
+                cancel(ui);
+                return;
+            }
+        };
+        ui.colored_label(ui.visuals().warn_fg_color, question);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(go).clicked() {
+                match pending.stopped {
+                    ExportStopped::Exists(_) => {
+                        run(ui, pending.folders.clone(), pending.allow_game_folder, true)
+                    }
+                    _ => run(ui, pending.folders.clone(), true, false),
+                }
+            }
+            if ui.button("Export elsewhere…").clicked() {
+                choose_and_run(ui);
+            }
+            if ui.button("Cancel").clicked() {
+                cancel(ui);
+            }
+        });
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        let export_hover = match &remembered {
+            Some(folder) => format!(
+                "Copies EmuWiz's battery save and save states for this game to {}, named as Snes9x expects. Nothing is overwritten without asking.",
+                folder.display()
+            ),
+            None => "Copies EmuWiz's battery save and save states for this game into a new folder in EmuWiz's save-exports folder, named as Snes9x expects. Nothing is overwritten.".into(),
+        };
+        if ui.button("Export save").on_hover_text(export_hover).clicked() {
+            match &remembered {
+                Some(folder) => run(ui, same_folder(folder), false, false),
+                None => {
+                    let result = Snes9xSaveRoots::from_environment().and_then(|roots| {
+                        let folder = archivefs_core::save_library::preserve::default_export_root()
+                            .map_err(|error| error.to_string())?;
+                        export_save(rom, key, &roots, &folder)
+                    });
+                    note(
+                        ui,
+                        result.map(|path| {
+                            format!("Exported to {}, named as Snes9x expects.", path.display())
+                        }),
+                    );
+                }
+            }
+        }
+        if ui
+            .button("Export to a folder…")
+            .on_hover_text("Choose a folder; EmuWiz remembers it for the next export.")
+            .clicked()
+        {
+            choose_and_run(ui);
+        }
+        if let Some(executable) = &executable
+            && ui
+                .button("Export to Snes9x's own save folder")
+                .on_hover_text("Where Snes9x started on its own looks for this game's save and states, from its own settings. That is often the game's own folder, which EmuWiz asks about first.")
+                .clicked()
+        {
+            match Snes9xSaveRoots::from_environment()
+                .ok()
+                .and_then(|roots| standalone_save_folders(executable, rom, &roots))
+            {
+                Some(folders) => run(ui, folders, false, false),
+                None => note(
+                    ui,
+                    Err("Snes9x's own save folder could not be worked out.".into()),
+                ),
+            }
+        }
+        let open = remembered.clone().or_else(|| {
+            archivefs_core::save_library::preserve::default_export_root().ok()
+        });
+        if let Some(folder) = open
+            && ui
+                .button("Open export folder")
+                .on_hover_text(folder.display().to_string())
+                .clicked()
+        {
+            std::thread::spawn(move || {
+                use archivefs_core::identity_source::romm::manual::ManualOpener;
+                let _ = std::fs::create_dir_all(&folder);
+                let _ = archivefs_core::identity_source::romm::manual::DesktopManualOpener
+                    .open(&folder);
+            });
+        }
+    });
 }
 
 pub(super) fn offer_for(

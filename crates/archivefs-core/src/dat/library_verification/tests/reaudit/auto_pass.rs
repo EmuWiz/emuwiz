@@ -4,10 +4,12 @@
 use super::first_matching::inputs_for;
 use super::*;
 use crate::dat::auto_identify::{
-    AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassProgress, AutoPassReport, AutoPhase,
-    FIRST_RUN_BACKUP_PURPOSE, recorded_first_run_backup, run_background_pass,
+    AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassPlans, AutoPassProgress, AutoPassReport,
+    AutoPhase, FIRST_RUN_BACKUP_PURPOSE, recorded_first_run_backup, run_background_pass,
+    run_background_pass_reusing,
 };
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 fn limits(games_per_pass: usize, per_set: usize) -> AutoPassLimits {
     AutoPassLimits {
@@ -174,6 +176,98 @@ fn the_pass_limit_leaves_the_rest_for_the_next_pass() {
     assert!(f.statuses().values().all(|s| *s == Status::Current));
     let last = pass(&f, limits(2, 1));
     assert_eq!((last.read(), last.saved()), (0, 0));
+}
+
+/// One pass that reuses `plans`, counting how often a system's catalogues
+/// were looked up (planning does that; a kept plan does not).
+fn pass_reusing(
+    f: &Fixture,
+    limits: AutoPassLimits,
+    busy: &(dyn Fn() -> bool + Sync),
+    plans: &mut Option<AutoPassPlans>,
+    lookups: &std::sync::atomic::AtomicUsize,
+) -> AutoPassReport {
+    f.sized();
+    let registry = f.registry();
+    let inputs = inputs_for(&registry, f);
+    let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+    run_background_pass_reusing(
+        &f.db,
+        &AutoPassInputs {
+            configured: &configured,
+            for_platform: &|platform| {
+                lookups.fetch_add(1, Ordering::Relaxed);
+                crate::dat::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
+            },
+            resolve: &|id| {
+                crate::dat::configured_catalogues::resolve_configured_catalogue(id, inputs)
+            },
+            trusted: &TrustedRoots::none(),
+            gate: &|| Ok(()),
+            make_backup: &real_backup,
+            busy,
+        },
+        limits,
+        &AtomicBool::new(false),
+        &|_| {},
+        plans,
+    )
+    .unwrap()
+}
+
+/// A run of limited passes plans once: later passes read the rest of the
+/// kept plan without planning again, and end exactly where passes that plan
+/// every time end. A pass held by other work keeps no plan.
+#[test]
+fn passes_of_one_run_plan_once_and_end_where_planning_every_time_ends() {
+    use std::sync::atomic::AtomicUsize;
+    let f = world();
+    let lookups = AtomicUsize::new(0);
+    let mut plans = None;
+    let first = pass_reusing(&f, limits(2, 1), &|| false, &mut plans, &lookups);
+    assert_eq!(first.read(), 2);
+    assert!(
+        first.plan_kept && plans.is_some() && first.more_to_do(),
+        "{first:#?}"
+    );
+    let planned = lookups.load(Ordering::Relaxed);
+    assert!(planned > 0, "the first pass plans");
+    let mut passes = 1;
+    loop {
+        let report = pass_reusing(&f, limits(2, 1), &|| false, &mut plans, &lookups);
+        assert!(
+            report.read() > 0,
+            "a kept plan always reads other games: {report:#?}"
+        );
+        if !report.more_to_do() {
+            break;
+        }
+        passes += 1;
+        assert!(passes < 10, "the passes never finish");
+    }
+    assert!(passes > 1, "the limit split the run into several passes");
+    assert_eq!(
+        lookups.load(Ordering::Relaxed),
+        planned,
+        "later passes never plan again"
+    );
+    assert!(plans.is_none(), "nothing is kept once everything is read");
+    assert!(f.statuses().values().all(|s| *s == Status::Current));
+
+    // Same end state as passes that plan every time.
+    let g = world();
+    while pass(&g, limits(2, 1)).more_to_do() {}
+    assert_eq!(rows(&f), rows(&g));
+
+    // Held by other work: nothing read, and no plan kept for later.
+    let h = world();
+    let mut plans = Some(AutoPassPlans::default());
+    let held = pass_reusing(&h, limits(2, 1), &|| true, &mut plans, &lookups);
+    assert_eq!(held.held, Some(AutoPassHeld::Busy));
+    assert_eq!(held.read(), 0);
+    let mut plans = None;
+    let _ = pass_reusing(&h, limits(2, 1), &|| false, &mut plans, &lookups);
+    assert!(plans.is_some());
 }
 
 #[test]

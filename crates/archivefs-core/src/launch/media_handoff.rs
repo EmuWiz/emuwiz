@@ -419,7 +419,7 @@ fn write_managed_m3u(
     Ok(descriptor)
 }
 
-fn validate_cache_root(root: &Path) -> Result<(), MediaLaunchHandoffError> {
+pub(crate) fn validate_cache_root(root: &Path) -> Result<(), MediaLaunchHandoffError> {
     if !root.is_absolute()
         || root.as_os_str().is_empty()
         || root.components().any(|c| matches!(c, Component::ParentDir))

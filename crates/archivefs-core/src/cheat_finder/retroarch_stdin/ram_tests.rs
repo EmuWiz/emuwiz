@@ -606,13 +606,29 @@ fn a_refusal_sends_nothing_and_keeps_the_lock() {
 }
 
 #[test]
-fn a_game_with_unmeasured_memory_is_never_written() {
+fn a_game_with_a_save_chip_has_its_work_memory_written_never_its_save() {
+    // Save RAM after the measured work memory (Chrono Trigger's 8 KiB): the
+    // work memory is written as on a game without one; save RAM never is.
     let mut ram = snes();
-    ram.regions.push(("SRAM", vec![0; 0x2000]));
+    ram.regions.push(("SRAM", vec![0xAA; 0x2000]));
     let mut r = rig("snes-snes9x", ram);
     assert!(r.b.read(0x7E_0000, 4).is_ok());
-    assert!(matches!(r.set(0x7E_0010, 1), WriteOutcome::Refused(_)));
-    r.nothing_was_written();
+    let WriteOutcome::Written(ok) = r.set(0x7E_0010, 200) else {
+        panic!()
+    };
+    assert_eq!(ok.before, [0x10]);
+    assert_eq!(r.writes(), ["WRITE_CORE_RAM 10 c8"]);
+    // The last work-memory byte, whose neighbour check stops at the end.
+    assert!(matches!(r.set(0x7F_FFFF, 77), WriteOutcome::Written(_)));
+    assert_eq!(r.at(0x1_FFFF), 77);
+    // Past the work memory is not writable, whatever follows it.
+    assert!(matches!(r.set(0x80_0000, 1), WriteOutcome::Refused(_)));
+    assert_eq!(r.writes().len(), 2);
+    assert!(
+        (0x2_0000..0x2_2000).all(|o| r.at(o) == 0xAA),
+        "save RAM untouched"
+    );
+    assert_eq!(r.seen.lock().unwrap().overruns, 0);
 }
 
 /// N2, N4: whatever happened before the check, nothing is written.

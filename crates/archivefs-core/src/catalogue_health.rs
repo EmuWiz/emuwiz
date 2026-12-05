@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 mod nested_area;
 mod path_probe;
 pub use crate::database::forget_missing::{
-    FORGET_PLAN_STALE, ForgetEvidence, ForgetMissingCounts, ForgetMissingEntry, ForgetMissingPlan,
-    ForgetMissingReceiptSummary, ForgetMissingResult, MissingClassification, RelatedRows,
-    list_undoable_forget_missing_receipts,
+    DuplicateProof, FORGET_PLAN_STALE, ForgetEvidence, ForgetMissingCounts, ForgetMissingEntry,
+    ForgetMissingPlan, ForgetMissingReceiptSummary, ForgetMissingResult, MissingClassification,
+    RelatedRows, ReplacedBy, list_undoable_forget_missing_receipts, proven_duplicates,
 };
 pub use nested_area::StableAreaIdentity;
 pub(crate) use nested_area::is_supported_area_filesystem;
@@ -19,7 +19,8 @@ pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_i
 #[cfg(test)]
 pub(crate) use path_probe::test_mounts;
 pub(crate) use path_probe::{
-    BoundRoot, NestedState, directory_filesystem_type, directory_mount, mount_ids_are_unique,
+    BoundRoot, LINKED_ROOT_BUDGET, NestedState, directory_filesystem_type, directory_mount,
+    mount_ids_are_unique,
 };
 
 use serde::{Deserialize, Serialize};
@@ -315,6 +316,31 @@ pub(crate) fn observe_owned(
     bound.probe(path, directory)
 }
 
+/// A library row reached through library links: a file link, or a game
+/// inside a followed folder link. Every link on the way is checked by
+/// [`path_probe::BoundRoot::probe_row`] (the link object reached with the strict
+/// owned lookup, remote storage only through the resolver's checks) and the
+/// real object must be the expected kind.
+pub(crate) fn owned_link_row(
+    root: &Path,
+    identity: Option<(u64, u64)>,
+    path: &Path,
+    directory: bool,
+) -> bool {
+    if !path.starts_with(root) || path == root {
+        return false;
+    }
+    let Some(bound) = path_probe::BoundRoot::open(root) else {
+        return false;
+    };
+    if Some(bound.identity) != identity {
+        return false;
+    }
+    let mut links = crate::scan_links::LinkResolver::live(None);
+    links.trust_mount_of(root);
+    bound.probe_row(path, directory, &mut links).is_present()
+}
+
 impl PathObservation {
     /// The fail-closed observation: unknown, never evidence of absence.
     pub(crate) fn unsafe_observation() -> Self {
@@ -535,6 +561,10 @@ pub fn preview_catalogue_health(
             bound_roots
                 .get(&a.source_folder_id)
                 .map(|root| {
+                    // Strict on purpose: in this review a link (at the row
+                    // or above it) never proves a recorded game is present.
+                    // Linked games are confirmed by a scan, which reads them
+                    // through the link gate.
                     root.probe(
                         &a.absolute_path,
                         crate::archive_kind_is_directory_item(&a.archive_kind),

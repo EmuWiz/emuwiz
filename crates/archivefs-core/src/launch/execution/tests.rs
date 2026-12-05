@@ -457,16 +457,49 @@ fn a_content_path_that_no_longer_exists_is_rejected() {
 
 // --- symlink content rejected --------------------------------------------------
 
+/// Moves the fixture's game to another folder and leaves a link in its place,
+/// the shape of a library link to a game on another drive.
+fn link_content_elsewhere(ready: &ReadyFixture) -> PathBuf {
+    let elsewhere = ready.fixture.path("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let real = elsewhere.join("game.md");
+    fs::rename(&ready.request.selected_content_path, &real).unwrap();
+    symlink(&real, &ready.request.selected_content_path).unwrap();
+    real
+}
+
 #[test]
-fn symlink_content_is_rejected() {
+fn a_library_link_to_the_game_launches_through_the_link_path() {
     let ready = build_ready_fixture("symlink-content");
-    let link = ready.fixture.path("content/link.md");
-    symlink(&ready.request.selected_content_path, &link).unwrap();
-    let mut request = ready.request.clone();
-    request.selected_content_path = link;
-    let error = preflight_retroarch_launch(&request, &HostReadOnlyFilesystem, &ready.fixture.env())
-        .unwrap_err();
-    assert_eq!(error.kind, LaunchPreflightErrorKind::ContentIsSymlink);
+    let real = link_content_elsewhere(&ready);
+    let command = preflight(&ready).expect("a working library link launches");
+    // The emulator is given the link, so saves are named and placed beside it.
+    assert_eq!(
+        command.selection.content_path,
+        ready.request.selected_content_path
+    );
+    assert_ne!(command.selection.content_path, real);
+    // Nothing was written into the target's folder.
+    let names: Vec<_> = fs::read_dir(real.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("game.md")]);
+}
+
+#[test]
+fn a_broken_library_link_is_refused_with_its_cause() {
+    let ready = build_ready_fixture("broken-symlink-content");
+    let real = link_content_elsewhere(&ready);
+    fs::remove_file(&real).unwrap();
+    let error = preflight(&ready).unwrap_err();
+    assert!(
+        matches!(
+            error.kind,
+            LaunchPreflightErrorKind::ContentIsSymlink | LaunchPreflightErrorKind::ContentNotFound
+        ),
+        "{error:?}"
+    );
 }
 
 // --- non-regular content rejected -----------------------------------------------

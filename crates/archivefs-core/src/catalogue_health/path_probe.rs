@@ -259,6 +259,15 @@ pub(crate) mod test_mounts {
     }
 }
 
+/// How many links one row path may run through.
+pub(crate) const LINKED_ROOT_BUDGET: u8 = 8;
+
+/// Whether following folder links is switched on (read when a row with a
+/// link above it is looked at, which is rare).
+fn folder_links_followed() -> bool {
+    crate::scan_links::ScanLinkSettings::load().follow_folder_links
+}
+
 pub(crate) struct BoundRoot {
     file: File,
     path: PathBuf,
@@ -279,6 +288,10 @@ impl BoundRoot {
             identity: id,
             binding,
         })
+    }
+    /// The root's own path.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
     pub(crate) fn current(&self) -> bool {
         open(libc::AT_FDCWD, &self.path, false, false)
@@ -302,6 +315,153 @@ impl BoundRoot {
             true,
         )
     }
+    /// Like [`Self::probe`], but a row whose path runs through a library link
+    /// counts as present when every link on the way is followed safely (see
+    /// [`Self::linked_metadata`]): a file link, or a game inside a followed
+    /// folder link. Size, time and identity are then the real file's. A link
+    /// that does not lead to the expected kind of object, or whose storage is
+    /// unavailable, stays a `Symlink` observation: never evidence that the
+    /// game is gone. Remote targets are looked at only through `links`, which
+    /// refuses unchecked mounts.
+    pub(crate) fn probe_row(
+        &self,
+        path: &Path,
+        directory: bool,
+        links: &mut crate::scan_links::LinkResolver,
+    ) -> PathObservation {
+        let observed = self.probe(path, directory);
+        if observed.probe != FsProbe::Symlink {
+            return observed;
+        }
+        self.linked_probe(path, directory, links, LINKED_ROOT_BUDGET)
+            .unwrap_or(observed)
+    }
+
+    /// The observation of a row path that runs through library links, by the
+    /// rules of [`Self::linked_metadata`]. Inside a followed folder the game
+    /// is observed with the ordinary strict probe of that folder, so a game
+    /// deleted there is `Missing`. A file link whose target is gone, or a
+    /// link that cannot be followed (unavailable storage included), gives
+    /// `None`: the caller keeps the `Symlink` observation.
+    fn linked_probe(
+        &self,
+        path: &Path,
+        directory: bool,
+        links: &mut crate::scan_links::LinkResolver,
+        budget: u8,
+    ) -> Option<PathObservation> {
+        if budget == 0 {
+            return None;
+        }
+        let relative = path.strip_prefix(&self.path).ok()?;
+        let mut prefix = self.path.clone();
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            let parent = prefix.clone();
+            prefix.push(name);
+            let object = std::fs::symlink_metadata(&prefix).ok()?;
+            if !object.file_type().is_symlink() {
+                continue;
+            }
+            if parent != self.path && !self.probe(&parent, true).is_present() {
+                return None;
+            }
+            if self.probe(&prefix, false).probe != FsProbe::Symlink {
+                return None;
+            }
+            let resolved = links.resolve(&prefix).ok()?;
+            if prefix == path {
+                let m = &resolved.metadata;
+                if (directory && !m.is_dir()) || (!directory && !m.is_file()) {
+                    return None;
+                }
+                let mut present = unsafe_observation();
+                present.probe = if directory {
+                    FsProbe::PresentDirectory
+                } else {
+                    FsProbe::PresentFile
+                };
+                present.size = Some(m.len());
+                present.modified = Some(m.mtime());
+                present.modified_ns = Some(m.mtime_nsec());
+                present.binding.push((m.dev(), m.ino()));
+                return Some(present);
+            }
+            // A link above the row is a followed folder link only while the
+            // person has following switched on; otherwise a folder that has
+            // become a link proves nothing about the games recorded under it.
+            if !resolved.metadata.is_dir() || !folder_links_followed() {
+                return None;
+            }
+            let inner = BoundRoot::open(&resolved.target)?;
+            let rest = resolved.target.join(path.strip_prefix(&prefix).ok()?);
+            let observed = inner.probe(&rest, directory);
+            return if observed.probe == FsProbe::Symlink {
+                inner.linked_probe(&rest, directory, links, budget - 1)
+            } else {
+                Some(observed)
+            };
+        }
+        None
+    }
+
+    /// The real object's metadata for a row path that runs through library
+    /// links. The first link on the way must itself be reached from this root
+    /// with no link before it (the strict owned lookup) and is followed
+    /// through `links`. A link at the end is the row (a file link). A link in
+    /// the middle must lead to a folder (a followed folder link); the rest of
+    /// the path is then looked up from that folder as a root of its own, with
+    /// the same strict rules, and any further link there is followed the same
+    /// way, at most `budget` times. `None` when anything does not hold.
+    pub(crate) fn linked_metadata(
+        &self,
+        path: &Path,
+        links: &mut crate::scan_links::LinkResolver,
+        budget: u8,
+    ) -> Option<std::fs::Metadata> {
+        if budget == 0 {
+            return None;
+        }
+        let relative = path.strip_prefix(&self.path).ok()?;
+        let mut prefix = self.path.clone();
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            let parent = prefix.clone();
+            prefix.push(name);
+            let object = std::fs::symlink_metadata(&prefix).ok()?;
+            if !object.file_type().is_symlink() {
+                continue;
+            }
+            if parent != self.path && !self.probe(&parent, true).is_present() {
+                return None;
+            }
+            if self.probe(&prefix, false).probe != FsProbe::Symlink {
+                return None;
+            }
+            let resolved = links.resolve(&prefix).ok()?;
+            if prefix == path {
+                return Some(resolved.metadata);
+            }
+            // A link above the row is a followed folder link only while the
+            // person has following switched on; otherwise a folder that has
+            // become a link proves nothing about the games recorded under it.
+            if !resolved.metadata.is_dir() || !folder_links_followed() {
+                return None;
+            }
+            let inner = BoundRoot::open(&resolved.target)?;
+            let rest = resolved.target.join(path.strip_prefix(&prefix).ok()?);
+            return match inner.metadata(&rest) {
+                Ok(m) if !m.file_type().is_symlink() => Some(m),
+                _ => inner.linked_metadata(&rest, links, budget - 1),
+            };
+        }
+        None
+    }
+
     pub(crate) fn probe(&self, path: &Path, directory: bool) -> PathObservation {
         let first = observation(self.target(path, false), directory);
         let second = observation(self.target(path, false), directory);

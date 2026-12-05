@@ -22,7 +22,7 @@ const MIN_SIZE_FOR_SIZE_MATCH: u64 = 4096;
 /// A timestamp shared by more files than this is a set-wide constant.
 const DISTINCTIVE_MTIME_MAX_FILES: u32 = 5;
 const ARCADE_SET_KIND: &str = "arcade_set_directory";
-const DIRECTORY_KINDS: [&str; 2] = [ARCADE_SET_KIND, "scummvm_directory"];
+const DIRECTORY_KINDS: [&str; 3] = [ARCADE_SET_KIND, "scummvm_directory", "game_directory"];
 const ARCHIVE_EXTENSIONS: [&str; 5] = ["zip", "7z", "rar", "lha", "lzh"];
 /// Artwork, documents and saves share names with games and are never
 /// candidates for one.

@@ -272,16 +272,13 @@ impl State {
     }
 }
 
+/// Shown where no choice or order of systems decides: no evidence here says
+/// which system had the original release.
+pub(super) const ORIGINAL_UNKNOWN: &str = "Which system had the original release is not known. \
+     Choose a system for this game, or set your order of systems.";
+
 fn release_text(member: &systems::Member) -> String {
     let mut parts = vec![member.platform.clone()];
-    if let Some(year) = member.release_year {
-        parts.push(year.to_string());
-    }
-    match member.release {
-        Some(systems::Release::Earliest) => parts.push("earliest release".into()),
-        Some(systems::Release::Later) => parts.push("later release".into()),
-        None => {}
-    }
     if !member.checked {
         parts.push("matched by RomM by name or path only".into());
     }
@@ -345,6 +342,9 @@ impl App {
                     group.preferred.label(),
                     group.saved.tier.label()
                 ));
+                if group.preferred == systems::Preferred::Automatic {
+                    ui.small(ORIGINAL_UNKNOWN);
+                }
                 if group.absent > 0 {
                     ui.small(format!(
                         "Also {} not in your library now; kept in the group.",

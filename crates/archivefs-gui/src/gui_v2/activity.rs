@@ -78,6 +78,10 @@ pub(super) struct Job {
     pub cancel: Option<Arc<AtomicBool>>,
     pub started: Option<Instant>,
     pub finished: Option<Instant>,
+    /// Whether the job reads or changes the library, so automatic
+    /// identification waits for it. Only display work (pictures, setup and
+    /// readiness checks) is marked otherwise.
+    pub library_work: bool,
 }
 
 impl Job {
@@ -235,6 +239,7 @@ impl Activity {
                 cancel: cancellable.then(|| Arc::new(AtomicBool::new(false))),
                 started: None,
                 finished: None,
+                library_work: true,
             },
         );
         self.next
@@ -382,6 +387,21 @@ impl Activity {
 
     pub fn active(&self) -> usize {
         self.queued() + self.running()
+    }
+
+    /// Marks `id` as display work that automatic identification need not
+    /// wait for: it neither reads nor changes the library.
+    pub fn not_library_work(&mut self, id: u64) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.library_work = false;
+        }
+    }
+
+    /// Whether any queued or running job reads or changes the library.
+    pub fn library_work_active(&self) -> bool {
+        self.jobs
+            .values()
+            .any(|job| job.active() && job.library_work)
     }
 }
 

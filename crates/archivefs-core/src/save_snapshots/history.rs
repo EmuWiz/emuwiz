@@ -34,6 +34,10 @@ pub struct SnapshotListing {
     pub snapshots: Vec<SaveSnapshot>,
     /// Unreadable or malformed entries. They are reported, never repaired.
     pub warnings: Vec<String>,
+    /// The game folder or snapshot folder behind each warning that is about
+    /// exactly one such folder. Fewer of these than warnings means part of
+    /// the listing is missing with no telling whose it was.
+    pub unreadable: Vec<PathBuf>,
 }
 
 /// Lists complete published snapshots under `root/<game>/<snapshot>`.
@@ -62,6 +66,7 @@ pub fn list_snapshots(root: &Path) -> SnapshotListing {
             listing
                 .warnings
                 .push(format!("{}: could not be read", game_dir.display()));
+            listing.unreadable.push(game_dir);
             continue;
         };
         let mut snapshot_dirs = entries
@@ -82,9 +87,12 @@ pub fn list_snapshots(root: &Path) -> SnapshotListing {
                     manifest,
                     storage_path,
                 }),
-                Err(detail) => listing
-                    .warnings
-                    .push(format!("{}: {detail}", storage_path.display())),
+                Err(detail) => {
+                    listing
+                        .warnings
+                        .push(format!("{}: {detail}", storage_path.display()));
+                    listing.unreadable.push(storage_path);
+                }
             }
         }
     }

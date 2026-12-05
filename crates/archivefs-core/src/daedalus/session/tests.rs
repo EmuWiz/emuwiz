@@ -120,6 +120,37 @@ fn a_failed_launch_is_diagnosed_recorded_and_shown_without_private_details() {
 }
 
 #[test]
+fn a_notice_from_output_alone_matches_the_full_diagnosis_and_records_nothing() {
+    let scene = Scene::new();
+    let output = format!(
+        "[INFO] [Config]: Loading config: \"{}/.config/retroarch/retroarch.cfg\".\n{}",
+        scene.home().display(),
+        fixtures::RA_VULKAN_NO_DRIVER
+    );
+    let notice = notice_from_output(
+        "retroarch",
+        "RetroArch",
+        ExitOutcome::Exited { code: 1 },
+        Some(output.as_bytes()),
+        &scene.redactor(),
+    );
+    assert_eq!(notice.level, NoticeLevel::LaunchFailed);
+    assert!(!notice.headline.is_empty());
+    assert!(!shown(&notice).contains("alexandra-q"));
+    // Nothing was recorded: no history folder was even created.
+    assert!(!scene.store().directory().exists());
+
+    let quiet = notice_from_output(
+        "retroarch",
+        "RetroArch",
+        ExitOutcome::Exited { code: 0 },
+        Some(fixtures::RA_SAVE_OK.as_bytes()),
+        &scene.redactor(),
+    );
+    assert_eq!(quiet.level, NoticeLevel::Quiet);
+}
+
+#[test]
 fn a_launch_that_went_well_records_nothing_and_stays_quiet() {
     let scene = Scene::new();
     let store = scene.store();

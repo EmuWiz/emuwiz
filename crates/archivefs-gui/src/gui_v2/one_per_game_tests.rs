@@ -858,7 +858,6 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
                 matched: RommMatch::HashConfirmed,
                 conflict: false,
                 title: None,
-                release_year: None,
             };
             (id, file)
         })
@@ -892,13 +891,22 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
         &context,
     );
     settle(&mut app);
-    // Without an order the earliest, then alphabetical, system leads; the
-    // person's order of systems puts SNES first.
+    // Without an order the system's name decides (no release year does),
+    // and the panel says the original is not known; the person's order of
+    // systems puts SNES first.
     let ids = rows(&mut app, &context);
     assert!(
         ids.contains(&7) && !ids.contains(&1),
         "MegaDrive leads: {ids:?}"
     );
+    let game = app.library.game(7).unwrap().clone();
+    let output = context.run(egui::RawInput::default(), |context| {
+        #[allow(deprecated)]
+        egui::CentralPanel::default().show(context, |ui| app.editions_panel(ui, &game));
+    });
+    let shown = text(&output).join("\n");
+    assert!(shown.contains(super::systems::ORIGINAL_UNKNOWN), "{shown}");
+    assert!(!shown.contains("earliest release"), "{shown}");
     app.one_per_game
         .change_systems(super::systems::Change::Order(vec!["SNES".into()]), &context);
     settle(&mut app);

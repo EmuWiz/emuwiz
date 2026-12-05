@@ -140,6 +140,7 @@ pub mod save_disk;
 pub use multidisc_launch::{MultiDiscLaunch, MultiDiscPlaylist, plan_multidisc_launch};
 #[cfg(target_os = "linux")]
 pub mod libretro_probe;
+pub mod linked_media;
 pub mod melonds_command;
 pub mod melonds_execution;
 pub mod mesen_command;
@@ -204,6 +205,7 @@ pub mod shadps4_profile;
 pub mod snes9x_command;
 pub mod snes9x_execution;
 pub mod snes9x_saves;
+pub mod standalone_save_export;
 pub mod stella_command;
 pub mod stella_execution;
 pub mod topology;

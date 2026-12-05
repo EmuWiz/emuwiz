@@ -235,6 +235,7 @@ fn snapshots(folders: &Folders, connected: Option<&Path>) -> SnapshotListing {
         let there = list_snapshots(root);
         all.snapshots.extend(there.snapshots);
         all.warnings.extend(there.warnings);
+        all.unreadable.extend(there.unreadable);
     }
     all.snapshots.retain(|s| {
         is_kept_folder(&folders.copies, &s.manifest.original_save_path)

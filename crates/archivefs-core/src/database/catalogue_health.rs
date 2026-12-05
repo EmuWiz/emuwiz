@@ -1104,7 +1104,17 @@ impl MissingAreas {
         {
             Some(area) if area.current(source) => area.root.probe(path, directory),
             Some(_) => crate::catalogue_health::PathObservation::unsafe_observation(),
-            None => source.probe(path, directory),
+            None => {
+                let observed = source.probe(path, directory);
+                if observed.probe != crate::emulator_environment::FsProbe::Symlink {
+                    return observed;
+                }
+                // A row through library links: a game deleted inside a
+                // followed folder is missing; an unavailable link is not.
+                let mut links = crate::scan_links::LinkResolver::live(None);
+                links.trust_mount_of(source.path());
+                source.probe_row(path, directory, &mut links)
+            }
         }
     }
 

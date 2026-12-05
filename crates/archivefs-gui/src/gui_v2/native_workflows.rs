@@ -753,6 +753,7 @@ impl NativeWorkflows {
                 Route::Section(super::routes::Section::Emulators),
                 false,
             );
+            activity.not_library_work(job);
             activity.start(job);
             self.setup_job = Some(job);
         } else if !checking_setup && let Some(job) = self.setup_job.take() {
@@ -4985,7 +4986,35 @@ impl NativeWorkflows {
         self.launch_attempts.for_game(game)
     }
 
-    fn launch_active(&self) -> bool {
+    /// The RetroArch settings and core Play would start the game shown with,
+    /// where the launch planner has settled on one.
+    pub(super) fn selected_retroarch_core(
+        &self,
+        game_id: i64,
+        path: &Path,
+    ) -> Option<(
+        archivefs_core::emulator_environment::retroarch::ProfileRef,
+        String,
+    )> {
+        if self.selected_game != Some(game_id)
+            || self.selected.as_deref() != Some(path)
+            || self.readiness_error().is_some()
+        {
+            return None;
+        }
+        let input = self.shown_launch_input().input;
+        let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &*input else {
+            return None;
+        };
+        match &launch_readiness_summary::selected_candidate(plan)?.target {
+            archivefs_core::launch::LaunchTarget::RetroArchCore {
+                profile, core_stem, ..
+            } => Some((*profile, core_stem.clone())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn launch_active(&self) -> bool {
         self.app.launch_retroarch.is_active()
             || self.app.launch_dolphin.is_active()
             || self.app.launch_pcsx2.is_active()

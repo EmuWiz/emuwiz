@@ -1384,6 +1384,7 @@ pub(crate) fn archive_kind_name(kind: ArchiveKind) -> &'static str {
         ArchiveKind::DirectGameImage => "Game image",
         ArchiveKind::ArcadeSetDirectory => "Arcade set",
         ArchiveKind::ScummVmDirectory => "ScummVM game folder",
+        ArchiveKind::GameDirectory => "Game folder",
         ArchiveKind::PreservationRecording => "Spectrum gameplay recording",
     }
 }

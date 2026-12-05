@@ -919,6 +919,27 @@ pub fn inspect_catalogued_game_identity(
     inspect_game_identity_with_platform_trust(path, platform_hint, true, &TrustedRoots::none())
 }
 
+/// [`inspect_catalogued_game_identity`] for a library row that may be reached
+/// through a library link (a file link, or a followed folder link above it):
+/// such a row is read through the library-link gate, exactly as the scanner
+/// read it; any other row keeps the strict rule. For local use only (Play,
+/// Game Details, saves): what it reads through a link, hashes included, must
+/// not be sent to an online service.
+pub fn inspect_library_game_identity(
+    path: &Path,
+    platform_hint: Option<&str>,
+) -> GameIdentityReport {
+    if crate::scan_links::runs_through_link(path) {
+        return inspect_game_identity_with_platform_trust(
+            path,
+            platform_hint,
+            true,
+            &crate::scan_links::library_link_roots(path),
+        );
+    }
+    inspect_catalogued_game_identity(path, platform_hint)
+}
+
 /// Catalogue CDI inspection bound to a caller's initial file stamp. A changed
 /// source produces invalid CDI evidence before descriptor or boot reads.
 #[cfg(feature = "dreamcast-cdi")]
@@ -997,6 +1018,26 @@ fn inspect_game_identity_with_platform_trust(
     )
 }
 
+/// Where a linked game folder or linked disc sheet really is, resolved
+/// through the library-link gate ([`crate::scan_links::linked_game_folder`],
+/// [`crate::scan_links::linked_game_binding`]). `None` for anything else,
+/// and when the link cannot be used (the ordinary inspection then refuses
+/// it as before).
+fn linked_real_for_identity(path: &Path) -> Option<PathBuf> {
+    if !crate::scan_links::runs_through_link(path) {
+        return None;
+    }
+    let real = if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        crate::scan_links::linked_game_folder(path).ok()?.real
+    } else if crate::launch::linked_media::DescriptorKind::of(path).is_some() {
+        crate::scan_links::linked_game_binding(path).ok()?.target
+    } else {
+        return None;
+    };
+    // Resolved paths hold no link, so this cannot recurse twice.
+    (!crate::scan_links::runs_through_link(&real) && real != path).then_some(real)
+}
+
 fn inspect_game_identity_with_platform_trust_and_budget(
     path: &Path,
     platform_hint: Option<&str>,
@@ -1005,6 +1046,30 @@ fn inspect_game_identity_with_platform_trust_and_budget(
     native_budget: Option<u64>,
     cdi_expected: CdiExpectedStamp<'_>,
 ) -> GameIdentityReport {
+    // A game folder, or a disc sheet, reached through a library link is
+    // inspected where it really is: its inner files and tracks are found
+    // beside the real folder or sheet, and every existing rule (no link
+    // inside the game, tracks beside the sheet) applies there unchanged.
+    // The report still names the row path.
+    if trusted.allows_library_links()
+        && let Some(real) = linked_real_for_identity(path)
+    {
+        let mut report = inspect_game_identity_with_platform_trust_and_budget(
+            &real,
+            platform_hint,
+            trusted_platform,
+            trusted,
+            native_budget,
+            cdi_expected,
+        );
+        report.archive_path = path.to_path_buf();
+        for item in &mut report.evidence {
+            if item.provenance.archive_path == real {
+                item.provenance.archive_path = path.to_path_buf();
+            }
+        }
+        return report;
+    }
     let platform = IdentityPlatform::from_catalogue(platform_hint);
     let mut report = GameIdentityReport {
         archive_path: path.to_path_buf(),
@@ -8129,6 +8194,76 @@ mod tests {
         let sce_sys = root.join("sce_sys");
         fs::create_dir_all(&sce_sys).unwrap();
         fs::write(sce_sys.join("param.sfo"), sfo_bytes).unwrap();
+    }
+
+    /// The owner's layout: one link at the system folder, the extracted games
+    /// below it. The game is identified exactly as at its real place, the
+    /// report names the row path, and a link INSIDE a game is still refused.
+    #[test]
+    #[cfg(unix)]
+    fn ps3_and_ps4_folders_below_a_linked_system_folder_are_identified() {
+        use std::os::unix::fs::symlink;
+        let drive = FixtureDir::new("linked-nvme");
+        let library = FixtureDir::new("linked-library");
+        let ps3_real = drive.0.join("ps3").join("Game Three");
+        fs::create_dir_all(&ps3_real).unwrap();
+        ps3_folder(&ps3_real, "BLUS30000", true);
+        let ps4_real = drive.0.join("ps4").join("Game Four").join("CUSA00001");
+        fs::create_dir_all(&ps4_real).unwrap();
+        ps4_folder(&ps4_real, &ps4_sfo(&[("TITLE_ID", "CUSA00001")]));
+        symlink(drive.0.join("ps3"), library.0.join("ps3")).unwrap();
+        symlink(drive.0.join("ps4"), library.0.join("ps4")).unwrap();
+
+        let ps3_row = library.0.join("ps3").join("Game Three");
+        let report = inspect_library_game_identity(&ps3_row, Some("PS3"));
+        assert_eq!(report.verified_ps3_title_id(), Some("BLUS30000"));
+        assert_eq!(report.archive_path, ps3_row);
+        assert!(
+            report
+                .evidence
+                .iter()
+                .all(|item| item.provenance.archive_path == ps3_row),
+            "evidence names the real folder, not the row"
+        );
+        let values = |report: &GameIdentityReport| {
+            report
+                .evidence
+                .iter()
+                .map(|item| (item.kind, item.status, item.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(&report),
+            values(&inspect_catalogued_game_identity(&ps3_real, Some("PS3")))
+        );
+
+        let ps4_row = library.0.join("ps4").join("Game Four").join("CUSA00001");
+        let report = inspect_library_game_identity(&ps4_row, Some("PS4"));
+        assert_eq!(report.verified_ps4_title_id(), Some("CUSA00001"));
+        assert_eq!(report.archive_path, ps4_row);
+
+        // Without the library opt-in a linked path is still refused.
+        for strict in [
+            inspect_game_identity(&ps3_row, Some("PS3")),
+            inspect_catalogued_game_identity(&ps3_row, Some("PS3")),
+        ] {
+            assert_eq!(strict.verified_ps3_title_id(), None);
+        }
+        // A link inside the game is refused even through the linked folder.
+        let sfo = ps3_real.join("PS3_GAME").join("PARAM.SFO");
+        let moved = drive.0.join("PARAM.SFO");
+        fs::rename(&sfo, &moved).unwrap();
+        symlink(&moved, &sfo).unwrap();
+        assert_eq!(
+            inspect_library_game_identity(&ps3_row, Some("PS3")).verified_ps3_title_id(),
+            None
+        );
+        // The drive goes away: no identity, no panic.
+        fs::rename(drive.0.join("ps4"), drive.0.join("ps4-away")).unwrap();
+        assert_eq!(
+            inspect_library_game_identity(&ps4_row, Some("PS4")).verified_ps4_title_id(),
+            None
+        );
     }
 
     #[test]

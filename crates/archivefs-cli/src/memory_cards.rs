@@ -13,7 +13,7 @@ use archivefs_core::memory_card_manager::{
 };
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 emuwiz-cli memory-cards <command>
 
   find [--json]                         PS1/PS2 cards in the emulators' save folders

@@ -125,6 +125,31 @@ pub fn assess_saves_from_output(
     }))
 }
 
+/// The notice for a launch whose captured output is about to be let go of:
+/// what the output and the exit status alone say about why it failed.
+///
+/// Like [`assess_saves_from_output`] it reads no file and looks at no
+/// path, so it can run on the interface thread, and it records nothing:
+/// no launch history is opened. The notice is redacted with `redactor`.
+pub fn notice_from_output(
+    emulator: &str,
+    emulator_display: &str,
+    exit: ExitOutcome,
+    output: Option<&[u8]>,
+    redactor: &Redactor,
+) -> LaunchNotice {
+    let report = diagnose(&collect(&LaunchArtefacts {
+        emulator: emulator.to_string(),
+        exit: Some(exit),
+        // Nothing captured is not the same as empty detailed output.
+        stderr: output.filter(|bytes| !bytes.is_empty()).map(<[u8]>::to_vec),
+        provenance: Provenance::ObservedByEmuWiz,
+        ..LaunchArtefacts::default()
+    }));
+    let saves = saves::assess(&report.evidence);
+    launch_notice(&redactor.report(&report), &saves, emulator_display)
+}
+
 #[cfg(test)]
 #[path = "session/tests.rs"]
 mod tests;

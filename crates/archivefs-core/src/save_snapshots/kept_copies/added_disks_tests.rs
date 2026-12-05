@@ -669,3 +669,40 @@ fn a_held_disk_left_by_an_interrupted_undo_is_removed_on_the_retry() {
     assert!(!held.exists() && !hold.exists());
     assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
 }
+
+/// Codex P2 on #740: an Undo that stopped after moving a held disk aside to
+/// remove it (`.removing`), before removing it. The retry finds and removes
+/// it; the add is undone only once nothing is left held.
+#[test]
+fn a_disk_left_being_removed_by_an_interrupted_undo_is_removed_on_the_retry() {
+    let world = World::new();
+    let added = world.add(NO_DAT, true).unwrap();
+    let file = added
+        .files
+        .iter()
+        .find(|f| f.path.extension().is_some_and(|x| x == "d64"))
+        .unwrap()
+        .clone();
+    let folder = added
+        .folders
+        .iter()
+        .find(|f| file.path.starts_with(f))
+        .unwrap();
+    let hold = holding(&added, folder);
+    fs::create_dir(&hold).unwrap();
+    let removing = held_as(&hold, &file).with_extension("removing");
+    fs::rename(&file.path, &removing).unwrap();
+    // Something else left held: the add stays unfinished.
+    let stray = hold.join("stray");
+    fs::write(&stray, "left").unwrap();
+    let refused = undo_added_disks(&world.folders, &added, &NoEmulator).unwrap_err();
+    assert!(refused.contains("still holds files"), "{refused}");
+    assert!(!removing.exists() && stray.exists());
+    assert!(world.to_undo(&world.disk(1)).is_some());
+    fs::remove_file(&stray).unwrap();
+    let to_undo = world.to_undo(&world.disk(1)).unwrap();
+    undo_added_disks(&world.folders, &to_undo, &NoEmulator).unwrap();
+    assert!(!hold.exists());
+    assert_eq!(world.copies(), ["Game (Disk 1).d64", "Game (Disk 2).d64"]);
+    assert!(world.to_undo(&world.disk(1)).is_none());
+}

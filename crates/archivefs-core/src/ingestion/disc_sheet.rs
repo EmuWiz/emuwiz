@@ -33,7 +33,7 @@ pub(crate) fn lists_sheet(platform: &str, extension: &str) -> bool {
 
 /// The disc system the nearest named folder above `path` says, for callers
 /// that have no library root at hand.
-fn platform_above(path: &Path) -> Option<&'static str> {
+pub(crate) fn platform_above(path: &Path) -> Option<&'static str> {
     let folders: Vec<String> = path
         .parent()?
         .components()
@@ -105,7 +105,7 @@ fn states_gd_rom_areas(path: &Path) -> bool {
     })
 }
 
-const CUE_WITHHELD: &str = "Dreamcast CUE discs can be listed and checked but not played yet: \
+pub(crate) const CUE_WITHHELD: &str = "Dreamcast CUE discs can be listed and checked but not played yet: \
      Flycast's track check covers GDI only";
 
 /// Why a loose sheet must not be started as a disc of `platform`, checked

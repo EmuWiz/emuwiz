@@ -10,15 +10,15 @@
 //! it was reading, and tries again later. Results land where Check Games puts
 //! them, so every page reads them in the usual way.
 use archivefs_core::dat::auto_identify::{
-    AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassProgress, AutoPassReport, AutoPhase,
-    lower_this_thread_priority, run_background_pass,
+    AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassPlans, AutoPassProgress, AutoPassReport,
+    AutoPhase, lower_this_thread_priority, run_background_pass_reusing,
 };
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -37,6 +37,33 @@ pub(super) const AFTER_OTHER_WORK: Duration = Duration::from_secs(30);
 pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
 
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
+
+/// The plans a run keeps between passes, and how often they were dropped:
+/// a pass puts back what is left only when nothing dropped them meanwhile.
+#[derive(Default)]
+pub(super) struct KeptPlans {
+    plans: Option<AutoPassPlans>,
+    generation: u64,
+}
+
+impl KeptPlans {
+    /// Takes the plans out for one pass, with the generation they belong to.
+    fn take(&mut self) -> (Option<AutoPassPlans>, u64) {
+        (self.plans.take(), self.generation)
+    }
+
+    /// Puts back what a pass left, unless they were dropped since it began.
+    fn put_back(&mut self, plans: Option<AutoPassPlans>, generation: u64) {
+        if self.generation == generation {
+            self.plans = plans;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_kept(&self) -> bool {
+        self.plans.is_some()
+    }
+}
 
 pub(super) enum Message {
     Progress(AutoPassProgress),
@@ -82,6 +109,10 @@ pub(super) struct State {
     /// Told to the worker every frame; the core pass reads it between sets
     /// and from its watcher while a set is read.
     others_busy: Arc<AtomicBool>,
+    /// What the passes of this run still have to read, so that a run of many
+    /// passes plans once. Dropped whenever the library is read again for any
+    /// other reason than this run's own results.
+    plans: Arc<Mutex<KeptPlans>>,
     /// Rows were saved: the library must be read again.
     saved: bool,
     /// The next library load is the reload this asked for; it is not a new
@@ -106,6 +137,7 @@ impl Default for State {
             receiver: None,
             cancel: None,
             others_busy: Arc::new(AtomicBool::new(false)),
+            plans: Arc::default(),
             saved: false,
             own_reload: false,
             was_loading: false,
@@ -168,6 +200,7 @@ impl State {
         if self.was_loading && !frame.loading && self.seen_first_load {
             // A scan, a catalogue change or another page reloaded the library.
             if !std::mem::take(&mut self.own_reload) {
+                self.forget_plans();
                 self.ask(now + FIRST_DELAY);
             }
         }
@@ -185,6 +218,19 @@ impl State {
             && !frame.others_busy
             && !frame.loading
             && self.due.is_some_and(|due| now >= due)
+    }
+
+    /// The next pass plans afresh.
+    pub(super) fn forget_plans(&self) {
+        if let Ok(mut kept) = self.plans.lock() {
+            kept.plans = None;
+            kept.generation = kept.generation.wrapping_add(1);
+        }
+    }
+
+    /// The plans kept for the next pass, shared with its worker.
+    pub(super) fn plans(&self) -> Arc<Mutex<KeptPlans>> {
+        self.plans.clone()
     }
 
     fn request_stop(&mut self) {
@@ -425,6 +471,7 @@ fn production_pass(
     cancel: &AtomicBool,
     others: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
+    plans: &Mutex<KeptPlans>,
 ) -> Result<AutoPassReport, String> {
     lower_this_thread_priority();
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
@@ -435,7 +482,13 @@ fn production_pass(
         .as_ref()
         .map(TrustedRoots::from_config)
         .unwrap_or_else(TrustedRoots::none);
-    run_background_pass(
+    // Taken out for the pass, so no other pass can read the same plan; the
+    // pass puts back what is left only when it finished its sets.
+    let (mut kept, generation) = plans
+        .lock()
+        .map(|mut plans| plans.take())
+        .unwrap_or((None, 0));
+    let report = run_background_pass_reusing(
         &database,
         &AutoPassInputs {
             configured: &configured,
@@ -454,7 +507,12 @@ fn production_pass(
         AutoPassLimits::default(),
         cancel,
         progress,
-    )
+        &mut kept,
+    );
+    if let Ok(mut plans) = plans.lock() {
+        plans.put_back(kept, generation);
+    }
+    report
 }
 
 impl super::App {
@@ -462,7 +520,7 @@ impl super::App {
     fn other_library_work(&self) -> bool {
         self.load_job.is_some()
             || self.scan_job.is_some()
-            || self.activity.active() > 0
+            || self.activity.library_work_active()
             || self.saved_recheck.busy()
             || self.game_dat_check.busy()
             || self.folder_check.busy()
@@ -489,7 +547,11 @@ impl super::App {
         };
         // Tests never read the person's library: they start passes explicitly.
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
-            self.auto_identify.start_with(production_pass);
+            let plans = self.auto_identify.plans();
+            self.auto_identify
+                .start_with(move |cancel, others, progress| {
+                    production_pass(cancel, others, progress, &plans)
+                });
         }
     }
 

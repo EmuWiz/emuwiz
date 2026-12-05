@@ -231,6 +231,7 @@ fn a_stop_request_never_shows_a_success_banner_beside_a_failed_save() {
         stop_outcome: Some(GracefulStopOutcome::ExitedAfterRequest),
         forced_stop: false,
         saves,
+        failure: None,
     };
     let text = rendered(&display);
     assert!(
@@ -242,4 +243,37 @@ fn a_stop_request_never_shows_a_success_banner_beside_a_failed_save() {
         !text.contains("closed normally after you asked it to stop"),
         "{text}"
     );
+}
+
+const VULKAN_FAILED: &str =
+    include_str!("../../../archivefs-core/tests/fixtures/daedalus/retroarch-1.21.0/vk-noicd.log");
+
+#[test]
+fn a_failed_launch_shows_the_daedalus_notice_and_a_good_one_shows_none() {
+    let mut state = finished_launch(VULKAN_FAILED, 1);
+    let display = state.display_for(&request());
+    let RetroArchLaunchDisplay::Exited {
+        success: false,
+        failure: Some(failure),
+        ..
+    } = &display
+    else {
+        panic!("expected a failed launch with a notice");
+    };
+    assert!(!failure.headline.is_empty());
+    let text = rendered(&display);
+    // The notice is added to what was shown before, never in its place.
+    assert!(text.contains("RetroArch exited unexpectedly"), "{text}");
+    let next_step = failure.next_step.as_deref().expect("a next step");
+    assert!(text.contains(next_step), "{next_step}: {text}");
+
+    let mut state = finished_launch(SRAM_OK, 0);
+    assert!(matches!(
+        state.display_for(&request()),
+        RetroArchLaunchDisplay::Exited {
+            success: true,
+            failure: None,
+            ..
+        }
+    ));
 }

@@ -38,7 +38,11 @@ const MAX_HASH_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// A rename journal larger than this is not read.
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 const ROMM_CACHE_RELATIVE: &str = "identity/romm/identity-cache.json";
-const DIRECTORY_KINDS: [&str; 2] = ["arcade_set_directory", "scummvm_directory"];
+const DIRECTORY_KINDS: [&str; 3] = [
+    "arcade_set_directory",
+    "scummvm_directory",
+    "game_directory",
+];
 
 #[derive(Debug, Clone)]
 pub struct ReconcileRequest {

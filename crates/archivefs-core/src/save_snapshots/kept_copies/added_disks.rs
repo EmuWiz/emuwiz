@@ -580,7 +580,19 @@ fn take_back(
     }
     drop(leased);
     for folder in &added.folders {
-        let _ = std::fs::remove_dir(holding(added, folder));
+        // Anything still held (a file that could not be put back, or one an
+        // earlier try left) keeps the add unfinished, for another Undo.
+        let hold = holding(added, folder);
+        match std::fs::remove_dir(&hold) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "{} still holds files from this Undo ({e}). They are left as they are; \
+                     Undo again",
+                    hold.display()
+                ));
+            }
+            _ => {}
+        }
     }
     let mut made = added.made_folders.clone();
     made.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
@@ -682,8 +694,19 @@ fn finish_held(added: &AddedDisks, file: &AddedFile, between: &dyn Fn()) -> Resu
         return Ok(());
     };
     let held = held_as(&holding(added, folder), file);
+    let removing = held.with_extension("removing");
     if std::fs::symlink_metadata(&held).is_err() {
-        return Ok(());
+        // Stopped after it was moved aside to be removed: put back where it
+        // was held (never over anything) and checked again as below.
+        if std::fs::symlink_metadata(&removing).is_err() {
+            return Ok(());
+        }
+        rename_noreplace(&removing, &held).map_err(|e| {
+            format!(
+                "{} could not be checked ({e}). It is left as it is; Undo again",
+                removing.display()
+            )
+        })?;
     }
     let refused = |why: &str| {
         format!(
@@ -710,7 +733,6 @@ fn finish_held(added: &AddedDisks, file: &AddedFile, between: &dyn Fn()) -> Resu
     if !lease.intact() {
         return Err(refused("was opened by another program"));
     }
-    let removing = held.with_extension("removing");
     rename_noreplace(&held, &removing).map_err(|e| refused(&e.to_string()))?;
     let arrived = std::fs::symlink_metadata(&removing).map_err(|e| refused(&e.to_string()))?;
     if arrived.is_file() && Some((arrived.dev(), arrived.ino())) == lease.inode() && lease.intact()

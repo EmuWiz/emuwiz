@@ -29,7 +29,7 @@ use archivefs_core::save_continuity::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 emuwiz-cli continuity <command> [--json]
 
 Looking (reads only):

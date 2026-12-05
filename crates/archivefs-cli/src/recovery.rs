@@ -14,7 +14,7 @@ use archivefs_core::safe_read::TrustedRoots;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 emuwiz-cli recovery <command>
 
   capabilities                               what the engine can and cannot do, per system and format

@@ -1881,7 +1881,8 @@ impl FinderSession {
     }
 
     /// Stage A: binds a CORE_RAM session (read only). The memory was verified
-    /// when the session started (R1) and must be exactly the measured set;
+    /// when the session started (R1): the measured work memory first, then
+    /// only save RAM, which is never written;
     /// the running program, the mapped core and the core file must be the
     /// measured ones (M1); the game must be the session's own copy (system,
     /// CRC of the file) and on the machine's positive list (N1).
@@ -1891,15 +1892,10 @@ impl FinderSession {
         binding: &'static core_ram::Binding,
     ) -> Result<WriteBinding, String> {
         match self.backend.ram_map() {
-            Some(map) if std::ptr::eq(map.binding(), binding) => {
-                if !map.exact() {
-                    return Err(
-                        "this game adds memory of its own (a save chip) that is not measured \
-                         yet, so it is searched but nothing is changed"
-                            .into(),
-                    );
-                }
-            }
+            // A save chip adds save RAM after the measured work memory; it
+            // never moves it and is never written (RamMap::write_bytes keeps
+            // writes inside the proved span).
+            Some(map) if std::ptr::eq(map.binding(), binding) => {}
             _ => return Err("the game's memory was not verified".into()),
         }
         let core = self.core_identity.as_ref().map_err(String::clone)?;

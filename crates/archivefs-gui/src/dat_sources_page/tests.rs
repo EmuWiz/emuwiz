@@ -7032,8 +7032,8 @@ fn managed_add_uses_only_the_typed_mame_configuration() {
     assert_eq!(persisted.entries()[0].authoritative_name, "gamecom");
     assert_eq!(
         persisted.entries()[0].update_policy,
-        ManagedDatUpdatePolicy::Manual,
-        "an explicit manual GUI source must never opt into automatic checks"
+        ManagedDatUpdatePolicy::Automatic,
+        "owner 2026-12-04: automatic DAT updates are on by default for a source EmuWiz can fetch"
     );
     let config_text = std::fs::read_to_string(&page.managed_config_path).unwrap();
     assert!(!config_text.contains("http"));

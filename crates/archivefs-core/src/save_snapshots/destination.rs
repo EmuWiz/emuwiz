@@ -26,6 +26,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const AUTOMATIC: &str = "auto-";
 /// A backup is the whole save, not what changed in it.
 pub const DEFAULT_KEEP: usize = 3;
+/// Snes9x save-choice backups kept of one game unless the person says otherwise.
+pub const DEFAULT_SAVE_CHOICE_KEEP: usize = 10;
 /// Beside an automatic backup the person asked to have.
 const ASKED_FOR: &str = "asked-for";
 
@@ -38,6 +40,9 @@ pub struct Settings {
     pub automatic: bool,
     /// How many automatic backups of one save are kept in each place.
     pub keep: usize,
+    /// How many backups EmuWiz made before a Snes9x save choice are kept of
+    /// one game; `None` keeps them all.
+    pub save_choice_keep: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +63,7 @@ impl Default for Settings {
             destination: None,
             automatic: true,
             keep: DEFAULT_KEEP,
+            save_choice_keep: Some(DEFAULT_SAVE_CHOICE_KEEP),
         }
     }
 }
@@ -200,10 +206,14 @@ pub fn automatic_id() -> String {
 }
 
 pub fn is_automatic(snapshot: &SaveSnapshot) -> bool {
-    snapshot.manifest.snapshot_id.starts_with(AUTOMATIC)
-        // Only a mark that is known not to be there.
-        && std::fs::symlink_metadata(snapshot.storage_path.join(ASKED_FOR))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    snapshot.manifest.snapshot_id.starts_with(AUTOMATIC) && not_asked_for(snapshot)
+}
+
+/// Whether `snapshot` is known not to carry the person's "keep this" mark.
+pub fn not_asked_for(snapshot: &SaveSnapshot) -> bool {
+    // Only a mark that is known not to be there.
+    std::fs::symlink_metadata(snapshot.storage_path.join(ASKED_FOR))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// From now on `snapshot` counts as one the person made, and stays.
@@ -227,8 +237,23 @@ pub fn prune(
     keep: usize,
     newest: Option<&str>,
 ) -> usize {
+    snapshots.retain(is_automatic);
+    remove_oldest(root, snapshots, keep.max(1), newest)
+}
+
+/// As [`prune`], for snapshots of one save that EmuWiz made by itself under
+/// another name (Snes9x's save choices): the caller decides which those are.
+/// Snapshots the person asked to keep are still never removed, nor `newest`,
+/// nor anything that is not exactly where such a snapshot is kept.
+/// Unlike [`prune`], `keep` may be 0: then every one given is removed.
+pub fn remove_oldest(
+    root: &Path,
+    mut snapshots: Vec<SaveSnapshot>,
+    keep: usize,
+    newest: Option<&str>,
+) -> usize {
     snapshots.retain(|s| {
-        is_automatic(s)
+        not_asked_for(s)
             && s.storage_path.parent().and_then(Path::parent) == Some(root)
             && s.storage_path.file_name().and_then(|n| n.to_str())
                 == Some(s.manifest.snapshot_id.as_str())
@@ -245,7 +270,7 @@ pub fn prune(
         order(b).cmp(&order(a))
     });
     let mut gone = 0;
-    for snapshot in snapshots.iter().skip(keep.max(1)) {
+    for snapshot in snapshots.iter().skip(keep) {
         let path = &snapshot.storage_path;
         let is_folder = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
         // Out of the list first, so one that is half removed is never used.
@@ -331,6 +356,7 @@ mod tests {
             }),
             automatic: false,
             keep: 3,
+            save_choice_keep: None,
         };
         store(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap(), settings);

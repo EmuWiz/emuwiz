@@ -162,6 +162,10 @@ fn help_prints_help_and_does_nothing_else() {
     let text = stdout(&fixture.run(&["diagnose-launch", "--help"]));
     assert!(text.contains("diagnose-launch --emulator"), "{text}");
     assert!(!text.contains("Verdict"), "{text}");
+    // A help flag anywhere only prints help: no diagnosis is run.
+    let text = stdout(&fixture.run(&["diagnose-launch", "--emulator", "retroarch", "--help"]));
+    assert!(text.contains("diagnose-launch --emulator"), "{text}");
+    assert!(!text.contains("Verdict"), "{text}");
     assert_eq!(snapshot(fixture.root.path()), before);
 }
 
@@ -170,7 +174,6 @@ fn bad_usage_fails_without_running_a_diagnosis() {
     let fixture = Fixture::new();
     for args in [
         &["diagnose-launch"][..],
-        &["diagnose-launch", "--emulator", "retroarch", "--help"],
         &[
             "diagnose-launch",
             "--emulator",

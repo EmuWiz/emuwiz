@@ -143,6 +143,32 @@ impl<'a> Window<'a> {
     }
 }
 
+/// The same proof of closure, for another writer that replaces one file (a
+/// standalone save export): opened on the target, it holds the kernel lease
+/// until dropped, so [`HeldClosure::still_closed`] right before the write and
+/// the write itself happen under it.
+pub struct HeldClosure<'a>(Window<'a>);
+
+impl<'a> HeldClosure<'a> {
+    pub fn open(
+        emulator: StateEmulator,
+        target: &'a Path,
+        observer: &'a dyn QuiescenceProvider,
+    ) -> Self {
+        Self(Window::open(emulator, target, observer))
+    }
+
+    /// Proved closed when opened.
+    pub fn proved_closed(&self) -> bool {
+        self.0.before == SaveQuiescenceRequirement::ConfirmedClosed
+    }
+
+    /// Still proved closed now, under the lease taken when opened.
+    pub fn still_closed(&self) -> bool {
+        self.0.still_closed()
+    }
+}
+
 /// Restore `snapshot` over the exact file the person previewed. `confirmed`
 /// is the preflight shown at confirmation; the restore refuses if anything it
 /// described has changed.

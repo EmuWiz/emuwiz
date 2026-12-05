@@ -103,6 +103,10 @@ pub struct Snes9xSaveRoots {
     pub data_dir: PathBuf,
     /// The user's own config home (`$XDG_CONFIG_HOME` or `~/.config`).
     pub user_config_home: Option<PathBuf>,
+    /// EmuWiz's backup settings (how many save-choice backups are kept).
+    pub backup_settings: PathBuf,
+    /// The user's home (the unix port keeps `~/.snes9x`).
+    pub home: Option<PathBuf>,
 }
 
 impl Snes9xSaveRoots {
@@ -113,9 +117,14 @@ impl Snes9xSaveRoots {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
         Ok(Self {
             data_dir,
             user_config_home,
+            backup_settings: crate::save_snapshots::destination::settings_path()?,
+            home,
         })
     }
 }
@@ -1054,13 +1063,23 @@ fn use_beside_item_with(
     };
     // Everything EmuWiz is about to replace is kept first; nothing is written
     // unless every copy was made and verified.
-    let kept = match save_before {
-        Some(_) => Some(keep_a_copy(&pair, game_key, roots, observer)?),
-        None => None,
-    };
-    if let (Some((clock, _)), Some(_)) = (&clock, &clock_before) {
-        keep_a_copy(clock, game_key, roots, observer)?;
+    let mut made = Vec::new();
+    if save_before.is_some() {
+        made.push(keep_a_copy(&pair, game_key, roots, observer, None)?);
     }
+    let kept = made.first().map(|snapshot| snapshot.storage_path.clone());
+    if let (Some((clock, _)), Some(_)) = (&clock, &clock_before) {
+        let with_save = made.first().cloned();
+        made.push(keep_a_copy(
+            clock,
+            game_key,
+            roots,
+            observer,
+            with_save.as_ref(),
+        )?);
+    }
+    // Only once every copy of this choice is made: none of them is pruned.
+    prune_save_choices(roots, &roots.data_dir.join("snapshots"), &made);
     publish(
         &pair.inside,
         save_before.as_deref(),
@@ -1161,16 +1180,302 @@ fn protected(rom: &Path, roots: &Snes9xSaveRoots) -> Vec<PathBuf> {
 /// Snapshot ids of saves kept by a save choice.
 pub const SAVE_CHOICE_SNAPSHOT_PREFIX: &str = "save-choice-";
 
+/// Ends the snapshot id of a clock kept with its battery save.
+const CLOCK_SUFFIX: &str = "-clock";
+
+/// The restore point a save-choice snapshot belongs to: a battery save and the
+/// clock kept with it are one.
+fn restore_point(snapshot_id: &str) -> &str {
+    snapshot_id
+        .strip_suffix(CLOCK_SUFFIX)
+        .unwrap_or(snapshot_id)
+}
+
+/// Removes the oldest save-choice restore points of `made`'s game beyond the
+/// number the person chose in the backup settings (10 unless changed;
+/// unlimited keeps them all). A restore point is a battery save with its
+/// clock, or a state slot, and is kept or removed whole. Never removed: the
+/// restore point of `made` (the current choice), and any restore point with a
+/// snapshot the person asked to keep, a damaged one, or one any restore
+/// receipt names (as what was restored or as what its Undo needs). Nothing
+/// is removed when the settings or a receipt cannot be read, or while a kept
+/// save of this game cannot be listed: a snapshot whose manifest is
+/// unreadable is left out of the listing, so its asked-for marker, its
+/// receipts and the restore point it belongs to are unknown, and the readable
+/// half of that restore point must not be removed without it. An unreadable
+/// kept save in another game's folder pauses nothing here; one that cannot be
+/// tied to a game folder pauses every game. Whoever is paused is told once
+/// ([`take_retention_notices`]); nothing unreadable is deleted or repaired.
+fn prune_save_choices(
+    roots: &Snes9xSaveRoots,
+    root: &Path,
+    made: &[crate::save_snapshots::SaveSnapshot],
+) -> usize {
+    match try_prune_save_choices(roots, root, made) {
+        Ok(removed) => removed,
+        Err(paused) => {
+            log::warn!("{}", paused.notice());
+            if let Some(notice) = paused.new_notice(roots)
+                && let Ok(mut notices) = RETENTION_PAUSED.lock()
+            {
+                notices.push(notice);
+            }
+            0
+        }
+    }
+}
+
+/// Why older save-choice restore points were not cleared.
+#[derive(Debug, PartialEq, Eq)]
+struct RetentionPaused {
+    /// The game's folder of kept saves; `None` when every game is paused.
+    game: Option<PathBuf>,
+    /// What the listing said about each part it could not read.
+    unreadable: Vec<String>,
+}
+
+/// Where EmuWiz remembers which pauses it has already told the person about.
+const RETENTION_PAUSED_DIR: &str = "save-choice-retention-paused";
+const WHOLE_LIBRARY_PAUSE: &str = "every-game.all";
+
+impl RetentionPaused {
+    fn notice(&self) -> String {
+        let shown = self
+            .unreadable
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let more = match self.unreadable.len().saturating_sub(3) {
+            0 => String::new(),
+            more => format!("; and {more} more"),
+        };
+        let (whose, others) = match &self.game {
+            Some(game) => (
+                format!(
+                    "for the game whose kept saves are in {}, because a kept save there could \
+                     not be read",
+                    game.display()
+                ),
+                " Other games are cleared as usual.",
+            ),
+            None => (
+                "for every game, because part of the kept saves could not be read and EmuWiz \
+                 cannot tell which game it belongs to"
+                    .to_owned(),
+                "",
+            ),
+        };
+        format!(
+            "EmuWiz has stopped clearing older Snes9x restore points {whose}: {shown}{more}. \
+             Nothing was deleted, and what could not be read was left exactly as it is.{others} \
+             Clearing starts again by itself once it can be read or is no longer there."
+        )
+    }
+
+    fn record(&self, roots: &Snes9xSaveRoots) -> PathBuf {
+        let name = match self.game.as_deref().and_then(Path::file_name) {
+            Some(game) => format!("{}.game", game.to_string_lossy()),
+            None => WHOLE_LIBRARY_PAUSE.to_owned(),
+        };
+        roots.data_dir.join(RETENTION_PAUSED_DIR).join(name)
+    }
+
+    /// The notice, unless the person was already told about exactly this
+    /// pause. If that cannot be remembered, they are told again.
+    fn new_notice(&self, roots: &Snes9xSaveRoots) -> Option<String> {
+        let notice = self.notice();
+        let record = self.record(roots);
+        if fs::read(&record).is_ok_and(|told| told == notice.as_bytes()) {
+            return None;
+        }
+        if let Some(folder) = record.parent() {
+            let _ = fs::create_dir_all(folder);
+        }
+        if let Err(error) = write_private(&record, notice.as_bytes()) {
+            log::warn!("A paused-clearing notice may be shown again: {error}");
+        }
+        Some(notice)
+    }
+}
+
+/// Clearing worked for `game`: a later pause is told afresh.
+fn retention_resumed(roots: &Snes9xSaveRoots, game: &Path) {
+    for resumed in [
+        RetentionPaused {
+            game: Some(game.to_path_buf()),
+            unreadable: Vec::new(),
+        },
+        RetentionPaused {
+            game: None,
+            unreadable: Vec::new(),
+        },
+    ] {
+        let record = resumed.record(roots);
+        if fs::symlink_metadata(&record).is_ok_and(|meta| meta.is_file()) {
+            let _ = fs::remove_file(record);
+        }
+    }
+}
+
+/// Pauses in clearing older restore points that the person has not been told
+/// about yet. Blue collects these and shows each in Activity.
+static RETENTION_PAUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes every paused-clearing notice recorded since the last call.
+pub fn take_retention_notices() -> Vec<String> {
+    RETENTION_PAUSED
+        .lock()
+        .map(|mut notices| std::mem::take(&mut *notices))
+        .unwrap_or_default()
+}
+
+/// [`prune_save_choices`], saying why when nothing was removed because the
+/// listing was incomplete.
+fn try_prune_save_choices(
+    roots: &Snes9xSaveRoots,
+    root: &Path,
+    made: &[crate::save_snapshots::SaveSnapshot],
+) -> Result<usize, RetentionPaused> {
+    use crate::save_snapshots::SaveSnapshot;
+    use crate::save_snapshots::history::{MAX_LISTED_SNAPSHOTS, list_snapshots};
+    use std::collections::{BTreeMap, BTreeSet};
+    let settings = crate::save_snapshots::destination::load(&roots.backup_settings);
+    let Ok(Some(keep)) = settings.map(|settings| settings.save_choice_keep) else {
+        return Ok(0);
+    };
+    let Some(in_receipts) = named_by_restore_receipts(&roots.data_dir.join("restore-receipts"))
+    else {
+        return Ok(0);
+    };
+    let Some(newest) = made.last() else {
+        return Ok(0);
+    };
+    let listing = list_snapshots(root);
+    // Every kept save of a game is made in one folder directly under `root`,
+    // named from the game's identity; this choice's own copies say which.
+    let game_dir = newest
+        .storage_path
+        .parent()
+        .filter(|game| game.parent() == Some(root))
+        .filter(|game| made.iter().all(|s| s.storage_path.parent() == Some(game)));
+    let all_placed = listing.unreadable.len() == listing.warnings.len()
+        && listing.unreadable.iter().all(|path| {
+            path.strip_prefix(root)
+                .is_ok_and(|rest| rest.iter().count() >= 1)
+        });
+    if !listing.warnings.is_empty() {
+        let Some(game_dir) = game_dir.filter(|_| all_placed) else {
+            return Err(RetentionPaused {
+                game: None,
+                unreadable: listing.warnings,
+            });
+        };
+        let here: Vec<String> = listing
+            .unreadable
+            .iter()
+            .zip(&listing.warnings)
+            .filter(|(path, _)| path.starts_with(game_dir))
+            .map(|(_, warning)| warning.clone())
+            .collect();
+        if !here.is_empty() {
+            return Err(RetentionPaused {
+                game: Some(game_dir.to_path_buf()),
+                unreadable: here,
+            });
+        }
+    }
+    if let Some(game_dir) = game_dir {
+        retention_resumed(roots, game_dir);
+    }
+    let listing = listing.snapshots;
+    if listing.len() >= MAX_LISTED_SNAPSHOTS || newest.manifest.game_identity.is_none() {
+        return Ok(0);
+    }
+    let this_choice: BTreeSet<String> = made
+        .iter()
+        .map(|s| restore_point(&s.manifest.snapshot_id).to_owned())
+        .collect();
+    let mut points: BTreeMap<String, Vec<SaveSnapshot>> = BTreeMap::new();
+    for snapshot in listing {
+        if snapshot
+            .manifest
+            .snapshot_id
+            .starts_with(SAVE_CHOICE_SNAPSHOT_PREFIX)
+            && snapshot.manifest.emulator == newest.manifest.emulator
+            && snapshot.manifest.game_identity == newest.manifest.game_identity
+        {
+            let point = restore_point(&snapshot.manifest.snapshot_id).to_owned();
+            points.entry(point).or_default().push(snapshot);
+        }
+    }
+    let removable = |point: &str, snapshots: &[SaveSnapshot]| {
+        !this_choice.contains(point)
+            && snapshots.iter().all(|s| {
+                !in_receipts.contains(&s.manifest.snapshot_id)
+                    && crate::save_snapshots::destination::not_asked_for(s)
+                    && crate::save_snapshots::verify_snapshot(s).is_ok()
+            })
+    };
+    let mut older: Vec<(u64, String, Vec<SaveSnapshot>)> = points
+        .into_iter()
+        .filter(|(point, snapshots)| removable(point, snapshots))
+        .map(|(point, snapshots)| {
+            let when = snapshots
+                .iter()
+                .map(|s| s.manifest.snapshot_unix_seconds)
+                .max()
+                .unwrap_or_default();
+            (when, point, snapshots)
+        })
+        .collect();
+    // Newest first; the current choice's restore point is one of the number.
+    older.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+    let gone: Vec<SaveSnapshot> = older
+        .into_iter()
+        .skip(keep.saturating_sub(this_choice.len()))
+        .flat_map(|(_, _, snapshots)| snapshots)
+        .collect();
+    Ok(crate::save_snapshots::destination::remove_oldest(
+        root, gone, 0, None,
+    ))
+}
+
+/// Every snapshot id a restore receipt in `receipts` names: the one restored
+/// and the backup its Undo needs. `None` when any receipt cannot be read.
+fn named_by_restore_receipts(receipts: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let mut named = std::collections::BTreeSet::new();
+    let entries = match fs::read_dir(receipts) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(named),
+        entries => entries.ok()?,
+    };
+    for entry in entries {
+        let path = entry.ok()?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let receipt: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        for key in ["snapshot_id", "backup_snapshot_id"] {
+            if let Some(id) = receipt.get(key).and_then(serde_json::Value::as_str) {
+                named.insert(id.to_owned());
+            }
+        }
+    }
+    Some(named)
+}
+
 /// Keeps EmuWiz's copy before it is replaced: a CHRONOS save snapshot, listed
 /// on the game's Saves page where it can be restored (with Undo). It must be
 /// made and verify, and Snes9x must be proved closed; otherwise nothing is
-/// replaced. Returns the snapshot's folder.
+/// replaced. Returns the snapshot; pruning is the caller's, once per choice.
 fn keep_a_copy(
     pair: &Pair,
     game_key: &str,
     roots: &Snes9xSaveRoots,
     observer: &dyn QuiescenceProvider,
-) -> Result<PathBuf, String> {
+    with_save: Option<&crate::save_snapshots::SaveSnapshot>,
+) -> Result<crate::save_snapshots::SaveSnapshot, String> {
     use crate::save_snapshots::{
         EmulatorUseStatus, SaveArtifactType, SaveSnapshotError, SaveSnapshotRequest,
     };
@@ -1193,15 +1498,23 @@ fn keep_a_copy(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    // A second choice in the same second gets the next number.
-    for n in 0..100u32 {
+    // A second choice in the same second gets the next number (two digits,
+    // so the order of the ids is the order they were made in). A clock kept
+    // with its save shares the save's id: one restore point.
+    let ids: Vec<String> = match with_save {
+        Some(save) => vec![format!("{}{CLOCK_SUFFIX}", save.manifest.snapshot_id)],
+        None => (0..100u32)
+            .map(|n| format!("{SAVE_CHOICE_SNAPSHOT_PREFIX}{now}-{n:02}"))
+            .collect(),
+    };
+    for id in ids {
         let request = SaveSnapshotRequest {
             location: location.clone(),
             game_identity: Some(format!("LooseRomSha256:{game_key}")),
             platform: Some("SNES".into()),
             storage_root: storage_root.clone(),
             available_space_bytes: None,
-            snapshot_id: Some(format!("{SAVE_CHOICE_SNAPSHOT_PREFIX}{now}-{n}")),
+            snapshot_id: Some(id),
             now_unix_seconds: Some(now),
             // Decided by the observer, under a kernel lease where possible.
             emulator_use: EmulatorUseStatus::Unknown,
@@ -1215,7 +1528,7 @@ fn keep_a_copy(
                 crate::save_snapshots::verify_snapshot(&snapshot).map_err(|error| {
                     refused(format!("the new snapshot did not verify: {error}"))
                 })?;
-                return Ok(snapshot.storage_path);
+                return Ok(snapshot);
             }
             Err(SaveSnapshotError::InvalidPath { detail, .. })
                 if detail == "snapshot id already exists" => {}
@@ -1276,6 +1589,243 @@ pub fn export_save(
         .map_err(|error| format!("The save was not exported: {error:?}"))?;
     }
     Ok(export)
+}
+
+/// The value of `key` in `[section]` of a settings text, unquoted.
+fn setting(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut current = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current = trimmed[1..trimmed.len() - 1].trim().to_string();
+            continue;
+        }
+        if !current.eq_ignore_ascii_case(section) {
+            continue;
+        }
+        if let Some((name, value)) = trimmed.split_once('=')
+            && name.trim().eq_ignore_ascii_case(key)
+        {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Where Snes9x started on its own reads this game's battery save and its
+/// state slots, from the person's own settings (never EmuWiz's private
+/// copy). Often the game's own folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandaloneFolders {
+    pub battery: PathBuf,
+    pub states: PathBuf,
+}
+
+pub fn standalone_save_folders(
+    executable: &Path,
+    rom: &Path,
+    roots: &Snes9xSaveRoots,
+) -> Option<StandaloneFolders> {
+    let game_folder = rom.parent()?.to_path_buf();
+    let read = |path: &Path| read_user_config(path).unwrap_or_default();
+    let nonempty = |value: Option<String>| value.filter(|v| !v.is_empty()).map(PathBuf::from);
+    match Snes9xPort::of(executable) {
+        Snes9xPort::Gtk => {
+            let text = user_config_file(roots, "snes9x.conf")
+                .map(|path| read(&path))
+                .unwrap_or_default();
+            Some(StandaloneFolders {
+                battery: nonempty(setting(&text, "Files", "SRAMDirectory"))
+                    .unwrap_or_else(|| game_folder.clone()),
+                states: nonempty(setting(&text, "Files", "SaveStateDirectory"))
+                    .unwrap_or(game_folder),
+            })
+        }
+        Snes9xPort::Qt => {
+            let portable = executable
+                .parent()
+                .map(|dir| dir.join("snes9x-qt.conf"))
+                .filter(|path| path.exists());
+            let file = portable.or_else(|| user_config_file(roots, "snes9x-qt.conf"))?;
+            let config_folder = file.parent()?.to_path_buf();
+            let text = read(&file);
+            // qt EmuConfig / Snes9xController::doFolder.
+            let folder =
+                |kind: &str, sub: &str| match setting(&text, "Files", &format!("{kind}Location"))
+                    .as_deref()
+                {
+                    Some("ConfigDirectory") => config_folder.join(sub),
+                    Some("Custom") => nonempty(setting(&text, "Files", &format!("{kind}Folder")))
+                        .unwrap_or_else(|| game_folder.clone()),
+                    _ => game_folder.clone(),
+                };
+            Some(StandaloneFolders {
+                battery: folder("SRAM", "sram"),
+                states: folder("State", "state"),
+            })
+        }
+        Snes9xPort::Unix => {
+            let default = roots.home.as_ref()?.join(".snes9x");
+            let base = nonempty(setting(
+                &read(&default.join("snes9x.conf")),
+                "Unix",
+                "BaseDir",
+            ))
+            .unwrap_or(default);
+            Some(StandaloneFolders {
+                battery: base.join("sram"),
+                states: base.join("savestate"),
+            })
+        }
+    }
+}
+
+/// EmuWiz's saves of this game (battery save into `folders.battery`, state
+/// slots into `folders.states`), each under the exact name Snes9x looks
+/// for. Before anything is written every target is checked: if one already
+/// exists and `replace` is false, nothing is written and the first is named
+/// ([`ExportStopped::Exists`]). With `replace` each existing file is backed
+/// up first. The game's own folder needs `allow_game_folder`.
+///
+/// [`ExportStopped::Exists`]: super::standalone_save_export::ExportStopped::Exists
+pub fn export_saves_to(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    folders: &StandaloneFolders,
+    allow_game_folder: bool,
+    replace: bool,
+) -> Result<
+    Vec<super::standalone_save_export::ExportDone>,
+    super::standalone_save_export::ExportStopped,
+> {
+    export_saves_to_with(
+        rom,
+        game_key,
+        roots,
+        folders,
+        allow_game_folder,
+        replace,
+        &default_closure_observer(),
+    )
+}
+
+/// Snes9x proved closed for a file about to be replaced, held (CHRONOS's
+/// kernel lease and process scan) until the replacement is done.
+struct Snes9xClosed<'o> {
+    observer: &'o dyn QuiescenceProvider,
+}
+
+impl super::standalone_save_export::ReplaceGuard for Snes9xClosed<'_> {
+    fn hold<'t>(
+        &'t self,
+        target: &'t Path,
+    ) -> Result<Box<dyn super::standalone_save_export::HeldWindow + 't>, String> {
+        let held = crate::save_snapshots::single_file_guard::HeldClosure::open(
+            crate::persistent_state_inventory::StateEmulator::Snes9x,
+            target,
+            self.observer,
+        );
+        if held.proved_closed() {
+            Ok(Box::new(held))
+        } else {
+            Err("Snes9x is running, or EmuWiz could not confirm it is closed.".into())
+        }
+    }
+}
+
+impl super::standalone_save_export::HeldWindow
+    for crate::save_snapshots::single_file_guard::HeldClosure<'_>
+{
+    fn still_closed(&self) -> bool {
+        crate::save_snapshots::single_file_guard::HeldClosure::still_closed(self)
+    }
+}
+
+/// [`export_saves_to`], with Snes9x proved closed by `observer` before a file
+/// is replaced.
+pub(crate) fn export_saves_to_with(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    folders: &StandaloneFolders,
+    allow_game_folder: bool,
+    replace: bool,
+    observer: &dyn QuiescenceProvider,
+) -> Result<
+    Vec<super::standalone_save_export::ExportDone>,
+    super::standalone_save_export::ExportStopped,
+> {
+    let closed = Snes9xClosed { observer };
+    use super::standalone_save_export::{ExportStopped, SaveExport, export_save_to};
+    let save_dir = save_folder(game_key, roots);
+    let files: Vec<(OsString, &Path)> = BATTERY_FILES
+        .iter()
+        .map(|extension| named(rom, extension).map(|n| (n, &*folders.battery)))
+        .chain(
+            STATE_SLOTS
+                .map(|slot| named(rom, &format!("{slot:03}")).map(|n| (n, &*folders.states))),
+        )
+        .flatten()
+        .filter(|(name, _)| {
+            fs::symlink_metadata(save_dir.join(name)).is_ok_and(|meta| meta.is_file())
+        })
+        .collect();
+    if files.is_empty() {
+        return Err(ExportStopped::Refused(
+            "EmuWiz has no save for this game yet. Nothing was changed.".into(),
+        ));
+    }
+    let protected = [roots.data_dir.join("snes9x-saves")];
+    let backups = roots.data_dir.join("save-backups");
+    let request = |name: &OsString, folder: &Path, replace: bool| {
+        let source = save_dir.join(name);
+        (source, folder.to_path_buf(), name.clone(), replace)
+    };
+    // Every target is checked before the first is written.
+    let resolve = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    for (name, folder) in &files {
+        if protected
+            .iter()
+            .any(|root| resolve(folder).starts_with(resolve(root)))
+        {
+            return Err(ExportStopped::Refused(
+                "That folder is where EmuWiz keeps its own saves. Choose another folder.".into(),
+            ));
+        }
+        let same_game_folder = rom
+            .parent()
+            .is_some_and(|game| resolve(game) == resolve(folder));
+        if same_game_folder && !allow_game_folder {
+            return Err(ExportStopped::GameFolder(folder.to_path_buf()));
+        }
+        let target = folder.join(name);
+        if !replace && fs::symlink_metadata(&target).is_ok() {
+            return Err(ExportStopped::Exists(target));
+        }
+    }
+    let mut done = Vec::new();
+    for (name, folder) in &files {
+        let (source, folder, name, replace) = request(name, folder, replace);
+        done.push(export_save_to(&SaveExport {
+            source: &source,
+            folder: &folder,
+            file_name: &name,
+            game_folder: rom.parent(),
+            allow_game_folder,
+            protected: &protected,
+            replace,
+            backup_root: &backups,
+            emulator: "Snes9x",
+            closed: &closed,
+        })?);
+    }
+    Ok(done)
 }
 
 /// `(section, key)` of a settings line, sections compared without case.

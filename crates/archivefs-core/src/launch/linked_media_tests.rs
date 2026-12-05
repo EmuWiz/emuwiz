@@ -1,0 +1,442 @@
+use super::*;
+use std::os::unix::fs::symlink;
+
+/// A scratch library: `library/<system>/` holds the links, `store/` the real
+/// files (another place, as on another drive), `data/` the managed root.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in [
+            "library/psx",
+            "library/saturn",
+            "store",
+            "elsewhere",
+            "data",
+        ] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        Self { _dir: dir, root }
+    }
+
+    fn p(&self, relative: &str) -> PathBuf {
+        self.root.join(relative)
+    }
+
+    fn managed(&self) -> PathBuf {
+        self.p("data/linked-launch")
+    }
+
+    /// A strict two-track PlayStation disc (data then audio) in `folder`.
+    fn psx_disc(&self, folder: &str, title: &str) -> PathBuf {
+        let folder = self.p(folder);
+        fs::create_dir_all(&folder).unwrap();
+        let one = format!("{title} (Track 1).bin");
+        let two = format!("{title} (Track 2).bin");
+        fs::write(folder.join(&one), vec![1_u8; 2352 * 2]).unwrap();
+        fs::write(folder.join(&two), vec![2_u8; 2352 * 2]).unwrap();
+        let cue = folder.join(format!("{title}.cue"));
+        fs::write(
+            &cue,
+            format!(
+                "FILE \"{one}\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n\
+                 FILE \"{two}\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n"
+            ),
+        )
+        .unwrap();
+        cue
+    }
+
+    /// A one-track Saturn disc (data first) in `folder`.
+    fn saturn_disc(&self, folder: &str, title: &str) -> PathBuf {
+        let folder = self.p(folder);
+        let bin = format!("{title}.bin");
+        fs::write(folder.join(&bin), vec![3_u8; 2352 * 2]).unwrap();
+        let cue = folder.join(format!("{title}.cue"));
+        fs::write(
+            &cue,
+            format!("FILE \"{bin}\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"),
+        )
+        .unwrap();
+        cue
+    }
+
+    fn link(&self, relative: &str, target: &Path) -> PathBuf {
+        let path = self.p(relative);
+        symlink(target, &path).unwrap();
+        path
+    }
+
+    fn listing(&self, relative: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.p(relative))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+#[test]
+fn a_linked_playstation_cue_launches_from_a_layout_of_links_to_its_real_tracks() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Real Game");
+    let link = f.link("library/psx/Real Game (Europe).cue", &cue);
+    let store_before = f.listing("store");
+    let library_before = f.listing("library/psx");
+
+    let media = resolve_linked_media(&link)
+        .unwrap()
+        .expect("a linked sheet");
+    assert_eq!(media.kind, DescriptorKind::Cue);
+    assert_eq!(media.descriptor.real, cue);
+    let names: Vec<_> = media
+        .members()
+        .map(|(name, real)| (name.to_path_buf(), real.to_path_buf()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (
+                PathBuf::from("Real Game (Track 1).bin"),
+                f.p("store/Real Game (Track 1).bin")
+            ),
+            (
+                PathBuf::from("Real Game (Track 2).bin"),
+                f.p("store/Real Game (Track 2).bin")
+            ),
+        ]
+    );
+
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    // The launch file keeps the library link's own name (saves keep theirs).
+    assert_eq!(
+        staged.launch_path.file_name().unwrap(),
+        "Real Game (Europe).cue"
+    );
+    let launch = fs::symlink_metadata(&staged.launch_path).unwrap();
+    assert!(
+        launch.file_type().is_file(),
+        "a small managed copy, never a link"
+    );
+    assert_eq!(
+        fs::read(&staged.launch_path).unwrap(),
+        fs::read(&cue).unwrap()
+    );
+    for (name, real) in media.members() {
+        let entry = staged.dir.join(name);
+        assert!(
+            fs::symlink_metadata(&entry)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&entry).unwrap(), real);
+    }
+    recheck_linked_media(&staged).unwrap();
+    // Nothing was written beside the target or beside the link.
+    assert_eq!(f.listing("store"), store_before);
+    assert_eq!(f.listing("library/psx"), library_before);
+
+    let dir = staged.dir.clone();
+    let report = retire_linked_media(staged);
+    assert!(report.kept.is_empty(), "{report:?}");
+    assert!(!dir.exists());
+    // The real files and the library link are untouched.
+    assert_eq!(f.listing("store"), store_before);
+    assert_eq!(fs::read_link(&link).unwrap(), cue);
+}
+
+#[test]
+fn a_linked_saturn_cue_is_read_with_the_library_folders_system_rules() {
+    let f = Fixture::new();
+    let cue = f.saturn_disc("store", "Saturn Game");
+    let link = f.link("library/saturn/Saturn Game.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    assert_eq!(media.members.len(), 1);
+    assert_eq!(media.members[0].real, f.p("store/Saturn Game.bin"));
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    recheck_linked_media(&staged).unwrap();
+    retire_linked_media(staged);
+}
+
+#[test]
+fn a_linked_multi_disc_list_resolves_each_disc_and_a_disc_that_is_itself_a_link() {
+    let f = Fixture::new();
+    let one = f.psx_disc("store/Big Game", "Big Game (Disc 1)");
+    // Disc 2 lives elsewhere and is reached through a link beside the list.
+    let two = f.psx_disc("elsewhere", "Big Game (Disc 2)");
+    symlink(&two, f.p("store/Big Game/Big Game (Disc 2).cue")).unwrap();
+    let list = f.p("store/Big Game/Big Game.m3u");
+    fs::write(&list, "Big Game (Disc 1).cue\nBig Game (Disc 2).cue\n").unwrap();
+    let link = f.link("library/psx/Big Game.m3u", &list);
+
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    assert_eq!(media.kind, DescriptorKind::M3u);
+    let reals: Vec<_> = media.members.iter().map(|m| m.real.clone()).collect();
+    assert_eq!(
+        reals,
+        vec![
+            one.clone(),
+            f.p("store/Big Game/Big Game (Disc 1) (Track 1).bin"),
+            f.p("store/Big Game/Big Game (Disc 1) (Track 2).bin"),
+            two.clone(),
+            f.p("elsewhere/Big Game (Disc 2) (Track 1).bin"),
+            f.p("elsewhere/Big Game (Disc 2) (Track 2).bin"),
+        ]
+    );
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    assert_eq!(
+        fs::read_to_string(&staged.launch_path).unwrap(),
+        "Big Game (Disc 1).cue\nBig Game (Disc 2).cue\n"
+    );
+    // Disc 2's tracks sit beside disc 2's sheet in the layout, so the
+    // emulator finds them however it reads the sheet.
+    assert_eq!(
+        fs::read_link(staged.dir.join("Big Game (Disc 2) (Track 1).bin")).unwrap(),
+        f.p("elsewhere/Big Game (Disc 2) (Track 1).bin")
+    );
+    recheck_linked_media(&staged).unwrap();
+    retire_linked_media(staged);
+}
+
+#[test]
+fn a_missing_track_is_refused_by_name_and_the_game_plays_again_once_it_returns() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Gone Track");
+    let link = f.link("library/psx/Gone Track.cue", &cue);
+    let track = f.p("store/Gone Track (Track 2).bin");
+    let kept = f.p("store-aside.bin");
+    fs::rename(&track, &kept).unwrap();
+    let refusal = resolve_linked_media(&link).unwrap_err();
+    assert!(refusal.contains("Gone Track (Track 2).bin"), "{refusal}");
+
+    // The source comes back: nothing to reset, the next launch works.
+    fs::rename(&kept, &track).unwrap();
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    recheck_linked_media(&staged).unwrap();
+    retire_linked_media(staged);
+}
+
+#[test]
+fn a_broken_or_missing_descriptor_link_is_refused_with_its_cause() {
+    let f = Fixture::new();
+    let link = f.link("library/psx/Nowhere.cue", &f.p("store/missing/Nowhere.cue"));
+    let refusal = resolve_linked_media(&link).unwrap_err();
+    assert!(refusal.contains("Nowhere.cue"), "{refusal}");
+    // A plain (non-link) sheet is not this module's: launched as before.
+    let plain = f.psx_disc("library/psx", "Plain");
+    assert_eq!(resolve_linked_media(&plain).unwrap(), None);
+}
+
+#[test]
+fn a_list_naming_a_disc_outside_its_folder_is_refused() {
+    let f = Fixture::new();
+    f.psx_disc("elsewhere", "Escape");
+    fs::create_dir_all(f.p("store/List")).unwrap();
+    let list = f.p("store/List/Escape.m3u");
+    fs::write(&list, "../../elsewhere/Escape.cue\n").unwrap();
+    let link = f.link("library/psx/Escape.m3u", &list);
+    let refusal = resolve_linked_media(&link).unwrap_err();
+    assert!(refusal.contains("outside its own folder"), "{refusal}");
+}
+
+#[test]
+fn a_save_written_into_the_layout_survives_retirement_and_the_next_launch() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Saver");
+    let link = f.link("library/psx/Saver.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    // An emulator that saves beside its content.
+    fs::write(dir.join("Saver.mcd"), b"memory card").unwrap();
+    let report = retire_linked_media(staged);
+    assert!(dir.join("Saver.mcd").exists(), "{report:?}");
+    assert!(!dir.join("Saver.cue").exists());
+
+    // Same folder next time (stable path), the save still beside the game.
+    let again = stage_linked_media(&f.managed(), &media).unwrap();
+    assert_eq!(again.dir, dir);
+    assert_eq!(fs::read(dir.join("Saver.mcd")).unwrap(), b"memory card");
+    retire_linked_media(again);
+    assert_eq!(fs::read(dir.join("Saver.mcd")).unwrap(), b"memory card");
+}
+
+#[test]
+fn a_file_emuwiz_did_not_make_is_never_replaced() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Foreign");
+    let link = f.link("library/psx/Foreign.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let dir = f.managed().join(layout_key(&link));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("Foreign (Track 1).bin"), b"not ours").unwrap();
+    let refusal = stage_linked_media(&f.managed(), &media).unwrap_err();
+    assert!(refusal.contains("did not put there"), "{refusal}");
+    assert_eq!(
+        fs::read(dir.join("Foreign (Track 1).bin")).unwrap(),
+        b"not ours"
+    );
+}
+
+#[test]
+fn one_game_cannot_be_staged_twice_at_once_and_a_change_is_caught_before_start() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Twice");
+    let link = f.link("library/psx/Twice.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let busy = stage_linked_media(&f.managed(), &media).unwrap_err();
+    assert!(busy.contains("already starting or running"), "{busy}");
+
+    fs::write(f.p("store/Twice (Track 2).bin"), vec![9_u8; 2352 * 3]).unwrap();
+    let changed = recheck_linked_media(&staged).unwrap_err();
+    assert!(changed.contains("Twice (Track 2).bin"), "{changed}");
+    retire_linked_media(staged);
+}
+
+#[test]
+fn layouts_left_by_a_crash_are_retired_from_their_own_record() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Crashed");
+    let link = f.link("library/psx/Crashed.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    // The launch ended without retiring (the lock goes with the process).
+    drop(staged);
+    let report = retire_idle_linked_layouts(&f.managed());
+    assert!(!dir.exists(), "{report:?}");
+    // The real files are untouched.
+    assert!(f.p("store/Crashed (Track 1).bin").is_file());
+}
+
+#[test]
+fn an_arcade_sets_real_folder_is_offered_as_a_read_only_rom_path() {
+    let f = Fixture::new();
+    fs::write(f.p("store/game.zip"), b"PK\x05\x06set").unwrap();
+    fs::write(f.p("store/parent.zip"), b"PK\x05\x06parent").unwrap();
+    let link = f.link("library/psx/game.zip", &f.p("store/game.zip"));
+    assert_eq!(linked_rompath(&link), Some(f.p("store")));
+    assert_eq!(linked_rompath(&f.p("store/game.zip")), None);
+}
+
+#[test]
+fn a_sheet_whose_tracks_sit_in_a_subfolder_is_refused_as_it_is_without_a_link() {
+    // The strict sheet rule (tracks beside the sheet) is the same as for a
+    // disc that is not linked; the refusal says which file and why.
+    let f = Fixture::new();
+    fs::create_dir_all(f.p("store/Tracks")).unwrap();
+    fs::write(f.p("store/Tracks/Sub.bin"), vec![1_u8; 2352 * 2]).unwrap();
+    let cue = f.p("store/Sub.cue");
+    fs::write(
+        &cue,
+        "FILE \"Tracks/Sub.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let link = f.link("library/psx/Sub.cue", &cue);
+    let refusal = resolve_linked_media(&link).unwrap_err();
+    assert!(refusal.contains("Sub.cue cannot be played"), "{refusal}");
+    assert!(refusal.contains("own folder"), "{refusal}");
+}
+
+#[test]
+fn two_links_to_one_disc_get_separate_layouts_and_locks() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Shared");
+    let a = f.link("library/psx/Shared A.cue", &cue);
+    let b = f.link("library/psx/Shared B.cue", &cue);
+    let first =
+        stage_linked_media(&f.managed(), &resolve_linked_media(&a).unwrap().unwrap()).unwrap();
+    let second =
+        stage_linked_media(&f.managed(), &resolve_linked_media(&b).unwrap().unwrap()).unwrap();
+    assert_ne!(first.dir, second.dir);
+    assert_eq!(first.launch_path.file_name().unwrap(), "Shared A.cue");
+    assert_eq!(second.launch_path.file_name().unwrap(), "Shared B.cue");
+    retire_linked_media(first);
+    retire_linked_media(second);
+}
+
+/// The identity a library link to a disc sheet gets, read the way the
+/// scanner and the launch check read it.
+fn linked_identity(
+    link: &Path,
+    platform: &str,
+) -> crate::launch::planning::CanonicalIdentityStatus {
+    let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
+        link,
+        Some(platform),
+        &crate::scan_links::library_link_roots(link),
+    );
+    crate::launch::evidence_bridge::canonical_identity_from_game_report(&report).0
+}
+
+fn plain_identity(path: &Path, platform: &str) -> crate::launch::planning::CanonicalIdentityStatus {
+    let report = crate::game_identity::inspect_catalogued_game_identity(path, Some(platform));
+    crate::launch::evidence_bridge::canonical_identity_from_game_report(&report).0
+}
+
+#[test]
+fn a_linked_disc_sheet_is_identified_exactly_as_its_real_sheet_is() {
+    let f = Fixture::new();
+    // PlayStation: a sheet and one cooked data track.
+    fs::write(
+        f.p("store/Synthetic.bin"),
+        crate::synthetic_media::psx_iso(),
+    )
+    .unwrap();
+    let psx = f.p("store/Synthetic.cue");
+    fs::write(
+        &psx,
+        "FILE \"Synthetic.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let psx_link = f.link("library/psx/Synthetic (Europe).cue", &psx);
+    // Saturn: a sheet, a raw data track and an audio track.
+    let mut saturn = PathBuf::new();
+    for (name, bytes) in crate::synthetic_media::saturn_disc_set("Synthetic Saturn") {
+        let path = f.p("store").join(&name);
+        fs::write(&path, bytes).unwrap();
+        if name.ends_with(".cue") {
+            saturn = path;
+        }
+    }
+    let saturn_link = f.link("library/saturn/Synthetic Saturn.cue", &saturn);
+
+    for (real, link, platform) in [(&psx, &psx_link, "PSX"), (&saturn, &saturn_link, "Saturn")] {
+        // What the real sheet's identity reading finds, the link's finds too
+        // (the data track is found beside the REAL sheet).
+        let values = |path: &Path, linked: bool| {
+            let report = if linked {
+                crate::game_identity::inspect_library_game_identity(path, Some(platform))
+            } else {
+                crate::game_identity::inspect_catalogued_game_identity(path, Some(platform))
+            };
+            report
+                .evidence
+                .iter()
+                .map(|item| (item.kind, item.status, item.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(link, true), values(real, false), "{platform}");
+        assert_eq!(
+            linked_identity(link, platform),
+            plain_identity(real, platform)
+        );
+    }
+    // The PlayStation fixture is a disc EmuWiz fully identifies.
+    assert!(
+        matches!(
+            linked_identity(&psx_link, "PSX"),
+            crate::launch::planning::CanonicalIdentityStatus::Resolved(_)
+        ),
+        "the linked PlayStation disc is not identified"
+    );
+}

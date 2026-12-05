@@ -323,7 +323,11 @@ pub(super) fn filename_region_hint(path: &std::path::Path) -> Option<String> {
 fn is_folder(game: &Game) -> bool {
     matches!(
         ArchiveKind::from_storage(&game.archive.archive_kind),
-        Some(ArchiveKind::ArcadeSetDirectory | ArchiveKind::ScummVmDirectory)
+        Some(
+            ArchiveKind::ArcadeSetDirectory
+                | ArchiveKind::ScummVmDirectory
+                | ArchiveKind::GameDirectory
+        )
     )
 }
 

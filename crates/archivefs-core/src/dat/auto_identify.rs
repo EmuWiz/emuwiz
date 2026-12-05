@@ -31,8 +31,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::catalogue_selection::{CatalogueResolveError, ResolvedCatalogue};
 use super::configured_catalogues::ConfiguredCatalogue;
 use super::reaudit::{
-    FirstMatchScope, ReauditBlock, ReauditLimits, ReauditPlan, ReauditProgress, ReauditReport,
-    background_yield_requested, plan_first_matching_in, plan_reaudit, run_reaudit_in_background,
+    FirstMatchPlan, FirstMatchScope, ReauditBlock, ReauditLimits, ReauditPlan, ReauditProgress,
+    ReauditReport, background_yield_requested, plan_first_matching_in, plan_reaudit,
+    run_reaudit_in_background,
 };
 use crate::safe_read::TrustedRoots;
 
@@ -121,6 +122,10 @@ pub struct AutoPassReport {
     /// (only ever the first pass that had work).
     pub backup_taken: Option<crate::VerifiedLibraryBackup>,
     pub held: Option<AutoPassHeld>,
+    /// What is still to read was kept for the next pass
+    /// ([`run_background_pass_reusing`]): it reads other games, so it follows
+    /// even when this pass saved nothing.
+    pub plan_kept: bool,
 }
 
 impl AutoPassReport {
@@ -146,12 +151,13 @@ impl AutoPassReport {
         self.reports().map(|r| r.saved).sum()
     }
     /// Whether another pass straight away would find more to read. Only
-    /// after a pass that saved something: a pass that saved nothing would
-    /// only be followed by the same reads with the same answer.
+    /// after a pass that saved something, or that kept the rest of its plan:
+    /// a pass that saved nothing and planned afresh would only be followed by
+    /// the same reads with the same answer.
     pub fn more_to_do(&self) -> bool {
         self.held.is_none()
             && self.left_for_later > 0
-            && self.saved() > 0
+            && (self.saved() > 0 || self.plan_kept)
             && self.reports().all(|r| r.stopped.is_none())
     }
 }
@@ -172,6 +178,78 @@ fn held(
         .or_else(|| (inputs.gate)().err().map(AutoPassHeld::Gate))
 }
 
+/// The plans of one automatic run, kept between its passes so that a run of
+/// many passes plans once (planning a large library takes a while). Only
+/// what is still to read is kept: the games of a pass that finished its sets
+/// are taken out. A pass that is held or stopped, or fails, keeps nothing,
+/// so the next one plans afresh; the caller drops it whenever the library
+/// changes under it (a scan, a catalogue change, a person's own edit).
+#[derive(Clone, Debug, Default)]
+pub struct AutoPassPlans {
+    recheck: ReauditPlan,
+    first: FirstMatchPlan,
+    settled_before: usize,
+    retry_later: usize,
+}
+
+impl AutoPassPlans {
+    /// Games still to read.
+    pub fn games(&self) -> usize {
+        self.recheck.games() + self.first.plan.games()
+    }
+
+    /// Takes out the games `recheck` and `first` (one pass's sets) planned.
+    fn without(mut self, recheck: &ReauditPlan, first: &ReauditPlan) -> Self {
+        let read_again: std::collections::HashSet<(&str, i64)> = recheck
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter().map(|i| (g.source_id.as_str(), i.archive_id)))
+            .collect();
+        for group in &mut self.recheck.groups {
+            let source = group.source_id.clone();
+            group
+                .items
+                .retain(|item| !read_again.contains(&(source.as_str(), item.archive_id)));
+        }
+        self.recheck.groups.retain(|group| !group.items.is_empty());
+        let matched: std::collections::HashSet<i64> = first
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter().map(|i| i.archive_id))
+            .collect();
+        for group in &mut self.first.plan.groups {
+            group
+                .items
+                .retain(|item| !matched.contains(&item.archive_id));
+        }
+        self.first
+            .plan
+            .groups
+            .retain(|group| !group.items.is_empty());
+        self.first.retry.retain(|id| !matched.contains(id));
+        self
+    }
+}
+
+fn plan_run(database_path: &Path, inputs: &AutoPassInputs<'_>) -> Result<AutoPassPlans, String> {
+    let mut recheck = plan_reaudit(database_path, inputs.configured)?;
+    let (settled, later) = recheck.for_automatic_run(database_path, inputs.configured)?;
+    let mut first = plan_first_matching_in(
+        database_path,
+        inputs.configured,
+        inputs.for_platform,
+        inputs.resolve,
+        FirstMatchScope::default(),
+    )?;
+    let (first_settled, first_later) = first.for_automatic_run();
+    Ok(AutoPassPlans {
+        recheck,
+        first,
+        settled_before: settled + first_settled,
+        retry_later: later + first_later,
+    })
+}
+
 /// Runs one bounded background pass over `database_path`.
 ///
 /// Returns `Err` only when planning failed and nothing was read. A pass that
@@ -184,43 +262,51 @@ pub fn run_background_pass(
     cancel: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
 ) -> Result<AutoPassReport, String> {
+    run_background_pass_reusing(database_path, inputs, limits, cancel, progress, &mut None)
+}
+
+/// [`run_background_pass`] reusing the plans an earlier pass of the same run
+/// left in `plans` (planning afresh when there are none), and leaving there
+/// what is still to read when this pass finished its sets with games left
+/// for later.
+pub fn run_background_pass_reusing(
+    database_path: &Path,
+    inputs: &AutoPassInputs<'_>,
+    limits: AutoPassLimits,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(AutoPassProgress),
+    plans: &mut Option<AutoPassPlans>,
+) -> Result<AutoPassReport, String> {
     let mut report = AutoPassReport::default();
     if let Some(why) = held(database_path, inputs, cancel) {
         report.held = Some(why);
         return Ok(report);
     }
-    // Rows and games whose last check saved nothing are not read again
-    // automatically while nothing changed: a definitive answer stays, and a
-    // failure that can pass waits a day.
-    let mut recheck = plan_reaudit(database_path, inputs.configured)?;
-    let (settled, later) = recheck.for_automatic_run(database_path, inputs.configured)?;
-    let recheck = recheck.truncated(limits.games_per_pass);
-    let mut first = plan_first_matching_in(
-        database_path,
-        inputs.configured,
-        inputs.for_platform,
-        inputs.resolve,
-        FirstMatchScope::default(),
-    )?;
-    let (first_settled, first_later) = first.for_automatic_run();
-    report.settled_before = settled + first_settled;
-    report.retry_later = later + first_later;
-    let first = first.truncated(limits.games_per_pass.saturating_sub(recheck.games()));
+    let all = match plans.take() {
+        Some(kept) => kept,
+        None => plan_run(database_path, inputs)?,
+    };
+    report.settled_before = all.settled_before;
+    report.retry_later = all.retry_later;
+    let recheck = all.recheck.clone().truncated(limits.games_per_pass);
+    let first = all
+        .first
+        .clone()
+        .truncated(limits.games_per_pass.saturating_sub(recheck.games()));
     report.left_for_later = left_out(&recheck) + first.left_out();
     if recheck.games() + first.plan.games() == 0 {
         return Ok(report);
     }
-    // Saving anything needs the one verified backup first.
     match ensure_first_run_backup(database_path, inputs.make_backup) {
         Ok(taken) => report.backup_taken = taken,
         Err(why) => {
+            // Nothing was read: the plans still hold.
+            *plans = Some(all);
             report.held = Some(why);
             return Ok(report);
         }
     }
 
-    // Saved results that need checking again (#279) and the games never
-    // checked are different games, so both were planned up front.
     if recheck.games() > 0 {
         progress(AutoPassProgress::Phase {
             phase: AutoPhase::Recheck,
@@ -245,6 +331,16 @@ pub fn run_background_pass(
         let (run, why) = guarded(database_path, &first.plan, inputs, limits, cancel, progress);
         report.first_match = Some(run?);
         report.held = why;
+    }
+    if report.held.is_none()
+        && report.left_for_later > 0
+        && report.reports().all(|r| r.stopped.is_none())
+    {
+        let rest = all.without(&recheck, &first.plan);
+        if rest.games() > 0 {
+            report.plan_kept = true;
+            *plans = Some(rest);
+        }
     }
     Ok(report)
 }

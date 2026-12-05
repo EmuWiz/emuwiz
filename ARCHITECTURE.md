@@ -6,6 +6,10 @@ the CLI and GUI use the same core planning, persistence, diagnostics, and
 execution logic. The Rust crate names retain the archivefs-* compatibility
 namespace.
 
+The founding mission in [docs/FOUNDING_MISSION.md](docs/FOUNDING_MISSION.md) sets the
+direction every architecture decision is measured against: transparent archive access
+(Ratarmount) and ease of use are foundational.
+
 The detailed references are [docs/architecture.md](docs/architecture.md),
 [docs/domain-model.md](docs/domain-model.md),
 [docs/LAUNCH_SUPPORT.md](docs/LAUNCH_SUPPORT.md), and [ROADMAP.md](ROADMAP.md).

@@ -47,7 +47,6 @@ pub struct RommFile {
     /// RomM's record contradicts EmuWiz, or two records disagree.
     pub conflict: bool,
     pub title: Option<String>,
-    pub release_year: Option<u16>,
 }
 
 /// RomM evidence for library files, by library file id. Reads the cache only;
@@ -81,7 +80,6 @@ pub fn romm_files(cache: &IdentityCache, games: &HashMap<PathBuf, i64>) -> HashM
             matched,
             conflict,
             title: record.title.clone(),
-            release_year: record.release_year,
         };
         match out.get_mut(game) {
             None => {
@@ -155,15 +153,6 @@ impl Tier {
     }
 }
 
-/// How a member relates to the others, where release years say so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Release {
-    /// The earliest release of the group.
-    Earliest,
-    /// Released later than the earliest.
-    Later,
-}
-
 #[derive(Debug, Clone)]
 pub struct Member {
     pub entry: Entry,
@@ -171,8 +160,6 @@ pub struct Member {
     /// The file the row shows for this member now.
     pub lead: i64,
     pub title: String,
-    pub release_year: Option<u16>,
-    pub release: Option<Release>,
     /// Its content was checked (catalogue or RomM hash).
     pub checked: bool,
 }
@@ -184,7 +171,10 @@ pub enum Preferred {
     Chosen,
     /// First in the person's order of systems.
     YourOrder,
-    /// Neither: the checked member, then the earliest release, then by name.
+    /// Neither: a checked member, then by system name. Which system had the
+    /// original release is not known (RomM's year is IGDB's one first-release
+    /// date for the whole game, the same on every system), so it never
+    /// decides.
     Automatic,
 }
 
@@ -193,7 +183,9 @@ impl Preferred {
         match self {
             Self::Chosen => "your choice for this game",
             Self::YourOrder => "first in your order of systems",
-            Self::Automatic => "chosen automatically",
+            Self::Automatic => {
+                "no order of systems set, so a checked file first, then by system name"
+            }
         }
     }
 }
@@ -393,7 +385,6 @@ struct Facts {
     checked: bool,
     /// Titles of the catalogue entries its files were verified as.
     catalogue: BTreeSet<CatalogueTitle>,
-    release_year: Option<u16>,
     work: Option<WorkRef>,
     content: Vec<String>,
 }
@@ -446,7 +437,6 @@ fn facts(
             conflict: false,
             checked: false,
             catalogue: BTreeSet::new(),
-            release_year: None,
             work,
             content,
         });
@@ -474,10 +464,6 @@ fn facts(
         };
         facts.igdbs.insert(igdb.clone());
         facts.checked |= verified || evidence.matched == RommMatch::HashConfirmed;
-        facts.release_year = match (facts.release_year, evidence.release_year) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
     }
     out
 }
@@ -648,36 +634,10 @@ fn normal_title(title: &str) -> String {
     out.trim().to_string()
 }
 
-fn label_releases(members: &mut [Member]) {
-    let years: Vec<u16> = members.iter().filter_map(|m| m.release_year).collect();
-    let Some(earliest) = years.iter().min().copied() else {
-        return;
-    };
-    // Only when years differ and one year is clearly first.
-    if years.iter().all(|y| *y == earliest) || years.iter().filter(|y| **y == earliest).count() > 1
-    {
-        return;
-    }
-    for member in members {
-        member.release = member.release_year.map(|y| {
-            if y == earliest {
-                Release::Earliest
-            } else {
-                Release::Later
-            }
-        });
-    }
-}
-
 fn order(members: &mut [Member], saved: Option<&str>, systems: &[String]) -> Preferred {
     let automatic = |a: &Member, b: &Member| {
         b.checked
             .cmp(&a.checked)
-            .then(
-                a.release_year
-                    .unwrap_or(u16::MAX)
-                    .cmp(&b.release_year.unwrap_or(u16::MAX)),
-            )
             .then(a.platform.cmp(&b.platform))
             .then(a.entry.cmp(&b.entry))
     };
@@ -708,8 +668,6 @@ fn member(entry: Entry, f: &Facts) -> Member {
         platform: f.platform.clone(),
         lead: f.lead,
         title: f.title.clone(),
-        release_year: f.release_year,
-        release: None,
         checked: f.checked,
     }
 }
@@ -751,7 +709,6 @@ pub fn build(
             ));
             continue;
         }
-        label_releases(&mut members);
         let preferred = order(
             &mut members,
             saved.preferred.as_deref(),
@@ -855,7 +812,6 @@ pub fn build(
                 } else {
                     Tier::Likely
                 };
-                label_releases(&mut members);
                 view.suggestions.push(Suggestion {
                     igdb: igdb.to_string(),
                     title: view.groups[group].title.clone(),
@@ -876,7 +832,6 @@ pub fn build(
                 } else {
                     Tier::Likely
                 };
-                label_releases(&mut members);
                 order(&mut members, None, &decisions.preferred_systems);
                 view.suggestions.push(Suggestion {
                     igdb: igdb.to_string(),

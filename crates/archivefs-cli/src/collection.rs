@@ -13,7 +13,7 @@ use archivefs_core::collection_intelligence::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 emuwiz-cli collection reconcile [options]
 
 Explains library records whose file is not at its recorded path: rows flagged

@@ -68,13 +68,35 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustedRoots {
     roots: Vec<PathBuf>,
+    /// Whether a library link (a link inside a trusted root) may lead to a
+    /// game file outside every trusted root. See
+    /// [`TrustedRoots::with_library_links`].
+    library_links: bool,
 }
 
 impl TrustedRoots {
     /// No trusted roots: every symlink is refused. This is the default and the
     /// behaviour every pre-existing caller keeps.
     pub fn none() -> Self {
-        Self { roots: Vec::new() }
+        Self {
+            roots: Vec::new(),
+            library_links: false,
+        }
+    }
+
+    /// Lets a link that sits inside a trusted root lead to a game file
+    /// anywhere it resolves, for reading only: on another drive, or on a
+    /// remote mount once that mount has passed its availability check. The
+    /// target must still be a regular, non-empty file outside the refused
+    /// places ([`crate::scan_links::read_refused`]). Resolution never enters
+    /// an unchecked remote mount. Never used for writes.
+    pub fn with_library_links(mut self) -> Self {
+        self.library_links = true;
+        self
+    }
+
+    pub fn allows_library_links(&self) -> bool {
+        self.library_links
     }
 
     /// Builds a trusted set from configured source roots.
@@ -103,7 +125,10 @@ impl TrustedRoots {
             .collect();
         roots.sort();
         roots.dedup();
-        Self { roots }
+        Self {
+            roots,
+            library_links: false,
+        }
     }
 
     /// The configured source folders of `config`, as a trusted set.
@@ -244,6 +269,12 @@ impl SafeFile {
 
     /// Whether the path given was a symlink that resolved safely. Used to say
     /// so in evidence, without exposing where it pointed.
+    /// The open file's own metadata (identity, size, time), read from the
+    /// handle rather than from any path.
+    pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
     pub fn resolved_via_symlink(&self) -> bool {
         self.resolved_via_symlink
     }
@@ -350,6 +381,10 @@ fn resolve_trusted_symlink(
         return Err(SafeReadRefusal::SymlinkOutsideTrustedRoots);
     }
 
+    if trusted.library_links {
+        return resolve_library_link(path, trusted);
+    }
+
     // Canonicalising is what rules out a broken link and a symlink loop: the
     // operating system reports ENOENT and ELOOP respectively, and neither is
     // treated as a resolvable target.
@@ -370,6 +405,32 @@ fn resolve_trusted_symlink(
         return Err(SafeReadRefusal::NotRegularFile);
     }
     Ok(canonical_target)
+}
+
+/// A library link that may lead outside the trusted roots. Resolved one
+/// component at a time by [`crate::scan_links::LinkResolver`], which never
+/// enters a remote mount that has not been checked (the trusted roots' own
+/// mounts count as checked), instead of `canonicalize`.
+fn resolve_library_link(path: &Path, trusted: &TrustedRoots) -> Result<PathBuf, SafeReadRefusal> {
+    let mut resolver = crate::scan_links::LinkResolver::live(None);
+    for root in &trusted.roots {
+        resolver.trust_mount_of(root);
+    }
+    let resolved = resolver
+        .resolve(path)
+        .map_err(|cause| SafeReadRefusal::UnresolvableTarget(cause.label()))?;
+    if !resolved.metadata.is_file() {
+        return Err(SafeReadRefusal::NotRegularFile);
+    }
+    if !trusted.contains_canonical(&resolved.target) {
+        if crate::scan_links::read_refused(&resolved.target).is_some() {
+            return Err(SafeReadRefusal::TargetOutsideTrustedRoots);
+        }
+        if resolved.metadata.len() == 0 {
+            return Err(SafeReadRefusal::NotRegularFile);
+        }
+    }
+    Ok(resolved.target)
 }
 
 /// Legacy path-based pre-check, kept for the error wording tests and for

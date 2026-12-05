@@ -175,6 +175,35 @@ impl GameOptions {
     }
 }
 
+/// The game's own RetroArch options, before it is first played: where the
+/// launch planner has settled the RetroArch settings (`profile`) and the core
+/// (`core_stem`, with or without `_libretro`) Play would use, the file
+/// RetroArch would read for `content`, as the launch finds it
+/// ([`Play::game_options`]). The private copy is started by the game's own
+/// file name (a set by a list of the same name), so it is the same file.
+/// `None` when nothing there or the core is not one EmuWiz sets up. Only
+/// reads.
+pub fn game_options_before_play(
+    content: &Path,
+    profile: &crate::emulator_environment::retroarch::ProfileRef,
+    core_stem: &str,
+) -> Option<GameOptions> {
+    let settings = Settings::of(profile).ok()?;
+    game_options_before_play_with(&settings, content, core_stem)
+}
+
+fn game_options_before_play_with(
+    settings: &Settings,
+    content: &Path,
+    core_stem: &str,
+) -> Option<GameOptions> {
+    let library = format!("{}_libretro", core_stem.trim_end_matches("_libretro"));
+    let core = core_name(Path::new(&library))?;
+    let started = Path::new(content.file_name()?);
+    let own = settings.game_options(core, started).ok().flatten()?;
+    GameOptions::read(&own)
+}
+
 impl Play {
     pub fn controls(&self) -> Option<Controls> {
         let known = self.known.and_then(|(_, known)| known.controls);
@@ -1604,6 +1633,36 @@ mod tests {
         assert_eq!(player.store("other").play().unwrap().game_options, None);
         assert_eq!(value(&player.text("opt").unwrap(), PORT).unwrap(), "2");
         player.unchanged(FULL);
+    }
+
+    /// Owner decision 2026-12-03 (B17): where the RetroArch settings and core
+    /// Play would use are known, the game's own options are found before it
+    /// is first played: the same file the launch then finds.
+    #[test]
+    fn a_games_own_options_are_found_before_it_is_first_played() {
+        let player = Player::new(FULL);
+        let settings = Settings::at(&player.dir.path().join("retroarch.cfg"), None).unwrap();
+        let content = Path::new("/games/Game.d64");
+        let before = |core: &str| game_options_before_play_with(&settings, content, core);
+        assert_eq!(before("vice_x128_libretro"), None, "none there yet");
+        let own = player.dir.path().join("config/VICE x128/Game.opt");
+        let text = format!("{OPTIONS}{PORT} = \"1\"\n").replace("VICII", "VDC");
+        fs::write(&own, &text).unwrap();
+        let expected = Some(GameOptions {
+            path: own.clone(),
+            columns_80: Some(true),
+            port: Some(1),
+        });
+        assert_eq!(before("vice_x128_libretro"), expected);
+        assert_eq!(before("vice_x128"), expected, "the planner's stem");
+        // Another core's folder, or one EmuWiz does not set up: not this file.
+        assert_eq!(before("vice_x64sc"), None);
+        assert_eq!(before("snes9x"), None);
+        // The launch finds the same, and the file is only read.
+        assert_eq!(player.store("other").play().unwrap().game_options, None);
+        player.launch("other").unwrap();
+        assert_eq!(player.store("other").play().unwrap().game_options, expected);
+        assert_eq!(fs::read_to_string(&own).unwrap(), text);
     }
 
     #[test]

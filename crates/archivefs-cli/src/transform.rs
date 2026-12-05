@@ -17,7 +17,7 @@ use archivefs_core::transform::{
     plan_undo, undo_blocker,
 };
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 usage: emuwiz-cli transform <command> --journal <dir> [options]
 
   plan    --database <db> --source <file> [--source <file>]... --to <folder>

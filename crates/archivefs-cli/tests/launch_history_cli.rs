@@ -99,6 +99,10 @@ fn looking_at_an_empty_history_creates_nothing() {
     let help = stdout(&fixture.run(&["launch-history", "--help"]));
     assert!(help.contains("launch-history off | on"), "{help}");
     assert!(help.contains("no emulator output is stored"), "{help}");
+    // A help flag anywhere only prints help: `clear` is never reached.
+    let help = fixture.run(&["launch-history", "clear", "--help"]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("launch-history off | on"));
 
     for args in [
         &["launch-history"][..],
@@ -161,10 +165,6 @@ fn bad_requests_fail_without_touching_anything() {
             "not a launch-history command",
         ),
         (&["launch-history", "show"], "a record id is needed"),
-        (
-            &["launch-history", "clear", "--help"],
-            "not a launch-history command",
-        ),
         (
             &["launch-history", "clear", "--json"],
             "--json applies to list and show only",

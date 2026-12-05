@@ -1,7 +1,9 @@
 //! Synthetic temp databases only. Every refusal must leave rows and files untouched.
 archivefs_core::install_test_environment!();
 
-use archivefs_core::catalogue_health::{FORGET_PLAN_STALE, MissingClassification as C};
+use archivefs_core::catalogue_health::{
+    DuplicateProof, FORGET_PLAN_STALE, MissingClassification as C,
+};
 use archivefs_core::{Archive, Config, Database, scan_and_persist};
 use rusqlite::Connection;
 use std::fs;
@@ -477,4 +479,126 @@ fn incomplete_scan_retains_history_without_claiming_fresh_missing_evidence() {
     assert!(entry.evidence.is_none());
     assert_eq!(plan.counts.confirmed_missing, 0);
     assert_eq!(f.db.load_archives().unwrap(), before);
+}
+
+/// D6: a flagged row whose file another row lists now, moved within the source.
+fn moved() -> (F, i64, i64) {
+    let (mut f, gone, _, _) = F::confirmed();
+    fs::create_dir_all(f.roots[0].join("sub")).unwrap();
+    fs::write(f.roots[0].join("sub/gone.zip"), b"rom bytes").unwrap();
+    f.scan();
+    let now =
+        f.db.load_archives()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.relative_path == Path::new("sub/gone.zip"))
+            .unwrap()
+            .id;
+    (f, gone, now)
+}
+
+fn proof(gone: i64, now: i64) -> std::collections::BTreeMap<i64, DuplicateProof> {
+    std::collections::BTreeMap::from([(
+        gone,
+        DuplicateProof {
+            replaced_by: now,
+            proof: "same_file_object".into(),
+        },
+    )])
+}
+
+#[test]
+fn a_proven_duplicate_is_forgotten_with_its_receipt_and_undo_restores_it() {
+    let (mut f, gone, now) = moved();
+    // Without proof it stays a possible move, as before.
+    assert_eq!(f.class(gone), Some(C::PossiblyMoved));
+    let before = f.db.load_archives().unwrap();
+    let plan =
+        f.db.preview_forget_missing_with_proven_duplicates(&f.roots, proof(gone, now))
+            .unwrap();
+    assert_eq!(plan.counts.proven_duplicate, 1);
+    let entry = plan.entries.iter().find(|e| e.archive_id == gone).unwrap();
+    assert_eq!(entry.classification, C::ProvenDuplicate);
+    assert_eq!(entry.replaced_by.as_ref().unwrap().archive_id, now);
+    assert!(entry.evidence.is_some() && entry.undo_restorable);
+
+    let files = f.files();
+    let result = f.db.apply_forget_confirmed_missing(&plan).unwrap();
+    assert_eq!(result.archive_ids, vec![gone]);
+    let after = f.db.load_archives().unwrap();
+    assert!(after.iter().all(|a| a.id != gone));
+    // The game it was an old location of, and every file, are untouched.
+    assert_eq!(
+        after.iter().find(|a| a.id == now),
+        before.iter().find(|a| a.id == now)
+    );
+    assert_eq!(f.files(), files);
+
+    assert_eq!(
+        f.db.undo_forget_missing(&result.receipt_path.unwrap())
+            .unwrap(),
+        1
+    );
+    assert_eq!(f.db.load_archives().unwrap(), before);
+}
+
+#[test]
+fn a_proven_duplicate_carrying_a_manual_choice_is_kept_for_review() {
+    let (f, gone, now) = moved();
+    // The fixture's zip has no detected system, so it may carry no assignment
+    // row: make the manual choice exist either way.
+    let changed = f
+        .sql()
+        .execute(
+            "UPDATE platform_assignments SET source='manual' WHERE archive_id=?1",
+            [gone],
+        )
+        .unwrap();
+    if changed == 0 {
+        f.sql()
+            .execute(
+                "INSERT INTO platform_assignments(archive_id, platform, source, is_current, assigned_at) \
+                 VALUES (?1, 'snes', 'manual', 1, '2026-12-04T00:00:00Z')",
+                [gone],
+            )
+            .unwrap();
+    }
+    let plan =
+        f.db.preview_forget_missing_with_proven_duplicates(&f.roots, proof(gone, now))
+            .unwrap();
+    let entry = plan.entries.iter().find(|e| e.archive_id == gone).unwrap();
+    assert_eq!(entry.classification, C::ReviewRequired, "{}", entry.reason);
+    assert!(
+        entry.reason.contains("manual system choice"),
+        "{}",
+        entry.reason
+    );
+    assert_eq!(plan.removable().count(), 0);
+}
+
+#[test]
+fn a_proof_naming_a_row_that_is_not_present_is_not_accepted() {
+    let (f, gone, _) = moved();
+    // The "replacement" is the other flagged row itself / a missing row.
+    let plan =
+        f.db.preview_forget_missing_with_proven_duplicates(&f.roots, proof(gone, gone))
+            .unwrap();
+    let entry = plan.entries.iter().find(|e| e.archive_id == gone).unwrap();
+    assert_eq!(entry.classification, C::PossiblyMoved);
+    assert_eq!(plan.removable().count(), 0);
+}
+
+#[test]
+fn apply_refuses_when_the_replacement_file_is_gone_and_changes_nothing() {
+    let (mut f, gone, now) = moved();
+    let plan =
+        f.db.preview_forget_missing_with_proven_duplicates(&f.roots, proof(gone, now))
+            .unwrap();
+    assert_eq!(plan.removable().count(), 1);
+    let before = f.db.load_archives().unwrap();
+    fs::remove_file(f.roots[0].join("sub/gone.zip")).unwrap();
+    let error = f.db.apply_forget_confirmed_missing(&plan).unwrap_err();
+    assert!(error.to_string().contains(FORGET_PLAN_STALE), "{error}");
+    assert_eq!(f.db.load_archives().unwrap(), before);
+    assert!(f.receipts().is_empty());
 }

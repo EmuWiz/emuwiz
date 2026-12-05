@@ -22,7 +22,7 @@ use archivefs_core::cheat_finder::retroarch_stdin::session::FinderProgress;
 use archivefs_core::cheat_finder::scratch_cleanup::Discard;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 emuwiz-cli cheat-finder <command>
 
   profiles [--json]                       the machines and cores the finder knows

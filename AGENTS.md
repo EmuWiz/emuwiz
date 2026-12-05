@@ -2,6 +2,20 @@
 
 These rules apply to coding agents working in EmuWiz.
 
+## Founding mission (owner 2026-12-04, permanent)
+
+Read [docs/FOUNDING_MISSION.md](docs/FOUNDING_MISSION.md) before any architecture,
+roadmap or feature decision. In short: EmuWiz began with Ratarmount, and transparent
+archive access is foundational architecture. The aim is one unified playable library
+across local, compressed and remote storage: read games directly from archives, mount
+on demand, avoid full downloads, extraction and duplication, stay provider-independent,
+keep acquisition external, and keep originals untouched with saves, cheats, metadata and
+indexes stored separately. Ease of use is an equal founding principle: add your
+collection, choose a game and play, with EmuWiz absorbing the complexity. Measure every
+feature against three questions: does it make games easier to access and play, does it
+reduce unnecessary storage or technical work, and does it preserve the user's freedom
+and control?
+
 ## Worktree safety
 
 - Run `git status --short` before editing.

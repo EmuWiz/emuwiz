@@ -164,9 +164,10 @@ fn caliburn_rows_need_exactly_the_measured_registrations() {
         },
     ];
     assert!(RamMap::verify(n64, &real, 2).unwrap().exact());
-    // Without the save row: searchable, but no writes.
+    // Without the save row (a game with no save, or another save size):
+    // not the measured set, but the work memory is, so it may be written.
     let m = RamMap::verify(n64, &real[..1], 1).unwrap();
-    assert!(!m.exact() && m.write(0x100, 1).is_err());
+    assert!(!m.exact() && m.write(0x100, 1).is_ok());
     // A 4 MiB N64 (no Expansion Pak) is not the measured machine.
     assert!(RamMap::verify(n64, &[sys(0x40_0000, 0)], 1).is_err());
     for id in [
@@ -323,12 +324,31 @@ fn no_one_byte_change_lets_another_write_through() {
 fn registered_memory_must_be_exactly_plain() {
     let b = binding("snes-snes9x").unwrap();
     let ok = |rows: &[Row]| RamMap::verify(b, rows, rows.len() as u64);
-    // The measured set may be written; the same with save RAM only searched.
+    // The measured set may be written, and so may the work memory of a game
+    // with a save chip (save RAM after it, any size): the work memory is the
+    // measured one and stays at offset 0.
     assert!(ok(&[sys(0x2_0000, 0)]).unwrap().exact());
-    let battery = ok(&[sys(0x2_0000, 0), save(0x2000, 0x2_0000)]).unwrap();
-    assert!(!battery.exact());
-    assert!(battery.write(0x7E_0000, 1).is_err());
-    assert_eq!(battery.total(), 0x2_2000);
+    for len in [0x800, 0x2000, 0x8000, 0x2_0000] {
+        let battery = ok(&[sys(0x2_0000, 0), save(len, 0x2_0000)]).unwrap();
+        assert!(!battery.exact());
+        assert_eq!(battery.total(), 0x2_0000 + len);
+        for address in [0x7E_0000, 0x7F_FFFF] {
+            let w = battery.write(address, 1).unwrap();
+            assert!(w.offset < 0x2_0000, "{len:#x} {address:#x}");
+        }
+        // Save RAM stays out of reach: past the work memory nothing is written.
+        assert!(battery.write(0x80_0000, 1).is_err());
+        // A value is naturally aligned, so none can cross the end: the last
+        // 4-byte value fits, the first one past it is refused by the span.
+        let last = battery.write_bytes(0x7F_FFFC, &[1, 2, 3, 4]).unwrap();
+        assert!(last.offset + 4 <= 0x2_0000, "{len:#x}");
+        assert!(battery.write_bytes(0x80_0000, &[1, 2]).is_err());
+        assert!(
+            battery.write_bytes(0x7F_FFFE, &[1, 2, 3, 4]).is_err(),
+            "unaligned"
+        );
+        assert!(battery.read(0x2_0000, 1).is_err());
+    }
     for bad in [
         vec![],
         // One off, both ways, in length and place.

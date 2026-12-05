@@ -912,6 +912,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                         Some(
                             archivefs_core::ArchiveKind::ArcadeSetDirectory
                                 | archivefs_core::ArchiveKind::ScummVmDirectory
+                                | archivefs_core::ArchiveKind::GameDirectory
                         )
                     ) && game.archive.absolute_path.is_dir());
                 let status = if !is_present {

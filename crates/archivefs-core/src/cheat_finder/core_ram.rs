@@ -108,7 +108,9 @@ pub struct Binding {
     /// `base` for `proved_len`, as the allowlist R4 takes it.
     pub writable: [Span; 1],
     pub layout: Layout,
-    /// The exact registration set measured (writes need exactly this).
+    /// The registration set measured. Writes need its first row (SYSTEM
+    /// RAM at 0 with `system_len`); rows after it may only be save RAM, of
+    /// any size (a game's save chip), and are never written.
     pub rows: &'static [Row],
     /// SHA-256 of the emulator and core the calibration ran on (writes).
     pub exe_sha256: &'static str,
@@ -466,7 +468,10 @@ impl RamMap {
         self.lines
     }
 
-    /// The registration set is exactly the measured one (writes need it).
+    /// The registration set is exactly the measured one. Writes do not need
+    /// it: [`Self::verify`] already holds every map to the measured work
+    /// memory first and only save RAM after it, which cannot move the work
+    /// memory, and writes stay inside its proved span.
     pub fn exact(&self) -> bool {
         self.exact
     }
@@ -491,8 +496,8 @@ impl RamMap {
         }
     }
 
-    /// One byte written at a machine address, inside the proved span, on
-    /// exactly the measured memory.
+    /// One byte written at a machine address, inside the proved span of the
+    /// measured work memory.
     pub fn write(&self, address: u32, value: u8) -> Result<RamWrite, Refusal> {
         self.write_bytes(address, &[value])
     }
@@ -512,11 +517,6 @@ impl RamMap {
                 "a {}-bit value must start at a multiple of {n}",
                 n * 8
             )));
-        }
-        if !self.exact {
-            return Err(Refusal(
-                "this game's memory is not exactly the measured one, so nothing is written".into(),
-            ));
         }
         if !self.binding.proved_span().contains(&Span::of(address, n)) {
             return Err(Refusal(

@@ -571,13 +571,25 @@ impl fmt::Display for ManagedDatSourceId {
     }
 }
 
-/// Managed update policy deliberately has no automatic mode yet.
+/// Whether a managed source is used and how it is kept up to date.
+/// `Manual` and `Automatic` sources are both used; an `Automatic` one is
+/// also checked by itself (see [`run_due_automatic_updates`]), through the
+/// same verified download as the person's own Update.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagedDatUpdatePolicy {
     #[default]
     Disabled,
     Manual,
+    Automatic,
+}
+
+impl ManagedDatUpdatePolicy {
+    /// Whether EmuWiz can fetch updates for `provider` itself. FBNeo is only
+    /// ever imported from a local file, so it is never automatic.
+    pub fn automatic_possible(provider: ManagedDatProvider) -> bool {
+        provider != ManagedDatProvider::Fbneo
+    }
 }
 
 /// How a descriptor's bytes are actually fetched. Private: a caller can
@@ -3307,6 +3319,75 @@ fn is_git_commit_sha(value: &str) -> bool {
     (40..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// How long an automatic source rests after a check before it is checked
+/// again.
+pub const AUTOMATIC_UPDATE_INTERVAL_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// Whether `descriptor` is due an automatic check at `now`: it is set to
+/// update automatically, EmuWiz can fetch it, and it was never installed or
+/// last checked or retrieved at least [`AUTOMATIC_UPDATE_INTERVAL_SECONDS`]
+/// ago.
+pub fn automatic_update_due(
+    descriptor: &ManagedDatSourceDescriptor,
+    state: Option<&ManagedDatState>,
+    now_unix_seconds: u64,
+) -> bool {
+    if descriptor.update_policy() != ManagedDatUpdatePolicy::Automatic
+        || !ManagedDatUpdatePolicy::automatic_possible(descriptor.source_id().provider)
+    {
+        return false;
+    }
+    let Some(state) = state else {
+        return true;
+    };
+    let last = state
+        .last_checked_at_unix_seconds
+        .max(state.retrieved_at_unix_seconds)
+        .unwrap_or(0);
+    now_unix_seconds.saturating_sub(last) >= AUTOMATIC_UPDATE_INTERVAL_SECONDS
+}
+
+/// Checks every due automatic source and updates the ones with a newer
+/// revision (or not installed yet), each through [`check_managed_dat_update`]
+/// and [`update_managed_dat`]: the same verified, content-addressed download
+/// that keeps the previous snapshot for rollback. Sources that are not due,
+/// manual, disabled or local-import only are left alone (their state is not
+/// even read). Each source has its own result: one that fails (an unreadable
+/// state file, say) never discards what the others already installed.
+pub fn run_due_automatic_updates(
+    sources: &crate::dat::managed_sources::ManagedDatSources,
+    options: &ManagedDatUpdateOptions,
+    transport: &dyn ManagedDatTransport,
+) -> Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome>)>> {
+    let mut outcomes = Vec::new();
+    for descriptor in sources.descriptors()? {
+        if descriptor.update_policy() != ManagedDatUpdatePolicy::Automatic
+            || !ManagedDatUpdatePolicy::automatic_possible(descriptor.source_id().provider)
+        {
+            continue;
+        }
+        let outcome = (|| {
+            let state = load_optional_managed_dat_state(&options.managed_root, &descriptor)?;
+            if !automatic_update_due(&descriptor, state.as_ref(), options.now_unix_seconds) {
+                return Ok(None);
+            }
+            Ok(Some(match state {
+                None => update_managed_dat(&descriptor, options, transport)?,
+                Some(_) => match check_managed_dat_update(&descriptor, options, transport)? {
+                    ManagedDatUpdateOutcome::UpdateAvailable { .. } => {
+                        update_managed_dat(&descriptor, options, transport)?
+                    }
+                    other => other,
+                },
+            }))
+        })();
+        if let Some(outcome) = outcome.transpose() {
+            outcomes.push((descriptor.source_id().clone(), outcome));
+        }
+    }
+    Ok(outcomes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5532,5 +5613,138 @@ kind = "file"
 
         assert!(list_managed_dat_orphaned_objects(&root, &descriptor()).is_err());
         assert!(external.exists(), "inspection must not touch external data");
+    }
+
+    // -----------------------------------------------------------------
+    // Automatic updates
+    // -----------------------------------------------------------------
+
+    fn sources_with(
+        policy: ManagedDatUpdatePolicy,
+        system: RedumpBiosSystem,
+    ) -> crate::dat::managed_sources::ManagedDatSources {
+        let mut sources = crate::dat::managed_sources::ManagedDatSources::new();
+        sources.add_redump_bios(system, policy).unwrap();
+        sources
+    }
+
+    /// An automatic source that was never installed is downloaded through
+    /// the ordinary verified update; a manual or disabled one is never
+    /// touched, and nothing is fetched again until it is due.
+    #[test]
+    fn automatic_sources_update_when_due_and_manual_ones_never_do() {
+        let system = RedumpBiosSystem::PlayStation;
+        let body = redump_bios_dat(system, "BIOS", &redump_bios_bytes("a"));
+        for policy in [
+            ManagedDatUpdatePolicy::Manual,
+            ManagedDatUpdatePolicy::Disabled,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let transport = FakeTransport::new(Vec::new());
+            let outcomes = run_due_automatic_updates(
+                &sources_with(policy, system),
+                &update_options(root.path().to_path_buf()),
+                &transport,
+            )
+            .unwrap();
+            assert!(outcomes.is_empty(), "{policy:?}");
+            assert!(transport.calls.borrow().is_empty(), "{policy:?}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let sources = sources_with(ManagedDatUpdatePolicy::Automatic, system);
+        let transport = redump_bios_transport(system, FakeReply::ok(body));
+        let options = update_options(root.path().to_path_buf());
+        let outcomes = run_due_automatic_updates(&sources, &options, &transport).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].1, Ok(ManagedDatUpdateOutcome::Updated { .. })),
+            "{outcomes:?}"
+        );
+        let descriptor = redump_descriptor(system);
+        let state = load_managed_dat_state(root.path(), &descriptor).unwrap();
+
+        // Just installed: not due, so nothing is fetched.
+        let idle = FakeTransport::new(Vec::new());
+        assert!(
+            run_due_automatic_updates(&sources, &options, &idle)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(idle.calls.borrow().is_empty());
+        let auto = descriptor.with_update_policy(ManagedDatUpdatePolicy::Automatic);
+        let installed = state
+            .retrieved_at_unix_seconds
+            .or(state.last_checked_at_unix_seconds);
+        let at = installed.unwrap_or(options.now_unix_seconds);
+        assert!(!automatic_update_due(&auto, Some(&state), at + 60));
+        assert!(automatic_update_due(
+            &auto,
+            Some(&state),
+            at + AUTOMATIC_UPDATE_INTERVAL_SECONDS
+        ));
+    }
+
+    /// A source whose state file is broken gets its own error; the source
+    /// installed in the same run keeps its outcome, and a manual source's
+    /// broken state is never even read.
+    #[test]
+    fn one_broken_source_never_discards_another_sources_update() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = crate::dat::managed_sources::ManagedDatSources::new();
+        let good = RedumpBiosSystem::PlayStation;
+        sources
+            .add_redump_bios(good, ManagedDatUpdatePolicy::Automatic)
+            .unwrap();
+        sources
+            .add_redump_bios(RedumpBiosSystem::Xbox, ManagedDatUpdatePolicy::Automatic)
+            .unwrap();
+        sources
+            .add_redump_bios(
+                RedumpBiosSystem::PlayStation2,
+                ManagedDatUpdatePolicy::Manual,
+            )
+            .unwrap();
+        for broken in [RedumpBiosSystem::Xbox, RedumpBiosSystem::PlayStation2] {
+            let path =
+                managed_dat_state_path(root.path(), redump_descriptor(broken).source_id()).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"{ not json").unwrap();
+        }
+        let body = redump_bios_dat(good, "BIOS", &redump_bios_bytes("a"));
+        let transport = redump_bios_transport(good, FakeReply::ok(body));
+        let outcomes = run_due_automatic_updates(
+            &sources,
+            &update_options(root.path().to_path_buf()),
+            &transport,
+        )
+        .unwrap();
+
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        let of = |system| {
+            let id = redump_descriptor(system).source_id().clone();
+            outcomes
+                .iter()
+                .find(|(source, _)| *source == id)
+                .map(|(_, r)| r)
+        };
+        assert!(matches!(
+            of(good),
+            Some(Ok(ManagedDatUpdateOutcome::Updated { .. }))
+        ));
+        assert!(matches!(of(RedumpBiosSystem::Xbox), Some(Err(_))));
+        assert!(of(RedumpBiosSystem::PlayStation2).is_none());
+    }
+
+    /// FBNeo is imported from a local file: it is never automatic.
+    #[test]
+    fn local_import_sources_are_never_due() {
+        let fbneo = ManagedDatSourceDescriptor::fbneo()
+            .unwrap()
+            .with_update_policy(ManagedDatUpdatePolicy::Automatic);
+        assert!(!automatic_update_due(&fbneo, None, u64::MAX));
+        assert!(!ManagedDatUpdatePolicy::automatic_possible(
+            ManagedDatProvider::Fbneo
+        ));
     }
 }

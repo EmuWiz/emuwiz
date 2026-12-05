@@ -4,9 +4,10 @@
 
 use super::{App, library::Game};
 use crate::ui::theme;
+use archivefs_core::emulator_environment::retroarch::ProfileRef;
 use archivefs_core::launch::computer_play::{
-    CHANGING_DISKS, Choice, Controls, FileState, GameOptions, PORTS, Play, applies, has_80_columns,
-    has_joystick_ports, saves_kept_with_copy,
+    CHANGING_DISKS, Choice, Controls, FileState, GameOptions, PORTS, Play, applies,
+    game_options_before_play, has_80_columns, has_joystick_ports, saves_kept_with_copy,
 };
 use archivefs_core::save_snapshots::kept_copies::{self, Folders};
 use eframe::egui;
@@ -21,11 +22,30 @@ pub(super) struct State {
     launches: u64,
     doing: Option<(PathBuf, Receiver<Result<Play, String>>)>,
     play: Option<Result<Play, String>>,
+    /// The RetroArch settings and core Play would use, when it was read.
+    core: Option<(ProfileRef, String)>,
+    /// When it was last read while a launch was being prepared.
+    read_in_launch: Option<std::time::Instant>,
+    /// To be read again, keeping what is shown until then.
+    again_quietly: bool,
 }
+
+/// How often what the game is played with is read again while a launch is
+/// being prepared, so the game's own options show once they are found.
+const WHILE_LAUNCHING: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Reads what the game is played with, after keeping `choice` if there is one.
 /// On a thread: the disk may be on a drive that is slow to answer.
-fn start(state: &mut State, context: &egui::Context, game: &Path, choice: Option<Choice>) {
+/// Before the game is first played, its own RetroArch options are looked
+/// for with the settings and core Play would use (`core`), where the launch
+/// planner has settled them.
+fn start(
+    state: &mut State,
+    context: &egui::Context,
+    game: &Path,
+    choice: Option<Choice>,
+    core: Option<(ProfileRef, String)>,
+) {
     let (sender, receiver) = channel();
     let (path, context) = (game.to_path_buf(), context.clone());
     let started = std::thread::Builder::new()
@@ -35,7 +55,13 @@ fn start(state: &mut State, context: &egui::Context, game: &Path, choice: Option
                 if let Some(choice) = choice {
                     kept_copies::choose_play(&folders, &path, choice)?;
                 }
-                kept_copies::play_of(&folders, &path)
+                let mut play = kept_copies::play_of(&folders, &path)?;
+                if play.game_options.is_none()
+                    && let Some((profile, core)) = &core
+                {
+                    play.game_options = game_options_before_play(&path, profile, core);
+                }
+                Ok(play)
             });
             drop(sender.send(play));
             context.request_repaint();
@@ -54,17 +80,49 @@ fn read_again_after_launches(state: &mut State, launches: u64) {
     }
 }
 
+/// Read again when the settings or core Play would use change, and every
+/// [`WHILE_LAUNCHING`] while a launch is prepared and none have been found:
+/// the warning then shows during it, not only at the next visit.
+fn read_again_while_launching(
+    state: &mut State,
+    core: &Option<(ProfileRef, String)>,
+    launching: bool,
+    now: std::time::Instant,
+) {
+    if state.core != *core {
+        state.core.clone_from(core);
+        state.shown = None;
+    }
+    let found = matches!(&state.play, Some(Ok(play)) if play.game_options.is_some());
+    if !launching || found {
+        state.read_in_launch = None;
+        return;
+    }
+    match state.read_in_launch {
+        Some(when) if now.duration_since(when) < WHILE_LAUNCHING => {}
+        _ => {
+            state.read_in_launch = Some(now);
+            state.again_quietly = true;
+        }
+    }
+}
+
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     let path = game.archive.absolute_path.clone();
     if cfg!(test) || !applies(&game.platform, &path) {
         return;
     }
-    let launches = app
-        .native_workflows
-        .as_ref()
-        .map_or(0, |workflows| workflows.launches_finished());
+    let workflows = app.native_workflows.as_ref();
+    let launches = workflows.map_or(0, |workflows| workflows.launches_finished());
+    let launching = workflows.is_some_and(|workflows| workflows.launch_active());
+    let core =
+        workflows.and_then(|workflows| workflows.selected_retroarch_core(game.archive.id, &path));
     let state = &mut *app.saves_states.play;
     read_again_after_launches(state, launches);
+    read_again_while_launching(state, &core, launching, std::time::Instant::now());
+    if launching {
+        ui.ctx().request_repaint_after(WHILE_LAUNCHING);
+    }
     if let Some((of, receiver)) = &state.doing {
         let done = match receiver.try_recv() {
             Ok(play) => Some(play),
@@ -76,10 +134,14 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
             state.doing = None;
         }
     }
-    if state.shown.as_ref() != Some(&path) && state.doing.is_none() {
-        state.shown = Some(path.clone());
-        state.play = None;
-        start(state, ui.ctx(), &path, None);
+    let other = state.shown.as_ref() != Some(&path);
+    if (other || state.again_quietly) && state.doing.is_none() {
+        state.again_quietly = false;
+        if other {
+            state.shown = Some(path.clone());
+            state.play = None;
+        }
+        start(state, ui.ctx(), &path, None, core.clone());
     }
     if state.shown.as_ref() != Some(&path) {
         return;
@@ -112,7 +174,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
         state.shown = None;
     }
     if let Some(choice) = chosen {
-        start(state, ui.ctx(), &path, Some(choice));
+        start(state, ui.ctx(), &path, Some(choice), core);
     }
 }
 
@@ -360,5 +422,66 @@ mod tests {
             ..Play::default()
         };
         assert!(texts(&port_1, "Commodore 64").contains("plugged into port 1 for this game"));
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileScope};
+    use std::time::{Duration, Instant};
+
+    fn found(state: &mut State, options: bool) {
+        state.play = Some(Ok(Play {
+            game_options: options.then(|| GameOptions {
+                path: "/config/VICE x64sc/Game.opt".into(),
+                columns_80: None,
+                port: Some(1),
+            }),
+            ..Play::default()
+        }));
+    }
+
+    /// Owner decision 2026-12-03 (B17): what the game is played with is read
+    /// with the core Play would use, again when that changes, and every few
+    /// seconds while a launch is prepared until its own options are found,
+    /// without clearing what is shown.
+    #[test]
+    fn the_games_own_options_are_looked_for_again_while_a_launch_is_prepared() {
+        let mut state = State::default();
+        let game = PathBuf::from("/games/Game.d64");
+        state.shown = Some(game.clone());
+        found(&mut state, false);
+        let core = Some((
+            ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            "vice_x64sc".to_string(),
+        ));
+        let now = Instant::now();
+        // The planner settles on a core: read again with it.
+        read_again_while_launching(&mut state, &core, false, now);
+        assert_eq!(state.shown, None);
+        assert_eq!(state.core, core);
+        state.shown = Some(game.clone());
+        read_again_while_launching(&mut state, &core, false, now);
+        assert!(!state.again_quietly, "nothing changed, no launch");
+        // Launching: read again at once, then every few seconds, quietly.
+        read_again_while_launching(&mut state, &core, true, now);
+        assert!(state.again_quietly);
+        assert_eq!(state.shown.as_ref(), Some(&game), "what is shown stays");
+        assert!(state.play.is_some());
+        state.again_quietly = false;
+        read_again_while_launching(&mut state, &core, true, now + Duration::from_secs(1));
+        assert!(!state.again_quietly);
+        read_again_while_launching(&mut state, &core, true, now + WHILE_LAUNCHING);
+        assert!(state.again_quietly);
+        // Found: no more reading.
+        state.again_quietly = false;
+        found(&mut state, true);
+        read_again_while_launching(&mut state, &core, true, now + WHILE_LAUNCHING * 3);
+        assert!(!state.again_quietly);
+        assert_eq!(state.read_in_launch, None);
     }
 }
