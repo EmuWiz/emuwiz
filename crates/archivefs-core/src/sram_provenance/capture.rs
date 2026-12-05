@@ -241,15 +241,9 @@ impl Prepared {
             true,
         )?;
         let launch_config = launch_settings(&command.arguments, &scope, cheats)?;
-        // A game reached through a library link is identified through the
-        // library's own link roots (AUTODAT's scan_links), which this build
-        // does not have yet: until then it is not tracked, and says so.
-        if fs::symlink_metadata(&command.selection.content_path)
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err("Games reached through a library link are not tracked yet".into());
-        }
-        let report = crate::game_identity::inspect_catalogued_game_identity(
+        // A row reached through a library link is read through the library's
+        // own link gate; every other row keeps the strict rule.
+        let report = crate::game_identity::inspect_library_game_identity(
             &command.selection.content_path,
             Some(&command.selection.platform_id),
         );

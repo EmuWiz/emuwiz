@@ -393,19 +393,22 @@ fn check_components(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-// Walk each component through a retained directory descriptor. A parent path
-// replaced by a link cannot redirect a hash to a different tree.
-fn open_object(path: &Path) -> Result<File, String> {
-    open_object_with(path, false)
-}
-/// The game file, which may itself be a link (owner 2026-12-04: save tracking
-/// through valid links). Every folder on the way is still walked without
-/// following links; only the file's own name may be a link, and it is
-/// followed to read the bytes, which is all tracking is bound to (the game's
-/// content SHA-256). The recorded path stays the link's own path, never its
-/// target: a library row for a link names the link.
+/// The game file, which may be reached through a library link (owner
+/// 2026-12-04: save tracking through valid links): the file is a link, or a
+/// folder above it is a followed folder link. Such a file is opened through
+/// the library-link gate, exactly as the scanner and Play open it (no
+/// unchecked remote mount is entered, and the refused places stay refused);
+/// any other file keeps the strict walk that follows no link. Only reading
+/// goes through a link: tracking is bound to the game's bytes (SHA-256), and
+/// the recorded path stays the row's own path, never the link's target.
 fn game_object(path: &Path) -> Result<(Object, File), String> {
-    object_file(path, open_object_with(path, true)?)
+    if !crate::scan_links::runs_through_link(path) {
+        return object(path);
+    }
+    let target =
+        crate::scan_links::game_file_target(path, &crate::scan_links::library_link_roots(path))
+            .map_err(|refusal| format!("Linked game file cannot be used: {}", refusal.detail()))?;
+    object_file(path, target.file.into_file())
 }
 /// [`current`] for the game file (see [`game_object`]).
 fn current_game(object_expected: &Object) -> Result<(), String> {
@@ -418,7 +421,9 @@ fn current_game(object_expected: &Object) -> Result<(), String> {
     }
     Ok(())
 }
-fn open_object_with(path: &Path, follow_last: bool) -> Result<File, String> {
+// Walk each component through a retained directory descriptor. A parent path
+// replaced by a link cannot redirect a hash to a different tree.
+fn open_object(path: &Path) -> Result<File, String> {
     use std::os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
@@ -441,12 +446,8 @@ fn open_object_with(path: &Path, follow_last: bool) -> Result<File, String> {
         let flags = libc::O_RDONLY
             | libc::O_CLOEXEC
             | libc::O_NONBLOCK
-            | if last { 0 } else { libc::O_DIRECTORY }
-            | if last && follow_last {
-                0
-            } else {
-                libc::O_NOFOLLOW
-            };
+            | libc::O_NOFOLLOW
+            | if last { 0 } else { libc::O_DIRECTORY };
         let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().to_string());

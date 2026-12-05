@@ -344,7 +344,19 @@ fn check_disc_on(
         CardPlatform::PlayStation => ("PSX", IdentityKind::Ps1Serial),
         CardPlatform::PlayStation2 => ("PS2", IdentityKind::Ps2Serial),
     };
-    let report = inspect_game_identity(path, Some(hint));
+    // A library game reached through a link (the file, or a followed folder
+    // above it) is read through the library-link gate, as the scanner read
+    // it; `place` above already names the storage the link leads to. `path`
+    // is always a library row here, never a path somebody typed.
+    let report = if crate::scan_links::runs_through_link(path) {
+        crate::game_identity::inspect_game_identity_in_roots(
+            path,
+            Some(hint),
+            &crate::scan_links::library_link_roots(path),
+        )
+    } else {
+        inspect_game_identity(path, Some(hint))
+    };
     let code = report
         .evidence
         .iter()
@@ -623,5 +635,72 @@ pub(super) mod tests {
         assert!(check(Storage::Local).unwrap_err().contains("disc code"));
         fs::remove_file(&path).unwrap();
         assert!(check(Storage::Local).unwrap_err().contains("look again"));
+    }
+
+    /// A minimal PS1 disc image whose SYSTEM.CNF boots `SLUS_123.45`.
+    fn ps1_iso() -> Vec<u8> {
+        const SECTOR: usize = 2_048;
+        fn record(name: &[u8], extent: u32, size: u32, directory: bool) -> Vec<u8> {
+            let length = 33 + name.len() + usize::from(name.len().is_multiple_of(2));
+            let mut record = vec![0_u8; length];
+            record[0] = length as u8;
+            record[2..6].copy_from_slice(&extent.to_le_bytes());
+            record[6..10].copy_from_slice(&extent.to_be_bytes());
+            record[10..14].copy_from_slice(&size.to_le_bytes());
+            record[14..18].copy_from_slice(&size.to_be_bytes());
+            record[25] = if directory { 2 } else { 0 };
+            record[28..30].copy_from_slice(&1_u16.to_le_bytes());
+            record[30..32].copy_from_slice(&1_u16.to_be_bytes());
+            record[32] = name.len() as u8;
+            record[33..33 + name.len()].copy_from_slice(name);
+            record
+        }
+        let mut iso = vec![0_u8; 24 * SECTOR];
+        for (sector, kind) in [(16, 1_u8), (17, 255)] {
+            iso[sector * SECTOR] = kind;
+            iso[sector * SECTOR + 1..sector * SECTOR + 6].copy_from_slice(b"CD001");
+            iso[sector * SECTOR + 6] = 1;
+        }
+        let root = record(&[0], 20, SECTOR as u32, true);
+        iso[16 * SECTOR + 156..16 * SECTOR + 156 + root.len()].copy_from_slice(&root);
+        let cnf = b"BOOT = cdrom:\\SLUS_123.45;1\r\nTCB = 4\r\n";
+        let cnf_record = record(b"SYSTEM.CNF;1", 21, cnf.len() as u32, false);
+        iso[20 * SECTOR..20 * SECTOR + cnf_record.len()].copy_from_slice(&cnf_record);
+        iso[21 * SECTOR..21 * SECTOR + cnf.len()].copy_from_slice(cnf);
+        let program = record(b"SLUS_123.45;1", 22, 12, false);
+        let at = 20 * SECTOR + cnf_record.len();
+        iso[at..at + program.len()].copy_from_slice(&program);
+        iso[22 * SECTOR..22 * SECTOR + 12].copy_from_slice(b"PS-X EXE\0\0\0\0");
+        iso
+    }
+
+    #[test]
+    fn a_linked_library_game_is_checked_and_its_storage_is_where_the_link_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (elsewhere, library) = (root.join("elsewhere"), root.join("library"));
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        fs::write(elsewhere.join("game.iso"), ps1_iso()).unwrap();
+        let link = library.join("game.iso");
+        std::os::unix::fs::symlink(elsewhere.join("game.iso"), &link).unwrap();
+
+        // On local storage: the disc code is read through the link, and the
+        // check is recorded under the library's own path.
+        let local = || Mounts::parse(b"1 1 0:1 / / rw - ext4 /dev/a rw\n");
+        let check = check_disc_on(CardPlatform::PlayStation, &link, Storage::Local, local).unwrap();
+        assert_eq!(plain_code(&check.code), plain_code("SLUS-12345"));
+        assert_eq!(check.path, link);
+
+        // The link is on local disk, but leads to remote storage: it is never
+        // called local, and is not read when it was shown as local.
+        let table = format!(
+            "1 1 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {} rw - nfs server:/x rw\n",
+            elsewhere.display()
+        );
+        let remote = || Mounts::parse(table.as_bytes());
+        assert_eq!(remote().place(&link).storage, Storage::Remote);
+        let refused = check_disc_on(CardPlatform::PlayStation, &link, Storage::Local, remote);
+        assert!(refused.unwrap_err().contains("look again"));
     }
 }

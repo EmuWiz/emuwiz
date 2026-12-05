@@ -2009,7 +2009,7 @@ fn a_zipped_games_record_is_current_only_while_the_zip_is_unchanged() {
 /// kind of evidence, still refuse links; a link that now leads elsewhere,
 /// nowhere, or round in a circle is a changed or missing game.
 #[test]
-fn a_game_reached_through_a_file_link_is_proved_by_its_bytes_under_the_link_path() {
+fn a_game_reached_through_a_library_link_is_proved_by_its_bytes_under_the_row_path() {
     use std::os::unix::fs::symlink;
     let t = tempfile::tempdir().unwrap();
     let elsewhere = t.path().join("elsewhere");
@@ -2031,10 +2031,26 @@ fn a_game_reached_through_a_file_link_is_proved_by_its_bytes_under_the_link_path
     assert_eq!(game_object(&hop).unwrap().0.sha256, game.sha256);
     // Cores, settings and saves are never followed through a link.
     assert!(object(&link).is_err());
-    // Nor is a folder on the way to the game.
+    // A followed folder link above the game: the same bytes, recorded under
+    // the row's own path, for a real file in it and for a link in it.
     let linked_folder = t.path().join("linked");
-    symlink(&source, &linked_folder).unwrap();
-    assert!(game_object(&linked_folder.join("Game.gb")).is_err());
+    symlink(&elsewhere, &linked_folder).unwrap();
+    let through_folder = linked_folder.join("Game.gb");
+    let (in_folder, _) = game_object(&through_folder).unwrap();
+    assert_eq!(in_folder.path, through_folder);
+    assert_eq!(in_folder.sha256, game.sha256);
+    current_game(&in_folder).unwrap();
+    let linked_source = t.path().join("linked-source");
+    symlink(&source, &linked_source).unwrap();
+    assert_eq!(
+        game_object(&linked_source.join("Game.gb"))
+            .unwrap()
+            .0
+            .sha256,
+        game.sha256
+    );
+    // Settings, cores and saves below a linked folder stay refused.
+    assert!(object(&through_folder).is_err());
 
     // The link now leads to other bytes: the game changed.
     let other = elsewhere.join("Other.gb");
