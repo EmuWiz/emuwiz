@@ -692,7 +692,7 @@ pub fn runs_through_link(path: &Path) -> bool {
         .any(is_link)
 }
 
-fn parent_runs_through_link(path: &Path) -> bool {
+pub(crate) fn parent_runs_through_link(path: &Path) -> bool {
     path.parent().is_some_and(runs_through_link)
 }
 
@@ -779,6 +779,34 @@ pub fn linked_folder_member(
         ));
     }
     Ok(target)
+}
+
+/// The one question every online lookup asks before it sends anything about
+/// a library row (a fingerprint, a serial, a title, a file name or a size):
+/// is the game's REAL file or folder inside one of the configured game
+/// folders? Decided on the resolved target, every link followed (a link
+/// reached through another link, or through a linked folder, included). A
+/// row that is not reached through any link is inside by definition of being
+/// a row of that source. Anything that cannot be resolved is not allowed.
+pub fn may_go_online(row_path: &Path, configured_sources: &[PathBuf]) -> bool {
+    if !row_path.is_absolute() {
+        return false;
+    }
+    let inside = |real: &Path| {
+        configured_sources.iter().any(|source| {
+            // A source folder may itself be configured through a link.
+            let source = LinkResolver::live(None)
+                .resolve_path(source)
+                .unwrap_or_else(|| source.clone());
+            real.starts_with(&source)
+        })
+    };
+    if !runs_through_link(row_path) {
+        return inside(row_path);
+    }
+    LinkResolver::live(None)
+        .resolve_path(row_path)
+        .is_some_and(|real| !runs_through_link(&real) && inside(&real))
 }
 
 /// Whether `path` itself is a symbolic link (not followed).
