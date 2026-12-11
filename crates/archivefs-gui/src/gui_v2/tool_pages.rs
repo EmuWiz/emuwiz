@@ -327,29 +327,34 @@ impl App {
     /// "Working on: <game>" with a way back to the game and a way to drop it.
     /// Draws nothing when no game has been opened or it left the library.
     pub(super) fn game_context_strip(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.active_game else { return };
+        if let Some(id) = self.working_on_strip(ui, "Open this game") {
+            self.go(Route::Game(id));
+        }
+    }
+
+    /// The strip with the page's own main action; the game when it is pressed.
+    pub(super) fn working_on_strip(&mut self, ui: &mut egui::Ui, action: &str) -> Option<i64> {
+        let id = self.active_game?;
         let Some(title) = self.library.game(id).map(|game| game.title.clone()) else {
             self.active_game = None;
-            return;
+            return None;
         };
-        let mut open = false;
+        let mut pressed = false;
         let mut forget = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Working on:").weak());
             ui.label(egui::RichText::new(title).strong());
-            open = ui.button("Open this game").clicked();
+            pressed = ui.button(action).clicked();
             forget = ui
                 .button("Not this game")
                 .on_hover_text("Stop carrying this game between pages.")
                 .clicked();
         });
         ui.add_space(6.0);
-        if open {
-            self.go(Route::Game(id));
-        }
         if forget {
             self.active_game = None;
         }
+        pressed.then_some(id)
     }
 }
 

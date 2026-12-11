@@ -288,6 +288,14 @@ pub(super) const RESTORE_FROM_GAME: &str = "To restore this save, open its game'
 /// The page scrolls as one, so a save's restore points and actions sit
 /// beside it in the page's full height (owner 2026-12-06: no cramped list).
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
+    if game_id.is_none()
+        && let Some(game) = app.working_on_strip(ui, "Show only this game's saves")
+    {
+        app.go(Route::Task {
+            section: Section::SavesStates,
+            game,
+        });
+    }
     egui::ScrollArea::vertical()
         .id_salt(("v2_saves_states_page", game_id))
         .auto_shrink([false, false])
