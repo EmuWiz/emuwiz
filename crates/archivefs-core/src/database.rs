@@ -1540,7 +1540,7 @@ impl Database {
             disks_required: Vec::new(),
             disks_identity_matched: Vec::new(),
             disks_parent_required: Vec::new(),
-            dependencies: crate::dat::set::SetDependencyReport {
+            dependencies: crate::dat::dependency::SetDependencyReport {
                 state: dependency,
                 requirements: Vec::new(),
             },
