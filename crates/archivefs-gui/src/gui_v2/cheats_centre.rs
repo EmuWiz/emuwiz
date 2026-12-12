@@ -400,7 +400,22 @@ impl App {
 
     /// The picked game with its cover.
     fn cheats_picked(&mut self, ui: &mut egui::Ui, game: &Game) {
-        let mut go = None;
+        match self.selected_game_header(ui, game, &["Choose another game", "Game details"]) {
+            Some(0) => self.cheats_centre.game = None,
+            Some(_) => self.go(Route::Game(game.archive.id)),
+            None => {}
+        }
+    }
+
+    /// The game a page is about: its cover, its name, its system, and the
+    /// page's own buttons. Returns the button pressed.
+    pub(super) fn selected_game_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        game: &Game,
+        buttons: &[&str],
+    ) -> Option<usize> {
+        let mut pressed = None;
         neon::panel(ui, Some(blue::CYAN), |ui| {
             ui.horizontal(|ui| {
                 self.picture_tile(ui, game, Kind::Cover, PICKED_COVER);
@@ -420,19 +435,16 @@ impl App {
                     );
                     ui.add_space(kit::GAP);
                     ui.horizontal_wrapped(|ui| {
-                        if neon::outline_button(ui, None, "Choose another game").clicked() {
-                            self.cheats_centre.game = None;
-                        }
-                        if neon::outline_button(ui, None, "Game details").clicked() {
-                            go = Some(Route::Game(game.archive.id));
+                        for (index, label) in buttons.iter().enumerate() {
+                            if neon::outline_button(ui, None, label).clicked() {
+                                pressed = Some(index);
+                            }
                         }
                     });
                 });
             });
         });
-        if let Some(route) = go {
-            self.go(route);
-        }
+        pressed
     }
 
     /// Games with saved cheats, the last saved first.

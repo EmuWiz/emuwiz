@@ -464,11 +464,20 @@ fn emulator(sources: Sources<'_>) -> Fact {
     if summary.freshness == ReadinessFreshness::Stale {
         return plain("Emulator", "Needs a recheck".into(), None);
     }
-    if let Some(emulator) = &summary.emulator {
+    // With nothing installed the launch check names a placeholder, "none".
+    if let Some(emulator) = summary
+        .emulator
+        .as_ref()
+        .filter(|emulator| !emulator.name.eq_ignore_ascii_case("none"))
+    {
         return plain(
             "Emulator",
             emulator.name.clone(),
-            Some(format!("{} · chosen by the launch check", emulator.profile)),
+            Some(if emulator.profile.trim().is_empty() {
+                "Chosen by the launch check".into()
+            } else {
+                format!("{} · chosen by the launch check", emulator.profile)
+            }),
         );
     }
     if summary.status == ReadinessPresentationState::Checking {

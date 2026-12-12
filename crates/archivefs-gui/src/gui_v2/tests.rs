@@ -856,7 +856,7 @@ fn gui_v2_guidance_precedes_large_problem_body_and_stays_visible_when_scrolling(
         app.problem_summary = Some(Arc::new(summary));
         frame(&context, &mut app, [1280.0, height]);
         let output = frame(&context, &mut app, [1280.0, height]);
-        let guidance = text_bounds(&output, "Mr Wiz · Explain");
+        let guidance = text_bounds(&output, "Mr Wizzy · Explain");
         assert_eq!(guidance.len(), 1);
         let controls = text_bounds(&output, "Inbox view")[0];
         let header = text_bounds(&output, "Problems & Repair")
@@ -885,12 +885,12 @@ fn gui_v2_guidance_precedes_large_problem_body_and_stays_visible_when_scrolling(
             },
             |context| app.show(context),
         );
-        assert_eq!(text_bounds(&scrolled, "Mr Wiz · Explain"), guidance);
+        assert_eq!(text_bounds(&scrolled, "Mr Wizzy · Explain"), guidance);
         app.beginner_hints_enabled = false;
         assert!(
             text_bounds(
                 &frame(&context, &mut app, [1280.0, height]),
-                "Mr Wiz · Explain"
+                "Mr Wizzy · Explain"
             )
             .is_empty()
         );
@@ -1155,6 +1155,8 @@ fn gui_v2_sidebar_shows_the_distinct_labels() {
     }
 }
 
+/// "Mr Wizzy" is the approved character (owner, 2026-12-10). The retired
+/// product wording is "Wizzy" on its own in words a person reads.
 #[test]
 fn gui_v2_sources_do_not_use_the_retired_wizzy_name() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui_v2");
@@ -1172,11 +1174,17 @@ fn gui_v2_sources_do_not_use_the_retired_wizzy_name() {
                 if path.ends_with("guidance/tests.rs") {
                     continue;
                 }
-                assert!(
-                    !source.to_lowercase().contains("wizzy"),
-                    "{}",
-                    path.display()
-                );
+                for (number, line) in source.lines().enumerate() {
+                    if line.trim_start().starts_with("//") {
+                        continue;
+                    }
+                    let retired = line
+                        .split('"')
+                        .skip(1)
+                        .step_by(2)
+                        .any(|words| words.replace("Mr Wizzy", "").contains("Wizzy"));
+                    assert!(!retired, "{}:{}: {line}", path.display(), number + 1);
+                }
             }
         }
     }
@@ -1879,9 +1887,10 @@ fn gui_v2_organisation_landing_remains_usable_at_supported_viewports() {
         frame(&context, &mut app, size);
         let output = frame(&context, &mut app, size);
         let strings = text(&output);
+        // The page carries its sidebar name.
         assert!(
-            strings.iter().any(|value| value == "Organisation"),
-            "{size:?}"
+            strings.iter().any(|value| value == "Import & Export"),
+            "{size:?}: {strings:?}"
         );
         assert!(
             organisation_label_is_visible(&output, "Preview Playing Library"),
@@ -4419,6 +4428,8 @@ fn gui_v2_readability_has_large_text_and_targets() {
 
 #[test]
 fn gui_v2_all_major_pages_have_purpose_location_back_and_handle_at_small_and_desktop_sizes() {
+    // Every page is looked at before the test fails, so one run names them all.
+    let mut missing = Vec::new();
     for size in [[1280.0, 820.0], [1024.0, 600.0], [640.0, 480.0]] {
         for section in routes::SECTIONS {
             let context = egui::Context::default();
@@ -4427,24 +4438,24 @@ fn gui_v2_all_major_pages_have_purpose_location_back_and_handle_at_small_and_des
             frame(&context, &mut app, size);
             let output = frame(&context, &mut app, size);
             let texts = text(&output);
-            assert!(
-                texts.iter().any(|text| text == "Home"),
-                "{section:?} {size:?}"
-            );
-            assert!(
-                texts.iter().any(|text| text == "Back"),
-                "{section:?} {size:?}"
-            );
-            assert!(
-                texts.iter().any(|text| text.contains(section.purpose())),
-                "missing purpose {section:?} {size:?}"
-            );
-            assert!(
-                texts.iter().any(|text| text == "Games"),
-                "sidebar absent {section:?} {size:?}"
-            );
+            // Identify Games draws its own heading and description.
+            let purpose = match section {
+                Section::Check => super::identify_games_page::PURPOSE,
+                _ => section.purpose(),
+            };
+            for (what, found) in [
+                ("Home", texts.iter().any(|text| text == "Home")),
+                ("Back", texts.iter().any(|text| text == "Back")),
+                ("purpose", texts.iter().any(|text| text.contains(purpose))),
+                ("sidebar", texts.iter().any(|text| text == "Games")),
+            ] {
+                if !found {
+                    missing.push(format!("{what} {section:?} {size:?}"));
+                }
+            }
         }
     }
+    assert!(missing.is_empty(), "{missing:#?}");
 }
 
 #[test]
@@ -4996,7 +5007,7 @@ fn gui_v2_primary_action_is_visible_without_scrolling() {
         } else if section == Section::Sources {
             vec!["Add source"]
         } else if section == Section::Dat {
-            vec!["DATs & Verification"]
+            vec!["DAT Catalogues"]
         } else if section == Section::Advanced {
             vec!["Open specialist interface"]
         } else {
@@ -5080,7 +5091,7 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
 
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
 
-    assert!(strings.iter().any(|value| value == "DATs & Verification"));
+    assert!(strings.iter().any(|value| value == "DAT Catalogues"));
     assert!(
         strings
             .iter()

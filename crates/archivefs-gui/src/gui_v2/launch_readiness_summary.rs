@@ -63,6 +63,9 @@ pub(crate) enum ReadinessAction {
     ChooseEmulator,
     RecheckReadiness,
     ReviewDiscSet,
+    /// An arcade game needs its MAME catalogue set up (choose, check, assign
+    /// Arcade, verify): opens the Identify Games flow for Arcade.
+    SetUpArcadeVerification,
     OpenActivity,
     /// A cheat launch was refused: start the same game with no cheats.
     PlayWithoutCheats,
@@ -589,6 +592,85 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
     }
 }
 
+/// An arcade game that cannot start for an arcade-specific reason. The four
+/// situations are told apart (an incomplete set, a missing or unchecked MAME
+/// catalogue, a game not yet verified against it); a missing game file is
+/// reported by `note_file_missing`. Each has its true reason and one action.
+fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameReadinessSummary> {
+    use LaunchBlockerKind as K;
+    if !plan
+        .platform_id
+        .as_deref()
+        .is_some_and(|platform| platform.eq_ignore_ascii_case("arcade"))
+    {
+        return None;
+    }
+    let has = |kind: K| {
+        plan.candidates
+            .iter()
+            .any(|c| c.blockers.iter().any(|b| b.kind == kind))
+    };
+    if !plan
+        .candidates
+        .iter()
+        .all(|c| c.readiness == LaunchReadiness::Blocked)
+    {
+        return None;
+    }
+    let (status, headline, explanation, identity, action) = if has(K::MameSetIncomplete) {
+        (
+            ReadinessPresentationState::Blocked,
+            "This arcade set is incomplete",
+            "MAME needs every file of this set (and any parent set it depends on). Some are missing from your library, so the game cannot start yet. Your files are unchanged.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::CheckGamesFolder,
+        )
+    } else if plan.candidates.iter().any(|c| {
+        c.blockers
+            .iter()
+            .any(|b| diagnosis::arcade_needs_review(b.kind, &b.detail))
+    }) {
+        (
+            ReadinessPresentationState::NeedsIdentityReview,
+            "This arcade set needs a closer look",
+            "EmuWiz's evidence for this set does not allow starting it, and checking the catalogue again will not change that by itself. The technical details say why. Your files are unchanged.",
+            IdentitySummary::NeedsReview,
+            ReadinessAction::ReviewProblem,
+        )
+    } else if has(K::MameSetVerdictUnavailable) || has(K::MameSetIdentityAmbiguous) {
+        (
+            ReadinessPresentationState::NeedsIdentityReview,
+            "This arcade game is not verified yet",
+            "The game's files are there, but it has not been checked against your MAME catalogue. Verifying only reads the files and never changes them.",
+            IdentitySummary::NeedsReview,
+            ReadinessAction::SetUpArcadeVerification,
+        )
+    } else if has(K::ContentNotResolved) {
+        (
+            ReadinessPresentationState::NeedsIdentityReview,
+            "A MAME catalogue needs setting up",
+            "The game's files are there, but EmuWiz has no checked MAME catalogue to tell which arcade game they are. Set it up once and this game becomes ready; your files are unchanged.",
+            IdentitySummary::NeedsReview,
+            ReadinessAction::SetUpArcadeVerification,
+        )
+    } else {
+        return None;
+    };
+    Some(with_details(
+        base(
+            status,
+            headline,
+            explanation,
+            identity,
+            SourceSummary::Available,
+            FirmwareSummary::Unknown,
+            plan.candidates.first().and_then(emulator_for),
+            Some(action),
+        ),
+        details.to_vec(),
+    ))
+}
+
 fn identity_summary(conflicting: bool) -> GameReadinessSummary {
     base(
         ReadinessPresentationState::NeedsIdentityReview,
@@ -716,6 +798,10 @@ fn project_plan(
             ),
             details,
         );
+    }
+
+    if let Some(summary) = arcade_unready_summary(plan, &details) {
+        return summary;
     }
 
     // One option's own content refusal (a zipped cartridge on a standalone
@@ -1323,11 +1409,16 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::ChooseEmulator => "Choose emulator",
         ReadinessAction::RecheckReadiness => "Check again",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
+        ReadinessAction::SetUpArcadeVerification => "Set up arcade verification",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
     }
 }
+
+const NOT_CHANGED: &str =
+    "Your game was not changed. Checking launch readiness does not change your game files.";
+const ALREADY_INSTALLED: &str = "If you already installed an emulator, choose its executable or profile in Emulator Setup. You do not need to download another copy just because it was not detected.";
 
 /// `identity` is the page's identity wording. The launch projection's own
 /// identity value follows which launch branch ran (a missing BIOS, an
@@ -1338,6 +1429,9 @@ pub(crate) fn show(
     identity: Option<&str>,
 ) -> Option<ReadinessAction> {
     let identity = identity.unwrap_or(identity_label(summary.identity));
+    // Blue says each thing once: reassurance and facts that are fine wait
+    // under "Readiness details". Every problem and warning stays in view.
+    let brief = crate::ui::theme::blue_profile(ui);
     let mut action = None;
     crate::ui::components::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -1376,15 +1470,14 @@ pub(crate) fn show(
         };
         ui.allocate_ui_with_layout(egui::vec2(available, 0.0), button_layout, |ui| {
             if let Some(primary) = summary.primary_action {
-                let fill = crate::ui::theme::primary_action_fill(ui);
-                if ui
-                    .add_sized(
-                        [slot, 64.0],
-                        egui::Button::new(egui::RichText::new(action_label(primary)).strong())
-                            .fill(fill)
-                            .wrap(),
-                    )
-                    .clicked()
+                let label = egui::RichText::new(action_label(primary)).strong();
+                let response = if brief {
+                    crate::ui::neon::primary_fill(ui, egui::vec2(slot, 64.0), label)
+                } else {
+                    let fill = crate::ui::theme::primary_action_fill(ui);
+                    ui.add_sized([slot, 64.0], egui::Button::new(label).fill(fill).wrap())
+                };
+                if response.clicked()
                 {
                     action = Some(primary);
                 }
@@ -1431,7 +1524,7 @@ pub(crate) fn show(
                 action = Some(fix);
             }
         }
-        if let Some(fix) = show_findings(ui, summary) {
+        if let Some(fix) = show_findings(ui, summary, brief) {
             action = Some(fix);
         }
         if summary.firmware == FirmwareSummary::Missing && summary.findings.is_empty() {
@@ -1440,11 +1533,15 @@ pub(crate) fn show(
         if summary.status == ReadinessPresentationState::Stale {
             ui.label("The previous result is out of date. Recheck before trying to play; EmuWiz will not reuse an old approval.");
         }
-        if summary.status == ReadinessPresentationState::NeedsEmulator {
-            ui.label("If you already installed an emulator, choose its executable or profile in Emulator Setup. You do not need to download another copy just because it was not detected.");
+        let explained = brief && !summary.findings.is_empty();
+        if summary.status == ReadinessPresentationState::NeedsEmulator && !explained {
+            ui.label(ALREADY_INSTALLED);
         }
         ui.horizontal_wrapped(|ui| {
-            if let Some(emulator) = &summary.emulator {
+            if let Some(emulator) = &summary.emulator
+                // With nothing installed the plan holds a placeholder.
+                && !(brief && emulator.name.eq_ignore_ascii_case("none"))
+            {
                 ui.label(format!("Using: {}", emulator.name));
             }
             ui.label(format!("Identity: {identity}"));
@@ -1455,10 +1552,16 @@ pub(crate) fn show(
             {
                 action = Some(ReadinessAction::LookUpOnline);
             }
-            if summary.firmware != FirmwareSummary::Unknown {
+            let fine = matches!(
+                summary.firmware,
+                FirmwareSummary::NotRequired | FirmwareSummary::Ready
+            );
+            if summary.firmware != FirmwareSummary::Unknown && !(brief && fine) {
                 ui.label(format!("Firmware: {}", firmware_label(summary.firmware)));
             }
-            ui.label(format!("Game file: {}", source_label(summary.source)));
+            if !brief || summary.source != SourceSummary::Available {
+                ui.label(format!("Game file: {}", source_label(summary.source)));
+            }
         });
         for warning in summary.warnings.iter().take(2) {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
@@ -1470,6 +1573,12 @@ pub(crate) fn show(
             action = Some(ReadinessAction::RecheckReadiness);
         }
         ui.collapsing("Readiness details", |ui| {
+            if explained {
+                ui.label(NOT_CHANGED);
+                if summary.status == ReadinessPresentationState::NeedsEmulator {
+                    ui.label(ALREADY_INSTALLED);
+                }
+            }
             if let Some(emulator) = &summary.emulator {
                 ui.label(format!("Profile: {}", emulator.profile));
             }
@@ -1805,7 +1914,11 @@ pub(crate) fn not_started_summary() -> GameReadinessSummary {
 /// When more than one thing blocks the game, list them all now so nobody has
 /// to fix one just to discover the next. The first one's button is already the
 /// card's primary action, so it is not repeated.
-fn show_findings(ui: &mut egui::Ui, summary: &GameReadinessSummary) -> Option<ReadinessAction> {
+fn show_findings(
+    ui: &mut egui::Ui,
+    summary: &GameReadinessSummary,
+    brief: bool,
+) -> Option<ReadinessAction> {
     if summary.findings.is_empty() {
         return None;
     }
@@ -1830,9 +1943,9 @@ fn show_findings(ui: &mut egui::Ui, summary: &GameReadinessSummary) -> Option<Re
             action = Some(fix);
         }
     }
-    ui.label(
-        "Your game was not changed. Checking launch readiness does not change your game files.",
-    );
+    if !brief {
+        ui.label(NOT_CHANGED);
+    }
     action
 }
 
@@ -2128,6 +2241,80 @@ pub(crate) mod tests {
         let summary = project(&plan(vec![mame, fbneo]), ReadinessFreshness::Current);
         assert_eq!(summary.status, ReadinessPresentationState::Ready);
         assert_eq!(summary.primary_action, Some(ReadinessAction::Play));
+    }
+
+    fn arcade_plan(kind: LaunchBlockerKind) -> LaunchReadinessInput {
+        let mut blocked = candidate(
+            LaunchReadiness::Blocked,
+            FirmwareReadiness::NotRequired,
+            vec![LaunchBlocker::new(kind, "fixture")],
+            vec![],
+            CandidatePreference::Undetermined,
+            Some("/roms/arcade/pacman.zip"),
+        );
+        // A real arcade candidate launches through standalone MAME; the
+        // central diagnosis reads the reason from that adapter.
+        blocked.target = LaunchTarget::Standalone {
+            adapter_id: "mame",
+            profile_id: "default".into(),
+            profile_path: None,
+        };
+        let mut input = plan(vec![blocked]);
+        if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
+            plan.platform_id = Some("Arcade".into());
+        }
+        input
+    }
+
+    /// Owner directive 2026-12-10: an arcade game with no validated MAME
+    /// catalogue must not read "Game file unavailable"; the situations are
+    /// told apart and each offers its own next step.
+    #[test]
+    fn arcade_not_ready_says_the_real_reason_and_one_action() {
+        let catalogue = project(
+            &arcade_plan(LaunchBlockerKind::ContentNotResolved),
+            ReadinessFreshness::Current,
+        );
+        assert_ne!(
+            catalogue.status,
+            ReadinessPresentationState::SourceUnavailable
+        );
+        assert_eq!(catalogue.headline, "A MAME catalogue needs setting up");
+        assert_eq!(
+            catalogue.primary_action,
+            Some(ReadinessAction::SetUpArcadeVerification)
+        );
+        let unverified = project(
+            &arcade_plan(LaunchBlockerKind::MameSetVerdictUnavailable),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(unverified.headline, "This arcade game is not verified yet");
+        // A mismatched identity is not fixed by setting a catalogue up again.
+        let mismatch = project(
+            &arcade_plan(LaunchBlockerKind::MameSetIdentityUnavailable),
+            ReadinessFreshness::Current,
+        );
+        assert_ne!(
+            mismatch.primary_action,
+            Some(ReadinessAction::SetUpArcadeVerification)
+        );
+        assert_eq!(
+            unverified.primary_action,
+            Some(ReadinessAction::SetUpArcadeVerification)
+        );
+        let incomplete = project(
+            &arcade_plan(LaunchBlockerKind::MameSetIncomplete),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(incomplete.headline, "This arcade set is incomplete");
+        assert_ne!(
+            incomplete.primary_action,
+            Some(ReadinessAction::SetUpArcadeVerification)
+        );
+        assert_eq!(
+            action_label(ReadinessAction::SetUpArcadeVerification),
+            "Set up arcade verification"
+        );
     }
 
     /// Census 2026-11-10 (NES/Game Gear/... zips): the Launch page offered
@@ -3910,6 +4097,17 @@ mod identity_reason_wording_tests {
                 Some(crate::gui_v2::routes::Route::ReviewIdentity(7))
             );
         }
+    }
+
+    #[test]
+    fn the_arcade_setup_action_opens_the_arcade_check_page() {
+        assert_eq!(
+            crate::gui_v2::native_workflows::route_for_action(
+                ReadinessAction::SetUpArcadeVerification,
+                7
+            ),
+            Some(crate::gui_v2::routes::Route::PlatformCheck("Arcade".into()))
+        );
     }
 
     #[test]

@@ -585,6 +585,15 @@ impl NativeWorkflows {
             .map(|system| (game.archive.absolute_path.clone(), system));
     }
 
+    /// The system the library lists `path` under, as last handed over.
+    fn filed_system(&self, path: &Path) -> Option<&str> {
+        self.app
+            .catalogued_platform_hint
+            .as_ref()
+            .filter(|(filed, _)| filed == path)
+            .map(|(_, system)| system.as_str())
+    }
+
     /// Hand the page's own catalogue row to the launch planner (see
     /// `ArchiveFsApp::catalogued_scummvm_folder`).
     pub(super) fn note_catalogue_row(&mut self, archive: &archivefs_core::PersistedArchive) {
@@ -1684,7 +1693,11 @@ impl NativeWorkflows {
             &input,
             &launch_readiness_summary::host_flatpak_graphics(),
         );
-        launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        launch_readiness_summary::note_known_unplayable(
+            &mut summary,
+            path,
+            self.filed_system(path),
+        );
         self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
@@ -1759,6 +1772,9 @@ impl NativeWorkflows {
                 }
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
+        }
+        if action == ReadinessAction::SetUpArcadeVerification {
+            self.app.sources_ui.arcade_setup_requested = true;
         }
         route_for_action(action, game_id)
     }
@@ -2066,7 +2082,11 @@ impl NativeWorkflows {
             &input,
             &launch_readiness_summary::host_flatpak_graphics(),
         );
-        launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        launch_readiness_summary::note_known_unplayable(
+            &mut summary,
+            path,
+            self.filed_system(path),
+        );
         self.note_source_availability(&mut summary, path, repaint);
         Some(summary)
     }
@@ -6744,6 +6764,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::ReviewIdentity
         | ReadinessAction::VerifyIdentity
         | ReadinessAction::ChooseSystem => Some(Route::ReviewIdentity(game_id)),
+        ReadinessAction::SetUpArcadeVerification => Some(Route::PlatformCheck("Arcade".into())),
         ReadinessAction::CheckGamesFolder => Some(Route::Section(Section::Sources)),
         ReadinessAction::ReviewProblem => Some(Route::Section(Section::Problems)),
     }

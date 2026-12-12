@@ -328,6 +328,8 @@ impl GameCheats {
                 1.0_f32,
                 if c.enabled {
                     blue::CYAN
+                } else if c.stage != Stage::BehaviourVerified {
+                    blue::WARN.gamma_multiply(0.7)
                 } else {
                     blue::BORDER_SUBTLE
                 },
@@ -364,6 +366,20 @@ impl GameCheats {
                     let id = c.id.clone();
                     self.change(|s, k| s.set_enabled(k, &id, on));
                 }
+                // Said in words as well as colour, and apart from each other:
+                // whether Play uses it, and whether it was proved.
+                ui.scope(|ui| {
+                    // As tall as their words, not as a button.
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    if c.enabled {
+                        page_kit::status_chip(ui, "On", page_kit::Chip::Good);
+                    } else {
+                        page_kit::status_chip(ui, "Off", page_kit::Chip::Neutral);
+                    }
+                    if !usable {
+                        page_kit::status_chip(ui, "Not verified", page_kit::Chip::Attention);
+                    }
+                });
                 if ui.small_button("Edit").clicked() {
                     self.deleting = None;
                     self.editing = Some(EditForm {
@@ -397,6 +413,15 @@ impl GameCheats {
                 );
             }
             ui.weak(format!("{} · {}", c.memory_label(), c.stage_words()));
+            if c.stage != Stage::BehaviourVerified {
+                ui.label(
+                    egui::RichText::new(
+                        "Play can't use it yet. Try it in Cheat Finder and answer Yes if it works.",
+                    )
+                    .size(page_kit::SMALL)
+                    .color(blue::WARN),
+                );
+            }
             if c.enabled && c.kind == KIND_SET_ONCE {
                 ui.weak(format!("Not used during Play yet: {SET_ONCE_IN_PLAY}."));
             }

@@ -17,6 +17,7 @@ use crate::gui_v2::{
     media_sources::Kind,
     nav_groups::{NavIcon, paint_icon},
     routes::{Route, ToolPage},
+    shortcuts,
 };
 use crate::ui::{
     neon, page_kit,
@@ -95,48 +96,150 @@ pub(in crate::gui_v2) fn tool_tile(
     response
 }
 
+struct Backdrop {
+    texture: egui::TextureHandle,
+    /// Which part a narrow space keeps: 0 the left, 1 the right.
+    focus: f32,
+}
+
+/// How wide, for its height, the artwork beside the title is.
+const ART_SHAPE: f32 = 1.75;
+
+/// The part of a picture of `size` that fills a space of shape `shape`
+/// without stretching it.
+fn cropped(size: egui::Vec2, shape: f32, focus: f32) -> Rect {
+    let picture = size.x / size.y.max(1.0);
+    if picture > shape {
+        let share = shape / picture;
+        let left = (1.0 - share) * focus;
+        Rect::from_min_max(egui::pos2(left, 0.0), egui::pos2(left + share, 1.0))
+    } else {
+        let share = picture / shape;
+        let top = (1.0 - share) * 0.4;
+        Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(1.0, top + share))
+    }
+}
+
+/// Where the artwork goes: the panel's top right, whole, never wider than
+/// leaves the words their room.
+fn art_rect(panel: Rect, height: f32) -> Rect {
+    let height = height.min(panel.height());
+    let width = (height * ART_SHAPE).min(panel.width() * 0.62);
+    Rect::from_min_size(
+        egui::pos2(panel.right() - width, panel.top()),
+        vec2(width, (width / ART_SHAPE).min(height)),
+    )
+}
+
+fn paint_backdrop(painter: &egui::Painter, panel: Rect, art: Option<&Backdrop>, height: f32) {
+    let base = blue::DEEP_BACKGROUND;
+    painter.rect_filled(panel, f32::from(neon::RADIUS), base);
+    if let Some(art) = art {
+        let image = art_rect(panel, height);
+        let whole = image.height() >= panel.height() - 1.0;
+        let corners = egui::CornerRadius {
+            ne: neon::RADIUS,
+            se: if whole { neon::RADIUS } else { 0 },
+            nw: 0,
+            sw: 0,
+        };
+        let shape = image.width() / image.height().max(1.0);
+        painter.add(
+            egui::epaint::RectShape::filled(image, corners, egui::Color32::WHITE).with_texture(
+                art.texture.id(),
+                cropped(art.texture.size_vec2(), shape, art.focus),
+            ),
+        );
+        let clear = egui::Color32::TRANSPARENT;
+        page_kit::paint_gradient(
+            painter,
+            Rect::from_min_max(
+                image.min,
+                egui::pos2(image.left() + image.width() * 0.5, image.bottom()),
+            ),
+            &[base, base.gamma_multiply(0.72), clear],
+        );
+        if !whole {
+            let top = image.bottom() - image.height() * 0.3;
+            let mut fade = egui::Mesh::default();
+            for (y, colour) in [(top, clear), (image.bottom(), base)] {
+                fade.colored_vertex(egui::pos2(image.left(), y), colour);
+                fade.colored_vertex(egui::pos2(image.right(), y), colour);
+            }
+            fade.add_triangle(0, 1, 2);
+            fade.add_triangle(2, 1, 3);
+            painter.add(egui::Shape::mesh(fade));
+        }
+    }
+    painter.rect_stroke(
+        panel,
+        f32::from(neon::RADIUS),
+        Stroke::new(1.2_f32, blue::VIOLET.gamma_multiply(0.7)),
+        egui::StrokeKind::Inside,
+    );
+}
+
 impl App {
-    /// The picture behind the title: the game's first screenshot, else its
+    /// The picture beside the title: the game's first screenshot, else its
     /// cover, else EmuWiz's own art. Only pictures already in the cache.
-    fn detail_backdrop(&self, context: &egui::Context, game: i64) -> Option<egui::TextureHandle> {
+    fn detail_backdrop(&self, context: &egui::Context, game: i64) -> Option<Backdrop> {
         [Kind::Screenshot(0), Kind::Cover]
             .into_iter()
             .find_map(
                 |kind| match self.artwork.pictures.get(&self.artwork.key(game, kind)) {
-                    Some(Picture::Ready { texture, .. }) => Some(texture.clone()),
+                    Some(Picture::Ready { texture, .. }) => Some(Backdrop {
+                        texture: texture.clone(),
+                        // The middle of a game's own picture.
+                        focus: 0.5,
+                    }),
                     _ => None,
                 },
             )
-            .or_else(|| front::bundled_art(context, "home-hero", front::HERO))
+            .or_else(|| {
+                Some(Backdrop {
+                    texture: front::bundled_art(context, "home-hero", front::HERO)?,
+                    // Mr Wizzy stands at the right of it.
+                    focus: 1.0,
+                })
+            })
     }
 
-    /// Draws `add` on the game's artwork, `width` wide. The artwork is as
-    /// tall as what it holds was on the frame before.
+    /// Draws `add` on a panel with the game's artwork at its top right,
+    /// faded into the panel so every word stays on plain navy. `add` may
+    /// return where the artwork must end, so nothing covers its subject.
+    /// Heights come from the frame before.
     pub(in crate::gui_v2) fn detail_on_artwork(
         &mut self,
         ui: &mut egui::Ui,
         game: &Game,
         width: f32,
-        add: impl FnOnce(&mut Self, &mut egui::Ui),
+        add: impl FnOnce(&mut Self, &mut egui::Ui) -> Option<f32>,
     ) {
         let id = egui::Id::new(("v2_detail_hero_height", game.archive.id));
-        let height: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(380.0);
+        let (height, art_height): (f32, f32) =
+            ui.data(|data| data.get_temp(id)).unwrap_or((380.0, 380.0));
         let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
         let art = self.detail_backdrop(ui.ctx(), game.archive.id);
-        // The artwork may run under the column beside this one.
-        let clip = ui.clip_rect().union(rect).intersect(Rect::from_x_y_ranges(
-            rect.x_range(),
-            ui.clip_rect().y_range(),
-        ));
-        front::paint_hero(&ui.painter().with_clip_rect(clip), rect, art.as_ref());
+        paint_backdrop(ui.painter(), rect, art.as_ref(), art_height);
+        // A short window needs the height for Play.
+        let margin = if crate::gui_v2::pages::short_window(ui.ctx()) {
+            10
+        } else {
+            18
+        };
+        let mut art_end = None;
         let used = egui::Frame::new()
-            .inner_margin(egui::Margin::same(18))
-            .show(ui, |ui| add(self, ui))
+            .inner_margin(egui::Margin::same(margin))
+            .show(ui, |ui| {
+                ui.set_max_width(width - 2.0 * f32::from(margin));
+                art_end = add(self, ui);
+            })
             .response
             .rect
             .height();
-        if (used - height).abs() > 0.5 {
-            ui.data_mut(|data| data.insert_temp(id, used));
+        let wanted = art_end.map_or(used, |end| (end - rect.top()).min(used));
+        if (used - height).abs() > 0.5 || (wanted - art_height).abs() > 0.5 {
+            ui.data_mut(|data| data.insert_temp(id, (used, wanted)));
             ui.ctx().request_repaint();
         }
         ui.add_space(theme::SPACE_MD);
@@ -190,7 +293,7 @@ impl App {
     /// Nothing is drawn when there are none.
     pub(in crate::gui_v2) fn detail_museum(&mut self, ui: &mut egui::Ui, game: &Game) {
         // Tests without a profile of their own read no list.
-        if self.tools.save_continuity.is_inert() {
+        if self.tools.save_continuity.is_inert() && !self.cheats_centre.known.is_loaded() {
             return;
         }
         let found = self.cheats_centre.known.verified_for(ui.ctx(), game);
@@ -198,7 +301,10 @@ impl App {
             return;
         }
         let count = found.len();
-        let exact = found.iter().any(|(_, fit)| *fit == KnownFit::Exact);
+        let exact = found
+            .iter()
+            .filter(|(_, fit)| *fit == KnownFit::Exact)
+            .count();
         let names: Vec<String> = found
             .iter()
             .take(MUSEUM_NAMES)
@@ -228,18 +334,23 @@ impl App {
                         .color(blue::SECONDARY_TEXT),
                 );
             }
-            if !exact {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Same game name. Whether they work on your version is not confirmed.",
-                        )
-                        .size(page_kit::SMALL)
-                        .color(blue::SECONDARY_TEXT),
-                    )
-                    .wrap(),
-                );
-            }
+            // Two separate answers: the discovery is proved; whether it is
+            // in this exact file is only known when the file itself matches.
+            let (words, tone) = match (exact, count) {
+                (0, _) => (
+                    "Your version: not confirmed to match".to_string(),
+                    page_kit::Chip::Attention,
+                ),
+                (exact, count) if exact == count => {
+                    ("Your version: matches".to_string(), page_kit::Chip::Good)
+                }
+                (exact, count) => (
+                    format!("Your version: matches {exact} of {count}"),
+                    page_kit::Chip::Attention,
+                ),
+            };
+            ui.add_space(4.0);
+            page_kit::status_chip(ui, &words, tone);
             ui.add_space(4.0);
             open = neon::outline_button(ui, None, "Open its exhibits").clicked();
         });
@@ -250,19 +361,22 @@ impl App {
         }
     }
 
-    /// Up to three screenshots side by side; the one pressed opens large.
-    /// Pictures on this computer only: a provider is never asked for three.
-    pub(in crate::gui_v2) fn detail_screenshot_strip(
+    /// Up to three screenshots side by side; pressing one shows it large
+    /// over the page. A provider on the network is asked for the first only.
+    pub(in crate::gui_v2) fn detail_gallery(
         &mut self,
         ui: &mut egui::Ui,
         game: &Game,
         count: usize,
-    ) -> Option<usize> {
-        let shown = count.min(3);
+        on_this_computer: bool,
+    ) {
+        let id = game.archive.id;
+        let large = egui::Id::new(("v2_detail_large_screenshot", id));
+        let shown = if on_this_computer { count.min(3) } else { 1 };
         let gap = 12.0;
-        let width = ((ui.available_width() - gap * 2.0) / 3.0).clamp(120.0, 340.0);
+        let width = ((ui.available_width() - gap * 2.0) / 3.0).clamp(110.0, 300.0);
         let size = vec2(width, width * 0.75);
-        let mut chosen = None;
+        let mut open = None;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for ordinal in 0..shown {
@@ -270,14 +384,10 @@ impl App {
                     .scope(|ui| self.picture_tile(ui, game, Kind::Screenshot(ordinal), size))
                     .response
                     .rect;
-                let label = format!("Open screenshot {}", ordinal + 1);
+                let label = format!("Enlarge screenshot {}", ordinal + 1);
                 let response = ui
-                    .interact(
-                        rect,
-                        ui.id().with(("strip", game.archive.id, ordinal)),
-                        Sense::click(),
-                    )
-                    .on_hover_text(&label);
+                    .interact(rect, ui.id().with(("strip", id, ordinal)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::ZoomIn);
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label)
                 });
@@ -289,17 +399,146 @@ impl App {
                 );
                 front::lit_edge(ui, &response, 8.0, blue::CYAN);
                 if response.clicked() {
-                    chosen = Some(ordinal);
+                    open = Some(ordinal);
                 }
             }
         });
-        chosen
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(match count {
+                1 => "1 screenshot. Press it to enlarge.".to_string(),
+                _ => format!("{count} screenshots. Press one to enlarge."),
+            })
+            .size(page_kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
+        for ordinal in 0..shown {
+            self.screenshot_problem(ui, id, ordinal);
+        }
+        if open.is_some() {
+            ui.data_mut(|data| data.insert_temp(large, open));
+        }
+        if let Some(ordinal) = ui
+            .data(|data| data.get_temp::<Option<usize>>(large))
+            .flatten()
+        {
+            let next = self.large_screenshot(ui.ctx(), game, ordinal.min(count - 1), count);
+            ui.data_mut(|data| data.insert_temp(large, next));
+        }
+    }
+
+    /// One screenshot over the page. Returns the one to show next, or `None`
+    /// once it is closed (Close, Escape, or a press outside it).
+    fn large_screenshot(
+        &mut self,
+        context: &egui::Context,
+        game: &Game,
+        ordinal: usize,
+        count: usize,
+    ) -> Option<usize> {
+        let room = context.content_rect().size() - vec2(96.0, 190.0);
+        let width = room.x.min(room.y * 4.0 / 3.0).max(240.0);
+        let mut next = Some(ordinal);
+        let modal = egui::Modal::new(egui::Id::new("v2_detail_large")).show(context, |ui| {
+            ui.set_width(width);
+            self.picture(
+                ui,
+                game,
+                Kind::Screenshot(ordinal),
+                vec2(width, width * 0.75),
+            );
+            self.screenshot_problem(ui, game.archive.id, ordinal);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if count > 1 {
+                    let back = ui
+                        .add_enabled_ui(ordinal > 0, |ui| {
+                            neon::outline_button(ui, None, "Previous screenshot")
+                        })
+                        .inner;
+                    let forward = ui
+                        .add_enabled_ui(ordinal + 1 < count, |ui| {
+                            neon::outline_button(ui, None, "Next screenshot")
+                        })
+                        .inner;
+                    let (left, right) = ui.input(|input| {
+                        (
+                            input.key_pressed(egui::Key::ArrowLeft),
+                            input.key_pressed(egui::Key::ArrowRight),
+                        )
+                    });
+                    if ordinal > 0 && (back.clicked() || left) {
+                        next = Some(ordinal - 1);
+                    } else if ordinal + 1 < count && (forward.clicked() || right) {
+                        next = Some(ordinal + 1);
+                    }
+                }
+                if neon::primary_button(ui, None, "Close").clicked() {
+                    next = None;
+                }
+                ui.label(format!("Screenshot {} of {count}", ordinal + 1));
+            });
+        });
+        // Escape closes the picture and nothing more: without the claim it is
+        // also the page's Back.
+        if modal.should_close() || shortcuts::claimed_escape_pressed(context) {
+            None
+        } else {
+            if next.is_some() {
+                shortcuts::claim_escape(context);
+            }
+            next
+        }
+    }
+
+    /// What is wrong with a saved screenshot, and Retry. Nothing when fine.
+    fn screenshot_problem(&mut self, ui: &mut egui::Ui, game: i64, ordinal: usize) {
+        let kind = Kind::Screenshot(ordinal);
+        if let Some(caption) = self.picture_warning("screenshot", game, kind) {
+            super::showcase::show_caption(ui, &caption);
+        }
+        let key = self.artwork.key(game, kind);
+        if matches!(
+            self.artwork.pictures.get(&key),
+            Some(Picture::Failed(_) | Picture::Unavailable { .. })
+        ) && ui
+            .button(format!("Retry screenshot {}", ordinal + 1))
+            .clicked()
+        {
+            self.artwork.retry(key);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::played_words;
+    use super::{ART_SHAPE, art_rect, cropped, played_words};
+    use eframe::egui::{Rect, pos2, vec2};
+
+    #[test]
+    fn the_artwork_stays_inside_its_panel_and_keeps_its_shape() {
+        for (width, height, art) in [(1100.0, 650.0, 650.0), (980.0, 620.0, 230.0)] {
+            let panel = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, height));
+            let image = art_rect(panel, art);
+            assert!(panel.contains_rect(image), "{panel:?} {image:?}");
+            // It ends where the next control starts.
+            assert!(image.height() <= art);
+            assert!((image.width() / image.height() - ART_SHAPE).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn a_crop_keeps_mr_wizzy_and_never_stretches() {
+        // The bundled art, 1760x720; Mr Wizzy stands from x 1145 to 1755.
+        let part = cropped(vec2(1760.0, 720.0), ART_SHAPE, 1.0);
+        assert_eq!((part.max.x, part.min.y, part.max.y), (1.0, 0.0, 1.0));
+        assert!(part.min.x * 1760.0 < 1145.0, "{part:?}");
+        // A tall cover fills the same space with its upper middle.
+        let part = cropped(vec2(600.0, 900.0), ART_SHAPE, 0.5);
+        assert_eq!((part.min.x, part.max.x), (0.0, 1.0));
+        let shape = 600.0 / (900.0 * part.height());
+        assert!((shape - ART_SHAPE).abs() < 0.01);
+    }
 
     #[test]
     fn play_history_says_only_what_was_recorded() {

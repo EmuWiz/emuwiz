@@ -429,6 +429,24 @@ impl KnownView {
             .collect()
     }
 
+    pub(super) fn is_loaded(&self) -> bool {
+        matches!(self.load, Load::Ready(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_for_test(&mut self, list: &str) {
+        self.load = Load::Ready(
+            archivefs_core::patch_manager::parse_known_discoveries(list.as_bytes())
+                .unwrap()
+                .into(),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn museum_game(&self) -> Option<i64> {
+        self.museum_game.as_ref().map(|game| game.archive.id)
+    }
+
     /// Opens the Museum page on this game's exhibits, or on all (`None`).
     pub(super) fn set_museum_game(&mut self, game: Option<&Game>) {
         self.museum_game = game.map(|game| Box::new(game.clone()));
