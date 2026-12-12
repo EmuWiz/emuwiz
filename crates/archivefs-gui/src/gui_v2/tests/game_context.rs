@@ -1,5 +1,6 @@
 //! The game the person opened follows them into the tools that work on a
 //! game's saves, cheats and options, so it is never picked twice.
+use super::verify_games_entry::click_text;
 use super::*;
 use crate::gui_v2::routes::ToolPage;
 
@@ -84,11 +85,21 @@ fn the_all_saves_page_offers_to_narrow_to_the_game_being_worked_on() {
     let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
     assert!(strings.iter().any(|s| s == "Working on:"), "{strings:?}");
     assert!(strings.iter().any(|s| s == "Show only this game's saves"));
-    // The per-game page is already about that game: no second strip.
-    app.go(Route::Task {
-        section: Section::SavesStates,
-        game: 3,
-    });
+    // Pressing it lands on that game's saves page, not a handoff, and the
+    // per-game page is already about that game: no second strip.
+    click_text(
+        &context,
+        &mut app,
+        [1400.0, 900.0],
+        "Show only this game's saves",
+    );
+    assert_eq!(
+        app.router.current,
+        Route::Task {
+            section: Section::Saves,
+            game: 3,
+        }
+    );
     let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
     assert!(!strings.iter().any(|s| s == "Show only this game's saves"));
 }

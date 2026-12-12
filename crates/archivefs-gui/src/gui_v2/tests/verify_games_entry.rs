@@ -27,7 +27,7 @@ fn games() -> Vec<PersistedArchive> {
 /// The status bar along the bottom of the window, with room to spare.
 const STATUS_BAR_CLEARANCE: f32 = 64.0;
 
-fn click_text(context: &egui::Context, app: &mut App, size: [f32; 2], label: &str) {
+pub(super) fn click_text(context: &egui::Context, app: &mut App, size: [f32; 2], label: &str) {
     context.style_mut(|style| style.animation_time = 0.0);
     frame(context, app, size);
     let layout = frame(context, app, size);

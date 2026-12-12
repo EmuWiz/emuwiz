@@ -291,8 +291,9 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     if game_id.is_none()
         && let Some(game) = app.working_on_strip(ui, "Show only this game's saves")
     {
+        // The task section a game's saves page is drawn for.
         app.go(Route::Task {
-            section: Section::SavesStates,
+            section: Section::Saves,
             game,
         });
     }
