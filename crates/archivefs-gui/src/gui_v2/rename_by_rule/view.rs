@@ -94,9 +94,12 @@ pub(in crate::gui_v2) fn show_rule_card(
         rechoose: std::mem::take(&mut state.repreview),
         ..Default::default()
     };
-    if !state.rows.is_empty() && !setup_open(ui) {
+    let folded = !state.rows.is_empty() && !setup_open(ui);
+    // A short window puts the folded setup on the filter line.
+    let short = ui.ctx().screen_rect().height() < 900.0;
+    if folded && !short {
         slim_line(ui, state, busy, &mut actions);
-    } else {
+    } else if !folded {
         page_kit::card_frame(ui, |ui| {
             names_panel(ui, state, has_games, busy, &mut actions)
         });
@@ -104,9 +107,14 @@ pub(in crate::gui_v2) fn show_rule_card(
     if state.rows.is_empty() {
         return actions;
     }
-    ui.add_space(page_kit::GAP);
+    if !(folded && short) {
+        ui.add_space(page_kit::GAP);
+    }
     let wide = ui.available_width() >= SIDE_PANEL_FROM;
-    filter_tabs(ui, state, wide);
+    filter_tabs(ui, state, wide, folded && short);
+    if folded && short {
+        progress_and_result(ui, state, busy, &mut actions);
+    }
     ui.add_space(8.0);
     if wide {
         ui.horizontal_top(|ui| {
@@ -337,9 +345,19 @@ fn systems(state: &RuleState) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
-fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool) {
+fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
+        if change {
+            let setup = format!(
+                "Renaming {}  \u{b7}  {}",
+                games_word(state.rows.len()),
+                rule_name(state.kind)
+            );
+            if ui.button("Change").on_hover_text(setup).clicked() {
+                set_setup_open(ui, true);
+            }
+        }
         for (filter, word) in [
             (RowFilter::All, "All"),
             (RowFilter::Ready, "Ready"),

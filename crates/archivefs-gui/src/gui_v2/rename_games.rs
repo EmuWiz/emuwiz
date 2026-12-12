@@ -56,12 +56,16 @@ pub(super) fn show_rename_games(
     input: &PageInput<'_>,
 ) -> Option<RenameAction> {
     let mut action = None;
-    page_kit::hero_banner(
-        ui,
-        "Rename Games",
-        "Give your games better names, one at a time or all together. Nothing changes until you apply, and you can undo it.",
-        input.mascot,
-    );
+    // On a short window a preview needs the banner's room; the breadcrumb
+    // still names the page.
+    if !(input.folded && ui.ctx().screen_rect().height() < 900.0) {
+        page_kit::hero_banner(
+            ui,
+            "Rename Games",
+            "Give your games better names, one at a time or all together. Nothing changes until you apply, and you can undo it.",
+            input.mascot,
+        );
+    }
     if !input.folded {
         scope_card(ui, state, page, input, &mut action);
     }
@@ -180,8 +184,7 @@ impl App {
         platforms.sort_by(|a, b| a.0.cmp(&b.0));
         // The banner's picture already has him in it.
         let mascot = None;
-        let folded =
-            !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);
+        let folded = !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);
         let mut action = {
             let input = PageInput {
                 mascot,
