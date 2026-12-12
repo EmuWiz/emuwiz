@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use archivefs_core::disc_zip_stage;
 use archivefs_core::patch_manager::{XemuProfileDiscoveryRoots, XeniaProfileDiscoveryRoots};
+use eframe::egui;
 
 use super::StandaloneProcess;
 

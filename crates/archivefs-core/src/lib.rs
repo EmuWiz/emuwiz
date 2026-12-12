@@ -275,10 +275,10 @@ pub use archive_member_resolver::{
 };
 
 pub mod archive_mount_stage;
-pub mod disc_zip_stage;
 /// Header-only choice of how a game inside an archive is played, and the
 /// readers that fetch each source byte at most once.
 pub mod archive_play_route;
+pub mod disc_zip_stage;
 /// Floppy sets of home-computer games inside archives.
 pub mod floppy_set_stage;
 pub mod game_identity;
