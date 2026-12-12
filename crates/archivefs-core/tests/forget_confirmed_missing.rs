@@ -602,3 +602,107 @@ fn apply_refuses_when_the_replacement_file_is_gone_and_changes_nothing() {
     assert_eq!(f.db.load_archives().unwrap(), before);
     assert!(f.receipts().is_empty());
 }
+
+/// Two sources; `old` is then removed from the library, leaving its absent
+/// rows as records of a removed source. Returns the fixture and those ids.
+fn removed_source_with_absent_rows() -> (F, Vec<i64>, i64) {
+    let mut f = F::new(&["old", "games"]);
+    let mut gone = Vec::new();
+    for n in 0..3 {
+        let (id, p) = f.add(0, &format!("g{n}.zip"));
+        gone.push((id, p));
+    }
+    let (kept, _) = f.add(1, "kept.zip");
+    f.scan();
+    for (_, p) in &gone {
+        fs::remove_file(p).unwrap();
+    }
+    let games = f.roots[1..].to_vec();
+    f.db.register_source_folders(&games).unwrap();
+    f.roots = games;
+    (f, gone.into_iter().map(|(id, _)| id).collect(), kept)
+}
+
+#[test]
+fn a_selected_plan_forgets_only_the_chosen_rows_with_receipt_and_undo() {
+    let (mut f, gone, kept) = removed_source_with_absent_rows();
+    let everything =
+        f.db.preview_forget_missing_for_cleanup(&f.roots, None, true)
+            .unwrap();
+    assert_eq!(everything.removable().count(), 3, "all three are eligible");
+    let plan = f
+        .db
+        .preview_forget_missing_selected(&f.roots, None, true, &[gone[0], gone[2], kept, 999_999])
+        .unwrap();
+    let chosen: Vec<i64> = plan.removable().map(|e| e.archive_id).collect();
+    assert_eq!(chosen, vec![gone[0], gone[2]]);
+    assert_ne!(
+        plan.token(),
+        everything.token(),
+        "the token names the selection"
+    );
+    let kept_reasons = plan.selected_but_not_removable();
+    assert_eq!(kept_reasons.len(), 2, "{kept_reasons:?}");
+    assert!(
+        kept_reasons.contains(&(kept, None)),
+        "a listed file is not a missing entry"
+    );
+    assert!(
+        kept_reasons.contains(&(999_999, None)),
+        "an unknown id is named, not ignored"
+    );
+    let files = f.files();
+    let result = f.db.apply_forget_confirmed_missing(&plan).unwrap();
+    assert_eq!(result.forgotten, 2);
+    assert_eq!(f.files(), files, "no file is touched");
+    let ids: Vec<i64> = f.db.load_archives().unwrap().iter().map(|a| a.id).collect();
+    assert!(!ids.contains(&gone[0]) && !ids.contains(&gone[2]));
+    assert!(ids.contains(&gone[1]), "the row that was not chosen stays");
+    assert!(ids.contains(&kept));
+    let receipt = result.receipt_path.expect("a receipt is written");
+    assert_eq!(f.db.undo_forget_missing(&receipt).unwrap(), 2);
+    let ids: Vec<i64> = f.db.load_archives().unwrap().iter().map(|a| a.id).collect();
+    assert!(
+        ids.contains(&gone[0]) && ids.contains(&gone[2]),
+        "undo restores the chosen rows"
+    );
+}
+
+#[test]
+fn a_selection_that_names_no_eligible_row_forgets_nothing() {
+    let (mut f, gone, kept) = removed_source_with_absent_rows();
+    // Without removed-source records requested, the rows are not eligible at all.
+    let plan =
+        f.db.preview_forget_missing_selected(&f.roots, None, false, &[gone[0], kept])
+            .unwrap();
+    assert_eq!(plan.removable().count(), 0);
+    let before = f.count();
+    let result = f.db.apply_forget_confirmed_missing(&plan).unwrap();
+    assert_eq!(result.forgotten, 0);
+    assert!(result.receipt_path.is_none());
+    assert_eq!(f.count(), before);
+}
+
+#[test]
+fn a_selected_plan_goes_stale_when_the_library_changes() {
+    let (mut f, gone, _) = removed_source_with_absent_rows();
+    let plan =
+        f.db.preview_forget_missing_selected(&f.roots, None, true, &[gone[0]])
+            .unwrap();
+    // The library changes after the preview: the reviewed selection must be refused.
+    let revived = f.roots[0].join("revived.zip");
+    fs::create_dir_all(&f.roots[0]).unwrap();
+    fs::write(&revived, b"rom bytes").unwrap();
+    f.db.register_source_folders(&f.roots).unwrap();
+    f.scan();
+    let before = f.count();
+    let error =
+        f.db.apply_forget_confirmed_missing(&plan)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains(FORGET_PLAN_STALE) || error.contains("changed"),
+        "{error}"
+    );
+    assert_eq!(f.count(), before, "a stale selection changes nothing");
+}

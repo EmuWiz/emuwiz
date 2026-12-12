@@ -305,11 +305,65 @@ pub struct Candidate {
     /// mixed and is not offered.
     pub mixed: usize,
     pub already_confirmed: bool,
+    /// Whether the folder can be reached now. A folder that is away (a drive
+    /// not mounted, a stale path, storage that is not answering) cannot be
+    /// confirmed, and is shown that way instead of offering a button that can
+    /// only refuse.
+    pub reach: Reach,
+}
+
+impl Candidate {
+    pub fn reachable(&self) -> bool {
+        self.reach == Reach::Reachable
+    }
+}
+
+/// Whether a folder can be reached now, asked of the shared bounded reader so
+/// that storage which stops answering cannot stall the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Reachable,
+    /// The storage answered: the folder is not there (or is not a folder).
+    NotThere,
+    /// The storage did not answer in time, or earlier questions to it have
+    /// not ended: the folder is treated as not reachable.
+    NotAnswering,
+}
+
+/// The reach a bounded answer stands for.
+pub fn reach_of(
+    answer: crate::source_availability::Bounded<crate::source_availability::FileFacts>,
+) -> Reach {
+    use crate::source_availability::Bounded;
+    match answer {
+        Bounded::Answered(facts) if facts.is_dir() => Reach::Reachable,
+        Bounded::Answered(_) | Bounded::Absent | Bounded::Unreadable(_) => Reach::NotThere,
+        Bounded::Stalled | Bounded::BudgetSpent | Bounded::NotStarted => Reach::NotAnswering,
+    }
+}
+
+/// Whether `folder` can be confirmed now, asked of `prober` (never a bare
+/// open on storage that may hang).
+pub fn reach(prober: &crate::source_availability::SourceProber, folder: &Path) -> Reach {
+    reach_of(prober.stat_bounded(folder, true))
 }
 
 /// The folders the library's folder-based systems came from, each with what
 /// confirming it would do. Read-only; reads no game file.
 pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate>> {
+    preview_with(
+        database,
+        store,
+        &crate::source_availability::SourceProber::live(),
+    )
+}
+
+/// [`preview`] with the reader that asks whether each folder is reachable.
+pub fn preview_with(
+    database: &Database,
+    store: &Path,
+    prober: &crate::source_availability::SourceProber,
+) -> crate::Result<Vec<Candidate>> {
     let rules = load(store)?.rules;
     let mut found: BTreeMap<(PathBuf, String), Candidate> = BTreeMap::new();
     for game in database.games_with_folder_systems()? {
@@ -336,6 +390,7 @@ pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate
                 left_out: 0,
                 conflicts: 0,
                 mixed: 0,
+                reach: Reach::NotAnswering,
             });
         if format_fits(game.direct, &game.path, platform) {
             entry.games += 1;
@@ -368,6 +423,7 @@ pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate
         if let Some(candidate) = found.get_mut(&(folder, platform)) {
             candidate.conflicts = conflicts;
             candidate.mixed = mixed;
+            candidate.reach = reach(prober, &candidate.folder);
         }
     }
     Ok(found.into_values().collect())

@@ -26,7 +26,7 @@
 //! uses a receipt file beside the database (the `restore.rs` precedent); no new
 //! schema and no second transaction framework.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -195,6 +195,10 @@ pub struct ForgetMissingPlan {
     configured_roots: Vec<PathBuf>,
     proofs: Option<BTreeMap<i64, DuplicateProof>>,
     removed_sources: bool,
+    /// When set, only these archive ids may be forgotten: the plan is the
+    /// ordinary reviewed plan narrowed to the chosen rows. Every eligibility
+    /// rule, revalidation, journal and Undo applies unchanged to those rows.
+    selection: Option<BTreeSet<i64>>,
 }
 
 /// A removable entry's classification (see [`ForgetMissingPlan::removable`]).
@@ -217,9 +221,37 @@ impl ForgetMissingPlan {
     /// Every row the forget removes: confirmed missing, proven duplicates and
     /// (when asked for) absent records of removed sources.
     pub fn removable(&self) -> impl Iterator<Item = &ForgetMissingEntry> {
-        self.entries
+        self.entries.iter().filter(|e| {
+            is_removable(e.classification)
+                && self
+                    .selection
+                    .as_ref()
+                    .is_none_or(|chosen| chosen.contains(&e.archive_id))
+        })
+    }
+
+    /// The archive ids this plan was narrowed to, when it was.
+    pub fn selection(&self) -> Option<&BTreeSet<i64>> {
+        self.selection.as_ref()
+    }
+
+    /// Chosen ids that this plan will not forget, each with the reason: the
+    /// classification the preview gave the row, or `None` when the row is not
+    /// a missing entry at all (present in the catalogue, or no such id).
+    pub fn selected_but_not_removable(&self) -> Vec<(i64, Option<MissingClassification>)> {
+        let Some(chosen) = &self.selection else {
+            return Vec::new();
+        };
+        chosen
             .iter()
-            .filter(|e| is_removable(e.classification))
+            .filter_map(
+                |id| match self.entries.iter().find(|e| e.archive_id == *id) {
+                    Some(e) if is_removable(e.classification) => None,
+                    Some(e) => Some((*id, Some(e.classification))),
+                    None => Some((*id, None)),
+                },
+            )
+            .collect()
     }
 
     /// Identifies exactly this reviewed selection (the removable rows, their
@@ -332,7 +364,7 @@ impl Database {
         &self,
         configured_roots: &[PathBuf],
     ) -> Result<ForgetMissingPlan> {
-        self.preview_forget_missing_inner(configured_roots, None, false)
+        self.preview_forget_missing_inner(configured_roots, None, false, None)
     }
 
     /// The consolidated library clean-up preview: confirmed missing records,
@@ -345,7 +377,27 @@ impl Database {
         proofs: Option<BTreeMap<i64, DuplicateProof>>,
         removed_sources: bool,
     ) -> Result<ForgetMissingPlan> {
-        self.preview_forget_missing_inner(configured_roots, proofs, removed_sources)
+        self.preview_forget_missing_inner(configured_roots, proofs, removed_sources, None)
+    }
+
+    /// [`Self::preview_forget_missing_for_cleanup`] narrowed to the chosen
+    /// `archive_ids`: the same reviewed, undoable plan, but only those rows
+    /// can be forgotten. A chosen id that is not eligible (still present,
+    /// scan incomplete, review required, unknown) is left alone and listed by
+    /// [`ForgetMissingPlan::selected_but_not_removable`]. Read-only.
+    pub fn preview_forget_missing_selected(
+        &self,
+        configured_roots: &[PathBuf],
+        proofs: Option<BTreeMap<i64, DuplicateProof>>,
+        removed_sources: bool,
+        archive_ids: &[i64],
+    ) -> Result<ForgetMissingPlan> {
+        self.preview_forget_missing_inner(
+            configured_roots,
+            proofs,
+            removed_sources,
+            Some(archive_ids.iter().copied().collect()),
+        )
     }
 
     /// [`Self::preview_forget_confirmed_missing`] that also selects proven
@@ -356,7 +408,7 @@ impl Database {
         configured_roots: &[PathBuf],
         proofs: BTreeMap<i64, DuplicateProof>,
     ) -> Result<ForgetMissingPlan> {
-        self.preview_forget_missing_inner(configured_roots, Some(proofs), false)
+        self.preview_forget_missing_inner(configured_roots, Some(proofs), false, None)
     }
 
     fn preview_forget_missing_inner(
@@ -364,6 +416,7 @@ impl Database {
         configured_roots: &[PathBuf],
         proofs: Option<BTreeMap<i64, DuplicateProof>>,
         removed_sources: bool,
+        selection: Option<BTreeSet<i64>>,
     ) -> Result<ForgetMissingPlan> {
         let report = preview_catalogue_health(self, configured_roots)?;
         let epoch = report.epoch.ok_or_else(|| {
@@ -581,6 +634,7 @@ impl Database {
             configured_roots: configured_roots.to_vec(),
             proofs,
             removed_sources,
+            selection,
         })
     }
 
@@ -765,6 +819,7 @@ impl Database {
             &plan.configured_roots,
             plan.proofs.clone(),
             plan.removed_sources,
+            plan.selection.clone(),
         )?;
         if fresh.epoch != plan.epoch || fresh.token() != plan.token() {
             return Err(stale(

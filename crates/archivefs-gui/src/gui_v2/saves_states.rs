@@ -100,6 +100,22 @@ pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
     configured_roots_from_environment()
 }
 
+/// The memory cards the Memory cards page finds, as roots for this page's
+/// inventory, so both list the same cards (a card the roots above already
+/// cover is not added twice). Worker only: it reads the emulators' folders.
+pub(super) fn memory_card_roots(existing: &[PersistentStateRoot]) -> Vec<PersistentStateRoot> {
+    #[cfg(test)]
+    {
+        let _ = existing;
+        Vec::new()
+    }
+    #[cfg(not(test))]
+    {
+        let found = archivefs_core::memory_card_manager::discovery::find_configured_cards();
+        archivefs_core::memory_card_manager::discovery::card_state_roots(&found.cards, existing)
+    }
+}
+
 /// The library's verified cartridge SHA-256s. Nothing is read from disk.
 pub(super) fn verified_cartridge_keys(games: &[Game]) -> Vec<String> {
     use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
@@ -1468,13 +1484,15 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 } else {
                     "Observed"
                 };
-                ui.label(&origin.explanation);
+                ui.label(archivefs_core::sram_provenance::plain_origin_explanation(
+                    &origin.explanation,
+                ));
                 ui.label(format!(
                     "{}: {}",
                     if origin.adopted.is_some() {
-                        "Game you confirmed it for, SHA-256"
+                        "Game you confirmed it for (SHA-256)"
                     } else {
-                        "Verified cartridge SHA-256"
+                        "Game file confirmed (SHA-256)"
                     },
                     origin.context.cartridge.sha256
                 ));

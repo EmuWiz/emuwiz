@@ -2,7 +2,7 @@
 use super::game_rename::RetroArchSaveLocations;
 use super::model::{OrganisationMode, OrganisationPlan, OrganisationStatus};
 use super::plan::{OrganisationCandidate, OrganisationPlanRequest, build_organisation_plan};
-use super::rename_guard::{guard_bulk_rename_plan, refuse_if_newly_blocked};
+use super::rename_guard::{bulk_save_entries, guard_bulk_rename_plan, refuse_if_newly_blocked};
 use super::transaction::{
     apply_organisation_transaction, build_organisation_transaction, live_resolution_for,
     prepare_organisation_catalogue, revalidate_organisation_plan,
@@ -146,7 +146,8 @@ fn the_bulk_plan_blocks_what_the_one_game_rename_refuses() {
         5,
         "the plan alone sees no problem"
     );
-    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 4);
+    // A game with a plain save is not blocked: its save goes with it.
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 3);
 
     let rows = statuses(&plan);
     assert_eq!(rows["safe game.nes"].0, OrganisationStatus::Suggested);
@@ -166,12 +167,7 @@ fn the_bulk_plan_blocks_what_the_one_game_rename_refuses() {
     let (status, reason) = &rows["pacman.zip"];
     assert_eq!(*status, OrganisationStatus::Blocked);
     assert!(reason.contains("set name"), "{reason}");
-    let (status, reason) = &rows["Hero.sfc"];
-    assert_eq!(*status, OrganisationStatus::Blocked);
-    assert!(
-        reason.contains("1 RetroArch save") && reason.contains("Game Details"),
-        "{reason}"
-    );
+    assert_eq!(rows["Hero.sfc"].0, OrganisationStatus::Suggested);
     for path in [&safe, &disc, &in_m3u, &arcade, &saved] {
         assert!(path.exists(), "the guard never changes a file");
     }
@@ -364,8 +360,16 @@ fn a_cue_or_save_that_appears_after_the_preview_refuses_the_apply() {
         directories: vec![saves],
         ..Default::default()
     };
-    let refused = refuse_if_newly_blocked(&lib.db, &plan, &only_other, &locations).unwrap_err();
-    assert!(refused.contains("RetroArch save"), "{refused}");
+    // A save made since the preview goes with the game ...
+    assert!(refuse_if_newly_blocked(&lib.db, &plan, &only_other, &locations).is_ok());
+    // ... unless RetroArch is open, which refuses the Apply as the one-game
+    // Rename does.
+    let open = RetroArchSaveLocations {
+        retroarch_running: true,
+        ..locations
+    };
+    let refused = refuse_if_newly_blocked(&lib.db, &plan, &only_other, &open).unwrap_err();
+    assert!(refused.contains("RetroArch is running"), "{refused}");
     assert!(disc.exists() && other.exists());
 }
 
@@ -498,7 +502,9 @@ fn rename_plan(lib: &Lib, games: &[PathBuf]) -> OrganisationPlan {
         .zip(&names)
         .map(|(game, name)| (game.as_path(), name.as_str()))
         .collect();
-    lib.plan(OrganisationMode::RenameInPlace, &pairs)
+    // Move mode keeps a game with saves for the one-game Rename, which is
+    // what these save-search tests probe; rename in place carries saves.
+    lib.plan(OrganisationMode::MoveRealFile, &pairs)
 }
 
 #[test]
@@ -1341,4 +1347,96 @@ fn core_pipeline_benchmark() {
         );
         assert!(revalidated.is_ok() && reguarded.is_ok());
     }
+}
+
+/// The bulk rename carries each game's saves in the same journal, and one
+/// Undo puts games and saves back together.
+#[test]
+fn a_bulk_rename_carries_the_saves_and_one_undo_puts_everything_back() {
+    let mut lib = Lib::new();
+    let hero = lib.game("snes", "hero_final v2.sfc", "snes");
+    let plain = lib.game("snes", "plain.sfc", "snes");
+    let saves = lib.temp.path().join("saves");
+    std::fs::create_dir_all(saves.join("Snes9x")).unwrap();
+    let ra_save = saves.join("Snes9x").join("hero_final v2.srm");
+    std::fs::write(&ra_save, b"progress").unwrap();
+    let beside = lib.root.join("snes").join("hero_final v2.srm");
+    std::fs::write(&beside, b"beside").unwrap();
+    let locations = RetroArchSaveLocations {
+        directories: vec![saves.clone()],
+        ..Default::default()
+    };
+    let mut plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&hero, "Hero (USA).sfc"), (&plain, "Plain (USA).sfc")],
+    );
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 0);
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    assert_eq!(extra.entries.len(), 2, "both saves of the one game");
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let mut transaction = build_organisation_transaction(&plan, &approved, 1).unwrap();
+    let mut all = approved.clone();
+    transaction.entries.extend(extra.entries);
+    all.extend(extra.approved);
+    let mut roots = vec![lib.root.clone()];
+    roots.extend(extra.roots);
+    let journal = lib.journal();
+    let outcome = apply_organisation_transaction(
+        &mut transaction,
+        &all,
+        1,
+        crate::safe_read::TrustedRoots::from_paths(roots),
+        &journal,
+        &AtomicBool::new(false),
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    )
+    .unwrap();
+    assert_eq!(outcome.transaction.state, TransactionState::Applied);
+    let new_ra = saves.join("Snes9x").join("Hero (USA).srm");
+    let new_beside = lib.root.join("snes").join("Hero (USA).srm");
+    assert!(!ra_save.exists() && !beside.exists() && !hero.exists());
+    assert_eq!(std::fs::read(&new_ra).unwrap(), b"progress");
+    assert_eq!(std::fs::read(&new_beside).unwrap(), b"beside");
+    assert!(lib.root.join("snes").join("Hero (USA).sfc").exists());
+
+    let undo = rollback_organisation_transaction(
+        &mut transaction,
+        &journal,
+        &AtomicBool::new(false),
+        &lib.root,
+    )
+    .unwrap();
+    assert_eq!(undo.rollback.result, RollbackResult::FullyRolledBack);
+    assert_eq!(std::fs::read(&ra_save).unwrap(), b"progress");
+    assert_eq!(std::fs::read(&beside).unwrap(), b"beside");
+    assert!(hero.exists() && !new_ra.exists() && !new_beside.exists());
+}
+
+/// Only what the one-game Rename also refuses stays refused in bulk.
+#[test]
+fn bulk_rename_still_refuses_saves_the_one_game_rename_refuses() {
+    let mut lib = Lib::new();
+    let hero = lib.game("snes", "Hero.sfc", "snes");
+    let saves = lib.temp.path().join("saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    std::fs::write(saves.join("Hero.srm"), b"s").unwrap();
+    // The new save name is already taken.
+    std::fs::write(saves.join("Hero (USA).srm"), b"other").unwrap();
+    let locations = RetroArchSaveLocations {
+        directories: vec![saves],
+        ..Default::default()
+    };
+    let mut plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&hero, "Hero (USA).sfc")],
+    );
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 1);
+    let reason = plan.entries[0].reason.clone().unwrap();
+    assert!(
+        reason.contains("already exists") && reason.contains("Game Details"),
+        "{reason}"
+    );
 }

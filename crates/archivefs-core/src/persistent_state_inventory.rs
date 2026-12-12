@@ -198,6 +198,44 @@ impl std::fmt::Display for PersistentStateInventoryError {
 
 impl std::error::Error for PersistentStateInventoryError {}
 
+impl PersistentStateInventory {
+    /// A file that is a memory card is listed as that card, once. When a
+    /// broader root (a saves folder) and a card root reach the same file, a
+    /// plain save record for the card file is dropped (the card record wins),
+    /// and a card or a save inside it that both roots recognised is kept
+    /// once. Distinct saves inside one card are all kept: they differ in what
+    /// they name.
+    pub fn keep_cards_as_cards(&mut self) {
+        let cards: std::collections::BTreeSet<PathBuf> = self
+            .records
+            .iter()
+            .filter(|record| record.state_type == PersistentStateType::MemoryCard)
+            .map(|record| record.path.clone())
+            .collect();
+        self.records.retain(|record| {
+            record.state_type == PersistentStateType::MemoryCard
+                || record.container_path.is_some()
+                || !cards.contains(&record.path)
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        self.records.retain(|record| {
+            let from_a_card = record.state_type == PersistentStateType::MemoryCard
+                || record
+                    .container_path
+                    .as_ref()
+                    .is_some_and(|card| cards.contains(card));
+            !from_a_card
+                || seen.insert((
+                    record.path.clone(),
+                    record.container_path.clone(),
+                    record.state_type,
+                    record.warnings.clone(),
+                    format!("{:?}", record.game_identity),
+                ))
+        });
+    }
+}
+
 pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentStateInventory {
     let mut inventory = PersistentStateInventory {
         records: Vec::new(),
@@ -681,7 +719,10 @@ fn should_record_directory(root: &PersistentStateRoot, path: &Path) -> bool {
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    root.state_type_hint.is_some()
+    // RetroArch's saves and states are always files. Its sort-by-core and
+    // sort-by-content-folder settings only make plain folders (`saves/Gambatte`)
+    // to hold them: a folder is not a save.
+    (root.state_type_hint.is_some() && root.emulator != StateEmulator::RetroArch)
         || matches!(
             name.as_str(),
             "savedata" | "states" | "savestates" | "nvram" | "cfg" | "mlc01" | "dev_hdd0"
@@ -731,6 +772,50 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// RetroArch sorts saves into a folder per core: the folder is not a
+    /// second "save" beside the file inside it (Save Centre counted 2 where
+    /// the game's own page counted 1).
+    #[test]
+    fn a_retroarch_sort_folder_is_not_a_save_but_its_files_are() {
+        let directory = tempdir().unwrap();
+        let sorted = directory.path().join("Gambatte");
+        fs::create_dir(&sorted).unwrap();
+        fs::write(sorted.join("zelda.srm"), b"battery").unwrap();
+        fs::write(sorted.join("zelda.state1"), b"state").unwrap();
+        for hint in [
+            Some(PersistentStateType::NativeSave),
+            Some(PersistentStateType::SaveState),
+            None,
+        ] {
+            let root =
+                PersistentStateRoot::configured(StateEmulator::RetroArch, directory.path(), hint);
+            let inventory = inventory_persistent_state(&[root]);
+            let paths: Vec<_> = inventory.records.iter().map(|r| r.path.clone()).collect();
+            assert!(
+                !paths.contains(&sorted),
+                "the sort folder is not a record: {paths:?}"
+            );
+            // The files inside are still found: a state by its name, and the
+            // battery save through the hint the saves root is given.
+            assert!(paths.contains(&sorted.join("zelda.state1")), "{paths:?}");
+            if hint == Some(PersistentStateType::NativeSave) {
+                assert!(paths.contains(&sorted.join("zelda.srm")), "{paths:?}");
+            }
+        }
+        // Another emulator's hinted root still records the directories it saves as.
+        let root = PersistentStateRoot::configured(
+            StateEmulator::Ppsspp,
+            directory.path(),
+            Some(PersistentStateType::NativeSave),
+        );
+        assert!(
+            inventory_persistent_state(&[root])
+                .records
+                .iter()
+                .any(|r| r.path == sorted)
+        );
     }
 
     #[test]

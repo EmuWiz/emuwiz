@@ -6,7 +6,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 class Bridge(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix='rosetta-bridge-test-')
-        shutil.copytree(HERE, self.root + '/tools', ignore=shutil.ignore_patterns('__pycache__'))
+        os.makedirs(self.root + '/tools')   # only the shippable bundle: the bridge must not need the private research engine
+        for name in ('rosetta_bridge.py', 'rosetta_providers.py', 'rosetta_systems.py'): shutil.copy(os.path.join(HERE, name), self.root + '/tools/' + name)
         self.jobs = self.root + '/research/centre/jobs'
         os.makedirs(self.jobs + '/J1')
         with open(self.jobs + '/J1/log.txt', 'w') as f:
@@ -33,7 +34,15 @@ class Bridge(unittest.TestCase):
         self.assertEqual(d['progress'], {'i': 1, 'total': 1, 'game': 'G.md', 'profile': 'p'})
 
     def test_version_is_reported(self):
-        self.assertGreaterEqual(self.call('version')['bridge_version'], 2)
+        self.assertGreaterEqual(self.call('version')['bridge_version'], 3)
+
+    def test_systems_come_from_the_profile_table_and_unsupported_ones_are_refused(self):
+        systems = self.call('systems')['systems']
+        self.assertTrue(systems['megadrive']['supported'] and systems['snes']['supported'])
+        self.assertFalse(systems['nes']['supported']); self.assertTrue(systems['nes']['reason'])
+        r = subprocess.run([sys.executable, '-I', self.root + '/tools/rosetta_bridge.py', 'job-start'], input='{"system": "nes", "games": [], "mode": "independent"}',
+                           capture_output=True, text=True, env=self.env)
+        self.assertIn('not supported yet', r.stdout)
 
 class CapabilityRecording(unittest.TestCase):
     """A capability check on an edited, unsaved model or address must not mark the SAVED profile."""
@@ -68,5 +77,12 @@ class CapabilityRecording(unittest.TestCase):
     def test_the_saved_model_and_address_are_recorded(self):
         self.P.capabilities(self.draft(base_url='http://127.0.0.1:8080/v1/'))   # a trailing slash is the same address
         self.assertTrue(self.P.get('home')['tools_ok'])
+
+class GamePaths(unittest.TestCase):
+    def test_an_absolute_game_path_needs_no_games_folder(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import rosetta_systems as RS
+        self.assertEqual(RS.game_path(None, '/lib/Comix Zone (USA).md'), '/lib/Comix Zone (USA).md')
+        self.assertEqual(RS.game_path('/games', 'a.md'), '/games/a.md')
 
 if __name__ == '__main__': unittest.main()

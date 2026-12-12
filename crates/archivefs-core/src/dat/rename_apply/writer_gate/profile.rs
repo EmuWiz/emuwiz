@@ -203,6 +203,76 @@ fn state(roots: &[PathBuf]) -> Option<State> {
     Some(State { paths, identities })
 }
 
+/// What this process proves about its own profile roots. Aliasing between two
+/// profiles is visible from the peer's side: any symlink or hard link in the
+/// peer's tree that leads into ours is refused by [`state`], and the peer's
+/// tree is small and bounded. Walking this process's own tree as well would
+/// make the exception unusable for the one profile that is large: a real
+/// library's data folder holds hundreds of thousands of cached files, far past
+/// the walk's cap, so every isolated development copy would be treated as a
+/// possible second writer. The roots themselves and their direct entries are
+/// still inspected, so a root or a top-level folder that is an alias fails
+/// closed.
+fn own_state(roots: &[PathBuf]) -> Option<State> {
+    let paths: Vec<_> = roots.iter().map(|p| resolved(p)).collect::<Option<_>>()?;
+    let mut identities = HashSet::new();
+    let mut visited = HashSet::new();
+    for path in &paths {
+        // The same folder named twice (an XDG variable set to its default
+        // location) is one folder; two different names for one inode are
+        // still refused below.
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let m = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if m.file_type().is_symlink() {
+            return None;
+        }
+        if !identities.insert((m.dev(), m.ino())) {
+            return None;
+        }
+        if m.is_dir() {
+            for entry in std::fs::read_dir(path).ok()? {
+                let entry = entry.ok()?;
+                let child = entry.metadata().ok()?;
+                // `DirEntry::metadata` does not follow a symlink.
+                if child.file_type().is_symlink() {
+                    return None;
+                }
+                identities.insert((child.dev(), child.ino()));
+                // Everything is walked in full except the explicitly listed
+                // bulky, rebuildable folders: a new or oddly named folder can
+                // never silently drop out of the proof.
+                if child.is_dir() && !bulky_folder(&entry.file_name()) {
+                    let inner = state(&[entry.path()])?;
+                    identities.extend(inner.identities);
+                }
+            }
+        }
+    }
+    Some(State { paths, identities })
+}
+
+/// Known bulky folders of a profile that hold only rebuildable downloads and
+/// caches (no database, journal, Undo or recovery state). They are the only
+/// folders [`own_state`] does not walk; the list is deliberately explicit.
+const BULKY_FOLDERS: &[&str] = &[
+    "cheat-sources",
+    "cache",
+    "audit-cache",
+    "gui-v2-thumbnails-v1",
+    "gecko-provider-cache",
+    "generated-cheats",
+];
+
+fn bulky_folder(name: &std::ffi::OsStr) -> bool {
+    BULKY_FOLDERS.iter().any(|known| name == *known)
+}
+
 fn disjoint(a: &State, b: &State) -> bool {
     a.identities.is_disjoint(&b.identities)
         && a.paths.iter().all(|a| {
@@ -249,7 +319,7 @@ fn isolated_in_context(
     let peer_env = environment(&process.join("environ"))?;
     let our_roots = roots(ours)?;
     let peer_roots = roots(&peer_env)?;
-    let our_state = state(&our_roots)?;
+    let our_state = own_state(&our_roots)?;
     let peer_state = state(&peer_roots)?;
     if !disjoint(&our_state, &peer_state) {
         return None;
@@ -280,7 +350,7 @@ fn isolated_in_context(
         && context(&process.join("root"))?.identity == peer_root.identity
         && read_bounded(&process.join("cmdline"))? == command
         && environment(&process.join("environ"))? == peer_env
-        && state(&our_roots)? == our_state
+        && own_state(&our_roots)? == our_state
         && state(&peer_roots)? == peer_state)
         .then_some(())
 }

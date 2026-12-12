@@ -44,6 +44,8 @@ pub(super) struct ToolPagesState {
     pub save_editor: super::save_editor::State,
     pub hex_workshop: super::hex_workshop::State,
     pub game_recovery: super::game_recovery::State,
+    pub unknown_games: super::unknown_identify::State,
+    pub unknown_games_inventory: super::unknown_identify::InventoryCache,
 }
 
 impl ToolPagesState {
@@ -73,6 +75,8 @@ impl ToolPagesState {
             save_editor: Default::default(),
             hex_workshop: Default::default(),
             game_recovery: Default::default(),
+            unknown_games: Default::default(),
+            unknown_games_inventory: Default::default(),
             host_diagnostics: Default::default(),
             homebrew_browser: Default::default(),
             patch_package_preview: Default::default(),
@@ -178,6 +182,7 @@ impl App {
                 #[cfg(not(target_os = "linux"))]
                 ui.label("Moving games between library folders is available on Linux only.");
             }
+            ToolPage::UnknownGames => self.unknown_games_page(ui),
             ToolPage::OpenRct2 => self.openrct2_page(ui),
             ToolPage::MemoryCards => super::memory_cards::show(ui, &mut self.tools.memory_cards),
             ToolPage::SaveManager => {

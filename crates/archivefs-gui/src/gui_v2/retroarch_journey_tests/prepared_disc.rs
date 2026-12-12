@@ -718,7 +718,7 @@ fn rename_and_undo_child(fixture: &VerifiedGameFixture, root: &Path, zip: &Path)
             &saves,
         )
         .unwrap();
-        apply_game_rename(&preview, &database, &journal, &never, &saves).unwrap()
+        apply_game_rename(&preview, &archivefs_core::dat::rom_organisation::game_rename::approve_preview(&[&preview], archivefs_core::dat::rom_organisation::game_rename::ApprovalSurface::RenamePageButton), &database, &journal, &never, &saves).unwrap()
     };
     let renamed = zip.with_file_name("Renamed Disc (1994)(Test).zip");
 

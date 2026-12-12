@@ -7,8 +7,8 @@
 
 use archivefs_core::dat::reaudit::{GameRecheck, ReauditCatalogues, recheck_game};
 use archivefs_core::dat::rom_organisation::game_rename::{
-    GameRenamePreview, RetroArchSaveLocations, apply_game_rename, preview_game_rename,
-    refuse_if_unfinished_rename,
+    ApprovalSurface, GameRenamePreview, RetroArchSaveLocations, apply_game_rename, approve_preview,
+    preview_game_folder_rename, preview_game_rename, refuse_if_unfinished_rename,
 };
 use eframe::egui::{self, RichText};
 
@@ -19,7 +19,11 @@ use crate::ui::theme;
 pub(super) struct State {
     /// The game whose rename card is open.
     open_for: Option<i64>,
+    /// Set when the card opens: the next frame scrolls it into view.
+    scroll_pending: bool,
     typed: String,
+    /// Also rename the game's own folder (only when it holds just this game).
+    with_folder: bool,
     preview: Option<Result<GameRenamePreview, String>>,
     outcome: Option<Result<String, String>>,
     generation: u64,
@@ -173,6 +177,7 @@ impl State {
 
     pub(super) fn open(&mut self, game: &Game) {
         self.open_for = Some(game.archive.id);
+        self.scroll_pending = true;
         self.typed = game
             .archive
             .absolute_path
@@ -276,7 +281,17 @@ impl State {
                     .saves
                     .clone()
                     .unwrap_or_else(RetroArchSaveLocations::discover);
-                preview_game_rename(&database, source, &self.typed, self.generation, &saves)
+                if self.with_folder {
+                    preview_game_folder_rename(
+                        &database,
+                        source,
+                        &self.typed,
+                        self.generation,
+                        &saves,
+                    )
+                } else {
+                    preview_game_rename(&database, source, &self.typed, self.generation, &saves)
+                }
             })
             .and_then(|preview| {
                 // An unfinished earlier rename of this game shows now, with
@@ -329,8 +344,12 @@ impl State {
                 .saves
                 .clone()
                 .unwrap_or_else(RetroArchSaveLocations::discover);
+            // The person pressed Apply on what the card showed: the approval is
+            // for exactly this preview.
+            let approval = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
             apply_game_rename(
                 &preview,
+                &approval,
                 &database,
                 &journal,
                 &std::sync::atomic::AtomicBool::new(false),
@@ -475,11 +494,21 @@ impl App {
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
         ui.add_space(theme::SPACE_MD);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        let framed = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(theme::section_title("Rename this game's file"));
             ui.label(
-                RichText::new(game.archive.absolute_path.display().to_string())
-                    .color(theme::muted(ui)),
+                RichText::new(format!(
+                    "File name: {}",
+                    game.archive.absolute_path.display()
+                ))
+                .color(theme::muted(ui)),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Library title: {}. This renames the file. The title follows the new file name only if it was made from the old one; a title you set yourself is kept.",
+                    game.title
+                ))
+                .color(theme::muted(ui)),
             );
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.game_rename.typed)
@@ -497,6 +526,15 @@ impl App {
                     ))
                     .color(theme::muted(ui)),
                 );
+            }
+            if ui
+                .checkbox(
+                    &mut self.game_rename.with_folder,
+                    "Also rename its folder (only when the folder holds just this game)",
+                )
+                .changed()
+            {
+                self.game_rename.preview = None;
             }
             let mut renamed = false;
             ui.horizontal(|ui| {
@@ -517,9 +555,16 @@ impl App {
             });
             match &self.game_rename.preview {
                 Some(Ok(preview)) => {
-                    for note in &preview.notes {
-                        ui.label(format!("• {note}"));
-                    }
+                    // A short summary; everything else follows in Details.
+                    ui.label(RichText::new(preview_summary(preview)).strong());
+                    egui::CollapsingHeader::new("Details: what else follows this rename")
+                        .id_salt(("rename-preview-details", game.archive.id))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for note in &preview.notes {
+                                ui.label(format!("• {note}"));
+                            }
+                        });
                 }
                 Some(Err(reason)) => {
                     ui.colored_label(theme::warning(ui), reason);
@@ -572,7 +617,28 @@ impl App {
                 self.send(0, super::Command::LoadRepairHistory);
             }
         });
+        if std::mem::take(&mut self.game_rename.scroll_pending) {
+            framed.response.scroll_to_me(Some(egui::Align::Center));
+        }
     }
+}
+
+/// The one-line summary of a reviewed rename, shown before its details.
+pub(super) fn preview_summary(preview: &GameRenamePreview) -> String {
+    let saves = match preview.saves.len() {
+        0 => String::new(),
+        1 => " Its RetroArch save is renamed with it.".into(),
+        n => format!(" Its {n} RetroArch saves are renamed with it."),
+    };
+    format!(
+        "{} becomes {}.{saves} Undo is in History.",
+        preview
+            .source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        preview.new_file_name
+    )
 }
 
 #[cfg(test)]

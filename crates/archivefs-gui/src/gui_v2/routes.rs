@@ -801,10 +801,11 @@ pub(super) enum ToolPage {
     ModsPatches,
     RosettaMuseum,
     ResearchCentre,
+    UnknownGames,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -840,6 +841,7 @@ impl ToolPage {
         Self::ModsPatches,
         Self::RosettaMuseum,
         Self::ResearchCentre,
+        Self::UnknownGames,
     ];
 
     pub fn title(self) -> &'static str {
@@ -879,6 +881,7 @@ impl ToolPage {
             Self::ModsPatches => "Mods & Patches",
             Self::RosettaMuseum => "ROSETTA Museum",
             Self::ResearchCentre => "Research Centre",
+            Self::UnknownGames => "Identify unknown games",
         }
     }
 
@@ -975,6 +978,9 @@ impl ToolPage {
             Self::WhatsNew => {
                 "The features added since the last build you installed, each with a button that opens it."
             }
+            Self::UnknownGames => {
+                "List games EmuWiz cannot yet name, and optionally ask Hasheous what they are by SHA-1. Proposals only; nothing is changed."
+            }
         }
     }
 
@@ -1009,6 +1015,7 @@ impl ToolPage {
             Self::HexWorkshop => Section::Mods,
             Self::WhatsNew | Self::RecentlyPlayed => Section::Home,
             Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => Section::Mods,
+            Self::UnknownGames => Section::Games,
         }
     }
 
@@ -1042,6 +1049,7 @@ impl ToolPage {
             Self::HexWorkshop => "Tools",
             Self::WhatsNew | Self::RecentlyPlayed => "Home",
             Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => "Mods & Cheats",
+            Self::UnknownGames => "Games & collection",
         }
     }
 }

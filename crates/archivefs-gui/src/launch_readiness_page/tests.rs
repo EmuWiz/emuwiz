@@ -1471,6 +1471,7 @@ fn appimage_profile_candidate_needs_an_exact_executable_binding() {
             environment
         },
         multidisc: None,
+        flatpak_save_grants: Default::default(),
     };
     let request = retroarch_launch_request(&plan, candidate, Some(&context))
         .expect("one exact verified AppImage binding enables this RetroArch request");
@@ -1503,6 +1504,7 @@ fn nestopia_fixture(dir: &Path) -> (RetroArchLaunchContext, LaunchPlan, LaunchPl
             environment
         },
         multidisc: None,
+        flatpak_save_grants: Default::default(),
     };
     let plan_for = |content: &Path| {
         let mut candidate = ready_candidate();
@@ -1896,8 +1898,36 @@ fn flatpak_candidate_gets_a_plain_play_request_bound_to_the_flatpak_program() {
     state.note_cheats_not_applied(&request, note);
     assert_eq!(state.cheats_left_out_for(&request).as_deref(), Some(note));
 
-    // Preview shows the command Play starts: `flatpak run`, the game's own
-    // folder read-only, and RetroArch's arguments.
+    // Until where this RetroArch keeps saves is known (found off the GUI
+    // thread), no command is shown as fact, and the preview says why.
+    assert!(
+        launch_command_preview(
+            &plan,
+            &candidate,
+            Some(&context),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_none()
+    );
+    assert!(
+        flatpak_preview_note(&candidate, Some(&context))
+            .is_some_and(|note| note.starts_with("Checking where this RetroArch keeps saves"))
+    );
+    // Once known (saves are not kept beside the game), preview shows the
+    // command Play starts: `flatpak run`, the game's own folder read-only,
+    // and RetroArch's arguments.
+    let context = context.with_flatpak_save_grants(
+        crate::emulator_setup::flatpak_save_grants::Snapshot::known(
+            [("mednafen_psx_hw".to_string(), Ok(Vec::new()))].into(),
+        ),
+    );
+    assert_eq!(flatpak_preview_note(&candidate, Some(&context)), None);
     let spec = launch_command_preview(
         &plan,
         &candidate,
@@ -1927,6 +1957,117 @@ fn flatpak_candidate_gets_a_plain_play_request_bound_to_the_flatpak_program() {
             format!("{FLATPAK_DATA}/config/retroarch/cores/mednafen_psx_hw_libretro.so"),
             "/library/PlayStation/Game.bin".to_string(),
         ]
+    );
+}
+
+/// The preview shows exactly what Play grants a Flatpak RetroArch whose
+/// settings keep saves beside the game: the game's folder read-write, found
+/// by the same core function Play's preflight uses (never on the GUI thread
+/// in Blue; here the answer is handed over as the worker would).
+#[test]
+fn flatpak_preview_and_play_agree_when_saves_are_kept_beside_the_game() {
+    use archivefs_core::emulator_environment::EncodedPath;
+    use archivefs_core::launch::installation::Access;
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("home/.var/app/org.libretro.RetroArch");
+    let config = data.join("config/retroarch");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("retroarch.cfg"),
+        "savefiles_in_content_dir = \"true\"\n",
+    )
+    .unwrap();
+    let games = root.path().join("games");
+    std::fs::create_dir_all(&games).unwrap();
+    let game = games.join("Game.bin");
+    std::fs::write(&game, b"game").unwrap();
+    let mut environment = flatpak_environment();
+    let profile = &mut environment.profiles[0];
+    profile.config_directory.path = EncodedPath::from_path(&config);
+    profile.config_file.path = EncodedPath::from_path(&config.join("retroarch.cfg"));
+    profile.cores[0].full_path =
+        EncodedPath::from_path(&config.join("cores/mednafen_psx_hw_libretro.so"));
+    let candidate = flatpak_candidate(game.to_str().unwrap());
+    let plan = plan_with(vec![candidate.clone()]);
+    // What Play's preflight computes for this launch.
+    let play = archivefs_core::launch::execution::flatpak_play_save_grants(
+        &environment.profiles[0],
+        "mednafen_psx_hw",
+        "PSX",
+        &game,
+    )
+    .unwrap();
+    assert_eq!(play.len(), 1);
+    assert_eq!(play[0].path, games);
+    assert_eq!(play[0].access, Access::ReadWrite);
+    let context = retroarch_launch_context(&environment).with_flatpak_save_grants(
+        crate::emulator_setup::flatpak_save_grants::Snapshot::known(
+            [("mednafen_psx_hw".to_string(), Ok(play.clone()))].into(),
+        ),
+    );
+    let spec = launch_command_preview(
+        &plan,
+        &candidate,
+        Some(&context),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a known answer previews the command");
+    let arguments: Vec<_> = spec
+        .arguments
+        .iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    let folder = format!("--filesystem={}", games.display());
+    assert!(arguments.contains(&folder), "{arguments:?}");
+    assert!(
+        !arguments.contains(&format!("{folder}:ro")),
+        "the folder is not also shown read-only: {arguments:?}"
+    );
+    // The command Play builds from the same grants is the one previewed.
+    let identity = preview_identity(&plan);
+    let planned = archivefs_core::launch::build_retroarch_command_plan_with_grants(
+        &identity,
+        &candidate,
+        &environment,
+        &play,
+    )
+    .command
+    .unwrap();
+    assert_eq!(planned.arguments, spec.arguments);
+    // A refusal Play would give is said, and no command is shown as fact.
+    let refused = retroarch_launch_context(&environment).with_flatpak_save_grants(
+        crate::emulator_setup::flatpak_save_grants::Snapshot::known(
+            [(
+                "mednafen_psx_hw".to_string(),
+                Err("they would be lost".to_string()),
+            )]
+            .into(),
+        ),
+    );
+    assert!(
+        launch_command_preview(
+            &plan,
+            &candidate,
+            Some(&refused),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_none()
+    );
+    assert_eq!(
+        flatpak_preview_note(&candidate, Some(&refused)).as_deref(),
+        Some("Play would refuse: they would be lost")
     );
 }
 
@@ -3659,10 +3800,19 @@ mod multidisc {
     }
 
     fn preview(plan: &LaunchPlan, context: &RetroArchLaunchContext) -> LaunchCommandSpec {
+        // A Flatpak launch needs to know where the core keeps its saves.
+        let LaunchTarget::RetroArchCore { core_stem, .. } = &plan.candidates[0].target else {
+            panic!("a RetroArch candidate");
+        };
+        let context = context.clone().with_flatpak_save_grants(
+            crate::emulator_setup::flatpak_save_grants::Snapshot::known(
+                [(core_stem.to_string(), Ok(Vec::new()))].into(),
+            ),
+        );
         launch_command_preview(
             plan,
             &plan.candidates[0],
-            Some(context),
+            Some(&context),
             None,
             None,
             None,

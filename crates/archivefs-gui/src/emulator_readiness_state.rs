@@ -15,6 +15,8 @@ use crate::{
 /// setup overrides that cross those surfaces.
 pub(crate) struct EmulatorReadinessState {
     pub(crate) mesen: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::mesen::Controller>>,
+    pub(crate) flatpak_save_grants:
+        std::sync::Arc<std::sync::Mutex<crate::emulator_setup::flatpak_save_grants::Controller>>,
     pub(crate) hatari: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::hatari::Controller>>,
     pub(crate) beebjit:
         std::sync::Arc<std::sync::Mutex<crate::emulator_setup::beebjit::Controller>>,
@@ -89,6 +91,7 @@ impl Default for EmulatorReadinessState {
     fn default() -> Self {
         Self {
             mesen: Default::default(),
+            flatpak_save_grants: Default::default(),
             cemu: Default::default(),
             hatari: Default::default(),
             beebjit: Default::default(),

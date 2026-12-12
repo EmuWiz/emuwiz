@@ -30,6 +30,7 @@ pub(crate) mod cemu;
 mod controller;
 pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
+pub(crate) mod flatpak_save_grants;
 pub(crate) mod flycast_gdi;
 pub(crate) mod hatari;
 pub(crate) mod hatari_dat;

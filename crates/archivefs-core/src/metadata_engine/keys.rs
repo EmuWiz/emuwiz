@@ -36,11 +36,30 @@ pub fn provider_settings_path(engine_root: &Path) -> PathBuf {
 }
 
 pub fn load_provider_key_files(engine_root: &Path) -> Result<ProviderKeyFiles, String> {
-    Ok(
+    let mut files: ProviderKeyFiles =
         super::read_json(&provider_settings_path(engine_root), MAX_SETTINGS_BYTES)?
-            .unwrap_or_default(),
-    )
+            .unwrap_or_default();
+    // One Hasheous key for every Hasheous lookup: when no key file is named
+    // here, the standard one in the settings folder is used if it exists, so
+    // Game Details, the bulk lookup and the metadata engine need no second
+    // setting. Only its existence is checked here; it is read, with the
+    // owner-only checks, when a lookup is made.
+    if files.hasheous_key_file.is_none()
+        && let Some(path) = default_hasheous_key_file()
+    {
+        files.hasheous_key_file = Some(path);
+    }
+    Ok(files)
 }
+
+/// The standard Hasheous key file in the settings folder, if it exists.
+pub fn default_hasheous_key_file() -> Option<PathBuf> {
+    let path = crate::app_dirs::config_path(HASHEOUS_KEY_FILE_NAME).ok()?;
+    std::fs::symlink_metadata(&path).ok().map(|_| path)
+}
+
+/// The file name of the standard Hasheous key file.
+pub const HASHEOUS_KEY_FILE_NAME: &str = "hasheous-key";
 
 pub fn save_provider_key_files(engine_root: &Path, files: &ProviderKeyFiles) -> Result<(), String> {
     super::write_json(&provider_settings_path(engine_root), files)

@@ -583,6 +583,9 @@ pub(crate) struct RetroArchLaunchContext {
     environment: RetroArchEnvironmentReport,
     /// Verified media set(s) of the focused game, for playlist handoff.
     pub(crate) multidisc: Option<crate::multidisc_launch_view::MultiDiscLaunchContext>,
+    /// What Play shows a Flatpak RetroArch for the focused game because of
+    /// where its settings keep saves, found off the GUI thread.
+    pub(crate) flatpak_save_grants: crate::emulator_setup::flatpak_save_grants::Snapshot,
 }
 
 pub(crate) fn retroarch_launch_context(
@@ -610,7 +613,57 @@ pub(crate) fn retroarch_launch_context(
         appimage_executables,
         environment: environment.clone(),
         multidisc: None,
+        flatpak_save_grants: Default::default(),
     }
+}
+
+/// The focused game's Flatpak save grants (see
+/// [`crate::emulator_setup::flatpak_save_grants`]) for every Flatpak
+/// RetroArch candidate in `plan`. Never reads anything itself.
+pub(crate) fn flatpak_save_grants(
+    controller: &std::sync::Arc<
+        std::sync::Mutex<crate::emulator_setup::flatpak_save_grants::Controller>,
+    >,
+    plan: &LaunchPlan,
+    environment: &RetroArchEnvironmentReport,
+    focused: Option<&Path>,
+) -> crate::emulator_setup::flatpak_save_grants::Snapshot {
+    use crate::emulator_setup::flatpak_save_grants::{Controller, Selection, Snapshot};
+    let (Some(path), Some(platform_id)) = (focused, plan.platform_id.as_ref()) else {
+        return Snapshot::default();
+    };
+    let mut core_stems: Vec<String> = Vec::new();
+    let mut flatpak = None;
+    for candidate in &plan.candidates {
+        if let LaunchTarget::RetroArchCore {
+            profile, core_stem, ..
+        } = &candidate.target
+            && profile.profile_kind == ProfileKind::Flatpak
+        {
+            flatpak.get_or_insert(*profile);
+            if !core_stems.contains(core_stem) {
+                core_stems.push(core_stem.clone());
+            }
+        }
+    }
+    let Some(profile) = flatpak.and_then(|wanted| {
+        environment
+            .profiles
+            .iter()
+            .find(|p| p.profile_kind == wanted.profile_kind && p.scope == wanted.scope)
+    }) else {
+        return Snapshot::default();
+    };
+    Controller::snapshot(
+        controller,
+        Selection {
+            path: path.to_path_buf(),
+            platform_id: platform_id.clone(),
+            core_stems,
+            settings: profile.config_file.path.display.clone(),
+        },
+        profile,
+    )
 }
 
 impl RetroArchLaunchContext {
@@ -619,6 +672,14 @@ impl RetroArchLaunchContext {
         multidisc: Option<crate::multidisc_launch_view::MultiDiscLaunchContext>,
     ) -> Self {
         self.multidisc = multidisc;
+        self
+    }
+
+    pub(crate) fn with_flatpak_save_grants(
+        mut self,
+        grants: crate::emulator_setup::flatpak_save_grants::Snapshot,
+    ) -> Self {
+        self.flatpak_save_grants = grants;
         self
     }
 
@@ -5492,6 +5553,8 @@ fn show_launch_recipe(
             for (index, argument) in command.arguments.iter().enumerate() {
                 detail_label(ui, &format!("[{index}]"), &argument.to_string_lossy());
             }
+        } else if let Some(note) = flatpak_preview_note(candidate, retroarch) {
+            detail_label(ui, "Command", &note);
         } else {
             detail_label(ui, "Command", "Final command resolved at launch");
         }
@@ -5514,6 +5577,46 @@ fn show_launch_recipe(
             .color(theme::muted(ui)),
         );
     });
+}
+
+/// What Play adds for a Flatpak RetroArch candidate because of where its
+/// settings keep saves: `None` while not known yet (or not a RetroArch
+/// candidate), `Some(Err)` when Play would refuse.
+fn flatpak_play_grants<'a>(
+    candidate: &LaunchCandidate,
+    retroarch: Option<&'a RetroArchLaunchContext>,
+) -> Option<&'a crate::emulator_setup::flatpak_save_grants::Grants> {
+    let LaunchTarget::RetroArchCore { core_stem, .. } = &candidate.target else {
+        return None;
+    };
+    retroarch?.flatpak_save_grants.for_core(core_stem)
+}
+
+/// Why a Flatpak RetroArch candidate's command is not shown yet, or what
+/// Play would refuse with.
+fn flatpak_preview_note(
+    candidate: &LaunchCandidate,
+    retroarch: Option<&RetroArchLaunchContext>,
+) -> Option<String> {
+    let LaunchTarget::RetroArchCore { profile, .. } = &candidate.target else {
+        return None;
+    };
+    if profile.profile_kind != ProfileKind::Flatpak
+        || matches!(
+            multidisc_decision(candidate, retroarch, None),
+            archivefs_core::launch::MultiDiscLaunch::Playlist(_)
+        )
+    {
+        return None;
+    }
+    match flatpak_play_grants(candidate, retroarch) {
+        None => Some(
+            "Checking where this RetroArch keeps saves for this game; the command is shown once that is known"
+                .into(),
+        ),
+        Some(Err(why)) => Some(format!("Play would refuse: {why}")),
+        Some(Ok(_)) => None,
+    }
 }
 
 fn preview_identity(plan: &LaunchPlan) -> CanonicalIdentityStatus {
@@ -5547,11 +5650,17 @@ fn launch_command_preview(
             let decision = multidisc_decision(candidate, retroarch, None);
             // A Flatpak RetroArch handed a playlist is shown the playlist and
             // every disc's folder: the preview lists exactly what Play grants.
+            // Otherwise a Flatpak RetroArch is shown what Play adds because
+            // of where its settings keep saves, found off the GUI thread; a
+            // command is shown only once that is known (and Play would start).
             let grants = match &decision {
                 archivefs_core::launch::MultiDiscLaunch::Playlist(playlist)
                     if profile.profile_kind == ProfileKind::Flatpak =>
                 {
                     archivefs_core::launch::multidisc_launch::flatpak_playlist_grants(playlist)
+                }
+                _ if profile.profile_kind == ProfileKind::Flatpak => {
+                    flatpak_play_grants(candidate, retroarch)?.clone().ok()?
                 }
                 _ => Vec::new(),
             };

@@ -56,11 +56,25 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
     let note = match action {
         FolderAction::Load => None,
         FolderAction::Confirm(chosen) => {
+            // A folder that is away cannot be confirmed; one of them must not
+            // stop the folders that can. Say how many were left for later.
+            let prober = archivefs_core::source_availability::SourceProber::live();
+            let (here, away): (Vec<_>, Vec<_>) = chosen.iter().cloned().partition(|(folder, _)| {
+                folders::reach(&prober, folder) == folders::Reach::Reachable
+            });
+            if here.is_empty() {
+                return Err(away_text(&away));
+            }
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
             let applied =
-                folders::confirm(&mut database, &store, chosen).map_err(|e| e.to_string())?;
-            Some(confirmed_note(chosen.len(), &applied))
+                folders::confirm(&mut database, &store, &here).map_err(|e| e.to_string())?;
+            let mut note = confirmed_note(here.len(), &applied);
+            if !away.is_empty() {
+                note.push(' ');
+                note.push_str(&away_text(&away));
+            }
+            Some(note)
         }
         FolderAction::Undo(chosen) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
@@ -90,6 +104,20 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         candidates,
         note,
     })
+}
+
+/// Why folders were left out: they cannot be reached now.
+fn away_text(away: &[(PathBuf, String)]) -> String {
+    match away {
+        [(folder, _)] => format!(
+            "{} cannot be reached now (drive not connected, not answering, or the folder moved), so it was not confirmed. Nothing was changed there.",
+            folder.display()
+        ),
+        _ => format!(
+            "{} folders cannot be reached now (drive not connected, or folders moved) and were not confirmed. Nothing was changed there.",
+            away.len()
+        ),
+    }
 }
 
 fn plural(n: usize) -> &'static str {
@@ -137,7 +165,10 @@ pub(super) fn confirmed_note(folders: usize, applied: &Applied) -> String {
 /// Whether a candidate may be ticked: something to confirm, and every game
 /// in the folder agrees.
 pub(super) fn offerable(candidate: &Candidate) -> bool {
-    candidate.games > 0 && candidate.mixed == 0 && !candidate.already_confirmed
+    candidate.games > 0
+        && candidate.mixed == 0
+        && !candidate.already_confirmed
+        && candidate.reachable()
 }
 
 pub(super) fn state_text(state: RuleState) -> &'static str {
@@ -206,7 +237,9 @@ impl App {
                     self.load(false);
                 }
             }
-            Err(error) => state.error = Some(error),
+            Err(error) => {
+                state.error = Some(error.trim_start_matches("database error: ").to_string())
+            }
         }
     }
 
@@ -233,7 +266,12 @@ impl App {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 if busy {
-                    ui.label("Working…");
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            "Working on your game list… Buttons wait until this finishes. A large library can take a minute or two.",
+                        );
+                    });
                 }
                 // The warning stays where the choice is made.
                 ui.label("Accepting is your choice, not identification: Play still checks each file.");
@@ -249,10 +287,26 @@ impl App {
                     ui.label("Nothing to confirm.");
                 }
                 let ready = offered.iter().filter(|c| offerable(c)).count();
-                if ready > 1
-                    && page_kit::primary_button(ui, &format!("Accept all {ready} that agree")).clicked()
-                    && !busy
-                {
+                let away_count = offered
+                    .iter()
+                    .filter(|c| !c.reachable() && c.games > 0 && c.mixed == 0 && !c.already_confirmed)
+                    .count();
+                if away_count > 0 {
+                    ui.label(format!(
+                        "{away_count} folder{} cannot be reached now (drive not connected, not answering, or the folder moved). {} not offered until {} back.",
+                        plural(away_count),
+                        if away_count == 1 { "It is" } else { "They are" },
+                        if away_count == 1 { "it is" } else { "they are" },
+                    ));
+                }
+                let accept_all = ready > 1
+                    && ui
+                        .add_enabled_ui(!busy, |ui| {
+                            page_kit::primary_button(ui, &format!("Accept all {ready} that agree"))
+                                .clicked()
+                        })
+                        .inner;
+                if accept_all {
                     action = Some(FolderAction::Confirm(
                         offered
                             .iter()
@@ -284,6 +338,16 @@ impl App {
                             page_kit::status_chip(ui, "Mixed: not offered", Chip::Problem);
                         } else if candidate.conflicts > 0 || candidate.left_out > 0 {
                             page_kit::status_chip(ui, "Some games keep their own", Chip::Attention);
+                        } else if !candidate.reachable() && candidate.games > 0 {
+                            page_kit::status_chip(
+                                ui,
+                                if candidate.reach == folders::Reach::NotAnswering {
+                                    "Storage not answering"
+                                } else {
+                                    "Not reachable now"
+                                },
+                                Chip::Attention,
+                            );
                         } else if offerable(candidate) {
                             page_kit::status_chip(ui, "All agree", Chip::Good);
                         }
@@ -294,8 +358,11 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if offerable(candidate)
-                            && page_kit::primary_button(ui, "Accept").clicked()
-                            && !busy
+                            && ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    page_kit::primary_button(ui, "Accept").clicked()
+                                })
+                                .inner
                         {
                             action = Some(FolderAction::Confirm(vec![key.clone()]));
                             state.ticked.remove(&key);
@@ -407,6 +474,7 @@ mod tests {
             conflicts,
             mixed,
             already_confirmed: false,
+            reach: folders::Reach::Reachable,
         }
     }
 
@@ -420,6 +488,55 @@ mod tests {
         assert!(text.contains("1 left out"), "{text}");
         assert!(text.contains("2 keep another system"), "{text}");
         assert!(text.contains("not offered"), "{text}");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_reached_is_not_offered() {
+        let mut away = candidate(3, 0, 0, 0);
+        away.reach = folders::Reach::NotAnswering;
+        assert!(!offerable(&away));
+        assert!(offerable(&candidate(3, 0, 0, 0)));
+    }
+
+    #[test]
+    fn storage_that_does_not_answer_is_not_reachable_and_does_not_stall_the_page() {
+        use archivefs_core::source_availability::Bounded;
+        assert_eq!(
+            folders::reach_of(Bounded::Stalled),
+            folders::Reach::NotAnswering
+        );
+        assert_eq!(
+            folders::reach_of(Bounded::BudgetSpent),
+            folders::Reach::NotAnswering
+        );
+        assert_eq!(
+            folders::reach_of(Bounded::NotStarted),
+            folders::Reach::NotAnswering
+        );
+        assert_eq!(folders::reach_of(Bounded::Absent), folders::Reach::NotThere);
+        // A real folder and a missing one, through the shared bounded reader.
+        let prober = archivefs_core::source_availability::SourceProber::live().with_own_ledger();
+        let here = tempfile::tempdir().unwrap();
+        assert_eq!(
+            folders::reach(&prober, here.path()),
+            folders::Reach::Reachable
+        );
+        assert_eq!(
+            folders::reach(&prober, &here.path().join("gone")),
+            folders::Reach::NotThere
+        );
+    }
+
+    #[test]
+    fn unreachable_folders_are_explained_not_swallowed() {
+        let one = away_text(&[(PathBuf::from("/mnt/gone/C64"), "Commodore 64".into())]);
+        assert!(one.contains("/mnt/gone/C64"), "{one}");
+        assert!(one.contains("Nothing was changed"), "{one}");
+        let many = away_text(&[
+            (PathBuf::from("/a"), "x".into()),
+            (PathBuf::from("/b"), "y".into()),
+        ]);
+        assert!(many.starts_with("2 folders"), "{many}");
     }
 
     #[test]

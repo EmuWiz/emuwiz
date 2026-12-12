@@ -7,6 +7,7 @@ use eframe::egui;
 
 use super::App;
 use super::identity_review_page::{CheckSummary, summarize_platform};
+use super::routes::{Route, ToolPage};
 use crate::ui::page_kit::{self, Chip};
 
 /// The per-system tally, kept until the library is read again.
@@ -184,6 +185,22 @@ impl App {
                  deleted here, and identifying is optional; you do not need it to play. \
                  Identified means an exact content fingerprint matched trusted catalogue data.",
             );
+        });
+    }
+
+    /// The optional second stage: games no catalogue can name, looked up on
+    /// Hasheous. Suggestions only; never counted as identified here.
+    pub(super) fn identify_online_entry(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        page_kit::card_frame(ui, |ui| {
+            ui.strong("Games your catalogues can\u{2019}t name?");
+            ui.label(
+                "Optionally ask Hasheous, an online service, what they are. Results are \
+                 suggestions, shown separately from catalogue identification.",
+            );
+            if page_kit::secondary_button(ui, "Identify unknown games online").clicked() {
+                self.go(Route::Tool(ToolPage::UnknownGames));
+            }
         });
     }
 

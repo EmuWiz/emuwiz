@@ -419,6 +419,27 @@ impl RepairHistoryPageState {
                     return;
                 }
             };
+            // A step of a bulk rename: one Undo puts every step back.
+            if archivefs_core::dat::rom_organisation::game_rename::rename_group_of(&transaction)
+                .is_some()
+            {
+                let message = match archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+                    &journal_dir,
+                    &transaction.transaction_id,
+                    &cancel,
+                ) {
+                    Ok(_) => match read_journal(&path) {
+                        Ok(transaction) => UndoMessage::Done(Box::new(RollbackOutcome {
+                            result: archivefs_core::dat::rename_apply::RollbackResult::FullyRolledBack,
+                            transaction,
+                        })),
+                        Err(error) => UndoMessage::Failed(format!("journal unreadable: {error}")),
+                    },
+                    Err(why) => UndoMessage::Failed(why),
+                };
+                let _ = sender.send(message);
+                return;
+            }
             let result = crate::optical_conversion_page::rollback_journal_transaction(
                 &mut transaction,
                 &journal_dir,
@@ -708,7 +729,19 @@ fn visible_transaction_ids(
         .collect()
 }
 
-fn state_visible_transaction_ids(state: &RepairHistoryPageState) -> Vec<String> {
+/// A bulk rename made in several steps shows as one row: the newest step
+/// stands for the group, the older steps are hidden behind it.
+fn hidden_group_step(state: &RepairHistoryPageState, id: &str) -> bool {
+    use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
+    let Some(group) = state.transaction_by_id(id).and_then(rename_group_of) else {
+        return false;
+    };
+    state.transactions.iter().any(|other| {
+        rename_group_of(other).is_some_and(|g| g.id == group.id && g.step > group.step)
+    })
+}
+
+pub(crate) fn state_visible_transaction_ids(state: &RepairHistoryPageState) -> Vec<String> {
     visible_transaction_ids(&state.transactions, false, &state.search_query)
         .into_iter()
         .filter(|id| {
@@ -722,6 +755,9 @@ fn state_visible_transaction_ids(state: &RepairHistoryPageState) -> Vec<String> 
                     .is_some_and(|row| row.tier == presentation::Tier::TechnicalInvalid)
         })
         .filter(|id| state.show_archived || !state.is_archived(id))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter(|id| !hidden_group_step(state, id))
         .filter(|id| {
             !state.stale_only
                 || state
@@ -828,6 +864,14 @@ fn transaction_headline(transaction: &RenameTransaction) -> String {
     let Some(first) = transaction.entries.first() else {
         return "No entries recorded".to_string();
     };
+    if let Some(group) =
+        archivefs_core::dat::rom_organisation::game_rename::rename_group_of(transaction)
+    {
+        return format!(
+            "Renamed {} games in {} steps (step {} of {}); Undo puts every step back",
+            group.games, group.of, group.step, group.of
+        );
+    }
     let headline = format!("{} -> {}", first.original_basename, first.proposed_basename);
     match transaction.entries.len() - 1 {
         0 => headline,
@@ -1389,6 +1433,10 @@ fn show_transaction_row(
             }
             if undo_clicked {
                 state.open_undo_confirmation(&transaction.transaction_id);
+                // The confirmation window is drawn at the top of the next
+                // frame; without this the first click showed nothing until
+                // something else (a second click) woke the page.
+                ui.ctx().request_repaint();
             }
         });
 

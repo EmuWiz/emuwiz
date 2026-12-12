@@ -3,6 +3,7 @@
 //! for writing.
 
 use super::{CardFormat, MAX_CARD_BYTES, PS2_MAGIC};
+use crate::persistent_state_inventory::{PersistentStateRoot, PersistentStateType, StateEmulator};
 use crate::save_state_orchestration::inventory_configured_state;
 use serde::Serialize;
 use std::fs;
@@ -26,6 +27,45 @@ pub struct CardSearch {
 }
 
 const PS1_CARD: u64 = ps1_memcard::CAPACITY as u64;
+
+/// Roots that make the persistent-state inventory (Save Centre) list the very
+/// cards this search found, so the two pages cannot disagree about which
+/// cards exist. A card that is already a root of its own is skipped. A broader
+/// root that merely contains a card (a RetroArch saves folder) lists it as a
+/// plain save, so the card is still added here and
+/// `PersistentStateInventory::keep_cards_as_cards` removes that duplicate.
+/// Card folders (PCSX2's folder format) are left to the Memory cards page.
+pub fn card_state_roots(
+    cards: &[FoundCard],
+    existing: &[PersistentStateRoot],
+) -> Vec<PersistentStateRoot> {
+    let mut added: Vec<PersistentStateRoot> = Vec::new();
+    for card in cards {
+        if card.format == CardFormat::Pcsx2Folder {
+            continue;
+        }
+        if existing
+            .iter()
+            .chain(added.iter())
+            .any(|root| root.path == card.path)
+        {
+            continue;
+        }
+        let emulator = match card.emulator.as_deref() {
+            Some("PCSX2") => StateEmulator::Pcsx2,
+            Some("DuckStation") => StateEmulator::DuckStation,
+            Some("RetroArch") => StateEmulator::RetroArch,
+            Some("RPCS3") => StateEmulator::Rpcs3,
+            _ => StateEmulator::Unknown,
+        };
+        added.push(PersistentStateRoot::configured(
+            emulator,
+            card.path.clone(),
+            Some(PersistentStateType::MemoryCard),
+        ));
+    }
+    added
+}
 
 /// What kind of card `path` is, from its size and header. Reads at most a
 /// few kilobytes; the full structure is checked when the card is opened.

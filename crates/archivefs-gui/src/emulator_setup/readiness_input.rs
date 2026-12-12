@@ -2185,12 +2185,24 @@ impl ReadinessSources<'_> {
             .map_or(standalone_scans_complete, |snapshot| {
                 snapshot.inspection.is_some() || snapshot.error.is_some()
             });
+        // What Play shows a Flatpak RetroArch because of where it keeps
+        // saves, found off the GUI thread for the launch command preview.
+        let flatpak_save_grants = match &self.readiness.retroarch_profiles {
+            RetroArchProfilesState::Ready(discovery) => launch_readiness_page::flatpak_save_grants(
+                &self.readiness.flatpak_save_grants,
+                &plan,
+                &discovery.environment,
+                focused,
+            ),
+            _ => Default::default(),
+        };
         LaunchReadinessInput::Plan {
             plan,
             retroarch: match &self.readiness.retroarch_profiles {
                 RetroArchProfilesState::Ready(discovery) => Some(
                     launch_readiness_page::retroarch_launch_context(&discovery.environment)
-                        .with_multidisc(multidisc.clone()),
+                        .with_multidisc(multidisc.clone())
+                        .with_flatpak_save_grants(flatpak_save_grants),
                 ),
                 RetroArchProfilesState::NotScanned
                 | RetroArchProfilesState::Scanning { .. }

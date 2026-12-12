@@ -1168,7 +1168,12 @@ pub(crate) enum HasheousCheckOutcome {
     NoMatch,
     Found(Vec<EvidenceObservation>),
     Timeout,
-    RateLimited,
+    /// Hasheous asked EmuWiz to slow down; the seconds are its Retry-After.
+    RateLimited(Option<u64>),
+    /// Hasheous refused the key that was sent (or asked for one).
+    AuthRefused,
+    /// The person's key file cannot be used, said plainly; nothing was sent.
+    KeyProblem(String),
     NetworkError(String),
 }
 
@@ -1185,13 +1190,34 @@ pub(crate) fn run_hasheous_check<
     transport: &T,
     sha1_hash: &str,
 ) -> HasheousCheckOutcome {
-    let client = HasheousClient::new(config, transport);
+    run_hasheous_check_keyed(config, transport, sha1_hash, None)
+}
+
+/// [`run_hasheous_check`] with the person's own Hasheous application key,
+/// when one is given. The key is read from its file by the caller, held only
+/// for this call, and is never part of an outcome, an error or a log line.
+pub(crate) fn run_hasheous_check_keyed<
+    T: archivefs_core::identity_source::hasheous::client::HasheousTransport,
+>(
+    config: &HasheousConfig,
+    transport: &T,
+    sha1_hash: &str,
+    key: Option<&archivefs_core::metadata_engine::keys::ProviderKey>,
+) -> HasheousCheckOutcome {
     let hash_set = HasheousHashSet {
         sha1: Some(sha1_hash.to_string()),
         ..Default::default()
     };
     let cancel: Option<&AtomicBool> = None;
-    match client.lookup(&hash_set, cancel) {
+    let looked_up = match key {
+        Some(key) => key.with_value(|value| {
+            HasheousClient::new(config, transport)
+                .with_client_api_key(Some(value))
+                .lookup(&hash_set, cancel)
+        }),
+        None => HasheousClient::new(config, transport).lookup(&hash_set, cancel),
+    };
+    match looked_up {
         Ok(HasheousLookupOutcome::Found(response)) => {
             let observations = observations_from_hash_lookup(
                 &response,
@@ -1208,7 +1234,13 @@ pub(crate) fn run_hasheous_check<
         Ok(HasheousLookupOutcome::NoMatch) => HasheousCheckOutcome::NoMatch,
         Err(HasheousRequestError::Disabled) => HasheousCheckOutcome::Disabled,
         Err(HasheousRequestError::Timeout) => HasheousCheckOutcome::Timeout,
-        Err(HasheousRequestError::RateLimited { .. }) => HasheousCheckOutcome::RateLimited,
+        Err(HasheousRequestError::RateLimited {
+            retry_after_secs, ..
+        }) => HasheousCheckOutcome::RateLimited(retry_after_secs),
+        Err(
+            HasheousRequestError::Authentication { .. }
+            | HasheousRequestError::PermissionDenied { .. },
+        ) => HasheousCheckOutcome::AuthRefused,
         Err(other) => HasheousCheckOutcome::NetworkError(other.detail()),
     }
 }
@@ -1222,7 +1254,50 @@ pub(crate) fn run_hasheous_check_live(
     sha1_hash: &str,
 ) -> HasheousCheckOutcome {
     let transport = UreqTransport::new(config.timeout);
-    run_hasheous_check(config, &transport, sha1_hash)
+    // The person's own key, if the key file exists and is safe. Anonymous
+    // otherwise: a missing key never stops a lookup.
+    let key = hasheous_key();
+    // A key file that cannot be used is said so and nothing is sent: it never
+    // silently becomes an anonymous request.
+    if let KeyState::Unusable(why) = &key {
+        return HasheousCheckOutcome::KeyProblem(why.clone());
+    }
+    let outcome = match &key {
+        KeyState::Loaded(key) => run_hasheous_check_keyed(config, &transport, sha1_hash, Some(key)),
+        _ => run_hasheous_check_keyed(config, &transport, sha1_hash, None),
+    };
+    match (&key, outcome) {
+        (KeyState::Loaded(_), HasheousCheckOutcome::AuthRefused) => {
+            HasheousCheckOutcome::KeyProblem(
+                "Hasheous did not accept your key. Check the key in your Hasheous key file. No anonymous lookup was made instead.".to_string(),
+            )
+        }
+        (KeyState::None, HasheousCheckOutcome::AuthRefused) => HasheousCheckOutcome::KeyProblem(
+            "Hasheous asked for a key. Put your Hasheous key in a file named hasheous-key in the EmuWiz settings folder (owner-only, chmod 600).".to_string(),
+        ),
+        (_, outcome) => outcome,
+    }
+}
+
+/// What the Hasheous key file is, for a lookup or a status line. The key
+/// itself is never part of this: only whether one is usable and, if not, why.
+pub(crate) enum KeyState {
+    /// No key file: lookups are anonymous, which Hasheous allows.
+    None,
+    Loaded(archivefs_core::metadata_engine::keys::ProviderKey),
+    /// A key file exists but cannot be used (link, open permissions, ...).
+    Unusable(String),
+}
+
+pub(crate) fn hasheous_key() -> KeyState {
+    use archivefs_core::metadata_engine::keys::{ProviderKey, default_hasheous_key_file};
+    match default_hasheous_key_file() {
+        None => KeyState::None,
+        Some(path) => match ProviderKey::load("Hasheous", Some(&path)) {
+            Ok(key) => KeyState::Loaded(key),
+            Err(why) => KeyState::Unusable(why),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1359,8 +1434,20 @@ fn hasheous_status_line(outcome: &HasheousCheckOutcome) -> (String, widgets::Sta
             "Hasheous: timed out".to_string(),
             widgets::StatusTone::Blocked,
         ),
-        HasheousCheckOutcome::RateLimited => (
+        HasheousCheckOutcome::RateLimited(Some(seconds)) => (
+            format!("Hasheous: rate limited, it asked to wait {seconds} seconds"),
+            widgets::StatusTone::Blocked,
+        ),
+        HasheousCheckOutcome::RateLimited(None) => (
             "Hasheous: rate limited, try again later".to_string(),
+            widgets::StatusTone::Blocked,
+        ),
+        HasheousCheckOutcome::AuthRefused => (
+            "Hasheous: the key was not accepted; nothing more was sent".to_string(),
+            widgets::StatusTone::Blocked,
+        ),
+        HasheousCheckOutcome::KeyProblem(why) => (
+            format!("Hasheous: your key file cannot be used ({why}); nothing was sent"),
             widgets::StatusTone::Blocked,
         ),
         HasheousCheckOutcome::NetworkError(detail) => {
@@ -3030,7 +3117,10 @@ mod tests {
             }),
         };
         let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
-        assert!(matches!(outcome, HasheousCheckOutcome::RateLimited));
+        assert!(matches!(
+            outcome,
+            HasheousCheckOutcome::RateLimited(Some(30))
+        ));
     }
 
     #[test]
@@ -3073,7 +3163,7 @@ mod tests {
     #[test]
     fn hasheous_timeout_and_rate_limited_are_distinct_states() {
         let (timeout_line, _) = hasheous_status_line(&HasheousCheckOutcome::Timeout);
-        let (rate_line, _) = hasheous_status_line(&HasheousCheckOutcome::RateLimited);
+        let (rate_line, _) = hasheous_status_line(&HasheousCheckOutcome::RateLimited(None));
         assert_ne!(timeout_line, rate_line);
     }
 

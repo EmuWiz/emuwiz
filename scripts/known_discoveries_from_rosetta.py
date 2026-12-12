@@ -143,7 +143,7 @@ def from_plain_txt(path, lines):
 
 def from_notes_json(path):
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("format") != 1:
+    if not isinstance(data, dict) or data.get("format") != 1:
         return []
     system, game = system_name(data.get("system", "")), data.get("game", path.stem)
     rev = data.get("revision", {})
@@ -359,7 +359,7 @@ def collect(root, published):
                 found += from_cht_or_txt(path)
             elif path.suffix == ".json" and rel[0] != "catalogue":
                 found += from_notes_json(path)
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
             print(f"skipped {path}: {error}", file=sys.stderr)
     names, verified = {}, set()
     if (root / "CATALOGUE.md").is_file():

@@ -150,6 +150,7 @@ pub fn relink_text(
     };
     let mut changed = 0;
     let mut replaced: Vec<(String, String)> = Vec::new();
+    let mut relabelled: Vec<(String, String)> = Vec::new();
     for item in items {
         let Some(path) = item.get("path").and_then(Value::as_str) else {
             continue;
@@ -171,6 +172,20 @@ pub fn relink_text(
                 new_path.push_str(member);
             }
             replaced.push((path.to_owned(), new_path.clone()));
+            // The label follows the file name only while it is the title
+            // RetroArch derived from the old name; a label the person edited
+            // stays. The same rule runs backwards on Undo.
+            if let Some(game) = listed_game(file, |game| moves.contains_key(game))
+                && game == Path::new(file)
+                && let Some(new_file) = moves.get(game)
+                && let Some(label) = item.get("label").and_then(Value::as_str)
+            {
+                let (old_label, new_label) = (label_for(game), label_for(new_file));
+                if label == old_label && old_label != new_label {
+                    relabelled.push((old_label, new_label.clone()));
+                    item["label"] = Value::String(new_label);
+                }
+            }
             item["path"] = Value::String(new_path);
             changed += 1;
         }
@@ -182,7 +197,8 @@ pub fn relink_text(
     // order, spacing and every other byte stay as RetroArch wrote them and an
     // Undo restores the file exactly. Used only when the edited text parses to
     // exactly the intended playlist; otherwise the playlist is re-serialised.
-    if let Some(out) = replace_paths_in_place(text, &replaced)
+    if let Some(out) = replace_values_in_place(text, "path", &replaced)
+        && let Some(out) = replace_values_in_place_if_any(&out, "label", &relabelled)
         && serde_json::from_str::<Value>(&out).ok().as_ref() == Some(&value)
     {
         return Ok(Some((out, changed)));
@@ -192,10 +208,29 @@ pub fn relink_text(
     Ok(Some((out, changed)))
 }
 
-/// `text` with each old `"path"` value replaced by its new one, leaving every
+/// The label RetroArch gives a game: its file name without the extension.
+fn label_for(game: &Path) -> String {
+    crate::file_name_titles(game).0
+}
+
+/// [`replace_values_in_place`] when there is anything to replace.
+fn replace_values_in_place_if_any(
+    text: &str,
+    key: &str,
+    replaced: &[(String, String)],
+) -> Option<String> {
+    if replaced.is_empty() {
+        Some(text.to_owned())
+    } else {
+        replace_values_in_place(text, key, replaced)
+    }
+}
+
+/// `text` with each old `"<key>"` value replaced by its new one, leaving every
 /// other byte alone. `None` when an old value is not written in the plain
 /// form `serde_json` produces (the caller then re-serialises instead).
-fn replace_paths_in_place(text: &str, replaced: &[(String, String)]) -> Option<String> {
+fn replace_values_in_place(text: &str, key: &str, replaced: &[(String, String)]) -> Option<String> {
+    let key_literal = format!("\"{key}\"");
     let mut out = text.to_owned();
     let mut done: Vec<&str> = Vec::new();
     for (old, new) in replaced {
@@ -213,7 +248,7 @@ fn replace_paths_in_place(text: &str, replaced: &[(String, String)]) -> Option<S
             let is_path_value = before
                 .trim_end()
                 .strip_suffix(':')
-                .is_some_and(|key| key.trim_end().ends_with("\"path\""));
+                .is_some_and(|name| name.trim_end().ends_with(&key_literal));
             result.push_str(before);
             if is_path_value {
                 result.push_str(&new_literal);
@@ -392,6 +427,33 @@ mod tests {
         assert_eq!(v["items"][0]["crc32"], "00|crc");
         assert_eq!(v["items"][1]["path"], "/games/snes/Other.zip");
         assert_eq!(v["version"], "1.5");
+    }
+
+    fn renames() -> BTreeMap<PathBuf, PathBuf> {
+        BTreeMap::from([(
+            PathBuf::from("/games/snes/zelda_FINAL v2.sfc"),
+            PathBuf::from("/games/snes/Zelda (USA).sfc"),
+        )])
+    }
+
+    /// A playlist label derived from the old file name follows a rename and
+    /// comes back on Undo; a label the person edited is left alone.
+    #[test]
+    fn a_label_made_from_the_old_file_name_follows_a_rename_and_its_undo() {
+        let original = "{\n  \"items\": [\n    {\n      \"path\": \"/games/snes/zelda_FINAL v2.sfc\",\n      \"label\": \"zelda_FINAL v2\"\n    }\n  ]\n}";
+        let (renamed, n) = relink_text(original, &renames()).unwrap().unwrap();
+        assert_eq!(n, 1);
+        let v: Value = serde_json::from_str(&renamed).unwrap();
+        assert_eq!(v["items"][0]["path"], "/games/snes/Zelda (USA).sfc");
+        assert_eq!(v["items"][0]["label"], "Zelda (USA)");
+        let back: BTreeMap<PathBuf, PathBuf> = renames().into_iter().map(|(a, b)| (b, a)).collect();
+        let (undone, _) = relink_text(&renamed, &back).unwrap().unwrap();
+        assert_eq!(undone, original, "Undo restores the playlist exactly");
+
+        let edited = r#"{"items":[{"path":"/games/snes/zelda_FINAL v2.sfc","label":"My Zelda"}]}"#;
+        let (kept, _) = relink_text(edited, &renames()).unwrap().unwrap();
+        let v: Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(v["items"][0]["label"], "My Zelda");
     }
 
     #[test]

@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownLoading, KnownTier,
-    MuseumKind, load_known_discoveries,
+    KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownLoading, KnownRefreshReport,
+    KnownTier, MuseumKind, PREVIOUS_LIST_NAME, load_known_discoveries, refresh_known_discoveries,
+    undo_refresh,
 };
 use eframe::egui;
 
@@ -38,7 +39,12 @@ pub(super) struct KnownView {
     query: String,
     /// Search results, recomputed only when the query or the list changes.
     found: Vec<KnownDiscovery>,
-    found_for: Option<(String, Option<MuseumKind>)>,
+    found_for: Option<(String, Option<MuseumKind>, Option<String>)>,
+    /// One exact system being browsed (`None` = every system).
+    system: Option<String>,
+    /// Playable discoveries shown first when nothing is searched.
+    featured: Option<Vec<KnownDiscovery>>,
+    refresh: Refresh,
     /// The Museum group being browsed; `None` shows nothing until a search.
     kind: Option<MuseumKind>,
     /// Entries for the picked game, recomputed only when the game changes.
@@ -57,6 +63,9 @@ impl Default for KnownView {
             query: String::new(),
             found: Vec::new(),
             found_for: None,
+            system: None,
+            featured: None,
+            refresh: Refresh::default(),
             kind: None,
             for_game: Vec::new(),
             for_game_key: None,
@@ -95,7 +104,160 @@ fn start_load(ctx: &egui::Context, chosen: Option<PathBuf>) -> Load {
     Load::Loading(receiver)
 }
 
+/// The list ROSETTA keeps ready for a refresh.
+fn refresh_source() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    Some(home.join("rosetta-collection/discoveries/export/known-discoveries-index.json"))
+}
+
+fn list_path() -> Option<PathBuf> {
+    archivefs_core::app_dirs::data_path("known-discoveries")
+        .ok()
+        .map(|folder| folder.join("index.json"))
+}
+
+/// A refresh or an Undo in progress, and what the last one did.
+#[derive(Default)]
+struct Refresh {
+    running: Option<Receiver<Result<Option<KnownRefreshReport>, String>>>,
+    note: String,
+    failed: bool,
+    undo_ready: bool,
+}
+
+fn count_line(total: usize, counts: [usize; 4]) -> String {
+    let groups: Vec<String> = MuseumKind::ALL
+        .into_iter()
+        .zip(counts)
+        .map(|(kind, n)| format!("{} {n}", kind.label().to_lowercase()))
+        .collect();
+    format!("{total} entries ({})", groups.join(", "))
+}
+
 impl KnownView {
+    /// Refresh from ROSETTA's list, or undo the last refresh, on a worker.
+    fn start_refresh(&mut self, ctx: &egui::Context, undo: bool) {
+        let (sender, receiver) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let answer = (|| {
+                let dest = list_path().ok_or("the EmuWiz data folder is not available")?;
+                if undo {
+                    undo_refresh(&dest).map_err(|e| e.to_string())?;
+                    return Ok(None);
+                }
+                let source = refresh_source().ok_or("no home folder")?;
+                if std::fs::symlink_metadata(&source).is_err() {
+                    return Err(format!("no new list found at {}", source.display()));
+                }
+                refresh_known_discoveries(&source, &dest)
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            })();
+            let _ = sender.send(answer);
+            ctx.request_repaint();
+        });
+        self.refresh.running = Some(receiver);
+        self.refresh.note.clear();
+    }
+
+    fn poll_refresh(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.refresh.running else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(report)) => {
+                self.refresh.failed = false;
+                match report {
+                    Some(r) => {
+                        let before = r.before.map(|(n, c)| count_line(n, c)).unwrap_or_else(|| {
+                            if r.previous_kept {
+                                "a list this version could not read".to_string()
+                            } else {
+                                "no list".to_string()
+                            }
+                        });
+                        self.refresh.note = format!(
+                            "Refreshed: {before} to {}. {}",
+                            count_line(r.after.0, r.after.1),
+                            if r.previous_kept {
+                                "The old list is kept; you can undo this."
+                            } else {
+                                "There was no earlier list to keep."
+                            }
+                        );
+                        self.refresh.undo_ready = r.previous_kept;
+                    }
+                    None => {
+                        self.refresh.note = "Undone: your previous list is back.".to_string();
+                        self.refresh.undo_ready = false;
+                    }
+                }
+                self.refresh.running = None;
+                self.load = start_load(ctx, None);
+            }
+            Ok(Err(message)) => {
+                self.refresh.failed = true;
+                self.refresh.note = format!("Nothing was changed: {message}");
+                self.refresh.running = None;
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100))
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.refresh.failed = true;
+                self.refresh.note = "Nothing was changed: the refresh was interrupted.".to_string();
+                self.refresh.running = None;
+            }
+        }
+    }
+
+    /// The Refresh button, its result and Undo. Only a click starts a refresh.
+    fn refresh_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let idle = self.refresh.running.is_none();
+            if ui
+                .add_enabled(
+                    idle,
+                    egui::Button::new(egui::RichText::new("Refresh discoveries").size(kit::BODY)),
+                )
+                .on_hover_text(
+                    "Reads ROSETTA's latest list, checks it, then replaces yours. \
+                     Your current list is kept so you can undo.",
+                )
+                .clicked()
+            {
+                self.start_refresh(ui.ctx(), false);
+            }
+            if self.refresh.undo_ready
+                && ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(egui::RichText::new("Undo refresh").size(kit::BODY)),
+                    )
+                    .on_hover_text(format!("Puts back {PREVIOUS_LIST_NAME}"))
+                    .clicked()
+            {
+                self.start_refresh(ui.ctx(), true);
+            }
+            if !idle {
+                ui.label(egui::RichText::new("Checking the new list…").size(kit::SMALL));
+            }
+        });
+        if !self.refresh.note.is_empty() {
+            let colour = if self.refresh.failed {
+                ui.visuals().error_fg_color
+            } else {
+                blue::SECONDARY_TEXT
+            };
+            ui.label(
+                egui::RichText::new(&self.refresh.note)
+                    .size(kit::SMALL)
+                    .color(colour),
+            );
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if matches!(self.load, Load::NotAsked) {
             self.load = start_load(ctx, None);
@@ -109,6 +271,8 @@ impl KnownView {
                 self.thumbs = Thumbs::default();
                 self.load = Load::Ready(list);
                 self.found_for = None;
+                self.featured = None;
+                self.system = None;
                 self.for_game_key = None;
             }
             Ok(Some((_, Err(message)))) => self.load = Load::Failed(message),
@@ -123,10 +287,24 @@ impl KnownView {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
+        self.show_with(ui, game, true);
+    }
+
+    /// The Museum page: its own header already names the page, so the
+    /// repeated heading and blurb are left out and the list starts higher.
+    pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
+        self.show_with(ui, None, false);
+    }
+
+    fn show_with(&mut self, ui: &mut egui::Ui, game: Option<&Game>, heading: bool) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
-        kit::section_title(ui, "4 · Known discoveries");
-        ui.label(
+        self.poll_refresh(ui.ctx());
+        if heading {
+            kit::section_title(ui, "4 · Known discoveries");
+        }
+        if heading {
+            ui.label(
             egui::RichText::new(
                 "Hidden developer features, menus, passwords and codes. Each entry says how far it is \
                  established: Verified (tested), Research finding, Unresolved lead, or Known, not \
@@ -136,8 +314,11 @@ impl KnownView {
             .size(kit::BODY)
             .color(blue::SECONDARY_TEXT),
         );
+        }
         ui.add_space(6.0);
         let mut choose = false;
+        self.refresh_controls(ui);
+        ui.add_space(4.0);
         match &self.load {
             Load::NotAsked | Load::Loading(_) => {
                 ui.label(egui::RichText::new("Reading your discoveries list…").size(kit::BODY));
@@ -209,7 +390,7 @@ impl KnownView {
             if self.for_game.is_empty() {
                 ui.label(
                     egui::RichText::new(
-                        "Nothing in your list has this exact system and game name. Other regions \\
+                        "Nothing in your list has this exact system and game name. Other regions \
                          and revisions are never matched by name.",
                     )
                     .size(kit::BODY),
@@ -217,7 +398,7 @@ impl KnownView {
             } else {
                 ui.label(
                     egui::RichText::new(
-                        "Only an entry whose complete SHA-1 equals your file's is confirmed. \\
+                        "Only an entry whose complete SHA-1 equals your file's is confirmed. \
                          Nothing here is applied for you: read it and try it yourself.",
                     )
                     .size(kit::SMALL)
@@ -259,13 +440,13 @@ impl KnownView {
             egui::RichText::new(match self.kind {
                 None => "Search, or pick a group to browse it.",
                 Some(MuseumKind::Playable) => {
-                    "Verified discoveries you can open in a disposable session with Explore."
+                    "Verified discoveries with a complete recipe, to open in a disposable session with Explore. A discovery can also be unsolved: it shows in both."
                 }
                 Some(MuseumKind::Documented) => {
                     "Findings and published codes to read; nobody here has made them playable."
                 }
                 Some(MuseumKind::Mystery) => {
-                    "Unfinished discoveries: what is known, what was tried and where to look next."
+                    "Unfinished discoveries and leads: what is known, what was tried and where to look next. Some are also playable."
                 }
                 Some(MuseumKind::Limited) => {
                     "Discoveries the emulator cannot show yet: Explore is not offered."
@@ -274,6 +455,29 @@ impl KnownView {
             .size(kit::SMALL)
             .color(blue::SECONDARY_TEXT),
         );
+        let systems = list.systems();
+        egui::ComboBox::from_id_salt("museum_system")
+            .selected_text(match &self.system {
+                None => "All systems".to_string(),
+                Some(name) => name.clone(),
+            })
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.system.is_none(), "All systems")
+                    .clicked()
+                {
+                    self.system = None;
+                }
+                for (name, count) in &systems {
+                    let chosen = self.system.as_deref() == Some(name.as_str());
+                    if ui
+                        .selectable_label(chosen, format!("{name} ({count})"))
+                        .clicked()
+                    {
+                        self.system = Some(name.clone());
+                    }
+                }
+            });
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Game, system or kind (for example: ristar debug)…")
@@ -282,15 +486,32 @@ impl KnownView {
         );
         ui.add_space(kit::GAP);
         let query = self.query.trim().to_string();
-        if query.is_empty() && self.kind.is_none() {
+        if query.is_empty() && self.kind.is_none() && self.system.is_none() {
             self.found.clear();
             self.found_for = None;
+            let featured = self
+                .featured
+                .get_or_insert_with(|| list.featured(6).into_iter().cloned().collect())
+                .clone();
+            if !featured.is_empty() {
+                kit::section_title(ui, "Featured: verified discoveries you can open");
+                let mut want = None;
+                let mut env = RowEnv {
+                    thumbs: &mut self.thumbs,
+                    folder: self.list_folder.as_deref(),
+                    explore: &mut self.explore,
+                    want: &mut want,
+                };
+                for entry in &featured {
+                    row(ui, entry, None, false, &mut env);
+                }
+            }
             return;
         }
-        let key = (query.clone(), self.kind);
+        let key = (query.clone(), self.kind, self.system.clone());
         if self.found_for.as_ref() != Some(&key) {
             self.found = list
-                .browse(&query, self.kind, MAX_ROWS)
+                .browse_in(&query, self.kind, self.system.as_deref(), MAX_ROWS)
                 .into_iter()
                 .cloned()
                 .collect();
@@ -310,6 +531,72 @@ impl KnownView {
             row(ui, entry, None, false, &mut env);
         }
     }
+}
+
+/// A status chip that moves to the next line when it would not fit. Without
+/// this a chip at the end of a full line is squeezed to a sliver and wraps
+/// one letter per line, making the card enormously tall and blank.
+fn wrap_chip(ui: &mut egui::Ui, text: &str, tone: Chip) {
+    let wanted = ui
+        .painter()
+        .layout_no_wrap(
+            text.to_string(),
+            egui::FontId::proportional(kit::SMALL),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x
+        + 40.0;
+    if ui.available_width() < wanted.min(ui.max_rect().width()) {
+        ui.end_row();
+    }
+    kit::status_chip(ui, text, tone);
+}
+
+/// Text that fits is shown whole; a long note shows its start and the rest
+/// opens on request, so a page of verified entries stays readable.
+fn long_text(
+    ui: &mut egui::Ui,
+    id: &str,
+    part: &str,
+    title: &str,
+    text: &str,
+    size: f32,
+    subdued: bool,
+) {
+    const SHOWN: usize = 260;
+    let colour = if subdued {
+        blue::SECONDARY_TEXT
+    } else {
+        blue::PRIMARY_TEXT
+    };
+    if text.chars().count() <= SHOWN + 60 {
+        let line = if subdued {
+            format!("{title}: {text}")
+        } else {
+            text.to_string()
+        };
+        ui.label(egui::RichText::new(line).size(size).color(colour));
+        return;
+    }
+    let start: String = text.chars().take(SHOWN).collect();
+    let start = start.trim_end();
+    ui.label(
+        egui::RichText::new(format!("{start}…"))
+            .size(size)
+            .color(colour),
+    );
+    egui::CollapsingHeader::new(
+        egui::RichText::new(format!(
+            "{title}: show all ({} characters)",
+            text.chars().count()
+        ))
+        .size(kit::SMALL),
+    )
+    .id_salt((id, part))
+    .show(ui, |ui| {
+        ui.label(egui::RichText::new(text).size(size).color(colour));
+    });
 }
 
 /// The unfinished-discovery card: what is known, what was tried, where to
@@ -455,28 +742,38 @@ fn row(
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
-            kit::status_chip(ui, tier.label(), chip);
-            match entry.kind() {
-                MuseumKind::Playable => kit::status_chip(ui, "Playable", Chip::Good),
-                MuseumKind::Documented => kit::status_chip(ui, "Documented", Chip::Neutral),
-                MuseumKind::Mystery => kit::status_chip(ui, "Unsolved mystery", Chip::Attention),
-                MuseumKind::Limited => kit::status_chip(ui, "Emulator limit", Chip::Problem),
-            };
+            wrap_chip(ui, tier.label(), chip);
+            for kind in entry.kinds() {
+                match kind {
+                    MuseumKind::Playable => wrap_chip(ui, "Playable", Chip::Good),
+                    MuseumKind::Documented => wrap_chip(ui, "Documented", Chip::Neutral),
+                    MuseumKind::Mystery => wrap_chip(ui, "Unsolved mystery", Chip::Attention),
+                    MuseumKind::Limited => wrap_chip(ui, "Emulator limit", Chip::Problem),
+                };
+            }
+            if entry.tier() == Some(KnownTier::Verified)
+                && let Some(gap) = entry.playable_gap()
+            {
+                let chip = if gap.starts_with("Verified") {
+                    gap.to_string()
+                } else {
+                    format!("Verified · {gap}")
+                };
+                wrap_chip(ui, &chip, Chip::Attention);
+            }
             if let Some(provenance) = &entry.provenance {
                 match provenance.class.as_str() {
-                    "rosetta_finding" => kit::status_chip(ui, "Our own finding", Chip::Neutral),
-                    "publicly_documented" => {
-                        kit::status_chip(ui, "Public reference (link only)", Chip::Neutral)
-                    }
-                    _ => kit::status_chip(ui, "Source not classified", Chip::Neutral),
+                    "rosetta_finding" => wrap_chip(ui, "Our finding", Chip::Neutral),
+                    "publicly_documented" => wrap_chip(ui, "Public reference", Chip::Neutral),
+                    _ => wrap_chip(ui, "Source not classified", Chip::Neutral),
                 };
             }
             match fit {
                 Some(KnownFit::Exact) => {
-                    kit::status_chip(ui, "Matches your file exactly", Chip::Good);
+                    wrap_chip(ui, "Matches your file exactly", Chip::Good);
                 }
                 Some(_) => {
-                    kit::status_chip(
+                    wrap_chip(
                         ui,
                         "Same title, not confirmed for your file",
                         Chip::Attention,
@@ -530,14 +827,26 @@ fn row(
                 .color(blue::SECONDARY_TEXT),
             );
         }
+        if entry.has_kind(MuseumKind::Playable) {
+            // A complete recipe is not proof that activation worked in EmuWiz.
+            ui.label(
+                egui::RichText::new(if entry.recipe_verified_in_retroarch() {
+                    "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
+                } else {
+                    "Recipe checked in the test host only. Not yet shown working through EmuWiz."
+                })
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
         let loading = entry.loading_level();
         if loading != KnownLoading::NotStated {
             ui.horizontal_wrapped(|ui| {
                 match loading {
                     KnownLoading::RetroArch => {
-                        kit::status_chip(ui, "Loading verified in RetroArch", Chip::Good)
+                        wrap_chip(ui, "Loading verified in RetroArch", Chip::Good)
                     }
-                    _ => kit::status_chip(
+                    _ => wrap_chip(
                         ui,
                         "Verified in the emulator core only, not yet in RetroArch",
                         Chip::Attention,
@@ -545,31 +854,57 @@ fn row(
                 };
                 match entry.exploration_level() {
                     KnownExploration::Verified => {
-                        kit::status_chip(ui, "Playable exploration verified", Chip::Good)
+                        wrap_chip(ui, "Playable exploration verified", Chip::Good)
                     }
                     KnownExploration::Partly => {
-                        kit::status_chip(ui, "Exploration partly verified", Chip::Attention)
+                        wrap_chip(ui, "Exploration partly verified", Chip::Attention)
                     }
                     KnownExploration::NotReproduced => {
-                        kit::status_chip(ui, "Exploration not reproduced", Chip::Problem)
+                        wrap_chip(ui, "Exploration not reproduced", Chip::Problem)
                     }
                     KnownExploration::Untested => {
-                        kit::status_chip(ui, "Exploration not tested", Chip::Neutral)
+                        wrap_chip(ui, "Exploration not tested", Chip::Neutral)
                     }
                 };
             });
         }
         if !entry.tested.is_empty() {
-            ui.label(
-                egui::RichText::new(format!("Tested: {}", entry.tested))
-                    .size(kit::SMALL)
-                    .color(blue::SECONDARY_TEXT),
+            long_text(
+                ui,
+                &entry.id,
+                "tested",
+                "Tested",
+                &entry.tested,
+                kit::SMALL,
+                true,
             );
         }
         if !entry.text.is_empty() {
-            ui.label(egui::RichText::new(&entry.text).size(kit::BODY));
+            long_text(
+                ui,
+                &entry.id,
+                "text",
+                "Details",
+                &entry.text,
+                kit::BODY,
+                false,
+            );
             if kit::secondary_button(ui, "Copy steps").clicked() {
                 ui.ctx().copy_text(entry.text.clone());
+            }
+        }
+        if let Some(launch) = entry.launch.as_ref().filter(|l| !l.steps.is_empty()) {
+            ui.label(
+                egui::RichText::new("Do it yourself, step by step")
+                    .size(kit::SMALL)
+                    .strong()
+                    .color(blue::SECONDARY_TEXT),
+            );
+            for step in &launch.steps {
+                ui.label(egui::RichText::new(format!("• {step}")).size(kit::BODY));
+            }
+            if kit::secondary_button(ui, "Copy these steps").clicked() {
+                ui.ctx().copy_text(launch.steps.join("\n"));
             }
         }
         let code = if fit == Some(KnownFit::Other) {
