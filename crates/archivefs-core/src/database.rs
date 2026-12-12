@@ -1473,6 +1473,80 @@ impl Database {
         Ok(Some(evidence))
     }
 
+    /// The launch resolution of a ZIP arcade set that the DAT engine's own
+    /// audit found complete (every ROM verified, every dependency satisfied)
+    /// against a MAME catalogue. Only this exact archive path counts, and only
+    /// a fresh, exhaustive audit whose verdict is exactly `complete` with
+    /// dependencies `satisfied`/`not_applicable`; anything else, or more than
+    /// one row, is `None` (fail closed). Extracted set folders use
+    /// [`Self::mame_arcade_join_for_archive_path`] instead.
+    pub fn mame_zip_set_resolution_for_archive_path(
+        &self,
+        archive_path: &Path,
+    ) -> Result<Option<crate::dat::set::SetResolution>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT audit.source_id, audit.game_name, audit.set_state_json,
+                        audit.dependency_state_json
+                 FROM dat_set_audit_results AS audit
+                 JOIN archives AS archive
+                   ON archive.id = audit.archive_id
+                  AND archive.absolute_path_cached = audit.archive_path
+                  AND archive.archive_kind = 'zip'
+                 WHERE audit.archive_path = ?1
+                   AND audit.stale = 0
+                   AND audit.exhaustive = 1
+                   AND audit.platform = 'Arcade'
+                   AND audit.ecosystem = '\"m_a_m_e_arcade\"'
+                 LIMIT 2",
+            )
+            .map_err(|error| db_error("failed to prepare MAME ZIP set audit query", error))?;
+        let rows = statement
+            .query_map(params![archive_path.as_os_str().as_bytes()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|error| db_error("failed to query MAME ZIP set audit", error))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| db_error("failed to read MAME ZIP set audit", error))?;
+        let [(source_id, game_name, set_state, dependency_state)] = rows.as_slice() else {
+            return Ok(None);
+        };
+        let dependency = match dependency_state.as_str() {
+            "\"satisfied\"" => crate::dat::dependency::DependencyState::Satisfied,
+            "\"not_applicable\"" => crate::dat::dependency::DependencyState::NotApplicable,
+            _ => return Ok(None),
+        };
+        if set_state != "\"complete\"" || game_name.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::dat::set::SetResolution {
+            identity: crate::dat::set::SetIdentity {
+                source_id: source_id.clone(),
+                game_name: game_name.clone(),
+            },
+            archive_path: archive_path.to_path_buf(),
+            state: crate::dat::set::SetState::Complete,
+            members_required: Vec::new(),
+            members_verified: Vec::new(),
+            members_bad: Vec::new(),
+            members_optional: Vec::new(),
+            members_borrowed: Vec::new(),
+            disks_required: Vec::new(),
+            disks_identity_matched: Vec::new(),
+            disks_parent_required: Vec::new(),
+            dependencies: crate::dat::set::SetDependencyReport {
+                state: dependency,
+                requirements: Vec::new(),
+            },
+        }))
+    }
+
     fn begin_catalogue_refresh(&mut self) -> Result<()> {
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
@@ -23389,6 +23463,66 @@ echo "$out"
                     )
                     .unwrap();
             }
+        }
+
+        #[test]
+        fn a_complete_mame_audit_of_a_zip_set_is_a_launch_resolution_and_nothing_weaker_is() {
+            let (_root, database) = open("mame-zip-set-resolution");
+            let archive_id = seed_archive(&database, "pacman.zip");
+            database
+                .connection
+                .execute(
+                    "UPDATE archives SET archive_kind = 'zip' WHERE id = ?1",
+                    params![archive_id],
+                )
+                .unwrap();
+            let path = Path::new("/roms/pacman.zip");
+            let audit = |state: &str, dependencies: &str, stale: i64, exhaustive: i64| {
+                database
+                    .connection
+                    .execute("DELETE FROM dat_set_audit_results", [])
+                    .unwrap();
+                database
+                    .connection
+                    .execute(
+                        "INSERT INTO dat_set_audit_results \
+                         (archive_id, archive_path, source_id, game_name, platform, ecosystem, \
+                          set_state_json, dependency_state_json, dat_revision, audited_at, \
+                          stale, exhaustive) \
+                         VALUES (?1, ?2, 'mame-0-174-arcade-xml', 'pacman', 'Arcade', \
+                                 '\"m_a_m_e_arcade\"', ?3, ?4, 'r', 'now', ?5, ?6)",
+                        params![
+                            archive_id,
+                            path.as_os_str().as_bytes(),
+                            state,
+                            dependencies,
+                            stale,
+                            exhaustive
+                        ],
+                    )
+                    .unwrap();
+                database
+                    .mame_zip_set_resolution_for_archive_path(path)
+                    .unwrap()
+            };
+            let resolution = audit("\"complete\"", "\"satisfied\"", 0, 1).expect("complete");
+            assert_eq!(resolution.identity.game_name, "pacman");
+            assert_eq!(resolution.archive_path, path);
+            assert_eq!(resolution.state, crate::dat::set::SetState::Complete);
+            // Anything short of a fresh, exhaustive, complete+satisfied audit is no authority.
+            assert!(audit("\"incomplete\"", "\"satisfied\"", 0, 1).is_none());
+            assert!(
+                audit(
+                    "{\"needs_review\":\"unsupported_dependency_structure\"}",
+                    "\"unsupported\"",
+                    0,
+                    1
+                )
+                .is_none()
+            );
+            assert!(audit("\"complete\"", "\"missing\"", 0, 1).is_none());
+            assert!(audit("\"complete\"", "\"satisfied\"", 1, 1).is_none());
+            assert!(audit("\"complete\"", "\"satisfied\"", 0, 0).is_none());
         }
 
         fn hashes() -> LibraryItemHashes {

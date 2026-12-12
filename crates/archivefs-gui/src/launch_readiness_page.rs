@@ -6296,31 +6296,44 @@ fn mame_launch_request(
                     format!("the MAME audit database cannot be read: {error}"),
                 )
             })?;
-        let evidence = database
-            .mame_arcade_join_for_archive_path(
-                archivefs_core::dat::mame_arcade_join::MAME_0174_SHA256,
-                &path,
-            )
+        // A ZIP arcade set the DAT engine audited as complete is played in
+        // place; an extracted folder keeps the exact-path join below.
+        let zip_resolution = database
+            .mame_zip_set_resolution_for_archive_path(&path)
             .map_err(|error| {
                 mame_blocker(
                     LaunchBlockerKind::MameSetVerdictUnavailable,
-                    format!("the exact MAME audit evidence cannot be read: {error}"),
-                )
-            })?
-            .ok_or_else(|| {
-                mame_blocker(
-                    LaunchBlockerKind::MameSetVerdictUnavailable,
-                    "no current exact-path MAME audit evidence is available",
+                    format!("the MAME ZIP set audit cannot be read: {error}"),
                 )
             })?;
-        let resolution =
+        let resolution = if let Some(resolution) = zip_resolution {
+            resolution
+        } else {
+            let evidence = database
+                .mame_arcade_join_for_archive_path(
+                    archivefs_core::dat::mame_arcade_join::MAME_0174_SHA256,
+                    &path,
+                )
+                .map_err(|error| {
+                    mame_blocker(
+                        LaunchBlockerKind::MameSetVerdictUnavailable,
+                        format!("the exact MAME audit evidence cannot be read: {error}"),
+                    )
+                })?
+                .ok_or_else(|| {
+                    mame_blocker(
+                        LaunchBlockerKind::MameSetVerdictUnavailable,
+                        "no current exact-path MAME audit evidence is available",
+                    )
+                })?;
             archivefs_core::dat::mame_arcade_join::launch_resolution_for_join(&evidence, &path)
                 .ok_or_else(|| {
                     mame_blocker(
                         LaunchBlockerKind::MameSetVerdictUnavailable,
                         "the persisted MAME audit does not authorize this logical set",
                     )
-                })?;
+                })?
+        };
         (resolution, Vec::new(), None)
     };
     let rom_search_path = path.parent().map(Path::to_path_buf).ok_or_else(|| {

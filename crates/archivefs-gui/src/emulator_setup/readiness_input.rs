@@ -198,7 +198,23 @@ impl ReadinessSources<'_> {
             identity_status = identity;
         }
         let mut mame_set_resolutions = Vec::new();
+        // A ZIP arcade set the DAT engine audited as complete is played by
+        // MAME in place from its ROM path.
         if let Some(focused) = focused
+            && let Ok(database_path) = archivefs_core::default_database_path()
+            && let Ok(database) = archivefs_core::Database::open_read_only(database_path)
+            && let Ok(Some(resolution)) = database.mame_zip_set_resolution_for_archive_path(focused)
+        {
+            identity_status = archivefs_core::launch::CanonicalIdentityStatus::Resolved(
+                archivefs_core::launch::ResolvedIdentity {
+                    platform_id: "Arcade".to_string(),
+                    game_key: resolution.identity.game_name.clone(),
+                },
+            );
+            mame_set_resolutions.push(resolution);
+        }
+        if mame_set_resolutions.is_empty()
+            && let Some(focused) = focused
             && let Ok(database_path) = archivefs_core::default_database_path()
             && let Ok(database) = archivefs_core::Database::open_read_only(database_path)
             && let Ok(Some(evidence)) = database.mame_arcade_join_for_archive_path(
