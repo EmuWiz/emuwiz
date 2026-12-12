@@ -486,10 +486,8 @@ fn build_standalone_candidates(
             let mame_plays_in_place = profile.adapter_id == "mame"
                 && !content.has_runnable_path()
                 && content.requires_mount;
-            if !mame_plays_in_place {
-                if let Some(blocker) = content_blocker(content) {
-                    blockers.push(blocker);
-                }
+            if !mame_plays_in_place && let Some(blocker) = content_blocker(content) {
+                blockers.push(blocker);
             }
             let (firmware_blocker, firmware_warning) = firmware_condition(profile.firmware);
             blockers.extend(firmware_blocker);
