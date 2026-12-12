@@ -1724,6 +1724,12 @@ pub fn supported_loose_rom_format(path: &Path, platform: IdentityPlatform) -> Op
         (IdentityPlatform::ColecoVision, "col") => Some("col"),
         (IdentityPlatform::TurboGrafx16, "pce") => Some("pce"),
         (IdentityPlatform::Atari2600, "a26") => Some("a26"),
+        // Stella documents `.bin` and `.rom` as Atari 2600 cartridge files, and
+        // they are what real collections use. A loose one is never trusted by
+        // its extension: it needs exact platform evidence plus the size and
+        // other-system checks in `atari_2600_loose_problem`.
+        (IdentityPlatform::Atari2600, "bin") => Some("bin"),
+        (IdentityPlatform::Atari2600, "rom") => Some("rom"),
         (IdentityPlatform::Atari5200, "a52") => Some("a52"),
         (IdentityPlatform::Atari7800, "a78") => Some("a78"),
         (IdentityPlatform::Atari8Bit, "atr") => Some("atr"),
@@ -1775,6 +1781,59 @@ pub fn atari_2600_bin_size_problem(len: u64) -> Option<String> {
          (expected a multiple of 1 KiB from 2 KiB to 256 KiB, a Supercharger \
          image, or the 10495-byte DPC dump)"
     ))
+}
+
+/// Another system's cartridge or disc header, read from the first bytes of a
+/// file. Used to refuse a weak-extension (`.bin`/`.rom`) file that sits in an
+/// Atari 2600 folder but is plainly something else. Atari 2600 cartridges have
+/// no header, so a match here is decisive and a non-match proves nothing.
+fn other_system_header(head: &[u8], tail_at_7ff0: Option<&[u8]>) -> Option<&'static str> {
+    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+    if at(0, b"NES\x1a") {
+        Some("NES")
+    } else if at(0x100, b"SEGA") {
+        Some("Mega Drive")
+    } else if at(0x104, &[0xCE, 0xED, 0x66, 0x66]) {
+        Some("Game Boy")
+    } else if at(4, &[0x24, 0xFF, 0xAE, 0x51]) {
+        Some("Game Boy Advance")
+    } else if at(0, b"LYNX") {
+        Some("Atari Lynx")
+    } else if at(1, b"ATARI7800") {
+        Some("Atari 7800")
+    } else if at(0, &[0x80, 0x37, 0x12, 0x40]) {
+        Some("Nintendo 64")
+    } else if tail_at_7ff0.is_some_and(|tail| tail.starts_with(b"TMR SEGA")) {
+        Some("Master System")
+    } else {
+        None
+    }
+}
+
+/// Why a loose `.bin`/`.rom` is not accepted as an Atari 2600 cartridge, or
+/// `None`. Size follows [`atari_2600_bin_size_problem`] (measured on real
+/// collections); a plain header of another system refuses it as well.
+fn atari_2600_loose_problem(file: &mut File, len: u64) -> Option<String> {
+    if let Some(problem) = atari_2600_bin_size_problem(len) {
+        return Some(problem);
+    }
+    let mut head = vec![0_u8; 0x200.min(len as usize)];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut head).ok()?;
+    let mut tail = None;
+    if len >= 0x7FF8 {
+        let mut bytes = [0_u8; 8];
+        file.seek(SeekFrom::Start(0x7FF0)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        tail = Some(bytes);
+    }
+    file.seek(SeekFrom::Start(0)).ok();
+    other_system_header(&head, tail.as_ref().map(|bytes| &bytes[..])).map(|system| {
+        format!(
+            "this file starts like a {system} cartridge, not an Atari 2600 one; \
+             it was not accepted as Atari 2600 content"
+        )
+    })
 }
 
 /// Parses the existing iNES/NES 2.0 header detector from a loose `.nes`
@@ -2195,6 +2254,13 @@ fn inspect_loose_rom_file(report: &mut GameIdentityReport, format: &'static str,
                 before.len, MAX_LOOSE_ROM_BYTES
             ),
         );
+        return;
+    }
+    if report.platform == IdentityPlatform::Atari2600
+        && matches!(format, "bin" | "rom")
+        && let Some(reason) = atari_2600_loose_problem(&mut file, before.len)
+    {
+        add_loose_rom_unavailable(report, IdentityStatus::Invalid, &reason);
         return;
     }
     if matches!(

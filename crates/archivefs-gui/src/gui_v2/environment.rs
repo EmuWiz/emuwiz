@@ -26,6 +26,7 @@ const LIFECYCLE_DISPLAY_IDS: &[&str] = &[
     "Hatari",
     "FS-UAE",
     "melonDS",
+    "Stella",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +250,7 @@ fn lifecycle_projections() -> Vec<EmulatorLifecycleProjection> {
                 "ppsspp" => "PPSSPP",
                 "duckstation" => "DuckStation",
                 "xemu" => "xemu",
+                "stella" => "Stella",
                 _ => return None,
             };
             overrides.executable(emulator).map(|path| {

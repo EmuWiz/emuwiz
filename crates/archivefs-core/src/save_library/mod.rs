@@ -458,16 +458,11 @@ impl SaveLibrary {
 }
 
 /// Finds and reads every save and state under `roots`. Read-only.
-pub fn load(roots: &SearchRoots) -> SaveLibrary {
-    let mut library = SaveLibrary::default();
-    let mut found: Vec<FoundCard> = Vec::new();
-    let mut state_folders: BTreeSet<(StateEmulator, PathBuf)> = BTreeSet::new();
+type Refused = std::cell::RefCell<BTreeSet<(PathBuf, Storage, &'static str)>>;
 
-    let guard = &roots.guard;
-    // Whatever else is on the way: the standard folders, and items in any
-    // folder that are links or mounts of their own.
-    let refused = std::cell::RefCell::new(BTreeSet::new());
-    let allowed = |path: &Path| {
+/// Whether a path may be read, noting in `refused` each one that may not.
+fn allowed_by<'a>(guard: &'a Guard, refused: &'a Refused) -> impl Fn(&Path) -> bool + 'a {
+    move |path: &Path| {
         let place = guard.place(path);
         if place.storage != Storage::Local && (!place.absent || place.through_link) {
             refused
@@ -486,7 +481,33 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
                 .insert((path.to_path_buf(), Storage::Unknown, because));
         }
         whole
-    };
+    }
+}
+
+/// What a search found, before anything is read.
+struct Search {
+    found: Vec<FoundCard>,
+    state_folders: BTreeSet<(StateEmulator, PathBuf)>,
+    refused: BTreeSet<(PathBuf, Storage, &'static str)>,
+}
+
+/// Every memory card `load` would read, found the same way (every emulator
+/// profile EmuWiz knows, installs the person pointed it at, RetroArch's
+/// folders) but not read. Lets other pages list the very cards this one does.
+pub fn found_cards(roots: &SearchRoots) -> Vec<FoundCard> {
+    let mut scratch = SaveLibrary::default();
+    discovery::without_duplicates(search(roots, &mut scratch).found)
+}
+
+fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
+    let mut found: Vec<FoundCard> = Vec::new();
+    let mut state_folders: BTreeSet<(StateEmulator, PathBuf)> = BTreeSet::new();
+
+    let guard = &roots.guard;
+    // Whatever else is on the way: the standard folders, and items in any
+    // folder that are links or mounts of their own.
+    let refused = Refused::default();
+    let allowed = allowed_by(guard, &refused);
     for file in &roots.settings {
         library.may_read(guard, file, "EmuWiz's list of emulators", false);
     }
@@ -507,7 +528,7 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
         if !fs::metadata(&profile.root).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
-        match profile_folders(profile, &mut library, guard) {
+        match profile_folders(profile, &mut *library, guard) {
             Ok(folders) => {
                 for (folder, states, chosen) in folders {
                     let what = if states {
@@ -600,6 +621,26 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
             }
         }
     }
+    drop(allowed);
+    Search {
+        found,
+        state_folders,
+        refused: refused.into_inner(),
+    }
+}
+
+pub fn load(roots: &SearchRoots) -> SaveLibrary {
+    let mut library = SaveLibrary::default();
+    let Search {
+        found,
+        state_folders,
+        refused,
+    } = search(roots, &mut library);
+    let guard = &roots.guard;
+    let refused_now = Refused::default();
+    refused_now.borrow_mut().extend(refused);
+    let allowed = allowed_by(guard, &refused_now);
+    let home = roots.standard.as_ref().map(|(home, _, _)| home.as_path());
     for card in discovery::without_duplicates(found) {
         if let Some(folder) = card.path.parent() {
             library.save_folders.push(folder.to_path_buf());
@@ -610,7 +651,8 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
     for (emulator, folder) in state_folders {
         read_states(emulator, &folder, &mut seen, &mut library, &allowed);
     }
-    for (path, storage, because) in refused.into_inner() {
+    drop(allowed);
+    for (path, storage, because) in refused_now.into_inner() {
         if !library.skipped.iter().any(|known| known.path == path) {
             library.skipped.push(SkippedFolder {
                 path,

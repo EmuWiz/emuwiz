@@ -9,6 +9,7 @@ result not explicitly allowed fails the gate.
 
   CI_GATE_NEEDS  the workflow's toJSON(needs)
   CI_GATE_EVENT  github.event_name
+  CI_GATE_DRAFT  "true" on a draft pull request (optional)
 """
 from __future__ import annotations
 
@@ -32,10 +33,11 @@ FULL_TIER = (
 )
 FAST_TIERS = ("core", "gui")
 TIERS = (*FAST_TIERS, "full")
-EVENTS = ("pull_request", "push", "workflow_dispatch")
+# A merge group (GitHub merge queue) is validated like a push: the full tier.
+EVENTS = ("pull_request", "push", "workflow_dispatch", "merge_group")
 
 
-def problems(needs: dict, event: str) -> list[str]:
+def problems(needs: dict, event: str, draft: bool = False) -> list[str]:
     known = {*ALWAYS, *PULL_REQUEST_ONLY, *FULL_TIER}
     found = [f"unexpected job not known to the gate: {name}" for name in sorted(set(needs) - known)]
     found += [f"job missing from the gate's needs: {name}" for name in sorted(known - set(needs))]
@@ -43,6 +45,11 @@ def problems(needs: dict, event: str) -> list[str]:
         return found
     if event not in EVENTS:
         return [f"unknown event: {event!r}"]
+    if draft and event == "pull_request":
+        # A draft runs only the cheap checks, so it must never read as validated:
+        # a skipped job counts as passed, this gate does not. Marking the pull
+        # request ready for review starts the full validation on the same head.
+        return ["draft pull request: full validation has not run; mark it ready for review to start it"]
     tier = (needs["classify"].get("outputs") or {}).get("tier")
     if tier not in TIERS:
         found.append(f"unknown CI tier: {tier!r}")
@@ -66,7 +73,7 @@ def main() -> int:
     event = os.environ["CI_GATE_EVENT"]
     for name, job in sorted(needs.items()):
         print(f"{name}: {job.get('result')}")
-    found = problems(needs, event)
+    found = problems(needs, event, os.environ.get("CI_GATE_DRAFT", "").lower() == "true")
     tier = (needs.get("classify", {}).get("outputs") or {}).get("tier")
     print(f"event: {event}, tier: {tier}")
     if found:

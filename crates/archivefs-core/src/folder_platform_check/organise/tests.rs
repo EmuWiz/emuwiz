@@ -2258,6 +2258,10 @@ fn rename_game(
         .unwrap_or_else(|e| panic!("preview of {}: {e}", path.display()));
     apply_game_rename(
         &preview,
+        &crate::dat::rom_organisation::game_rename::approve_preview(
+            &[&preview],
+            crate::dat::rom_organisation::game_rename::ApprovalSurface::RenamePageButton,
+        ),
         &lib.db,
         &lib.journal,
         &AtomicBool::new(false),

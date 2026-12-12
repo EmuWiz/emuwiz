@@ -23,6 +23,7 @@ impl Database {
         Ok(Self {
             connection,
             path: path.to_path_buf(),
+            path_lookup: Default::default(),
         })
     }
 

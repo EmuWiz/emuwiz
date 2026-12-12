@@ -112,7 +112,7 @@ pub(super) struct ScannedFile {
 
 impl ScannedFile {
     /// True when `seen` is still the file the Library scanned.
-    fn matches(&self, seen: &FileFingerprint) -> bool {
+    pub(super) fn matches(&self, seen: &FileFingerprint) -> bool {
         seen.size_bytes == self.size_bytes
             && (self.modified_unix_seconds.is_none()
                 || seen.modified_unix_seconds == self.modified_unix_seconds)
@@ -157,6 +157,11 @@ pub(super) fn availability(game: &Game) -> Availability {
     })
 }
 
+/// Why a ZIP of `platform` would be refused before it is read, if it would.
+pub(super) fn zip_refusal(platform: &str) -> Option<&'static str> {
+    (!zip_rom::platform_supported(platform)).then_some(zip_rom::NOT_CARTRIDGE)
+}
+
 /// Files whose own bytes are not what a catalogue lists.
 pub(super) fn unsupported_format(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -194,7 +199,7 @@ pub(super) type Lookup = Arc<dyn Fn(&str) -> HasheousCheckOutcome + Send + Sync>
 /// The folders a click may read from; the real one is the configured game folders.
 pub(super) type Roots = Arc<dyn Fn() -> TrustedRoots + Send + Sync>;
 
-fn live_lookup() -> Lookup {
+pub(super) fn live_lookup() -> Lookup {
     Arc::new(|sha1| {
         use archivefs_core::identity_source::hasheous::client::{
             HASHEOUS_DEFAULT_BASE_URL, HasheousConfig, REQUEST_TIMEOUT,
@@ -209,7 +214,7 @@ fn live_lookup() -> Lookup {
     })
 }
 
-fn configured_roots() -> Roots {
+pub(super) fn configured_roots() -> Roots {
     Arc::new(|| {
         archivefs_core::Config::load_default()
             .ok()
@@ -491,68 +496,114 @@ impl Job {
     }
 
     fn sha1(&self) -> Result<String, Message> {
-        let file = match &self.basis {
-            Availability::Saved { sha1 } => return Ok(sha1.clone()),
-            Availability::HashOnClick(file) => file,
-            Availability::Unavailable(reason) => return Err(Message::Refused((*reason).into())),
+        let progress = |fraction: f32| self.send(Message::Progress(fraction));
+        match work_out_sha1(&self.basis, &*self.roots, &self.cancel, &progress) {
+            Ok(worked) => {
+                if matches!(self.basis, Availability::HashOnClick(_)) {
+                    self.send(Message::Hashed(worked.member));
+                }
+                Ok(worked.sha1)
+            }
+            Err(Refusal::Cancelled) => Err(Message::Cancelled),
+            Err(Refusal::Reason(reason)) => Err(Message::Refused(reason)),
+        }
+    }
+}
+
+/// The SHA-1 one lookup sends, and the ZIP member it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WorkedOut {
+    pub sha1: String,
+    pub member: Option<String>,
+}
+
+/// Why no SHA-1 was produced. Nothing is sent in either case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    Cancelled,
+    Reason(String),
+}
+
+/// The SHA-1 for `basis`: the saved one, or worked out from the exact scanned
+/// file by the verification engine's reader (or the single ROM in a ZIP).
+/// Shared by Game Details and the Unknown Games batch so both apply the same
+/// file-identity, trusted-root and format rules. `progress` gets whole-percent
+/// steps while a plain file is read. `roots` is asked only after the file's
+/// identity has been taken, as the Game Details check always did.
+pub(super) fn work_out_sha1(
+    basis: &Availability,
+    roots: &(dyn Fn() -> TrustedRoots + Send + Sync),
+    cancel: &AtomicBool,
+    progress: &dyn Fn(f32),
+) -> Result<WorkedOut, Refusal> {
+    let file = match basis {
+        Availability::Saved { sha1 } => {
+            return Ok(WorkedOut {
+                sha1: sha1.clone(),
+                member: None,
+            });
+        }
+        Availability::HashOnClick(file) => file,
+        Availability::Unavailable(reason) => return Err(Refusal::Reason((*reason).into())),
+    };
+    // The Library's change detection: only the file it scanned is read,
+    // and it must be the very same file object (device, inode, change
+    // time) after reading as before, so a replacement is never hashed.
+    let before = match FileFingerprint::observe(&file.path) {
+        Some(seen) if file.matches(&seen) => seen,
+        Some(_) => return Err(Refusal::Reason(CHANGED_SINCE_SCAN.into())),
+        None => return Err(Refusal::Reason(UNAVAILABLE_FILE.into())),
+    };
+    let unchanged = || FileFingerprint::observe(&file.path).as_ref() == Some(&before);
+    let mut roots = roots();
+    // A linked game: nothing is fingerprinted for the lookup unless its real
+    // place is in a game folder or its link is authorised.
+    if archivefs_core::scan_links::runs_through_link(&file.path) {
+        if let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&file.path) {
+            return Err(Refusal::Reason(reason));
+        }
+        // Allowed by its real place or by an authorisation: read through the
+        // link gate.
+        roots = archivefs_core::scan_links::library_link_roots(&file.path);
+    }
+    if let Some(platform) = &file.zip_platform {
+        let rom = zip_rom::sole_rom_sha1(&file.path, platform, &roots, cancel);
+        return match rom {
+            Ok(rom) if unchanged() && is_sha1(&rom.sha1) => Ok(WorkedOut {
+                sha1: rom.sha1,
+                member: Some(rom.member),
+            }),
+            Ok(_) | Err(zip_rom::ZipRefusal::Changed) => {
+                Err(Refusal::Reason(CHANGED_SINCE_SCAN.into()))
+            }
+            Err(zip_rom::ZipRefusal::Cancelled) => Err(Refusal::Cancelled),
+            Err(zip_rom::ZipRefusal::Refused(reason)) => Err(Refusal::Reason(reason)),
         };
-        // The Library's change detection: only the file it scanned is read,
-        // and it must be the very same file object (device, inode, change
-        // time) after reading as before, so a replacement is never hashed.
-        let before = match FileFingerprint::observe(&file.path) {
-            Some(seen) if file.matches(&seen) => seen,
-            Some(_) => return Err(Message::Refused(CHANGED_SINCE_SCAN.into())),
-            None => return Err(Message::Refused(UNAVAILABLE_FILE.into())),
-        };
-        let unchanged = || FileFingerprint::observe(&file.path).as_ref() == Some(&before);
-        let mut roots = (self.roots)();
-        // A linked game: nothing is fingerprinted for the lookup unless its
-        // real place is in a game folder or its link is authorised.
-        if archivefs_core::scan_links::runs_through_link(&file.path) {
-            if let Err(reason) = archivefs_core::scan_links::online_lookup_allowed(&file.path) {
-                return Err(Message::Refused(reason));
+    }
+    let last = std::sync::Mutex::new(-1_i32);
+    let hashed = hash_file_reporting(&file.path, &roots, Some(cancel), &|reported| {
+        if let Some(fraction) = reported.fraction() {
+            let step = (fraction * 100.0) as i32;
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if step != *last {
+                *last = step;
+                progress(fraction);
             }
-            // Allowed by its real place or by an authorisation: read through
-            // the link gate.
-            roots = archivefs_core::scan_links::library_link_roots(&file.path);
         }
-        if let Some(platform) = &file.zip_platform {
-            let rom = zip_rom::sole_rom_sha1(&file.path, platform, &roots, &self.cancel);
-            return match rom {
-                Ok(rom) if unchanged() && is_sha1(&rom.sha1) => {
-                    self.send(Message::Hashed(Some(rom.member)));
-                    Ok(rom.sha1)
-                }
-                Ok(_) | Err(zip_rom::ZipRefusal::Changed) => {
-                    Err(Message::Refused(CHANGED_SINCE_SCAN.into()))
-                }
-                Err(zip_rom::ZipRefusal::Cancelled) => Err(Message::Cancelled),
-                Err(zip_rom::ZipRefusal::Refused(reason)) => Err(Message::Refused(reason)),
-            };
+    });
+    match hashed {
+        Ok(hashes) if hashes.fingerprint == before && unchanged() && is_sha1(&hashes.sha1) => {
+            Ok(WorkedOut {
+                sha1: hashes.sha1.to_ascii_lowercase(),
+                member: None,
+            })
         }
-        let last = std::sync::Mutex::new(-1_i32);
-        let hashed = hash_file_reporting(&file.path, &roots, Some(&self.cancel), &|progress| {
-            if let Some(fraction) = progress.fraction() {
-                let step = (fraction * 100.0) as i32;
-                let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-                if step != *last {
-                    *last = step;
-                    self.send(Message::Progress(fraction));
-                }
-            }
-        });
-        match hashed {
-            Ok(hashes) if hashes.fingerprint == before && unchanged() && is_sha1(&hashes.sha1) => {
-                self.send(Message::Hashed(None));
-                Ok(hashes.sha1.to_ascii_lowercase())
-            }
-            Ok(_) => Err(Message::Refused(CHANGED_SINCE_SCAN.into())),
-            Err(HashRefusal::Cancelled) => Err(Message::Cancelled),
-            Err(refusal) => Err(Message::Refused(format!(
-                "This file could not be read, so nothing was sent: {}",
-                clean(&refusal.detail())
-            ))),
-        }
+        Ok(_) => Err(Refusal::Reason(CHANGED_SINCE_SCAN.into())),
+        Err(HashRefusal::Cancelled) => Err(Refusal::Cancelled),
+        Err(refusal) => Err(Refusal::Reason(format!(
+            "This file could not be read, so nothing was sent: {}",
+            clean(&refusal.detail())
+        ))),
     }
 }
 
@@ -600,7 +651,7 @@ pub(super) fn summarise(observations: &[EvidenceObservation]) -> Summary {
 }
 
 /// Provider text is shown as plain, bounded, single-line text.
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     let flat: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -651,9 +702,17 @@ pub(super) fn status_line(outcome: &HasheousCheckOutcome) -> String {
         HasheousCheckOutcome::Timeout => {
             "Hasheous did not answer in time. Try again later.".to_string()
         }
-        HasheousCheckOutcome::RateLimited => {
-            "Hasheous is busy and asked EmuWiz to slow down. Try again later.".to_string()
+        HasheousCheckOutcome::RateLimited(Some(seconds)) => format!(
+            "Hasheous asked EmuWiz to wait {seconds} seconds before asking again. Nothing more was sent."
+        ),
+        HasheousCheckOutcome::RateLimited(None) => {
+            "Hasheous is busy and asked EmuWiz to slow down. Nothing more was sent; try again later."
+                .to_string()
         }
+        HasheousCheckOutcome::AuthRefused => {
+            "Hasheous did not accept the key. Nothing more was sent.".to_string()
+        }
+        HasheousCheckOutcome::KeyProblem(why) => format!("Your Hasheous key: {}", clean(why)),
         HasheousCheckOutcome::NetworkError(detail) => {
             format!("Hasheous could not be checked: {}", clean(detail))
         }

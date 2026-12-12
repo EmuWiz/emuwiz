@@ -377,6 +377,7 @@ fn row(
             algorithm: "SHA-256".into(),
         }),
         disc_members: Vec::new(),
+        disc_member_hashes: Vec::new(),
         audit_file: None,
     }
 }

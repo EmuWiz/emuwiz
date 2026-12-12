@@ -51,6 +51,7 @@ pub const SUPPORTED_EMULATOR_IDS: &[&str] = &[
     "FBNeo",
     "Hatari",
     "FS-UAE",
+    "Stella",
     "Ryujinx",
     "Xenia",
 ];

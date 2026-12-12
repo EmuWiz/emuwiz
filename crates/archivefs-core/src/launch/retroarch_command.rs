@@ -436,6 +436,59 @@ pub(crate) fn flatpak_arguments_with_private_copy(
     Ok(arguments)
 }
 
+/// An already planned `flatpak run` command with EmuWiz's save observer
+/// attached (see `sram_provenance`): the observer's own folder shown
+/// read-only, and its variables passed as `--env=` options, which Flatpak
+/// sets inside the sandbox only (`flatpak` itself never loads the observer).
+///
+/// Added at the last moment because the observer's folder and socket exist
+/// only then. The folder goes through the same grant check as every other,
+/// nothing already planned changes, and a command that is not shaped like
+/// the planned one is refused, as is a variable Flatpak would misread.
+pub(crate) fn flatpak_arguments_with_observer(
+    planned: &[OsString],
+    observer_folder: &std::path::Path,
+    environment: &[(OsString, OsString)],
+) -> Result<Vec<OsString>, String> {
+    let application = planned
+        .iter()
+        .position(|argument| argument == FLATPAK_APP_ID)
+        .filter(|at| {
+            planned.first().is_some_and(|first| first == "run")
+                && planned[1..*at].iter().all(|option| {
+                    option
+                        .to_str()
+                        .is_some_and(|text| text.starts_with("--filesystem="))
+                })
+        })
+        .ok_or("the Flatpak RetroArch command is not the one EmuWiz planned")?;
+    let mut visibility = VisibilityPlan::new();
+    visibility.read_only(observer_folder, "EmuWiz's save observer");
+    let options = visibility
+        .flatpak_options()
+        .map_err(|error| format!("the save observer cannot be shown to the sandbox: {error}"))?;
+    let mut arguments = planned[..application].to_vec();
+    arguments.extend(options);
+    for (name, value) in environment {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            return Err("an observer variable is not text".into());
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || value.contains(['\0', '\n'])
+        {
+            return Err(format!(
+                "the observer variable {name} cannot be passed to Flatpak"
+            ));
+        }
+        arguments.push(OsString::from(format!("--env={name}={value}")));
+    }
+    arguments.extend_from_slice(&planned[application..]);
+    Ok(arguments)
+}
+
 /// The `flatpak run` command for one Flatpak RetroArch core launch; see the
 /// module documentation for why this is safe.
 fn flatpak_command_plan(

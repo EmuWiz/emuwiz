@@ -2,6 +2,7 @@ use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
+    os::fd::AsRawFd,
     os::unix::ffi::OsStringExt,
     os::unix::net::UnixStream,
     sync::{
@@ -291,6 +292,107 @@ impl<'a> Wire<'a> {
         })
     }
 }
+/// How the process that sends observer messages relates to the process
+/// EmuWiz started. Who sent a message is what the kernel says, never what the
+/// message says about itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Launcher {
+    /// RetroArch itself was started (native): every message must come from
+    /// exactly that process.
+    Direct,
+    /// A sandbox launcher was started (`flatpak run`), which starts RetroArch
+    /// as a descendant in its own process namespace: messages must come from
+    /// a descendant of the started process, and from the first such process
+    /// for the whole session.
+    Sandboxed,
+}
+/// Refused: a message the kernel says came from another process than the
+/// launched RetroArch, whatever the message claims.
+pub(super) const FOREIGN_SENDER: &str =
+    "Unexpected observer process: a message did not come from the launched RetroArch";
+/// Refused: a later message came from another process than the earlier ones.
+pub(super) const CHANGED_SENDER: &str =
+    "Unexpected observer process: the sending process changed during the session";
+/// A connected socket pair for one observed launch. The first end (EmuWiz's)
+/// is told by the kernel which process sent each message (`SO_PASSCRED`),
+/// translated into EmuWiz's own process namespace; the second end is what
+/// the launched process inherits. Set before the process starts, so no
+/// message can arrive without its sender.
+pub(super) fn observer_pair() -> std::io::Result<(UnixStream, UnixStream)> {
+    let (parent, child) = UnixStream::pair()?;
+    let on: libc::c_int = 1;
+    // SAFETY: a valid socket descriptor and a correctly sized option value.
+    if unsafe {
+        libc::setsockopt(
+            parent.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((parent, child))
+}
+/// Whether `pid` is a descendant of `ancestor`, following parents through
+/// `/proc` for at most a few generations (a sandbox launcher starts its
+/// program two or three levels down).
+pub(super) fn descends_from(pid: u32, ancestor: u32) -> bool {
+    let mut current = pid;
+    for _ in 0..16 {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{current}/stat")) else {
+            return false;
+        };
+        // The name in parentheses may hold anything; the parent is the second
+        // field after its closing parenthesis.
+        let Some(parent) = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        if parent <= 1 {
+            return false;
+        }
+        current = parent;
+    }
+    false
+}
+/// Accepts the kernel-reported sender of one message, or says why not.
+/// `claimed` is the process id the message reports for itself, which only a
+/// direct launch can check (a sandboxed process sees its own namespace).
+pub(super) fn accept_sender(
+    launcher: Launcher,
+    pinned: &mut Option<u32>,
+    kernel: u32,
+    started: u32,
+    claimed: u32,
+) -> Result<(), String> {
+    if let Some(first) = *pinned {
+        if kernel != first {
+            return Err(CHANGED_SENDER.into());
+        }
+    } else {
+        let accepted = match launcher {
+            Launcher::Direct => kernel == started,
+            Launcher::Sandboxed => kernel != started && descends_from(kernel, started),
+        };
+        if !accepted {
+            return Err(FOREIGN_SENDER.into());
+        }
+        *pinned = Some(kernel);
+    }
+    if launcher == Launcher::Direct && claimed != kernel {
+        return Err(FOREIGN_SENDER.into());
+    }
+    Ok(())
+}
 pub(super) fn mapping_matches(maps: &str, address: u64, expected: &Stamp) -> bool {
     maps.lines().any(|line| {
         let p: Vec<_> = line.split_whitespace().collect();
@@ -328,15 +430,19 @@ pub(super) fn read(
     eligible: BTreeMap<PathBuf, SramOrigin>,
     pid: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+    launcher: Launcher,
 ) -> Transcript {
     let mut t = Transcript::default();
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
     let result = (|| -> Result<(), String> {
         let mut total = 0;
+        let mut pinned = None;
         loop {
             let mut head = [0; 16];
-            read_exact(&mut stream, &mut head, &stop)?;
+            // Every part of one message must come from one process.
+            let mut from = None;
+            read_exact(&stream, &mut head, &stop, &mut from)?;
             let mut r = Wire(&head);
             let kind = r.u32()?;
             let n = r.u32()? as usize;
@@ -357,11 +463,22 @@ pub(super) fn read(
             while pid.load(Ordering::Acquire) == 0 && !stop.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            if sender != pid.load(Ordering::Acquire) {
-                return Err("Unexpected observer process".into());
-            }
+            // The kernel's word for who sent it, in this process's own
+            // process namespace; `sender` is only what the message claims.
+            let kernel = from.ok_or("Observer message carried no sender")?;
+            accept_sender(
+                launcher,
+                &mut pinned,
+                kernel,
+                pid.load(Ordering::Acquire),
+                sender,
+            )?;
+            let sender = kernel;
             let mut bytes = vec![0; n];
-            read_exact(&mut stream, &mut bytes, &stop)?;
+            read_exact(&stream, &mut bytes, &stop, &mut from)?;
+            if from != Some(kernel) {
+                return Err(CHANGED_SENDER.into());
+            }
             match kind {
                 1 if !t.initialized && n == 0 => t.initialized = true,
                 2 if t.initialized && !t.mapped && n == 8 => {
@@ -447,6 +564,9 @@ pub(super) fn read(
                 _ => return Err("Unexpected observer lifecycle event".into()),
             }
         }
+        // Complete but for saves no origin names: no origin comes of it
+        // (`complete` stays false), and the session may be "made before
+        // tracking"; every other gap is a refusal.
         if !t.complete() && !t.complete_but_unrecorded() {
             return Err("Incomplete observed cartridge lifecycle".into());
         }
@@ -457,23 +577,91 @@ pub(super) fn read(
     }
     t
 }
-fn read_exact(s: &mut UnixStream, mut b: &mut [u8], stop: &AtomicBool) -> Result<(), String> {
+/// Fills `b` from the stream. Each piece read carries the kernel's record
+/// of the process that sent it (`SO_PASSCRED` on this end); all of them must
+/// name one process, which `from` holds (or receives, when `None`).
+/// Descriptors passed along with the data are closed and refused.
+fn read_exact(
+    s: &UnixStream,
+    mut b: &mut [u8],
+    stop: &AtomicBool,
+    from: &mut Option<u32>,
+) -> Result<(), String> {
     while !b.is_empty() {
         if stop.load(Ordering::Acquire) {
             return Err("Interrupted observer stream".into());
         }
-        match s.read(b) {
-            Ok(0) => return Err("Incomplete observer stream".into()),
-            Ok(n) => b = &mut b[n..],
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::Interrupted
-                ) => {}
-            Err(e) => return Err(e.to_string()),
+        // Room for the credentials and one small descriptor message, so
+        // passed descriptors are seen (and closed) rather than truncated.
+        let mut control = [0u64; 16];
+        let mut part = libc::iovec {
+            iov_base: b.as_mut_ptr().cast(),
+            iov_len: b.len(),
+        };
+        // SAFETY: an all-zero msghdr is valid; every pointer set below
+        // outlives the call.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &mut part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = std::mem::size_of_val(&control) as _;
+        // SAFETY: a valid descriptor and a message whose buffers are live.
+        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+            ) {
+                continue;
+            }
+            return Err(e.to_string());
         }
+        if n == 0 {
+            return Err("Incomplete observer stream".into());
+        }
+        let mut sender = None;
+        let mut passed = false;
+        // SAFETY: the control buffer was filled by recvmsg and is walked
+        // only with the CMSG macros, within `msg_controllen`.
+        unsafe {
+            let mut header = libc::CMSG_FIRSTHDR(&message);
+            while !header.is_null() {
+                let h = &*header;
+                let data = libc::CMSG_DATA(header);
+                let length = h.cmsg_len as usize;
+                if h.cmsg_level == libc::SOL_SOCKET
+                    && h.cmsg_type == libc::SCM_CREDENTIALS
+                    && length >= libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) as usize
+                {
+                    let credentials: libc::ucred = std::ptr::read_unaligned(data.cast());
+                    sender = u32::try_from(credentials.pid).ok().filter(|p| *p > 0);
+                } else if h.cmsg_level == libc::SOL_SOCKET && h.cmsg_type == libc::SCM_RIGHTS {
+                    passed = true;
+                    let header_length = libc::CMSG_LEN(0) as usize;
+                    let count =
+                        length.saturating_sub(header_length) / std::mem::size_of::<libc::c_int>();
+                    for i in 0..count {
+                        let fd: libc::c_int =
+                            std::ptr::read_unaligned(data.cast::<libc::c_int>().add(i));
+                        libc::close(fd);
+                    }
+                }
+                header = libc::CMSG_NXTHDR(&message, header);
+            }
+        }
+        if passed || message.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err("Observer stream passed unexpected descriptors".into());
+        }
+        let sender = sender.ok_or("Observer message carried no sender")?;
+        match from {
+            Some(earlier) if *earlier != sender => return Err(CHANGED_SENDER.into()),
+            Some(_) => {}
+            None => *from = Some(sender),
+        }
+        b = &mut b[n as usize..];
     }
     Ok(())
 }

@@ -195,8 +195,9 @@ fn the_one_pass_lookup_gives_the_same_preview_as_one_lookup_per_file() {
     let new_blocked = bulk_guard::guard_bulk_rename_plan(&db, &mut new_plan, &locations(&lib));
     assert_eq!(new_plan, old_plan);
     assert_eq!(new_blocked, old_blocked);
-    // Arcade, the cue-named disc and the save holders (0) are blocked.
-    assert!(new_blocked >= 2, "{new_blocked}");
+    // Arcade and the cue-named disc are blocked; games with saves are not
+    // (rename in place carries their saves).
+    assert!(new_blocked >= 1, "{new_blocked}");
 }
 
 #[test]

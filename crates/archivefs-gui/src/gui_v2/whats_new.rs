@@ -19,17 +19,44 @@ pub(super) struct Card {
     pub line: &'static str,
     pub button: &'static str,
     pub route: Route,
+    /// A known limit, shown under the card in plain words. Empty when there is none worth saying.
+    pub limit: &'static str,
 }
 
 /// The cards, newest group first. Plain words: no internal names, no paths.
 pub(super) fn cards() -> Vec<Card> {
     vec![
         Card {
+            title: "Research a game's hidden features",
+            icon: NavIcon::Magnifier,
+            line: "Ask an AI model that you run yourself to look for hidden menus and debug features in a disposable copy of a game.",
+            button: "Open Research Centre",
+            route: Route::Tool(ToolPage::ResearchCentre),
+            limit: "Needs a model server you run yourself. Mega Drive games only for now. Nothing changes your game, and anything found is saved turned off.",
+        },
+        Card {
+            title: "ROSETTA Museum",
+            icon: NavIcon::Book,
+            line: "Read what is known about a game's hidden content, with the evidence and the emulator limits beside each entry.",
+            button: "Open ROSETTA Museum",
+            route: Route::Tool(ToolPage::RosettaMuseum),
+            limit: "A finding is shown only for the exact game file it was checked on; unproven ones are marked and never applied.",
+        },
+        Card {
+            title: "Identify and organise your games",
+            icon: NavIcon::Tag,
+            line: "Redesigned pages to identify games, detect which system a folder is for, and organise your library.",
+            button: "Open Identify Games",
+            route: Route::Section(Section::Check),
+            limit: "",
+        },
+        Card {
             title: "Make your own save editor",
             icon: NavIcon::Disk,
             line: "Give EmuWiz a few copies of a save and it works out where the values are, so you can edit lives, gold or items in a game that has no editor.",
             button: "Open Save Editor",
             route: Route::Tool(ToolPage::SaveEditor),
+            limit: "",
         },
         Card {
             title: "PS2 cheats that keep your progress",
@@ -37,6 +64,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Find and change values in a PlayStation 2 game and keep the result when you stop playing.",
             button: "Open Mods & Cheats",
             route: Route::Section(Section::Mods),
+            limit: "",
         },
         Card {
             title: "Flatpak emulators just launch",
@@ -44,6 +72,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Emulators installed as Flatpaks start from Play, and multi-disc games open on the right disc.",
             button: "Choose a game to play",
             route: Route::Section(Section::Launch),
+            limit: "",
         },
         Card {
             title: "Fix broken links in your library",
@@ -51,6 +80,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "After an interrupted write, a guided repair shows what is wrong and puts it right, with Undo.",
             button: "Open Problems & Repair",
             route: Route::Section(Section::Problems),
+            limit: "",
         },
         Card {
             title: "More emulators built in",
@@ -58,6 +88,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Mesen, Hatari, Atari800, Caprice32 and Amiberry now work from EmuWiz like the others.",
             button: "See your emulators",
             route: Route::Section(Section::Emulators),
+            limit: "",
         },
         Card {
             title: "Snes9x restore points",
@@ -65,6 +96,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Go back to an earlier save of a Super Nintendo game. EmuWiz keeps the last ten by default.",
             button: "Open Saves & States",
             route: Route::Section(Section::Saves),
+            limit: "",
         },
         Card {
             title: "Safer saves in RetroArch",
@@ -72,6 +104,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "EmuWiz asks before an older save replaces a newer one, and every restore can be undone.",
             button: "Open Saves & States",
             route: Route::Section(Section::Saves),
+            limit: "",
         },
         Card {
             title: "Amiga picture styles",
@@ -79,6 +112,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Choose how an Amiga game looks, such as sharp pixels or a CRT screen.",
             button: "Open Graphics & Enhancements",
             route: Route::Tool(ToolPage::ProfileSettings),
+            limit: "",
         },
         Card {
             title: "Saturn patches and disc files",
@@ -86,6 +120,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Apply a patch to a Saturn game or swap a disc file, keeping the original and an Undo.",
             button: "Open Mods & Cheats",
             route: Route::Section(Section::Mods),
+            limit: "",
         },
         Card {
             title: "Play history",
@@ -93,6 +128,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "See what you played and when. It stays on your computer, and you can turn it off or clear it.",
             button: "Open Settings",
             route: Route::Section(Section::Settings),
+            limit: "",
         },
         Card {
             title: "Artwork and details found for you",
@@ -100,6 +136,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Covers and game information come from several sources, in the order you prefer.",
             button: "Open Artwork",
             route: Route::Section(Section::Artwork),
+            limit: "",
         },
         Card {
             title: "Smaller GameCube and Wii games",
@@ -107,6 +144,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Turn a game into a smaller file that is checked to be identical, with Undo.",
             button: "Open Storage",
             route: Route::Section(Section::Storage),
+            limit: "",
         },
         Card {
             title: "Game lists update themselves",
@@ -114,6 +152,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "The lists EmuWiz uses to recognise your games refresh in the background.",
             button: "Open DAT Management",
             route: Route::Section(Section::Dat),
+            limit: "",
         },
     ]
 }
@@ -132,7 +171,7 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{} new things to try, from your own save editor to built-in emulators.",
+                        "{} new things to try, from researching a game to your own save editor.",
                         cards().len()
                     ))
                     .size(page_kit::BODY),
@@ -167,6 +206,13 @@ pub(super) fn grid(ui: &mut egui::Ui, id: &str, cards: &[Card]) -> Option<Route>
             ui.label(RichText::new(item.title).size(page_kit::H3).strong());
         });
         ui.label(RichText::new(item.line).size(page_kit::BODY));
+        if !item.limit.is_empty() {
+            ui.label(
+                RichText::new(format!("Limit: {}", item.limit))
+                    .size(page_kit::SMALL)
+                    .color(crate::ui::theme::blue::SECONDARY_TEXT),
+            );
+        }
         ui.add_space(8.0);
         if page_kit::secondary_button(ui, item.button).clicked() {
             open = Some(item.route.clone());
@@ -186,9 +232,16 @@ mod tests {
             assert!(!item.title.is_empty() && !item.button.is_empty());
             assert!(item.line.ends_with('.'), "{}: one sentence", item.title);
             assert!(item.line.len() <= 170, "{}: keep it short", item.title);
+            assert!(
+                item.limit.len() <= 190,
+                "{}: keep the limit short",
+                item.title
+            );
             for jargon in ["CHD", "SHA", "journal", "schema", "hash", "PR #"] {
                 assert!(
-                    !item.line.contains(jargon) && !item.title.contains(jargon),
+                    !item.line.contains(jargon)
+                        && !item.title.contains(jargon)
+                        && !item.limit.contains(jargon),
                     "{}: plain words only",
                     item.title
                 );

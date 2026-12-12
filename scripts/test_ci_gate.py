@@ -34,9 +34,25 @@ def needs(tier: str | None = "full", event: str = "pull_request") -> dict:
 
 
 class Decision(unittest.TestCase):
+    def test_a_draft_pull_request_never_passes_the_gate(self) -> None:
+        # The cheap draft run skips the heavy jobs; a skipped job counts as passed, so the gate must not.
+        for tier in ci_gate.TIERS:
+            for result in ("success", "skipped"):
+                with self.subTest(tier=tier, heavy=result):
+                    jobs = needs(tier)
+                    for name in (*ci_gate.FULL_TIER, "validation", "clippy"):
+                        jobs[name]["result"] = result
+                    found = ci_gate.problems(jobs, "pull_request", draft=True)
+                    self.assertEqual(len(found), 1)
+                    self.assertIn("draft pull request", found[0])
+
+    def test_draft_only_applies_to_pull_requests(self) -> None:
+        self.assertEqual(ci_gate.problems(needs("full", "merge_group"), "merge_group", draft=True), [])
+        self.assertEqual(ci_gate.problems(needs("full", "pull_request"), "pull_request", draft=False), [])
+
     def test_every_healthy_run_passes(self) -> None:
         for tier, event in (("full", "pull_request"), ("core", "pull_request"), ("gui", "pull_request"),
-                            ("full", "push"), ("full", "workflow_dispatch")):
+                            ("full", "push"), ("full", "workflow_dispatch"), ("full", "merge_group")):
             with self.subTest(tier=tier, event=event):
                 self.assertEqual(ci_gate.problems(needs(tier, event), event), [])
 

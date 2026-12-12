@@ -1493,6 +1493,48 @@ fn recovery_hasheous_success_challenges_and_404_errors_are_not_results() {
 }
 
 #[test]
+fn live_not_found_message_is_a_no_match_and_nothing_looser_is() {
+    let live = br#""The provided hash was not found in any signature database.""#;
+    let lookup = |media: &str, body: &[u8]| {
+        let transport = FakeTransport::new(vec![HasheousWireResponse {
+            status: 404,
+            headers: [("content-type".into(), media.into())].into(),
+            body: body.to_vec(),
+            retry_after_secs: None,
+        }]);
+        let config = enabled_config();
+        HasheousClient::new(&config, &transport).lookup(&sha1_only("synthetic"), None)
+    };
+    assert_eq!(
+        lookup("application/json; charset=utf-8; x-api-version=1", live),
+        Ok(HasheousLookupOutcome::NoMatch)
+    );
+    for (media, body) in [
+        ("text/plain", live.as_slice()),
+        (
+            "application/json",
+            br#""The provided hash was not found.""#.as_slice(),
+        ),
+        (
+            "application/json",
+            br#"["The provided hash was not found in any signature database."]"#.as_slice(),
+        ),
+        (
+            "application/json",
+            br#""not found private-marker""#.as_slice(),
+        ),
+    ] {
+        let outcome = lookup(media, body);
+        assert!(
+            matches!(outcome, Err(HasheousRequestError::InvalidResponse { .. })),
+            "accepted {media} {:?}",
+            String::from_utf8_lossy(body)
+        );
+        assert!(!format!("{outcome:?}").contains("private-marker"));
+    }
+}
+
+#[test]
 fn recovery_hasheous_batch_stops_after_provider_refusal_or_cooldown() {
     for (status, body, wait) in [
         (401, "{}", None),

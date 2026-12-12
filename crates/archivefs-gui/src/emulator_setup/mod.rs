@@ -30,6 +30,7 @@ pub(crate) mod cemu;
 mod controller;
 pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
+pub(crate) mod flatpak_save_grants;
 pub(crate) mod flycast_gdi;
 pub(crate) mod hatari;
 pub(crate) mod hatari_dat;
@@ -43,6 +44,7 @@ pub(crate) mod ryujinx;
 #[cfg(target_os = "linux")]
 pub(crate) mod shadps4;
 mod state;
+pub(crate) mod stella_zip;
 pub(crate) mod unverified_media;
 pub(crate) mod vita3k_library;
 pub(crate) mod xroar_cassette;

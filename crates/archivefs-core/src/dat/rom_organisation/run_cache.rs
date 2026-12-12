@@ -1,0 +1,143 @@
+//! What one long, read-only run of rename checks reads once instead of once
+//! per game: the library folders (their listing counts every game in the
+//! library), each folder's playlist and cue texts, the History journals, and
+//! the RetroArch save-folder listings.
+//!
+//! The cache belongs to ONE run on ONE thread: a streamed preview, or the
+//! pre-flight rechecks of one Apply batch. It is built when the run starts
+//! and dropped when it ends, so every preview chunk-run and every Apply batch
+//! reads the disk afresh; nothing is carried between runs. Nothing that
+//! renames a file runs inside a scope. Outside a scope every function reads
+//! the disk exactly as before.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use super::game_rename::SaveSearchIndex;
+
+type Sidecars = Rc<Vec<(PathBuf, String)>>;
+type Journals = Rc<(
+    Vec<crate::dat::rename_apply::RenameTransaction>,
+    Vec<String>,
+)>;
+
+#[derive(Default)]
+struct RunCache {
+    folders: Option<Rc<Vec<crate::SourceFolderRecord>>>,
+    sidecars: HashMap<PathBuf, Result<Sidecars, String>>,
+    journals: HashMap<PathBuf, Journals>,
+    saves: SaveSearchIndex,
+}
+
+thread_local! {
+    static RUN: RefCell<Option<RunCache>> = const { RefCell::new(None) };
+}
+
+/// Runs `work` with a fresh cache. A scope inside a scope shares the outer one.
+pub(crate) fn scoped<T>(work: impl FnOnce() -> T) -> T {
+    let started = RUN.with(|run| {
+        let mut run = run.borrow_mut();
+        if run.is_some() {
+            false
+        } else {
+            *run = Some(RunCache::default());
+            true
+        }
+    });
+    struct End(bool);
+    impl Drop for End {
+        fn drop(&mut self) {
+            if self.0 {
+                RUN.with(|run| *run.borrow_mut() = None);
+            }
+        }
+    }
+    let _end = End(started);
+    work()
+}
+
+fn active() -> bool {
+    RUN.with(|run| run.borrow().is_some())
+}
+
+/// The library folders; read once per scope.
+pub(crate) fn source_folders(
+    database: &crate::Database,
+) -> Result<Rc<Vec<crate::SourceFolderRecord>>, String> {
+    if let Some(found) = RUN.with(|run| run.borrow().as_ref().and_then(|run| run.folders.clone())) {
+        return Ok(found);
+    }
+    let folders = Rc::new(
+        database
+            .list_source_folders()
+            .map_err(|error| format!("could not read the library folders: {error}"))?,
+    );
+    RUN.with(|run| {
+        if let Some(run) = run.borrow_mut().as_mut() {
+            run.folders = Some(folders.clone());
+        }
+    });
+    Ok(folders)
+}
+
+/// [`super::game_rename::folder_sidecars`], read once per folder per scope.
+pub(crate) fn sidecars(folder: &Path) -> Result<Sidecars, String> {
+    if active()
+        && let Some(found) = RUN.with(|run| {
+            run.borrow()
+                .as_ref()
+                .and_then(|run| run.sidecars.get(folder).cloned())
+        })
+    {
+        return found;
+    }
+    let read = super::game_rename::read_folder_sidecars(folder).map(Rc::new);
+    RUN.with(|run| {
+        if let Some(run) = run.borrow_mut().as_mut() {
+            run.sidecars.insert(folder.to_path_buf(), read.clone());
+        }
+    });
+    read
+}
+
+/// The History journals of `dir`, read once per scope.
+pub(crate) fn journals(dir: &Path) -> Journals {
+    if let Some(found) = RUN.with(|run| {
+        run.borrow()
+            .as_ref()
+            .and_then(|run| run.journals.get(dir).cloned())
+    }) {
+        return found;
+    }
+    let read = Rc::new(crate::dat::rename_apply::journal::list_journals(dir));
+    RUN.with(|run| {
+        if let Some(run) = run.borrow_mut().as_mut() {
+            run.journals.insert(dir.to_path_buf(), read.clone());
+        }
+    });
+    read
+}
+
+/// Runs `work` with the scope's save-folder index (a fresh private one
+/// outside a scope, as every check used to build).
+pub(crate) fn with_save_index<T>(work: impl FnOnce(&mut SaveSearchIndex) -> T) -> T {
+    let taken = RUN.with(|run| {
+        run.borrow_mut()
+            .as_mut()
+            .map(|run| std::mem::take(&mut run.saves))
+    });
+    match taken {
+        Some(mut index) => {
+            let out = work(&mut index);
+            RUN.with(|run| {
+                if let Some(run) = run.borrow_mut().as_mut() {
+                    run.saves = index;
+                }
+            });
+            out
+        }
+        None => work(&mut SaveSearchIndex::default()),
+    }
+}

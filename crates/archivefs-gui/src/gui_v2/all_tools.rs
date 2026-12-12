@@ -248,6 +248,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         safety: ToolSafety::LookingOnly,
     });
     games.tools.push(Tool {
+        route: Route::Tool(ToolPage::UnknownGames),
+        title: ToolPage::UnknownGames.title(),
+        purpose: ToolPage::UnknownGames.purpose(),
+        safety: ToolSafety::LookingOnly,
+    });
+    games.tools.push(Tool {
         route: Route::Tool(ToolPage::ArcadeShelf),
         title: ToolPage::ArcadeShelf.title(),
         purpose: ToolPage::ArcadeShelf.purpose(),

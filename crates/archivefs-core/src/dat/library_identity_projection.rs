@@ -235,6 +235,23 @@ pub fn project_dat_audit_for_library_identity(
             audited_at.to_string(),
             item_completeness,
         );
+        // Content hashes for every file of the disc, so remote storage can
+        // recheck the whole disc later. All or nothing: a partial list would
+        // let one unrechecked track pass.
+        let member_hashes: Vec<LibraryItemHashes> = disc_members
+            .iter()
+            .filter_map(|member| {
+                outcome
+                    .known_hashes
+                    .get(member.path.to_string_lossy().as_ref())
+                    .map(to_library_item_hashes)
+            })
+            .collect();
+        persisted.disc_member_hashes = if member_hashes.len() == disc_members.len() {
+            member_hashes
+        } else {
+            Vec::new()
+        };
         persisted.disc_members = disc_members;
         persisted.audit_file = outcome
             .known_hashes

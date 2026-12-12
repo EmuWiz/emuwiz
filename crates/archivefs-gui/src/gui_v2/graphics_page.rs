@@ -16,6 +16,8 @@ fn offers(id: &str) -> &'static str {
     match id {
         "retroarch" => "Shaders and CRT looks for classic systems, with a preview.",
         "fs-uae" => "Amiga picture styles, with a preview.",
+        "mame" => "Arcade and Neo Geo screen styles, added only while the game runs.",
+        "pcsx2" => "PlayStation 2 looks, with a preview of exactly which settings change.",
         _ => "Picture styles.",
     }
 }
@@ -138,5 +140,12 @@ mod tests {
         for id in PRESET_EMULATORS {
             assert_ne!(offers(id), "Picture styles.", "{id} needs its own line");
         }
+    }
+
+    #[test]
+    fn mame_and_pcsx2_are_listed_because_their_game_panels_exist() {
+        let names: Vec<String> = styled(&[]).into_iter().map(|(name, _)| name).collect();
+        assert!(names.contains(&"MAME".to_string()), "{names:?}");
+        assert!(names.contains(&"PCSX2".to_string()), "{names:?}");
     }
 }

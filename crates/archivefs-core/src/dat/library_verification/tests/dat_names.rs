@@ -397,3 +397,55 @@ fn name_on_disk(f: &Fixture) -> String {
         .find(|name| std::fs::read(f.root.join(name)).unwrap() == MATCHING)
         .unwrap()
 }
+
+/// The verified-name rule and the rename candidate source (which reads
+/// `current_dat_identities`) are the same rule: a name is offered in exactly
+/// the cases `verified_dat_name_for_archive` calls usable (file unchanged,
+/// catalogue configured, saved check fresh), and the same name.
+#[test]
+fn the_verified_name_and_the_rename_candidates_agree_in_every_state() {
+    use crate::dat::rom_organisation::name_sources::catalogue_candidates;
+    fn both(
+        f: &Fixture,
+        configured: &std::collections::HashMap<
+            String,
+            crate::dat::configured_catalogues::ConfiguredCatalogue,
+        >,
+    ) -> (VerifiedDatName, Vec<String>) {
+        f.sized();
+        let db = Database::open_read_only(&f.db).unwrap();
+        let verified = db.verified_dat_name_for_archive(1, configured).unwrap();
+        let stems = catalogue_candidates(&db, 1, &f.root.join("a.tap"), configured)
+            .into_iter()
+            .map(|candidate| candidate.stem)
+            .collect();
+        (verified, stems)
+    }
+    let mut f = verified_fixture();
+    let (verified, stems) = both(&f, &f.configured());
+    assert!(
+        matches!(&verified, VerifiedDatName::Usable { game_name, .. } if stems == [game_name.clone()]),
+        "{verified:?} {stems:?}"
+    );
+    // Catalogue no longer configured: neither offers a name.
+    let (verified, stems) = both(&f, &Default::default());
+    assert!(
+        matches!(verified, VerifiedDatName::NotUsable(_)) && stems.is_empty(),
+        "{stems:?}"
+    );
+    // Catalogue changed after the check.
+    f.write_dat("Sinclair ZX Spectrum - Games - [TAP] (revised)");
+    let (verified, stems) = both(&f, &f.configured());
+    assert!(
+        matches!(verified, VerifiedDatName::NotUsable(_)) && stems.is_empty(),
+        "{stems:?}"
+    );
+    // File changed after the check.
+    let f = verified_fixture();
+    std::fs::write(f.root.join("a.tap"), b"rewritten after the check!!").unwrap();
+    let (verified, stems) = both(&f, &f.configured());
+    assert!(
+        matches!(verified, VerifiedDatName::NotUsable(_)) && stems.is_empty(),
+        "{stems:?}"
+    );
+}

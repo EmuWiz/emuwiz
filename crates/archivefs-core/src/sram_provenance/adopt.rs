@@ -26,6 +26,7 @@
 //! receipts. A version of EmuWiz that does not know them ignores them, so a
 //! confirmed save is simply untracked there, as before.
 
+use super::inventory::CurrentScopes;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -163,7 +164,7 @@ pub(super) struct Claims {
 }
 
 impl Claims {
-    pub(super) fn read(store: &store::Store, scope: Option<&Scope>) -> Result<Self, String> {
+    pub(super) fn read(store: &store::Store, scope: impl CurrentScopes) -> Result<Self, String> {
         let mut claims = Self {
             games: BTreeMap::new(),
             tracked: BTreeSet::new(),
@@ -225,7 +226,7 @@ fn verified_cartridge(ctx: &Context) -> bool {
 fn confirmable(
     candidate: &Candidate,
     save: &Object,
-    scope: Option<&Scope>,
+    scope: impl CurrentScopes,
     claims: &Claims,
 ) -> Result<(), String> {
     if candidate.version != 1 || !verified_cartridge(&candidate.context) {
@@ -247,7 +248,7 @@ fn confirmable(
 
 pub(super) fn offers_in(
     store: &store::Store,
-    scope: Option<&Scope>,
+    scope: impl CurrentScopes,
 ) -> Result<Vec<AdoptionOffer>, String> {
     let claimed = Claims::read(store, scope)?;
     let mut offers: Vec<AdoptionOffer> = Vec::new();
@@ -282,9 +283,9 @@ fn open_store() -> Option<store::Store> {
 /// The saves that may be confirmed now. Empty when nothing is recorded or
 /// the records cannot be read.
 pub fn adoption_offers() -> Vec<AdoptionOffer> {
-    let scope = inventory::native_user_scope();
+    let scopes = inventory::current_scopes();
     open_store()
-        .and_then(|store| offers_in(&store, scope.as_ref().ok()).ok())
+        .and_then(|store| offers_in(&store, scopes.as_slice()).ok())
         .unwrap_or_default()
 }
 
@@ -315,7 +316,7 @@ pub fn adopted_saves() -> Vec<AdoptedSave> {
 /// save is still exactly as sealed afterwards.
 pub(super) fn adopt_in(
     store: &store::Store,
-    scope: Option<&Scope>,
+    scope: impl CurrentScopes,
     session: &str,
     save: &Path,
     now: i64,
@@ -401,7 +402,7 @@ pub fn adopt_existing_save(session: &str, save: &Path) -> Result<AdoptedSave, St
         save_snapshots::SaveArtifactType,
     };
     let store = open_store().ok_or("EmuWiz's save records cannot be read")?;
-    let scope = inventory::native_user_scope();
+    let scopes = inventory::current_scopes();
     let backup = |save: &Path, game_sha256: &str| -> Result<String, String> {
         let guard = Guard::default();
         // Named as the Saves page names it. A record whose tracking lapsed
@@ -409,8 +410,11 @@ pub fn adopt_existing_save(session: &str, save: &Path) -> Result<AdoptedSave, St
         // any other warning still refuses the backup.
         let location = pre_cheat::location_for_path_among(
             &with_native_save_root(
-                &pre_cheat::remembered_state_roots(),
-                discovered_native_save_root(),
+                &with_native_save_root(
+                    &pre_cheat::remembered_state_roots(),
+                    discovered_native_save_root(),
+                ),
+                inventory::discovered_flatpak_save_root(),
             ),
             StateEmulator::RetroArch,
             save,
@@ -440,7 +444,7 @@ pub fn adopt_existing_save(session: &str, save: &Path) -> Result<AdoptedSave, St
             .map(|snapshot| snapshot.manifest.snapshot_id.clone())
             .ok_or_else(|| "there is no save at that place".to_string())
     };
-    adopt_in(&store, scope.as_ref().ok(), session, save, now(), &backup)
+    adopt_in(&store, scopes.as_slice(), session, save, now(), &backup)
 }
 
 /// Undo of [`adopt_existing_save`].

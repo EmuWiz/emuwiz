@@ -1,4 +1,4 @@
-//! Loose `.bin` cartridge ROMs in a system's own folder.
+//! Loose `.bin` cartridge ROMs (and Atari 2600 `.rom`) in a system's own folder.
 //!
 //! `.bin` is shared by most cartridge systems and by countless non-game
 //! files, so on its own it is only ever a Mega Drive corroboration candidate.
@@ -87,12 +87,16 @@ impl LooseCartridge {
 /// system is one of [`PLATFORMS`]. Name-only: no file is read.
 pub fn candidate_platform(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
-    if !extension.eq_ignore_ascii_case("bin") {
+    let is_bin = extension.eq_ignore_ascii_case("bin");
+    // Stella documents `.rom` for Atari 2600 cartridges. `.rom` stays unclaimed
+    // for every other system, where it means something else.
+    let is_atari_rom = extension.eq_ignore_ascii_case("rom");
+    if !is_bin && !is_atari_rom {
         return None;
     }
     let folder = path.parent()?.file_name()?.to_str()?;
     let platform = crate::folder_platform_alias(folder)?;
-    PLATFORMS.contains(&platform).then_some(platform)
+    (PLATFORMS.contains(&platform) && (is_bin || platform == "Atari2600")).then_some(platform)
 }
 
 /// Whether `size` bytes starting with `header` fit `platform`'s cartridge

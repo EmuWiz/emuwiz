@@ -161,20 +161,26 @@ class RatchetTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+DRAFT_ONLY_IF = "    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}\n"
+
+
 class WorkflowConditionTests(unittest.TestCase):
     workflow = WORKFLOW.read_text(encoding="utf-8")
 
     def test_ci_runs_on_every_pull_request_and_on_main(self) -> None:
         trigger = re.search(r"^on:\n(.*?)(?=^\S)", self.workflow, re.M | re.S).group(1)
         self.assertRegex(trigger, r"(?m)^  pull_request:\s*$")
-        self.assertNotRegex(trigger, r"(?m)^  pull_request:\n    ")  # no branch/path filter
+        # no branch/path filter: the only key is the event types (ready_for_review starts a draft's full run)
+        self.assertRegex(trigger, r"(?m)^  pull_request:\n(    #[^\n]*\n)?    types: \[opened, synchronize, reopened, ready_for_review\]\n")
+        self.assertNotRegex(trigger, r"(?m)^  pull_request:\n(    #[^\n]*\n)?    (branches|paths|branches-ignore|paths-ignore):")
         self.assertRegex(trigger, r"(?m)^  push:\n    branches:\n      - main$")
 
     def test_clippy_ratchet_is_not_gated_on_tier_or_event(self) -> None:
         clippy = job_block(self.workflow, "clippy")
-        self.assertNotRegex(clippy, r"(?m)^    if:")
+        # Only a draft pull request skips it; never the tier or any other event.
+        self.assertEqual(len(re.findall(r"(?m)^    if:", clippy)), 1)
+        self.assertIn(DRAFT_ONLY_IF, clippy)
         self.assertNotIn("tier", clippy)
-        self.assertNotIn("github.event_name", clippy)
         self.assertIn("run: scripts/clippy-ratchet.sh", clippy)
         self.assertIn("scripts/test_clippy_ratchet.py", clippy)
 
@@ -187,7 +193,8 @@ class WorkflowConditionTests(unittest.TestCase):
         self.assertEqual(validation.count("cargo test "), 4)
         self.assertIn('cargo test "${packages[@]}" --no-fail-fast -- "${selection[@]}"', validation)
         self.assertIn('-- --list "${selection[@]}" > "$lists/$SHARD.selected"', validation)
-        self.assertNotRegex(validation, r"(?m)^    if:")
+        self.assertEqual(len(re.findall(r"(?m)^    if:", validation)), 1)
+        self.assertIn(DRAFT_ONLY_IF, validation)
         self.assertIn("fail-fast: false", validation)
         self.assertIn('shards=$(python3 -I scripts/ci_test_shards.py shards "$tier")',
                       job_block(self.workflow, "classify"))
@@ -199,13 +206,15 @@ class WorkflowConditionTests(unittest.TestCase):
         for job in ["install-script-tests", "maintenance-script-tests", "release-artifact", "verify-artifact", "reproducibility-build",
                     "reproducibility"]:
             with self.subTest(job=job):
-                self.assertIn("if: needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request'",
+                self.assertIn("if: ${{ (needs.classify.outputs.tier == 'full' || github.event_name != 'pull_request') && "
+                              "(github.event_name != 'pull_request' || !github.event.pull_request.draft) }}",
                               job_block(self.workflow, job))
 
     def test_shard_coverage_is_checked_from_every_shards_enumeration(self) -> None:
         coverage = job_block(self.workflow, "test-shard-coverage")
         self.assertIn("needs: [classify, validation]", coverage)
-        self.assertIn("if: ${{ !cancelled() && needs.classify.result == 'success' }}", coverage)
+        self.assertIn("if: ${{ (!cancelled() && needs.classify.result == 'success') && "
+                      "(github.event_name != 'pull_request' || !github.event.pull_request.draft) }}", coverage)
         self.assertNotIn("outputs.tier", coverage)
         self.assertIn("python3 -B scripts/test_ci_test_shards.py", coverage)
         self.assertIn('python3 -I scripts/ci_test_shards.py check "$RUNNER_TEMP/test-shard-lists"', coverage)

@@ -165,12 +165,12 @@ fn find_core(name: &str, want: &str, home: Option<&Path>) -> Result<PathBuf, Str
         Some((path, found)) => format!(
             "The core installed at {} is a different build from the one this was verified with \
              (installed {}…, tested {tested}…), so Explore will not use it. Install the tested \
-             ParaLLEl N64 core build, then try again.",
+             build of {name}, then try again.",
             path.display(),
             found.get(..12).unwrap_or(&found)
         ),
         None => format!(
-            "No {name} core is installed. Install RetroArch's ParaLLEl N64 core (the tested build \
+            "No {name} core is installed. Install it in RetroArch (the tested build \
              has SHA-256 {tested}…), then try again."
         ),
     })
@@ -408,10 +408,7 @@ mod tests {
             "{message}"
         );
         let none = find_core("other_libretro", &good, Some(dir.path())).unwrap_err();
-        assert!(
-            none.contains("Install RetroArch's ParaLLEl N64 core"),
-            "{none}"
-        );
+        assert!(none.contains("Install it in RetroArch"), "{none}");
     }
 
     #[test]

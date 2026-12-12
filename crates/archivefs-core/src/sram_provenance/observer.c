@@ -251,6 +251,21 @@ void *emuwiz_dlsym_explicit(void *handle,const char *name) {
     if(!strcmp(name,"retro_load_game_special")){load_special=p;return observed_special;}
     return p;
 }
+// RetroArch may open a core, read its details and close it again before it
+// opens the core once more to play (Flatpak RetroArch 1.22 does on a new
+// profile). Nothing resolved from a core closed before its game-loading
+// function was asked for can take part in the session, so the core may then
+// be bound afresh. Once that function was handed out the binding stays: a
+// different core object afterwards still marks the session invalid.
+int dlclose(void *handle) {
+    ERRNO_GUARD;
+    int(*real)(void*)=real_symbol("dlclose");
+    void *bound=atomic_load(&core_handle);
+    if(channel>=0&&bound&&handle==bound&&!atomic_load(&load_game)){
+        void *expected=handle;atomic_compare_exchange_strong(&core_handle,&expected,NULL);
+    }
+    errno=saved_errno;int result=real(handle);saved_errno=errno;return result;
+}
 #define OPEN_WRAP(NAME) \
 int NAME(const char *p,int flags,...){ERRNO_GUARD;mode_t mode=0;if((flags&O_CREAT)||((flags&O_TMPFILE)==O_TMPFILE)){va_list a;va_start(a,flags);mode=va_arg(a,int);va_end(a);} \
  int(*real)(const char*,int,...)=real_symbol(#NAME);errno=saved_errno;int fd=real(p,flags,mode);saved_errno=errno;opened(fd,(flags&O_ACCMODE)!=O_WRONLY);return fd;}

@@ -62,7 +62,7 @@ pub enum StellaReadiness {
 /// `.zip` is an archive/mount-input container, not direct content - Stella
 /// being technically able to open more formats is not evidence this build
 /// has reviewed any of them as safe direct content.
-const STELLA_SUPPORTED_EXTENSIONS: &[&str] = &["a26"];
+const STELLA_SUPPORTED_EXTENSIONS: &[&str] = &["a26", "bin", "rom", "zip"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StellaCommand {
@@ -126,6 +126,29 @@ pub(crate) fn direct_atari2600_extension(path: &Path) -> bool {
                 .iter()
                 .any(|supported| extension.eq_ignore_ascii_case(supported))
         })
+}
+
+/// Whether `path` is named like something Stella is given (`.a26`, `.bin`,
+/// `.rom`, `.zip`). Name only: no file is read, so it is safe where the answer
+/// is wanted while drawing. A ZIP's content is checked separately and
+/// off-thread (`stella_accepts_content`, and the readiness worker).
+pub fn stella_accepts_extension(path: &Path) -> bool {
+    direct_atari2600_extension(path)
+}
+
+/// Whether Stella may be given `path`: a cartridge file with an extension
+/// Stella documents (`.a26`, `.bin`, `.rom`), or a ZIP that holds exactly one
+/// Atari 2600 cartridge (the shared single-ROM ZIP check; the ZIP is read
+/// only, never extracted next to the game).
+pub fn stella_accepts_content(path: &Path) -> bool {
+    direct_atari2600_extension(path)
+        && (!crate::zip_cartridge_stage::is_zipped_cartridge_request(
+            path,
+            STELLA_SUPPORTED_PLATFORM_ID,
+        ) || crate::zip_cartridge_stage::zip_cartridge_may_fit(
+            path,
+            STELLA_SUPPORTED_PLATFORM_ID,
+        ))
 }
 
 pub fn build_stella_command_plan(
@@ -215,12 +238,11 @@ pub fn build_stella_command_plan(
         }
     };
     if let Some(path) = &content_path
-        && (crate::archive_kind(path).is_some_and(|kind| kind.is_mount_input())
-            || !direct_atari2600_extension(path))
+        && !stella_accepts_content(path)
     {
         blockers.push(block(
             LaunchBlockerKind::StellaContentFormatUnsupported,
-            "only a direct .a26 cartridge file is supported by this native Stella launch slice",
+            "Stella is given an Atari 2600 cartridge file (.a26, .bin, .rom) or a ZIP of one",
         ));
     }
 
@@ -358,7 +380,7 @@ mod tests {
 
     #[test]
     fn unsupported_content_extension_is_refused() {
-        for path in ["/roms/game.bin", "/roms/game.rom", "/roms/game.zip"] {
+        for path in ["/roms/game.nes", "/roms/game.7z", "/roms/missing.zip"] {
             let plan =
                 build_stella_command_plan(&id("Atari2600"), &candidate(path, "stella"), &binding());
             assert!(plan.command.is_none(), "{path}");
@@ -369,6 +391,23 @@ mod tests {
                 "{path}"
             );
             assert_eq!(classify_stella_readiness(&plan), StellaReadiness::Blocked);
+        }
+    }
+
+    #[test]
+    fn bin_rom_and_a26_cartridges_are_accepted_with_their_original_names() {
+        // The owner's real collection has no `.a26` files; Stella documents
+        // `.bin` and `.rom` too. The file is passed as named, never renamed.
+        for path in [
+            "/roms/Adventures of Tron.bin",
+            "/roms/game.ROM",
+            "/roms/game.a26",
+        ] {
+            let plan =
+                build_stella_command_plan(&id("Atari2600"), &candidate(path, "stella"), &binding());
+            assert!(plan.blockers.is_empty(), "{path}: {:?}", plan.blockers);
+            let command = plan.command.expect(path);
+            assert_eq!(command.arguments, vec![std::ffi::OsString::from(path)]);
         }
     }
 

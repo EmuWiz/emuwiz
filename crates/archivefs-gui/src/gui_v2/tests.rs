@@ -90,6 +90,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         backend: Backend::start(context.clone()),
         library: Arc::new(Library::default()),
         moved_game: None,
+        active_game: None,
         review: Default::default(),
         game_dat_check: Default::default(),
         session_checks: (None, None),
@@ -103,6 +104,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter: Filter::default(),
         collections: Default::default(),
         game_rename: Default::default(),
+        rename_rule: Default::default(),
         rename_games: Default::default(),
         one_per_game: Default::default(),
         filter_generation: 0,
@@ -12218,6 +12220,7 @@ mod history_page {
 
 mod blue_home_library;
 mod blue_usability;
+mod game_context;
 mod game_detail_facts;
 mod hasheous_check;
 mod history_records;

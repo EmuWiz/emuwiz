@@ -30,6 +30,11 @@ const FULL = [
 // Must match scripts/ci_test_shards.py (SHARDS and GUI_TIER_SHARDS).
 const SHARDS = ['recovery', 'dat', 'gui-v2', 'rest'];
 const ANALYZE = ['actions', 'c-cpp', 'python', 'rust'].map(x => `Analyze (${x})`);
+// The CodeQL run's relevance job alone decides, from the changed paths, which
+// analyses a pull request skips (scripts/codeql-rust-relevant.sh and
+// scripts/codeql-pr-languages.sh). Actions is never skipped.
+const CODEQL_RELEVANCE = 'CodeQL Rust relevance';
+const CODEQL_SKIPPABLE = ['c-cpp', 'javascript-typescript', 'python', 'rust'].map(x => `Analyze (${x})`);
 // One marker per PR, exact head and result. A changed result (e.g. FAILED, rerun,
 // then READY) is a new notification; the same result for the same head is not.
 const marker = (number, sha, status = 'READY') => `<!-- emuwiz-ci-final:${number}:${sha}:${status} -->`;
@@ -80,7 +85,7 @@ function decide({runs, jobs, tier, checks, statuses, mergeable, mergeStateStatus
   ];
   const expected = [
     [...ALWAYS, ...fullJobs, ...shards.map(s => `Formatting and relevant tests (${s})`)],
-    ANALYZE,
+    [CODEQL_RELEVANCE, ...ANALYZE],
   ];
   const problems = [];
   for (let i = 0; i < runs.length; i++) {
@@ -96,8 +101,13 @@ function decide({runs, jobs, tier, checks, statuses, mergeable, mergeStateStatus
   }
   // Only the seven full-tier jobs may skip, only on core/gui PRs,
   // and only when classification itself succeeded. Never allowlist by name alone.
-  const expectedSkip = j => classifiedFast && j.run_id === runs[0].id &&
-    (FULL.includes(j.name) || collapsed.some(m => m.unexpanded === j.name));
+  // A CodeQL analysis may skip only in the CodeQL run, and only when that run's
+  // relevance job succeeded; a failed relevance job skips them all and is refused.
+  const codeqlDecided = jobs.some(j => j.run_id === runs[1].id && j.name === CODEQL_RELEVANCE &&
+    j.conclusion === 'success');
+  const expectedSkip = j => (classifiedFast && j.run_id === runs[0].id &&
+    (FULL.includes(j.name) || collapsed.some(m => m.unexpanded === j.name))) ||
+    (codeqlDecided && j.run_id === runs[1].id && CODEQL_SKIPPABLE.includes(j.name));
   const allowedCheckIds = new Set(jobs.filter(j => expectedSkip(j) &&
     j.conclusion === 'skipped').map(j => Number(j.check_run_url.split('/').pop())));
   for (const j of jobs) {
@@ -213,4 +223,4 @@ async function notify({github, context, core, dryRun = false}) {
   }
 }
 
-module.exports = {ALWAYS, FULL, MATRIX_FULL, SHARDS, ANALYZE, marker, classify, decide, notify};
+module.exports = {ALWAYS, FULL, MATRIX_FULL, SHARDS, ANALYZE, CODEQL_RELEVANCE, marker, classify, decide, notify};

@@ -631,7 +631,9 @@ fn show_hasheous_provider(ui: &mut egui::Ui) {
         ui.label(
             "Hasheous is checked only when you explicitly click \"Check Hasheous\" on a \
              selected file's evidence panel. It is never called automatically from here or \
-             anywhere else, and this page makes no network request.",
+             anywhere else, and this page makes no network request. To look up many unidentified \
+             games in one go, use Identify Games, then \"Identify unknown games online\". Both \
+             use the same Hasheous key file, if you have one.",
         );
         ui.label(format!("Endpoint: {}", info.base_url));
     });

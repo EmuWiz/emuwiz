@@ -334,7 +334,19 @@ pub(crate) fn disc_sets_to_keep(
     disc_sets_to_keep_by(transaction, |entry| {
         capture_identity(&entry.destination_path)
             .is_ok_and(|current| identity_matches(&entry.identity, &current))
+            || sheet_holds_recorded_text(entry)
     })
+}
+
+/// A rewritten disc sheet is a new file (new inode), and a crash between the
+/// rewrite and the journal update leaves the journal with the old identity:
+/// such a sheet is still the recorded one when it holds exactly the original
+/// or the rewritten text the journal recorded.
+fn sheet_holds_recorded_text(entry: &super::model::TransactionEntry) -> bool {
+    entry
+        .unknown
+        .get(super::sheet_text::SHEET_REWRITE_KEY)
+        .is_some_and(|recorded| super::sheet_text::is_here(&entry.destination_path, recorded))
 }
 
 /// As [`disc_sets_to_keep`], from file metadata only: no content is read, so
@@ -356,7 +368,7 @@ pub(crate) fn disc_sets_to_keep_by_metadata(
             #[cfg(not(unix))]
             let same = true;
             same && now.is_file() && now.len() == known.size_bytes
-        })
+        }) || sheet_holds_recorded_text(entry)
     })
 }
 
@@ -576,6 +588,9 @@ fn split_disc_sets_on_disk(
     // is never read to locate it, and a file that cannot be read is still
     // where it is.
     let at = |path: &Path, entry: &super::model::TransactionEntry| {
+        if let Some(recorded) = entry.unknown.get(super::sheet_text::SHEET_REWRITE_KEY) {
+            return super::sheet_text::is_here(path, recorded);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -2067,7 +2082,10 @@ fn rollback_mutation(
                     .to_string(),
             );
         }
-        Ok(current) if !identity_matches(&entry.identity, &current) => {
+        Ok(current)
+            if !identity_matches(&entry.identity, &current)
+                && !sheet_holds_recorded_text(entry) =>
+        {
             return Err(
                 "rollback refused: the destination is no longer the object that was renamed"
                     .to_string(),
@@ -2080,6 +2098,41 @@ fn rollback_mutation(
     if std::fs::symlink_metadata(&entry.source_path).is_ok() {
         return Err("rollback refused: the original source path is now occupied".to_string());
     }
+
+    // A game renamed together with its own folder: that folder was removed
+    // (empty) after the move, so it is put back below (after every refusal
+    // check), only when it is exactly the recorded one, directly beneath a
+    // still-plain trusted ancestor.
+    let recreate: Option<std::path::PathBuf> = match entry
+        .unknown
+        .get(super::model::RECREATE_SOURCE_DIR_KEY)
+        .and_then(|value| value.as_str())
+        .map(std::path::PathBuf::from)
+    {
+        Some(folder)
+            if entry.source_path.parent() == Some(folder.as_path())
+                && std::fs::symlink_metadata(&folder)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            let confined = match (folder.parent(), trusted) {
+                (Some(parent), Some(trusted)) if !trusted.is_empty() => {
+                    ancestor_chain_is_confined(parent, trusted)
+                }
+                // No trusted roots given: the folder's parent must at least
+                // be a plain directory (never a link).
+                (Some(parent), _) => std::fs::symlink_metadata(parent)
+                    .is_ok_and(|metadata| metadata.file_type().is_dir()),
+                _ => false,
+            };
+            if !confined {
+                return Err(
+                    "rollback refused: the game's old folder cannot be put back safely".to_string(),
+                );
+            }
+            Some(folder)
+        }
+        _ => None,
+    };
 
     // Ancestor-directory containment, immediately before the mutation. The
     // leaf-only check above (`symlink_metadata` on the source path itself)
@@ -2115,18 +2168,46 @@ fn rollback_mutation(
         }
     }
 
+    // Every refusal check has passed: only now is the old folder put back
+    // (and taken away again if a later step refuses before the file moves).
+    let mut recreated: Option<&std::path::Path> = None;
+    if let Some(folder) = &recreate {
+        std::fs::create_dir(folder).map_err(|error| {
+            format!("rollback refused: could not put the game's old folder back ({error})")
+        })?;
+        recreated = Some(folder.as_path());
+    }
+    let undo_recreation = |recreated: Option<&std::path::Path>| {
+        if let Some(folder) = recreated {
+            let _ = std::fs::remove_dir(folder);
+        }
+    };
     // Bind both parents (O_NOFOLLOW + identity) and rename between the descriptors.
     let no_roots = crate::safe_read::TrustedRoots::none();
-    let dirs = super::dirsync::RenameDirs::open_in(
+    let dirs = match super::dirsync::RenameDirs::open_in(
         &entry.source_path,
         &entry.destination_path,
         trusted.unwrap_or(&no_roots),
-    )
-    .map_err(|error| {
-        format!(
-            "rollback refused: could not bind the parent directories ({error}); nothing was moved"
-        )
-    })?;
+    ) {
+        Ok(dirs) => dirs,
+        Err(error) => {
+            undo_recreation(recreated);
+            return Err(format!(
+                "rollback refused: could not bind the parent directories ({error}); nothing was moved"
+            ));
+        }
+    };
+    // A disc set's sheet whose text was rewritten with the new names: the
+    // original text goes back just before the file name does (refused when
+    // someone changed the sheet since), and is rewritten again if the
+    // rename then refuses.
+    let sheet = entry.unknown.get(super::sheet_text::SHEET_REWRITE_KEY);
+    if let Some(recorded) = sheet
+        && let Err(reason) = super::sheet_text::restore_original(&entry.destination_path, recorded)
+    {
+        undo_recreation(recreated);
+        return Err(format!("rollback refused: {reason}"));
+    }
     #[cfg(test)]
     BEFORE_REVERSE_RENAME.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
@@ -2144,7 +2225,15 @@ fn rollback_mutation(
             // Confirm the source was restored with the recorded identity,
             // inside the bound source directory.
             match capture_identity(&dirs.source_entry()) {
-                Ok(current) if identity_matches(&entry.identity, &current) => {
+                Ok(current)
+                    if identity_matches(&entry.identity, &current)
+                        || entry
+                            .unknown
+                            .get(super::sheet_text::SHEET_REWRITE_KEY)
+                            .is_some_and(|recorded| {
+                                super::sheet_text::is_original(recorded, &current)
+                            }) =>
+                {
                     // The bound directories must be durable, and still the ones
                     // the paths name, before `RolledBack` may be recorded. A
                     // failure leaves the entry in flight: the file is back at
@@ -2158,7 +2247,18 @@ fn rollback_mutation(
                                  path and the rollback was not recorded - review before any \
                                  further action"
                             )
-                    })
+                    })?;
+                    // The game's old folder was put back above, so the renamed
+                    // folder this rename created is now empty: remove it, but
+                    // only when it is empty (`remove_dir` refuses otherwise,
+                    // and anything else in it is never touched).
+                    if recreated.is_some()
+                        && let Some(new_dir) = entry.destination_path.parent()
+                        && Some(new_dir) != entry.source_path.parent()
+                    {
+                        let _ = std::fs::remove_dir(new_dir);
+                    }
+                    Ok(())
                 }
                 // The file has already moved back: never a clean refusal, so the
                 // pass stops and reconciliation decides from the filesystem.
@@ -2168,10 +2268,19 @@ fn rollback_mutation(
                     + "rollback renamed but the restored source path is not readable"),
             }
         }
-        Err(NoClobberError::DestinationExists) => {
-            Err("rollback refused: the original source path is occupied (no-overwrite)".to_string())
+        Err(error) => {
+            if let Some(recorded) = sheet {
+                let _ = super::sheet_text::finish_rewrite(&entry.destination_path, recorded);
+            }
+            undo_recreation(recreated);
+            match error {
+                NoClobberError::DestinationExists => Err(
+                    "rollback refused: the original source path is occupied (no-overwrite)"
+                        .to_string(),
+                ),
+                error => Err(format!("rollback rename failed: {error}")),
+            }
         }
-        Err(error) => Err(format!("rollback rename failed: {error}")),
     }
 }
 
@@ -2215,7 +2324,7 @@ fn ancestor_chain_is_confined(path: &Path, trusted: &TrustedRoots) -> bool {
 /// of production builds.
 #[cfg(test)]
 thread_local! {
-    pub(super) static BEFORE_REVERSE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_REVERSE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_REVERSE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_REVERSAL: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
         const { std::cell::RefCell::new(None) };
