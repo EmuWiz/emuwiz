@@ -301,7 +301,7 @@ impl KnownView {
         self.explore.poll(ui.ctx());
         self.poll_refresh(ui.ctx());
         if heading {
-            kit::section_title(ui, "4 · Known discoveries");
+            kit::section_title(ui, "Known discoveries");
         }
         if heading {
             ui.label(

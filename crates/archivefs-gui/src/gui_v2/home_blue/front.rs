@@ -71,7 +71,7 @@ enum Art {
 
 /// A bundled picture, decoded once on a worker thread. `None` until then; its
 /// place is kept and shows the plain surface.
-pub(super) fn bundled_art(
+pub(in crate::gui_v2) fn bundled_art(
     context: &egui::Context,
     name: &'static str,
     bytes: &'static [u8],
@@ -140,7 +140,11 @@ pub(super) fn hero_height(width: f32, compact: bool) -> f32 {
     }
 }
 
-fn paint_hero(painter: &egui::Painter, rect: Rect, art: Option<&egui::TextureHandle>) {
+pub(in crate::gui_v2) fn paint_hero(
+    painter: &egui::Painter,
+    rect: Rect,
+    art: Option<&egui::TextureHandle>,
+) {
     let radius = CornerRadius::same(neon::RADIUS);
     let base = blue::DEEP_BACKGROUND;
     painter.rect_filled(rect, radius, base);
@@ -719,7 +723,7 @@ impl App {
 
     /// One cover card. The whole card is one button that opens the game's
     /// page; it never starts the game.
-    fn home_game_card(
+    pub(in crate::gui_v2) fn home_game_card(
         &mut self,
         ui: &mut egui::Ui,
         game: &super::super::library::Game,
@@ -878,7 +882,12 @@ impl App {
 
 /// Mr Wizzy standing out above his speech strip, his name, his words and an
 /// optional action. True when the action was clicked.
-fn wizzy_strip(ui: &mut egui::Ui, pictured: bool, words: &str, action: Option<&str>) -> bool {
+pub(in crate::gui_v2) fn wizzy_strip(
+    ui: &mut egui::Ui,
+    pictured: bool,
+    words: &str,
+    action: Option<&str>,
+) -> bool {
     const FIGURE: f32 = 176.0;
     const STRIP: f32 = 112.0;
     const PAD: f32 = 16.0;
@@ -982,7 +991,12 @@ fn figure_look(label: &str) -> (NavIcon, Color32) {
 }
 
 /// The hover edge and keyboard focus ring of a whole-card button.
-pub(super) fn lit_edge(ui: &egui::Ui, response: &egui::Response, radius: f32, accent: Color32) {
+pub(in crate::gui_v2) fn lit_edge(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    radius: f32,
+    accent: Color32,
+) {
     if response.hovered() {
         ui.painter().rect_stroke(
             response.rect,
