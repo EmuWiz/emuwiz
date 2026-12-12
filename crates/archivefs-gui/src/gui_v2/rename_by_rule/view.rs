@@ -386,6 +386,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         }
         let systems = systems(state);
         if !wide && systems.len() > 1 {
+            wrap_before(ui, 220.0);
             let mut picked = state.system.clone();
             egui::ComboBox::from_id_salt("rename-rows-system")
                 .selected_text(if picked.is_empty() {
@@ -645,6 +646,7 @@ fn pager(ui: &mut egui::Ui, state: &mut RuleState, pages: usize, listed: usize) 
             state.page = last;
         }
         let mut size = state.per_page();
+        wrap_before(ui, 180.0);
         egui::ComboBox::from_id_salt("rename-page-size")
             .selected_text(format!("{size} per page"))
             .show_ui(ui, |ui| {
@@ -657,6 +659,14 @@ fn pager(ui: &mut egui::Ui, state: &mut RuleState, pages: usize, listed: usize) 
             state.page = 0;
         }
     });
+}
+
+/// A drop-down does not move to the next line by itself in a wrapped row, and
+/// would widen the whole page instead.
+fn wrap_before(ui: &mut egui::Ui, width: f32) {
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
 }
 
 /// The row's state in words.
@@ -1046,8 +1056,9 @@ fn advice(ui: &mut egui::Ui, state: &RuleState) {
             games_word(ready)
         ),
         (ready, review) => format!(
-            "I have new names for {}. Look at the {review} that need your attention, or rename the ready ones now.",
-            games_word(ready)
+            "I have new names for {}. Look at the {review} that {} your attention, or rename the ready ones now.",
+            games_word(ready),
+            if review == 1 { "needs" } else { "need" }
         ),
     };
     neon::wiz_panel(ui, state.mascot, &words, None);
