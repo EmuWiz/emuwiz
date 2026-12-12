@@ -5,9 +5,12 @@ name: CodeQL
 # under the same categories (/language:<name>) so existing alerts carry over.
 # Difference: on pull requests the Rust analysis (about 43 minutes, no
 # incremental database) runs only when the change can affect the Rust build;
-# scripts/codeql-rust-relevant.sh decides and scans whenever unsure. Every
-# other language is always analysed, and pushes to main and the weekly
-# schedule always run the full set.
+# scripts/codeql-rust-relevant.sh decides and scans whenever unsure. C/C++,
+# JavaScript/TypeScript and Python run on a pull request only when a changed
+# path could hold their source (scripts/codeql-pr-languages.sh, also
+# scanning whenever unsure). A skipped job reports success under its usual
+# check name. Actions is always analysed. Pushes to main, merge groups and
+# the weekly schedule always run the full set.
 
 on:
   push:
@@ -22,12 +25,15 @@ on:
     - cron: "23 3 * * 1"
   workflow_dispatch:
 
-# A newer push to main cancels an older main scan that is still running: only
-# the latest main commit needs a complete scan (the install gate checks it).
-# Scheduled and manual runs keep their own group and are never cancelled.
+# Pull requests: a newer push cancels the older scan. Main: a running scan is
+# never cancelled, so some main commit always finishes a complete scan (the
+# install gate needs one); GitHub keeps at most one main scan waiting, and a
+# newer push replaces it. Cancelling running main scans starved main of any
+# finished scan while merges landed more often than one scan takes (about an
+# hour for Rust). Scheduled and manual runs keep their own group.
 concurrency:
   group: codeql-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -39,12 +45,17 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.decide.outputs.rust }}
+      c-cpp: ${{ steps.languages.outputs.c-cpp }}
+      javascript-typescript: ${{ steps.languages.outputs.javascript-typescript }}
+      python: ${{ steps.languages.outputs.python }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Test the classifier
-        run: scripts/codeql-rust-relevant.sh --self-test
+      - name: Test the classifiers
+        run: |
+          scripts/codeql-rust-relevant.sh --self-test
+          scripts/codeql-pr-languages.sh --self-test
       - id: decide
         name: Does this change reach the Rust build?
         env:
@@ -65,7 +76,22 @@ jobs:
           else
             echo "::notice::Rust analysis skipped: no changed file can reach the Rust build. main is fully scanned on every push."
           fi
+      - id: languages
+        name: Which other languages does this change touch?
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" != pull_request ]]; then
+            printf 'c-cpp=true\njavascript-typescript=true\npython=true\n' | tee -a "$GITHUB_OUTPUT"
+          else
+            mapfile -d '' changed < <(git diff --name-only -z "$BASE_SHA...$HEAD_SHA")
+            scripts/codeql-pr-languages.sh "${changed[@]}" | tee -a "$GITHUB_OUTPUT"
+          fi
 
+  # Always analysed: cheap, protects the workflows themselves, and keeps the
+  # code scanning "CodeQL" check present on every pull request.
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
@@ -77,7 +103,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [actions, c-cpp, javascript-typescript, python]
+        language: [actions]
     steps:
       - uses: actions/checkout@v5
       - uses: github/codeql-action/init@v4
@@ -87,6 +113,68 @@ jobs:
       - uses: github/codeql-action/analyze@v4
         with:
           category: /language:${{ matrix.language }}
+
+  # One job per language so a pull request that cannot contain that language's
+  # source skips it. Same check names and categories as the former matrix.
+  analyze-c-cpp:
+    name: Analyze (c-cpp)
+    needs: rust-relevance
+    if: needs.rust-relevance.outputs.c-cpp == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: c-cpp
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:c-cpp
+
+  analyze-javascript-typescript:
+    name: Analyze (javascript-typescript)
+    needs: rust-relevance
+    if: needs.rust-relevance.outputs.javascript-typescript == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: javascript-typescript
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:javascript-typescript
+
+  analyze-python:
+    name: Analyze (python)
+    needs: rust-relevance
+    if: needs.rust-relevance.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: python
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:python
 
   analyze-rust:
     name: Analyze (rust)

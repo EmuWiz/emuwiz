@@ -8,9 +8,25 @@ if (($# == 0)); then
   exit 2
 fi
 
+# Exact GUI files that only declare navigation cards. Their names contain a
+# risk word (mods_patches.rs matches *patch*), but they hold no file, process
+# or core calls. scripts/test_classify_ci_changes.py fails the PR if one of
+# them gains anything beyond egui, routes and card definitions. Exact paths
+# only: a new or renamed file still gets the risk rules below.
+NAVIGATION_ONLY=(
+  crates/archivefs-gui/src/gui_v2/mods_patches.rs
+)
+
 saw_gui=false
 saw_core=false
 for path in "$@"; do
+  for nav in "${NAVIGATION_ONLY[@]}"; do
+    if [[ "$path" == "$nav" ]]; then
+      saw_gui=true
+      continue 2
+    fi
+  done
+
   lower=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')
 
   case "$lower" in
