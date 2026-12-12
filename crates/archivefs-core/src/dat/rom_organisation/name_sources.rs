@@ -338,6 +338,10 @@ pub struct RuleRow {
     pub preview: Result<super::game_rename::GameRenamePreview, String>,
 }
 
+/// The reason given for a row whose name the rule leaves alone: there is
+/// nothing to do, as opposed to a rename that cannot be done.
+pub const NAME_UNCHANGED: &str = "The name stays as it is.";
+
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
 pub struct RuleGame {
@@ -586,7 +590,7 @@ fn preview_by_rule_streaming_inner(
         };
         let (proposed, preview) = match proposed {
             Err(reason) => (None, Err(reason)),
-            Ok(None) => (None, Err("The name stays as it is.".into())),
+            Ok(None) => (None, Err(NAME_UNCHANGED.into())),
             Ok(Some(candidate)) => {
                 let file_only = || {
                     // A playlist or cue sheet renames with its whole disc set.

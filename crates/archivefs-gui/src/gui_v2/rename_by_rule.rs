@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, NameSource, PreviewControl, RuleGame, RuleRow, apply_by_rule_in_group,
-    recheck_rule_candidate, rule_previews,
+    CandidateName, NAME_UNCHANGED, NameSource, PreviewControl, RuleGame, RuleRow,
+    apply_by_rule_in_group, recheck_rule_candidate, rule_previews,
 };
 use eframe::egui;
 
@@ -158,6 +158,8 @@ pub(super) enum RowFilter {
     Yours,
     /// Has a name on offer to choose.
     Suggested,
+    /// Already named as the rule would name them.
+    Unchanged,
 }
 
 /// Draws one game's cover from its file, title and system, and answers the
@@ -198,6 +200,8 @@ pub(super) struct RuleState {
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
     /// The page of the preview on show (rows are drawn a page at a time).
     pub page: usize,
+    /// Rows on a page; 0 means [`PAGE_ROWS`].
+    pub page_size: usize,
     /// The one row whose naming choices are open.
     pub open: Option<std::path::PathBuf>,
     /// Mr Wizzy for the advice line, when his picture has loaded.
@@ -732,15 +736,24 @@ impl RuleState {
                     && match self.filter {
                         RowFilter::All => true,
                         RowFilter::Ready => row.preview.is_ok() && kept,
-                        RowFilter::Review => row.preview.is_err(),
+                        RowFilter::Review => needs_review(row),
                         RowFilter::LeftOut => row.preview.is_ok() && !kept,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                         RowFilter::Suggested => !row.candidates.is_empty(),
+                        RowFilter::Unchanged => unchanged(row),
                     }
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    pub fn per_page(&self) -> usize {
+        if self.page_size == 0 {
+            PAGE_ROWS
+        } else {
+            self.page_size
+        }
     }
 
     pub fn ready_count(&self) -> usize {
@@ -985,6 +998,18 @@ pub(super) struct CardActions {
     pub apply: bool,
     pub undo: bool,
     pub rechoose: bool,
+}
+
+/// The rule leaves this name alone: nothing to do and nothing to look at.
+fn unchanged(row: &RuleRow) -> bool {
+    row.preview
+        .as_ref()
+        .err()
+        .is_some_and(|why| why == NAME_UNCHANGED)
+}
+
+fn needs_review(row: &RuleRow) -> bool {
+    row.preview.is_err() && !unchanged(row)
 }
 
 mod view;
@@ -1508,6 +1533,21 @@ mod tests {
         assert!(text_rect(&output, "Ready to rename: 1").is_some());
     }
 
+    /// A name the rule leaves alone is not something to review.
+    #[test]
+    fn an_unchanged_name_needs_no_review() {
+        let (f, games) = fixture(&[("", "plain.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::Cleanup;
+        state.start_preview(games);
+        wait(&mut state);
+        let ctx = egui::Context::default();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "No change needed (1)").is_some());
+        assert!(text_rect(&output, "Needs review (0)").is_some());
+        assert!(text_rect(&output, "Not renamed:").is_none());
+    }
+
     /// At 80% and 150% the header actions and chips are all drawn, inside the
     /// page, and none overlaps another.
     #[test]
@@ -1526,12 +1566,12 @@ mod tests {
             // The setup is folded into one line over a preview.
             assert_drawn(
                 &output,
-                &["Change", "Ready to rename: 2", "Rename 2 files"],
+                &["Change rule", "Ready to rename: 2", "Rename 2 files"],
                 zoom,
             );
             assert!(text_rect(&output, "Preview names").is_none());
             // Change opens it again, with nothing removed.
-            click(&ctx, &mut state, "Change");
+            click(&ctx, &mut state, "Change rule");
             card_frame(&ctx, &mut state, Vec::new());
             let (output, _) = card_frame(&ctx, &mut state, Vec::new());
             assert_drawn(
@@ -1695,11 +1735,18 @@ mod tests {
         assert!(text_rect(&output, "game 0.nes").is_some());
         assert!(text_rect(&output2, "game 0.nes").is_some());
         assert!(text_rect(&output2, "game 100.nes").is_none());
-        assert!(text_rect(&output2, "Page 1 of 200 (20000 games)").is_some());
+        assert!(text_rect(&output2, "of 200 (20000 games)").is_some());
         assert_eq!(state.rows.len(), 20_000, "nothing was dropped");
         state.page = 199;
         let (last, _) = card_frame(&ctx, &mut state, Vec::new());
-        assert!(text_rect(&last, "Page 200 of 200 (20000 games)").is_some());
+        assert!(text_rect(&last, "of 200 (20000 games)").is_some());
+        // The last page holds the last game.
+        assert!(text_rect(&last, "game 19900.nes").is_some());
+        // More rows to a page means fewer pages.
+        state.page_size = 250;
+        state.page = 0;
+        let (bigger, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&bigger, "of 80 (20000 games)").is_some());
     }
 
     /// A game taken out with its checkbox is not renamed, and the one
