@@ -215,9 +215,9 @@ impl App {
     }
 }
 
-/// Emulators with picture styles on main today. PCSX2 joins when its
-/// per-game picture-style slice is merged.
-pub(super) const PRESET_EMULATORS: &[&str] = &["retroarch", "fs-uae"];
+/// Emulators with picture styles on main today: each has a per-game panel in
+/// Browse & Play. Add an id here only when its panel exists.
+pub(super) const PRESET_EMULATORS: &[&str] = &["retroarch", "fs-uae", "mame", "pcsx2"];
 
 /// A person-facing name; unknown ids are shown capitalised, never raw.
 /// The game systems an emulator plays: the launch table where it names the
