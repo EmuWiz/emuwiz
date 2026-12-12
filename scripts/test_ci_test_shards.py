@@ -148,6 +148,13 @@ if [[ " $* " == *" --list "* ]]; then
   echo "     Running unittests src/lib.rs (target/debug/deps/x-0123456789abcdef)" >&2
   echo "dat::a: test"
 fi
+# Like cargo: a test run names each test program, which reports its result.
+case " $* " in
+  *" --no-run "*|*" --list "*|" check "*) ;;
+  *) echo "     Running unittests src/lib.rs (target/debug/deps/stub-1)" >&2
+     echo "running 1 test"
+     [ -n "${STUB_ENDS_EARLY:-}" ] || echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s" ;;
+esac
 """
 
 
@@ -163,7 +170,7 @@ def workflow_step(name: str) -> str:
 class WorkflowStepTests(unittest.TestCase):
     """Run the real enumerate and test steps with a stub cargo."""
 
-    def argv(self, tier: str, shard: str) -> list[list[str]]:
+    def argv(self, tier: str, shard: str, **extra_env: str) -> list[list[str]]:
         with tempfile.TemporaryDirectory(prefix="emuwiz-ci-steps-") as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -171,7 +178,7 @@ class WorkflowStepTests(unittest.TestCase):
             (bin_dir / "cargo").chmod(0o755)
             log = pathlib.Path(tmp) / "argv"
             env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "ARGV_LOG": str(log), "CI_TIER": tier,
-                   "SHARD": shard, "RUNNER_TEMP": tmp}
+                   "SHARD": shard, "RUNNER_TEMP": tmp, **extra_env}
             for name in ("Build and enumerate this shard's tests", "Run tests selected for the change"):
                 result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", workflow_step(name)], cwd=ROOT,
                                         env=env, capture_output=True, text=True, check=False)
@@ -192,6 +199,10 @@ class WorkflowStepTests(unittest.TestCase):
                     extra = [["check", "-p", "archivefs-cli", "-p", "archivefs-gui", "--locked"]] \
                         if (tier, shard) == ("core", "rest") else []
                     self.assertEqual(calls[4:], extra)
+
+    def test_a_test_program_that_ends_early_with_exit_code_0_fails_the_step(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "INCOMPLETE: src/lib.rs"):
+            self.argv("full", "gui-v2", STUB_ENDS_EARLY="1")
 
     def test_an_unknown_tier_or_shard_fails_the_step(self) -> None:
         for tier, shard in (("other", "rest"), ("full", "other")):
