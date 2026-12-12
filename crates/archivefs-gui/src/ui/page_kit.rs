@@ -53,6 +53,7 @@ pub(crate) fn page_header_with(
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
+            accent_rule(ui, 140.0);
             if !subtitle.is_empty() {
                 ui.label(
                     egui::RichText::new(subtitle)
@@ -67,6 +68,108 @@ pub(crate) fn page_header_with(
             right(ui);
         });
     });
+    ui.add_space(GAP);
+}
+
+/// The identity stripe: cyan through violet to magenta.
+pub(crate) fn paint_accent_rule(painter: &egui::Painter, rect: egui::Rect) {
+    let stops = [blue::CYAN, blue::VIOLET, blue::MAGENTA];
+    paint_gradient(painter, rect, &stops);
+}
+
+fn accent_rule(ui: &mut egui::Ui, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 4.0), egui::Sense::hover());
+    paint_accent_rule(ui.painter(), rect);
+}
+
+/// A left-to-right gradient through `stops` (at least two).
+pub(crate) fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, stops: &[egui::Color32]) {
+    let mut mesh = egui::Mesh::default();
+    let step = rect.width() / (stops.len().saturating_sub(1).max(1)) as f32;
+    for (index, colour) in stops.iter().enumerate() {
+        let x = rect.left() + step * index as f32;
+        mesh.colored_vertex(egui::pos2(x, rect.top()), *colour);
+        mesh.colored_vertex(egui::pos2(x, rect.bottom()), *colour);
+    }
+    for index in 0..stops.len().saturating_sub(1) as u32 {
+        let base = index * 2;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 2, base + 1, base + 3);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The soft coloured light around a panel.
+pub(crate) fn glow(colour: egui::Color32) -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 4],
+        blur: 22,
+        spread: 0,
+        color: colour.gamma_multiply(0.22),
+    }
+}
+
+/// A page's banner: title and one line over a lit navy panel, with an
+/// optional picture (Mr Wizzy) on the left and the identity stripe on top.
+pub(crate) fn hero_banner(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    picture: Option<egui::TextureId>,
+) {
+    let background = ui.painter().add(egui::Shape::Noop);
+    let inner = egui::Frame::new()
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if let Some(texture) = picture {
+                    ui.add(egui::Image::new((texture, egui::vec2(88.0, 88.0))));
+                    ui.add_space(GAP);
+                }
+                ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width().min(560.0));
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(H1)
+                            .strong()
+                            .color(blue::PRIMARY_TEXT),
+                    );
+                    ui.label(
+                        egui::RichText::new(subtitle)
+                            .size(BODY)
+                            .color(blue::BODY_TEXT),
+                    );
+                });
+            });
+        });
+    let rect = inner.response.rect;
+    ui.painter().set(
+        background,
+        egui::epaint::RectShape::new(
+            rect,
+            14,
+            blue::CARD_SURFACE_TOP,
+            egui::Stroke::new(1.0_f32, blue::VIOLET.gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        ),
+    );
+    // The scene takes what the words leave free on the right.
+    let words_end = rect.left() + 700.0;
+    if rect.right() - words_end > 180.0 {
+        super::scene_art::paint_scene(
+            ui.painter(),
+            egui::Rect::from_min_max(egui::pos2(words_end, rect.top() + 1.0), rect.max),
+        );
+    }
+    paint_accent_rule(
+        ui.painter(),
+        egui::Rect::from_min_size(
+            rect.min + egui::vec2(14.0, 0.0),
+            egui::vec2((rect.width() - 28.0).max(0.0), 3.0),
+        ),
+    );
     ui.add_space(GAP);
 }
 
@@ -149,6 +252,7 @@ pub(crate) fn card_frame<R>(
         .fill(blue::CARD_SURFACE)
         .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_SUBTLE))
         .corner_radius(12)
+        .shadow(glow(blue::VIOLET))
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

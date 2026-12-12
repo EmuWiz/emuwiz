@@ -39,6 +39,8 @@ pub(super) struct RenameGamesUi {
 }
 
 pub(super) struct PageInput<'a> {
+    /// Mr Wizzy for the banner, when his picture has loaded.
+    pub mascot: Option<egui::TextureId>,
     pub busy: bool,
     pub platforms: &'a [(String, usize)],
 }
@@ -52,11 +54,11 @@ pub(super) fn show_rename_games(
     input: &PageInput<'_>,
 ) -> Option<RenameAction> {
     let mut action = None;
-    page_kit::page_header(
+    page_kit::hero_banner(
         ui,
         "Rename Games",
         "Give your games better names, one at a time or all together. Nothing changes until you apply, and you can undo it.",
-        None,
+        input.mascot,
     );
     scope_card(ui, state, page, input, &mut action);
     page_kit::advanced_section(ui, "rename-games-advanced", |ui| {
@@ -168,8 +170,10 @@ impl App {
             .map(|(name, count)| (name.clone(), *count))
             .collect();
         platforms.sort_by(|a, b| a.0.cmp(&b.0));
+        let mascot = self.imagery.mascot(ui.ctx()).map(|texture| texture.id());
         let mut action = {
             let input = PageInput {
+                mascot,
                 busy,
                 platforms: &platforms,
             };

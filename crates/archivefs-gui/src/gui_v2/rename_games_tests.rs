@@ -27,6 +27,7 @@ fn frame(
                 state,
                 page,
                 &PageInput {
+                    mascot: None,
                     busy: false,
                     platforms: &platforms,
                 },
