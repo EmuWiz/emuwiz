@@ -836,10 +836,30 @@ fn storage_that_is_away_is_told_from_storage_that_is_not_confirmed() {
     assert!(states(&db).is_empty());
     let away = temp.path().join("away");
     fs::rename(&root, &away).unwrap();
-    assert_eq!(states(&db), [(root.clone(), FolderState::Away)]);
-    // An empty folder where the storage was is not that storage.
+    // The disk is there and the folder is not: that is no disconnected drive.
+    assert_eq!(states(&db), [(root.clone(), FolderState::FolderGone)]);
     fs::create_dir(&root).unwrap();
+    assert_eq!(states(&db), [(root.clone(), FolderState::FolderEmpty)]);
+    // The same empty or absent folder, when the recorded drive is another one.
+    let recorded: String = db
+        .connection
+        .query_row("SELECT root_identity_json FROM source_scan_bindings", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let bind = |db: &Database, json: &str| {
+        db.connection
+            .execute("UPDATE source_scan_bindings SET root_identity_json=?1", [json])
+            .unwrap();
+    };
+    let mut elsewhere: SourceRootBinding = serde_json::from_str(&recorded).unwrap();
+    elsewhere.filesystem_type ^= 0x55;
+    bind(&db, &serde_json::to_string(&elsewhere).unwrap());
     assert_eq!(states(&db), [(root.clone(), FolderState::Away)]);
+    fs::remove_dir(&root).unwrap();
+    assert_eq!(states(&db), [(root.clone(), FolderState::Away)]);
+    fs::create_dir(&root).unwrap();
+    bind(&db, &recorded);
     // Other storage with files in it is there, but not the recorded one.
     fs::write(root.join("other.zip"), b"other").unwrap();
     assert_eq!(states(&db), [(root.clone(), FolderState::NotConfirmed)]);
@@ -848,12 +868,15 @@ fn storage_that_is_away_is_told_from_storage_that_is_not_confirmed() {
     assert!(states(&db).is_empty());
     // The recorded storage may be empty: its missing marks stand.
     fs::rename(root.join("a.zip"), temp.path().join("a.zip")).unwrap();
-    assert!(states(&db).is_empty());
-    // Never bound: with files in it unconfirmed, empty as good as away.
+    assert_eq!(states(&db), [(root.clone(), FolderState::FolderEmpty)]);
+    // Never bound: with files in it unconfirmed, empty or absent uncertain.
     db.connection
         .execute("DELETE FROM source_scan_bindings", [])
         .unwrap();
-    assert_eq!(states(&db), [(root.clone(), FolderState::Away)]);
+    assert_eq!(states(&db), [(root.clone(), FolderState::Uncertain)]);
+    fs::remove_dir(&root).unwrap();
+    assert_eq!(states(&db), [(root.clone(), FolderState::Uncertain)]);
+    fs::create_dir(&root).unwrap();
     fs::rename(temp.path().join("a.zip"), root.join("a.zip")).unwrap();
     assert_eq!(states(&db), [(root.clone(), FolderState::NotConfirmed)]);
     // Storage that hangs is given up and said so; the load goes on.
@@ -878,4 +901,22 @@ fn storage_that_is_away_is_told_from_storage_that_is_not_confirmed() {
         .execute("UPDATE source_folders SET removed_from_config_at='now'", [])
         .unwrap();
     assert!(states(&db).is_empty());
+}
+
+#[test]
+fn a_filesystem_is_called_another_one_only_when_that_can_be_told() {
+    let on = |kind: i64, id: u8, device: u64| SourceRootBinding {
+        device,
+        inode: 2,
+        filesystem_type: kind,
+        filesystem_id: vec![id; 8],
+    };
+    let (ext, exfat, fuse) = (0xef53, 0x2011_bab0, 0x6573_5546);
+    let same = |a: SourceRootBinding, b: SourceRootBinding| a.same_filesystem(&b);
+    assert_eq!(same(on(ext, 1, 1), on(ext, 1, 9)), Some(true));
+    assert_eq!(same(on(ext, 1, 1), on(ext, 2, 1)), Some(false));
+    assert_eq!(same(on(exfat, 1, 1), on(ext, 1, 1)), Some(false));
+    // exFAT is numbered by its device, which a restart may change.
+    assert_eq!(same(on(exfat, 1, 1), on(exfat, 2, 2)), None);
+    assert_eq!(same(on(fuse, 0, 1), on(fuse, 0, 2)), None);
 }

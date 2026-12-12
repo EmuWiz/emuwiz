@@ -11,6 +11,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 use super::super::{
@@ -38,6 +39,8 @@ pub(super) const HERO: &[u8] = include_bytes!("../../../assets/emuwiz_home_hero.
 pub(super) const WIZZY: &[u8] = include_bytes!("../../../assets/emuwiz_home_wizzy.webp");
 
 const GAP: f32 = 14.0;
+/// Below this page width the hero's buttons stand under each other.
+const HERO_STACKS: f32 = 480.0;
 /// The least share of the hero's width the picture covers.
 const ART_SHARE: f32 = 0.5;
 const CARD_MIN_WIDTH: f32 = 164.0;
@@ -127,7 +130,9 @@ pub(super) fn decode_art(bytes: &[u8]) -> Option<egui::ColorImage> {
 /// The hero's height for a page `width`: the picture keeps its shape, and a
 /// small window keeps room for the games below.
 pub(super) fn hero_height(width: f32, compact: bool) -> f32 {
-    if compact {
+    if width < HERO_STACKS {
+        300.0
+    } else if compact {
         208.0
     } else {
         // A wide page (a small scale) keeps it low, so the games stay in view.
@@ -254,6 +259,75 @@ pub(super) fn played_games(sessions: &[ShownSession], retroarch: &[i64]) -> Vec<
     games
 }
 
+/// A title without its file extension, for telling files of one game from
+/// different editions: every release tag and version stays.
+pub(super) fn edition_name(title: &str) -> String {
+    let title = title.trim();
+    match title.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty()
+                && (2..=4).contains(&extension.len())
+                && extension.starts_with(|letter: char| letter.is_ascii_alphabetic())
+                && extension
+                    .chars()
+                    .all(|letter| letter.is_ascii_alphanumeric()) =>
+        {
+            stem.to_lowercase()
+        }
+        _ => title.to_lowercase(),
+    }
+}
+
+/// What Mr Wizzy says on Home.
+pub(in crate::gui_v2) struct WizzyLine {
+    pub words: String,
+    /// A button, and the page it opens.
+    pub action: Option<(&'static str, Route)>,
+    /// He is not pictured beside a warning.
+    pub pictured: bool,
+}
+
+const MAX_STORAGE_LINES: usize = 3;
+
+fn games_word(games: usize) -> String {
+    match games {
+        1 => "1 game".into(),
+        games => format!("{} games", grouped(games)),
+    }
+}
+
+/// "Unavailable storage" only for storage known to be away.
+pub(super) fn storage_title(found: &[(FolderFinding, usize)]) -> String {
+    let away: usize = found
+        .iter()
+        .filter(|(finding, _)| finding.state.is_away())
+        .map(|(_, games)| games)
+        .sum();
+    if away > 0 {
+        format!("Unavailable storage: {}", games_word(away))
+    } else {
+        "Some game folders need a look".into()
+    }
+}
+
+pub(super) fn storage_line(finding: &FolderFinding, games: usize) -> String {
+    let why = match finding.state {
+        FolderState::Away => "the drive or mount is not connected",
+        FolderState::NotResponding => "the storage is not responding",
+        FolderState::FolderGone => "the storage is connected, but this folder is not there",
+        FolderState::FolderEmpty => "the storage is connected, but this folder is empty",
+        FolderState::Uncertain => {
+            "EmuWiz cannot tell whether the storage is disconnected or the files are gone"
+        }
+        FolderState::NotConfirmed => "this may not be the storage EmuWiz recorded",
+    };
+    format!(
+        "{} · {}: {why}",
+        finding.folder.display(),
+        games_word(games)
+    )
+}
+
 struct CardRow {
     title: &'static str,
     games: Vec<PlayedGame>,
@@ -267,6 +341,8 @@ impl App {
         let width = ui.available_width();
         let (rect, _) =
             ui.allocate_exact_size(vec2(width, hero_height(width, compact)), Sense::hover());
+        // Room for the two buttons side by side; below it they stack.
+        let stacked = width < HERO_STACKS;
         let art = bundled_art(ui.ctx(), "home-hero", HERO);
         paint_hero(ui.painter(), rect, art.as_ref());
         let margin = if compact { 18.0 } else { 30.0 };
@@ -325,7 +401,12 @@ impl App {
         });
         ui.add_space(if compact { 2.0 } else { 8.0 });
         let mut go = None;
-        ui.horizontal(|ui| {
+        let buttons = if stacked {
+            egui::Layout::top_down(egui::Align::Min)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Center)
+        };
+        ui.with_layout(buttons, |ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             let controller = |p: &egui::Painter, r: Rect, c: Color32| {
                 paint_icon(p, NavIcon::Controller, r, c);
@@ -455,6 +536,47 @@ impl App {
         }
     }
 
+    /// Game folders that cannot be reached or hold nothing, with how many
+    /// games each affects: apart from the Problems figure.
+    pub(super) fn home_storage(&mut self, ui: &mut egui::Ui) {
+        let mut found = self.library.storage_findings.clone();
+        if found.is_empty() {
+            return;
+        }
+        found.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
+        let mut open = false;
+        neon::panel(ui, Some(neon::GOLD), |ui| {
+            ui.label(
+                RichText::new(storage_title(&found))
+                    .size(page_kit::H3)
+                    .strong()
+                    .color(blue::PRIMARY_TEXT),
+            );
+            for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
+                ui.label(
+                    RichText::new(storage_line(finding, *games))
+                        .size(page_kit::BODY)
+                        .color(blue::BODY_TEXT),
+                );
+            }
+            let more = found.len().saturating_sub(MAX_STORAGE_LINES);
+            if more > 0 {
+                let folders = if more == 1 { "folder" } else { "folders" };
+                ui.label(RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY));
+            }
+            ui.label(
+                RichText::new("Nothing has been removed from your library.")
+                    .size(page_kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+            open = neon::outline_button(ui, None, "Review game folders").clicked();
+        });
+        ui.add_space(GAP);
+        if open {
+            self.go(Route::Section(Section::Sources));
+        }
+    }
+
     /// What was played; with no play history, games opened this session; else
     /// the newest games with a cover on this computer. The title says which.
     fn home_card_row(&mut self, context: &egui::Context) -> Option<CardRow> {
@@ -480,13 +602,15 @@ impl App {
             .map_or(&[][..], |loaded| loaded.sessions.as_slice());
         let recorded = sessions.iter().any(|session| Filter::Played.shows(session));
         let mut games = played_games(sessions, &retroarch);
-        // One card per game: its other files and versions share a name.
+        // One card for files of one name (`Name.hdf` beside `Name.lha`). A
+        // different region, version or edition keeps its own card.
         let mut names = std::collections::HashSet::new();
         games.retain(|played| {
             library
                 .game(played.id)
-                .is_some_and(|game| names.insert((game.shown_title(), game.platform.clone())))
+                .is_some_and(|game| names.insert((edition_name(&game.title), &game.platform)))
         });
+        drop(names);
         if !games.is_empty() {
             return Some(CardRow {
                 title: RECENTLY_PLAYED,
@@ -574,7 +698,16 @@ impl App {
                     None => game.platform.clone(),
                 };
                 let featured = index == 0 && row.played;
-                if self.home_game_card(ui, game, &when, card, featured) {
+                // Two editions of one game say which is which.
+                let shown = game.shown_title();
+                let repeated = row.games.iter().take(fit).any(|other| {
+                    other.id != played.id
+                        && library
+                            .game(other.id)
+                            .is_some_and(|other| other.shown_title() == shown)
+                });
+                let title = if repeated { game.title.clone() } else { shown };
+                if self.home_game_card(ui, game, (&title, &when), card, featured) {
                     go = Some(Route::Game(game.archive.id));
                 }
             }
@@ -590,7 +723,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         game: &super::super::library::Game,
-        detail: &str,
+        (title, detail): (&str, &str),
         width: f32,
         featured: bool,
     ) -> bool {
@@ -600,11 +733,7 @@ impl App {
         let (rect, response) =
             ui.allocate_exact_size(vec2(width, cover.y + WORDS + PAD), Sense::click());
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                format!("{}, {detail}", game.shown_title()),
-            )
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{title}, {detail}"))
         });
         if !ui.is_rect_visible(rect) {
             return response.clicked();
@@ -642,7 +771,7 @@ impl App {
         );
         words.spacing_mut().item_spacing.y = 1.0;
         words.add(
-            egui::Label::new(RichText::new(game.shown_title()).size(17.0).strong())
+            egui::Label::new(RichText::new(title).size(17.0).strong())
                 .truncate()
                 .selectable(false),
         );
@@ -687,9 +816,7 @@ impl App {
 
     /// Mr Wizzy's line and where its button leads: games with no system yet,
     /// when there are some, else the guidance engine's tip for Home.
-    pub(in crate::gui_v2) fn home_wizzy_line(
-        &mut self,
-    ) -> Option<(String, Option<(&'static str, Route)>, bool)> {
+    pub(in crate::gui_v2) fn home_wizzy_line(&mut self) -> Option<WizzyLine> {
         let unsorted = self
             .library
             .platforms
@@ -708,24 +835,36 @@ impl App {
             let action = nav_groups::entry("detect-systems")
                 .and_then(|entry| entry.route())
                 .map(|route| ("Detect Game Systems", route));
-            return Some((words, action, true));
+            return Some(WizzyLine {
+                words,
+                action,
+                pictured: true,
+            });
         }
         let tip = self
             .guidance_context(&Route::Home)
             .and_then(|context| self.guidance.select(&context))?;
-        // He is not pictured beside a warning.
-        let friendly = matches!(
+        let pictured = matches!(
             tip.category,
             GuidanceCategory::Tip
                 | GuidanceCategory::Explain
                 | GuidanceCategory::Success
                 | GuidanceCategory::EmptyState
         );
-        Some((tip.message, None, friendly))
+        Some(WizzyLine {
+            words: tip.message,
+            action: None,
+            pictured,
+        })
     }
 
     pub(super) fn home_wizzy(&mut self, ui: &mut egui::Ui) {
-        let Some((words, action, pictured)) = self.home_wizzy_line() else {
+        let Some(WizzyLine {
+            words,
+            action,
+            pictured,
+        }) = self.home_wizzy_line()
+        else {
             return;
         };
         let label = action.as_ref().map(|(label, _)| *label);

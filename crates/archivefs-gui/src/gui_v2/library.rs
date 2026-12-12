@@ -360,20 +360,23 @@ impl Game {
     /// Confirmed gone by a complete scan, on storage that is there now. Files on
     /// storage that is away are not this.
     pub fn known_missing(&self) -> bool {
-        self.archive.last_verified_missing_at.is_some() && self.storage.is_none()
+        self.archive.last_verified_missing_at.is_some()
+            && matches!(
+                self.storage,
+                None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
+            )
     }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
-        matches!(
-            self.storage,
-            Some(FolderState::Away | FolderState::NotResponding)
-        )
+        self.storage.is_some_and(FolderState::is_away)
     }
-    /// Not there now, but not known to be gone: its storage is away, or its
-    /// Missing mark cannot be confirmed.
+    /// Not there now, but no scan has confirmed it gone: its storage is away,
+    /// its folder holds nothing, or its Missing mark cannot be confirmed.
     pub fn unavailable(&self) -> bool {
-        self.storage_away()
-            || self.storage.is_some() && self.archive.last_verified_missing_at.is_some()
+        !self.known_missing()
+            && self.storage.is_some_and(|state| {
+                state.holds_nothing() || self.archive.last_verified_missing_at.is_some()
+            })
     }
     /// Why it is not there now, if it is not.
     pub fn not_here(&self) -> Option<&'static str> {
@@ -381,7 +384,11 @@ impl Game {
             Some(FolderState::Away) => Some("Storage not connected"),
             Some(FolderState::NotResponding) => Some("Storage not responding"),
             Some(FolderState::NotConfirmed) if self.unavailable() => Some("Storage not confirmed"),
-            _ => self.known_missing().then_some("Missing file"),
+            Some(FolderState::Uncertain) => Some("Storage cannot be checked"),
+            _ if self.known_missing() => Some("Missing file"),
+            Some(FolderState::FolderGone) => Some("Game folder not found"),
+            Some(FolderState::FolderEmpty) => Some("Game folder is empty"),
+            _ => None,
         }
     }
     /// These files belong to an emulator's installation; EmuWiz never plans
@@ -594,6 +601,9 @@ pub(super) struct Library {
     pub(super) known_missing: BTreeMap<String, usize>,
     /// Games that are not there now but not known to be gone, by system.
     pub(super) unavailable: BTreeMap<String, usize>,
+    /// Folders whose storage or contents are not there, and how many games
+    /// each affects.
+    pub(super) storage_findings: Vec<(FolderFinding, usize)>,
     pub(super) title_twins: std::collections::HashSet<i64>,
     pub platforms: BTreeMap<String, usize>,
     pub platform_sources: BTreeMap<String, BTreeMap<(i64, std::path::PathBuf), usize>>,
@@ -790,14 +800,26 @@ impl Library {
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
         self.unavailable.clear();
+        let mut affected = vec![0; findings.len()];
         for game in &mut self.games {
             let path = &game.archive.absolute_path;
-            // Away wins over not confirmed.
-            game.storage = findings
+            // Away wins over the others, and not confirmed over none.
+            let finding = findings
                 .iter()
-                .filter(|finding| path.starts_with(&finding.folder))
-                .map(|finding| finding.state)
-                .min_by_key(|state| *state == FolderState::NotConfirmed);
+                .enumerate()
+                .filter(|(_, finding)| path.starts_with(&finding.folder))
+                .min_by_key(|(_, finding)| match finding.state {
+                    FolderState::Away | FolderState::NotResponding => 0,
+                    FolderState::Uncertain => 1,
+                    FolderState::FolderGone | FolderState::FolderEmpty => 2,
+                    FolderState::NotConfirmed => 3,
+                });
+            game.storage = finding.map(|(_, finding)| finding.state);
+            if let Some((at, _)) = finding
+                && game.not_here().is_some()
+            {
+                affected[at] += 1;
+            }
             let counts = match game.not_here() {
                 None => continue,
                 Some(_) if game.known_missing() => &mut self.known_missing,
@@ -805,6 +827,12 @@ impl Library {
             };
             *counts.entry(game.platform.clone()).or_default() += 1;
         }
+        self.storage_findings = findings
+            .iter()
+            .cloned()
+            .zip(affected)
+            .filter(|(_, games)| *games > 0)
+            .collect();
     }
     /// [`Self::filter`] over `members` only, in title order: walks the members,
     /// not the library.

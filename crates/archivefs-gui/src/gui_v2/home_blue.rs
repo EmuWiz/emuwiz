@@ -235,6 +235,7 @@ impl App {
         self.home_front_hero(ui, first_run);
         ui.add_space(gap);
         self.home_figure_row(ui);
+        self.home_storage(ui);
         self.folder_check_cards(ui);
         ui.add_space(gap - 8.0);
         let width = ui.available_width();

@@ -110,3 +110,41 @@ fn the_hero_leaves_room_for_the_games_below() {
     assert!(hero_height(1000.0, false) >= 250.0);
     assert!(hero_height(2400.0, false) <= 310.0);
 }
+
+/// Files of one name are one game; regions, versions and editions are not.
+#[test]
+fn only_files_of_the_same_name_share_a_card() {
+    let same = |a: &str, b: &str| edition_name(a) == edition_name(b);
+    assert!(same("CloudRacers_v1.0.hdf", "CloudRacers_v1.0"));
+    assert!(same("Moss Kingdom (USA).md", "Moss Kingdom (USA)"));
+    for (a, b) in [
+        ("Moss Kingdom (USA)", "Moss Kingdom (Japan)"),
+        ("CloudRacers_v1.0", "CloudRacers_v1.1"),
+        ("CloudRacers_v1.0", "CloudRacers_v1.0_AGA"),
+        ("Moss Kingdom", "Moss Kingdom 2"),
+        ("Moss Kingdom (Rev A).bin", "Moss Kingdom.bin"),
+    ] {
+        assert!(!same(a, b), "{a} / {b}");
+    }
+}
+
+#[test]
+fn home_calls_storage_unavailable_only_when_it_is_known_to_be() {
+    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+    let of = |state| FolderFinding {
+        folder: "/games".into(),
+        state,
+    };
+    let found = [
+        (of(FolderState::Away), 1200),
+        (of(FolderState::FolderEmpty), 5),
+    ];
+    assert_eq!(storage_title(&found), "Unavailable storage: 1,200 games");
+    assert!(!storage_title(&found[1..]).contains("navailable"));
+    let empty = storage_line(&found[1].0, 5);
+    assert!(
+        empty.contains("5 games") && empty.contains("is connected"),
+        "{empty}"
+    );
+    assert!(storage_line(&of(FolderState::Uncertain), 1).contains("cannot tell"));
+}

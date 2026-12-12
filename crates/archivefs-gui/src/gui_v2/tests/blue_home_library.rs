@@ -172,11 +172,13 @@ fn home_figures_are_the_librarys_own_and_unknown_ones_are_not_zero() {
 fn mr_wizzy_counts_the_games_with_no_system_and_offers_the_page_for_them() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, vec![archive(1, "Unsorted", None)]);
-    let (words, action, _) = app.home_wizzy_line().unwrap();
+    let line = app.home_wizzy_line().unwrap();
+    let (words, action) = (line.words, line.action);
     assert!(words.starts_with("One game has no system yet."), "{words}");
     assert_eq!(action.unwrap().1, Route::FolderSystems);
     let mut app = blue_app(&context, games());
-    if let Some((words, _, _)) = app.home_wizzy_line() {
+    if let Some(line) = app.home_wizzy_line() {
+        let words = line.words;
         assert!(!words.contains("no system"), "{words}");
     }
 }
