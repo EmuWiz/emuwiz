@@ -843,13 +843,18 @@ fn storage_that_is_away_is_told_from_storage_that_is_not_confirmed() {
     // The same empty or absent folder, when the recorded drive is another one.
     let recorded: String = db
         .connection
-        .query_row("SELECT root_identity_json FROM source_scan_bindings", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT root_identity_json FROM source_scan_bindings",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     let bind = |db: &Database, json: &str| {
         db.connection
-            .execute("UPDATE source_scan_bindings SET root_identity_json=?1", [json])
+            .execute(
+                "UPDATE source_scan_bindings SET root_identity_json=?1",
+                [json],
+            )
             .unwrap();
     };
     let mut elsewhere: SourceRootBinding = serde_json::from_str(&recorded).unwrap();
