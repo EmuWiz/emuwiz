@@ -1161,6 +1161,13 @@ impl App {
     /// pages (anything deeper than a top-level destination), with Back.
     fn simple_breadcrumbs(&mut self, ui: &mut egui::Ui) {
         let route = self.router.current.clone();
+        // A compact Library has no trail: selecting a game would push the
+        // search and cards down under the pointer. Its title row has Back.
+        if matches!(route, Route::BrowsePlayGame(_))
+            && super::browse_play::library_compact(ui.ctx())
+        {
+            return;
+        }
         let game_title = route
             .game()
             .and_then(|id| self.library.game(id))
@@ -1387,14 +1394,33 @@ impl App {
                 .map(FeatureFamily::label)
                 .unwrap_or_else(|| self.router.current.section().title()),
         };
-        if matches!(self.router.current, Route::BrowsePlay) && self.simple.simple_navigation() {
-            // The Library's quick actions sit on the title row: no extra height.
+        if matches!(
+            self.router.current,
+            Route::BrowsePlay | Route::BrowsePlayGame(_)
+        ) && self.simple.simple_navigation()
+        {
+            // The Library's quick actions sit on the title row: no extra
+            // height, and the same row whether or not a game is selected.
             let mut chosen = None;
+            let back = matches!(self.router.current, Route::BrowsePlayGame(_))
+                && super::browse_play::library_compact(ui.ctx())
+                && self.router.can_back();
+            let mut go_back = false;
             ui.horizontal_wrapped(|ui| {
                 ui.heading(title);
+                if back {
+                    go_back = ui
+                        .link("\u{2039} Back")
+                        .on_hover_text("Return to the previous location (Alt+Left).")
+                        .clicked();
+                }
                 ui.add_space(16.0);
                 chosen = super::quick_actions::title_row_actions(ui);
             });
+            if go_back {
+                self.back();
+                return;
+            }
             if let Some(target) = chosen {
                 self.quick_target(target);
             }
@@ -2263,9 +2289,17 @@ impl App {
             self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
             self.identify_read_only_note(ui);
-            self.identify_online_entry(ui);
+            // The systems come first where there is little height: the
+            // optional online step must not push them all below the window.
+            let systems_first = short_window(ui.ctx());
+            if !systems_first {
+                self.identify_online_entry(ui);
+            }
             ui.add_space(8.0);
             self.identify_system_cards(ui);
+            if systems_first {
+                self.identify_online_entry(ui);
+            }
             return;
         }
         let platform = self.check_platform.clone().unwrap_or_default();
@@ -3387,7 +3421,8 @@ impl App {
         let button_width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0)
             .clamp(140.0, 240.0)
             .min(ui.available_width());
-        let button_height = if short_window(ui.ctx()) { 52.0 } else { 64.0 };
+        // Room for a label on two lines, so every button stays one height.
+        let button_height = if short_window(ui.ctx()) { 52.0 } else { 68.0 };
         ui.horizontal_wrapped(|ui| {
             // This game only, through the existing one-game DAT check (or the
             // existing system choice when the game has no known system). That

@@ -11,6 +11,9 @@ use super::identity_review_page::{CheckSummary, summarize_platform};
 use super::routes::{Route, ToolPage};
 use crate::ui::page_kit::{self, Chip};
 
+/// What this page is for, under its heading.
+pub(super) const PURPOSE: &str = "Check your games against trusted catalogues, system by system.";
+
 /// The per-system tally, kept until the library is read again.
 #[derive(Default)]
 pub(super) struct State {
@@ -227,12 +230,7 @@ impl App {
 
     /// The page's heading, matching its sidebar entry.
     pub(super) fn identify_games_header(&mut self, ui: &mut egui::Ui) {
-        page_kit::page_header(
-            ui,
-            "Identify Games",
-            "Check your games against trusted catalogues, system by system.",
-            None,
-        );
+        page_kit::page_header(ui, "Identify Games", PURPOSE, None);
     }
 }
 
