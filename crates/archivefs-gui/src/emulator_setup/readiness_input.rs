@@ -104,6 +104,53 @@ pub(crate) fn disc_zip_roots(
     None
 }
 
+/// The xemu setups Play may use, and which one it takes when the player has
+/// saved none: the chosen program's, or else the Flatpak's.
+fn xemu_profile_inputs(
+    roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    chosen: Option<&std::path::Path>,
+) -> (
+    Vec<archivefs_core::launch::StandaloneProfileInput>,
+    Option<String>,
+) {
+    let discovery = archivefs_core::patch_manager::discover_xemu_profiles(roots);
+    let default_profile = match chosen {
+        Some(chosen) => discovery
+            .profiles
+            .iter()
+            .find(|profile| {
+                archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
+                    .is_ok_and(|binding| binding.executable == chosen)
+            })
+            .map(|profile| profile.profile_id.clone()),
+        None => discovery
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile.installation_type
+                    == archivefs_core::patch_manager::XemuInstallationType::FlatpakUser
+                    && profile.eligible
+                    && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
+                        .is_ok()
+            })
+            .map(|profile| profile.profile_id.clone()),
+    };
+    let inputs = discovery
+        .profiles
+        .iter()
+        .map(|profile| archivefs_core::launch::StandaloneProfileInput {
+            adapter_id: "xemu",
+            profile_id: profile.profile_id.clone(),
+            profile_path: Some(profile.configuration_path.clone()),
+            eligible: profile.eligible,
+            // xemu's command planner performs its own MCPX/BIOS/EEPROM/HDD
+            // health validation during preflight.
+            firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
+        })
+        .collect();
+    (inputs, default_profile)
+}
+
 /// Where Play looks for xemu. A program chosen in Emulator Setup is the only
 /// executable considered, so a PATH or managed copy cannot make it ambiguous.
 fn xemu_launch_roots(
@@ -1624,44 +1671,18 @@ impl ReadinessSources<'_> {
                 }
             }));
         }
-        // Owner-approved default (2026-11-08): the configured xemu Flatpak is
-        // the preferred original-Xbox emulator. Used only when the user has
-        // saved no xemu choice, and only when its launch binding is proven;
-        // nothing is written to any configuration.
+        // The program chosen in Emulator Setup decides which xemu Play uses.
+        // With no choice, the owner-approved default (2026-11-08) is the
+        // configured Flatpak. Nothing is written to any configuration.
         let mut xemu_default_profile: Option<String> = None;
-        if self
+        let chosen_xemu = self
             .readiness
             .emulator_setup_overrides
-            .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu)
-            .is_none()
-            && let Ok(roots) =
-                archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment()
-        {
-            let discovery = archivefs_core::patch_manager::discover_xemu_profiles(&roots);
-            xemu_default_profile = discovery
-                .profiles
-                .iter()
-                .find(|profile| {
-                    profile.installation_type
-                        == archivefs_core::patch_manager::XemuInstallationType::FlatpakUser
-                        && profile.eligible
-                        && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(
-                            profile,
-                        )
-                        .is_ok()
-                })
-                .map(|profile| profile.profile_id.clone());
-            standalone_profiles.extend(discovery.profiles.iter().map(|profile| {
-                archivefs_core::launch::StandaloneProfileInput {
-                    adapter_id: "xemu",
-                    profile_id: profile.profile_id.clone(),
-                    profile_path: Some(profile.configuration_path.clone()),
-                    eligible: profile.eligible,
-                    // xemu's command planner performs its own MCPX/BIOS/
-                    // EEPROM/HDD health validation during preflight.
-                    firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
-                }
-            }));
+            .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu);
+        if let Some(roots) = xemu_launch_roots(chosen_xemu, managed_xemu_appimages.clone()) {
+            let (inputs, default_profile) = xemu_profile_inputs(&roots, chosen_xemu);
+            xemu_default_profile = default_profile;
+            standalone_profiles.extend(inputs);
         }
         if let Some(inspection) = self.readiness.cemu.inspection_for(focused) {
             standalone_profiles.extend(inspection.profiles.iter().map(|profile| {
@@ -3271,6 +3292,42 @@ mod bbc_route_tests {
         assert_eq!(
             bbc_route_basis(None, &resolved(bbc), Path::new("/games/Chuckie Egg.uef")),
             None
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod xemu_profile_input_tests {
+    use super::xemu_profile_inputs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_chosen_xemu_is_offered_to_ordinary_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = home.join(".local/share/xemu/xemu");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("xemu.toml"), "").unwrap();
+        let program = home.join("xemu-kvm");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let roots = archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            home,
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: vec![program.clone()],
+            known_version_outputs: Default::default(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        };
+        let (inputs, default_profile) = xemu_profile_inputs(&roots, Some(&program));
+        let default_profile = default_profile.expect("the chosen program's setup is the default");
+        assert!(
+            inputs
+                .iter()
+                .any(|input| input.profile_id == default_profile && input.eligible)
         );
     }
 }
