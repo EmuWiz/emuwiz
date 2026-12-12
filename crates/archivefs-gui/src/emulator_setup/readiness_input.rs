@@ -83,17 +83,36 @@ pub(crate) fn disc_zip_roots(
         return Some(DiscZipRoots::Xbox360(roots));
     }
     if system.eq_ignore_ascii_case("Xbox") {
-        let mut roots =
-            archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment().ok()?;
-        roots
-            .explicit_executables
-            .extend(managed_appimage_explicit_executables(
+        return xemu_launch_roots(
+            readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu),
+            managed_appimage_explicit_executables(
                 &discover_managed_appimage_installations(),
                 "xemu",
-            ));
-        return Some(DiscZipRoots::Xbox(roots));
+            ),
+        )
+        .map(DiscZipRoots::Xbox);
     }
     None
+}
+
+/// Where Play looks for xemu. A program chosen in Emulator Setup is the only
+/// executable considered, so a PATH or managed copy cannot make it ambiguous.
+fn xemu_launch_roots(
+    chosen: Option<&std::path::Path>,
+    managed: Vec<std::path::PathBuf>,
+) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+    let mut roots =
+        archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment().ok()?;
+    if let Some(chosen) = chosen {
+        roots.explicit_executables = vec![chosen.to_path_buf()];
+        roots.path_override = Some(Vec::new());
+        roots.appimage_directory = None;
+    } else {
+        roots.explicit_executables.extend(managed);
+    }
+    Some(roots)
 }
 
 /// Shown on a GameCube or Wii route while the disc's header has not been
@@ -1603,8 +1622,13 @@ impl ReadinessSources<'_> {
         // saved no xemu choice, and only when its launch binding is proven;
         // nothing is written to any configuration.
         let mut xemu_default_profile: Option<String> = None;
-        if let Ok(roots) =
-            archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment()
+        if self
+            .readiness
+            .emulator_setup_overrides
+            .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu)
+            .is_none()
+            && let Ok(roots) =
+                archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment()
         {
             let discovery = archivefs_core::patch_manager::discover_xemu_profiles(&roots);
             xemu_default_profile = discovery
@@ -1905,29 +1929,23 @@ impl ReadinessSources<'_> {
                         }),
                     }
                 });
-        let xemu_context =
-            archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment()
-                .ok()
-                .map(|mut roots| {
-                    // Already-validated EmuWiz-managed xemu AppImage (if any)
-                    // as a caller-confirmed explicit executable. The Xbox
-                    // BIOS/MCPX/EEPROM/HDD readiness stays independent - it
-                    // is validated by the xemu command planner at preflight,
-                    // not here. Empty -> no-op, behaviour unchanged.
-                    roots
-                        .explicit_executables
-                        .extend(managed_xemu_appimages.iter().cloned());
-                    launch_readiness_page::XemuLaunchContext {
-                        discovery: archivefs_core::patch_manager::discover_xemu_profiles(&roots),
-                        roots,
-                        verified_xbox_title_id: verified_facts.iter().find_map(|fact| match fact {
-                            archivefs_core::launch::VerifiedIdentityFact::XboxTitleId(id) => {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        }),
-                    }
-                });
+        // The chosen program, else an already-validated EmuWiz-managed
+        // AppImage. MCPX/BIOS/EEPROM/HDD readiness stays separate: the xemu
+        // command planner checks it at preflight.
+        let xemu_context = xemu_launch_roots(
+            self.readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu),
+            managed_xemu_appimages.clone(),
+        )
+        .map(|roots| launch_readiness_page::XemuLaunchContext {
+            discovery: archivefs_core::patch_manager::discover_xemu_profiles(&roots),
+            roots,
+            verified_xbox_title_id: verified_facts.iter().find_map(|fact| match fact {
+                archivefs_core::launch::VerifiedIdentityFact::XboxTitleId(id) => Some(id.clone()),
+                _ => None,
+            }),
+        });
         let melonds_context =
             archivefs_core::patch_manager::MelonDsProfileDiscoveryRoots::from_environment()
                 .ok()

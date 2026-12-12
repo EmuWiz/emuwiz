@@ -53,6 +53,10 @@ impl DiscZipRequest {
             DiscZipRoots::Xbox(_) => "Xbox",
             DiscZipRoots::Xbox360(_) => "Xbox360",
         };
+        match &self.roots {
+            DiscZipRoots::Xbox(roots) => archivefs_core::launch::xemu_for_disc(roots).map(drop),
+            DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
+        }?;
         let folder = disc_zip_stage::disc_play_folder()?;
         let progress = &self.progress;
         let staged = disc_zip_stage::stage_disc_for_play(

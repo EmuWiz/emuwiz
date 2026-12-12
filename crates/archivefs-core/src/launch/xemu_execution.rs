@@ -660,6 +660,28 @@ pub fn preflight_and_launch_xemu(
     Ok(spawn_xemu(command)?)
 }
 
+/// The xemu that Play from ZIP would start: the program the user chose when
+/// there is one, otherwise the first profile that can be launched. Asked before
+/// a disc is unpacked, so a missing emulator costs no time or disk space.
+pub fn xemu_for_disc(roots: &XemuProfileDiscoveryRoots) -> Result<(String, PathBuf), String> {
+    let mut found: Vec<(String, PathBuf)> = discover_xemu_profiles(roots)
+        .profiles
+        .iter()
+        .filter_map(|profile| {
+            let binding = crate::patch_manager::resolve_xemu_native_launch_binding(profile).ok()?;
+            Some((profile.profile_id.clone(), binding.executable))
+        })
+        .collect();
+    let chosen = found
+        .iter()
+        .position(|(_, executable)| roots.explicit_executables.contains(executable))
+        .unwrap_or(0);
+    if found.is_empty() {
+        return Err("no xemu that can be started was found; set it up in Emulator Setup".into());
+    }
+    Ok(found.swap_remove(chosen))
+}
+
 /// Starts xemu on a disc image staged from a ZIP (see
 /// [`crate::disc_zip_stage`]). The staged file goes through the same checks as
 /// any `.iso`; its identity is read from it here, because a ZIP's cannot be.
@@ -680,14 +702,7 @@ pub fn launch_xemu_from_zip(
     let title_id = report
         .verified_xbox_title_id()
         .ok_or("the disc in this ZIP has no readable Xbox title ID")?;
-    let (profile_id, expected_executable) = discover_xemu_profiles(roots)
-        .profiles
-        .iter()
-        .find_map(|profile| {
-            let binding = crate::patch_manager::resolve_xemu_native_launch_binding(profile).ok()?;
-            Some((profile.profile_id.clone(), binding.executable))
-        })
-        .ok_or("no xemu that can be started was found; set it up in Emulator Setup")?;
+    let (profile_id, expected_executable) = xemu_for_disc(roots)?;
     let request = XemuLaunchRequest {
         selected_content_path: path,
         expected_platform_id: identity.platform_id.clone(),

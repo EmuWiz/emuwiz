@@ -745,6 +745,21 @@ pub fn preflight_and_launch_xenia(
     Ok(spawn_xenia_with_data_home(command, data_home.as_deref())?)
 }
 
+/// The Xenia that Play from ZIP would start. Asked before a disc is unpacked,
+/// so a missing emulator costs no time or disk space.
+pub fn xenia_for_disc(roots: &XeniaProfileDiscoveryRoots) -> Result<(String, PathBuf), String> {
+    discover_xenia_profiles(roots)
+        .profiles
+        .iter()
+        .find_map(|profile| {
+            let binding =
+                resolve_xenia_launch_binding_with(profile, roots.chosen_executable.as_deref())
+                    .ok()?;
+            Some((profile.profile_id.clone(), binding.executable))
+        })
+        .ok_or_else(|| "no Xenia that can be started was found; set it up in Emulator Setup".into())
+}
+
 /// Starts Xenia on a disc image staged from a ZIP (see
 /// [`crate::disc_zip_stage`]). The staged file goes through the same checks as
 /// any `.iso`; its identity is read from it here, because a ZIP's cannot be.
@@ -759,16 +774,7 @@ pub fn launch_xenia_from_zip(
     else {
         return Err("the disc in this ZIP could not be identified as an Xbox 360 game".into());
     };
-    let (profile_id, expected_executable) = discover_xenia_profiles(roots)
-        .profiles
-        .iter()
-        .find_map(|profile| {
-            let binding =
-                resolve_xenia_launch_binding_with(profile, roots.chosen_executable.as_deref())
-                    .ok()?;
-            Some((profile.profile_id.clone(), binding.executable))
-        })
-        .ok_or("no Xenia that can be started was found; set it up in Emulator Setup")?;
+    let (profile_id, expected_executable) = xenia_for_disc(roots)?;
     let request = XeniaLaunchRequest {
         selected_content_path: path,
         expected_platform_id: identity.platform_id.clone(),
