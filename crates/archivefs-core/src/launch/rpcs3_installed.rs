@@ -404,13 +404,23 @@ fn vfs_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// Reads RPCS3's own `vfs.yml` for exactly two fields, `/dev_hdd0/` and the
-/// `$(EmulatorDir)` it may be written relative to. Nothing else in the file
-/// is kept, shown or passed on. The file is a real file of bounded size;
-/// absent means the default location.
+/// Where RPCS3 keeps `/dev_hdd0/` (installed games) for this profile.
 pub fn rpcs3_dev_hdd0_location(configuration_path: &Path) -> Rpcs3HddLocation {
+    rpcs3_vfs_location(configuration_path, "dev_hdd0")
+}
+
+/// Where RPCS3 keeps `/dev_flash/` (the PS3 system software) for this profile.
+pub fn rpcs3_dev_flash_location(configuration_path: &Path) -> Rpcs3HddLocation {
+    rpcs3_vfs_location(configuration_path, "dev_flash")
+}
+
+/// Reads RPCS3's own `vfs.yml` for exactly two fields, the named device
+/// folder and the `$(EmulatorDir)` it may be written relative to. Nothing else
+/// in the file is kept, shown or passed on. The file is a real file of bounded
+/// size; absent means the default location.
+fn rpcs3_vfs_location(configuration_path: &Path, device: &str) -> Rpcs3HddLocation {
     use std::io::Read;
-    let default = configuration_path.join("dev_hdd0");
+    let default = configuration_path.join(device);
     // The first of RPCS3's two places for the file that holds anything.
     let Some(path) = [
         configuration_path.join("vfs.yml"),
@@ -437,13 +447,14 @@ pub fn rpcs3_dev_hdd0_location(configuration_path: &Path) -> Rpcs3HddLocation {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Rpcs3HddLocation::Unresolved("RPCS3's vfs.yml is not text".into());
     };
-    let Some(stated) = vfs_field(text, "/dev_hdd0/").filter(|value| !value.is_empty()) else {
+    let Some(stated) = vfs_field(text, &format!("/{device}/")).filter(|value| !value.is_empty())
+    else {
         return Rpcs3HddLocation::Default(default);
     };
     let unresolved = || {
-        Rpcs3HddLocation::Unresolved(
-            "RPCS3's vfs.yml names a dev_hdd0 folder EmuWiz cannot work out".into(),
-        )
+        Rpcs3HddLocation::Unresolved(format!(
+            "RPCS3's vfs.yml names a {device} folder EmuWiz cannot work out"
+        ))
     };
     let resolved = match stated.strip_prefix("$(EmulatorDir)") {
         Some(rest) => {

@@ -22,8 +22,9 @@ use archivefs_core::launch::process_spawn::{
     PreparedProcessCommand, WatchedProcess, spawn_watched_process,
 };
 use archivefs_core::launch::rpcs3_installed::{
-    InstalledPs3Kind, Ps3InstalledEntry, Rpcs3InstalledProfile, Rpcs3InstalledScan,
-    installed_ps3_entry_play_command, join_installed_with_library, scan_rpcs3_installed,
+    InstalledPs3Kind, Ps3InstalledEntry, Rpcs3HddLocation, Rpcs3InstalledProfile,
+    Rpcs3InstalledScan, installed_ps3_entry_play_command, join_installed_with_library,
+    rpcs3_dev_flash_location, scan_rpcs3_installed,
 };
 use archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots;
 use eframe::egui::{self, RichText};
@@ -313,9 +314,14 @@ pub(crate) const PS3_FIRMWARE_URL: &str =
 /// The plain guidance when this RPCS3 profile has no PS3 system software
 /// (firmware): RPCS3 cannot start any game without it, and its own error
 /// window is all a first-time player would otherwise see. `None` when the
-/// profile has it. Reads only; nothing is installed.
+/// profile has it, or when its `vfs.yml` names a place EmuWiz cannot work out:
+/// RPCS3 then decides for itself. Reads only; nothing is installed.
 fn firmware_missing_guidance(configuration: &Path) -> Option<String> {
-    let installed = std::fs::read_dir(configuration.join("dev_flash"))
+    let folder = match rpcs3_dev_flash_location(configuration) {
+        Rpcs3HddLocation::Default(path) | Rpcs3HddLocation::Custom(path) => path,
+        Rpcs3HddLocation::Unresolved(_) => return None,
+    };
+    let installed = std::fs::read_dir(folder)
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false);
     (!installed).then(|| {
@@ -1022,6 +1028,26 @@ mod tests {
         std::fs::create_dir_all(dir.join("dev_flash/sys")).unwrap();
         assert_eq!(firmware_missing_guidance(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firmware_is_looked_for_where_rpcs3s_own_vfs_file_says_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("rpcs3");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(elsewhere.join("sys")).unwrap();
+        let write = |text: &str| std::fs::write(profile.join("vfs.yml"), text).unwrap();
+        // Installed in the folder the file names: Play is not blocked.
+        write(&format!("/dev_flash/: {}/\n", elsewhere.display()));
+        assert_eq!(firmware_missing_guidance(&profile), None);
+        // The named folder is empty: the default folder does not count for it.
+        std::fs::create_dir_all(profile.join("dev_flash/sys")).unwrap();
+        write(&format!("/dev_flash/: {}/empty/\n", dir.path().display()));
+        assert!(firmware_missing_guidance(&profile).is_some());
+        // A place EmuWiz cannot work out is left to RPCS3.
+        write("/dev_flash/: $(HomeDir)dev_flash/\n");
+        assert_eq!(firmware_missing_guidance(&profile), None);
     }
 
     fn profile(inventory: Ps3InstalledInventory, note: Option<&str>) -> Rpcs3InstalledProfile {
