@@ -114,7 +114,7 @@ fn imperfect_set_gets_a_named_warning_on_the_mame_candidate() {
     );
     let probe = settle(&exe, &set_dir(root.path()), &[]);
     let mut plan = plan_with_mame();
-    apply_warnings(&mut plan, &probe);
+    apply_verdict(&mut plan, &probe, None);
     assert_eq!(
         plan.candidates[0].readiness,
         LaunchReadiness::ReadyWithWarnings
@@ -176,7 +176,9 @@ fn files_unsafe_names_and_non_set_paths_are_never_probed() {
     let log = root.path().join("calls");
     let exe = root.path().join("spy");
     write_script(&exe, &format!("#!/bin/sh\necho x >> {}\n", log.display()));
-    let file = root.path().join("gam.zip");
+    // Only folders and ZIPs are sets; which ZIPs are arcade ones is the
+    // caller's gate (see `is_arcade_set_path`).
+    let file = root.path().join("gam.sfc");
     std::fs::write(&file, b"z").unwrap();
     assert!(lookup_with(&exe, &file, &[], &[]).is_none());
     let odd = root.path().join("arcade").join("a b");
@@ -468,4 +470,84 @@ fn a_set_blocked_by_its_bios_setting_is_checked_again_once_corrected() {
         again.verdict.warnings
     );
     assert!(again.bios_evidence.is_some());
+}
+
+fn zip_set(root: &Path) -> PathBuf {
+    let collection = root.join("arcade");
+    std::fs::create_dir_all(&collection).unwrap();
+    let zip = collection.join("gam.zip");
+    std::fs::write(&zip, b"set").unwrap();
+    zip
+}
+
+const GOOD: &str = "romset gam is good";
+
+#[test]
+fn a_zip_set_is_judged_by_mame_and_a_disagreement_with_the_catalogue_is_said() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    let exe = fake(
+        root.path(),
+        "mame",
+        "",
+        "",
+        "gam         : 51xx.bin (1024 bytes) - NOT FOUND (namco51)\nromset gam is bad",
+    );
+    let probe = settle(&exe, &zip, &[]);
+    assert_eq!(probe.set, "gam");
+    let mut plan = plan_with_mame();
+    apply_verdict(&mut plan, &probe, Some(SetState::Complete));
+    assert_eq!(plan.candidates[0].readiness, LaunchReadiness::Blocked);
+    let detail = &plan.candidates[0].blockers[0].detail;
+    assert!(detail.contains("namco51/51xx.bin"), "{detail}");
+    assert!(
+        detail.contains("identifies this set as complete"),
+        "{detail}"
+    );
+
+    let exe = fake(root.path(), "mame2", "", "", GOOD);
+    let probe = settle(&exe, &zip, &[]);
+    let mut plan = plan_with_mame();
+    apply_verdict(&mut plan, &probe, Some(SetState::Incomplete));
+    assert_eq!(
+        plan.candidates[0].readiness,
+        LaunchReadiness::ReadyWithWarnings
+    );
+    assert!(plan.candidates[0].warnings[0].detail.contains("incomplete"));
+}
+
+#[test]
+fn a_new_mame_or_a_removed_bios_set_discards_a_successful_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    let bios = root.path().join("arcade").join("thebios.zip");
+    std::fs::write(&bios, b"bios").unwrap();
+    let program = fake(root.path(), "real-mame", "", "romof=\"thebios\"", GOOD);
+    // The configured program is a launcher for it, as `~/.local/bin/mame` is.
+    let launcher = root.path().join("launcher");
+    write_script(
+        &launcher,
+        &format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", program.display()),
+    );
+    let ready = |probe: &ArcadeSetProbe| probe.verdict.readiness == ArcadeReadiness::Ready;
+    assert!(ready(&settle(&launcher, &zip, &[])));
+    let later = |exe: &Path| {
+        std::thread::sleep(REVALIDATE_EVERY + Duration::from_millis(100));
+        settle(exe, &zip, &[])
+    };
+
+    fake(
+        root.path(),
+        "real-mame",
+        "",
+        "romof=\"thebios\"",
+        "gam : new.bin (16 bytes) - NOT FOUND\nromset gam is bad",
+    );
+    assert!(!ready(&later(&launcher)), "the upgrade went unnoticed");
+
+    fake(root.path(), "real-mame", "", "romof=\"thebios\"", GOOD);
+    assert!(ready(&later(&launcher)));
+    let before = fingerprint(&launcher, &zip, &[], &["thebios".into()]);
+    std::fs::write(&bios, b"other bios").unwrap();
+    assert!(before != fingerprint(&launcher, &zip, &[], &["thebios".into()]));
 }

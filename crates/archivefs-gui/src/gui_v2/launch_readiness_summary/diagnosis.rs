@@ -302,6 +302,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,
+        MameDependencyBlocked if adapter == Some("mame") => ARCADE_SET_INCOMPLETE,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
         RequiredFirmwareMissing if adapter == Some("xemu") => XEMU_SYSTEM_FILES,
@@ -452,6 +453,17 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         );
     }
     by_cause.sort_by_key(|(cause, _, _)| *cause);
+    // MAME's own list of what it could not find.
+    let mame_said = candidate
+        .blockers
+        .iter()
+        .find(|blocker| {
+            matches!(
+                blocker.kind,
+                LaunchBlockerKind::MameSetIncomplete | LaunchBlockerKind::MameDependencyBlocked
+            )
+        })
+        .map(|blocker| blocker.detail.clone());
     // The one missing thing the plan names exactly: the RetroArch core.
     let missing_core = match &candidate.target {
         LaunchTarget::RetroArchCore { core_stem, .. }
@@ -479,6 +491,7 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 fix,
                 missing: match &refusal {
                     Some((refused, reason)) if refused.cause == cause => Some(reason.clone()),
+                    _ if cause == Cause::ArcadeSetIncomplete => mame_said.clone(),
                     _ => (cause == Cause::EmulatorSetupIncomplete)
                         .then(|| missing_core.clone())
                         .flatten(),

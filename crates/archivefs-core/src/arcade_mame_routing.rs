@@ -1233,6 +1233,7 @@ fn bad_verdict(
 ) -> Result<String, ArcadeMameVerdict> {
     let mut deps: Vec<String> = Vec::new();
     let mut own_missing: Vec<String> = Vec::new();
+    let mut dep_files: Vec<String> = Vec::new();
     let mut wrong: Vec<String> = Vec::new();
     let mut wrong_files: Vec<&str> = Vec::new();
     let mut optional_bios_missing: Vec<&str> = Vec::new();
@@ -1264,6 +1265,7 @@ fn bad_verdict(
                 if !deps.contains(dep) {
                     deps.push(dep.clone());
                 }
+                dep_files.push(format!("{dep}/{label}"));
             }
             VerifyProblemKind::NotFound { dependency: None } => own_missing.push(label),
             VerifyProblemKind::IncorrectLength | VerifyProblemKind::IncorrectChecksum => {
@@ -1286,8 +1288,9 @@ fn bad_verdict(
     }
     if !deps.is_empty() {
         parts.push(format!(
-            "needs BIOS/device set {} which MAME could not find",
-            list(&deps)
+            "needs BIOS/device set {} which MAME could not find (missing: {})",
+            list(&deps),
+            list(&dep_files)
         ));
     }
     if !wrong.is_empty() {

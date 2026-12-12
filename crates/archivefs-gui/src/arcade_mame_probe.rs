@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use archivefs_core::arcade_mame_routing::{
     ArcadeBlockReason, ArcadeMameVerdict, ArcadeReadiness, is_probe_safe_set_name,
@@ -69,17 +69,24 @@ pub(crate) enum Lookup {
 
 type Id = (PathBuf, PathBuf, Vec<PathBuf>);
 
+/// Size, modification and status-change time: a replacement that keeps the
+/// old modification time is still seen.
+type Stamp = Option<(u64, i64, i64, i64, i64)>;
+
 #[derive(Clone, PartialEq, Eq)]
 struct Fingerprint {
-    set_dir: Option<SystemTime>,
-    newest_entry: Option<SystemTime>,
-    parent: Option<SystemTime>,
-    extras: Vec<Option<SystemTime>>,
-    deps: Vec<(PathBuf, Option<SystemTime>)>,
+    /// The MAME program, so an upgrade discards what the old one said.
+    emulator: Vec<Stamp>,
+    set: Stamp,
+    newest_entry: Stamp,
+    parent: Stamp,
+    extras: Vec<Stamp>,
+    deps: Vec<(PathBuf, Stamp)>,
 }
 
 struct Entry {
     fingerprint: Fingerprint,
+    dep_names: Vec<String>,
     validated: Instant,
     probe: Arc<ArcadeSetProbe>,
 }
@@ -182,40 +189,86 @@ pub(crate) fn split_extra_rompaths(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<Stri
     (good, diagnostics)
 }
 
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
+fn stamp(path: &Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
 }
 
-fn fingerprint(set_dir: &Path, extras: &[PathBuf], dep_names: &[String]) -> Fingerprint {
-    let newest_entry = std::fs::read_dir(set_dir).ok().and_then(|entries| {
+/// The configured program and, when it is a small launcher script, the files
+/// it names by absolute path (`exec /usr/games/mame "$@"`). A launcher that
+/// reaches MAME some other way (Flatpak, a `PATH` lookup) is not followed.
+fn emulator_stamps(executable: &Path) -> Vec<Stamp> {
+    let mut stamps = vec![stamp(executable)];
+    let script = std::fs::metadata(executable)
+        .is_ok_and(|m| m.is_file() && m.len() <= 4096)
+        .then(|| std::fs::read_to_string(executable).ok())
+        .flatten()
+        .filter(|text| text.starts_with("#!"));
+    for word in script.iter().flat_map(|text| text.split_whitespace()) {
+        let path = Path::new(word.trim_matches(['"', '\'']));
+        if path.is_absolute() && path.is_file() {
+            stamps.push(stamp(path));
+        }
+    }
+    stamps
+}
+
+fn fingerprint(
+    executable: &Path,
+    set_path: &Path,
+    extras: &[PathBuf],
+    dep_names: &[String],
+) -> Fingerprint {
+    let newest_entry = std::fs::read_dir(set_path).ok().and_then(|entries| {
         entries
             .flatten()
-            .filter_map(|e| e.metadata().ok()?.modified().ok())
-            .max()
+            .filter_map(|e| stamp(&e.path()))
+            .max_by_key(|s| (s.3, s.4))
     });
-    let parent = set_dir.parent();
+    let parent = set_path.parent();
     Fingerprint {
-        set_dir: mtime(set_dir),
-        newest_entry,
-        parent: parent.and_then(mtime),
-        extras: extras.iter().map(|p| mtime(p)).collect(),
+        emulator: emulator_stamps(executable),
+        set: stamp(set_path),
+        newest_entry: newest_entry.map(Some).unwrap_or_default(),
+        parent: parent.and_then(stamp),
+        extras: extras.iter().map(|p| stamp(p)).collect(),
+        // A parent or BIOS set may be a folder or an archive.
         deps: dep_names
             .iter()
-            .filter_map(|name| {
-                let path = parent?.join(name);
-                Some((path.clone(), mtime(&path)))
+            .flat_map(|name| {
+                ["", ".zip", ".7z"].into_iter().filter_map(move |suffix| {
+                    let path = parent?.join(format!("{name}{suffix}"));
+                    let stamp = stamp(&path);
+                    Some((path, stamp))
+                })
             })
             .collect(),
     }
 }
 
-/// Whether `set_dir` is a plain, safely named set folder this route handles.
-fn plain_set(set_dir: &Path) -> Option<String> {
-    let metadata = std::fs::symlink_metadata(set_dir).ok()?;
-    if !metadata.is_dir() {
+/// The set name when `path` is a safely named set folder or ZIP set, which
+/// MAME reads from the folder holding it.
+fn plain_set(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let name = if metadata.is_dir() {
+        path.file_name()?
+    } else if metadata.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        path.file_stem()?
+    } else {
         return None;
-    }
-    let set = set_dir.file_name()?.to_str()?.to_string();
+    };
+    let set = name.to_str()?.to_string();
     is_probe_safe_set_name(&set).then_some(set)
 }
 
@@ -263,7 +316,7 @@ fn lookup_inner(
             if entry.validated.elapsed() < REVALIDATE_EVERY {
                 return Some(Lookup::Done(entry.probe.clone()));
             }
-            let now = fingerprint(set_dir, extras, &entry.probe_deps());
+            let now = fingerprint(executable, set_dir, extras, &entry.dep_names);
             // Throttled to REVALIDATE_EVERY; re-lists and re-hashes only the
             // recorded ini folders and files, and only for a verdict that
             // depends on them.
@@ -351,16 +404,6 @@ fn lookup_inner(
     }
 }
 
-impl Entry {
-    fn probe_deps(&self) -> Vec<String> {
-        self.fingerprint
-            .deps
-            .iter()
-            .filter_map(|(path, _)| path.file_name()?.to_str().map(str::to_string))
-            .collect()
-    }
-}
-
 struct Job {
     id: Id,
     set: String,
@@ -404,7 +447,7 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         return None;
     }
     // Taken before the probe so a change during it is seen next time.
-    let before = fingerprint(set_dir, extras, &[]);
+    let before = fingerprint(&job.executable, set_dir, extras, &[]);
     let probe = probe_arcade_set(
         &job.executable,
         &job.set,
@@ -422,9 +465,9 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
     }
     let failed = probe.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed);
     let blocked = probe.verdict.readiness == ArcadeReadiness::Blocked;
-    let deps = {
+    let dep_names = {
         use archivefs_core::arcade_mame_routing::VerifyProblemKind;
-        probe
+        let mut names: Vec<String> = probe
             .verify
             .problems
             .iter()
@@ -434,10 +477,18 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
                 } => Some(d.clone()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
+            .collect();
+        // The parent and BIOS/device sets a successful answer relied on.
+        if let Some(facts) = &probe.facts {
+            names.extend(facts.rom_of.clone());
+            names.extend(facts.device_refs.iter().cloned());
+        }
+        names.sort();
+        names.dedup();
+        names
     };
     let mut fp = before;
-    fp.deps = fingerprint(set_dir, extras, &deps).deps;
+    fp.deps = fingerprint(&job.executable, set_dir, extras, &dep_names).deps;
     let result = Arc::new(ArcadeSetProbe {
         resolution: SetResolution {
             identity: SetIdentity {
@@ -490,6 +541,7 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
                 job.id.clone(),
                 Entry {
                     fingerprint: fp,
+                    dep_names,
                     validated: Instant::now(),
                     probe: result.clone(),
                 },
@@ -544,17 +596,28 @@ pub(crate) fn checking_blocker() -> LaunchBlocker {
     )
 }
 
-/// Adds the verdict's named warnings (and extra-rompath diagnostics) to the
-/// MAME candidate (never removes or adds a blocker) and refreshes readiness.
-pub(crate) fn apply_warnings(plan: &mut LaunchPlan, probe: &ArcadeSetProbe) {
-    let lines: Vec<&String> = probe
+/// Puts the installed MAME's answer on the MAME candidate: its own words
+/// replace the set blockers of a refused set, and its warnings are added to a
+/// startable one. Where it disagrees with what the catalogue said
+/// (`catalogue`), that is stated; identification is unaffected either way.
+pub(crate) fn apply_verdict(
+    plan: &mut LaunchPlan,
+    probe: &ArcadeSetProbe,
+    catalogue: Option<SetState>,
+) {
+    let blocked = probe.verdict.readiness == ArcadeReadiness::Blocked;
+    let mut lines: Vec<String> = probe
         .verdict
         .warnings
         .iter()
         .chain(probe.extra_diagnostics.iter())
+        .cloned()
         .collect();
-    if lines.is_empty() {
-        return;
+    if !blocked && catalogue == Some(SetState::Incomplete) {
+        lines.push(
+            "Your DAT catalogue lists this set as incomplete, but the installed MAME accepts it"
+                .to_string(),
+        );
     }
     for candidate in &mut plan.candidates {
         if !matches!(
@@ -563,17 +626,35 @@ pub(crate) fn apply_warnings(plan: &mut LaunchPlan, probe: &ArcadeSetProbe) {
                 adapter_id: "mame",
                 ..
             }
-        ) || candidate.readiness == LaunchReadiness::Blocked
-        {
+        ) {
             continue;
         }
-        for line in &lines {
-            candidate.warnings.push(LaunchWarning::new(
-                LaunchWarningKind::MameMachineFlagged,
-                (*line).clone(),
-            ));
+        if blocked {
+            let mut blocker = blocker_for(probe);
+            if catalogue == Some(SetState::Complete) {
+                blocker.detail.push_str(
+                    ". Your DAT catalogue identifies this set as complete, but the installed MAME cannot start it as it is",
+                );
+            }
+            candidate.blockers.retain(|b| {
+                !matches!(
+                    b.kind,
+                    LaunchBlockerKind::MameSetIncomplete
+                        | LaunchBlockerKind::MameDependencyBlocked
+                        | LaunchBlockerKind::MameSetVerdictUnavailable
+                )
+            });
+            candidate.blockers.insert(0, blocker);
+            candidate.readiness = LaunchReadiness::Blocked;
+        } else if candidate.readiness != LaunchReadiness::Blocked && !lines.is_empty() {
+            for line in &lines {
+                candidate.warnings.push(LaunchWarning::new(
+                    LaunchWarningKind::MameMachineFlagged,
+                    line.clone(),
+                ));
+            }
+            candidate.readiness = LaunchReadiness::ReadyWithWarnings;
         }
-        candidate.readiness = LaunchReadiness::ReadyWithWarnings;
     }
     let count = |r: LaunchReadiness| plan.candidates.iter().filter(|c| c.readiness == r).count();
     plan.summary.ready = count(LaunchReadiness::Ready);
