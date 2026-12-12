@@ -6,12 +6,9 @@
 //! existing cover and platform pictures. Every button routes to a page that
 //! already exists; nothing here starts work the Classic Home would not.
 //!
-//! EmuWiz records no play history of its own. "Continue playing" comes from
-//! RetroArch's own History playlist, matched to Library games by exact path
-//! (`recently_played`). The hero shows the game opened most recently in this
-//! session, else the game RetroArch played most recently (or the welcome
-//! panel); the cover rows are "Continue playing" and the existing
-//! "Recently opened" / "Newest in your library".
+//! The first screen is [`front`]: hero, figures, Recently Played, Quick
+//! Actions and Mr Wizzy's line. This file keeps the everyday tasks, Setup
+//! status and Recent activity below it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,14 +18,15 @@ use eframe::egui::{self, RichText};
 use super::{
     App,
     activity::Phase,
-    media_sources::Kind,
     routes::{Route, Section},
     simple_shell::palette,
 };
 use crate::ui::{
-    components::{ActionStyle, Cue, action_button, paint_cue},
+    components::{Cue, paint_cue},
     theme::{self, blue},
 };
+
+pub(super) mod front;
 
 /// One "What would you like to do?" tile: the legacy Home card's own title
 /// and explanation, onto an existing route.
@@ -80,11 +78,7 @@ pub(super) const HOME_TILES: [HomeTile; 6] = [
     },
 ];
 
-pub(super) const WELCOME_TITLE: &str = "Welcome back!";
 pub(super) const FIRST_RUN_TITLE: &str = "Welcome to EmuWiz";
-pub(super) const WELCOME_PURPOSE: &str = "Your games, and the things you can do with them.";
-const RIGHT_COLUMN_WIDE: f32 = 440.0;
-const RIGHT_COLUMN: f32 = 360.0;
 const COLUMN_GAP: f32 = 24.0;
 /// A tile's narrowest width: roomy, so explanations wrap to few lines. The
 /// compact board shows icon and title only, so it keeps its narrow tiles.
@@ -211,8 +205,8 @@ impl App {
         ]
     }
 
-    /// Blue Home: welcome, tasks and collection on the left; Mr Wiz, Setup
-    /// status and Recent activity on the right (one column when narrow).
+    /// Blue Home: the approved first screen (`front`), then the everyday
+    /// tasks, Setup status, Recent activity and systems below it.
     pub(super) fn home_blue(&mut self, ui: &mut egui::Ui) {
         // Home and Problems & Repair count the same findings: one summary.
         if self.loaded && self.problem_summary.is_none() {
@@ -220,189 +214,64 @@ impl App {
         }
         let first_run = self.loaded && self.library.games.is_empty();
         let compact = crate::ui::components::blue_compact(ui);
-        let mut chosen = None;
-        let room = super::quick_actions::home_has_room(ui);
-        crate::ui::page_kit::page_header_with(
-            ui,
-            if first_run {
-                FIRST_RUN_TITLE
-            } else {
-                WELCOME_TITLE
-            },
-            WELCOME_PURPOSE,
-            |ui| {
-                if !room {
-                    chosen = super::quick_actions::quick_actions_menu(ui);
-                }
-            },
-        );
-        if room {
-            chosen = super::quick_actions::quick_actions_section(ui);
-            ui.add_space(14.0);
-        }
-        if let Some(target) = chosen {
-            self.quick_target(target);
-        }
+        let gap = if compact { 10.0 } else { 16.0 };
+        self.home_front_hero(ui, first_run);
+        ui.add_space(gap);
+        self.home_figure_row(ui);
         self.folder_check_cards(ui);
+        ui.add_space(gap - 8.0);
         let width = ui.available_width();
-        let right = if width >= 1500.0 {
-            RIGHT_COLUMN_WIDE
+        if width >= front::TWO_COLUMNS {
+            let left = width - front::ACTIONS_WIDTH - COLUMN_GAP;
+            two_columns(
+                ui,
+                self,
+                left,
+                front::ACTIONS_WIDTH,
+                |app, ui| {
+                    if !first_run {
+                        app.home_recent(ui);
+                        ui.add_space(gap);
+                    }
+                    app.home_wizzy(ui);
+                },
+                |app, ui| app.home_quick_actions(ui),
+            );
         } else {
-            RIGHT_COLUMN
-        };
-        if !compact && width >= 1080.0 {
-            let left = width - right - COLUMN_GAP;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = COLUMN_GAP;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(left);
-                        self.home_welcome_panel(ui, false);
-                        self.home_whats_new(ui);
-                        self.home_tiles(ui);
-                        self.home_collection(ui);
-                    },
+            if !first_run {
+                self.home_recent(ui);
+                ui.add_space(gap);
+            }
+            self.home_wizzy(ui);
+            ui.add_space(gap);
+            self.home_quick_actions(ui);
+        }
+        ui.add_space(gap);
+        if compact {
+            self.home_setup_strip(ui);
+        }
+        self.home_whats_new(ui);
+        self.home_tiles(ui);
+        if !compact {
+            if width >= front::TWO_COLUMNS {
+                let half = (width - COLUMN_GAP) / 2.0;
+                two_columns(
+                    ui,
+                    self,
+                    half,
+                    half,
+                    |app, ui| app.home_setup_card(ui),
+                    |app, ui| app.home_activity_card(ui),
                 );
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(right);
-                        self.home_mr_wiz_card(ui);
-                        ui.add_space(16.0);
-                        self.home_setup_card(ui);
-                        ui.add_space(16.0);
-                        self.home_activity_card(ui);
-                    },
-                );
-            });
-        } else {
-            self.home_welcome_panel(ui, compact);
-            self.home_whats_new(ui);
-            self.home_tiles(ui);
-            if compact {
-                self.home_setup_strip(ui);
             } else {
-                self.home_mr_wiz_card(ui);
-                ui.add_space(16.0);
                 self.home_setup_card(ui);
-                ui.add_space(16.0);
+                ui.add_space(gap);
                 self.home_activity_card(ui);
             }
-            self.home_collection(ui);
         }
-    }
-
-    fn home_welcome_panel(&mut self, ui: &mut egui::Ui, compact: bool) {
-        let opened = self
-            .imagery
-            .recently_opened()
-            .first()
-            .and_then(|id| self.library.game(*id).cloned());
-        let continue_playing = opened.is_none();
-        let recent = opened.or_else(|| {
-            self.recently_played
-                .first_game()
-                .and_then(|id| self.library.game(id).cloned())
-        });
-        let mut go = None;
-        blue_card(ui, if compact { 14 } else { 28 }, |ui| {
-            if !self.loaded {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        "Loading your existing game list. You can already explore the tasks below.",
-                    );
-                });
-                return;
-            }
-            if self.library.games.is_empty() {
-                eyebrow(ui, "Let's get started");
-                ui.label(RichText::new("Let's find your games").size(28.0).strong());
-                ui.label("No games are listed yet. Start by adding a folder you already keep games in. EmuWiz lists the files; it does not move them.");
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    if action_button(ui, "Add game folder", ActionStyle::Primary, true).clicked() {
-                        go = Some(Route::Section(Section::Sources));
-                    }
-                    if action_button(ui, "Check my setup", ActionStyle::Secondary, true).clicked() {
-                        go = Some(Route::Section(Section::Setup));
-                    }
-                });
-                return;
-            }
-            if let Some(game) = recent {
-                ui.horizontal_top(|ui| {
-                    let cover = if compact {
-                        egui::vec2(96.0, 128.0)
-                    } else {
-                        egui::vec2(150.0, 200.0)
-                    };
-                    self.picture(ui, &game, Kind::Cover, cover);
-                    ui.add_space(12.0);
-                    ui.vertical(|ui| {
-                        eyebrow(
-                            ui,
-                            if continue_playing {
-                                "Continue playing"
-                            } else {
-                                "Recently opened"
-                            },
-                        );
-                        ui.label(RichText::new(&game.platform).color(palette::SECONDARY_TEXT));
-                        if continue_playing {
-                            ui.label(
-                                RichText::new("Played most recently in RetroArch")
-                                    .color(palette::SECONDARY_TEXT),
-                            );
-                        }
-                        super::title_fit::title_label(
-                            ui,
-                            &game.title,
-                            if compact {
-                                theme::TextRole::CardTitle
-                            } else {
-                                theme::TextRole::SectionTitle
-                            },
-                            2,
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if action_button(ui, "Open game", ActionStyle::Primary, true).clicked()
-                            {
-                                go = Some(Route::Game(game.archive.id));
-                            }
-                            if action_button(ui, "Open Library", ActionStyle::Secondary, true)
-                                .clicked()
-                            {
-                                go = Some(Route::BrowsePlay);
-                            }
-                        });
-                    });
-                });
-                return;
-            }
-            eyebrow(ui, "No game selected");
-            ui.label(
-                RichText::new("Pick a game and it will appear here")
-                    .size(if compact { 22.0 } else { 30.0 })
-                    .strong(),
-            );
-            ui.label("Open your Library to choose a game, or add a game folder.");
-            ui.add_space(if compact { 6.0 } else { 12.0 });
-            ui.horizontal(|ui| {
-                if action_button(ui, "Open Library", ActionStyle::Primary, true).clicked() {
-                    go = Some(Route::BrowsePlay);
-                }
-                if action_button(ui, "Add game folder", ActionStyle::Secondary, true).clicked() {
-                    go = Some(Route::Section(Section::Sources));
-                }
-            });
-        });
-        if let Some(route) = go {
-            self.go(route);
+        if self.loaded && !first_run {
+            self.home_systems(ui);
+            self.home_history_notes(ui);
         }
     }
 
@@ -455,63 +324,6 @@ impl App {
         if super::whats_new::home_card(ui) {
             self.go(Route::Tool(super::routes::ToolPage::WhatsNew));
         }
-    }
-
-    fn home_collection(&mut self, ui: &mut egui::Ui) {
-        if self.loaded && !self.library.games.is_empty() {
-            self.home_recently_played(ui);
-            self.home_showcase(ui);
-            self.home_systems(ui);
-        }
-    }
-
-    /// Mr Wiz with the page's one deterministic tip. The badge is the only
-    /// approved asset (decision D2); it is left out on warnings.
-    fn home_mr_wiz_card(&mut self, ui: &mut egui::Ui) {
-        let tip = self
-            .guidance_context(&Route::Home)
-            .and_then(|context| self.guidance.select(&context));
-        let Some(tip) = tip else {
-            return;
-        };
-        let friendly = matches!(
-            tip.category,
-            super::guidance::GuidanceCategory::Tip
-                | super::guidance::GuidanceCategory::Explain
-                | super::guidance::GuidanceCategory::Success
-                | super::guidance::GuidanceCategory::EmptyState
-        );
-        let badge = friendly
-            .then(|| self.imagery.mascot(ui.ctx()).cloned())
-            .flatten();
-        blue_card(ui, 20, |ui| {
-            ui.horizontal_top(|ui| {
-                if let Some(texture) = &badge {
-                    ui.add(
-                        egui::Image::new((texture.id(), egui::vec2(96.0, 96.0)))
-                            .sense(egui::Sense::hover()),
-                    );
-                    ui.add_space(8.0);
-                }
-                ui.vertical(|ui| {
-                    ui.label(theme::card_title("Mr Wiz says…"));
-                    ui.add_space(4.0);
-                    egui::Frame::new()
-                        .fill(blue::INSET)
-                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
-                        .corner_radius(10)
-                        .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&tip.message).color(blue::BODY_TEXT),
-                                )
-                                .wrap(),
-                            );
-                        });
-                });
-            });
-        });
     }
 
     fn home_setup_card(&mut self, ui: &mut egui::Ui) {
@@ -742,13 +554,27 @@ fn text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
         .x
 }
 
-fn eyebrow(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        RichText::new(text.to_uppercase())
-            .size(13.0)
-            .strong()
-            .color(palette::ACCENT),
-    );
+/// Two columns side by side, each growing to its own height.
+fn two_columns(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    left: f32,
+    right: f32,
+    first: impl FnOnce(&mut App, &mut egui::Ui),
+    second: impl FnOnce(&mut App, &mut egui::Ui),
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+        let column = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(egui::vec2(left, 0.0), column, |ui| {
+            ui.set_width(left);
+            first(app, ui);
+        });
+        ui.allocate_ui_with_layout(egui::vec2(right, 0.0), column, |ui| {
+            ui.set_width(right);
+            second(app, ui);
+        });
+    });
 }
 
 /// The Blue panel surface: card fill, subtle border, radius 14.
@@ -969,3 +795,7 @@ mod tests {
 #[cfg(test)]
 #[path = "home_blue/polish_tests.rs"]
 mod polish_tests;
+
+#[cfg(test)]
+#[path = "home_blue/front_tests.rs"]
+mod front_tests;

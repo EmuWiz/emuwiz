@@ -216,7 +216,7 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
             chosen = Some(route);
         }
     }
-    if let Some(route) = quick_actions_menu(ui) {
+    if let Some(route) = quick_actions_menu(ui, "Quick actions") {
         chosen = Some(route);
     }
     chosen
@@ -224,10 +224,10 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
 
 /// A "Quick actions" menu button for a title row: costs no height, works at
 /// every scale. The popup is the same wrapped grid of ten buttons.
-pub(super) fn quick_actions_menu(ui: &mut egui::Ui) -> Option<QuickTarget> {
+pub(super) fn quick_actions_menu(ui: &mut egui::Ui, label: &str) -> Option<QuickTarget> {
     let mut chosen = None;
     let width = (ui.ctx().content_rect().width() - 96.0).clamp(220.0, 960.0);
-    let button = egui::Button::new(egui::RichText::new("Quick actions").size(18.0))
+    let button = egui::Button::new(egui::RichText::new(label).size(18.0))
         .fill(palette::PRIMARY_ACTION)
         .corner_radius(10)
         .min_size(egui::vec2(170.0, 44.0));

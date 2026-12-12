@@ -2,11 +2,16 @@
 //! real `App::show`. Presentation only: every assertion is about what is
 //! painted and where a click leads; nothing here may start work or launch.
 use super::*;
-use crate::gui_v2::home_blue::{FIRST_RUN_TITLE, HOME_TILES, WELCOME_TITLE};
+use crate::gui_v2::home_blue::{
+    FIRST_RUN_TITLE, HOME_TILES,
+    front::{ACTIONS, EXPLORE_TOOLS, HERO_TITLE, OPEN_LIBRARY, RECENTLY_PLAYED},
+};
 use crate::gui_v2::library::ReadinessFilter;
 
 const DESKTOP: [f32; 2] = [1672.0, 941.0];
 const COMPACT: [f32; 2] = [1024.0, 600.0];
+/// Tall enough that the whole of Home is painted.
+const WHOLE_PAGE: [f32; 2] = [1672.0, 2600.0];
 
 fn blue_app(context: &egui::Context, games: Vec<PersistedArchive>) -> App {
     let mut app = fixture(context);
@@ -48,6 +53,11 @@ fn click(context: &egui::Context, app: &mut App, size: [f32; 2], point: egui::Po
         );
     }
     frame(context, app, size);
+}
+
+/// Where the page starts: the right edge the sidebar really painted to.
+fn page_left(context: &egui::Context) -> f32 {
+    crate::gui_v2::nav_groups::sidebar_edge(context).expect("the sidebar is shown")
 }
 
 fn games() -> Vec<PersistedArchive> {
@@ -108,33 +118,124 @@ fn blue_batch_can_resume_after_window_closes_and_selection_clears() {
 }
 
 #[test]
-fn blue_home_shows_the_welcome_tasks_and_setup_without_the_classic_layout() {
+fn blue_home_shows_the_approved_first_screen_then_the_tasks_and_setup() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, games());
+    // The first screen needs no scrolling on a desktop.
     let strings = shown(&context, &mut app, DESKTOP);
-    assert!(has(&strings, WELCOME_TITLE));
+    for wanted in [HERO_TITLE, OPEN_LIBRARY, EXPLORE_TOOLS, "Quick Actions"] {
+        assert!(has(&strings, wanted), "{wanted}");
+    }
+    for (_, label) in ACTIONS {
+        assert!(has(&strings, label), "{label}");
+    }
+    let strings = shown(&context, &mut app, WHOLE_PAGE);
     assert!(has(&strings, "What would you like to do?"));
     for tile in &HOME_TILES {
         assert!(has(&strings, tile.title), "{} tile", tile.title);
     }
     assert!(has(&strings, "Setup status"));
     assert!(has(&strings, "Recent activity"));
-    // No game was opened, so the welcome panel offers the Library.
-    assert!(has(&strings, "Pick a game and it will appear here"));
     // The Classic Home's own layout is not repeated.
     assert!(!has(&strings, "Things you can do"));
     assert!(!has(&strings, "Your game library"));
-    // No invented play history.
+    // Nothing was played, so no game is shown as played.
+    assert!(has(&strings, "Games you play will appear here."));
+}
+
+#[test]
+fn home_figures_are_the_librarys_own_and_unknown_ones_are_not_zero() {
+    let context = egui::Context::default();
+    let mut games = games();
+    games.push(archive(99, "Unsorted", None));
+    let mut app = blue_app(&context, games);
+    app.environment = None;
+    app.problem_summary = None;
+    let value = |app: &App, label: &str| {
+        app.home_figures()
+            .into_iter()
+            .find(|figure| figure.label == label)
+            .unwrap()
+            .value
+    };
+    assert_eq!(value(&app, "Total Games"), "13");
+    // "Unknown system" is not a system.
+    assert_eq!(value(&app, "Systems"), "1");
+    assert_eq!(value(&app, "Verified"), "0");
+    assert_eq!(value(&app, "Emulators"), "…");
+    assert_eq!(value(&app, "Problems"), "…");
+    app.loaded = false;
+    assert_eq!(value(&app, "Total Games"), "…");
+}
+
+#[test]
+fn mr_wizzy_counts_the_games_with_no_system_and_offers_the_page_for_them() {
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, vec![archive(1, "Unsorted", None)]);
+    let (words, action, _) = app.home_wizzy_line().unwrap();
+    assert!(words.starts_with("One game has no system yet."), "{words}");
+    assert_eq!(action.unwrap().1, Route::FolderSystems);
+    let mut app = blue_app(&context, games());
+    if let Some((words, _, _)) = app.home_wizzy_line() {
+        assert!(!words.contains("no system"), "{words}");
+    }
+}
+
+#[test]
+fn home_hero_buttons_and_quick_actions_open_their_pages() {
+    let mut wanted = vec![
+        (OPEN_LIBRARY, Route::BrowsePlay),
+        (EXPLORE_TOOLS, Route::Section(Section::Advanced)),
+    ];
+    for (id, label) in ACTIONS {
+        let entry = crate::gui_v2::nav_groups::entry(id).expect("a sidebar entry");
+        wanted.push((label, entry.route().expect("a working page")));
+    }
+    for (label, route) in wanted {
+        let context = egui::Context::default();
+        let mut app = blue_app(&context, games());
+        frame(&context, &mut app, DESKTOP);
+        let layout = frame(&context, &mut app, DESKTOP);
+        // The sidebar repeats some labels; Home's own is the rightmost.
+        let point = text_bounds(&layout, label)
+            .into_iter()
+            .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .unwrap_or_else(|| panic!("{label}"))
+            .center();
+        click(&context, &mut app, DESKTOP, point);
+        assert_eq!(app.router.current, route, "{label}");
+    }
+}
+
+#[test]
+fn a_game_opened_this_session_is_shown_as_opened_not_played() {
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.imagery.note_opened(3);
+    let strings = shown(&context, &mut app, DESKTOP);
+    assert!(has(&strings, "Recently opened"));
+    assert!(has(&strings, "Blue Fixture 03"));
+    // The card names the game, then its system on the line below.
+    let layout = frame(&context, &mut app, DESKTOP);
+    let lowest = |text: &str| {
+        text_bounds(&layout, text)
+            .into_iter()
+            .filter(|rect| rect.min.x > page_left(&context))
+            .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+            .unwrap_or_else(|| panic!("{text}"))
+    };
+    let (title, system) = (lowest("Blue Fixture 03"), lowest("SNES"));
+    assert!(system.min.y >= title.center().y, "{title:?} {system:?}");
     assert!(
-        !strings
-            .iter()
-            .any(|value| value.contains("Continue playing"))
+        (system.min.x - title.min.x).abs() < 1.0,
+        "{title:?} {system:?}"
     );
-    assert!(
-        !strings
-            .iter()
-            .any(|value| value.contains("Recently played"))
-    );
+    // The sidebar has its own "Recently Played" row.
+    let headings = text_bounds(&frame(&context, &mut app, DESKTOP), RECENTLY_PLAYED)
+        .into_iter()
+        .filter(|rect| rect.min.x > page_left(&context))
+        .count();
+    assert_eq!(headings, 0);
 }
 
 #[test]
@@ -153,15 +254,16 @@ fn home_tiles_only_navigate_to_their_existing_pages() {
         let context = egui::Context::default();
         let mut app = blue_app(&context, games());
         let layout = {
-            frame(&context, &mut app, DESKTOP);
-            frame(&context, &mut app, DESKTOP)
+            frame(&context, &mut app, WHOLE_PAGE);
+            frame(&context, &mut app, WHOLE_PAGE)
         };
         let point = text_bounds(&layout, tile.title)
             .into_iter()
-            .find(|rect| rect.min.x > 208.0)
+            .filter(|rect| rect.min.x > page_left(&context))
+            .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
             .unwrap_or_else(|| panic!("{} tile", tile.title))
             .center();
-        click(&context, &mut app, DESKTOP, point);
+        click(&context, &mut app, WHOLE_PAGE, point);
         assert_eq!(
             app.router.current,
             Route::Section(tile.section),
@@ -180,7 +282,7 @@ fn home_tiles_only_navigate_to_their_existing_pages() {
 }
 
 #[test]
-fn compact_home_keeps_the_welcome_action_and_setup_in_view() {
+fn compact_home_keeps_the_library_button_in_view() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, games());
     let layout = {
@@ -188,22 +290,14 @@ fn compact_home_keeps_the_welcome_action_and_setup_in_view() {
         frame(&context, &mut app, COMPACT)
     };
     // The primary action is visible without scrolling at 1024x600.
-    let open = text_bounds(&layout, "Open Library");
+    let open = text_bounds(&layout, OPEN_LIBRARY);
     assert!(
         open.iter().any(|rect| rect.max.y <= COMPACT[1] - 36.0),
-        "Open Library is below the fold: {open:?}"
+        "The Library button is below the fold: {open:?}"
     );
-    // Setup status folds into one strip; Mr Wiz appears at most once.
-    let strings = text(&layout);
-    assert!(has(&strings, "Setup status"));
-    assert_eq!(
-        strings
-            .iter()
-            .filter(|value| *value == "Mr Wiz says…")
-            .count(),
-        0,
-        "compact uses the strip, not the card"
-    );
+    // Setup status folds into one strip further down.
+    let tall = shown(&context, &mut app, [COMPACT[0], 690.0 * 4.0]);
+    assert!(has(&tall, "Setup status"));
 }
 
 #[test]
@@ -660,7 +754,7 @@ fn the_classic_home_is_unchanged() {
     app.simple = crate::gui_v2::simple_shell::ShellState::classic_view();
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(has(&strings, "Your game library"));
-    assert!(!has(&strings, WELCOME_TITLE));
+    assert!(!has(&strings, HERO_TITLE));
 }
 
 // ---- Batch 4: Game Details ----
