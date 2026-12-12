@@ -431,7 +431,6 @@ impl ArchiveFsApp {
             "Emulators",
             "Check which emulators are installed and ready.",
         );
-        self.emulator_readiness.show_xemu_drive(ui);
         let setup_action = emulator_setup_page::show(
             ui,
             &mut self.emulator_readiness.emulator_setup_page,

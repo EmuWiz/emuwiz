@@ -2551,6 +2551,8 @@ impl NativeWorkflows {
         ui: &mut egui::Ui,
         environment: Option<&EnvironmentSnapshot>,
     ) {
+        // First, so it is seen without scrolling past every emulator.
+        self.app.emulator_readiness.show_xemu_drive(ui);
         if let Some(environment) = environment {
             lifecycle_setup_panel(ui, &environment.lifecycle, &mut self.app);
         }
@@ -6257,9 +6259,6 @@ fn lifecycle_setup_panel(
             }
             if projection.installations.is_empty() {
                 ui.label("Not installed");
-            }
-            if projection.emulator_id.eq_ignore_ascii_case("xemu") {
-                app.emulator_readiness.show_xemu_drive(ui);
             }
             for installation in &projection.installations {
                 ui.push_id(
