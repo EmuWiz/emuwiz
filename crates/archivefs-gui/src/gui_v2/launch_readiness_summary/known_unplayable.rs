@@ -185,7 +185,7 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         KnownUnplayable::Xbox360DiscInZip => (
             Cause::PlatformUnsupported,
             "This appears to be an Xbox 360 disc, which xemu cannot run",
-            "The disc image in this ZIP is the size of an Xbox 360 disc, not an original Xbox one. xemu only emulates the original Xbox, so extracting, converting or rescanning it will not help. Xbox 360 games need an Xbox 360 emulator such as Xenia and belong in an Xbox 360 folder. Your file is fine and nothing was changed.",
+            "The disc image in this ZIP is the size of an Xbox 360 disc, not an original Xbox one. xemu only emulates the original Xbox, so extracting, converting or rescanning it will not help. If the game is listed as Xbox, press Choose system, then Change system permanently, and pick Xbox 360. Xbox 360 games run in Xenia, which needs the .iso taken out of the ZIP first. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::Ps3Package => (
             Cause::FormatUnsupported,
@@ -210,7 +210,10 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
     summary.status = State::Blocked;
     summary.headline = title.to_string();
     summary.explanation = why.to_string();
-    summary.primary_action = None;
+    // A 360 disc is the one case a person can put right from here: the same
+    // Review identity page that holds "Change system permanently".
+    summary.primary_action =
+        (kind == KnownUnplayable::Xbox360DiscInZip).then_some(super::ReadinessAction::ChooseSystem);
     summary.warnings.clear();
     summary.findings = vec![Finding {
         cause,
@@ -445,7 +448,9 @@ mod tests {
             summary.primary_action = Some(super::super::ReadinessAction::CheckGamesFolder);
             apply(&mut summary, kind);
             assert_eq!(summary.status, State::Blocked);
-            assert_eq!(summary.primary_action, None, "{kind:?}");
+            let fix = (kind == KnownUnplayable::Xbox360DiscInZip)
+                .then_some(super::super::ReadinessAction::ChooseSystem);
+            assert_eq!(summary.primary_action, fix, "{kind:?}");
             assert_eq!(summary.findings.len(), 1);
             assert_eq!(summary.findings[0].fix, None);
             assert_eq!(summary.headline, summary.findings[0].title);
