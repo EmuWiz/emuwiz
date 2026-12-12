@@ -10,7 +10,6 @@ use std::time::Duration;
 use archivefs_core::disc_keep::{self, DiscPlayMode, DiscPlaySettings, KeptCopy};
 use eframe::egui;
 
-use super::library_reconciliation::human_bytes;
 use crate::ui::theme;
 
 #[derive(Default)]
@@ -167,8 +166,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 let used: u64 = copies.iter().map(|copy| copy.bytes).sum();
                 ui.strong(format!(
                     "Kept copies use {} of {} ({} kept).",
-                    human_bytes(used),
-                    human_bytes(limit),
+                    gigabytes(used),
+                    gigabytes(limit),
                     copies.len()
                 ));
                 for copy in copies {
@@ -177,7 +176,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                         |name| name.to_string_lossy().into_owned(),
                     );
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("{name}: {}", human_bytes(copy.bytes)));
+                        ui.label(format!("{name}: {}", gigabytes(copy.bytes)));
                         if state.removing.as_ref() == Some(&copy.folder) {
                             ui.label("Remove this unpacked copy? The ZIP and your saves stay.");
                             if ui.button("Remove copy").clicked() {
@@ -204,4 +203,9 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             ui.colored_label(theme::warning(ui), message);
         }
     });
+}
+
+/// Decimal gigabytes, the unit the limit is set in.
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
 }

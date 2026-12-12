@@ -886,6 +886,10 @@ impl NativeWorkflows {
                     && let Some(words) = self.app.launch_standalone.failure_message()
                 {
                     words.into()
+                } else if matches!(self.launch_kind, Some(LaunchKind::Standalone))
+                    && self.app.launch_standalone.was_cancelled()
+                {
+                    "Cancelled before the game started. Your ZIP was not changed.".into()
                 } else if error.is_some() {
                     "The game could not be launched safely.".into()
                 } else {

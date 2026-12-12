@@ -2176,7 +2176,9 @@ impl StandaloneLaunchState {
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
-            Some((_, _, StandaloneLaunchStage::Failed(error))) => Some(error.clone()),
+            Some((_, _, StandaloneLaunchStage::Failed(error))) => {
+                (!self.was_cancelled()).then(|| error.clone())
+            }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
                 process.stopped_early()
             }
@@ -2231,6 +2233,11 @@ impl StandaloneLaunchState {
         }
     }
 
+    /// The player pressed Cancel while a disc was being got ready.
+    pub(crate) fn was_cancelled(&self) -> bool {
+        matches!(&self.tracked, Some((_, _, StandaloneLaunchStage::Failed(error))) if error == "cancelled")
+    }
+
     /// What went wrong in words, where the particulars are long.
     pub(crate) fn failure_message(&self) -> Option<&'static str> {
         let early = match &self.tracked {
@@ -2242,7 +2249,7 @@ impl StandaloneLaunchState {
             }
             _ => None,
         };
-        early.map(|_| "The emulator closed right after starting, so the game did not run.")
+        early.map(|_| "The emulator closed soon after starting.")
     }
 
     fn start(&mut self, request: StandaloneLaunchRequest) {

@@ -240,6 +240,16 @@ pub fn early_exit_explanation(
     ran: std::time::Duration,
     report: &ProcessExitReport,
 ) -> Option<String> {
+    // Asked to close (by the player, a launcher or the system): not a fault.
+    #[cfg(unix)]
+    if let Ok(status) = &report.status
+        && matches!(
+            std::os::unix::process::ExitStatusExt::signal(status),
+            Some(libc::SIGTERM | libc::SIGINT)
+        )
+    {
+        return None;
+    }
     let failed = !matches!(&report.status, Ok(status) if status.success());
     if ran.as_secs() >= 60 || (!failed && ran.as_secs() >= 15) {
         return None;
@@ -249,14 +259,21 @@ pub fn early_exit_explanation(
         Err(error) => format!("its end could not be read: {error}"),
     };
     let printed = String::from_utf8_lossy(&report.stderr);
-    let mut last: Vec<&str> = printed
+    // Very long lines are command lines and settings dumps, not the reason.
+    let lines: Vec<&str> = printed
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .rev()
-        .take(4)
+        .filter(|line| !line.is_empty() && line.len() <= 200)
         .collect();
-    last.reverse();
+    let tail = lines.len().saturating_sub(4);
+    // The line that names the error usually comes before its details.
+    let mut last: Vec<&str> = lines[..tail]
+        .iter()
+        .copied()
+        .find(|line| line.to_ascii_lowercase().contains("error"))
+        .into_iter()
+        .collect();
+    last.extend(&lines[tail..]);
     let said: String = last.join(" | ").chars().take(600).collect();
     let said = if said.is_empty() {
         "It printed nothing.".to_string()
@@ -294,7 +311,15 @@ mod early_exit_tests {
         assert!(said.ends_with("starting | could not open disc"), "{said}");
         let quiet = early_exit_explanation("xemu", Duration::from_secs(1), &report(0, ""));
         assert!(quiet.unwrap().ends_with("It printed nothing."));
-        for (seconds, raw) in [(20, 0), (90, 256), (3600, 9)] {
+        let long = "x".repeat(300);
+        let detailed = format!("X Error: BadValue\na\nb\nc\nd\n{long}\n");
+        let said = early_exit_explanation("xemu", Duration::from_secs(1), &report(256, &detailed))
+            .unwrap();
+        assert!(
+            said.ends_with("X Error: BadValue | a | b | c | d"),
+            "{said}"
+        );
+        for (seconds, raw) in [(20, 0), (90, 256), (3600, 9), (35, 15), (2, 2)] {
             assert_eq!(
                 early_exit_explanation("xemu", Duration::from_secs(seconds), &report(raw, "x")),
                 None
