@@ -8906,6 +8906,13 @@ fn normalized_title(path: &Path) -> String {
     safe_mount_name(path).to_lowercase()
 }
 
+/// The library title and search name a scan derives from a file's own name.
+/// Rename and Undo use it to move a title that was derived from the old file
+/// name to the new one, and to leave any other title alone.
+pub(crate) fn file_name_titles(path: &Path) -> (String, String) {
+    (archive_title(path), normalized_title(path))
+}
+
 fn system_time_to_unix_nanos(time: std::time::SystemTime) -> Option<i128> {
     time.duration_since(std::time::UNIX_EPOCH)
         .ok()

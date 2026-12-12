@@ -45,6 +45,11 @@ pub(super) struct Rosetta {
     rx: Receiver<Result<Reply, BridgeError>>,
     pub profiles: Vec<Profile>,
     pub profiles_loaded: bool,
+    /// Settings > AI Providers was opened from the Research Centre: it opens expanded and offers a way back. The research
+    /// choices (games, mode, models) live in `research`, so they are still there on return.
+    pub setup_from_research: bool,
+    /// Shows the way back to the Research Centre on the Settings page until it is used.
+    pub back_to_research: bool,
     pub systems: Vec<(String, bool, String)>,
     pub models: Vec<String>,
     pub capabilities: Vec<(String, Capability)>,
@@ -96,6 +101,8 @@ impl Default for Rosetta {
             compare_loaded: false,
             form: Default::default(),
             research: Default::default(),
+            setup_from_research: false,
+            back_to_research: false,
         }
     }
 }

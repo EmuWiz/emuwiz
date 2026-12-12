@@ -118,14 +118,9 @@ fn wrapped(ui: &mut egui::Ui, text: impl Into<String>, size: f32) {
 
 impl App {
     pub(super) fn research_centre(&mut self, ui: &mut egui::Ui) {
-        kit::page_header(
-            ui,
-            "Research Centre",
-            "Investigate games for hidden menus, debug features and unused content, using an AI model you run yourself.",
-            None,
-        );
         let ctx = ui.ctx().clone();
         self.rosetta.drain(&ctx);
+        let mut open_setup = false;
         if let Err(message) = self.rosetta.bridge.clone() {
             kit::card_frame(ui, |ui| {
                 wrapped(
@@ -135,22 +130,91 @@ impl App {
                 );
                 wrapped(
                     ui,
-                    "Open Settings, AI Providers, and set the ROSETTA folder.",
+                    "Set the ROSETTA folder under Settings, AI Providers.",
                     kit::BODY,
                 );
                 super::ai_providers::helper_update_row(ui, &mut self.rosetta);
+                if kit::primary_button(ui, "Open AI Providers").clicked() {
+                    open_setup = true;
+                }
             });
+            if open_setup {
+                self.open_ai_providers();
+            }
             return;
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.research_model_state(ui) {
+                    open_setup = true;
+                }
                 self.research_options(ui, &ctx);
                 self.research_games(ui);
                 self.research_controls(ui, &ctx);
                 self.research_activity(ui);
                 self.research_compare(ui, &ctx);
             });
+        if open_setup {
+            self.open_ai_providers();
+        }
+    }
+
+    /// Takes the person to Settings > AI Providers, expanded, keeping everything chosen here for the way back.
+    pub(super) fn open_ai_providers(&mut self) {
+        self.rosetta.setup_from_research = true;
+        self.go(super::routes::Route::Section(
+            super::routes::Section::Settings,
+        ));
+    }
+
+    /// Whether an AI model is ready for research, shown at the top of the page: a clear "ready" line, or a card with a button
+    /// that opens provider setup. Returns true when that button was pressed.
+    fn research_model_state(&mut self, ui: &mut egui::Ui) -> bool {
+        let r = &self.rosetta;
+        let ready: Vec<String> = r
+            .profiles
+            .iter()
+            .filter(|p| p.tools_ok == Some(true) && !p.model.is_empty())
+            .map(|p| format!("{} ({})", p.name, p.model))
+            .collect();
+        let mut open = false;
+        if !ready.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                kit::status_chip(ui, "AI model ready", Chip::Good);
+                wrapped(ui, ready.join(", "), kit::BODY);
+                if kit::secondary_button(ui, "Change models").clicked() {
+                    open = true;
+                }
+            });
+            ui.add_space(kit::GAP);
+            return open;
+        }
+        if !r.profiles_loaded {
+            return false;
+        }
+        kit::card_frame(ui, |ui| {
+            kit::status_chip(ui, "No AI model set up", Chip::Attention);
+            wrapped(
+                ui,
+                if r.profiles.is_empty() {
+                    "Researching a game needs an AI model that you run yourself, such as a llama.cpp or LM Studio server. Add its address, choose a model and test it. Your games and choices here are kept while you do."
+                } else {
+                    "A model is saved but has not passed its test yet. Open AI Providers, choose it and press Test, then Check capabilities."
+                },
+                kit::BODY,
+            );
+            if kit::primary_button(ui, "Set up an AI model").clicked() {
+                open = true;
+            }
+            wrapped(
+                ui,
+                "The mode \"Previously documented discoveries\" below needs no AI model.",
+                kit::SMALL,
+            );
+        });
+        ui.add_space(kit::GAP);
+        open
     }
 
     fn research_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

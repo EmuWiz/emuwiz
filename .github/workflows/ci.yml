@@ -32,8 +32,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Test the classifier
-        run: scripts/classify-ci-changes.sh --self-test
       - id: classify
         name: Select fast or full validation
         env:
@@ -71,6 +69,8 @@ jobs:
           bash -n scripts/check-working-tree-scope.sh
           bash -n scripts/task-preflight.sh
           bash -n scripts/task-postcheck.sh
+      - name: Test the change-risk classifier and its navigation-only exception
+        run: python3 -B scripts/test_classify_ci_changes.py
       - name: Check main.rs boundary against PR base
         run: scripts/check-main-rs-boundary.sh --base "${{ github.event.pull_request.base.sha }}"
 

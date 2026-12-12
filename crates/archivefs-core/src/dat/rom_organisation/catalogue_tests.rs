@@ -112,7 +112,9 @@ impl Fixture {
     fn clear_fault(&self) {
         self.sql().execute_batch("DROP TRIGGER fail_move;").unwrap();
     }
-    // All columns except the four path associations must survive byte for byte.
+    // All columns except the four path associations and the two title
+    // columns must survive byte for byte. The title follows the file name
+    // while it was the one derived from the old name (and Undo restores it).
     fn metadata(&self, id: i64) -> Vec<String> {
         let c = self.sql();
         let mut stmt = c.prepare("SELECT * FROM archives WHERE id=?1").unwrap();
@@ -127,6 +129,8 @@ impl Fixture {
                         "relative_path",
                         "absolute_path_cached",
                         "file_name_cached",
+                        "display_name",
+                        "normalized_name",
                     ]
                     .contains(&n.as_str())
                 })

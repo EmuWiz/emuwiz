@@ -647,6 +647,7 @@ impl Database {
         let mut db = Self {
             connection: open_connection_with(&plan.database, false).map_err(string_error)?,
             path: plan.database.clone(),
+            path_lookup: Default::default(),
         };
         // No schema migration and no filesystem/media executor is used.
         db.configure_discovery_import_durability()?;

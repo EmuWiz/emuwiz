@@ -2294,6 +2294,22 @@ impl App {
                             }
                             ui.add_space(theme::SPACE_LG);
                             self.edition_summary(ui, game);
+                            // A visible entry point: opens Rename Games for
+                            // this game (or the whole selection when the
+                            // game is part of one). Nothing changes until
+                            // the person confirms a preview there.
+                            ui.push_id(("v2_browse_play_rename", id), |ui| {
+                                if ui
+                                    .add_sized([inner - 12.0, 34.0], egui::Button::new("Rename"))
+                                    .on_hover_text(
+                                        "Preview a new file name for this game. Nothing changes until you confirm, and Undo is available.",
+                                    )
+                                    .clicked()
+                                {
+                                    self.rename_from_game(id);
+                                }
+                            });
+                            ui.add_space(theme::SPACE_SM);
                             ui.label(RichText::new("More for this game").strong());
                             for (label, route) in browse_play_contextual_routes(id) {
                                 ui.push_id(("v2_browse_play_action", id, label), |ui| {

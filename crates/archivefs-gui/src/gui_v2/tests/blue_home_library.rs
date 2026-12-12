@@ -561,6 +561,62 @@ fn browse_play_readiness_control_fits_the_compact_window() {
     }
 }
 
+/// At 150% scale (1600x900 pixels is 1067x600 points) the Library's filter
+/// chips and the view buttons do not run over one another, and Rescan, Add
+/// and Identify stay reachable (visible, or in the Quick actions menu).
+#[test]
+fn library_header_and_filter_row_fit_at_150_percent_scale() {
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.simple.set_ui_scale(1.5);
+    app.router.current = Route::BrowsePlay;
+    let size = [1600.0 / 1.5, 900.0 / 1.5];
+    frame(&context, &mut app, size);
+    let layout = frame(&context, &mut app, size);
+    let labels = [
+        "All",
+        "Ready",
+        "Needs attention",
+        "Not checked",
+        "Big Picture",
+    ];
+    let mut spans: Vec<(&str, egui::Rect)> = Vec::new();
+    for label in labels {
+        let rects = text_bounds(&layout, label);
+        // A narrow window folds the four readiness choices into one
+        // dropdown, so a chip may legitimately not be drawn.
+        let Some(rect) = rects.iter().find(|r| r.min.y > 60.0 && r.min.y < 260.0) else {
+            assert!(
+                !["All", "Big Picture"].contains(&label),
+                "{label} is not drawn: {rects:?}"
+            );
+            continue;
+        };
+        assert!(
+            rect.min.x >= 0.0 && rect.max.x <= size[0],
+            "{label}: {rect:?}"
+        );
+        spans.push((label, *rect));
+    }
+    // Rows of one line: no two labels on the same row overlap.
+    for (i, (a, ra)) in spans.iter().enumerate() {
+        for (b, rb) in &spans[i + 1..] {
+            let same_row = (ra.center().y - rb.center().y).abs() < ra.height();
+            assert!(
+                !(same_row && ra.intersects(*rb)),
+                "{a} and {b} overlap: {ra:?} {rb:?}"
+            );
+        }
+    }
+    // The three actions are reachable: drawn, or inside Quick actions.
+    let strings = text(&layout);
+    assert!(
+        (has(&strings, "Rescan Library") && has(&strings, "Add New Folder"))
+            || has(&strings, "Quick actions"),
+        "no way to rescan or add folders: {strings:?}"
+    );
+}
+
 #[test]
 fn browse_play_shows_a_sort_control_that_reorders_the_list() {
     use crate::gui_v2::library::SortOrder;
@@ -1034,4 +1090,37 @@ fn the_first_row_of_covers_is_on_screen_at_1080p_and_150_percent() {
     let opened = shown(&context, &mut app, TV);
     assert!(has(&opened, "NES") || has(&opened, "SNES"), "{opened:?}");
     assert!(app.browse_play.filters_open);
+}
+
+/// "Check again" on a game's readiness card also asks for the library to be
+/// read again, so a game renamed or moved is looked for at its path in the
+/// database and not the stale one shown.
+#[test]
+fn check_again_reads_the_library_again() {
+    use crate::gui_v2::launch_readiness_summary::ReadinessAction;
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.router.current = Route::BrowsePlayGame(1);
+    frame(&context, &mut app, DESKTOP);
+    frame(&context, &mut app, DESKTOP);
+    assert!(app.load_job.is_none(), "no load running before");
+    let workflows = app.native_workflows.as_mut().expect("workflows exist");
+    let _ = workflows.readiness_action_route(&context, ReadinessAction::RecheckReadiness, 1);
+    // The request is pending until the app takes it and starts the reload;
+    // the disconnected test backend ends that job at once, so the proof is
+    // that the app consumed the request.
+    assert!(
+        workflows.take_library_reload(),
+        "Check again must ask for a library reload"
+    );
+    let workflows = app.native_workflows.as_mut().expect("workflows exist");
+    let _ = workflows.readiness_action_route(&context, ReadinessAction::RecheckReadiness, 1);
+    frame(&context, &mut app, DESKTOP);
+    assert!(
+        !app.native_workflows
+            .as_mut()
+            .expect("workflows exist")
+            .take_library_reload(),
+        "the app must take the request and start the reload"
+    );
 }

@@ -235,6 +235,146 @@ fn updating_the_research_tools_installs_the_shipped_helper_only_when_asked() {
     );
 }
 
+fn shown_text(output: &egui::FullOutput) -> String {
+    fn collect(shape: &egui::epaint::Shape, text: &mut String) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                text.push_str(t.galley.text());
+                text.push('\n');
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, text)),
+            _ => {}
+        }
+    }
+    let mut text = String::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut text);
+    }
+    text
+}
+
+fn research_page(
+    app: &mut super::App,
+    context: &egui::Context,
+    profiles: Vec<archivefs_core::rosetta_bridge::Profile>,
+) -> String {
+    app.rosetta.profiles = profiles;
+    app.rosetta.profiles_loaded = true;
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    frame(context, app, [1280.0, 900.0]);
+    shown_text(&frame(context, app, [1280.0, 900.0]))
+}
+
+#[test]
+fn with_no_ai_model_the_research_centre_offers_setup_and_says_where_it_leads() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(fake_bridge(dir.path()));
+    let text = research_page(&mut app, &context, Vec::new());
+    assert!(text.contains("No AI model set up"), "{text}");
+    assert!(text.contains("Set up an AI model"), "{text}");
+    assert!(!text.contains("AI model ready"), "{text}");
+    // the page header is drawn once by the shell; the page no longer repeats it with a second subtitle
+    assert!(
+        !text.contains("Investigate games for hidden menus, debug features and unused content"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_ready_model_is_shown_as_ready_with_no_setup_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(fake_bridge(dir.path()));
+    let ready = archivefs_core::rosetta_bridge::Profile {
+        name: "home".into(),
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        model: "m".into(),
+        tools_ok: Some(true),
+        ..Default::default()
+    };
+    let text = research_page(&mut app, &context, vec![ready]);
+    assert!(text.contains("AI model ready"), "{text}");
+    assert!(!text.contains("No AI model set up"), "{text}");
+}
+
+#[test]
+fn setup_from_the_research_centre_opens_providers_keeps_the_choices_and_offers_the_way_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(fake_bridge(dir.path()));
+    app.rosetta.research.chosen_games.insert(7);
+    app.rosetta.research.mode = "combined".into();
+    // egui animates a section opening; with no animation time the test sees the end state at once
+    context.style_mut(|style| style.animation_time = 0.0);
+    app.open_ai_providers();
+    assert_eq!(app.router.current, Route::Section(Section::Settings));
+    let text = {
+        frame(&context, &mut app, [1280.0, 900.0]);
+        settle();
+        shown_text(&frame(&context, &mut app, [1280.0, 900.0]))
+    };
+    assert!(text.contains("Back to the Research Centre"), "{text}");
+    assert!(
+        text.contains("ROSETTA folder"),
+        "the AI Providers section is open on arrival: {text}"
+    );
+    assert!(!app.rosetta.setup_from_research, "the request is used once");
+    // the way back is the same page with everything still chosen
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    assert!(app.rosetta.research.chosen_games.contains(&7));
+    assert_eq!(app.rosetta.research.mode, "combined");
+}
+
+#[test]
+fn whats_new_lists_the_research_centre_and_museum_with_their_limits_and_every_card_opens_a_page() {
+    let cards = super::whats_new::cards();
+    for title in ["Research a game's hidden features", "ROSETTA Museum"] {
+        let card = cards.iter().find(|c| c.title == title).expect(title);
+        assert!(!card.limit.is_empty(), "{title}: its limit stays visible");
+    }
+    let research = cards
+        .iter()
+        .find(|c| c.title.starts_with("Research a game"))
+        .unwrap();
+    assert_eq!(research.route, Route::Tool(ToolPage::ResearchCentre));
+}
+
+#[test]
+fn every_whats_new_button_opens_its_own_page() {
+    let context = egui::Context::default();
+    context.style_mut(|s| s.animation_time = 0.0);
+    for card in super::whats_new::cards() {
+        let mut app = fixture(&context);
+        app.go(card.route.clone());
+        frame(&context, &mut app, [1280.0, 900.0]);
+        let text = shown_text(&frame(&context, &mut app, [1280.0, 900.0]));
+        assert_eq!(
+            app.router.current, card.route,
+            "{}: stayed on its page",
+            card.title
+        );
+        let title = match &card.route {
+            Route::Section(section) => section.title(),
+            Route::Tool(page) => page.title(),
+            other => panic!("{}: unexpected route {other:?}", card.title),
+        };
+        assert!(
+            text.contains(title),
+            "{}: the page it opens ({title}) is not what is drawn:\n{text}",
+            card.title
+        );
+        assert!(
+            !text.contains("New in this build"),
+            "{}: still on Home",
+            card.title
+        );
+    }
+}
+
 #[test]
 fn updating_never_replaces_a_newer_research_helper() {
     let dir = tempfile::tempdir().unwrap();

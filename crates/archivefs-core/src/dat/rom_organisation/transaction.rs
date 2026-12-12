@@ -842,8 +842,35 @@ pub(super) fn live_resolution_for(
                 .unwrap_or_default();
             crate::platform::identity::resolve_platform_identity(generation, evidence)
         }
-        None => crate::platform::identity::PlatformIdentityResolution::Unknown { generation },
+        None => playlist_disc_resolution(database, source, generation),
     }
+}
+
+/// A playlist the scan never registered (a scan lists only the discs) takes
+/// the platform of the first library disc it names; anything else that is not
+/// in the library stays `Unknown`.
+pub(super) fn playlist_disc_resolution(
+    database: &crate::Database,
+    source: &Path,
+    generation: u64,
+) -> crate::platform::identity::PlatformIdentityResolution {
+    use super::disc_sets::{SheetKind, is_plain_reference, read_references, sheet_kind};
+    if let (Some(SheetKind::Playlist), Some(folder)) = (sheet_kind(source), source.parent()) {
+        for reference in read_references(source, SheetKind::Playlist).unwrap_or_default() {
+            if !is_plain_reference(&reference) {
+                continue;
+            }
+            let disc = folder.join(&reference);
+            if let Ok(Some(archive_id)) = database.find_archive_id_by_absolute_path(&disc) {
+                let evidence = database
+                    .current_platform_identity_evidence(archive_id, generation)
+                    .ok()
+                    .unwrap_or_default();
+                return crate::platform::identity::resolve_platform_identity(generation, evidence);
+            }
+        }
+    }
+    crate::platform::identity::PlatformIdentityResolution::Unknown { generation }
 }
 
 /// Applies an organisation transaction.
