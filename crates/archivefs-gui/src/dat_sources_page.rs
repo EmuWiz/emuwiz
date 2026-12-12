@@ -16078,15 +16078,16 @@ impl ArchiveFsApp {
         );
     }
 
-    /// Whether at least one enabled, validated, unchanged MAME arcade
-    /// catalogue is registered - the same test the platform Check page uses
-    /// before it offers arcade verification. `false` when the registry has
+    /// Where arcade verification stands, from the saved registry - the same
+    /// rows the platform Check page reads. `NoCatalogue` when the registry has
     /// not been loaded.
-    pub(crate) fn arcade_verification_data_ready(&self) -> bool {
+    pub(crate) fn arcade_setup_state(&self) -> simple::ArcadeSetupState {
         self.sources_ui
             .dat_sources_page
             .as_ref()
-            .is_some_and(|page| simple::arcade_ready_count(&page.view()) > 0)
+            .map_or(simple::ArcadeSetupState::NoCatalogue, |page| {
+                simple::arcade_setup_state(&page.view())
+            })
     }
 
     pub(crate) fn show_dat_sources_page_mode(&mut self, ui: &mut egui::Ui, identify_rename: bool) {

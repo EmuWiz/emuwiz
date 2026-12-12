@@ -625,6 +625,18 @@ fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameR
             IdentitySummary::StrongLocal,
             ReadinessAction::CheckGamesFolder,
         )
+    } else if plan.candidates.iter().any(|c| {
+        c.blockers
+            .iter()
+            .any(|b| diagnosis::arcade_needs_review(b.kind, &b.detail))
+    }) {
+        (
+            ReadinessPresentationState::NeedsIdentityReview,
+            "This arcade set needs a closer look",
+            "EmuWiz's evidence for this set does not allow starting it, and checking the catalogue again will not change that by itself. The technical details say why. Your files are unchanged.",
+            IdentitySummary::NeedsReview,
+            ReadinessAction::ReviewProblem,
+        )
     } else if has(K::MameSetVerdictUnavailable) || has(K::MameSetIdentityAmbiguous) {
         (
             ReadinessPresentationState::NeedsIdentityReview,
@@ -633,7 +645,7 @@ fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameR
             IdentitySummary::NeedsReview,
             ReadinessAction::SetUpArcadeVerification,
         )
-    } else if has(K::ContentNotResolved) || has(K::MameSetIdentityUnavailable) {
+    } else if has(K::ContentNotResolved) {
         (
             ReadinessPresentationState::NeedsIdentityReview,
             "A MAME catalogue needs setting up",
@@ -2251,6 +2263,15 @@ pub(crate) mod tests {
             ReadinessFreshness::Current,
         );
         assert_eq!(unverified.headline, "This arcade game is not verified yet");
+        // A mismatched identity is not fixed by setting a catalogue up again.
+        let mismatch = project(
+            &arcade_plan(LaunchBlockerKind::MameSetIdentityUnavailable),
+            ReadinessFreshness::Current,
+        );
+        assert_ne!(
+            mismatch.primary_action,
+            Some(ReadinessAction::SetUpArcadeVerification)
+        );
         assert_eq!(
             unverified.primary_action,
             Some(ReadinessAction::SetUpArcadeVerification)

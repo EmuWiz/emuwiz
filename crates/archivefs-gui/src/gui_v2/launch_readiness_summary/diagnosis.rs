@@ -193,6 +193,32 @@ const ARCADE_NOT_VERIFIED: Wording = Wording {
     fix: Some(ReadinessAction::SetUpArcadeVerification),
 };
 
+const ARCADE_NEEDS_REVIEW: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "This arcade set needs a closer look",
+    why: "EmuWiz's evidence for this set does not allow starting it, and checking the catalogue again will not change that by itself. The technical details say why. Your files are unchanged.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
+/// Whether a MAME set blocker is about something other than a catalogue that
+/// was never checked against this game: stale or changed evidence, an
+/// identity mismatch, or a verdict that needs review.
+pub(super) fn arcade_needs_review(kind: LaunchBlockerKind, detail: &str) -> bool {
+    match kind {
+        LaunchBlockerKind::MameSetIdentityUnavailable => true,
+        LaunchBlockerKind::MameSetVerdictUnavailable => [
+            "lacks current disk/dependency declarations",
+            "evidence is unverified",
+            "requires review",
+            "changed",
+            "no longer",
+        ]
+        .iter()
+        .any(|phrase| detail.contains(phrase)),
+        _ => false,
+    }
+}
+
 const ARCADE_SET_INCOMPLETE: Wording = Wording {
     cause: Cause::ArcadeSetIncomplete,
     title: "This arcade set is incomplete",
@@ -273,9 +299,8 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
     use LaunchBlockerKind::*;
     Some(match kind {
         ContentNotResolved if adapter == Some("mame") => ARCADE_CATALOGUE_NEEDED,
-        MameSetVerdictUnavailable | MameSetIdentityAmbiguous | MameSetIdentityUnavailable => {
-            ARCADE_NOT_VERIFIED
-        }
+        MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
+        MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
@@ -407,6 +432,9 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         }
         let wording = own_refusal(blocker, adapter)
             .map(|(wording, _)| wording)
+            .or_else(|| {
+                arcade_needs_review(blocker.kind, &blocker.detail).then_some(ARCADE_NEEDS_REVIEW)
+            })
             .or_else(|| specific(blocker.kind, adapter));
         push(
             wording.map_or_else(|| classify(blocker.kind), |wording| wording.cause),
