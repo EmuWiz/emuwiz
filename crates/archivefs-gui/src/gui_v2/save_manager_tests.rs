@@ -101,7 +101,9 @@ fn disc_check_entry() {
 }
 
 fn wait(state: &mut State, ctx: &egui::Context) {
-    let end = Instant::now() + Duration::from_secs(20);
+    // Only a guard against a worker that never finishes: on a busy CI runner
+    // one of these waits can take more than 20 seconds.
+    let end = Instant::now() + Duration::from_secs(120);
     let working = |state: &State| {
         state.job.is_some()
             || !state.disc_jobs.is_empty()
