@@ -18,11 +18,6 @@ use crate::ui::theme::blue;
 /// Below this width the side panel folds into the filter line.
 const SIDE_PANEL_FROM: f32 = 1100.0;
 const SIDE_PANEL_WIDTH: f32 = 236.0;
-/// Below this row width the proposed name goes under the current one.
-const COLUMNS_FROM: f32 = 560.0;
-/// The arrow and the spacing between a row's columns. Too small and each row
-/// grows wider than the one above it.
-const ROW_GAPS: f32 = 80.0;
 /// What Mr Wizzy's panel needs below the list, beyond [`list_height`]'s footer.
 const ADVICE_ROOM: f32 = 30.0;
 /// The table's header above its list, which the side column may match.
@@ -34,6 +29,55 @@ struct RowAsks {
     chosen: Option<(std::path::PathBuf, NameSource)>,
     recheck: Option<(std::path::PathBuf, CandidateName)>,
     include: Option<(std::path::PathBuf, bool)>,
+}
+
+fn setup_id() -> egui::Id {
+    egui::Id::new("rename-setup-open")
+}
+
+/// Whether the setup cards were opened again over a preview.
+pub(in crate::gui_v2) fn setup_open(ui: &egui::Ui) -> bool {
+    ui.ctx()
+        .data(|data| data.get_temp::<bool>(setup_id()))
+        .unwrap_or(false)
+}
+
+fn set_setup_open(ui: &egui::Ui, open: bool) {
+    ui.ctx().data_mut(|data| data.insert_temp(setup_id(), open));
+}
+
+fn rule_name(kind: RuleKind) -> &'static str {
+    match kind {
+        RuleKind::FindReplace => "Find and replace",
+        RuleKind::Template => "Template",
+        RuleKind::Cleanup => "Tidy up names",
+        RuleKind::Catalogue => "Catalogue name",
+    }
+}
+
+fn games_word(number: usize) -> String {
+    format!("{number} game{}", if number == 1 { "" } else { "s" })
+}
+
+/// The setup, folded into one line once there is a preview.
+fn slim_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
+    neon::panel(ui, None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Renaming {}  \u{b7}  {}",
+                    games_word(state.rows.len()),
+                    rule_name(state.kind)
+                ))
+                .size(page_kit::BODY)
+                .color(blue::PRIMARY_TEXT),
+            );
+            if ui.button("Change").clicked() {
+                set_setup_open(ui, true);
+            }
+        });
+        progress_and_result(ui, state, busy, actions);
+    });
 }
 
 /// The one Rename Games card: source choice for all games, one consolidated
@@ -50,9 +94,13 @@ pub(in crate::gui_v2) fn show_rule_card(
         rechoose: std::mem::take(&mut state.repreview),
         ..Default::default()
     };
-    page_kit::card_frame(ui, |ui| {
-        names_panel(ui, state, has_games, busy, &mut actions)
-    });
+    if !state.rows.is_empty() && !setup_open(ui) {
+        slim_line(ui, state, busy, &mut actions);
+    } else {
+        page_kit::card_frame(ui, |ui| {
+            names_panel(ui, state, has_games, busy, &mut actions)
+        });
+    }
     if state.rows.is_empty() {
         return actions;
     }
@@ -154,6 +202,7 @@ fn names_panel(
         ui.add_enabled_ui(!busy && has_games, |ui| {
             if page_kit::secondary_button(ui, "Preview names").clicked() {
                 actions.preview = true;
+                set_setup_open(ui, false);
             }
         });
         if !has_games {
@@ -162,6 +211,16 @@ fn names_panel(
             );
         }
     });
+    progress_and_result(ui, state, busy, actions);
+}
+
+/// What the last action said, its one Undo, and anything still running.
+fn progress_and_result(
+    ui: &mut egui::Ui,
+    state: &mut RuleState,
+    busy: bool,
+    actions: &mut CardActions,
+) {
     if state.message.is_some() || !state.last_transaction.is_empty() {
         egui::Frame::new()
             .fill(blue::INSET)
@@ -419,12 +478,16 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     let wide = ui.available_width() >= ONE_LINE_FROM;
     ui.horizontal_wrapped(|ui| {
         page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
-        if ui.button("Include all listed").clicked() {
-            include_listed(state, true);
-        }
-        if ui.button("Leave out all listed").clicked() {
-            include_listed(state, false);
-        }
+        ui.menu_button("Bulk actions", |ui| {
+            if ui.button("Include all listed").clicked() {
+                include_listed(state, true);
+                ui.close();
+            }
+            if ui.button("Leave out all listed").clicked() {
+                include_listed(state, false);
+                ui.close();
+            }
+        });
         if wide {
             let ready = state.ready_count();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -457,7 +520,7 @@ fn table(
     if shown_ready < ready {
         ui.label(
             egui::RichText::new(format!(
-                "The rename includes {} ready game(s) that the filter is hiding.",
+                "The rename includes ready games the filter is hiding: {}.",
                 ready - shown_ready
             ))
             .size(page_kit::SMALL)
@@ -490,6 +553,7 @@ fn table(
     let (line, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), egui::Sense::hover());
     page_kit::paint_accent_rule(ui.painter(), line);
+    column_headings(ui, state, &listed);
     let mut asks = RowAsks::default();
     let height = list_height(ui.clip_rect().bottom() - ADVICE_ROOM, ui.cursor().top());
     egui::ScrollArea::vertical()
@@ -539,6 +603,113 @@ fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
     }
 }
 
+/// The widths of a row's columns, shared with the headings.
+struct Columns {
+    current: f32,
+    new: f32,
+}
+
+const CHECK: f32 = 24.0;
+const COVER_WIDE: f32 = 72.0;
+const SYSTEM: f32 = 96.0;
+const STATUS: f32 = 140.0;
+const MORE: f32 = 40.0;
+const SPACE: f32 = 10.0;
+
+/// `None` when the row is too narrow for columns.
+fn columns(width: f32) -> Option<Columns> {
+    let fixed = CHECK + COVER_WIDE + 28.0 + SYSTEM + STATUS + MORE + 7.0 * SPACE;
+    let free = width - fixed;
+    (free >= 320.0).then(|| Columns {
+        current: free * 0.44,
+        new: free * 0.56,
+    })
+}
+
+fn cell(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(width);
+            add(ui);
+        },
+    );
+}
+
+fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
+    let renamable: Vec<&std::path::PathBuf> = listed
+        .iter()
+        .map(|index| &state.rows[*index])
+        .filter(|row| row.preview.is_ok())
+        .map(|row| &row.source)
+        .collect();
+    let mut all =
+        !renamable.is_empty() && renamable.iter().all(|path| !state.excluded.contains(*path));
+    let layout = columns(ui.available_width() - 20.0);
+    let mut change = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SPACE;
+        ui.add_space(9.0);
+        let response = ui.add_enabled(
+            !renamable.is_empty(),
+            egui::Checkbox::without_text(&mut all),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, all, "Select all listed")
+        });
+        if response.changed() {
+            change = Some(all);
+        }
+        let heading = |ui: &mut egui::Ui, width: f32, text: &str| {
+            cell(ui, width, |ui| {
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(page_kit::SMALL)
+                        .color(blue::DIM_TEXT),
+                );
+            });
+        };
+        if let Some(c) = &layout {
+            heading(ui, COVER_WIDE, "Preview");
+            heading(ui, c.current, "Current name");
+            heading(ui, 28.0, "");
+            heading(ui, c.new, "New name");
+            heading(ui, SYSTEM, "System");
+            heading(ui, STATUS, "Status");
+        }
+    });
+    if let Some(include) = change {
+        include_listed(state, include);
+    }
+}
+
+fn pill_label(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(blue::CARD_SURFACE_TOP)
+        .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_STRONG))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).size(page_kit::SMALL)).truncate());
+        });
+}
+
+fn size_words(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    for unit in ["B", "KB", "MB"] {
+        if value < 1024.0 {
+            return if unit == "B" {
+                format!("{bytes} B")
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+        value /= 1024.0;
+    }
+    format!("{value:.1} GB")
+}
+
 fn row(
     ui: &mut egui::Ui,
     state: &mut RuleState,
@@ -550,6 +721,7 @@ fn row(
     let row = &state.rows[index];
     let left_out = state.excluded.contains(&row.source);
     let open = state.open.as_ref() == Some(&row.source);
+    let keep_title = state.keep_title;
     let mut toggle = false;
     ui.push_id(&row.source, |ui| {
         let edge = if row.preview.is_err() {
@@ -563,39 +735,46 @@ fn row(
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, edge.gamma_multiply(0.6)))
             .corner_radius(10)
-            .inner_margin(egui::Margin::same(8))
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.spacing_mut().interact_size.y = 30.0;
-                ui.horizontal_top(|ui| {
-                    cover(ui, &row.source, &row.title, &platform);
-                    let room = ui.available_width();
-                    if room >= COLUMNS_FROM {
-                        let current = room * 0.32;
-                        let end = 190.0;
-                        column(ui, current, |ui| {
-                            current_name(ui, row, left_out, asks);
-                        });
+                ui.spacing_mut().item_spacing = egui::vec2(SPACE, 2.0);
+                ui.spacing_mut().interact_size.y = 28.0;
+                let layout = columns(ui.available_width());
+                ui.horizontal(|ui| {
+                    include_box(ui, row, left_out, asks);
+                    let size = cover(ui, &row.source, &row.title, &platform);
+                    if let Some(c) = &layout {
+                        cell(ui, c.current, |ui| current_name(ui, row, size));
                         neon::arrow(ui);
-                        column(ui, (room - current - end - ROW_GAPS).max(180.0), |ui| {
-                            proposed_name(ui, row, state.keep_title);
+                        cell(ui, c.new, |ui| proposed_name(ui, row, keep_title));
+                        cell(ui, SYSTEM, |ui| {
+                            if !platform.is_empty() {
+                                pill_label(ui, &platform);
+                            }
                         });
-                        column(ui, end, |ui| {
-                            toggle = tags(ui, row, left_out, &platform);
+                        cell(ui, STATUS, |ui| {
+                            let (word, tone) = row_chip(row, left_out);
+                            page_kit::status_chip(ui, word, tone);
                         });
+                        toggle = more_button(ui);
                     } else {
                         ui.vertical(|ui| {
+                            current_name(ui, row, size);
+                            proposed_name(ui, row, keep_title);
                             ui.horizontal_wrapped(|ui| {
-                                toggle = tags(ui, row, left_out, &platform);
+                                let (word, tone) = row_chip(row, left_out);
+                                page_kit::status_chip(ui, word, tone);
+                                if !platform.is_empty() {
+                                    pill_label(ui, &platform);
+                                }
+                                toggle = more_button(ui);
                             });
-                            current_name(ui, row, left_out, asks);
-                            proposed_name(ui, row, state.keep_title);
                         });
                     }
                 });
                 // A game that needs review shows its offered names at once;
-                // the typed name opens with the row's button.
+                // the typed name and the full facts open with the row's button.
                 if !row.candidates.is_empty() && (open || row.preview.is_err()) {
                     ui.horizontal_wrapped(|ui| {
                         for candidate in &row.candidates {
@@ -604,6 +783,9 @@ fn row(
                     });
                 }
                 if open {
+                    for line in row_facts(row, keep_title) {
+                        ui.label(egui::RichText::new(line).size(page_kit::SMALL));
+                    }
                     ui.horizontal(|ui| {
                         let typed = state.typing.entry(row.source.clone()).or_default();
                         ui.add(
@@ -620,7 +802,7 @@ fn row(
                     });
                 }
             });
-        ui.add_space(4.0);
+        ui.add_space(3.0);
     });
     if toggle {
         let path = state.rows[index].source.clone();
@@ -628,35 +810,66 @@ fn row(
     }
 }
 
-fn column(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, 0.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_width(width);
-            add(ui);
-        },
-    );
+/// The one checkbox at a row's left; a row that cannot be renamed keeps the
+/// space, so the columns line up.
+fn include_box(ui: &mut egui::Ui, row: &RuleRow, left_out: bool, asks: &mut RowAsks) {
+    if row.preview.is_err() {
+        ui.add_space(CHECK);
+        return;
+    }
+    let mut included = !left_out;
+    let response = ui
+        .add(egui::Checkbox::without_text(&mut included))
+        .on_hover_text("Include in this rename");
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            true,
+            included,
+            "Include in this rename",
+        )
+    });
+    if response.changed() {
+        asks.include = Some((row.source.clone(), included));
+    }
 }
 
-fn current_name(ui: &mut egui::Ui, row: &RuleRow, left_out: bool, asks: &mut RowAsks) {
+fn more_button(ui: &mut egui::Ui) -> bool {
+    ui.button("\u{2026}")
+        .on_hover_text("Another name for this game, and the details")
+        .clicked()
+}
+
+fn current_name(ui: &mut egui::Ui, row: &RuleRow, size: Option<u64>) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(&row.current)
-                .size(page_kit::BODY)
-                .color(blue::SECONDARY_TEXT),
+                .size(page_kit::SMALL)
+                .color(blue::BODY_TEXT),
         )
-        .wrap(),
+        .truncate(),
     );
-    if row.preview.is_ok() {
-        let mut included = !left_out;
-        if ui
-            .checkbox(&mut included, "Include in this rename")
-            .changed()
-        {
-            asks.include = Some((row.source.clone(), included));
-        }
+    if let Some(size) = size {
+        ui.label(
+            egui::RichText::new(size_words(size))
+                .size(page_kit::SMALL)
+                .color(blue::DIM_TEXT),
+        );
     }
+}
+
+/// Where the name comes from and everything the rename does with it.
+fn row_facts(row: &RuleRow, keep_title: bool) -> Vec<String> {
+    let Ok(preview) = &row.preview else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if let Some(name) = &row.proposed {
+        lines.push(format!("Name from: {}", name.label));
+    }
+    lines.push(format!("Library title shown: {}", row.title));
+    lines.extend(preview_details(preview, keep_title));
+    lines
 }
 
 fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
@@ -669,19 +882,13 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
                         .strong()
                         .color(blue::PRIMARY_TEXT),
                 )
-                .wrap(),
-            );
-            if let Some(name) = &row.proposed {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Name from: {}  \u{b7}  library title shown: {}",
-                        name.label, row.title
-                    ))
-                    .size(page_kit::SMALL)
-                    .color(blue::DIM_TEXT),
-                );
-            }
-            for line in preview_details(preview, keep_title) {
+                .truncate(),
+            )
+            .on_hover_text(row_facts(row, keep_title).join("\n"));
+            // Folders, discs and saves differ by game, so they stay in sight.
+            // The last line, about the library title, is the same on every row.
+            let lines = preview_details(preview, keep_title);
+            for line in &lines[..lines.len().saturating_sub(1)] {
                 ui.label(egui::RichText::new(line).size(page_kit::SMALL));
             }
         }
@@ -696,20 +903,6 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
             );
         }
     }
-}
-
-/// System, state and the button for this game's own naming choices.
-fn tags(ui: &mut egui::Ui, row: &RuleRow, left_out: bool, platform: &str) -> bool {
-    let (word, tone) = row_chip(row, left_out);
-    page_kit::status_chip(ui, word, tone);
-    if !platform.is_empty() {
-        ui.label(
-            egui::RichText::new(platform)
-                .size(page_kit::SMALL)
-                .color(blue::DIM_TEXT),
-        );
-    }
-    ui.button("Other name\u{2026}").clicked()
 }
 
 fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut RowAsks) {
@@ -738,11 +931,18 @@ fn advice(ui: &mut egui::Ui, state: &RuleState) {
     let words = match (ready, review) {
         (0, 0) => "Nothing is waiting to be renamed.".to_owned(),
         (0, review) => {
-            format!("{review} game(s) need your attention before anything can be renamed.")
+            format!(
+                "{} need your attention before anything can be renamed.",
+                games_word(review)
+            )
         }
-        (ready, 0) => format!("I have new names for {ready} game(s). Check them, then rename."),
+        (ready, 0) => format!(
+            "I have new names for {}. Check them, then rename.",
+            games_word(ready)
+        ),
         (ready, review) => format!(
-            "I have new names for {ready} game(s). Look at the {review} that need your attention, or rename the ready ones now."
+            "I have new names for {}. Look at the {review} that need your attention, or rename the ready ones now.",
+            games_word(ready)
         ),
     };
     neon::wiz_panel(ui, state.mascot, &words, None);

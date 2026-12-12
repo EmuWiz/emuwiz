@@ -42,6 +42,8 @@ pub(super) struct PageInput<'a> {
     /// Mr Wizzy for the banner, when his picture has loaded.
     pub mascot: Option<egui::TextureId>,
     pub busy: bool,
+    /// A preview is on show: the setup cards are folded into one line.
+    pub folded: bool,
     pub platforms: &'a [(String, usize)],
 }
 
@@ -60,7 +62,9 @@ pub(super) fn show_rename_games(
         "Give your games better names, one at a time or all together. Nothing changes until you apply, and you can undo it.",
         input.mascot,
     );
-    scope_card(ui, state, page, input, &mut action);
+    if !input.folded {
+        scope_card(ui, state, page, input, &mut action);
+    }
     action
 }
 
@@ -174,10 +178,14 @@ impl App {
             .map(|(name, count)| (name.clone(), *count))
             .collect();
         platforms.sort_by(|a, b| a.0.cmp(&b.0));
-        let mascot = self.imagery.mascot(ui.ctx()).map(|texture| texture.id());
+        // The banner's picture already has him in it.
+        let mascot = None;
+        let folded =
+            !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);
         let mut action = {
             let input = PageInput {
                 mascot,
+                folded,
                 busy,
                 platforms: &platforms,
             };

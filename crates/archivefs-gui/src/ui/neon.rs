@@ -68,7 +68,7 @@ pub(crate) fn paint_pill(painter: &egui::Painter, rect: Rect, from: Color32, to:
         },
         to,
     );
-    page_kit::paint_gradient(painter, rect.shrink2(vec2(cap * 2.0, 0.0)), &[from, to]);
+    page_kit::paint_gradient(painter, rect.shrink2(vec2(cap * 2.0 - 1.0, 0.0)), &[from, to]);
 }
 
 fn button(

@@ -160,8 +160,10 @@ pub(super) enum RowFilter {
     Suggested,
 }
 
-/// Draws one game's cover: its file, title and system.
-pub(super) type CoverPainter<'a> = dyn FnMut(&mut egui::Ui, &std::path::Path, &str, &str) + 'a;
+/// Draws one game's cover from its file, title and system, and answers the
+/// file's size when the library holds it.
+pub(super) type CoverPainter<'a> =
+    dyn FnMut(&mut egui::Ui, &std::path::Path, &str, &str) -> Option<u64> + 'a;
 
 #[derive(Default)]
 pub(super) struct RuleState {
@@ -845,20 +847,17 @@ impl App {
         let ids = std::mem::take(&mut self.rename_rule.art_ids);
         let artwork = &mut self.artwork;
         let imagery = &mut self.imagery;
+        let library = self.library.clone();
         let actions = show_rule_card(
             ui,
             &mut self.rename_rule,
             !games.is_empty(),
             busy,
             &mut |ui, path, title, platform| {
-                draw_cover(
-                    ui,
-                    artwork,
-                    imagery,
-                    ids.get(path).copied(),
-                    title,
-                    platform,
-                );
+                let id = ids.get(path).copied();
+                draw_cover(ui, artwork, imagery, id, title, platform);
+                id.and_then(|id| library.game(id))
+                    .and_then(|game| game.archive.size_bytes)
             },
         );
         self.rename_rule.art_ids = ids;
@@ -883,7 +882,7 @@ fn from_catalogue(row: &RuleRow) -> bool {
         .is_some_and(|name| name.label.starts_with("catalogue "))
 }
 
-const COVER: egui::Vec2 = egui::vec2(60.0, 80.0);
+const COVER: egui::Vec2 = egui::vec2(72.0, 48.0);
 
 /// A game's cover from what is already on this computer, else its system's
 /// placeholder. Never asks a provider.
@@ -902,14 +901,19 @@ fn draw_cover(
     };
     let key = artwork.request_local(game, super::media_sources::Kind::Cover);
     if let Some(Picture::Ready { texture, .. }) = artwork.pictures.get(&key) {
+        // Fill the landscape box, cropping what does not fit its shape.
         let natural = texture.size_vec2();
-        let factor = (COVER.x / natural.x).min(COVER.y / natural.y);
-        ui.painter().image(
-            texture.id(),
-            egui::Rect::from_center_size(rect.center(), natural * factor),
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
+        let box_shape = COVER.x / COVER.y;
+        let shape = natural.x / natural.y;
+        let shown = if shape > box_shape {
+            egui::vec2(box_shape / shape, 1.0)
+        } else {
+            egui::vec2(1.0, shape / box_shape)
+        };
+        egui::Image::new((texture.id(), natural))
+            .uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), shown))
+            .corner_radius(6)
+            .paint_at(ui, rect);
     } else {
         let label = artwork.label(key);
         super::artwork_fallback::paint(ui, imagery, rect, title, platform, &label, false);
@@ -926,7 +930,7 @@ pub(super) struct CardActions {
 }
 
 mod view;
-pub(super) use view::show_rule_card;
+pub(super) use view::{setup_open, show_rule_card};
 
 #[cfg(test)]
 mod tests {
@@ -1174,7 +1178,7 @@ mod tests {
         };
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let found = show_rule_card(ui, state, true, false, &mut |_, _, _, _| {});
+                let found = show_rule_card(ui, state, true, false, &mut |_, _, _, _| None);
                 actions.preview |= found.preview;
                 actions.apply |= found.apply;
                 actions.undo |= found.undo;
@@ -1203,7 +1207,7 @@ mod tests {
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        show_rule_card(ui, state, true, false, &mut |_, _, _, _| {});
+                        show_rule_card(ui, state, true, false, &mut |_, _, _, _| None);
                     });
             });
         })
@@ -1460,37 +1464,56 @@ mod tests {
             ctx.set_zoom_factor(zoom);
             card_frame(&ctx, &mut state, Vec::new());
             let (output, _) = card_frame(&ctx, &mut state, Vec::new());
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0));
-            let labels = [
-                "Find and replace",
-                "Template",
-                "Tidy up names",
-                "Catalogue name",
-                "Preview names",
-                "Ready to rename: 2",
-                "Rename 2 files",
-            ];
-            let rects: Vec<_> = labels
-                .iter()
-                .map(|label| {
-                    let rect = text_rect(&output, label)
-                        .unwrap_or_else(|| panic!("{label} missing at {zoom}"));
-                    assert!(
-                        screen.contains_rect(rect),
-                        "{label} is clipped at {zoom}: {rect:?}"
-                    );
-                    rect
-                })
-                .collect();
-            for (i, a) in rects.iter().enumerate() {
-                for (j, b) in rects.iter().enumerate().skip(i + 1) {
-                    assert!(
-                        !a.intersects(*b),
-                        "{} overlaps {} at {zoom}",
-                        labels[i],
-                        labels[j]
-                    );
-                }
+            // The setup is folded into one line over a preview.
+            assert_drawn(
+                &output,
+                &["Change", "Ready to rename: 2", "Rename 2 files"],
+                zoom,
+            );
+            assert!(text_rect(&output, "Preview names").is_none());
+            // Change opens it again, with nothing removed.
+            click(&ctx, &mut state, "Change");
+            card_frame(&ctx, &mut state, Vec::new());
+            let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+            assert_drawn(
+                &output,
+                &[
+                    "Find and replace",
+                    "Template",
+                    "Tidy up names",
+                    "Catalogue name",
+                    "Preview names",
+                    "Ready to rename: 2",
+                    "Rename 2 files",
+                ],
+                zoom,
+            );
+        }
+    }
+
+    /// Every label is on the page, inside it, and clear of the others.
+    fn assert_drawn(output: &egui::FullOutput, labels: &[&str], zoom: f32) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0));
+        let rects: Vec<_> = labels
+            .iter()
+            .map(|label| {
+                let rect =
+                    text_rect(output, label).unwrap_or_else(|| panic!("{label} missing at {zoom}"));
+                assert!(
+                    screen.contains_rect(rect),
+                    "{label} is clipped at {zoom}: {rect:?}"
+                );
+                rect
+            })
+            .collect();
+        for (i, a) in rects.iter().enumerate() {
+            for (j, b) in rects.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !a.intersects(*b),
+                    "{} overlaps {} at {zoom}",
+                    labels[i],
+                    labels[j]
+                );
             }
         }
     }
@@ -1651,10 +1674,41 @@ mod tests {
         state.start_preview(games.clone());
         wait(&mut state);
         let ctx = egui::Context::default();
-        click(&ctx, &mut state, "Include in this rename");
+        ctx.enable_accesskit();
+        click_named(&ctx, &mut state, "Include in this rename");
         assert!(state.excluded.contains(&games[0].path));
-        click(&ctx, &mut state, "Include in this rename");
+        click_named(&ctx, &mut state, "Include in this rename");
         assert!(state.excluded.is_empty());
+    }
+
+    /// Clicks the control with this accessible name (it shows no words).
+    fn click_named(ctx: &egui::Context, state: &mut RuleState, name: &str) {
+        let (output, _) = card_frame(ctx, state, Vec::new());
+        let bounds = output
+            .platform_output
+            .accesskit_update
+            .expect("an accessibility tree")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(name))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("no '{name}' on the page"));
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        card_frame(
+            ctx,
+            state,
+            vec![egui::Event::PointerMoved(at), button(true)],
+        );
+        card_frame(ctx, state, vec![button(false)]);
     }
 
     /// A preview can be cancelled; nothing is shown and nothing changes.
