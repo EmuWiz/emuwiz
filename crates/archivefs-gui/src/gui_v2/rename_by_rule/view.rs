@@ -16,10 +16,17 @@ use crate::ui::page_kit::{self, Chip};
 use crate::ui::theme::blue;
 
 /// Below this width the side panel folds into the filter line.
-const SIDE_PANEL_FROM: f32 = 900.0;
+const SIDE_PANEL_FROM: f32 = 1100.0;
 const SIDE_PANEL_WIDTH: f32 = 236.0;
 /// Below this row width the proposed name goes under the current one.
 const COLUMNS_FROM: f32 = 560.0;
+/// The arrow and the spacing between a row's columns. Too small and each row
+/// grows wider than the one above it.
+const ROW_GAPS: f32 = 80.0;
+/// What Mr Wizzy's panel needs below the list, beyond [`list_height`]'s footer.
+const ADVICE_ROOM: f32 = 30.0;
+/// The table's header above its list, which the side column may match.
+const SIDE_EXTRA: f32 = 60.0;
 
 /// What the rows asked for this frame.
 #[derive(Default)]
@@ -61,7 +68,15 @@ pub(in crate::gui_v2) fn show_rule_card(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(SIDE_PANEL_WIDTH);
-                    side_panel(ui, state);
+                    // No taller than the table beside it.
+                    let height =
+                        list_height(ui.clip_rect().bottom() - ADVICE_ROOM, ui.cursor().top())
+                            + SIDE_EXTRA;
+                    egui::ScrollArea::vertical()
+                        .id_salt("rename-side")
+                        .min_scrolled_height(LIST_MIN_HEIGHT)
+                        .max_height(height)
+                        .show(ui, |ui| side_panel(ui, state));
                 },
             );
             ui.vertical(|ui| {
@@ -135,20 +150,17 @@ fn names_panel(
             "Keep the library title as it is",
         );
     });
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.add_enabled_ui(!busy && has_games, |ui| {
             if page_kit::secondary_button(ui, "Preview names").clicked() {
                 actions.preview = true;
             }
         });
-        ui.label(
-            egui::RichText::new(if has_games {
-                "One preview, one rename, one Undo. A title you set yourself is kept."
-            } else {
-                "Choose games or a platform first."
-            })
-            .size(page_kit::SMALL),
-        );
+        if !has_games {
+            ui.label(
+                egui::RichText::new("Choose games or a platform first.").size(page_kit::SMALL),
+            );
+        }
     });
     if state.message.is_some() || !state.last_transaction.is_empty() {
         egui::Frame::new()
@@ -389,15 +401,23 @@ fn include_listed(state: &mut RuleState, include: bool) {
     }
 }
 
-fn table(
-    ui: &mut egui::Ui,
-    state: &mut RuleState,
-    busy: bool,
-    cover: &mut CoverPainter<'_>,
-    actions: &mut CardActions,
-) {
+/// Below this width the Rename button takes its own line.
+const ONE_LINE_FROM: f32 = 720.0;
+
+fn rename_button(ui: &mut egui::Ui, ready: usize, busy: bool, actions: &mut CardActions) {
+    ui.add_enabled_ui(!busy && ready > 0, |ui| {
+        let label = format!("Rename {ready} file{}", if ready == 1 { "" } else { "s" });
+        if neon::primary_button(ui, None, &label).clicked() {
+            actions.apply = true;
+        }
+    });
+}
+
+/// How many are ready, bulk selection, and the one Rename button.
+fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
+    let ready = state.ready_count();
+    let wide = ui.available_width() >= ONE_LINE_FROM;
     ui.horizontal_wrapped(|ui| {
-        let ready = state.ready_count();
         page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
         if ui.button("Include all listed").clicked() {
             include_listed(state, true);
@@ -405,19 +425,26 @@ fn table(
         if ui.button("Leave out all listed").clicked() {
             include_listed(state, false);
         }
-        let ready = state.ready_count();
-        ui.add_enabled_ui(!busy && ready > 0, |ui| {
-            let label = format!("Rename {ready} file{}", if ready == 1 { "" } else { "s" });
-            egui::Frame::new()
-                .shadow(page_kit::glow(blue::MAGENTA))
-                .corner_radius(10)
-                .show(ui, |ui| {
-                    if page_kit::primary_button(ui, &label).clicked() {
-                        actions.apply = true;
-                    }
-                });
-        });
+        if wide {
+            let ready = state.ready_count();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                rename_button(ui, ready, busy, actions);
+            });
+        }
     });
+    if !wide {
+        rename_button(ui, state.ready_count(), busy, actions);
+    }
+}
+
+fn table(
+    ui: &mut egui::Ui,
+    state: &mut RuleState,
+    busy: bool,
+    cover: &mut CoverPainter<'_>,
+    actions: &mut CardActions,
+) {
+    header_line(ui, state, busy, actions);
     let listed = state.listed();
     let ready = state.ready_count();
     let shown_ready = listed
@@ -464,7 +491,7 @@ fn table(
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), egui::Sense::hover());
     page_kit::paint_accent_rule(ui.painter(), line);
     let mut asks = RowAsks::default();
-    let height = list_height(ui.clip_rect().bottom(), ui.cursor().top());
+    let height = list_height(ui.clip_rect().bottom() - ADVICE_ROOM, ui.cursor().top());
     egui::ScrollArea::vertical()
         .id_salt("rename-rule-rows")
         .min_scrolled_height(LIST_MIN_HEIGHT)
@@ -550,12 +577,8 @@ fn row(
                         column(ui, current, |ui| {
                             current_name(ui, row, left_out, asks);
                         });
-                        ui.label(
-                            egui::RichText::new("\u{2192}")
-                                .size(page_kit::H2)
-                                .color(blue::CYAN),
-                        );
-                        column(ui, (room - current - end - 60.0).max(180.0), |ui| {
+                        neon::arrow(ui);
+                        column(ui, (room - current - end - ROW_GAPS).max(180.0), |ui| {
                             proposed_name(ui, row, state.keep_title);
                         });
                         column(ui, end, |ui| {

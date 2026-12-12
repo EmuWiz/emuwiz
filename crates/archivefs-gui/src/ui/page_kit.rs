@@ -47,13 +47,17 @@ pub(crate) fn page_header_with(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.vertical(|ui| {
-            ui.label(
+            let heading = ui.label(
                 egui::RichText::new(title)
                     .size(H1)
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
-            accent_rule(ui, 140.0);
+            // Painted in the gap under the title, so no page gets taller.
+            paint_accent_rule(
+                ui.painter(),
+                egui::Rect::from_min_size(heading.rect.left_bottom(), egui::vec2(140.0, 3.0)),
+            );
             if !subtitle.is_empty() {
                 ui.label(
                     egui::RichText::new(subtitle)
@@ -75,11 +79,6 @@ pub(crate) fn page_header_with(
 pub(crate) fn paint_accent_rule(painter: &egui::Painter, rect: egui::Rect) {
     let stops = [blue::CYAN, blue::VIOLET, blue::MAGENTA];
     paint_gradient(painter, rect, &stops);
-}
-
-fn accent_rule(ui: &mut egui::Ui, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 4.0), egui::Sense::hover());
-    paint_accent_rule(ui.painter(), rect);
 }
 
 /// A left-to-right gradient through `stops` (at least two).
