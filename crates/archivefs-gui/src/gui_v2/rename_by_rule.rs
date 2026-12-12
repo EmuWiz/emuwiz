@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, NameSource, PreviewControl, RuleGame, RuleRow,
-    apply_by_rule_in_group, recheck_rule_candidate, rule_previews,
+    CandidateName, NameSource, PreviewControl, RuleGame, RuleRow, apply_by_rule_in_group,
+    recheck_rule_candidate, rule_previews,
 };
 use eframe::egui;
 
@@ -940,7 +940,7 @@ fn from_catalogue(row: &RuleRow) -> bool {
         .is_some_and(|name| name.label.starts_with("catalogue "))
 }
 
-const COVER: egui::Vec2 = egui::vec2(72.0, 48.0);
+const COVER: egui::Vec2 = egui::vec2(66.0, 44.0);
 
 /// A game's cover from what is already on this computer, else its system's
 /// placeholder. Never asks a provider.
@@ -993,6 +993,7 @@ pub(super) use view::{setup_open, show_rule_card};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
 
     /// Find and replace previews and renames games with no catalogue match
     /// and no master ROM root, on the worker, and reports the outcome.
@@ -1399,7 +1400,7 @@ mod tests {
     /// game in ONE preview, ONE Apply, ONE History entry, ONE Undo.
     #[test]
     fn one_preview_holds_a_verified_game_and_a_rule_game_with_one_apply_and_one_undo() {
-        use archivefs_core::dat::rom_organisation::name_sources::{CandidateName, CandidateStatus};
+        use archivefs_core::dat::rom_organisation::name_sources::CandidateName;
         let (f, games) = fixture(&[("", "alpha_X.nes"), ("", "beta_X.nes")]);
         let mut state = state_for(&f);
         state.kind = RuleKind::FindReplace;

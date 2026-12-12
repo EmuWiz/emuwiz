@@ -614,7 +614,10 @@ struct Columns {
 }
 
 const CHECK: f32 = 24.0;
-const COVER_WIDE: f32 = 72.0;
+const COVER_WIDE: f32 = 66.0;
+const ROW: f32 = 44.0;
+/// Spare width, so a row never grows wider than the one above it.
+const SLACK: f32 = 24.0;
 const SYSTEM: f32 = 96.0;
 const STATUS: f32 = 140.0;
 const MORE: f32 = 40.0;
@@ -622,7 +625,7 @@ const SPACE: f32 = 10.0;
 
 /// `None` when the row is too narrow for columns.
 fn columns(width: f32) -> Option<Columns> {
-    let fixed = CHECK + COVER_WIDE + 28.0 + SYSTEM + STATUS + MORE + 7.0 * SPACE;
+    let fixed = CHECK + COVER_WIDE + 28.0 + SYSTEM + STATUS + MORE + 7.0 * SPACE + SLACK;
     let free = width - fixed;
     (free >= 320.0).then(|| Columns {
         current: free * 0.44,
@@ -639,6 +642,19 @@ fn cell(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
             add(ui);
         },
     );
+}
+
+/// One control of a row, centred against the cover.
+fn middle<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ROW),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(width, ROW));
+            add(ui)
+        },
+    )
+    .inner
 }
 
 fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
@@ -739,29 +755,29 @@ fn row(
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, edge.gamma_multiply(0.6)))
             .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(8, 5))
+            .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(SPACE, 2.0);
                 ui.spacing_mut().interact_size.y = 28.0;
                 let layout = columns(ui.available_width());
-                ui.horizontal(|ui| {
-                    include_box(ui, row, left_out, asks);
+                ui.horizontal_top(|ui| {
+                    middle(ui, CHECK, |ui| include_box(ui, row, left_out, asks));
                     let size = cover(ui, &row.source, &row.title, &platform);
                     if let Some(c) = &layout {
                         cell(ui, c.current, |ui| current_name(ui, row, size));
-                        neon::arrow(ui);
+                        middle(ui, 28.0, neon::arrow);
                         cell(ui, c.new, |ui| proposed_name(ui, row, keep_title));
-                        cell(ui, SYSTEM, |ui| {
+                        middle(ui, SYSTEM, |ui| {
                             if !platform.is_empty() {
                                 pill_label(ui, &platform);
                             }
                         });
-                        cell(ui, STATUS, |ui| {
+                        middle(ui, STATUS, |ui| {
                             let (word, tone) = row_chip(row, left_out);
                             page_kit::status_chip(ui, word, tone);
                         });
-                        toggle = more_button(ui);
+                        toggle = middle(ui, MORE, more_button);
                     } else {
                         ui.vertical(|ui| {
                             current_name(ui, row, size);
@@ -806,7 +822,7 @@ fn row(
                     });
                 }
             });
-        ui.add_space(3.0);
+        ui.add_space(1.0);
     });
     if toggle {
         let path = state.rows[index].source.clone();
@@ -818,7 +834,6 @@ fn row(
 /// space, so the columns line up.
 fn include_box(ui: &mut egui::Ui, row: &RuleRow, left_out: bool, asks: &mut RowAsks) {
     if row.preview.is_err() {
-        ui.add_space(CHECK);
         return;
     }
     let mut included = !left_out;
