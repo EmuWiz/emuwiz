@@ -110,7 +110,7 @@ fn refresh_source() -> Option<PathBuf> {
     Some(home.join("rosetta-collection/discoveries/export/known-discoveries-index.json"))
 }
 
-pub(super) fn list_path() -> Option<PathBuf> {
+fn list_path() -> Option<PathBuf> {
     archivefs_core::app_dirs::data_path("known-discoveries")
         .ok()
         .map(|folder| folder.join("index.json"))
@@ -415,8 +415,9 @@ impl KnownView {
                     row(ui, entry, Some(*fit), *truncated, &mut env);
                 }
                 if let Some(entry) = want {
+                    let rom = game.archive.absolute_path.clone();
                     self.explore
-                        .start(ui.ctx(), &entry, game.archive.absolute_path.clone());
+                        .start(ui.ctx(), &entry, rom, self.list_folder.clone());
                 }
             }
         }

@@ -728,8 +728,13 @@ pub fn refresh_known_discoveries(
 
 /// The largest screenshot brought over by a refresh.
 const MAX_EVIDENCE_COPY: u64 = 8 * 1024 * 1024;
-/// The file name of an entry's saved starting point.
-pub const SESSION_STATE_NAME: &str = "session.state";
+/// The file name of a saved starting point, from its SHA-256. Named after its
+/// contents so a refresh never replaces one that Undo's list still names.
+pub fn session_state_name(sha256: &str) -> Option<String> {
+    let hash = sha256.trim().to_ascii_lowercase();
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("session-{}.state", &hash[..16]))
+}
 /// The largest saved starting point copied or loaded.
 pub const MAX_SESSION_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -764,10 +769,14 @@ fn copy_evidence(source: &Path, folder: &Path, list: &KnownDiscoveries) -> usize
         let state = entry
             .launch
             .as_ref()
-            .filter(|l| !l.state_sha256.is_empty())
-            .map(|_| (SESSION_STATE_NAME, MAX_SESSION_STATE_BYTES));
-        let pictures = entry.evidence_files().into_iter();
-        for (name, cap) in pictures.map(|n| (n, MAX_EVIDENCE_COPY)).chain(state) {
+            .and_then(|l| session_state_name(&l.state_sha256))
+            .map(|name| (name, MAX_SESSION_STATE_BYTES, false));
+        let pictures = entry
+            .evidence_files()
+            .into_iter()
+            .map(|name| (name.to_string(), MAX_EVIDENCE_COPY, true));
+        for (name, cap, picture) in pictures.chain(state) {
+            let name = name.as_str();
             let path = from.join(id).join(name);
             let plain = std::fs::symlink_metadata(&path)
                 .is_ok_and(|m| m.file_type().is_file() && m.len() <= cap);
@@ -785,7 +794,7 @@ fn copy_evidence(source: &Path, folder: &Path, list: &KnownDiscoveries) -> usize
                 continue;
             };
             if std::fs::rename(&staged, dest.join(name)).is_ok() {
-                copied += usize::from(name != SESSION_STATE_NAME);
+                copied += usize::from(picture);
             } else {
                 let _ = std::fs::remove_file(&staged);
             }
@@ -1479,6 +1488,11 @@ mod tests {
             b"a picture"
         );
         assert!(!copied.join("link.png").exists());
+        assert_eq!(
+            session_state_name(&"AB".repeat(32)).unwrap(),
+            "session-abababababababab.state"
+        );
+        assert_eq!(session_state_name("../x"), None);
     }
 
     #[test]
