@@ -1325,8 +1325,9 @@ fn preview_at(record: &Path, place: Option<&Path>, guard: &Guard) -> Outcome {
     )
 }
 
-/// What EmuWiz keeps, where that is on local storage. A change that was
-/// interrupted is judged first; that never writes a card.
+/// What EmuWiz keeps, where that is on local storage. A folder not made yet
+/// there is simply empty: it must not hide what the other folders hold. A
+/// change that was interrupted is judged first; that never writes a card.
 fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFolder>) -> Kept {
     let mut local = |folder: &Path| {
         let place = guard.place(folder);
@@ -1339,7 +1340,7 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
                 because: place.because(),
             });
         }
-        local
+        local || (place.absent && !place.through_link)
     };
     let card_backups = if local(&folders.card_backups) {
         card_backup::list_backups(&folders.card_backups)
