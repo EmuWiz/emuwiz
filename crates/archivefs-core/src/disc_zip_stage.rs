@@ -128,6 +128,9 @@ pub fn stage_disc_for_play(
     let file = open_read_only_regular(zip, &TrustedRoots::none())?;
     let before = StableFileMetadata::from_file(&file).map_err(|error| error.to_string())?;
     let disc = disc_in(file, platform_id)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
     if !disc.needs_copy() {
         let mount = crate::archive_mount_stage::mount_briefly(zip, &before)?;
         let path = mount.root().join(&disc.member);
@@ -135,6 +138,10 @@ pub fn stage_disc_for_play(
             .is_ok_and(|meta| meta.is_file() && meta.len() == disc.size);
         if !shown {
             return Err("the mounted ZIP does not show the disc image it listed".into());
+        }
+        // Cancelled while mounting: dropping the mount takes it down.
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
         }
         return Ok(StagedCartridge::mounted(mount, path));
     }

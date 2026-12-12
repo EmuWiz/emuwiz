@@ -72,6 +72,10 @@ impl DiscZipRequest {
                 progress.done.store(done, Ordering::Relaxed);
             },
         )?;
+        // Cancel pressed as the disc became ready: start nothing.
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         match self.roots {
             DiscZipRoots::Xbox(roots, remembered) => {
                 archivefs_core::launch::launch_xemu_from_zip(staged, &roots, remembered.as_deref())
