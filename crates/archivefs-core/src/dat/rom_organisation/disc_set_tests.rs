@@ -1565,6 +1565,10 @@ mod never_split {
         let preview = preview_game_rename(&s.lib.db, &cue, "My Custom Name", 1, &none).unwrap();
         apply_game_rename(
             &preview,
+            &crate::dat::rom_organisation::game_rename::approve_preview(
+                &[&preview],
+                crate::dat::rom_organisation::game_rename::ApprovalSurface::RenamePageButton,
+            ),
             &s.lib.db,
             &s.lib.journal(),
             &AtomicBool::new(false),

@@ -498,6 +498,32 @@ pub(super) fn classify_entry(entry: &TransactionEntry, index: usize) -> Recovery
         Ok(value) => value,
         Err(issue) => return issue,
     };
+    // A disc set's sheet is judged by its text, not its identity (a rewrite
+    // or a restore replaces the file): holding either recorded text, it is
+    // where the journal says, so a crash between putting the original text
+    // back and the journal update is consistent and idempotent to retry.
+    if let Some(recorded) = entry.unknown.get(super::sheet_text::SHEET_REWRITE_KEY) {
+        if source_metadata.is_none()
+            && destination_metadata.is_some()
+            && super::sheet_text::is_here(&entry.destination_path, recorded)
+        {
+            return RecoveryIssue {
+                entry_index: index,
+                kind: RecoveryIssueKind::RenameConfirmed,
+                detail: "the sheet holds its recorded text at the destination".into(),
+            };
+        }
+        if source_metadata.is_some()
+            && destination_metadata.is_none()
+            && super::sheet_text::is_here(&entry.source_path, recorded)
+        {
+            return RecoveryIssue {
+                entry_index: index,
+                kind: RecoveryIssueKind::RenameDidNotHappen,
+                detail: "the sheet holds its recorded text at the source".into(),
+            };
+        }
+    }
     let observe_identity = |path: &Path, present: bool| {
         if present {
             capture_identity(path)

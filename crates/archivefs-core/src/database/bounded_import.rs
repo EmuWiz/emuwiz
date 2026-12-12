@@ -183,6 +183,7 @@ impl Database {
         let mut db = Self {
             connection: open_connection_with(&plan.database, false).map_err(|e| e.to_string())?,
             path: plan.database.clone(),
+            path_lookup: Default::default(),
         };
         db.configure_discovery_import_durability()?;
         db.begin_catalogue_refresh().map_err(|e| e.to_string())?;

@@ -68,6 +68,8 @@ pub(super) struct NativeWorkflows {
     pub(super) app: ArchiveFsApp,
     /// Set by the readiness card's Hasheous shortcut; Game Details takes it.
     lookup_online_requested: bool,
+    /// Set by an explicit "Check again": the library is read again too.
+    library_reload_requested: bool,
     /// Set by the Launch page's "Confirm for this folder…" shortcut: the
     /// folder and system for the Folder systems page to tick.
     folder_confirm_requested: Option<(PathBuf, String)>,
@@ -684,6 +686,7 @@ impl NativeWorkflows {
         Self {
             app,
             lookup_online_requested: false,
+            library_reload_requested: false,
             folder_confirm_requested: None,
             romm_title_setting: None,
             romm_title_setting_error: None,
@@ -1965,6 +1968,12 @@ impl NativeWorkflows {
     /// Once after the Launch page's "Confirm for this folder…" shortcut.
     pub(super) fn take_folder_confirm(&mut self) -> Option<(PathBuf, String)> {
         self.folder_confirm_requested.take()
+    }
+
+    /// True once after an explicit "Check again" asked for the library to be
+    /// read again.
+    pub(super) fn take_library_reload(&mut self) -> bool {
+        std::mem::take(&mut self.library_reload_requested)
     }
 
     /// True once after the card's "Check Hasheous…" shortcut was pressed.
@@ -4934,6 +4943,10 @@ impl NativeWorkflows {
     /// a late result for an older check or another game is dropped by the
     /// selected-evidence pipeline.
     pub(super) fn recheck_readiness_in_place(&mut self, context: &egui::Context) {
+        // The library is read again too, so a game that was renamed or moved
+        // is looked for at its path in the database, not the one shown. Asked
+        // for before anything else: an explicit Check again always does it.
+        self.library_reload_requested = true;
         let Some(path) = self.selected.clone() else {
             return;
         };
@@ -4950,6 +4963,8 @@ impl NativeWorkflows {
         // ... and asks the game's storage again. Its file is read again
         // only once the storage has answered.
         self.source_check.borrow_mut().forget();
+        // The library is read again too, so a game that was renamed or moved
+        // is looked for at its path in the database, not the one shown.
         self.reload_when_open = Some(path.clone());
         // ... and has the BIOS answers the card shows verified again.
         self.app.emulator_readiness.pcsx2_bios_cache.verify_again();

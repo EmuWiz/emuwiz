@@ -1,7 +1,7 @@
 'use strict';
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {ALWAYS, FULL, MATRIX_FULL, SHARDS, ANALYZE, classify, decide, notify, marker} = require('./ci-notify.cjs');
+const {ALWAYS, FULL, MATRIX_FULL, SHARDS, ANALYZE, CODEQL_RELEVANCE, classify, decide, notify, marker} = require('./ci-notify.cjs');
 
 const sha = 'a'.repeat(40);
 function fixture(tier = 'full') {
@@ -9,7 +9,7 @@ function fixture(tier = 'full') {
     status: 'completed', conclusion: 'success', head_sha: sha,
     html_url: `https://github.com/o/r/actions/runs/${id}`}));
   const shards = tier === 'gui' ? ['gui-tier-v2', 'gui-tier-other'] : SHARDS;
-  const names = [[...ALWAYS, ...FULL, ...shards.map(s => `Formatting and relevant tests (${s})`)], ANALYZE];
+  const names = [[...ALWAYS, ...FULL, ...shards.map(s => `Formatting and relevant tests (${s})`)], [CODEQL_RELEVANCE, ...ANALYZE]];
   const jobs = names.flatMap((group, i) => group.map((name, k) => ({name, run_id: i + 1,
     status: 'completed', conclusion: tier !== 'full' && FULL.includes(name) ? 'skipped' : 'success',
     check_run_url: `https://api.github.com/repos/o/r/check-runs/${i * 100 + k}`,
@@ -65,6 +65,31 @@ test('full tier cannot skip release/reproducibility; failed classification grant
   assert.equal(decide(x).status, 'FAILED');
   const y = fixture('core'); y.jobs[0].conclusion = 'failure';
   assert.ok(decide(y).problems.some(p => p.name.includes(FULL[0])));
+});
+test('a pull request may skip non-Actions CodeQL analyses its relevance job ruled out', () => {
+  const x = fixture('gui');
+  for (const name of ['Analyze (c-cpp)', 'Analyze (python)', 'Analyze (rust)']) {
+    x.jobs.find(j => j.name === name).conclusion = 'skipped';
+    x.checks.find(c => c.name === name).conclusion = 'skipped';
+  }
+  assert.equal(decide(x).status, 'READY');
+});
+test('Actions analysis never skips, and no skip is allowed without a successful relevance job', () => {
+  const x = fixture('gui');
+  x.jobs.find(j => j.name === 'Analyze (actions)').conclusion = 'skipped';
+  assert.equal(decide(x).status, 'FAILED');
+  const y = fixture('gui');
+  y.jobs.find(j => j.name === CODEQL_RELEVANCE).conclusion = 'failure';
+  y.jobs.find(j => j.name === 'Analyze (python)').conclusion = 'skipped';
+  assert.equal(decide(y).status, 'FAILED');
+  const z = fixture('gui');
+  z.jobs = z.jobs.filter(j => j.name !== CODEQL_RELEVANCE);
+  assert.equal(decide(z).status, 'FAILED');
+});
+test('a CodeQL skip name in the CI run grants nothing', () => {
+  const x = fixture('gui');
+  x.jobs.push({...x.jobs[0], name: 'Analyze (python)', conclusion: 'skipped'});
+  assert.equal(decide(x).status, 'FAILED');
 });
 function collapsedMatrix(tier = 'core') {
   const x = fixture(tier);

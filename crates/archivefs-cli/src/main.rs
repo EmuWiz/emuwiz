@@ -1579,8 +1579,9 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             let removed_sources = extract_flag(&mut input_args, "--with-removed-sources");
             let token = extract_named_string_flag(&mut input_args, "--plan")?;
             let undo = extract_named_string_flag(&mut input_args, "--undo")?;
+            let ids = extract_repeated_id_flags(&mut input_args)?;
             if !input_args.is_empty() {
-                return Err("library-forget-missing accepts only --json, --with-proven-duplicates, --with-removed-sources, --forget-confirmed --plan <token>, or --undo <receipt>".into());
+                return Err("library-forget-missing accepts only --json, --with-proven-duplicates, --with-removed-sources, --id <archive id> (repeatable, forgets only those eligible entries), --forget-confirmed --plan <token>, or --undo <receipt>".into());
             }
             let database_path = default_database_path()?;
             if let Some(receipt) = undo {
@@ -1603,6 +1604,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                     ForgetScope {
                         duplicates,
                         removed_sources,
+                        ids,
                     },
                 )?;
                 print!("{output}");
@@ -5196,16 +5198,18 @@ fn proven_duplicate_proofs(
 }
 
 /// What a forget-missing preview selects beyond confirmed missing records.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct ForgetScope {
     /// Old locations proven the same file as a listed one.
     duplicates: bool,
     /// Absent, stateless records of removed source folders.
     removed_sources: bool,
+    /// Only these archive ids may be forgotten (empty: every eligible entry).
+    ids: Vec<i64>,
 }
 
 impl ForgetScope {
-    fn flags(self) -> String {
+    fn flags(&self) -> String {
         let mut flags = String::new();
         if self.duplicates {
             flags.push_str(" --with-proven-duplicates");
@@ -5213,7 +5217,36 @@ impl ForgetScope {
         if self.removed_sources {
             flags.push_str(" --with-removed-sources");
         }
+        let mut ids = self.ids.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            flags.push_str(&format!(" --id {id}"));
+        }
         flags
+    }
+}
+
+/// Plain words for why a chosen entry is not forgotten.
+fn not_forgotten_reason(classification: Option<MissingClassification>) -> &'static str {
+    match classification {
+        None => "not a missing entry (it is still listed, or there is no such id)",
+        Some(MissingClassification::NotMissing) => "not missing: the file is still listed",
+        Some(MissingClassification::PossiblyMoved) => {
+            "possibly moved: a matching file may exist elsewhere, so it is kept"
+        }
+        Some(MissingClassification::SourceUnavailable) => {
+            "its source is unavailable right now, so absence is not proven"
+        }
+        Some(MissingClassification::ScanIncomplete) => {
+            "its source's last scan was incomplete, so absence is not proven"
+        }
+        Some(MissingClassification::ReviewRequired) => {
+            "needs review: it carries state worth keeping or is not clearly obsolete"
+        }
+        Some(_) => {
+            "not eligible with these options (records of removed sources need --with-removed-sources)"
+        }
     }
 }
 
@@ -5221,14 +5254,23 @@ fn forget_plan(
     database: &Database,
     database_path: &Path,
     roots: &[PathBuf],
-    scope: ForgetScope,
+    scope: &ForgetScope,
 ) -> Result<archivefs_core::catalogue_health::ForgetMissingPlan, Box<dyn std::error::Error>> {
     let proofs = if scope.duplicates {
         Some(proven_duplicate_proofs(database_path)?)
     } else {
         None
     };
-    Ok(database.preview_forget_missing_for_cleanup(roots, proofs, scope.removed_sources)?)
+    if scope.ids.is_empty() {
+        Ok(database.preview_forget_missing_for_cleanup(roots, proofs, scope.removed_sources)?)
+    } else {
+        Ok(database.preview_forget_missing_selected(
+            roots,
+            proofs,
+            scope.removed_sources,
+            &scope.ids,
+        )?)
+    }
 }
 
 fn run_library_forget_missing_with(
@@ -5249,7 +5291,7 @@ fn run_library_forget_missing_with(
     if forget {
         let token = token.ok_or("--forget-confirmed requires --plan <token> from a preview")?;
         let mut database = Database::open_or_create(database_path)?;
-        let plan = forget_plan(&database, database_path, roots, scope)?;
+        let plan = forget_plan(&database, database_path, roots, &scope)?;
         if plan.token() != token {
             return Err(format!("{FORGET_PLAN_STALE}: the library changed since the preview; preview again; nothing was removed").into());
         }
@@ -5286,13 +5328,81 @@ fn run_library_forget_missing_with(
         return Err("--plan only applies together with --forget-confirmed".into());
     }
     let database = Database::open_catalogue_health_read_only(database_path)?;
-    let plan = forget_plan(&database, database_path, roots, scope)?;
+    let plan = forget_plan(&database, database_path, roots, &scope)?;
+    if json && !scope.ids.is_empty() {
+        // The chosen entries only: what would be forgotten, and what is kept and why.
+        let chosen = plan.selection().cloned().unwrap_or_default();
+        let entries: Vec<_> = plan
+            .entries
+            .iter()
+            .filter(|entry| chosen.contains(&entry.archive_id))
+            .collect();
+        let will_forget: Vec<i64> = plan.removable().map(|entry| entry.archive_id).collect();
+        let not_forgotten: Vec<_> = plan
+            .selected_but_not_removable()
+            .into_iter()
+            .map(|(id, classification)| {
+                serde_json::json!({
+                    "archive_id": id,
+                    "classification": classification,
+                    "reason": not_forgotten_reason(classification),
+                })
+            })
+            .collect();
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "plan": plan.token(),
+            "selection": chosen,
+            "will_forget": will_forget,
+            "not_forgotten": not_forgotten,
+            "entries": entries,
+        }))? + "\n");
+    }
     if json {
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "counts": plan.counts,
             "plan": plan.token(),
             "entries": plan.entries,
         }))? + "\n");
+    }
+    if !scope.ids.is_empty() {
+        let mut out = format!(
+            "EmuWiz Library Missing Entries (preview of {} chosen entr{}, nothing changed)\n",
+            plan.selection().map_or(0, |chosen| chosen.len()),
+            if plan.selection().map_or(0, |chosen| chosen.len()) == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        );
+        let removable: Vec<_> = plan.removable().collect();
+        out.push_str(&format!("{} can be forgotten:\n", removable.len()));
+        for e in &removable {
+            out.push_str(&format!(
+                "  [{}] {} - {}\n",
+                e.archive_id,
+                e.absolute_path.display(),
+                e.reason
+            ));
+        }
+        let kept = plan.selected_but_not_removable();
+        if !kept.is_empty() {
+            out.push_str(&format!("{} will be kept:\n", kept.len()));
+            for (id, classification) in &kept {
+                out.push_str(&format!(
+                    "  [{id}] {}\n",
+                    not_forgotten_reason(*classification)
+                ));
+            }
+        }
+        if !removable.is_empty() {
+            out.push_str(&format!(
+                "To forget these {} (files are never deleted; an Undo receipt is written):\n  emuwiz-cli library-forget-missing{} --forget-confirmed --plan {}\n",
+                removable.len(),
+                scope.flags(),
+                plan.token()
+            ));
+        }
+        return Ok(out);
     }
     let c = &plan.counts;
     let mut out = format!(
@@ -8243,6 +8353,78 @@ mod tests {
             .to_string();
         assert!(err.contains("STALE PLAN"), "{err}");
         assert!(run_library_forget_missing(&database_path, &[], false, Some("x"), false).is_err());
+    }
+
+    #[test]
+    fn forget_missing_selection_names_what_is_kept_and_carries_the_ids_into_the_command() {
+        let scope = ForgetScope {
+            removed_sources: true,
+            ids: vec![9, 3, 3],
+            ..ForgetScope::default()
+        };
+        assert_eq!(scope.flags(), " --with-removed-sources --id 3 --id 9");
+
+        let root = temp_dir("cli-forget-missing-selection");
+        let database_path = root.join("library.sqlite3");
+        Database::open_or_create(&database_path).unwrap();
+        let before = std::fs::read(&database_path).unwrap();
+        let out = run_library_forget_missing_with(
+            &database_path,
+            &[],
+            false,
+            None,
+            false,
+            ForgetScope {
+                ids: vec![7, 999, 7],
+                ..ForgetScope::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("preview of 2 chosen entries, nothing changed"),
+            "{out}"
+        );
+        assert!(out.contains("0 can be forgotten"), "{out}");
+        assert!(out.contains("[7] not a missing entry"), "{out}");
+        assert!(out.contains("[999] not a missing entry"), "{out}");
+        assert!(
+            !out.contains("--forget-confirmed"),
+            "nothing eligible, so no apply command: {out}"
+        );
+        assert_eq!(
+            std::fs::read(&database_path).unwrap(),
+            before,
+            "a preview changes nothing"
+        );
+        // --id with --json describes the chosen entries, not the whole library.
+        let json_out = run_library_forget_missing_with(
+            &database_path,
+            &[],
+            false,
+            None,
+            true,
+            ForgetScope {
+                ids: vec![7, 999],
+                ..ForgetScope::default()
+            },
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(
+            value["selection"],
+            serde_json::json!([7, 999]),
+            "{json_out}"
+        );
+        assert_eq!(value["will_forget"], serde_json::json!([]), "{json_out}");
+        assert_eq!(
+            value["not_forgotten"].as_array().unwrap().len(),
+            2,
+            "{json_out}"
+        );
+        assert!(
+            value.get("counts").is_none(),
+            "no whole-library counts: {json_out}"
+        );
     }
 
     fn write_archive_file(dir: &Path, relative_path: &str, content: &[u8]) -> PathBuf {

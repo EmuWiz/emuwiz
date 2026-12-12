@@ -318,7 +318,7 @@ matters more than process and paperwork.
 
 | Risk | Examples | How to work |
 |---|---|---|
-| **Low** | UI work, ordinary fixes, tests, docs, inactive build caches, recoverable development artefacts (scratch fixtures, sandboxes, your own targets) | Implement, run focused tests, push, open a PR and merge it (head pinned) when CI passes. No separate approval, review or full local test run. |
+| **Low** | UI work, ordinary fixes, tests, docs, inactive build caches, recoverable development artefacts (scratch fixtures, sandboxes, your own targets) | Implement, run the lightweight source checks, push, open a PR and merge it (head pinned) when CI passes. No separate approval, review, compile gate or local test run. |
 | **Medium** | Recoverable application installs, database migrations with a backup, service changes | Take a backup or rollback point, then act on an existing owner approval for that kind of work. Don't ask again for every step. Report the rollback path. |
 | **High** | Irreplaceable data, unique source, other people's collections, genuinely destructive operations | Keep the full safeguards: read-only by default, journal, backup, rollback and explicit owner approval. |
 
@@ -494,8 +494,9 @@ rules; efficiency never overrides those guarantees.
    with `scripts/qa/gui_wait.py` (`--window NAME --stable 2`, `--window-gone`,
    `--log FILE --pattern RE --new-only`, `--pid-exit PID`, bounded `--timeout`),
    or `xdotool search --sync`.
-4. Run focused tests during implementation. For low-risk changes, CI is the final
-   gate; don't repeat the full suite locally.
+4. GitHub's required CI is the primary compiler and validator (owner 2026-12-11). Local
+   builds, Fox and GitLab are optional tools for a demonstrable advantage, never a
+   compulsory stage; don't repeat the full suite locally.
 5. Reuse successful test and review evidence. Repeat it only when subsequent
    changes invalidate that evidence; safety-sensitive changes still require
    independent review of the exact final commit.
@@ -522,8 +523,9 @@ rules; efficiency never overrides those guarantees.
     validation or preservation guarantees to save usage.
 14. Do not start a new development campaign while assigned work is unfinished
     unless explicitly authorised.
-15. After focused local tests and required source checks, push (low-risk work is
-    pre-authorised; see "Proportionate risk policy"), open/update the PR, and verify CI targets the exact reviewed head. Then
+15. After the lightweight source checks (format, scope, security/credential scan; no
+    compile, Clippy or test run is required before a push, owner 2026-12-11), push
+    (low-risk work is pre-authorised; see "Proportionate risk policy"), open/update the PR, and verify CI targets the exact reviewed head. Then
     (owner policy 2026-11-17):
     - Prefer GitHub's completion notification (`docs/ci-notifications.md`).
     - For an authorised long-running job, monitor with sensible cadence: first check

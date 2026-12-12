@@ -1293,3 +1293,66 @@ fn history_undo_waits_for_a_running_organisation_job() {
     );
     assert!(fixture.root.join("a.new.bin").exists());
 }
+
+/// After a bulk Apply the in-memory library is read again, so the Library and
+/// Game Details show the renamed files instead of "file not found" until a
+/// restart.
+#[test]
+fn an_apply_asks_for_the_library_to_be_read_again() {
+    let fixture = disposable();
+    let context = egui::Context::default();
+    let mut app = fixture_app(&context);
+    assert!(!app.game_rename.reload_pending);
+    let (applied, _, _) = {
+        let entries = vec![entry(&fixture.root, "a", fixture.root.join("a.new.bin"))];
+        let (result, transaction) = real_apply(&fixture.root, &fixture.journal, entries);
+        let mut worker = reviewed_page(&fixture);
+        worker.record_apply_result_for_test(result, transaction.clone());
+        app.canonical_organisation = reviewed_page(&fixture);
+        let id = finish(&mut app, Kind::Apply, worker);
+        (app.game_rename.reload_pending, transaction, id)
+    };
+    assert!(applied, "the library must be reloaded after an Apply");
+}
+
+/// History says "Renamed 2 games with 1 folder and 1 save (approved in Mr
+/// Wizzy's chat)" in plain words, not "Moved 3 files", for a rename that also
+/// renamed a game's own folder and carried a save.
+#[test]
+fn history_describes_a_rename_with_folder_and_saves_in_plain_words() {
+    use archivefs_core::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY;
+    use archivefs_core::dat::rom_organisation::game_rename::{
+        APPROVAL_SURFACE_KEY, SAVE_ENTRY_KEY,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut folder_game = entry(root, "a", root.join("New A").join("a.bin"));
+    folder_game.unknown.insert(
+        RECREATE_SOURCE_DIR_KEY.into(),
+        serde_json::json!(root.display().to_string()),
+    );
+    folder_game
+        .unknown
+        .insert(APPROVAL_SURFACE_KEY.into(), "assistant_chat".into());
+    let plain_game = entry(root, "b", root.join("b2.bin"));
+    let mut save = entry(root, "c", root.join("c2.srm"));
+    save.unknown
+        .insert(SAVE_ENTRY_KEY.into(), serde_json::json!(true));
+    let transaction = RenameTransaction {
+        transaction_id: "t".into(),
+        plan_generation: 1,
+        classifier_version: None,
+        created_at_unix: 0,
+        source_scan_root: root.to_string_lossy().into_owned(),
+        state: TransactionState::Applied,
+        entries: vec![folder_game, plain_game, save],
+        created_directories: Vec::new(),
+        recovery_resolution: None,
+        recovery_resolved_at_unix: None,
+        unknown: Default::default(),
+    };
+    assert_eq!(
+        super::super::history_view::renamed_games_text(&transaction).as_deref(),
+        Some("Renamed 2 games with 1 folder and 1 save (approved in Mr Wizzy's chat)")
+    );
+}

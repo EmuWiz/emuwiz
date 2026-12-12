@@ -471,11 +471,45 @@ fn hidden_process_kind(process: &Path) -> HiddenKind {
     let (Some(comm), Some(arguments)) = (command_name(process), arguments(process)) else {
         return HiddenKind::Unknown;
     };
-    if mentions_emuwiz(&comm) || arguments.iter().any(|argument| mentions_emuwiz(argument)) {
+    if names_emuwiz(&comm) || program_identity(&arguments).is_some_and(|name| names_emuwiz(&name)) {
         HiddenKind::MaybeEmuwiz
     } else {
         HiddenKind::NotEmuwiz
     }
+}
+
+/// Whether a program name is EmuWiz's own: it starts with `emuwiz` or
+/// `archivefs` (`emuwiz`, `emuwiz-gui`, `archivefs-cli`, `emuwiz-launch.sh`).
+fn names_emuwiz(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("emuwiz") || name.starts_with("archivefs")
+}
+
+/// The program a process itself is: the file name of argv[0], and for a
+/// shell or script interpreter the file name of its script (first argument
+/// that is not an option). Directory components and later arguments are
+/// never the process's identity: an emulator wrapper script started from a
+/// folder that happens to be named emuwiz is not EmuWiz.
+fn program_identity(arguments: &[String]) -> Option<String> {
+    let file_name = |path: &str| {
+        Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    };
+    let program = file_name(arguments.first()?)?;
+    let interpreter = matches!(
+        program.as_str(),
+        "sh" | "dash" | "bash" | "zsh" | "ash" | "ksh" | "fish" | "env" | "perl" | "ruby"
+    ) || program.starts_with("python");
+    if !interpreter {
+        return Some(program);
+    }
+    arguments[1..]
+        .iter()
+        .find(|argument| !argument.starts_with('-') && !argument.contains('='))
+        .and_then(|script| file_name(script))
+        .or(Some(program))
 }
 
 /// How long an exiting process is given to finish exiting (100 x 5 ms).
@@ -1323,8 +1357,10 @@ pub(crate) mod tests {
                 PLAIN,
             );
             let agent = add_hidden(root, 4_900_049, *ppid, comm, Some(cmdline), PLAIN);
-            let text = format!("{comm} {}", String::from_utf8_lossy(cmdline)).to_lowercase();
-            if text.contains("emuwiz") {
+            let first = String::from_utf8_lossy(cmdline);
+            let first = first.split('\0').next().unwrap_or_default();
+            let base = Path::new(first).file_name().unwrap().to_string_lossy();
+            if comm.starts_with("emuwiz") || base.starts_with("emuwiz") {
                 let refusal = candidate_executable(&agent).unwrap_err();
                 assert!(refusal.contains(&format!("{comm:?}")), "{refusal}");
                 assert!(gate(root).is_err(), "{ppid} {comm} {cmdline:?}");
@@ -1384,12 +1420,12 @@ pub(crate) mod tests {
         let cases: &[(&str, &[u8])] = &[
             ("emuwiz-v2", b"/opt/x/emuwiz-v2\0"),
             ("emuwiz-v2", b"/home/me/My Apps/emuwiz-v2\0--library\0x\0"),
-            ("AppRun", b"/tmp/.mount_EmuWiz/AppRun\0"),
+            ("sh", b"/bin/sh\0/x/emuwiz-launch.sh\0--go\0"),
+            ("archivefs-gui", b"/x/archivefs-gui\0"),
             ("archivefs-cli", b"archivefs-cli\0scan\0"),
-            // A familiar name cannot hide a program that mentions EmuWiz.
-            ("systemd", b"/opt/emuwiz/systemd\0--user\0"),
+            // A familiar name cannot hide a program that is named EmuWiz.
             ("emuwiz", b"/usr/lib/systemd/systemd\0--user\0"),
-            ("systemd", b"/home/me/My Apps/EmuWiz/systemd\0--user\0"),
+            ("systemd", b"/home/me/My Apps/emuwiz-v2\0--user\0"),
         ];
         for (comm, cmdline) in cases {
             let table = tempfile::tempdir().unwrap();
@@ -1471,8 +1507,8 @@ pub(crate) mod tests {
             table.path(),
             4_900_061,
             1,
-            "AppRun",
-            Some(b"/tmp/.mount_x/AppRun\0--open\0/home/me/emuwiz-library\0"),
+            "emuwiz-gui",
+            Some(b"/tmp/.mount_x/emuwiz-gui\0--open\0/home/me/library\0"),
             PLAIN,
         );
         let refusal = gate(table.path()).unwrap_err();
@@ -1482,6 +1518,45 @@ pub(crate) mod tests {
         assert!(refusal.contains("try again"), "{refusal}");
         assert!(!refusal.contains("cannot inspect"), "{refusal}");
         assert!(is_older_writer_refusal(&refusal));
+    }
+
+    /// A stale emulator wrapper script started from an EmuWiz launch sandbox
+    /// (folders named emuwiz, arguments naming emuwiz paths) is not EmuWiz:
+    /// only the program's own identity counts, never directories or later
+    /// arguments.
+    #[test]
+    fn a_wrapper_script_under_an_emuwiz_named_folder_is_not_a_writer() {
+        let _reset = Reset;
+        let cases: &[(&str, &[u8])] = &[
+            (
+                "Mesen",
+                b"/bin/sh\0/tmp/emuwiz-rf773-test-1/bin/Mesen\0--doNotSaveSettings\0/sandbox/emuwiz/launch/x/media/primary\0",
+            ),
+            ("dash", b"/bin/dash\0-e\0/tmp/emuwiz-x/bin/Mesen\0/sandbox/emuwiz/a\0"),
+            ("python3", b"/usr/bin/python3\0/opt/emuwiz/tools/run.py\0"),
+            ("steam", b"/home/me/emuwiz/steam\0--x\0"),
+        ];
+        for (comm, cmdline) in cases {
+            let table = tempfile::tempdir().unwrap();
+            let process = add_hidden(table.path(), 4_900_071, 1, comm, Some(cmdline), PLAIN);
+            assert!(
+                candidate_executable(&process).unwrap().is_none(),
+                "{comm} {cmdline:?}"
+            );
+            gate(table.path()).unwrap();
+            hide_executable_for_this_thread(None);
+        }
+        // An interpreter running an EmuWiz-named script still is EmuWiz.
+        let table = tempfile::tempdir().unwrap();
+        let process = add_hidden(
+            table.path(),
+            4_900_072,
+            1,
+            "sh",
+            Some(b"/bin/sh\0/x/emuwiz-launch.sh\0"),
+            PLAIN,
+        );
+        assert!(candidate_executable(&process).is_err());
     }
 
     /// An EmuWiz-named process whose `exe` is hidden cannot prove a

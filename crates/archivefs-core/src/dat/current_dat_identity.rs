@@ -258,6 +258,21 @@ pub fn recheck_candidate_content(
         }
         return RecheckOutcome::Matches;
     }
+    // A disc sheet alone is not the disc. A candidate for a CUE/GDI that
+    // carries no tracks (built without the audit's disc record) fails closed
+    // instead of passing on the sheet's hash.
+    let is_sheet = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+        });
+    if is_sheet {
+        return RecheckOutcome::Unreadable(
+            "this disc's track files are not known here, so the sheet alone cannot vouch for it"
+                .to_string(),
+        );
+    }
     recheck_file(path, &candidate.audited, candidate, trusted, cancel)
 }
 
@@ -654,6 +669,21 @@ mod candidate_name_tests {
         std::fs::remove_file(fx.dir.path().join("Game.bin")).unwrap();
         assert!(matches!(
             recheck_candidate_content(&fx.path, &candidate, &trusted, None),
+            RecheckOutcome::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn a_disc_sheet_candidate_without_its_tracks_fails_closed() {
+        use crate::safe_read::TrustedRoots;
+        let fx = verified_item_on("Sony - PlayStation", true);
+        let mut candidate = names(&fx, &configured("v1")).remove(0);
+        candidate.disc_tracks.clear();
+        let sheet = fx.dir.path().join("Game.cue");
+        std::fs::write(&sheet, b"FILE \"Game.bin\" BINARY").unwrap();
+        let trusted = TrustedRoots::from_paths([fx.dir.path()]);
+        assert!(matches!(
+            recheck_candidate_content(&sheet, &candidate, &trusted, None),
             RecheckOutcome::Unreadable(_)
         ));
     }

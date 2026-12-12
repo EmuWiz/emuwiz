@@ -75,6 +75,14 @@ pub(crate) fn undo_confirmation_description(
     });
     if internal_copies {
         "Undo moves the verified copies created by this MAME repair into their private recovery staging slots. Original source files stay in place. Changed files or ambiguous recovery evidence are refused."
+    } else if transaction.is_some_and(|tx| {
+        tx.entries.iter().any(|entry| {
+            entry
+                .unknown
+                .contains_key(archivefs_core::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY)
+        })
+    }) {
+        "This will rename the affected files back to their original names, put each game's old folder back where it was and remove the renamed folder this rename created, if it is empty (anything else in it is never touched). Each file is re-verified against its recorded identity immediately before it moves; if anything has changed, nothing is touched."
     } else {
         "This will rename the affected files back to their original paths on disk. Each file is re-verified against its recorded identity immediately before the reverse rename; if anything has changed, nothing is touched."
     }

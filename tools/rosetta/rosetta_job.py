@@ -9,8 +9,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import local_researcher as R
 import rosetta_research as RR
 import rosetta_providers as P
+import rosetta_systems as RS
 
-SUPPORTED = {'megadrive': 'Mega Drive'}
+SUPPORTED = {k: v['name'] for k, v in RS.PROFILES.items()}
 def event(**k): print('EVENT ' + json.dumps(k), flush=True)
 
 def documented_for(fname):
@@ -37,9 +38,10 @@ def add_to_discoveries(r):
     if not findings: return 0
     sha = findings[0]['revision_sha1']; game = R.stem(r['file'])
     model = RR.slug(str(r.get('model') or 'model'))[:30]
-    path = f"{R.ROOT}/discoveries/megadrive/{RR.slug(game)}/{sha[:8]}/rosetta-local-{model}.json"
+    sysid = r.get('system') or 'megadrive'
+    path = f"{R.ROOT}/discoveries/{sysid}/{RR.slug(game)}/{sha[:8]}/rosetta-local-{model}.json"
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    doc = json.load(open(path)) if os.path.exists(path) else {'format': 1, 'system': 'megadrive', 'game': game,
+    doc = json.load(open(path)) if os.path.exists(path) else {'format': 1, 'system': sysid, 'game': game,
                                                               'revision': {'name': game, 'sha1': sha}, 'discoveries': []}
     if doc['revision'].get('sha1') != sha: return 0   # never mix two revisions in one file
     have = {d['id'] for d in doc['discoveries']}; added = 0
@@ -60,9 +62,10 @@ def add_to_discoveries(r):
 def main(jobfile):
     job = json.load(open(jobfile)); mode = job['mode']
     if job['system'] not in SUPPORTED: sys.exit(f"{job['system']}: not supported yet. Only {', '.join(SUPPORTED.values())} has the disassembler and emulator tools.")
-    # a game is a bare file name in the Mega Drive folder, or an absolute path to a plain game file (from Blue's library)
-    ok = lambda g: os.path.isfile(g) and not os.path.islink(g) if os.path.isabs(g) else g.endswith('.md') and os.sep not in g and os.path.isfile(os.path.join(R.GAMES, g))
-    games = [g for g in job['games'] if ok(g) and os.path.getsize(g if os.path.isabs(g) else os.path.join(R.GAMES, g)) <= 8 << 20]
+    # a game is a bare file name in the system's game folder, or an absolute path to a plain game file (from Blue's library)
+    prof = RS.profile(job['system']); gdir = prof['games_dir']
+    ok = lambda g: os.path.isfile(g) and not os.path.islink(g) if os.path.isabs(g) else bool(gdir) and g.endswith(prof['exts']) and os.sep not in g and os.path.isfile(os.path.join(gdir, g))
+    games = [g for g in job['games'] if ok(g) and os.path.getsize(RS.game_path(gdir, g)) <= 8 << 20]
     profs = job.get('profiles', []) if mode != 'documented' else [None]
     if not games or not profs: sys.exit('nothing to do: choose at least one game' + ('' if mode == 'documented' else ' and one provider profile'))
     os.makedirs(RR.DIR, exist_ok=True)
@@ -75,14 +78,14 @@ def main(jobfile):
     event(ev='start', total=total, mode=mode, games=len(games), profiles=[p for p in profs if p])
     try:
         for fname in games:
-            sha = R.hashlib.sha1(open(os.path.join(R.GAMES, fname), 'rb').read()).hexdigest()   # join keeps an absolute path as is
+            sha = R.hashlib.sha1(open(RS.game_path(gdir, fname), 'rb').read()).hexdigest()   # an absolute path works with no games folder set
             for pname in profs:
                 n += 1
                 if RR.os.path.exists(RR.STOP): raise RR.Stop()
                 event(ev='item', i=n, total=total, game=os.path.basename(fname), profile=pname, mode=mode)
                 RR.now(f'[{n}/{total}] {fname} / {pname or "documented"} / {mode}')
                 if mode == 'documented':
-                    entries = RR.published_md().get(os.path.basename(fname), [])
+                    entries = RR.published_md().get(os.path.basename(fname), []) if job['system'] == 'megadrive' else []   # published codes are collected for Mega Drive only
                     for line in documented_for(fname): print('   documented:', line[:200], flush=True)
                     t = time.time()
                     if entries: RR.try_published(fname, entries)
@@ -99,7 +102,7 @@ def main(jobfile):
                         notes = documented_for(fname)
                         if notes: known = ('\n\nSUPPORTING REFERENCE ONLY (previously documented for this exact file, untested here; verify in the code '
                                            'and the emulator, never just repeat):\n' + '\n'.join(notes))
-                    try: r = R.investigate(fname, minutes=job.get('minutes') or prov['minutes_per_game'], max_turns=job.get('max_turns') or prov['max_turns'], known=known)
+                    try: r = R.investigate(fname, minutes=job.get('minutes') or prov['minutes_per_game'], max_turns=job.get('max_turns') or prov['max_turns'], known=known, system=job['system'])
                     except RR.Stop: raise   # the person pressed Stop: that is not an error
                     except Exception as ex: event(ev='error', game=fname, profile=pname, text=f'{type(ex).__name__}: {P.redact(ex, prov)}'[:300]); continue
                 try: r['catalogued'] = add_to_discoveries(r) if mode != 'documented' else 0

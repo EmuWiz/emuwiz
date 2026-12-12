@@ -558,9 +558,9 @@ pub fn state_roots(
                         archive_path: folder.clone(),
                         member_path: None,
                         member_index: None,
-                        method: "EmuWiz's Snes9x save folder for this verified cartridge".into(),
+                        method: "EmuWiz's Snes9x save folder for this confirmed game file".into(),
                     },
-                    diagnostic: "folder named by the verified cartridge SHA-256".into(),
+                    diagnostic: "folder named by the confirmed game file's SHA-256".into(),
                 }];
                 root
             })

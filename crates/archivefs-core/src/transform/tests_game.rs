@@ -1020,6 +1020,10 @@ fn rename(fx: &Fx, from: &Path, name: &str) -> PathBuf {
     let preview = preview_game_rename(&fx.db, from, name, 1, &saves).unwrap();
     apply_game_rename(
         &preview,
+        &crate::dat::rom_organisation::game_rename::approve_preview(
+            &[&preview],
+            crate::dat::rom_organisation::game_rename::ApprovalSurface::RenamePageButton,
+        ),
         &fx.db,
         &fx.db
             .path()
