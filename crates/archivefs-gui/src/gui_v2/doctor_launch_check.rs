@@ -136,7 +136,9 @@ fn verdict_tone(verdict: Verdict) -> StatusTone {
 pub(super) fn doctor_action_label(action: ReadinessAction) -> &'static str {
     match action {
         ReadinessAction::Play | ReadinessAction::TryAnyway => "Open Launch page",
-        ReadinessAction::RecheckReadiness | ReadinessAction::LookUpOnline => "Open Game Details",
+        ReadinessAction::RecheckReadiness
+        | ReadinessAction::LookUpOnline
+        | ReadinessAction::PlayFromZip => "Open Game Details",
         other => action_label(other),
     }
 }
@@ -207,7 +209,9 @@ fn search_box(ui: &mut egui::Ui, query: &mut String) {
 /// and confirmations still decide; in-place checks open Game Details.
 pub(super) fn route(action: ReadinessAction, game_id: i64) -> Option<super::routes::Route> {
     match action {
-        ReadinessAction::RecheckReadiness | ReadinessAction::LookUpOnline => {
+        ReadinessAction::RecheckReadiness
+        | ReadinessAction::LookUpOnline
+        | ReadinessAction::PlayFromZip => {
             Some(super::routes::Route::Game(game_id))
         }
         other => super::native_workflows::route_for_action(other, game_id),
