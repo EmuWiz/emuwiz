@@ -1889,6 +1889,11 @@ impl App {
             // Files may have moved, also when it stopped part way.
             self.forget_zip_loose_results();
         }
+        if kind == CanonicalOrganisationJobKind::Rollback {
+            // A bulk rename's Undo changes several journals, also when it
+            // stops part way: read them all again.
+            self.send(0, Command::LoadRepairHistory);
+        }
         if kind == CanonicalOrganisationJobKind::Apply {
             // The library rows were re-pointed at the new file names: read
             // them again, so the Library and Game Details show the new names
@@ -3271,6 +3276,7 @@ impl eframe::App for App {
         // no longer showing; reload so Game Details reads it.
         self.game_dat_check.poll();
         self.poll_session_checks(ui.ctx());
+        self.poll_rename_rule(ui.ctx());
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();

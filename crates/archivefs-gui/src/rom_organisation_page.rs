@@ -1469,6 +1469,18 @@ impl RomOrganisationPageState {
                 Some("There is no applied organisation to undo. Nothing was changed.".into());
             return;
         };
+        // A step of a bulk rename: one Undo puts every step back.
+        if archivefs_core::dat::rom_organisation::game_rename::rename_group_of(&transaction)
+            .is_some()
+            && matches!(
+                transaction.state,
+                archivefs_core::dat::rename_apply::model::TransactionState::Applied
+                    | archivefs_core::dat::rename_apply::model::TransactionState::RollbackFailed
+            )
+        {
+            self.rollback_bulk_rename(transaction);
+            return;
+        }
         let before = transaction.clone();
         let journal = self.applied_journal.clone();
         // With no folder configured (a fresh profile, or Undo opened from
@@ -1597,6 +1609,79 @@ impl RomOrganisationPageState {
                 // A refusal that left the journal exactly as it was started
                 // nothing, so it must not read as a half-finished Undo.
                 self.error_after_changes = !refused_untouched;
+            }
+        }
+    }
+}
+
+impl RomOrganisationPageState {
+    /// Undo of a whole bulk rename, last step first, from the sealed journals.
+    fn rollback_bulk_rename(
+        &mut self,
+        transaction: archivefs_core::dat::rename_apply::RenameTransaction,
+    ) {
+        use archivefs_core::dat::rename_apply::journal::list_journals;
+        use archivefs_core::dat::rom_organisation::game_rename::{
+            rename_group_of, undo_rename_group,
+        };
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        let journal = self.applied_journal.clone();
+        let group = rename_group_of(&transaction).map(|group| group.id);
+        let steps = || {
+            let mut steps = list_journals(&journal).0;
+            steps.retain(|other| rename_group_of(other).map(|g| g.id) == group);
+            steps
+        };
+        let before = steps();
+        let result = undo_rename_group(
+            &journal,
+            &transaction.transaction_id,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let after = steps();
+        let mut back = std::collections::BTreeMap::new();
+        for was in &before {
+            if let Some(now) = after
+                .iter()
+                .find(|now| now.transaction_id == was.transaction_id)
+            {
+                back.extend(follow::undone_moves(was, now));
+            }
+        }
+        // RetroArch playlists follow what this Undo put back. Never part of
+        // the Undo: a playlist failure is only reported.
+        let home = (!cfg!(test)).then(follow::home_folder).flatten();
+        let ids: Vec<&str> = before.iter().map(|s| s.transaction_id.as_str()).collect();
+        let playlists = follow::follow_in_home(
+            home.as_deref(),
+            &journal,
+            &ids,
+            follow::FollowKind::Undo,
+            &back,
+        )
+        .map(|line| format!(" {line}"))
+        .unwrap_or_default();
+        self.scan_sources();
+        match result {
+            Ok(message) => {
+                self.result_complete = true;
+                self.result_message = Some(format!("{}{playlists}", message.trim_end()));
+                self.last_rollback = after
+                    .into_iter()
+                    .find(|now| now.transaction_id == transaction.transaction_id);
+                self.plan = None;
+                self.approved.clear();
+                self.persist_approved_set();
+            }
+            Err(why) => {
+                // Keep Undo on a step that is still renamed, so it can retry.
+                self.applied = after
+                    .into_iter()
+                    .filter(|step| !step.is_fully_rolled_back())
+                    .max_by_key(|step| rename_group_of(step).map(|g| g.step))
+                    .or(Some(transaction));
+                self.error = Some(format!("{why}{playlists}"));
+                self.error_after_changes = true;
             }
         }
     }
@@ -3715,6 +3800,14 @@ pub(crate) fn undo_confirmation_heading(
     if files_back > 0 || parts.is_empty() {
         parts.push(format!(
             "It puts {files_back} file(s) back under their earlier names."
+        ));
+    }
+    if let Some(group) =
+        archivefs_core::dat::rom_organisation::game_rename::rename_group_of(transaction)
+    {
+        parts.push(format!(
+            "This is a bulk rename of {} games applied in {} steps; Undo puts every step back.",
+            group.games, group.of
         ));
     }
     format!(

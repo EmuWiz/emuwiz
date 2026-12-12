@@ -1238,6 +1238,8 @@ pub fn undo_rename_group(
     };
     let mut steps: Vec<(usize, String, bool)> = journals
         .iter()
+        // A step that failed and left nothing renamed has nothing to undo.
+        .filter(|journal| !failed_without_changes(journal))
         .filter_map(|journal| {
             let other = rename_group_of(journal)?;
             (other.id == group.id).then(|| {
@@ -1278,6 +1280,20 @@ pub fn undo_rename_group(
             ""
         }
     ))
+}
+
+fn failed_without_changes(journal: &RenameTransaction) -> bool {
+    use crate::dat::rename_apply::model::{EntryState, TransactionState};
+    journal.state == TransactionState::ApplyFailed
+        && !journal.entries.iter().any(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied
+                    | EntryState::Applying
+                    | EntryState::RollingBack
+                    | EntryState::RollbackFailed
+            )
+        })
 }
 
 /// Rewrites each sheet of every disc set (atomically, only while it is still
