@@ -226,6 +226,13 @@ const ARCADE_SET_INCOMPLETE: Wording = Wording {
     fix: Some(ReadinessAction::CheckGamesFolder),
 };
 
+const ARCADE_NEEDS_OTHER_FILES: Wording = Wording {
+    cause: Cause::ArcadeSetIncomplete,
+    title: "This arcade set is incomplete",
+    why: "MAME needs the BIOS, device or parent sets this game depends on. If you keep them in another folder, add that folder. Your files are unchanged.",
+    fix: Some(ReadinessAction::AddArcadeFolder),
+};
+
 const XEMU_NEEDS_DISC_IMAGE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "xemu can only start an Xbox disc image (.iso)",
@@ -302,7 +309,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,
-        MameDependencyBlocked if adapter == Some("mame") => ARCADE_SET_INCOMPLETE,
+        MameDependencyBlocked if adapter == Some("mame") => ARCADE_NEEDS_OTHER_FILES,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
         RequiredFirmwareMissing if adapter == Some("xemu") => XEMU_SYSTEM_FILES,

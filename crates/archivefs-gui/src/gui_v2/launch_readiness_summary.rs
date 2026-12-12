@@ -66,6 +66,7 @@ pub(crate) enum ReadinessAction {
     /// An arcade game needs its MAME catalogue set up (choose, check, assign
     /// Arcade, verify): opens the Identify Games flow for Arcade.
     SetUpArcadeVerification,
+    AddArcadeFolder,
     OpenActivity,
     /// A cheat launch was refused: start the same game with no cheats.
     PlayWithoutCheats,
@@ -1410,6 +1411,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::RecheckReadiness => "Check again",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
         ReadinessAction::SetUpArcadeVerification => "Set up arcade verification",
+        ReadinessAction::AddArcadeFolder => "Add a ROM or BIOS folder",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
