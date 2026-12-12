@@ -882,7 +882,11 @@ impl NativeWorkflows {
                 .finished(self.launch_game_at_start.take(), failure);
             activity.finish(
                 job,
-                if error.is_some() {
+                if matches!(self.launch_kind, Some(LaunchKind::Standalone))
+                    && let Some(words) = self.app.launch_standalone.failure_message()
+                {
+                    words.into()
+                } else if error.is_some() {
                     "The game could not be launched safely.".into()
                 } else {
                     "The emulator launch process finished.".into()
@@ -5453,6 +5457,7 @@ impl NativeWorkflows {
             Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_message(),
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_message(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_message(),
+            Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_message(),
             _ => None,
         };
         launch_readiness_summary::LaunchFailure::new(message, technical)

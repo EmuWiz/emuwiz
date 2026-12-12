@@ -231,6 +231,78 @@ pub struct ProcessExitReport {
     pub stderr: Vec<u8>,
 }
 
+/// Says why an emulator that closed almost at once did not get going, from how
+/// long it ran, how it ended and the last thing it printed. `None` for an
+/// ordinary close: after `ran` of 15 seconds with success, or of a minute with
+/// anything (some emulators end a normal session with a failing status).
+pub fn early_exit_explanation(
+    emulator: &str,
+    ran: std::time::Duration,
+    report: &ProcessExitReport,
+) -> Option<String> {
+    let failed = !matches!(&report.status, Ok(status) if status.success());
+    if ran.as_secs() >= 60 || (!failed && ran.as_secs() >= 15) {
+        return None;
+    }
+    let ending = match &report.status {
+        Ok(status) => status.to_string(),
+        Err(error) => format!("its end could not be read: {error}"),
+    };
+    let printed = String::from_utf8_lossy(&report.stderr);
+    let mut last: Vec<&str> = printed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(4)
+        .collect();
+    last.reverse();
+    let said: String = last.join(" | ").chars().take(600).collect();
+    let said = if said.is_empty() {
+        "It printed nothing.".to_string()
+    } else {
+        format!("It last said: {said}")
+    };
+    Some(format!(
+        "{emulator} closed {} second(s) after it started ({ending}). {said}",
+        ran.as_secs()
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod early_exit_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+
+    fn report(raw: i32, output: &str) -> ProcessExitReport {
+        ProcessExitReport {
+            status: Ok(ExitStatus::from_raw(raw)),
+            stderr: output.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_quick_close_is_explained_and_an_ordinary_one_is_not() {
+        let said = early_exit_explanation(
+            "xemu",
+            Duration::from_secs(2),
+            &report(256, "starting\n\ncould not open disc\n"),
+        )
+        .unwrap();
+        assert!(said.contains("xemu closed 2 second(s)"), "{said}");
+        assert!(said.ends_with("starting | could not open disc"), "{said}");
+        let quiet = early_exit_explanation("xemu", Duration::from_secs(1), &report(0, ""));
+        assert!(quiet.unwrap().ends_with("It printed nothing."));
+        for (seconds, raw) in [(20, 0), (90, 256), (3600, 9)] {
+            assert_eq!(
+                early_exit_explanation("xemu", Duration::from_secs(seconds), &report(raw, "x")),
+                None
+            );
+        }
+    }
+}
+
 /// A spawned, still-owned process. Never automatically killed, timed out, or
 /// relaunched by this module - the caller owns it for as long as the user
 /// wants it running. [`Self::poll`] is the narrow, non-blocking way to

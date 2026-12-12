@@ -588,6 +588,9 @@ pub use crate::launch::process_spawn::ProcessExitReport as XemuLaunchExitReport;
 pub struct LaunchedXemuProcess {
     pub pid: u32,
     pub command_facts: XemuLaunchCommandFacts,
+    started: std::time::Instant,
+    /// How long it ran, once it has ended.
+    ran: Option<std::time::Duration>,
     watched: WatchedProcess,
     /// A disc taken out of a ZIP, kept for as long as the emulator runs.
     staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
@@ -612,8 +615,18 @@ impl LaunchedXemuProcess {
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
         if self.watched.poll().is_some() {
             self.staged = None;
+            self.ran.get_or_insert_with(|| self.started.elapsed());
         }
         self.watched.poll()
+    }
+
+    /// Why it closed almost at once, once it has.
+    pub fn stopped_early(&self) -> Option<String> {
+        crate::launch::process_spawn::early_exit_explanation(
+            "xemu",
+            self.ran?,
+            self.watched.exit_report()?,
+        )
     }
 
     pub fn is_running(&self) -> bool {
@@ -634,12 +647,17 @@ pub fn spawn_xemu(command: XemuCommand) -> Result<LaunchedXemuProcess, XemuLaunc
         arguments: command.arguments,
         working_directory: command.working_directory,
     };
-    let watched =
-        process_spawn::spawn_watched_process(&prepared).map_err(XemuLaunchSpawnError::Spawn)?;
+    let watched = process_spawn::spawn_watched_process_captured(
+        &prepared,
+        process_spawn::OutputCapture::Diagnostic,
+    )
+    .map_err(XemuLaunchSpawnError::Spawn)?;
     Ok(LaunchedXemuProcess {
         pid: watched.pid,
         command_facts: facts,
         watched,
+        started: std::time::Instant::now(),
+        ran: None,
         staged: None,
     })
 }
