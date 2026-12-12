@@ -463,7 +463,7 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 LaunchBlockerKind::MameSetIncomplete | LaunchBlockerKind::MameDependencyBlocked
             )
         })
-        .map(|blocker| blocker.detail.clone());
+        .map(|blocker| mame_shortfall(&blocker.detail));
     // The one missing thing the plan names exactly: the RetroArch core.
     let missing_core = match &candidate.target {
         LaunchTarget::RetroArchCore { core_stem, .. }
@@ -500,6 +500,31 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             }
         })
         .collect()
+}
+
+/// The card has three short lines: the files MAME cannot find come first, and
+/// the whole explanation stays under the technical details.
+pub(super) fn mame_shortfall(detail: &str) -> String {
+    let listed = |start: &str, end: char| {
+        detail
+            .split_once(start)
+            .and_then(|(_, rest)| rest.split_once(end).map(|(l, _)| l).or(Some(rest)))
+    };
+    let files: Vec<&str> = [
+        listed("missing files: ", ';'),
+        listed("could not find (missing: ", ')'),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if files.is_empty() {
+        return detail.to_string();
+    }
+    let mut said = format!("Your MAME cannot find: {}.", files.join(", "));
+    if detail.contains("identifies this set as complete") {
+        said.push_str(" Your DAT names the game correctly.");
+    }
+    said
 }
 
 /// How a launch check words a refusal: "Atari800 was not started: …",

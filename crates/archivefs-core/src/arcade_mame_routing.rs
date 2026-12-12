@@ -1668,6 +1668,22 @@ pub fn probe_arcade_set(
     probe_arcade_set_traced(executable, set, set_dir, extra_rompaths, timeout, cancel).0
 }
 
+/// The set `name` takes its shared ROMs from (`romof`), by MAME's own data.
+/// Used to follow a clone's parent to the BIOS set behind it.
+pub fn machine_rom_of(
+    executable: &Path,
+    name: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    if !is_probe_safe_set_name(name) {
+        return None;
+    }
+    let args = ["-noreadconfig", "-nowriteconfig", "-listxml", name].map(OsString::from);
+    let output = run_bounded(executable, &args, timeout, cancel).ok()?;
+    parse_machine_facts(&output.text, name).ok()??.rom_of
+}
+
 /// [`probe_arcade_set`] plus what each MAME run did. The probe it returns is
 /// exactly the one `probe_arcade_set` returns.
 fn probe_arcade_set_traced(

@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use archivefs_core::arcade_mame_routing::{
-    ArcadeBlockReason, ArcadeMameVerdict, ArcadeReadiness, is_probe_safe_set_name,
+    ArcadeBlockReason, ArcadeMameVerdict, ArcadeReadiness, is_probe_safe_set_name, machine_rom_of,
     probe_arcade_set, read_extra_rompath_file, validate_extra_rompath,
 };
 use archivefs_core::dat::dependency::{DependencyState, SetDependencyReport};
@@ -69,14 +69,19 @@ pub(crate) enum Lookup {
 
 type Id = (PathBuf, PathBuf, Vec<PathBuf>);
 
+mod saved;
+
 /// Size, modification and status-change time: a replacement that keeps the
 /// old modification time is still seen.
 type Stamp = Option<(u64, i64, i64, i64, i64)>;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Fingerprint {
     /// The MAME program, so an upgrade discards what the old one said.
     emulator: Vec<Stamp>,
+    /// The deployed commit of a Flatpak MAME, which changes on every update
+    /// while its launcher stays the same.
+    flatpak: Vec<PathBuf>,
     set: Stamp,
     newest_entry: Stamp,
     parent: Stamp,
@@ -201,19 +206,67 @@ fn stamp(path: &Path) -> Stamp {
     ))
 }
 
-/// The configured program and, when it is a small launcher script, the files
-/// it names by absolute path (`exec /usr/games/mame "$@"`). A launcher that
-/// reaches MAME some other way (Flatpak, a `PATH` lookup) is not followed.
-fn emulator_stamps(executable: &Path) -> Vec<Stamp> {
-    let mut stamps = vec![stamp(executable)];
-    let script = std::fs::metadata(executable)
+/// The text of a small launcher script, or nothing for any other program.
+fn launcher_script(executable: &Path) -> Option<String> {
+    std::fs::metadata(executable)
         .is_ok_and(|m| m.is_file() && m.len() <= 4096)
         .then(|| std::fs::read_to_string(executable).ok())
         .flatten()
-        .filter(|text| text.starts_with("#!"));
+        .filter(|text| text.starts_with("#!"))
+}
+
+/// Where a launcher running `flatpak run <app>` currently points, in the
+/// system and the user installation.
+fn flatpak_deployments(executable: &Path, installations: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(script) = launcher_script(executable) else {
+        return Vec::new();
+    };
+    let words: Vec<&str> = script
+        .split_whitespace()
+        .map(|word| word.trim_matches(['"', '\'']))
+        .collect();
+    if !words
+        .iter()
+        .any(|w| Path::new(w).file_name().is_some_and(|n| n == "flatpak"))
+    {
+        return Vec::new();
+    }
+    let apps = words
+        .iter()
+        .filter(|w| !w.starts_with('-') && !w.contains(['/', '=']) && w.matches('.').count() >= 2);
+    apps.flat_map(|app| {
+        installations.iter().filter_map(move |root| {
+            std::fs::canonicalize(root.join("app").join(app).join("current/active")).ok()
+        })
+    })
+    .collect()
+}
+
+fn flatpak_installations() -> Vec<PathBuf> {
+    let user = std::env::var_os("FLATPAK_USER_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/flatpak"))
+        });
+    std::iter::once(PathBuf::from("/var/lib/flatpak"))
+        .chain(user)
+        .collect()
+}
+
+/// The configured program and, when it is a small launcher script, the programs it names by absolute path (`exec /usr/games/mame "$@"`). A launcher that
+/// finds MAME through a `PATH` lookup is not followed.
+fn emulator_stamps(executable: &Path) -> Vec<Stamp> {
+    let mut stamps = vec![stamp(executable)];
+    let script = launcher_script(executable);
     for word in script.iter().flat_map(|text| text.split_whitespace()) {
         let path = Path::new(word.trim_matches(['"', '\'']));
-        if path.is_absolute() && path.is_file() {
+        // Programs only: a launcher's log or settings file changing is not a
+        // new MAME.
+        use std::os::unix::fs::PermissionsExt;
+        if path.is_absolute()
+            && std::fs::metadata(path)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        {
             stamps.push(stamp(path));
         }
     }
@@ -235,6 +288,7 @@ fn fingerprint(
     let parent = set_path.parent();
     Fingerprint {
         emulator: emulator_stamps(executable),
+        flatpak: flatpak_deployments(executable, &flatpak_installations()),
         set: stamp(set_path),
         newest_entry: newest_entry.map(Some).unwrap_or_default(),
         parent: parent.and_then(stamp),
@@ -371,6 +425,7 @@ fn lookup_inner(
             set,
             executable: executable.to_path_buf(),
             diagnostics: diagnostics.to_vec(),
+            saved: saved::file(),
         };
         match blocking {
             None => {
@@ -409,6 +464,65 @@ struct Job {
     set: String,
     executable: PathBuf,
     diagnostics: Vec<String>,
+    saved: Option<PathBuf>,
+}
+
+fn answer(job: &Job, verdict: ArcadeMameVerdict) -> ArcadeSetProbe {
+    let (_, set_dir, extras) = &job.id;
+    let blocked = verdict.readiness == ArcadeReadiness::Blocked;
+    ArcadeSetProbe {
+        resolution: SetResolution {
+            identity: SetIdentity {
+                source_id: "mame-installed".to_string(),
+                game_name: job.set.clone(),
+            },
+            archive_path: set_dir.clone(),
+            state: if blocked {
+                SetState::Incomplete
+            } else {
+                SetState::Complete
+            },
+            members_required: Vec::new(),
+            members_verified: Vec::new(),
+            members_bad: Vec::new(),
+            members_optional: Vec::new(),
+            members_borrowed: Vec::new(),
+            disks_required: Vec::new(),
+            disks_identity_matched: Vec::new(),
+            disks_parent_required: Vec::new(),
+            dependencies: SetDependencyReport {
+                state: DependencyState::NotApplicable,
+                requirements: Vec::new(),
+            },
+        },
+        set: job.set.clone(),
+        verdict,
+        extra_rompaths: extras.clone(),
+        extra_diagnostics: job.diagnostics.clone(),
+        bios_evidence: None,
+    }
+}
+
+/// An answer kept from an earlier run, if nothing it rested on has changed.
+fn remembered(job: &Job) -> Option<(Fingerprint, Vec<String>, Arc<ArcadeSetProbe>)> {
+    let (executable, set_dir, extras) = &job.id;
+    let saved = saved::find(job.saved.as_deref()?, executable, set_dir, extras)?;
+    let now = fingerprint(executable, set_dir, extras, &saved.dep_names);
+    if saved.build != saved::build() || saved.fingerprint != now {
+        return None;
+    }
+    let verdict = ArcadeMameVerdict {
+        readiness: if saved.warnings.is_empty() {
+            ArcadeReadiness::Ready
+        } else {
+            ArcadeReadiness::ReadyWithWarning
+        },
+        block_reason: None,
+        blockers: Vec::new(),
+        warnings: saved.warnings,
+        notes: saved.notes,
+    };
+    Some((now, saved.dep_names, Arc::new(answer(job, verdict))))
 }
 
 fn acquire_slot(cancel: &AtomicBool) -> bool {
@@ -442,6 +556,23 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         }
         manager().changed.notify_all();
     };
+    if let Some((fingerprint, dep_names, probe)) = remembered(job) {
+        if let Ok(mut state) = manager().state.lock() {
+            state.inflight.remove(&job.id);
+            state.failed.remove(&job.id);
+            state.done.insert(
+                job.id.clone(),
+                Entry {
+                    fingerprint,
+                    dep_names,
+                    validated: Instant::now(),
+                    probe: probe.clone(),
+                },
+            );
+        }
+        manager().changed.notify_all();
+        return Some(probe);
+    }
     if !acquire_slot(cancel) {
         finish(true);
         return None;
@@ -482,44 +613,41 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         if let Some(facts) = &probe.facts {
             names.extend(facts.rom_of.clone());
             names.extend(facts.device_refs.iter().cloned());
+            // A clone's BIOS set is named by its parent, not by the clone.
+            if let Some(parent) = &facts.clone_of {
+                names.extend(machine_rom_of(
+                    &job.executable,
+                    parent,
+                    PROBE_TIMEOUT,
+                    cancel,
+                ));
+            }
         }
+        // The set's own other forms: a folder beside a ZIP, or the reverse.
+        names.push(job.set.clone());
         names.sort();
         names.dedup();
         names
     };
     let mut fp = before;
     fp.deps = fingerprint(&job.executable, set_dir, extras, &dep_names).deps;
-    let result = Arc::new(ArcadeSetProbe {
-        resolution: SetResolution {
-            identity: SetIdentity {
-                source_id: "mame-installed".to_string(),
-                game_name: job.set.clone(),
-            },
-            archive_path: set_dir.clone(),
-            state: if blocked {
-                SetState::Incomplete
-            } else {
-                SetState::Complete
-            },
-            members_required: Vec::new(),
-            members_verified: Vec::new(),
-            members_bad: Vec::new(),
-            members_optional: Vec::new(),
-            members_borrowed: Vec::new(),
-            disks_required: Vec::new(),
-            disks_identity_matched: Vec::new(),
-            disks_parent_required: Vec::new(),
-            dependencies: SetDependencyReport {
-                state: DependencyState::NotApplicable,
-                requirements: Vec::new(),
-            },
-        },
-        set: job.set.clone(),
-        verdict: probe.verdict,
-        extra_rompaths: extras.clone(),
-        extra_diagnostics: job.diagnostics.clone(),
-        bios_evidence: probe.bios_evidence,
-    });
+    let mut built = answer(job, probe.verdict);
+    built.bios_evidence = probe.bios_evidence;
+    let result = Arc::new(built);
+    if let Some(file) = &job.saved {
+        let (executable, set_dir, extras) = &job.id;
+        let keep = (!blocked && !failed && result.bios_evidence.is_none()).then(|| saved::Saved {
+            executable: executable.clone(),
+            set_path: set_dir.clone(),
+            extras: extras.clone(),
+            build: saved::build(),
+            fingerprint: fp.clone(),
+            dep_names: dep_names.clone(),
+            warnings: result.verdict.warnings.clone(),
+            notes: result.verdict.notes.clone(),
+        });
+        saved::put(file, (executable, set_dir, extras), keep);
+    }
     if let Ok(mut state) = manager().state.lock() {
         state.inflight.remove(&job.id);
         if failed {
@@ -556,6 +684,9 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
 /// executable or extra paths: the explicit "Recheck readiness" path.
 pub(crate) fn invalidate_path(set_dir: &Path) {
     if let Ok(mut state) = manager().state.lock() {
+        if let Some(file) = saved::file() {
+            saved::forget(&file, set_dir);
+        }
         state.done.retain(|id, _| id.1 != set_dir);
         state.failed.retain(|id, _| id.1 != set_dir);
     }

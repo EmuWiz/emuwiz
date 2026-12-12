@@ -1,6 +1,8 @@
 //! Behavioural coverage for the "why can't I play this?" journey.
 
-use super::diagnosis::{Attempt, AttemptTracker, Cause, StartFailure, classify_start_failure};
+use super::diagnosis::{
+    Attempt, AttemptTracker, Cause, StartFailure, classify_start_failure, mame_shortfall,
+};
 use super::*;
 use archivefs_core::launch::{LaunchBlocker, LaunchContentRef, LaunchPlanSummary};
 use std::path::PathBuf;
@@ -1009,4 +1011,20 @@ fn an_arcade_retroarch_option_also_names_the_catalogue_not_a_missing_file() {
         findings[0].fix,
         Some(ReadinessAction::SetUpArcadeVerification)
     );
+}
+
+#[test]
+fn a_missing_arcade_file_is_said_first_and_briefly() {
+    let said = mame_shortfall(
+        "galaga: needs BIOS/device set namco51, namco54 which MAME could not find (missing: namco51/51xx.bin, namco54/54xx.bin). Your DAT catalogue identifies this set as complete, but the installed MAME cannot start it as it is",
+    );
+    assert_eq!(
+        said,
+        "Your MAME cannot find: namco51/51xx.bin, namco54/54xx.bin. Your DAT names the game correctly."
+    );
+    assert_eq!(
+        mame_shortfall("gam: missing files: a.bin, b.bin; wrong dump version: c"),
+        "Your MAME cannot find: a.bin, b.bin."
+    );
+    assert_eq!(mame_shortfall("another reason"), "another reason");
 }

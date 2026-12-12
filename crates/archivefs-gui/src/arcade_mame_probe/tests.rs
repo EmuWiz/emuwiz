@@ -551,3 +551,80 @@ fn a_new_mame_or_a_removed_bios_set_discards_a_successful_answer() {
     std::fs::write(&bios, b"other bios").unwrap();
     assert!(before != fingerprint(&launcher, &zip, &[], &["thebios".into()]));
 }
+
+/// What a restart does to the in-memory answers.
+fn forget_session(set_path: &Path) {
+    let mut state = manager().state.lock().unwrap();
+    state.done.retain(|id, _| id.1 != set_path);
+    state.failed.retain(|id, _| id.1 != set_path);
+}
+
+#[test]
+fn a_successful_answer_survives_a_restart_until_something_it_rested_on_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    saved::TEST_FILE.with(|f| *f.borrow_mut() = Some(root.path().join("saved.json")));
+    let calls = root.path().join("calls");
+    let exe = root.path().join("counting");
+    let program = fake(root.path(), "real", "", "", GOOD);
+    write_script(
+        &exe,
+        &format!(
+            "#!/bin/sh\necho x >> {}\nexec \"{}\" \"$@\"\n",
+            calls.display(),
+            program.display()
+        ),
+    );
+    let runs = || std::fs::read_to_string(&calls).map_or(0, |t| t.lines().count());
+    let restart = || {
+        forget_session(&zip);
+        settle(&exe, &zip, &[])
+    };
+    let first = settle(&exe, &zip, &[]);
+    assert_eq!(first.verdict.readiness, ArcadeReadiness::Ready);
+    let once = runs();
+    assert!(once > 0);
+
+    assert_eq!(restart().verdict.readiness, ArcadeReadiness::Ready);
+    assert_eq!(runs(), once, "MAME ran again for an unchanged set");
+
+    std::fs::write(&zip, b"replaced").unwrap();
+    restart();
+    let after_change = runs();
+    assert!(after_change > once, "a replaced set was not checked again");
+
+    fake(root.path(), "real", "", "", GOOD);
+    restart();
+    assert!(runs() > after_change, "a new MAME was not noticed");
+
+    let before_recheck = runs();
+    invalidate_path(&zip);
+    settle(&exe, &zip, &[]);
+    assert!(runs() > before_recheck, "recheck used the saved answer");
+    saved::TEST_FILE.with(|f| *f.borrow_mut() = None);
+}
+
+#[test]
+fn a_flatpak_launcher_is_followed_to_the_deployed_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let branch = root.path().join("app/org.mamedev.MAME/current");
+    for commit in ["aaa", "bbb"] {
+        std::fs::create_dir_all(branch.join(commit)).unwrap();
+    }
+    let active = branch.join("active");
+    std::os::unix::fs::symlink("aaa", &active).unwrap();
+    // As `flatpak` exports it.
+    let launcher = root.path().join("org.mamedev.MAME");
+    write_script(
+        &launcher,
+        "#!/bin/sh\nexec /usr/bin/flatpak run --branch=stable --command=mame org.mamedev.MAME \"$@\"\n",
+    );
+    let roots = [root.path().to_path_buf()];
+    let first = flatpak_deployments(&launcher, &roots);
+    assert_eq!(first.len(), 1);
+    std::fs::remove_file(&active).unwrap();
+    std::os::unix::fs::symlink("bbb", &active).unwrap();
+    assert_ne!(flatpak_deployments(&launcher, &roots), first);
+    let native = fake(root.path(), "mame", "", "", GOOD);
+    assert!(flatpak_deployments(&native, &roots).is_empty());
+}

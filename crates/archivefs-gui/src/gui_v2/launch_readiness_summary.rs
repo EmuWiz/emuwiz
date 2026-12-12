@@ -1624,6 +1624,14 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
                 .why()
                 .replacen(" was not started", " could not be started", 1)
         }
+        // MAME's list of missing files is the whole message: a title and a
+        // general explanation around it would push it off the card.
+        (_, Some(finding))
+            if finding.cause == diagnosis::Cause::ArcadeSetIncomplete
+                && finding.missing.is_some() =>
+        {
+            finding.missing.clone().unwrap_or_default()
+        }
         (_, Some(finding)) => match &finding.missing {
             Some(missing) => format!("{}. {missing}. {}", finding.title, finding.why),
             None => format!("{}. {}", finding.title, finding.why),
