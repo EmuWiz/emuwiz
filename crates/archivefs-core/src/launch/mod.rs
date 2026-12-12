@@ -675,10 +675,10 @@ pub use xemu_command::{
     build_xemu_command_plan,
 };
 pub use xemu_execution::{
-    LaunchedXemuProcess, XemuLaunchCommandFacts, XemuLaunchExecutionError, XemuLaunchExitReport,
-    XemuLaunchPreflightError, XemuLaunchPreflightErrorKind, XemuLaunchRequest,
-    XemuLaunchSpawnError, launch_xemu_from_zip, preflight_and_launch_xemu, preflight_xemu_launch,
-    spawn_xemu, xemu_for_disc,
+    LaunchedXemuProcess, XemuChoice, XemuLaunchCommandFacts, XemuLaunchExecutionError,
+    XemuLaunchExitReport, XemuLaunchPreflightError, XemuLaunchPreflightErrorKind,
+    XemuLaunchRequest, XemuLaunchSpawnError, launch_xemu_from_zip, preflight_and_launch_xemu,
+    preflight_xemu_launch, spawn_xemu, xemu_choice, xemu_for_disc,
 };
 pub use xenia_command::{
     XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, XeniaCommandPlan, XeniaCommandSelection,

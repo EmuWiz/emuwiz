@@ -769,6 +769,43 @@ mod disc_choice_tests {
     }
 }
 
+/// The xemu that Play would start and the virtual hard drive named in its
+/// settings, which is where its Xbox saves are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XemuChoice {
+    pub profile_id: String,
+    pub program: PathBuf,
+    pub drive: Option<PathBuf>,
+}
+
+/// [`xemu_for_disc`], with the drive. Reads settings files; changes nothing.
+pub fn xemu_choice(
+    roots: &XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+) -> Result<XemuChoice, String> {
+    let (profile_id, program) = xemu_for_disc(roots, remembered)?;
+    let drive = discover_xemu_profiles(roots)
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == profile_id)
+        .and_then(|profile| {
+            crate::patch_manager::inspect_xemu_game(
+                profile,
+                &crate::patch_manager::XemuGameRequest::default(),
+            )
+            .config
+            .system_files
+            .into_iter()
+            .find(|file| file.kind == crate::patch_manager::XemuSystemFileKind::HddImage)
+            .and_then(|file| file.configured_path)
+        });
+    Ok(XemuChoice {
+        profile_id,
+        program,
+        drive,
+    })
+}
+
 /// Starts xemu on a disc image staged from a ZIP (see
 /// [`crate::disc_zip_stage`]). The staged file goes through the same checks as
 /// any `.iso`; its identity is read from it here, because a ZIP's cannot be.

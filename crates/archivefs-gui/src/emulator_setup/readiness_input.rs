@@ -106,7 +106,7 @@ pub(crate) fn disc_zip_roots(
 
 /// Where Play looks for xemu. A program chosen in Emulator Setup is the only
 /// executable considered, so a PATH or managed copy cannot make it ambiguous.
-fn xemu_launch_roots(
+pub(crate) fn xemu_launch_roots(
     chosen: Option<&std::path::Path>,
     managed: Vec<std::path::PathBuf>,
 ) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
@@ -1629,6 +1629,16 @@ impl ReadinessSources<'_> {
         // saved no xemu choice, and only when its launch binding is proven;
         // nothing is written to any configuration.
         let mut xemu_default_profile: Option<String> = None;
+        if let Some(chosen) = self
+            .readiness
+            .emulator_setup_overrides
+            .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu)
+            && let Some(roots) = xemu_launch_roots(Some(chosen), Vec::new())
+            && let Ok((profile_id, program)) = archivefs_core::launch::xemu_for_disc(&roots, None)
+            && program == chosen
+        {
+            xemu_default_profile = Some(profile_id);
+        }
         if self
             .readiness
             .emulator_setup_overrides

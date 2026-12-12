@@ -6258,6 +6258,9 @@ fn lifecycle_setup_panel(
             if projection.installations.is_empty() {
                 ui.label("Not installed");
             }
+            if projection.emulator_id.eq_ignore_ascii_case("xemu") {
+                app.emulator_readiness.show_xemu_drive(ui);
+            }
             for installation in &projection.installations {
                 ui.push_id(
                     ("installation", format!("{:?}", installation.exact_binding)),
@@ -6309,8 +6312,7 @@ fn lifecycle_setup_panel(
                             .clicked()
                     {
                         app.emulator_readiness
-                            .emulator_setup_overrides
-                            .set_executable(emulator, Some(path.to_path_buf()));
+                            .choose_program(emulator, Some(path.to_path_buf()));
                         ui.label("Selection saved through the existing emulator setup backend. Refresh to inspect it again.");
                     }
                     // RetroArch keeps its own installation choice (the sidecar
