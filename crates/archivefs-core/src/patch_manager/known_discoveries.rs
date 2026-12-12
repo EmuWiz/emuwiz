@@ -749,10 +749,21 @@ fn copy_evidence(source: &Path, folder: &Path, list: &KnownDiscoveries) -> usize
     else {
         return 0;
     };
-    // Makes `path` a real folder, refusing anything else already there.
+    // Makes `path` a real folder and holds it open. Writes go through the
+    // handle, so swapping the folder for a link afterwards cannot redirect them.
     let real_folder = |path: &Path| {
         let _ = std::fs::create_dir(path);
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        );
+        options.open(path).ok()
+    };
+    let held = |dir: &std::fs::File| {
+        use std::os::fd::AsRawFd as _;
+        std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
     };
     let to = folder.join("evidence");
     let mut copied = 0;
@@ -786,10 +797,13 @@ fn copy_evidence(source: &Path, folder: &Path, list: &KnownDiscoveries) -> usize
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
-            let dest = to.join(id);
-            if !(real_folder(&to) && real_folder(&dest)) {
+            let Some(parent) = real_folder(&to) else {
                 continue;
-            }
+            };
+            let Some(opened) = real_folder(&held(&parent).join(id)) else {
+                continue;
+            };
+            let dest = held(&opened);
             let Ok(staged) = stage_private(&dest, "picture", &bytes) else {
                 continue;
             };
