@@ -8,8 +8,8 @@ use archivefs_core::dat::rom_organisation::name_sources::{
 use eframe::egui;
 
 use super::{
-    CardActions, CoverPainter, LIST_MIN_HEIGHT, PAGE_ROWS, RowFilter, RuleKind, RuleState,
-    from_catalogue, list_height, preview_details,
+    APPLY_CHUNK, CardActions, CoverPainter, LIST_MIN_HEIGHT, PAGE_ROWS, RowFilter, RuleKind,
+    RuleState, from_catalogue, list_height, preview_details,
 };
 use crate::ui::neon;
 use crate::ui::page_kit::{self, Chip};
@@ -254,7 +254,11 @@ fn progress_and_result(
             })
             .size(page_kit::BODY),
         );
-        if page_kit::secondary_button(ui, "Cancel before the next batch").clicked() {
+        if state.apply_cancel_requested() {
+            ui.label(format!(
+                "Stopping after this group of up to {APPLY_CHUNK} games."
+            ));
+        } else if page_kit::secondary_button(ui, "Cancel before the next batch").clicked() {
             state.cancel_apply();
         }
     }

@@ -215,6 +215,10 @@ pub(super) struct RuleState {
     /// Games per Apply batch; 0 means [`APPLY_CHUNK`] (a test sets it small).
     pub apply_chunk: usize,
     apply_total: usize,
+    /// The Activity job of the running Apply.
+    activity: Option<u64>,
+    /// How the last Apply ended, for Activity: (something failed, stopped).
+    apply_ended: (bool, bool),
     /// What each game of the running Apply renames, for the result message.
     apply_counts: std::collections::HashMap<
         std::path::PathBuf,
@@ -606,6 +610,7 @@ impl RuleState {
                 Err(why) => failed.push(format!("{}: {why}", path.display())),
             }
         }
+        self.apply_ended = (!failed.is_empty() || done.is_empty(), not_started_games > 0);
         self.message = Some(apply_message(
             &done_counts,
             not_started_games,
@@ -631,6 +636,12 @@ impl RuleState {
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    pub fn apply_cancel_requested(&self) -> bool {
+        self.apply_control
+            .as_ref()
+            .is_some_and(|control| control.cancel.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// (batch being worked on, batches in all) while an Apply runs.
@@ -826,18 +837,64 @@ impl App {
         }
     }
 
-    pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
-        if let Some(renamed) = self.rename_rule.poll() {
+    /// Collects the rename workers every frame, whatever page is open, and
+    /// keeps Activity saying that an Apply is running.
+    pub(super) fn poll_rename_rule(&mut self, ctx: &egui::Context) {
+        let finished = self.rename_rule.poll();
+        self.track_rename_activity();
+        if let Some(renamed) = finished {
             if !renamed.is_empty() {
                 self.game_rename.reload_pending = true;
                 self.send(0, super::Command::LoadRepairHistory);
             }
-            ui.ctx().request_repaint();
+            ctx.request_repaint();
         }
         if self.rename_rule.busy() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    fn track_rename_activity(&mut self) {
+        match (self.rename_rule.apply_progress(), self.rename_rule.activity) {
+            (Some(_), None) => {
+                // Cancel stays on the Rename page, between whole batches.
+                let id = self.activity.queue_with(
+                    "Renaming games",
+                    super::routes::Route::RenameGames,
+                    super::activity::CancelPolicy::NotCancellable,
+                );
+                self.activity.start(id);
+                self.rename_rule.activity = Some(id);
+            }
+            (None, Some(id)) => {
+                let message = self.rename_rule.message.clone().unwrap_or_default();
+                match self.rename_rule.apply_ended {
+                    (true, _) => self.activity.finish(
+                        id,
+                        message,
+                        Some("Not every game was renamed.".into()),
+                    ),
+                    (false, true) => {
+                        self.activity
+                            .settle(id, message, super::activity::Settled::Stopped)
+                    }
+                    (false, false) => self.activity.finish(id, message, None),
+                }
+                self.rename_rule.activity = None;
+            }
+            _ => {}
+        }
+        if let (Some((done, total)), Some(id)) =
+            (self.rename_rule.apply_progress(), self.rename_rule.activity)
+        {
+            let progress = super::activity::JobProgress::new("Renaming games", "games")
+                .with_total(total as u64)
+                .at(done as u64);
+            self.activity.update_progress(id, progress);
+        }
+    }
+
+    pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
         let games = self.rule_games();
         let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
         if !self.rename_rule.rows.is_empty() {
@@ -867,6 +924,7 @@ impl App {
         }
         if actions.apply {
             self.rename_rule.start_apply();
+            self.track_rename_activity();
         }
         if actions.undo {
             self.rename_rule.start_undo();
@@ -1833,5 +1891,126 @@ mod tests {
             games.iter().all(|g| g.path.exists()),
             "one Undo restored every batch"
         );
+    }
+
+    /// Blue's History page after a restart: one row for a batched rename, one
+    /// Undo from it, a partial Undo said truthfully and finished by a retry.
+    #[test]
+    fn blue_history_shows_a_bulk_rename_as_one_row_with_one_undo() {
+        use super::super::history_view::Outcome;
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes"), ("", "c_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.apply_chunk = 1;
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        assert_eq!(history_files(&f), 3, "one journal per batch");
+        let journal = f.temp.path().join("journal");
+        let restarted = || {
+            let context = egui::Context::default();
+            let mut app = super::super::tests::fixture(&context);
+            app.canonical_organisation
+                .configure_for_test(f.root.join("nes"), journal.clone());
+            match super::super::backend::load_repair_history(&journal, &[]) {
+                super::super::backend::Payload::RepairHistory { organisations, .. } => {
+                    app.canonical_organisation_history = organisations;
+                }
+                _ => unreachable!("load_repair_history returns the history payload"),
+            }
+            app.refresh_history_model();
+            (context, app)
+        };
+        let undo = |context: &egui::Context, app: &mut App| {
+            assert_eq!(app.history_view.entries.len(), 1, "one row");
+            let id = app.history_view.entries[0].transaction_id.clone();
+            app.undo_organisation_from_history(&id);
+            assert_eq!(app.history_view.notice, None);
+            let started = std::time::Instant::now();
+            while app.canonical_organisation_job.is_some() {
+                assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
+                app.poll(context);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+
+        let (context, mut app) = restarted();
+        let row = &app.history_view.entries[0];
+        assert!(
+            row.summary.contains("3 games") && row.summary.contains("in one bulk rename"),
+            "{}",
+            row.summary
+        );
+        assert_eq!(row.transaction.entries.len(), 3);
+        assert!(
+            crate::rom_organisation_page::undo_confirmation_heading(&row.transaction)
+                .contains("bulk rename of 3 games"),
+        );
+        // Something now sits where the LAST batch's old name was, the one
+        // undone first: the other batches still go back, and the row says
+        // what is and is not back. The preview still offers the Undo.
+        std::fs::write(&games[2].path, "in the way").unwrap();
+        let preview = super::super::history_view::check_undo_safety(row);
+        assert!(preview.safe());
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("1 file cannot be put back")),
+            "{:?}",
+            preview.warnings
+        );
+        undo(&context, &mut app);
+        assert!(games[0].path.exists() && games[1].path.exists());
+        assert_eq!(std::fs::read(&games[2].path).unwrap(), b"in the way");
+        let (context, mut app) = restarted();
+        assert_eq!(app.history_view.entries.len(), 1, "still one row");
+        assert_eq!(
+            app.history_view.entries[0].outcome,
+            Outcome::PartlyPutBack { back: 2, still: 1 }
+        );
+        std::fs::remove_file(&games[2].path).unwrap();
+        undo(&context, &mut app);
+        assert!(
+            games.iter().all(|g| g.path.exists()),
+            "History's Undo restored every batch"
+        );
+        let (_, app) = restarted();
+        assert_eq!(app.history_view.entries.len(), 1);
+        assert_eq!(app.history_view.entries[0].outcome, Outcome::Undone);
+    }
+
+    /// Activity says a rename is running, how far it is, and how it ended,
+    /// also while another page is open.
+    #[test]
+    fn activity_follows_a_running_rename_whatever_page_is_open() {
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.apply_chunk = 1;
+        state.start_preview(games);
+        wait(&mut state);
+        let context = egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.rename_rule = state;
+        app.rename_rule.start_apply();
+        app.poll_rename_rule(&context);
+        let id = app
+            .rename_rule
+            .activity
+            .expect("a job for the running rename");
+        assert!(app.activity.jobs[&id].active());
+        let started = std::time::Instant::now();
+        while app.rename_rule.activity.is_some() {
+            assert!(started.elapsed().as_secs() < 60, "Apply did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.poll_rename_rule(&context);
+        }
+        let job = &app.activity.jobs[&id];
+        assert!(!job.active());
+        assert_eq!(job.status_label(), "Finished", "{}", job.summary);
     }
 }

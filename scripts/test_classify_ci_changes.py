@@ -90,6 +90,17 @@ class NavigationOnlyException(unittest.TestCase):
         self.assertEqual(tier(f"{GUI}/pages.rs"), "gui")
         self.assertEqual(tier("crates/archivefs-core/src/game_identity.rs"), "core")
 
+    def test_integration_tests_select_their_own_crates_tier(self) -> None:
+        self.assertEqual(tier("crates/archivefs-core/tests/save_centre_cards.rs"), "core")
+        self.assertEqual(tier("crates/archivefs-gui/tests/ui_smoke.rs"), "gui")
+        self.assertEqual(tier("crates/archivefs-core/tests/save_centre_cards.rs", f"{GUI}/pages.rs"), "full")
+        for path in (
+            "crates/archivefs-core/tests/rename_apply_faults.rs",
+            "crates/archivefs-core/tests/fixtures/catalogue_faults.c",
+            "crates/archivefs-cli/tests/r2_blue.rs",
+        ):
+            self.assertEqual(tier(path), "full", path)
+
     def test_listed_files_hold_only_navigation_cards(self) -> None:
         listed = navigation_only()
         self.assertTrue(listed)

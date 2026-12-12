@@ -156,3 +156,31 @@ fn appimage_validation_reports_each_failure() {
         Err("AppImage is not a regular file")
     );
 }
+
+#[test]
+fn an_appimage_in_a_home_folder_named_for_the_emulator_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = roots(dir.path());
+    // The owner's real layout: a versioned file name in ~/RPCS3-AppImage, with
+    // an older copy whose name does not end in .AppImage.
+    let current = r
+        .home
+        .join("RPCS3-AppImage/rpcs3-v0.0.41-19558-dc06cac0_linux64.AppImage");
+    exe(&current);
+    exe(&r
+        .home
+        .join("RPCS3-AppImage/rpcs3-v0.0.41-19558-dc06cac0_linux64.AppImage_old"));
+    exe(&r.home.join("Downloads/RPCS3.AppImage"));
+    exe(&r.home.join("Elsewhere/rpcs3.AppImage"));
+    let found: Vec<_> = discover_appimages(&RPCS3, &r)
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    assert!(found.contains(&current), "{found:?}");
+    assert!(found.contains(&r.home.join("Downloads/RPCS3.AppImage")));
+    assert_eq!(
+        found.len(),
+        2,
+        "only the named folders are searched: {found:?}"
+    );
+}
