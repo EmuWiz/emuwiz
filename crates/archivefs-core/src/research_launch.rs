@@ -103,6 +103,8 @@ pub struct ResearchRequest<'a> {
     pub rom: &'a Path,
     /// The core file; only read.
     pub core: &'a Path,
+    /// The saved starting point, if the list has one beside it; only read.
+    pub state: Option<&'a Path>,
     pub runner: Runner,
     /// A folder owned by the user, where the session folder is created.
     pub scratch_parent: &'a Path,
@@ -128,6 +130,8 @@ pub enum Refusal {
         found: String,
     },
     BadCheat,
+    /// The saved starting point is not the one the recipe names.
+    StateMismatch,
     /// A core that is not on the fixed list.
     UnsupportedCore(String),
     /// A game file type the discovery's core does not take.
@@ -162,6 +166,9 @@ impl Refusal {
                  Install the tested core version named on the entry, then try again."
             ),
             Self::BadCheat => "The cheat in this entry is not in a form Explore accepts.".into(),
+            Self::StateMismatch => "The saved starting point for this discovery is damaged or \
+                 has changed. Refresh discoveries, then try again."
+                .into(),
             Self::UnsupportedCore(core) => format!(
                 "Explore cannot start {core} games yet. Read the steps and try it yourself."
             ),
@@ -390,6 +397,23 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         return Err(Refusal::CoreMismatch { found: core_found });
     }
 
+    // A saved starting point is only loaded if it is exactly the named one.
+    let want_state = request.launch.state_sha256.trim().to_ascii_lowercase();
+    let state = match request
+        .state
+        .filter(|p| !want_state.is_empty() && p.exists())
+    {
+        Some(path) => {
+            let bytes = read_capped(path, crate::patch_manager::MAX_SESSION_STATE_BYTES)
+                .map_err(|_| Refusal::StateMismatch)?;
+            if sha256_hex(&bytes) != want_state {
+                return Err(Refusal::StateMismatch);
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
+
     // One new private folder; every write below is inside it.
     let scratch = request.scratch_parent.join(format!(
         "research-{}-{}",
@@ -448,6 +472,12 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         make(&folder)?;
         write(folder.join(format!("{stem}.cht")), text.as_bytes())?;
     }
+    if let Some(bytes) = &state {
+        write(
+            scratch.join("states").join(format!("{stem}.state.auto")),
+            bytes,
+        )?;
+    }
     // The player's controllers, filtered to game buttons (the finder's copy).
     let autoconfig = profile_source(None, request.real_home).and_then(|source| {
         copy_filtered_profiles(&source, &scratch.join("autoconfig"))
@@ -460,9 +490,16 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     } else {
         ""
     };
+    // The starting point sits directly in the session's state folder.
+    let auto_load = if state.is_some() {
+        "savestate_auto_load = \"true\"\nsort_savestates_enable = \"false\"\n\
+         sort_savestates_by_content_enable = \"false\"\n"
+    } else {
+        ""
+    };
     write(
         scratch.join("cfg/retroarch.cfg"),
-        (config_text(&scratch, autoconfig.as_deref()) + &bindings + toggle).as_bytes(),
+        (config_text(&scratch, autoconfig.as_deref()) + &bindings + toggle + auto_load).as_bytes(),
     )?;
 
     let config = scratch.join("cfg/retroarch.cfg");
@@ -533,6 +570,14 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         };
         instructions.insert(0, note.into());
     }
+    if state.is_some() {
+        instructions.insert(
+            0,
+            "This opens straight inside the discovery; the steps below are how to get there \
+             yourself."
+                .into(),
+        );
+    }
     instructions.push(
         "This is a disposable session: your own saves, settings and game file are not touched, and \
          nothing you do here is kept."
@@ -578,6 +623,7 @@ mod tests {
             rom_sha1: hex(&Sha1::digest(&z64)),
             core_sha256: sha256_hex(b"a pretend core"),
             cheat_after_boot: false,
+            state_sha256: String::new(),
             verified_with: "RetroArch 1.22.2".into(),
             steps: vec!["Hold L+R".into()],
             needs: vec![],
@@ -598,6 +644,7 @@ mod tests {
             cheat,
             rom: &w.rom,
             core: &w.core,
+            state: None,
             runner: Runner::Native {
                 program: "/usr/bin/retroarch".into(),
             },
@@ -952,5 +999,22 @@ mod tests {
         let config = std::fs::read_to_string(prepared.scratch.join("cfg/retroarch.cfg")).unwrap();
         assert!(config.contains("input_cheat_toggle = \"u\""));
         assert!(prepared.instructions[0].contains("Press U"));
+    }
+
+    #[test]
+    fn a_saved_starting_point_loads_only_when_it_is_exactly_the_named_one() {
+        let mut w = world_for("genesis_plus_gx_libretro", "Zone.md");
+        let file = w.rom.with_file_name("session.state");
+        std::fs::write(&file, b"a starting point").unwrap();
+        w.launch.state_sha256 = sha256_hex(b"a starting point");
+        let mut wanted = request(&w, None);
+        wanted.state = Some(&file);
+        let prepared = prepare(&wanted).unwrap();
+        let loaded = prepared.scratch.join("states/Zone.state.auto");
+        assert_eq!(std::fs::read(loaded).unwrap(), b"a starting point");
+        let config = std::fs::read_to_string(prepared.scratch.join("cfg/retroarch.cfg")).unwrap();
+        assert!(config.contains("savestate_auto_load = \"true\""));
+        std::fs::write(&file, b"something else").unwrap();
+        assert_eq!(prepare(&wanted).unwrap_err(), Refusal::StateMismatch);
     }
 }

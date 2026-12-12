@@ -110,7 +110,7 @@ fn refresh_source() -> Option<PathBuf> {
     Some(home.join("rosetta-collection/discoveries/export/known-discoveries-index.json"))
 }
 
-fn list_path() -> Option<PathBuf> {
+pub(super) fn list_path() -> Option<PathBuf> {
     archivefs_core::app_dirs::data_path("known-discoveries")
         .ok()
         .map(|folder| folder.join("index.json"))

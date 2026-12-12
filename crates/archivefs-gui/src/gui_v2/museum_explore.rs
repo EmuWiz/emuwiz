@@ -292,7 +292,17 @@ pub(super) fn run(entry: &KnownDiscovery, rom: &Path, say: impl Fn(Update)) {
             description: &entry.title,
             code: &n.code,
         });
+    let state = super::known_discoveries_view::list_path()
+        .and_then(|list| list.parent().map(|folder| folder.join("evidence")))
+        .filter(|_| {
+            entry
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .map(|evidence| evidence.join(&entry.id).join("session.state"));
     let request = ResearchRequest {
+        state: state.as_deref(),
         launch,
         cheat,
         rom,

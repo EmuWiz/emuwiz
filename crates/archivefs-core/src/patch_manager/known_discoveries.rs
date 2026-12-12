@@ -216,6 +216,10 @@ pub struct KnownLaunch {
     /// it switched off and the player switches it on with a key.
     #[serde(default)]
     pub cheat_after_boot: bool,
+    /// SHA-256 of a saved starting point inside the discovery, kept as
+    /// `evidence/<id>/session.state` beside the list. Empty when there is none.
+    #[serde(default)]
+    pub state_sha256: String,
     /// The complete SHA-256 of the exact core file it was verified with.
     #[serde(default)]
     pub core_sha256: String,
@@ -724,8 +728,12 @@ pub fn refresh_known_discoveries(
 
 /// The largest screenshot brought over by a refresh.
 const MAX_EVIDENCE_COPY: u64 = 8 * 1024 * 1024;
+/// The file name of an entry's saved starting point.
+pub const SESSION_STATE_NAME: &str = "session.state";
+/// The largest saved starting point copied or loaded.
+pub const MAX_SESSION_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Copies the screenshots the new list names, from `evidence/<id>/<name>`
+/// Copies the screenshots and saved starting points the new list names, from `evidence/<id>/<name>`
 /// beside `source` to the same place beside the installed list. Best effort:
 /// a picture that is missing or not a plain file inside that folder is left
 /// out, links are never followed or written through, and nothing is deleted.
@@ -753,10 +761,16 @@ fn copy_evidence(source: &Path, folder: &Path, list: &KnownDiscoveries) -> usize
         if !safe_id {
             continue;
         }
-        for name in entry.evidence_files() {
+        let state = entry
+            .launch
+            .as_ref()
+            .filter(|l| !l.state_sha256.is_empty())
+            .map(|_| (SESSION_STATE_NAME, MAX_SESSION_STATE_BYTES));
+        let pictures = entry.evidence_files().into_iter();
+        for (name, cap) in pictures.map(|n| (n, MAX_EVIDENCE_COPY)).chain(state) {
             let path = from.join(id).join(name);
             let plain = std::fs::symlink_metadata(&path)
-                .is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_EVIDENCE_COPY);
+                .is_ok_and(|m| m.file_type().is_file() && m.len() <= cap);
             if !plain || !std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&from)) {
                 continue;
             }
@@ -771,7 +785,7 @@ fn copy_evidence(source: &Path, folder: &Path, list: &KnownDiscoveries) -> usize
                 continue;
             };
             if std::fs::rename(&staged, dest.join(name)).is_ok() {
-                copied += 1;
+                copied += usize::from(name != SESSION_STATE_NAME);
             } else {
                 let _ = std::fs::remove_file(&staged);
             }
@@ -1234,6 +1248,7 @@ mod tests {
                 rom_sha1: "3837f44cda784b466c9a2d99df70d77c322b97a0".into(),
                 core_sha256: String::new(),
                 cheat_after_boot: false,
+                state_sha256: String::new(),
                 input_bindings: vec![],
                 verified_with: "RetroArch 1.22.2".into(),
                 steps: vec!["Hold L+R".into()],
