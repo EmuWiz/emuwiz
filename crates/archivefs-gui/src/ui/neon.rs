@@ -29,10 +29,14 @@ pub(crate) fn panel<R>(
         .fill(blue::CARD_SURFACE.gamma_multiply(0.92))
         .stroke(Stroke::new(
             1.0_f32,
-            edge.gamma_multiply(if accent.is_some() { 0.9 } else { 0.45 }),
+            edge.gamma_multiply(if accent.is_some() { 1.0 } else { 0.7 }),
         ))
         .corner_radius(RADIUS)
-        .shadow(page_kit::glow(edge))
+        .shadow(egui::Shadow {
+            blur: 30,
+            color: edge.gamma_multiply(0.34),
+            ..page_kit::glow(edge)
+        })
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -110,13 +114,12 @@ fn button(
             fade(Color32::from_rgb(0x6f, 0x3f, 0xd8)),
         );
     } else {
+        if enabled {
+            painter.add(page_kit::glow(blue::PRIMARY_ACTION).as_shape(rect, CONTROL_RADIUS));
+        }
         painter.rect_filled(rect, CONTROL_RADIUS, fade(blue::CARD_SURFACE_TOP));
     }
-    let edge = if primary {
-        blue::CYAN
-    } else {
-        blue::BORDER_STRONG
-    };
+    let edge = if primary { blue::CYAN } else { blue::VIOLET };
     painter.rect_stroke(
         rect,
         CONTROL_RADIUS,
@@ -182,7 +185,8 @@ pub(crate) fn stat_tile(
 ) -> egui::Response {
     egui::Frame::new()
         .fill(blue::CARD_SURFACE_TOP)
-        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.55)))
+        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.9)))
+        .shadow(page_kit::glow(accent))
         .corner_radius(CONTROL_RADIUS)
         .inner_margin(egui::Margin::symmetric(14, 8))
         .show(ui, |ui| {
