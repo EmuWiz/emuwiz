@@ -239,7 +239,7 @@ fn passthrough_env() -> Vec<(OsString, OsString)> {
     .collect()
 }
 
-const ARCHIVE_SUFFIXES: [&str; 6] = ["zip", "7z", "rar", "tar", "gz", "chd"];
+const ARCHIVE_SUFFIXES: [&str; 5] = ["zip", "7z", "rar", "tar", "gz"];
 
 pub(super) fn run(entry: &KnownDiscovery, rom: &Path, say: impl Fn(Update)) {
     let fail = |text: String| say(Update::Failed(text));

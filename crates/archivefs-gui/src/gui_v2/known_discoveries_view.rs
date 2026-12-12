@@ -649,6 +649,13 @@ fn explore_section(
             return;
         }
         Some(KnownFit::Exact) => {}
+        // A disc is rarely hashed in the library; Explore hashes it itself
+        // before anything starts.
+        Some(KnownFit::Unchecked)
+            if entry
+                .launch
+                .as_ref()
+                .is_some_and(|l| l.core == "pcsx_rearmed_libretro") => {}
         Some(_) => {
             ui.label(
                 egui::RichText::new(
