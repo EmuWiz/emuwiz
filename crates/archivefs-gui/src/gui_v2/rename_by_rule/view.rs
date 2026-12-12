@@ -19,7 +19,9 @@ use crate::ui::theme::blue;
 const SIDE_PANEL_FROM: f32 = 1100.0;
 const SIDE_PANEL_WIDTH: f32 = 236.0;
 /// What Mr Wizzy's panel needs below the list, beyond [`list_height`]'s footer.
-const ADVICE_ROOM: f32 = 30.0;
+fn advice_room(context: &egui::Context) -> f32 {
+    (neon::wiz_height(context) - 42.0).max(30.0)
+}
 /// The table's header above its list, which the side column may match.
 const SIDE_EXTRA: f32 = 60.0;
 
@@ -122,16 +124,19 @@ pub(in crate::gui_v2) fn show_rule_card(
             ui.allocate_ui_with_layout(
                 egui::vec2(
                     SIDE_PANEL_WIDTH,
-                    list_height(ui.clip_rect().bottom() - ADVICE_ROOM, ui.cursor().top())
-                        + SIDE_EXTRA,
+                    list_height(
+                        ui.clip_rect().bottom() - advice_room(ui.ctx()),
+                        ui.cursor().top(),
+                    ) + SIDE_EXTRA,
                 ),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(SIDE_PANEL_WIDTH);
                     // No taller than the table beside it.
-                    let height =
-                        list_height(ui.clip_rect().bottom() - ADVICE_ROOM, ui.cursor().top())
-                            + SIDE_EXTRA;
+                    let height = list_height(
+                        ui.clip_rect().bottom() - advice_room(ui.ctx()),
+                        ui.cursor().top(),
+                    ) + SIDE_EXTRA;
                     egui::ScrollArea::vertical()
                         .id_salt("rename-side")
                         .min_scrolled_height(height.max(LIST_MIN_HEIGHT))
@@ -577,27 +582,38 @@ fn table(
     column_headings(ui, state, &listed);
     ui.add_space(4.0);
     let mut asks = RowAsks::default();
-    let height = list_height(ui.clip_rect().bottom() - ADVICE_ROOM, ui.cursor().top());
-    egui::ScrollArea::vertical()
-        .id_salt("rename-rule-rows")
-        .min_scrolled_height(LIST_MIN_HEIGHT)
-        .max_height(height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            // Rows scrolled away must not show through the headings.
-            ui.visuals_mut().clip_rect_margin = 0.0;
-            if listed.is_empty() {
-                ui.label(egui::RichText::new("No games match this filter.").size(page_kit::BODY));
-            }
-            for index in listed
-                .iter()
-                .copied()
-                .skip(state.page * per_page)
-                .take(per_page)
-            {
-                row(ui, state, index, cover, &mut asks);
-            }
-        });
+    let mut rows = |ui: &mut egui::Ui, state: &mut RuleState, asks: &mut RowAsks| {
+        if listed.is_empty() {
+            ui.label(egui::RichText::new("No games match this filter.").size(page_kit::BODY));
+        }
+        for index in listed
+            .iter()
+            .copied()
+            .skip(state.page * per_page)
+            .take(per_page)
+        {
+            row(ui, state, index, cover, asks);
+        }
+    };
+    // A short window has one scroll, the page's own.
+    if ui.ctx().screen_rect().height() < 900.0 {
+        rows(ui, state, &mut asks);
+    } else {
+        let height = list_height(
+            ui.clip_rect().bottom() - advice_room(ui.ctx()),
+            ui.cursor().top(),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("rename-rule-rows")
+            .min_scrolled_height(LIST_MIN_HEIGHT)
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                // Rows scrolled away must not show through the headings.
+                ui.visuals_mut().clip_rect_margin = 0.0;
+                rows(ui, state, &mut asks);
+            });
+    }
     if let Some((path, included)) = asks.include {
         if included {
             state.excluded.remove(&path);
@@ -721,17 +737,24 @@ fn cell(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
     );
 }
 
-/// One control of a row, centred against the cover.
-fn middle<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+const HEADING: f32 = 28.0;
+
+/// A column of exactly `width`, its content centred top to bottom.
+fn slot<R>(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.allocate_ui_with_layout(
-        egui::vec2(width, ROW),
+        egui::vec2(width, height),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.set_min_size(egui::vec2(width, ROW));
+            ui.set_min_size(egui::vec2(width, height));
             add(ui)
         },
     )
     .inner
+}
+
+/// One control of a row, centred against the cover.
+fn middle<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    slot(ui, width, ROW, add)
 }
 
 fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
@@ -748,10 +771,12 @@ fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = SPACE;
         ui.add_space(9.0);
-        let response = ui.add_enabled(
-            !renamable.is_empty(),
-            egui::Checkbox::without_text(&mut all),
-        );
+        let response = slot(ui, CHECK, HEADING, |ui| {
+            ui.add_enabled(
+                !renamable.is_empty(),
+                egui::Checkbox::without_text(&mut all),
+            )
+        });
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, all, "Select all listed")
         });
@@ -759,7 +784,7 @@ fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
             change = Some(all);
         }
         let heading = |ui: &mut egui::Ui, width: f32, text: &str| {
-            cell(ui, width, |ui| {
+            slot(ui, width, HEADING, |ui| {
                 ui.label(
                     egui::RichText::new(text)
                         .size(page_kit::SMALL)
@@ -858,7 +883,8 @@ fn row(
                             let (word, tone) = row_chip(row, left_out);
                             page_kit::status_chip(ui, word, tone);
                         });
-                        toggle = middle(ui, MORE, more_button);
+                        toggle =
+                            middle(ui, MORE, |ui| more_button(ui, &row_facts(row, keep_title)));
                     } else {
                         ui.vertical(|ui| {
                             current_name(ui, row, size);
@@ -869,7 +895,7 @@ fn row(
                                 if !platform.is_empty() {
                                     pill_label(ui, &platform);
                                 }
-                                toggle = more_button(ui);
+                                toggle = more_button(ui, &row_facts(row, keep_title));
                             });
                         });
                     }
@@ -934,9 +960,11 @@ fn include_box(ui: &mut egui::Ui, row: &RuleRow, left_out: bool, asks: &mut RowA
     }
 }
 
-fn more_button(ui: &mut egui::Ui) -> bool {
+fn more_button(ui: &mut egui::Ui, facts: &[String]) -> bool {
+    let mut words = vec!["Another name for this game, and the details".to_owned()];
+    words.extend_from_slice(facts);
     ui.button("\u{2026}")
-        .on_hover_text("Another name for this game, and the details")
+        .on_hover_text(words.join("\n"))
         .clicked()
 }
 
@@ -991,8 +1019,7 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
                         .color(blue::PRIMARY_TEXT),
                 )
                 .wrap(),
-            )
-            .on_hover_text(row_facts(row, keep_title).join("\n"));
+            );
             // Folders, discs and saves differ by game, so they stay in sight.
             // The last line, about the library title, is the same on every row.
             let lines = preview_details(preview, keep_title);

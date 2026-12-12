@@ -261,43 +261,122 @@ pub(crate) fn section_heading(
     clicked
 }
 
+/// Mr Wizzy, whole figure, for the strip.
+const WIZZY: &[u8] = include_bytes!("../../assets/emuwiz_home_wizzy.webp");
+
+/// (figure height, strip height) for this window: a shorter one keeps its room
+/// for the page above.
+fn wiz_size(context: &egui::Context) -> (f32, f32) {
+    let height = context.screen_rect().height();
+    if height >= 1200.0 {
+        (150.0, 96.0)
+    } else if height >= 900.0 {
+        (118.0, 88.0)
+    } else {
+        (72.0, 72.0)
+    }
+}
+
+/// The height [`wiz_panel`] takes with one line of words.
+pub(crate) fn wiz_height(context: &egui::Context) -> f32 {
+    let (figure, strip) = wiz_size(context);
+    figure.max(strip)
+}
+
 /// Mr Wizzy's line along the bottom of a page, with an optional action. True
-/// when the action was clicked. The words must come from real data.
+/// when the action was clicked. The words must come from real data. He stands
+/// beside it when the caller passes his picture.
 pub(crate) fn wiz_panel(
     ui: &mut egui::Ui,
     mascot: Option<egui::TextureId>,
     words: &str,
     action: Option<&str>,
 ) -> bool {
-    let mut clicked = false;
-    egui::Frame::new()
-        .fill(blue::CARD_SURFACE_TOP)
-        .stroke(Stroke::new(1.0_f32, blue::CYAN.gamma_multiply(0.6)))
-        .corner_radius(24)
-        .shadow(page_kit::glow(blue::CYAN))
-        .inner_margin(egui::Margin::symmetric(16, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if let Some(texture) = mascot {
-                    ui.add(egui::Image::new((texture, vec2(56.0, 56.0))));
-                }
-                page_kit::status_chip(ui, "Mr Wizzy", page_kit::Chip::Neutral);
-                let text = egui::Label::new(egui::RichText::new(words).size(BODY)).wrap();
-                // Alone, the words sit level with his name; with a button
-                // they stack above it.
-                match action {
-                    None => {
-                        ui.add(text);
-                    }
-                    Some(action) => {
-                        ui.vertical(|ui| {
-                            ui.add(text);
-                            clicked = ui.button(action).clicked();
-                        });
-                    }
-                }
-            });
-        });
-    clicked
+    const PAD: f32 = 16.0;
+    let art = mascot.map(|_| super::scene_art::bundled(ui.ctx(), "wizzy-figure", WIZZY));
+    let width = ui.available_width();
+    let (mut figure, strip) = wiz_size(ui.ctx());
+    // A narrow page keeps the words and gives up the figure.
+    if art.is_none() || width < 560.0 {
+        figure = 0.0;
+    }
+    let figure_width = figure * 543.0 / 400.0;
+    let left = if figure > 0.0 {
+        figure_width + PAD
+    } else {
+        PAD
+    };
+    let galley = ui.painter().layout(
+        words.to_owned(),
+        egui::FontId::proportional(BODY),
+        blue::PRIMARY_TEXT,
+        (width - left - PAD).max(120.0),
+    );
+    let name = ui.painter().layout_no_wrap(
+        "Mr Wizzy".to_owned(),
+        egui::FontId::proportional(SMALL),
+        Color32::WHITE,
+    );
+    let badge = name.size() + vec2(22.0, 8.0);
+    let button = action.map_or(0.0, |_| TARGET + 8.0);
+    let content = badge.y + 4.0 + galley.size().y + button;
+    let strip = (content + 16.0).max(strip);
+    let above = (figure - strip).max(0.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, strip + above), Sense::hover());
+    let panel = rect.with_min_y(rect.top() + above);
+    let painter = ui.painter();
+    painter.add(page_kit::glow(blue::CYAN).as_shape(panel, 24));
+    painter.rect(
+        panel,
+        24.0,
+        blue::CARD_SURFACE_TOP,
+        Stroke::new(1.5_f32, blue::CYAN.gamma_multiply(0.8)),
+        egui::StrokeKind::Inside,
+    );
+    page_kit::paint_gradient(
+        painter,
+        panel.shrink2(vec2(24.0, 2.0)),
+        &[
+            Color32::TRANSPARENT,
+            blue::VIOLET.gamma_multiply(0.36),
+            blue::VIOLET.gamma_multiply(0.14),
+            Color32::TRANSPARENT,
+        ],
+    );
+    if figure > 0.0
+        && let Some(Some(texture)) = &art
+    {
+        painter.image(
+            texture.id(),
+            Rect::from_min_size(
+                pos2(panel.left() + 8.0, panel.bottom() - figure),
+                vec2(figure_width, figure),
+            ),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    let top = panel.top() + (strip - content) / 2.0;
+    let badge = Rect::from_min_size(pos2(panel.left() + left, top), badge);
+    painter.add(page_kit::glow(blue::VIOLET).as_shape(badge, 12));
+    painter.rect(
+        badge,
+        12.0,
+        blue::VIOLET.lerp_to_gamma(blue::DEEP_BACKGROUND, 0.25),
+        Stroke::new(1.0_f32, blue::VIOLET),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(badge.center() - name.size() / 2.0, name, Color32::WHITE);
+    let below = Rect::from_min_max(
+        pos2(badge.left(), badge.bottom() + 4.0),
+        panel.max - vec2(PAD, 0.0),
+    );
+    let mut area = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("mr-wizzy")
+            .max_rect(below)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    area.add(egui::Label::new(egui::RichText::new(words).size(BODY)).wrap());
+    action.is_some_and(|action| outline_button(&mut area, None, action).clicked())
 }

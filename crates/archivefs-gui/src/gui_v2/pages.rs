@@ -554,7 +554,15 @@ impl App {
                     );
                 });
         }
-        egui::CentralPanel::default().show(context, |ui| {
+        // The design keeps the same space either side of a page.
+        let mut page = egui::CentralPanel::default();
+        if self.simple.simple_navigation() {
+            page = page.frame(
+                egui::Frame::central_panel(&context.style())
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
+            );
+        }
+        page.show(context, |ui| {
             // Organisation's views share the page scroller; each starts at its top.
             let view_changed = self.organisation.view != self.scrolled_organisation_view;
             self.scrolled_organisation_view = self.organisation.view;
