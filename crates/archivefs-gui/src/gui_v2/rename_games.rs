@@ -61,6 +61,12 @@ pub(super) fn show_rename_games(
         input.mascot,
     );
     scope_card(ui, state, page, input, &mut action);
+    action
+}
+
+/// The older rename views and DAT management, below the page's own work.
+fn show_advanced(ui: &mut egui::Ui) -> Option<RenameAction> {
+    let mut action = None;
     page_kit::advanced_section(ui, "rename-games-advanced", |ui| {
         ui.label(
             egui::RichText::new(
@@ -96,18 +102,22 @@ fn scope_card(
     action: &mut Option<RenameAction>,
 ) {
     page_kit::card_frame(ui, |ui| {
+        if state.scope().is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "Select games in the Library and choose Rename, or pick a platform here.",
+                )
+                .size(page_kit::BODY),
+            );
+        }
+        // On its own line: a disabled button cannot move to the next line,
+        // so this row must stay short enough at 150%.
         match state.scope() {
             Some(scope) => {
                 page_kit::status_chip(ui, &format!("Renaming {}", scope.label()), Chip::Neutral)
             }
             None => page_kit::status_chip(ui, "Choose games or a platform", Chip::Attention),
         };
-        ui.label(
-            egui::RichText::new(
-                "Select games in the Library and choose Rename, or pick a platform here.",
-            )
-            .size(page_kit::BODY),
-        );
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("rename-games-platform")
                 .selected_text(if page.platform_choice.is_empty() {
@@ -140,12 +150,6 @@ fn scope_card(
                 }
             });
         });
-        ui.label(
-            egui::RichText::new(
-                "The default names come from each game's saved, verified catalogue match. Guesses are never used.",
-            )
-            .size(page_kit::SMALL),
-        );
     });
     ui.add_space(page_kit::GAP);
 }
@@ -185,6 +189,7 @@ impl App {
             )
         };
         self.rename_rule_card(ui);
+        action = action.or(show_advanced(ui));
         if action.is_none() && self.rename_games.auto_preview && !busy {
             self.rename_games.auto_preview = false;
             action = Some(RenameAction::Preview);

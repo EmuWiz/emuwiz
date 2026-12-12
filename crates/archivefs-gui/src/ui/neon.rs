@@ -29,10 +29,14 @@ pub(crate) fn panel<R>(
         .fill(blue::CARD_SURFACE.gamma_multiply(0.92))
         .stroke(Stroke::new(
             1.0_f32,
-            edge.gamma_multiply(if accent.is_some() { 0.9 } else { 0.45 }),
+            edge.gamma_multiply(if accent.is_some() { 1.0 } else { 0.7 }),
         ))
         .corner_radius(RADIUS)
-        .shadow(page_kit::glow(edge))
+        .shadow(egui::Shadow {
+            blur: 30,
+            color: edge.gamma_multiply(0.34),
+            ..page_kit::glow(edge)
+        })
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -41,7 +45,7 @@ pub(crate) fn panel<R>(
 }
 
 /// A rounded rect shaded from `from` on the left to `to` on the right.
-fn paint_pill(painter: &egui::Painter, rect: Rect, from: Color32, to: Color32) {
+pub(crate) fn paint_pill(painter: &egui::Painter, rect: Rect, from: Color32, to: Color32) {
     let r = CONTROL_RADIUS;
     let cap = f32::from(r);
     painter.rect_filled(
@@ -110,13 +114,12 @@ fn button(
             fade(Color32::from_rgb(0x6f, 0x3f, 0xd8)),
         );
     } else {
+        if enabled {
+            painter.add(page_kit::glow(blue::PRIMARY_ACTION).as_shape(rect, CONTROL_RADIUS));
+        }
         painter.rect_filled(rect, CONTROL_RADIUS, fade(blue::CARD_SURFACE_TOP));
     }
-    let edge = if primary {
-        blue::CYAN
-    } else {
-        blue::BORDER_STRONG
-    };
+    let edge = if primary { blue::CYAN } else { blue::VIOLET };
     painter.rect_stroke(
         rect,
         CONTROL_RADIUS,
@@ -139,6 +142,20 @@ fn button(
     );
     super::theme::paint_focus_ring(ui, &response, rect, f32::from(CONTROL_RADIUS));
     response
+}
+
+/// A right-pointing arrow, painted: the bundled fonts have no arrow glyph.
+pub(crate) fn arrow(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::hover());
+    let y = rect.center().y;
+    let stroke = Stroke::new(2.5_f32, blue::CYAN);
+    let tip = pos2(rect.right() - 2.0, y);
+    ui.painter()
+        .line_segment([pos2(rect.left() + 2.0, y), tip], stroke);
+    for dy in [-7.0, 7.0] {
+        ui.painter()
+            .line_segment([pos2(tip.x - 8.0, y + dy), tip], stroke);
+    }
 }
 
 /// The one main action on a surface: blue to violet, glowing.
@@ -168,7 +185,8 @@ pub(crate) fn stat_tile(
 ) -> egui::Response {
     egui::Frame::new()
         .fill(blue::CARD_SURFACE_TOP)
-        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.55)))
+        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.9)))
+        .shadow(page_kit::glow(accent))
         .corner_radius(CONTROL_RADIUS)
         .inner_margin(egui::Margin::symmetric(14, 8))
         .show(ui, |ui| {
@@ -220,7 +238,7 @@ pub(crate) fn section_heading(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 clicked = ui
                     .link(
-                        egui::RichText::new("See All \u{2192}")
+                        egui::RichText::new("See All \u{bb}")
                             .size(SMALL)
                             .color(blue::ACCENT),
                     )
@@ -253,12 +271,20 @@ pub(crate) fn wiz_panel(
                     ui.add(egui::Image::new((texture, vec2(56.0, 56.0))));
                 }
                 page_kit::status_chip(ui, "Mr Wizzy", page_kit::Chip::Neutral);
-                ui.vertical(|ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(words).size(BODY)).wrap());
-                    if let Some(action) = action {
-                        clicked = ui.button(action).clicked();
+                let text = egui::Label::new(egui::RichText::new(words).size(BODY)).wrap();
+                // Alone, the words sit level with his name; with a button
+                // they stack above it.
+                match action {
+                    None => {
+                        ui.add(text);
                     }
-                });
+                    Some(action) => {
+                        ui.vertical(|ui| {
+                            ui.add(text);
+                            clicked = ui.button(action).clicked();
+                        });
+                    }
+                }
             });
         });
     clicked
