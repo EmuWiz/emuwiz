@@ -117,27 +117,30 @@ pub(crate) fn hero_banner(
     picture: Option<egui::TextureId>,
 ) {
     let background = ui.painter().add(egui::Shape::Noop);
+    // A short window keeps its room for the page below.
+    let short = ui.ctx().screen_rect().height() < 900.0;
     let inner = egui::Frame::new()
-        .inner_margin(egui::Margin::same(18))
+        .inner_margin(egui::Margin::symmetric(18, if short { 6 } else { 16 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if let Some(texture) = picture {
-                    ui.add(egui::Image::new((texture, egui::vec2(88.0, 88.0))));
+                    let side = if short { 56.0 } else { 76.0 };
+                    ui.add(egui::Image::new((texture, egui::vec2(side, side))));
                     ui.add_space(GAP);
                 }
                 ui.vertical(|ui| {
                     ui.set_max_width(ui.available_width().min(560.0));
-                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(
                         egui::RichText::new(title)
-                            .size(H1)
+                            .size(if short { H2 } else { H1 })
                             .strong()
                             .color(blue::PRIMARY_TEXT),
                     );
                     ui.label(
                         egui::RichText::new(subtitle)
-                            .size(BODY)
+                            .size(if short { SMALL } else { BODY })
                             .color(blue::BODY_TEXT),
                     );
                 });
@@ -154,13 +157,14 @@ pub(crate) fn hero_banner(
             egui::StrokeKind::Inside,
         ),
     );
-    // The scene takes what the words leave free on the right.
-    let words_end = rect.left() + 700.0;
+    // The scene takes what the words leave free on the right. It starts
+    // past the words, so nothing is covered.
+    let words_end = rect.left() + 640.0;
     if rect.right() - words_end > 180.0 {
-        super::scene_art::paint_scene(
-            ui.painter(),
-            egui::Rect::from_min_max(egui::pos2(words_end, rect.top() + 1.0), rect.max),
-        );
+        let area = egui::Rect::from_min_max(egui::pos2(words_end, rect.top() + 1.0), rect.max);
+        let mut scene = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        scene.set_clip_rect(ui.clip_rect());
+        super::scene_art::paint_banner_art(&scene, area);
     }
     paint_accent_rule(
         ui.painter(),

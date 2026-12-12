@@ -142,3 +142,40 @@ fn a_card_a_broader_root_already_recognises_is_not_counted_twice() {
         .collect();
     assert_eq!(cards.len(), 1, "the card is counted once: {cards:?}");
 }
+
+#[test]
+fn a_populated_srm_card_lists_the_save_inside_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let saves = temp.path().join("saves");
+    fs::create_dir_all(&saves).unwrap();
+    let path = saves.join("Filled.srm");
+    write_ps1_card(&path);
+    // Directory frame 1: a one-block save, with its XOR checksum.
+    let mut bytes = fs::read(&path).unwrap();
+    let frame = &mut bytes[128..256];
+    frame[0] = 0x51;
+    frame[4..8].copy_from_slice(&8192u32.to_le_bytes());
+    frame[10..22].copy_from_slice(b"BASCUS-94163");
+    frame[127] = frame[..127].iter().fold(0, |sum, value| sum ^ value);
+    bytes[8192..8194].copy_from_slice(b"SC");
+    fs::write(&path, bytes).unwrap();
+
+    let found = find_cards_in(&saves, Some("RetroArch"));
+    let broad = vec![PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        &saves,
+        None,
+    )];
+    let mut roots = broad.clone();
+    roots.extend(card_state_roots(&found, &broad));
+    let mut inventory = inventory_persistent_state(&roots);
+    inventory.keep_cards_as_cards();
+    let inside: Vec<_> = inventory
+        .records
+        .iter()
+        .filter(|record| record.container_path.as_deref() == Some(path.as_path()))
+        .collect();
+    assert_eq!(inside.len(), 1, "the card's one save: {inventory:?}");
+    assert_eq!(inside[0].state_type, PersistentStateType::NativeSave);
+    assert_eq!(card_records(&roots).len(), 1);
+}

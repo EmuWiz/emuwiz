@@ -763,3 +763,64 @@ fn an_io_error_part_way_through_the_listing_makes_the_inventory_incomplete() {
     let whole = installed_ps3_titles(&hdd);
     assert!(whole.library_report(&hdd).complete);
 }
+
+#[test]
+fn a_native_profile_plays_with_an_appimage_kept_in_a_home_folder_and_the_flatpak_coexists() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let app_id = crate::launch::installation_known::RPCS3.flatpak_ids[0];
+    // The owner's layout: no native binary on PATH, the profile at ~/.config/rpcs3,
+    // a versioned AppImage in ~/RPCS3-AppImage, and a Flatpak RPCS3 with its own profile.
+    let appimage = home.join("RPCS3-AppImage/rpcs3-v0.0.41-19558-dc06cac0_linux64.AppImage");
+    executable(&appimage);
+    let native_profile = home.join(".config/rpcs3");
+    fs::create_dir_all(&native_profile).unwrap();
+    fs::write(native_profile.join("config.yml"), b"Core:\n").unwrap();
+    install(
+        &native_profile.join("dev_hdd0"),
+        "NPEB00526",
+        "NPEB00526",
+        "Altered Beast",
+        "HG",
+        true,
+    );
+    executable(&home.join("bin/flatpak"));
+    let flatpak_profile = home.join(".var/app").join(app_id).join("config/rpcs3");
+    fs::create_dir_all(&flatpak_profile).unwrap();
+    fs::write(flatpak_profile.join("config.yml"), b"Core:\n").unwrap();
+    install(
+        &flatpak_profile.join("dev_hdd0"),
+        "NPEB00342",
+        "NPEB00342",
+        "Resident Evil 4",
+        "HG",
+        true,
+    );
+    let metadata = home
+        .join(".local/share/flatpak/app")
+        .join(app_id)
+        .join("current/active/metadata");
+    fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+    fs::write(&metadata, b"[Application]\n").unwrap();
+
+    let scan = scan_rpcs3_installed(&roots(&home));
+    let native = scan
+        .profiles
+        .iter()
+        .find(|p| p.dev_hdd0.as_deref() == Some(native_profile.join("dev_hdd0").as_path()))
+        .expect("native profile listed");
+    let binding = native
+        .binding
+        .as_ref()
+        .expect("the AppImage launches the native profile");
+    assert_eq!(binding.executable, appimage);
+    let flatpak = scan
+        .profiles
+        .iter()
+        .find(|p| p.dev_hdd0.as_deref() == Some(flatpak_profile.join("dev_hdd0").as_path()))
+        .expect("flatpak profile listed");
+    assert!(
+        flatpak.binding.is_ok(),
+        "the Flatpak keeps working beside it"
+    );
+}

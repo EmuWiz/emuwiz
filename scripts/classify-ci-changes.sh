@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Classify paths for the CI fast tier. Anything outside the explicit Rust
 # source areas, or matching a preservation/write boundary, gets full CI.
+# A crate's own integration tests (tests/*.rs) select that crate's tier: they
+# can change a test, never production behaviour, and the tier runs them. The
+# risk words below still apply to their names.
 set -euo pipefail
 
 if (($# == 0)); then
@@ -37,10 +40,10 @@ for path in "$@"; do
   esac
 
   case "$path" in
-    crates/archivefs-gui/src/*.rs|crates/archivefs-gui/src/**/*.rs)
+    crates/archivefs-gui/src/*.rs|crates/archivefs-gui/src/**/*.rs|crates/archivefs-gui/tests/*.rs)
       saw_gui=true
       ;;
-    crates/archivefs-core/src/*.rs|crates/archivefs-core/src/**/*.rs)
+    crates/archivefs-core/src/*.rs|crates/archivefs-core/src/**/*.rs|crates/archivefs-core/tests/*.rs)
       saw_core=true
       ;;
     *)

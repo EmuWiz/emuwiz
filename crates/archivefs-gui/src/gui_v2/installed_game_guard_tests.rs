@@ -208,7 +208,7 @@ fn installed_games_are_in_the_main_library_views_searches_and_the_ps3_filter() {
         .find(|game| game.title == "Alpha Quest")
         .unwrap();
     assert!(game.is_installed_game());
-    assert_eq!(game.status(), "Playable (installed)");
+    assert_eq!(game.status(), "Installed");
     assert!(!game.attention);
     // Counted under its system, found by the system filter and by search.
     assert_eq!(library.platforms.get(&game.platform), Some(&2));
@@ -258,7 +258,7 @@ fn an_unreadable_profile_keeps_the_entry_as_could_not_be_checked_across_reloads(
     fixture.look(true, &[("NPEB00747", "Alpha Quest")]);
     let library = fixture.load();
     assert_eq!(library.games[0].archive.id, before);
-    assert_eq!(library.games[0].status(), "Playable (installed)");
+    assert_eq!(library.games[0].status(), "Installed");
 }
 
 #[test]

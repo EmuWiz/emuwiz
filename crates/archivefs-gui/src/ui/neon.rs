@@ -6,7 +6,7 @@
 //! Icons are [`IconPainter`]s, painted in the colour asked for, so a button or
 //! tile never depends on a font having a glyph.
 #![allow(dead_code)] // Home and the next pages take these up.
-use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, Color32, Rect, Sense, Stroke, pos2, vec2};
 
 use super::page_kit::{self, BODY, H2, H3, IconPainter, SMALL, TARGET};
 use super::theme::blue;
@@ -44,31 +44,43 @@ pub(crate) fn panel<R>(
         })
 }
 
-/// A rounded rect shaded from `from` on the left to `to` on the right.
+/// A rounded rect shaded from `from` on the left to `to` on the right. One
+/// mesh, so no seam shows where shapes would meet, faded or not.
 pub(crate) fn paint_pill(painter: &egui::Painter, rect: Rect, from: Color32, to: Color32) {
-    let r = CONTROL_RADIUS;
-    let cap = f32::from(r);
-    painter.rect_filled(
-        Rect::from_min_max(rect.min, pos2(rect.left() + cap * 2.0, rect.bottom())),
-        CornerRadius {
-            nw: r,
-            sw: r,
-            ne: 0,
-            se: 0,
-        },
-        from,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(pos2(rect.right() - cap * 2.0, rect.top()), rect.max),
-        CornerRadius {
-            nw: 0,
-            sw: 0,
-            ne: r,
-            se: r,
-        },
-        to,
-    );
-    page_kit::paint_gradient(painter, rect.shrink2(vec2(cap * 2.0, 0.0)), &[from, to]);
+    let radius = f32::from(CONTROL_RADIUS)
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0);
+    let colour = |x: f32| {
+        let along = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * along) as u8;
+        Color32::from_rgba_premultiplied(
+            mix(from.r(), to.r()),
+            mix(from.g(), to.g()),
+            mix(from.b(), to.b()),
+            mix(from.a(), to.a()),
+        )
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.center(), colour(rect.center().x));
+    // The four corners, clockwise from the top left, each a quarter turn.
+    let corners = [
+        (pos2(rect.left() + radius, rect.top() + radius), 180.0_f32),
+        (pos2(rect.right() - radius, rect.top() + radius), 270.0),
+        (pos2(rect.right() - radius, rect.bottom() - radius), 0.0),
+        (pos2(rect.left() + radius, rect.bottom() - radius), 90.0),
+    ];
+    for (centre, start) in corners {
+        for step in 0..=6 {
+            let angle = (start + 15.0 * step as f32).to_radians();
+            let at = centre + radius * vec2(angle.cos(), angle.sin());
+            mesh.colored_vertex(at, colour(at.x));
+        }
+    }
+    let edge = mesh.vertices.len() as u32 - 1;
+    for index in 1..=edge {
+        mesh.add_triangle(0, index, if index == edge { 1 } else { index + 1 });
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn button(

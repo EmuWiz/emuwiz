@@ -2672,10 +2672,10 @@ fn one_history_undo_restores_every_step_of_a_bulk_rename_after_a_restart() {
     assert_eq!(snapshot(&lib.root.join("nes")), before);
 }
 
-/// When one step cannot be undone the Undo stops there and says which step,
-/// the later steps are already back and the earlier ones are left alone.
+/// A step that cannot be undone does not hold back the others, and the Undo
+/// says which step it was and how much is back.
 #[test]
-fn a_group_undo_stops_at_a_step_that_cannot_be_undone_and_says_so() {
+fn a_group_undo_carries_on_past_a_step_that_cannot_be_undone_and_says_so() {
     let mut lib = Lib::new("one_X.nes", Some("nes"));
     let _ = three_step_bulk(&mut lib);
     let dir = lib.root.join("nes");
@@ -2693,11 +2693,10 @@ fn a_group_undo_stops_at_a_step_that_cannot_be_undone_and_says_so() {
         refused.contains("Step 2 of 3 could not be undone"),
         "{refused}"
     );
+    assert!(refused.contains("2 file(s) are back"), "{refused}");
+    assert!(refused.contains("1 are still renamed"), "{refused}");
     assert!(dir.join("three_X.nes").exists(), "the later step is back");
-    assert!(
-        dir.join("one.nes").exists(),
-        "the earlier step is untouched"
-    );
+    assert!(dir.join("one_X.nes").exists(), "the earlier step is back");
     assert!(
         dir.join("two.nes").exists(),
         "the refused step is untouched"
@@ -2729,6 +2728,35 @@ fn a_group_undo_retry_skips_what_was_already_undone() {
         super::game_rename::undo_rename_group(&lib.journal(), &last, &no_cancel()).unwrap();
     assert!(message.contains("applied steps"), "{message}");
     assert_eq!(snapshot(&dir), before);
+}
+
+/// A middle step left mid-rename by a crash does not stop the finished
+/// steps either side of it going back.
+#[test]
+fn a_group_undo_puts_finished_steps_back_around_a_crashed_one() {
+    use crate::dat::rename_apply::model::{EntryState, TransactionState};
+    let mut lib = Lib::new("one_X.nes", Some("nes"));
+    let _ = three_step_bulk(&mut lib);
+    let dir = lib.root.join("nes");
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let step = |n| {
+        journals
+            .iter()
+            .find(|j| super::game_rename::rename_group_of(j).is_some_and(|g| g.step == n))
+            .unwrap()
+            .clone()
+    };
+    let mut crashed = step(2);
+    crashed.state = TransactionState::Applying;
+    crashed.entries[0].state = EntryState::Applying;
+    crate::dat::rename_apply::journal::write_journal(&lib.journal(), &crashed).unwrap();
+    let result = super::game_rename::undo_rename_group(
+        &lib.journal(),
+        &step(3).transaction_id,
+        &no_cancel(),
+    );
+    assert!(dir.join("one_X.nes").exists(), "{result:?}");
+    assert!(dir.join("three_X.nes").exists(), "{result:?}");
 }
 
 /// A bulk rename cancelled after its first batch (of three) leaves that

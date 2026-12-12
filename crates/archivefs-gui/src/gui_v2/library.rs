@@ -30,7 +30,9 @@ use std::{
 pub(crate) const UNKNOWN_PLATFORM: &str = "Unknown system";
 /// Status for preservation-only media; Play is never offered for it.
 /// An installed game whose installer says it is there.
-pub(crate) const INSTALLED_PLAYABLE_STATUS: &str = "Playable (installed)";
+/// What an installed game's badge says. Whether it can start is told by its
+/// Play button and the line under it, never promised here.
+pub(crate) const INSTALLED_PLAYABLE_STATUS: &str = "Installed";
 /// An installed game whose installer's folder could not be read just now.
 pub(crate) const INSTALLED_UNCHECKED_STATUS: &str = "Could not be checked";
 pub(crate) const PRESERVATION_ONLY_STATUS: &str = "Preservation-only · not offered for play";

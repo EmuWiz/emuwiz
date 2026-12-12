@@ -523,6 +523,10 @@ pub(super) struct App {
     /// The current game a navigation was redirected to because the requested
     /// catalogue entry is from an older library location.
     moved_game: Option<i64>,
+    /// The game the person last worked on. Tools that are not about one game
+    /// (saves, cards, cheats extras, options) open already knowing it, so the
+    /// game never has to be picked again.
+    active_game: Option<i64>,
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
@@ -709,6 +713,7 @@ impl App {
             library_failure: None,
             library_repair,
             moved_game: None,
+            active_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
@@ -1359,6 +1364,9 @@ impl App {
         {
             workflows.leave_platform_check();
         }
+        if let Some(id) = resolved.game() {
+            self.active_game = Some(id);
+        }
         self.router.go(resolved);
         // Back alone returns to where the person was on a page.
         self.reset_page_scroll = true;
@@ -1427,6 +1435,11 @@ impl App {
         self.simple.all_tools = false;
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
+        // Back and forward land on a game too: that game is the one being
+        // worked on.
+        if let Some(id) = self.router.current.game() {
+            self.active_game = Some(id);
+        }
         self.interacted = true;
         self.preferences_dirty = Some(Instant::now());
         self.screenshots = false;
@@ -1875,6 +1888,11 @@ impl App {
         ) {
             // Files may have moved, also when it stopped part way.
             self.forget_zip_loose_results();
+        }
+        if kind == CanonicalOrganisationJobKind::Rollback {
+            // A bulk rename's Undo changes several journals, also when it
+            // stops part way: read them all again.
+            self.send(0, Command::LoadRepairHistory);
         }
         if kind == CanonicalOrganisationJobKind::Apply {
             // The library rows were re-pointed at the new file names: read
@@ -3258,6 +3276,7 @@ impl eframe::App for App {
         // no longer showing; reload so Game Details reads it.
         self.game_dat_check.poll();
         self.poll_session_checks(ui.ctx());
+        self.poll_rename_rule(ui.ctx());
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
