@@ -211,9 +211,7 @@ pub(super) fn route(action: ReadinessAction, game_id: i64) -> Option<super::rout
     match action {
         ReadinessAction::RecheckReadiness
         | ReadinessAction::LookUpOnline
-        | ReadinessAction::PlayFromZip => {
-            Some(super::routes::Route::Game(game_id))
-        }
+        | ReadinessAction::PlayFromZip => Some(super::routes::Route::Game(game_id)),
         other => super::native_workflows::route_for_action(other, game_id),
     }
 }
