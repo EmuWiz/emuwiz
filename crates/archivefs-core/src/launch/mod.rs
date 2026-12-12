@@ -677,7 +677,8 @@ pub use xemu_command::{
 pub use xemu_execution::{
     LaunchedXemuProcess, XemuLaunchCommandFacts, XemuLaunchExecutionError, XemuLaunchExitReport,
     XemuLaunchPreflightError, XemuLaunchPreflightErrorKind, XemuLaunchRequest,
-    XemuLaunchSpawnError, preflight_and_launch_xemu, preflight_xemu_launch, spawn_xemu,
+    XemuLaunchSpawnError, launch_xemu_from_zip, preflight_and_launch_xemu, preflight_xemu_launch,
+    spawn_xemu,
 };
 pub use xenia_command::{
     XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, XeniaCommandPlan, XeniaCommandSelection,
@@ -686,8 +687,8 @@ pub use xenia_command::{
 pub use xenia_execution::{
     LaunchedXeniaProcess, XeniaLaunchCommandFacts, XeniaLaunchExecutionError,
     XeniaLaunchExitReport, XeniaLaunchPreflightError, XeniaLaunchPreflightErrorKind,
-    XeniaLaunchRequest, XeniaLaunchSpawnError, preflight_and_launch_xenia, preflight_xenia_launch,
-    spawn_xenia,
+    XeniaLaunchRequest, XeniaLaunchSpawnError, launch_xenia_from_zip, preflight_and_launch_xenia,
+    preflight_xenia_launch, spawn_xenia,
 };
 pub use xroar_command::{
     XROAR_SUPPORTED_TAPE_PLATFORM_IDS, XRoarCommand, XRoarCommandPlan, XRoarMediaFormat,

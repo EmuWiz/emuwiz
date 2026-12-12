@@ -65,6 +65,37 @@ pub(crate) struct ReadinessSources<'a> {
     pub(crate) firmware_use: super::firmware_answers::FirmwareUse,
 }
 
+/// Where to look for the emulator that plays a zipped disc, for `system`
+/// ("Xbox" or "Xbox360"). The same places the Launch page looks.
+pub(crate) fn disc_zip_roots(
+    readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
+    system: &str,
+) -> Option<launch_readiness_page::disc_zip::DiscZipRoots> {
+    use launch_readiness_page::disc_zip::DiscZipRoots;
+    if system.eq_ignore_ascii_case("Xbox360") {
+        let (roots, _) = xenia_launch_discovery(
+            &readiness.xenia_profiles,
+            readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
+            archivefs_core::patch_manager::xenia_data_home_from_environment().as_deref(),
+        );
+        return Some(DiscZipRoots::Xbox360(roots));
+    }
+    if system.eq_ignore_ascii_case("Xbox") {
+        let mut roots =
+            archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment().ok()?;
+        roots
+            .explicit_executables
+            .extend(managed_appimage_explicit_executables(
+                &discover_managed_appimage_installations(),
+                "xemu",
+            ));
+        return Some(DiscZipRoots::Xbox(roots));
+    }
+    None
+}
+
 /// Shown on a GameCube or Wii route while the disc's header has not been
 /// read yet, or its storage is not answering.
 const NKIT_NOT_CHECKED_YET: &str = "EmuWiz has not been able to check this disc's format yet. Launch is offered once its storage has answered.";
