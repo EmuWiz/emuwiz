@@ -62,6 +62,11 @@ fn gui_v2_save_vault_keeps_inventory_evidence_when_returning_to_blue_inventory()
     app.saves_states.vault_open = true;
     saves_frame(&context, &mut app, [1280.0, 1200.0]);
     app.saves_states.vault_open = false;
+
+    // The sidebar's Save Centre button also leaves the vault.
+    app.saves_states.vault_open = true;
+    app.go(Route::Section(Section::Saves));
+    assert!(!app.saves_states.vault_open);
     saves_frame(&context, &mut app, [1280.0, 1200.0]);
     let retained = &app.saves_states.inventory.as_ref().unwrap().records[0];
     assert_eq!(retained.path, record.path);
