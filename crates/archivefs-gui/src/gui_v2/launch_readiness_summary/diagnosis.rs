@@ -520,11 +520,31 @@ pub(super) fn mame_shortfall(detail: &str) -> String {
     if files.is_empty() {
         return detail.to_string();
     }
-    let mut said = format!("Your MAME cannot find: {}.", files.join(", "));
+    let mut said = format!("Your MAME cannot find: {}.", first_three(&files));
     if detail.contains("identifies this set as complete") {
         said.push_str(" Your DAT names the game correctly.");
     }
     said
+}
+
+/// Three names and a count of the rest; MAME's own "and N more" is included.
+fn first_three(lists: &[&str]) -> String {
+    let mut names = Vec::new();
+    let mut unnamed = 0usize;
+    for list in lists {
+        let (list, more) = list
+            .rsplit_once(" and ")
+            .and_then(|(head, tail)| Some((head, tail.strip_suffix(" more")?.parse().ok()?)))
+            .unwrap_or((list, 0));
+        unnamed += more;
+        names.extend(list.split(", "));
+    }
+    let hidden = names.len().saturating_sub(3) + unnamed;
+    names.truncate(3);
+    match hidden {
+        0 => names.join(", "),
+        n => format!("{} and {n} more", names.join(", ")),
+    }
 }
 
 /// How a launch check words a refusal: "Atari800 was not started: …",

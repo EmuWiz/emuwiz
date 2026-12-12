@@ -1027,4 +1027,8 @@ fn a_missing_arcade_file_is_said_first_and_briefly() {
         "Your MAME cannot find: a.bin, b.bin."
     );
     assert_eq!(mame_shortfall("another reason"), "another reason");
+    assert_eq!(
+        mame_shortfall("gam: missing files: a, b, c, d, e, f and 3 more"),
+        "Your MAME cannot find: a, b, c and 6 more."
+    );
 }

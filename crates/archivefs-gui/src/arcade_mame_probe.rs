@@ -760,6 +760,8 @@ pub(crate) fn apply_verdict(
         ) {
             continue;
         }
+        // The installed MAME judged this set, not the persisted DAT join.
+        candidate.content.provenance = "this set, as judged by the installed MAME".into();
         if blocked {
             let mut blocker = blocker_for(probe);
             if catalogue == Some(SetState::Complete) {
