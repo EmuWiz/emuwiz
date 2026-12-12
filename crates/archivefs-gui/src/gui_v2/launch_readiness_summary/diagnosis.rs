@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 pub(crate) enum Cause {
     InspectionIncomplete,
     GameFileUnavailable,
+    /// An arcade set that MAME cannot use because files of it are missing.
+    ArcadeSetIncomplete,
     DiscSetProblem,
     DiscSetNeedsReview,
     IdentityNotConfirmed,
@@ -101,6 +103,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
             Some(ReadinessAction::CheckGamesFolder),
         ),
+        Cause::ArcadeSetIncomplete => (
+            "This arcade set is incomplete",
+            "MAME needs every file of this set. Some are missing from your library. Your files are unchanged.",
+            Some(ReadinessAction::CheckGamesFolder),
+        ),
         Cause::GameFileUnavailable => (
             "The game file can't be found",
             "The library remembers this game, but its file or drive can't be reached right now. It may have moved, or its drive may be disconnected.",
@@ -171,6 +178,53 @@ struct Wording {
     why: &'static str,
     fix: Option<ReadinessAction>,
 }
+
+const ARCADE_CATALOGUE_NEEDED: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "A MAME catalogue needs setting up",
+    why: "The game's files are there, but EmuWiz has no checked MAME catalogue to tell which arcade game they are. Set it up once and this game becomes ready. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpArcadeVerification),
+};
+
+const ARCADE_NOT_VERIFIED: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "This arcade game is not verified yet",
+    why: "The game's files are there, but it has not been checked against your MAME catalogue. Verifying only reads the files and never changes them.",
+    fix: Some(ReadinessAction::SetUpArcadeVerification),
+};
+
+const ARCADE_NEEDS_REVIEW: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "This arcade set needs a closer look",
+    why: "EmuWiz's evidence for this set does not allow starting it, and checking the catalogue again will not change that by itself. The technical details say why. Your files are unchanged.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
+/// Whether a MAME set blocker is about something other than a catalogue that
+/// was never checked against this game: stale or changed evidence, an
+/// identity mismatch, or a verdict that needs review.
+pub(super) fn arcade_needs_review(kind: LaunchBlockerKind, detail: &str) -> bool {
+    match kind {
+        LaunchBlockerKind::MameSetIdentityUnavailable => true,
+        LaunchBlockerKind::MameSetVerdictUnavailable => [
+            "lacks current disk/dependency declarations",
+            "evidence is unverified",
+            "requires review",
+            "changed",
+            "no longer",
+        ]
+        .iter()
+        .any(|phrase| detail.contains(phrase)),
+        _ => false,
+    }
+}
+
+const ARCADE_SET_INCOMPLETE: Wording = Wording {
+    cause: Cause::ArcadeSetIncomplete,
+    title: "This arcade set is incomplete",
+    why: "MAME needs every file of this set (and any parent set it depends on). Some are missing from your library. Your files are unchanged.",
+    fix: Some(ReadinessAction::CheckGamesFolder),
+};
 
 const XEMU_NEEDS_DISC_IMAGE: Wording = Wording {
     cause: Cause::FormatUnsupported,
@@ -244,6 +298,10 @@ const MESEN_NEEDS_DIRECT_FILE: Wording = Wording {
 fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
     use LaunchBlockerKind::*;
     Some(match kind {
+        ContentNotResolved if adapter == Some("mame") => ARCADE_CATALOGUE_NEEDED,
+        MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
+        MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
+        MameSetIncomplete => ARCADE_SET_INCOMPLETE,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
         RequiredFirmwareMissing if adapter == Some("xemu") => XEMU_SYSTEM_FILES,
@@ -337,6 +395,13 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         LaunchTarget::RetroArchCore { platform_id, .. } if platform_id.starts_with("Amiga") => {
             Some(RETROARCH_AMIGA)
         }
+        // An arcade game's RetroArch (FBNeo/MAME core) option reads its files
+        // from the same MAME catalogue, so its reasons are the arcade ones.
+        LaunchTarget::RetroArchCore { platform_id, .. }
+            if platform_id.eq_ignore_ascii_case("arcade") =>
+        {
+            Some("mame")
+        }
         LaunchTarget::RetroArchCore { .. } => None,
     };
     // One finding per cause. The first blocker with exact words speaks for
@@ -367,6 +432,9 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         }
         let wording = own_refusal(blocker, adapter)
             .map(|(wording, _)| wording)
+            .or_else(|| {
+                arcade_needs_review(blocker.kind, &blocker.detail).then_some(ARCADE_NEEDS_REVIEW)
+            })
             .or_else(|| specific(blocker.kind, adapter));
         push(
             wording.map_or_else(|| classify(blocker.kind), |wording| wording.cause),

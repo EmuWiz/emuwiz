@@ -1760,6 +1760,9 @@ impl NativeWorkflows {
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
         }
+        if action == ReadinessAction::SetUpArcadeVerification {
+            self.app.sources_ui.arcade_setup_requested = true;
+        }
         route_for_action(action, game_id)
     }
 
@@ -6744,6 +6747,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::ReviewIdentity
         | ReadinessAction::VerifyIdentity
         | ReadinessAction::ChooseSystem => Some(Route::ReviewIdentity(game_id)),
+        ReadinessAction::SetUpArcadeVerification => Some(Route::PlatformCheck("Arcade".into())),
         ReadinessAction::CheckGamesFolder => Some(Route::Section(Section::Sources)),
         ReadinessAction::ReviewProblem => Some(Route::Section(Section::Problems)),
     }

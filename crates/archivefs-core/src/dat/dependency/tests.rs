@@ -1790,12 +1790,44 @@ mod devices {
         host.device_refs = vec![device_ref("dev")];
         let mut target = as_device(game("dev", Vec::new()));
         target.sample_of = Some("shared".into());
+        target.samples = vec![DatSampleEntry {
+            name: Some("payout".into()),
+        }];
         let games = vec![target, host];
         let resolved = resolve(&games, &verifying(&games, &[(1, 0)]));
         assert_eq!(
             only_outcome(&resolved, "host", DependencyKind::Device),
             DependencyOutcome::Unsupported
         );
+        assert_ne!(resolved["host"].0, SetState::Complete);
+    }
+
+    /// Owner-agreed narrowing (AUTODAT, 2026-12-11): MAME 0.174 writes a stray
+    /// `sampleof` on device nodes. A device with no `<sample>` children has no
+    /// sample files to require, so its `sampleof` alone is no dependency. An
+    /// ordinary machine's `sampleof` still blocks (next test), and so does a
+    /// device that declares samples (the tests above and below).
+    #[test]
+    fn a_device_with_a_stray_sampleof_and_no_samples_does_not_block_the_host() {
+        let mut host = game("host", vec![rom("h.bin", 'h')]);
+        host.device_refs = vec![device_ref("dev")];
+        let mut target = as_device(game("dev", Vec::new()));
+        target.sample_of = Some("shared".into());
+        let games = vec![target, host];
+        let resolved = resolve(&games, &verifying(&games, &[(1, 0)]));
+        assert_eq!(
+            only_outcome(&resolved, "host", DependencyKind::Device),
+            DependencyOutcome::Satisfied
+        );
+        assert_eq!(resolved["host"].0, SetState::Complete);
+    }
+
+    #[test]
+    fn an_ordinary_machine_with_sampleof_and_no_samples_still_blocks_its_own_completion() {
+        let mut host = game("host", vec![rom("h.bin", 'h')]);
+        host.sample_of = Some("shared".into());
+        let games = vec![host];
+        let resolved = resolve(&games, &verifying(&games, &[(0, 0)]));
         assert_ne!(resolved["host"].0, SetState::Complete);
     }
 
@@ -1842,6 +1874,9 @@ mod devices {
         outer.device_refs = vec![device_ref("inner")];
         let mut inner = as_device(game("inner", Vec::new()));
         inner.sample_of = Some("shared".into());
+        inner.samples = vec![DatSampleEntry {
+            name: Some("payout".into()),
+        }];
         let games = vec![inner, outer, host];
         let resolved = resolve(&games, &verifying(&games, &[]));
         assert_eq!(
@@ -2717,6 +2752,9 @@ mod false_complete_attacks {
         host.device_refs = vec![device_ref("dev")];
         let mut target = as_device(game("dev", Vec::new()));
         target.sample_of = Some("shared".into());
+        target.samples = vec![DatSampleEntry {
+            name: Some("payout".into()),
+        }];
         let games = vec![target, host];
         let resolved = resolve(&games, &verifying(&games, &[(1, 0)]));
         assert_not_complete(&resolved, "host");
@@ -2743,6 +2781,9 @@ mod false_complete_attacks {
         outer.device_refs = vec![device_ref("inner")];
         let mut inner = as_device(game("inner", Vec::new()));
         inner.sample_of = Some("shared".into());
+        inner.samples = vec![DatSampleEntry {
+            name: Some("payout".into()),
+        }];
         let games = vec![inner, outer, host];
         let resolved = resolve(&games, &verifying(&games, &[]));
         assert_not_complete(&resolved, "host");
