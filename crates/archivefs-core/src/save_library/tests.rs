@@ -2032,3 +2032,21 @@ fn zstd_member_zip(frame: &[u8], uncompressed: u32) -> Vec<u8> {
     out.extend(0u16.to_le_bytes());
     out
 }
+
+#[test]
+fn found_cards_are_exactly_the_cards_load_reads() {
+    let world = world();
+    let library = load(&world.roots);
+    assert!(!library.cards.is_empty(), "the fixture holds cards");
+    let mut read: Vec<PathBuf> = library.cards.iter().map(|card| card.path.clone()).collect();
+    read.sort();
+    let mut found: Vec<PathBuf> = found_cards(&world.roots)
+        .into_iter()
+        .map(|card| card.path)
+        .collect();
+    found.sort();
+    assert_eq!(
+        found, read,
+        "one search feeds both the list and the reading"
+    );
+}

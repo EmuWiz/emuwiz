@@ -359,6 +359,13 @@ pub fn find_configured_cards() -> CardSearch {
             }),
         );
     }
+    // The Saves page also reads every emulator install EmuWiz knows or was
+    // pointed at (an AppImage or portable PCSX2 next to a native one, a
+    // custom folder). Its search is the most complete, so its cards are
+    // listed here too and the two pages agree.
+    cards.extend(crate::save_library::found_cards(
+        &crate::save_library::SearchRoots::live(crate::save_library::storage::Guard::default()),
+    ));
     let cards = without_duplicates(cards);
     CardSearch {
         cards,
