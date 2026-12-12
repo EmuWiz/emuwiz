@@ -1052,15 +1052,18 @@ impl<'a> BulkRenames<'a> {
         use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
         let mut entries = Vec::new();
         for (id, steps) in &self.groups {
-            // The step Undo is opened on: one whose Undo did not finish, else
-            // the newest one still renamed, else the newest.
+            // The step Undo is opened on: the newest one still renamed, else
+            // one whose Undo did not finish, else the newest.
             let representative = steps
                 .iter()
-                .find(|(_, step)| step.state == TransactionState::RollbackFailed)
+                .rev()
+                .find(|(_, step)| {
+                    step.state == TransactionState::Applied && applied_count(step) > 0
+                })
                 .or_else(|| {
-                    steps.iter().rev().find(|(_, step)| {
-                        applied_count(step) > 0 && step.state == TransactionState::Applied
-                    })
+                    steps
+                        .iter()
+                        .find(|(_, step)| step.state == TransactionState::RollbackFailed)
                 })
                 .or_else(|| steps.last());
             let Some((_, representative)) = representative else {
@@ -1498,6 +1501,9 @@ fn check_entry(entry: &TransactionEntry, blockers: &mut Vec<Blocker>) {
     }
 }
 
+/// Said by the preview and the confirmation of a bulk rename's Undo.
+const STAY_RENAMED: &str = "cannot be put back now and will stay renamed";
+
 /// A read-only, bounded look at whether undo still looks safe. It compares
 /// recorded sizes, times and identities with what is on disk right now and
 /// changes nothing. The backend repeats the full verification when undo runs,
@@ -1555,6 +1561,20 @@ pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
     };
     let not_checked = applied.saturating_sub(checked);
     let mut warnings = Vec::new();
+    let bulk =
+        archivefs_core::dat::rom_organisation::game_rename::rename_group_of(transaction).is_some();
+    let owned = blockers
+        .iter()
+        .any(|blocker| matches!(blocker, Blocker::WorkflowOwned(_)));
+    if bulk && !owned && !blockers.is_empty() && blockers.len() < checked {
+        // Only the first items are looked at, so there may be more.
+        warnings.push(format!(
+            "{}{} {STAY_RENAMED}; the others are put back.",
+            if not_checked > 0 { "At least " } else { "" },
+            plural(blockers.len(), "file", "files"),
+        ));
+        warnings.extend(blockers.drain(..).take(5).map(|blocker| blocker.describe()));
+    }
     if not_checked > 0 {
         warnings.push(format!(
             "{} not checked here; they are fully re-verified when you undo.",
@@ -2195,6 +2215,15 @@ impl super::App {
                         crate::rom_organisation_page::undo_confirmation_lines(&transaction, 8)
                     {
                         ui.label(line);
+                    }
+                    for warning in view
+                        .previews
+                        .get(&id)
+                        .into_iter()
+                        .flat_map(|preview| &preview.warnings)
+                        .filter(|warning| warning.contains(STAY_RENAMED))
+                    {
+                        ui.strong(warning);
                     }
                     ui.label(ORGANISATION_UNDO_RECHECK);
                     if busy {

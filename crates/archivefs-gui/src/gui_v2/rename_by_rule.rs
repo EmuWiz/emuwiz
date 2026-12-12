@@ -601,6 +601,12 @@ impl RuleState {
         }
     }
 
+    pub fn apply_cancel_requested(&self) -> bool {
+        self.apply_control
+            .as_ref()
+            .is_some_and(|control| control.cancel.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// (batch being worked on, batches in all) while an Apply runs.
     pub fn apply_step(&self) -> Option<(usize, usize)> {
         self.apply_control.as_ref().map(|control| {
@@ -943,7 +949,11 @@ pub(super) fn show_rule_card(
                 })
                 .size(page_kit::BODY),
             );
-            if page_kit::secondary_button(ui, "Cancel before the next batch").clicked() {
+            if state.apply_cancel_requested() {
+                ui.label(format!(
+                    "Stopping after this group of up to {APPLY_CHUNK} games."
+                ));
+            } else if page_kit::secondary_button(ui, "Cancel before the next batch").clicked() {
                 state.cancel_apply();
             }
         }
@@ -2016,18 +2026,30 @@ mod tests {
             crate::rom_organisation_page::undo_confirmation_heading(&row.transaction)
                 .contains("bulk rename of 3 games"),
         );
-        // Something now sits where the first batch's old name was: that step
-        // cannot go back, and the row says what is and is not back.
-        std::fs::write(&games[0].path, "in the way").unwrap();
+        // Something now sits where the LAST batch's old name was, the one
+        // undone first: the other batches still go back, and the row says
+        // what is and is not back. The preview still offers the Undo.
+        std::fs::write(&games[2].path, "in the way").unwrap();
+        let preview = super::super::history_view::check_undo_safety(row);
+        assert!(preview.safe());
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("1 file cannot be put back")),
+            "{:?}",
+            preview.warnings
+        );
         undo(&context, &mut app);
-        assert!(games[1].path.exists() && games[2].path.exists());
+        assert!(games[0].path.exists() && games[1].path.exists());
+        assert_eq!(std::fs::read(&games[2].path).unwrap(), b"in the way");
         let (context, mut app) = restarted();
         assert_eq!(app.history_view.entries.len(), 1, "still one row");
         assert_eq!(
             app.history_view.entries[0].outcome,
             Outcome::PartlyPutBack { back: 2, still: 1 }
         );
-        std::fs::remove_file(&games[0].path).unwrap();
+        std::fs::remove_file(&games[2].path).unwrap();
         undo(&context, &mut app);
         assert!(
             games.iter().all(|g| g.path.exists()),
