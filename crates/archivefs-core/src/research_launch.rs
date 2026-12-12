@@ -235,7 +235,7 @@ fn safe_stem(rom: &Path) -> String {
 
 /// N64 codes are hexadecimal; other systems also have lettered codes with
 /// dashes (Game Genie).
-fn cheat_text(cheat: &ResearchCheat<'_>, lettered: bool) -> Result<String, Refusal> {
+fn cheat_text(cheat: &ResearchCheat<'_>, lettered: bool, enabled: bool) -> Result<String, Refusal> {
     let code_ok = !cheat.code.is_empty()
         && cheat.code.len() <= 400
         && cheat.code.chars().all(|c| {
@@ -254,7 +254,7 @@ fn cheat_text(cheat: &ResearchCheat<'_>, lettered: bool) -> Result<String, Refus
         return Err(Refusal::BadCheat);
     }
     Ok(format!(
-        "cheats = 1\n\ncheat0_desc = \"{}\"\ncheat0_code = \"{}\"\ncheat0_enable = true\n",
+        "cheats = 1\n\ncheat0_desc = \"{}\"\ncheat0_code = \"{}\"\ncheat0_enable = {enabled}\n",
         cheat.description, cheat.code
     ))
 }
@@ -344,7 +344,7 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     let cheat_text = request
         .cheat
         .as_ref()
-        .map(|cheat| cheat_text(cheat, !n64))
+        .map(|cheat| cheat_text(cheat, !n64, !request.launch.cheat_after_boot))
         .transpose()?;
     // Core settings only from the finder's fixed list; bindings from ours.
     let options = request
@@ -454,9 +454,15 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
             .ok()
             .map(|_| scratch.join("autoconfig"))
     });
+    let after_boot = cheat_text.is_some() && request.launch.cheat_after_boot;
+    let toggle = if after_boot {
+        "input_cheat_toggle = \"u\"\n"
+    } else {
+        ""
+    };
     write(
         scratch.join("cfg/retroarch.cfg"),
-        (config_text(&scratch, autoconfig.as_deref()) + &bindings).as_bytes(),
+        (config_text(&scratch, autoconfig.as_deref()) + &bindings + toggle).as_bytes(),
     )?;
 
     let config = scratch.join("cfg/retroarch.cfg");
@@ -519,11 +525,13 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     }
     let mut instructions = request.launch.steps.clone();
     if cheat_text.is_some() {
-        instructions.insert(
-            0,
+        let note = if after_boot {
+            "The cheat starts switched off so the game can boot. Press U on the keyboard to switch \
+             it on when the steps say."
+        } else {
             "The cheat for this discovery is already switched on in this disposable session."
-                .into(),
-        );
+        };
+        instructions.insert(0, note.into());
     }
     instructions.push(
         "This is a disposable session: your own saves, settings and game file are not touched, and \
@@ -569,6 +577,7 @@ mod tests {
             input_bindings: vec![],
             rom_sha1: hex(&Sha1::digest(&z64)),
             core_sha256: sha256_hex(b"a pretend core"),
+            cheat_after_boot: false,
             verified_with: "RetroArch 1.22.2".into(),
             steps: vec!["Hold L+R".into()],
             needs: vec![],
@@ -923,5 +932,25 @@ mod tests {
             prepare(&request(&w, Some(cheat))).unwrap_err(),
             Refusal::BadCheat
         );
+    }
+
+    #[test]
+    fn a_cheat_that_would_stop_the_boot_starts_off_with_a_key_to_switch_it_on() {
+        let mut w = world_for("genesis_plus_gx_libretro", "Circus.md");
+        w.launch.cheat_after_boot = true;
+        let cheat = ResearchCheat {
+            description: "Test mode",
+            code: "00BDA2:0000",
+        };
+        let prepared = prepare(&request(&w, Some(cheat))).unwrap();
+        let cht = prepared.scratch.join("cheats/Genesis Plus GX/Circus.cht");
+        assert!(
+            std::fs::read_to_string(cht)
+                .unwrap()
+                .contains("cheat0_enable = false")
+        );
+        let config = std::fs::read_to_string(prepared.scratch.join("cfg/retroarch.cfg")).unwrap();
+        assert!(config.contains("input_cheat_toggle = \"u\""));
+        assert!(prepared.instructions[0].contains("Press U"));
     }
 }
