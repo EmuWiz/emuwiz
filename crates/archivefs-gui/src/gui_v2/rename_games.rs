@@ -180,8 +180,7 @@ impl App {
         platforms.sort_by(|a, b| a.0.cmp(&b.0));
         // The banner's picture already has him in it.
         let mascot = None;
-        let folded =
-            !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);
+        let folded = !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);
         let mut action = {
             let input = PageInput {
                 mascot,

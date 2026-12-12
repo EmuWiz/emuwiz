@@ -340,7 +340,19 @@ impl GameCheats {
                 let usable = c.stage == Stage::BehaviourVerified;
                 let mut on = c.enabled;
                 let name = egui::RichText::new(&c.name).size(page_kit::BODY).strong();
-                let tick = ui.add_enabled(usable || on, egui::Checkbox::new(&mut on, name));
+                // The one control here that matters most: a clear, lit box.
+                let tick = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().icon_width = 24.0;
+                        ui.spacing_mut().icon_width_inner = 14.0;
+                        let accent = crate::ui::theme::accent(ui);
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        for w in [&mut widgets.inactive, &mut widgets.hovered] {
+                            w.bg_stroke = egui::Stroke::new(1.5, accent);
+                        }
+                        ui.add_enabled(usable || on, egui::Checkbox::new(&mut on, name))
+                    })
+                    .inner;
                 let tick = if usable {
                     tick
                 } else {
