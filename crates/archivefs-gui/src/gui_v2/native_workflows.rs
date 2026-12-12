@@ -585,6 +585,15 @@ impl NativeWorkflows {
             .map(|system| (game.archive.absolute_path.clone(), system));
     }
 
+    /// The system the library lists `path` under, as last handed over.
+    fn filed_system(&self, path: &Path) -> Option<&str> {
+        self.app
+            .catalogued_platform_hint
+            .as_ref()
+            .filter(|(filed, _)| filed == path)
+            .map(|(_, system)| system.as_str())
+    }
+
     /// Hand the page's own catalogue row to the launch planner (see
     /// `ArchiveFsApp::catalogued_scummvm_folder`).
     pub(super) fn note_catalogue_row(&mut self, archive: &archivefs_core::PersistedArchive) {
@@ -1684,7 +1693,11 @@ impl NativeWorkflows {
             &input,
             &launch_readiness_summary::host_flatpak_graphics(),
         );
-        launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        launch_readiness_summary::note_known_unplayable(
+            &mut summary,
+            path,
+            self.filed_system(path),
+        );
         self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
@@ -2069,7 +2082,11 @@ impl NativeWorkflows {
             &input,
             &launch_readiness_summary::host_flatpak_graphics(),
         );
-        launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        launch_readiness_summary::note_known_unplayable(
+            &mut summary,
+            path,
+            self.filed_system(path),
+        );
         self.note_source_availability(&mut summary, path, repaint);
         Some(summary)
     }
