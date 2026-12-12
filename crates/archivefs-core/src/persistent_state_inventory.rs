@@ -353,8 +353,13 @@ fn inspect_path(
     container_path: Option<PathBuf>,
     inventory: &mut PersistentStateInventory,
 ) -> Result<(), PersistentStateInventoryError> {
-    if is_memory_card_candidate(path, root.emulator)
+    // A file under a memory card root (a RetroArch `.srm` card, say) is read
+    // whatever its extension, but then only a proven card format counts.
+    let named_like_card = is_memory_card_candidate(path, root.emulator);
+    let under_card_root = root.state_type_hint == Some(PersistentStateType::MemoryCard);
+    if (named_like_card || under_card_root)
         && let Ok(card) = inspect_memory_card(path)
+        && (named_like_card || card.format != MemoryCardFormat::Unknown)
     {
         add_memory_card_records(root, path, card, inventory)?;
         return Ok(());

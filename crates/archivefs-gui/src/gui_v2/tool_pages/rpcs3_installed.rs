@@ -22,8 +22,9 @@ use archivefs_core::launch::process_spawn::{
     PreparedProcessCommand, WatchedProcess, spawn_watched_process,
 };
 use archivefs_core::launch::rpcs3_installed::{
-    InstalledPs3Kind, Ps3InstalledEntry, Rpcs3InstalledProfile, Rpcs3InstalledScan,
-    installed_ps3_entry_play_command, join_installed_with_library, scan_rpcs3_installed,
+    InstalledPs3Kind, Ps3InstalledEntry, Rpcs3HddLocation, Rpcs3InstalledProfile,
+    Rpcs3InstalledScan, installed_ps3_entry_play_command, join_installed_with_library,
+    rpcs3_dev_flash_location, scan_rpcs3_installed,
 };
 use archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots;
 use eframe::egui::{self, RichText};
@@ -211,11 +212,14 @@ impl State {
                 }
             }
         }
-        if self
+        let ended = self
             .playing
             .as_mut()
-            .is_some_and(|(_, process)| process.poll().is_some())
-        {
+            .and_then(|(_, process)| process.poll().map(ended_message));
+        if let Some(message) = ended {
+            if message.is_some() {
+                self.message = message;
+            }
             self.playing = None;
         }
     }
@@ -290,14 +294,65 @@ impl State {
         self.message = None;
         let (binding, dev_hdd0, title_id) =
             (binding.clone(), dev_hdd0.clone(), title_id.to_string());
+        let configuration = profile.configuration_path.clone();
         let context = context.clone();
         crate::gui_v2::backend::spawn_worker(move || {
-            let _ = sender.send(installed_ps3_entry_play_command(
-                &binding, &dev_hdd0, &title_id,
-            ));
+            let _ = sender.send(match firmware_missing_guidance(&configuration) {
+                Some(guidance) => Err(guidance),
+                None => installed_ps3_entry_play_command(&binding, &dev_hdd0, &title_id),
+            });
             context.request_repaint();
         });
     }
+}
+
+/// Where Sony publishes the PS3 system software RPCS3 needs. EmuWiz never
+/// downloads or installs it.
+pub(crate) const PS3_FIRMWARE_URL: &str =
+    "https://www.playstation.com/en-us/support/hardware/ps3/system-software/";
+
+/// The plain guidance when this RPCS3 profile has no PS3 system software
+/// (firmware): RPCS3 cannot start any game without it, and its own error
+/// window is all a first-time player would otherwise see. `None` when the
+/// profile has it, or when its `vfs.yml` names a place EmuWiz cannot work out:
+/// RPCS3 then decides for itself. Reads only; nothing is installed.
+fn firmware_missing_guidance(configuration: &Path) -> Option<String> {
+    let folder = match rpcs3_dev_flash_location(configuration) {
+        Rpcs3HddLocation::Default(path) | Rpcs3HddLocation::Custom(path) => path,
+        Rpcs3HddLocation::Unresolved(_) => return None,
+    };
+    let installed = std::fs::read_dir(folder)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false);
+    (!installed).then(|| {
+        format!(
+            "RPCS3 has no PlayStation 3 system software yet, so it cannot start any game. Download the official update file (PS3UPDAT.PUP) from {PS3_FIRMWARE_URL}, then in RPCS3 choose File > Install Firmware. EmuWiz never downloads or installs it for you."
+        )
+    })
+}
+
+/// What to tell the player when RPCS3 stops: nothing for a normal exit, and
+/// a plain line (with the first line RPCS3 printed) when it stopped with an
+/// error, so a start that fails at once is never silent.
+fn ended_message(
+    report: &archivefs_core::launch::process_spawn::ProcessExitReport,
+) -> Option<String> {
+    let how = match &report.status {
+        Ok(status) if status.success() => return None,
+        Ok(status) => status.to_string(),
+        Err(_) => "its exit could not be read".to_string(),
+    };
+    let first_line: String = String::from_utf8_lossy(&report.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().filter(|c| !c.is_control()).take(160).collect())
+        .unwrap_or_default();
+    Some(if first_line.is_empty() {
+        format!("RPCS3 stopped with an error ({how}).")
+    } else {
+        format!("RPCS3 stopped with an error ({how}): {first_line}")
+    })
 }
 
 /// What the page should say for a finished check. Pure, for tests.
@@ -639,7 +694,18 @@ pub(in crate::gui_v2) struct InstalledPlay {
     pub playing: bool,
     /// What went wrong the last time Play was pressed.
     pub message: Option<String>,
+    /// The game is installed and readable, but no RPCS3 EmuWiz can launch
+    /// it with was found: the way out is Emulator Setup.
+    pub rpcs3_missing: bool,
 }
+
+/// What to do when an installed game's own RPCS3 was not found. EmuWiz
+/// never starts the game with a different RPCS3 profile: its saves and
+/// trophies would end up somewhere else.
+pub(in crate::gui_v2) const RPCS3_MISSING_GUIDANCE: &str = "Install RPCS3 or choose its \
+     program in Emulator Setup, then this game can start. EmuWiz will not start it with a \
+     different RPCS3 profile, because its saves and trophies would end up in another place.";
+pub(in crate::gui_v2) const SET_UP_RPCS3: &str = "Set up RPCS3";
 
 impl App {
     /// Keeps the check of RPCS3 going (on a worker) and says whether Play
@@ -670,6 +736,9 @@ impl App {
                 .as_ref()
                 .is_some_and(|(title_id, _)| *title_id == row.identity.stable_id),
             message: state.message.clone(),
+            rpcs3_missing: scanned
+                && row.last_check == InstalledCheck::Installed
+                && profile.is_none_or(|profile| profile.binding.is_err()),
         })
     }
 
@@ -806,6 +875,7 @@ impl App {
             idle,
             playing,
             message,
+            rpcs3_missing,
         }) = self.installed_play_state(ui.ctx(), id)
         else {
             return;
@@ -844,6 +914,12 @@ impl App {
         }
         if let Err(reason) = &offer {
             ui.label(RichText::new(reason).color(ui.visuals().warn_fg_color));
+        }
+        if rpcs3_missing {
+            ui.label(RPCS3_MISSING_GUIDANCE);
+            if ui.button(SET_UP_RPCS3).clicked() {
+                self.go(Route::Section(Section::Emulators));
+            }
         }
         if let Some(message) = &message {
             ui.label(RichText::new(message).color(ui.visuals().warn_fg_color));
@@ -926,6 +1002,53 @@ mod tests {
     use archivefs_core::launch::rpcs3_installed::Ps3InstalledInventory;
     use archivefs_core::patch_manager::Rpcs3InstallationType;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_failed_start_is_told_to_the_player_and_a_normal_exit_is_silent() {
+        use archivefs_core::launch::process_spawn::ProcessExitReport;
+        use std::os::unix::process::ExitStatusExt;
+        let report = |code: i32, stderr: &str| ProcessExitReport {
+            status: Ok(std::process::ExitStatus::from_raw(code << 8)),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        assert_eq!(ended_message(&report(0, "")), None);
+        let failed = ended_message(&report(1, "\nfuse: device not found\nmore")).unwrap();
+        assert!(failed.contains("stopped with an error"), "{failed}");
+        assert!(failed.contains("fuse: device not found"), "{failed}");
+        assert!(!failed.contains("more"), "only the first line: {failed}");
+    }
+
+    #[test]
+    fn missing_firmware_is_explained_with_the_official_link_and_present_firmware_is_not() {
+        let dir = std::env::temp_dir().join(format!("ps3-fw-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let guidance = firmware_missing_guidance(&dir).expect("no dev_flash");
+        assert!(guidance.contains(PS3_FIRMWARE_URL), "{guidance}");
+        assert!(guidance.contains("File > Install Firmware"), "{guidance}");
+        std::fs::create_dir_all(dir.join("dev_flash/sys")).unwrap();
+        assert_eq!(firmware_missing_guidance(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firmware_is_looked_for_where_rpcs3s_own_vfs_file_says_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("rpcs3");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(elsewhere.join("sys")).unwrap();
+        let write = |text: &str| std::fs::write(profile.join("vfs.yml"), text).unwrap();
+        // Installed in the folder the file names: Play is not blocked.
+        write(&format!("/dev_flash/: {}/\n", elsewhere.display()));
+        assert_eq!(firmware_missing_guidance(&profile), None);
+        // The named folder is empty: the default folder does not count for it.
+        std::fs::create_dir_all(profile.join("dev_flash/sys")).unwrap();
+        write(&format!("/dev_flash/: {}/empty/\n", dir.path().display()));
+        assert!(firmware_missing_guidance(&profile).is_some());
+        // A place EmuWiz cannot work out is left to RPCS3.
+        write("/dev_flash/: $(HomeDir)dev_flash/\n");
+        assert_eq!(firmware_missing_guidance(&profile), None);
+    }
 
     fn profile(inventory: Ps3InstalledInventory, note: Option<&str>) -> Rpcs3InstalledProfile {
         Rpcs3InstalledProfile {

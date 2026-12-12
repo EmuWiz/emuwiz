@@ -1307,3 +1307,70 @@ fn history_tells_rom_m_predictions_from_confirmed_results() {
     );
     assert!(!confirmed.iter().any(|l| l.contains("backup")));
 }
+
+/// One step of a bulk rename, as the engine marks it.
+fn bulk_step(group: &str, id: &str, step: usize, state: EntryState) -> RenameTransaction {
+    use archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY;
+    let mut entry = item(
+        &format!("/library/{id}.nes"),
+        &format!("/library/{id}2.nes"),
+        state,
+    );
+    entry.unknown.insert(
+        RENAME_GROUP_KEY.into(),
+        serde_json::json!({"id": group, "step": step, "of": 4, "games": 4}),
+    );
+    let whole = match state {
+        EntryState::RolledBack => TransactionState::RolledBack,
+        EntryState::Planned => TransactionState::Planned,
+        _ => TransactionState::Applied,
+    };
+    tx(id, whole, vec![entry])
+}
+
+#[test]
+fn a_partly_undone_or_stopped_bulk_rename_says_what_is_back() {
+    let steps = [
+        bulk_step("bulk-1", "a", 1, EntryState::Applied),
+        bulk_step("bulk-1", "b", 2, EntryState::RolledBack),
+        bulk_step("bulk-1", "c", 3, EntryState::Planned),
+    ];
+    let rows = build_entries(&sources(&steps, &[]), None);
+    assert_eq!(rows.len(), 2, "the unfinished step keeps its own row");
+    let bulk = rows
+        .iter()
+        .find(|row| row.summary.contains("bulk rename"))
+        .expect("the grouped row");
+    assert_eq!(bulk.outcome, Outcome::PartlyPutBack { back: 1, still: 1 });
+    assert_eq!(bulk.undo, UndoStatus::Available);
+    assert_eq!(bulk.transaction_id, "a", "Undo opens a step still renamed");
+    assert!(
+        bulk.summary.contains("stopped after 3 of 4 steps"),
+        "{}",
+        bulk.summary
+    );
+    assert!(
+        bulk.summary.contains("1 step is listed separately"),
+        "{}",
+        bulk.summary
+    );
+}
+
+#[test]
+fn unrelated_renames_are_never_grouped() {
+    let apart = [
+        tx(
+            "a",
+            TransactionState::Applied,
+            renames(1, EntryState::Applied),
+        ),
+        tx(
+            "b",
+            TransactionState::Applied,
+            renames(1, EntryState::Applied),
+        ),
+        bulk_step("bulk-1", "c", 1, EntryState::Applied),
+        bulk_step("bulk-2", "d", 1, EntryState::Applied),
+    ];
+    assert_eq!(build_entries(&sources(&apart, &[]), None).len(), 4);
+}

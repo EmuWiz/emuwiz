@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, NameSource, PreviewControl, RuleGame, RuleRow,
-    apply_by_rule_in_group, recheck_rule_candidate, rule_previews,
+    CandidateName, NameSource, PreviewControl, RuleGame, RuleRow, apply_by_rule_in_group,
+    recheck_rule_candidate, rule_previews,
 };
 use eframe::egui;
 
@@ -160,8 +160,10 @@ pub(super) enum RowFilter {
     Suggested,
 }
 
-/// Draws one game's cover: its file, title and system.
-pub(super) type CoverPainter<'a> = dyn FnMut(&mut egui::Ui, &std::path::Path, &str, &str) + 'a;
+/// Draws one game's cover from its file, title and system, and answers the
+/// file's size when the library holds it.
+pub(super) type CoverPainter<'a> =
+    dyn FnMut(&mut egui::Ui, &std::path::Path, &str, &str) -> Option<u64> + 'a;
 
 #[derive(Default)]
 pub(super) struct RuleState {
@@ -213,6 +215,10 @@ pub(super) struct RuleState {
     /// Games per Apply batch; 0 means [`APPLY_CHUNK`] (a test sets it small).
     pub apply_chunk: usize,
     apply_total: usize,
+    /// The Activity job of the running Apply.
+    activity: Option<u64>,
+    /// How the last Apply ended, for Activity: (something failed, stopped).
+    apply_ended: (bool, bool),
     /// What each game of the running Apply renames, for the result message.
     apply_counts: std::collections::HashMap<
         std::path::PathBuf,
@@ -604,6 +610,7 @@ impl RuleState {
                 Err(why) => failed.push(format!("{}: {why}", path.display())),
             }
         }
+        self.apply_ended = (!failed.is_empty() || done.is_empty(), not_started_games > 0);
         self.message = Some(apply_message(
             &done_counts,
             not_started_games,
@@ -629,6 +636,12 @@ impl RuleState {
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    pub fn apply_cancel_requested(&self) -> bool {
+        self.apply_control
+            .as_ref()
+            .is_some_and(|control| control.cancel.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// (batch being worked on, batches in all) while an Apply runs.
@@ -824,18 +837,64 @@ impl App {
         }
     }
 
-    pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
-        if let Some(renamed) = self.rename_rule.poll() {
+    /// Collects the rename workers every frame, whatever page is open, and
+    /// keeps Activity saying that an Apply is running.
+    pub(super) fn poll_rename_rule(&mut self, ctx: &egui::Context) {
+        let finished = self.rename_rule.poll();
+        self.track_rename_activity();
+        if let Some(renamed) = finished {
             if !renamed.is_empty() {
                 self.game_rename.reload_pending = true;
                 self.send(0, super::Command::LoadRepairHistory);
             }
-            ui.ctx().request_repaint();
+            ctx.request_repaint();
         }
         if self.rename_rule.busy() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    fn track_rename_activity(&mut self) {
+        match (self.rename_rule.apply_progress(), self.rename_rule.activity) {
+            (Some(_), None) => {
+                // Cancel stays on the Rename page, between whole batches.
+                let id = self.activity.queue_with(
+                    "Renaming games",
+                    super::routes::Route::RenameGames,
+                    super::activity::CancelPolicy::NotCancellable,
+                );
+                self.activity.start(id);
+                self.rename_rule.activity = Some(id);
+            }
+            (None, Some(id)) => {
+                let message = self.rename_rule.message.clone().unwrap_or_default();
+                match self.rename_rule.apply_ended {
+                    (true, _) => self.activity.finish(
+                        id,
+                        message,
+                        Some("Not every game was renamed.".into()),
+                    ),
+                    (false, true) => {
+                        self.activity
+                            .settle(id, message, super::activity::Settled::Stopped)
+                    }
+                    (false, false) => self.activity.finish(id, message, None),
+                }
+                self.rename_rule.activity = None;
+            }
+            _ => {}
+        }
+        if let (Some((done, total)), Some(id)) =
+            (self.rename_rule.apply_progress(), self.rename_rule.activity)
+        {
+            let progress = super::activity::JobProgress::new("Renaming games", "games")
+                .with_total(total as u64)
+                .at(done as u64);
+            self.activity.update_progress(id, progress);
+        }
+    }
+
+    pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
         let games = self.rule_games();
         let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
         if !self.rename_rule.rows.is_empty() {
@@ -845,20 +904,17 @@ impl App {
         let ids = std::mem::take(&mut self.rename_rule.art_ids);
         let artwork = &mut self.artwork;
         let imagery = &mut self.imagery;
+        let library = self.library.clone();
         let actions = show_rule_card(
             ui,
             &mut self.rename_rule,
             !games.is_empty(),
             busy,
             &mut |ui, path, title, platform| {
-                draw_cover(
-                    ui,
-                    artwork,
-                    imagery,
-                    ids.get(path).copied(),
-                    title,
-                    platform,
-                );
+                let id = ids.get(path).copied();
+                draw_cover(ui, artwork, imagery, id, title, platform);
+                id.and_then(|id| library.game(id))
+                    .and_then(|game| game.archive.size_bytes)
             },
         );
         self.rename_rule.art_ids = ids;
@@ -868,6 +924,7 @@ impl App {
         }
         if actions.apply {
             self.rename_rule.start_apply();
+            self.track_rename_activity();
         }
         if actions.undo {
             self.rename_rule.start_undo();
@@ -883,7 +940,7 @@ fn from_catalogue(row: &RuleRow) -> bool {
         .is_some_and(|name| name.label.starts_with("catalogue "))
 }
 
-const COVER: egui::Vec2 = egui::vec2(60.0, 80.0);
+const COVER: egui::Vec2 = egui::vec2(66.0, 44.0);
 
 /// A game's cover from what is already on this computer, else its system's
 /// placeholder. Never asks a provider.
@@ -902,14 +959,19 @@ fn draw_cover(
     };
     let key = artwork.request_local(game, super::media_sources::Kind::Cover);
     if let Some(Picture::Ready { texture, .. }) = artwork.pictures.get(&key) {
+        // Fill the landscape box, cropping what does not fit its shape.
         let natural = texture.size_vec2();
-        let factor = (COVER.x / natural.x).min(COVER.y / natural.y);
-        ui.painter().image(
-            texture.id(),
-            egui::Rect::from_center_size(rect.center(), natural * factor),
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
+        let box_shape = COVER.x / COVER.y;
+        let shape = natural.x / natural.y;
+        let shown = if shape > box_shape {
+            egui::vec2(box_shape / shape, 1.0)
+        } else {
+            egui::vec2(1.0, shape / box_shape)
+        };
+        egui::Image::new((texture.id(), natural))
+            .uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), shown))
+            .corner_radius(6)
+            .paint_at(ui, rect);
     } else {
         let label = artwork.label(key);
         super::artwork_fallback::paint(ui, imagery, rect, title, platform, &label, false);
@@ -926,11 +988,12 @@ pub(super) struct CardActions {
 }
 
 mod view;
-pub(super) use view::show_rule_card;
+pub(super) use view::{setup_open, show_rule_card};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
 
     /// Find and replace previews and renames games with no catalogue match
     /// and no master ROM root, on the worker, and reports the outcome.
@@ -1174,7 +1237,7 @@ mod tests {
         };
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let found = show_rule_card(ui, state, true, false, &mut |_, _, _, _| {});
+                let found = show_rule_card(ui, state, true, false, &mut |_, _, _, _| None);
                 actions.preview |= found.preview;
                 actions.apply |= found.apply;
                 actions.undo |= found.undo;
@@ -1203,7 +1266,7 @@ mod tests {
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        show_rule_card(ui, state, true, false, &mut |_, _, _, _| {});
+                        show_rule_card(ui, state, true, false, &mut |_, _, _, _| None);
                     });
             });
         })
@@ -1337,7 +1400,7 @@ mod tests {
     /// game in ONE preview, ONE Apply, ONE History entry, ONE Undo.
     #[test]
     fn one_preview_holds_a_verified_game_and_a_rule_game_with_one_apply_and_one_undo() {
-        use archivefs_core::dat::rom_organisation::name_sources::{CandidateName, CandidateStatus};
+        use archivefs_core::dat::rom_organisation::name_sources::CandidateName;
         let (f, games) = fixture(&[("", "alpha_X.nes"), ("", "beta_X.nes")]);
         let mut state = state_for(&f);
         state.kind = RuleKind::FindReplace;
@@ -1460,37 +1523,56 @@ mod tests {
             ctx.set_zoom_factor(zoom);
             card_frame(&ctx, &mut state, Vec::new());
             let (output, _) = card_frame(&ctx, &mut state, Vec::new());
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0));
-            let labels = [
-                "Find and replace",
-                "Template",
-                "Tidy up names",
-                "Catalogue name",
-                "Preview names",
-                "Ready to rename: 2",
-                "Rename 2 files",
-            ];
-            let rects: Vec<_> = labels
-                .iter()
-                .map(|label| {
-                    let rect = text_rect(&output, label)
-                        .unwrap_or_else(|| panic!("{label} missing at {zoom}"));
-                    assert!(
-                        screen.contains_rect(rect),
-                        "{label} is clipped at {zoom}: {rect:?}"
-                    );
-                    rect
-                })
-                .collect();
-            for (i, a) in rects.iter().enumerate() {
-                for (j, b) in rects.iter().enumerate().skip(i + 1) {
-                    assert!(
-                        !a.intersects(*b),
-                        "{} overlaps {} at {zoom}",
-                        labels[i],
-                        labels[j]
-                    );
-                }
+            // The setup is folded into one line over a preview.
+            assert_drawn(
+                &output,
+                &["Change", "Ready to rename: 2", "Rename 2 files"],
+                zoom,
+            );
+            assert!(text_rect(&output, "Preview names").is_none());
+            // Change opens it again, with nothing removed.
+            click(&ctx, &mut state, "Change");
+            card_frame(&ctx, &mut state, Vec::new());
+            let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+            assert_drawn(
+                &output,
+                &[
+                    "Find and replace",
+                    "Template",
+                    "Tidy up names",
+                    "Catalogue name",
+                    "Preview names",
+                    "Ready to rename: 2",
+                    "Rename 2 files",
+                ],
+                zoom,
+            );
+        }
+    }
+
+    /// Every label is on the page, inside it, and clear of the others.
+    fn assert_drawn(output: &egui::FullOutput, labels: &[&str], zoom: f32) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0));
+        let rects: Vec<_> = labels
+            .iter()
+            .map(|label| {
+                let rect =
+                    text_rect(output, label).unwrap_or_else(|| panic!("{label} missing at {zoom}"));
+                assert!(
+                    screen.contains_rect(rect),
+                    "{label} is clipped at {zoom}: {rect:?}"
+                );
+                rect
+            })
+            .collect();
+        for (i, a) in rects.iter().enumerate() {
+            for (j, b) in rects.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !a.intersects(*b),
+                    "{} overlaps {} at {zoom}",
+                    labels[i],
+                    labels[j]
+                );
             }
         }
     }
@@ -1651,10 +1733,41 @@ mod tests {
         state.start_preview(games.clone());
         wait(&mut state);
         let ctx = egui::Context::default();
-        click(&ctx, &mut state, "Include in this rename");
+        ctx.enable_accesskit();
+        click_named(&ctx, &mut state, "Include in this rename");
         assert!(state.excluded.contains(&games[0].path));
-        click(&ctx, &mut state, "Include in this rename");
+        click_named(&ctx, &mut state, "Include in this rename");
         assert!(state.excluded.is_empty());
+    }
+
+    /// Clicks the control with this accessible name (it shows no words).
+    fn click_named(ctx: &egui::Context, state: &mut RuleState, name: &str) {
+        let (output, _) = card_frame(ctx, state, Vec::new());
+        let bounds = output
+            .platform_output
+            .accesskit_update
+            .expect("an accessibility tree")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(name))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("no '{name}' on the page"));
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        card_frame(
+            ctx,
+            state,
+            vec![egui::Event::PointerMoved(at), button(true)],
+        );
+        card_frame(ctx, state, vec![button(false)]);
     }
 
     /// A preview can be cancelled; nothing is shown and nothing changes.
@@ -1779,5 +1892,126 @@ mod tests {
             games.iter().all(|g| g.path.exists()),
             "one Undo restored every batch"
         );
+    }
+
+    /// Blue's History page after a restart: one row for a batched rename, one
+    /// Undo from it, a partial Undo said truthfully and finished by a retry.
+    #[test]
+    fn blue_history_shows_a_bulk_rename_as_one_row_with_one_undo() {
+        use super::super::history_view::Outcome;
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes"), ("", "c_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.apply_chunk = 1;
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        assert_eq!(history_files(&f), 3, "one journal per batch");
+        let journal = f.temp.path().join("journal");
+        let restarted = || {
+            let context = egui::Context::default();
+            let mut app = super::super::tests::fixture(&context);
+            app.canonical_organisation
+                .configure_for_test(f.root.join("nes"), journal.clone());
+            match super::super::backend::load_repair_history(&journal, &[]) {
+                super::super::backend::Payload::RepairHistory { organisations, .. } => {
+                    app.canonical_organisation_history = organisations;
+                }
+                _ => unreachable!("load_repair_history returns the history payload"),
+            }
+            app.refresh_history_model();
+            (context, app)
+        };
+        let undo = |context: &egui::Context, app: &mut App| {
+            assert_eq!(app.history_view.entries.len(), 1, "one row");
+            let id = app.history_view.entries[0].transaction_id.clone();
+            app.undo_organisation_from_history(&id);
+            assert_eq!(app.history_view.notice, None);
+            let started = std::time::Instant::now();
+            while app.canonical_organisation_job.is_some() {
+                assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
+                app.poll(context);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+
+        let (context, mut app) = restarted();
+        let row = &app.history_view.entries[0];
+        assert!(
+            row.summary.contains("3 games") && row.summary.contains("in one bulk rename"),
+            "{}",
+            row.summary
+        );
+        assert_eq!(row.transaction.entries.len(), 3);
+        assert!(
+            crate::rom_organisation_page::undo_confirmation_heading(&row.transaction)
+                .contains("bulk rename of 3 games"),
+        );
+        // Something now sits where the LAST batch's old name was, the one
+        // undone first: the other batches still go back, and the row says
+        // what is and is not back. The preview still offers the Undo.
+        std::fs::write(&games[2].path, "in the way").unwrap();
+        let preview = super::super::history_view::check_undo_safety(row);
+        assert!(preview.safe());
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("1 file cannot be put back")),
+            "{:?}",
+            preview.warnings
+        );
+        undo(&context, &mut app);
+        assert!(games[0].path.exists() && games[1].path.exists());
+        assert_eq!(std::fs::read(&games[2].path).unwrap(), b"in the way");
+        let (context, mut app) = restarted();
+        assert_eq!(app.history_view.entries.len(), 1, "still one row");
+        assert_eq!(
+            app.history_view.entries[0].outcome,
+            Outcome::PartlyPutBack { back: 2, still: 1 }
+        );
+        std::fs::remove_file(&games[2].path).unwrap();
+        undo(&context, &mut app);
+        assert!(
+            games.iter().all(|g| g.path.exists()),
+            "History's Undo restored every batch"
+        );
+        let (_, app) = restarted();
+        assert_eq!(app.history_view.entries.len(), 1);
+        assert_eq!(app.history_view.entries[0].outcome, Outcome::Undone);
+    }
+
+    /// Activity says a rename is running, how far it is, and how it ended,
+    /// also while another page is open.
+    #[test]
+    fn activity_follows_a_running_rename_whatever_page_is_open() {
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.apply_chunk = 1;
+        state.start_preview(games);
+        wait(&mut state);
+        let context = egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.rename_rule = state;
+        app.rename_rule.start_apply();
+        app.poll_rename_rule(&context);
+        let id = app
+            .rename_rule
+            .activity
+            .expect("a job for the running rename");
+        assert!(app.activity.jobs[&id].active());
+        let started = std::time::Instant::now();
+        while app.rename_rule.activity.is_some() {
+            assert!(started.elapsed().as_secs() < 60, "Apply did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.poll_rename_rule(&context);
+        }
+        let job = &app.activity.jobs[&id];
+        assert!(!job.active());
+        assert_eq!(job.status_label(), "Finished", "{}", job.summary);
     }
 }

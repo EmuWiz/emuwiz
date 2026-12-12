@@ -1,6 +1,9 @@
 //! EmuWiz's own painted banner scene: a night sky, a lit sun, neon hills and a
 //! mystery cartridge turning into a named one. Drawn with shapes, so it is
 //! original art that scales cleanly and ships no picture file.
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
 use super::theme::blue;
@@ -97,7 +100,115 @@ fn cartridge(painter: &egui::Painter, centre: Pos2, size: f32, edge: Color32, na
     }
 }
 
-/// The scene, filling `rect`.
+/// The painted night scene with the owner's Mr Wizzy, the same file Home uses.
+const HERO_JPG: &[u8] = include_bytes!("../../assets/emuwiz_home_hero.jpg");
+
+#[derive(Clone)]
+enum Hero {
+    Loading(Arc<Mutex<Receiver<Option<egui::ColorImage>>>>),
+    Ready(egui::TextureHandle),
+    Unavailable,
+}
+
+/// The picture, decoded once on a worker. `None` until then.
+fn hero(context: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("emuwiz-scene-hero");
+    let art = context
+        .data(|data| data.get_temp::<Hero>(id))
+        .unwrap_or_else(|| {
+            let (sender, receiver) = mpsc::channel();
+            let repaint = context.clone();
+            let started = std::thread::Builder::new()
+                .name("emuwiz-scene-hero".into())
+                .spawn(move || {
+                    let image =
+                        image::load_from_memory_with_format(HERO_JPG, image::ImageFormat::Jpeg)
+                            .ok()
+                            .map(|image| {
+                                let image = image.into_rgba8();
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [image.width() as usize, image.height() as usize],
+                                    image.as_raw(),
+                                )
+                            });
+                    let _ = sender.send(image);
+                    repaint.request_repaint();
+                });
+            match started {
+                Ok(_) => Hero::Loading(Arc::new(Mutex::new(receiver))),
+                Err(_) => Hero::Unavailable,
+            }
+        });
+    let next = match &art {
+        Hero::Loading(receiver) => match receiver
+            .lock()
+            .map_or(Err(TryRecvError::Disconnected), |receiver| {
+                receiver.try_recv()
+            }) {
+            Ok(Some(image)) => Hero::Ready(context.load_texture(
+                "emuwiz-scene-hero",
+                image,
+                egui::TextureOptions::LINEAR,
+            )),
+            Err(TryRecvError::Empty) => art,
+            Ok(None) | Err(TryRecvError::Disconnected) => Hero::Unavailable,
+        },
+        Hero::Ready(_) | Hero::Unavailable => art,
+    };
+    let texture = match &next {
+        Hero::Ready(texture) => Some(texture.clone()),
+        _ => None,
+    };
+    context.data_mut(|data| data.insert_temp(id, next));
+    texture
+}
+
+/// A banner picture on the right of `rect`: the painted scene, cropped round
+/// Mr Wizzy's face and faded in from the left, with the two cartridges before
+/// it. Falls back to the drawn scene until the picture is ready.
+pub(crate) fn paint_banner_art(ui: &egui::Ui, rect: Rect) {
+    let Some(texture) = hero(ui.ctx()) else {
+        paint_scene(ui.painter(), rect);
+        return;
+    };
+    let painter = ui
+        .painter()
+        .with_clip_rect(ui.painter().clip_rect().intersect(rect));
+    let size = texture.size_vec2();
+    let width = (rect.width() * 0.7).max(rect.width().min(520.0));
+    let image = Rect::from_min_max(pos2(rect.right() - width, rect.top()), rect.max);
+    // The share of the picture's height that keeps its shape at this width,
+    // centred on the face.
+    let tall = (image.height() / width * size.x / size.y).min(1.0);
+    let top = (0.34 - tall / 2.0).clamp(0.0, 1.0 - tall);
+    painter.add(
+        egui::epaint::RectShape::filled(image, 12, Color32::WHITE).with_texture(
+            texture.id(),
+            Rect::from_min_max(pos2(0.0, top), pos2(1.0, top + tall)),
+        ),
+    );
+    super::page_kit::paint_gradient(
+        &painter,
+        Rect::from_min_max(image.min, pos2(image.left() + width * 0.35, image.bottom())),
+        &[blue::CARD_SURFACE_TOP, Color32::TRANSPARENT],
+    );
+    if width > 620.0 {
+        let size = (image.height() * 0.6).min(70.0);
+        let y = image.center().y;
+        let left = image.left() + width * 0.2;
+        cartridge(&painter, pos2(left, y), size, blue::VIOLET, false);
+        painter.text(
+            pos2(left + size * 0.95, y),
+            egui::Align2::CENTER_CENTER,
+            "\u{bb}",
+            egui::FontId::proportional(size * 0.7),
+            blue::CYAN,
+        );
+        cartridge(&painter, pos2(left + size * 1.9, y), size, blue::CYAN, true);
+    }
+}
+
+/// The drawn scene, filling `rect`.
 pub(crate) fn paint_scene(painter: &egui::Painter, rect: Rect) {
     let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
     for (x, y, radius) in STARS {

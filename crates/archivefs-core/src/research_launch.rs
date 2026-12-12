@@ -4,8 +4,11 @@
 //!
 //! Hard rules (the Cheat Finder's, applied here):
 //! - The launch data is validated data, never a script ([`KnownLaunch::validate`]).
+//! - Only the cores on a fixed list ([`SYSTEMS`]) are run, each with the game
+//!   file types it takes.
 //! - The game file must be the discovery's exact ROM: its COMPLETE SHA-1 (N64
-//!   files are first put in z64 byte order) must equal `rom_sha1`; the core
+//!   files are first put in z64 byte order, all others are hashed exactly as
+//!   they are, headers included) must equal `rom_sha1`; the core
 //!   file's COMPLETE SHA-256 must equal `core_sha256`. Any difference, or a
 //!   missing or partial hash, refuses to start.
 //! - Everything the session writes lives in one new `0700` folder: a copy of
@@ -27,6 +30,52 @@ use crate::patch_manager::{KnownLaunch, KnownLaunchRefusal};
 /// The largest game file read (a 64 MiB N64 cartridge is the biggest).
 pub const MAX_ROM_BYTES: u64 = 80 * 1024 * 1024;
 const MAX_CORE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A core Explore will run. Nothing outside this list starts.
+struct System {
+    core: &'static str,
+    /// RetroArch's own name for the core, which names its cheat folder.
+    cheat_folder: &'static str,
+    /// Accepted game file types, lowercase.
+    extensions: &'static [&'static str],
+}
+
+const N64_CORE: &str = "parallel_n64_libretro";
+
+const SYSTEMS: [System; 5] = [
+    System {
+        core: N64_CORE,
+        cheat_folder: "ParaLLEl N64",
+        extensions: &["z64", "n64", "v64"],
+    },
+    System {
+        core: "genesis_plus_gx_libretro",
+        cheat_folder: "Genesis Plus GX",
+        extensions: &["md", "gen", "bin", "sms", "gg"],
+    },
+    System {
+        core: "gambatte_libretro",
+        cheat_folder: "Gambatte",
+        extensions: &["gb", "gbc"],
+    },
+    System {
+        core: "mgba_libretro",
+        cheat_folder: "mGBA",
+        extensions: &["gba"],
+    },
+    System {
+        core: "snes9x_libretro",
+        cheat_folder: "Snes9x",
+        extensions: &["sfc", "smc"],
+    },
+];
+
+fn system_of(launch: &KnownLaunch) -> Result<&'static System, Refusal> {
+    SYSTEMS
+        .iter()
+        .find(|s| s.core == launch.core)
+        .ok_or_else(|| Refusal::UnsupportedCore(launch.core.clone()))
+}
 
 /// How RetroArch is started.
 #[derive(Debug, Clone)]
@@ -79,6 +128,12 @@ pub enum Refusal {
         found: String,
     },
     BadCheat,
+    /// A core that is not on the fixed list.
+    UnsupportedCore(String),
+    /// A game file type the discovery's core does not take.
+    WrongFileType {
+        expected: String,
+    },
     /// A core setting or controller binding that is not on the fixed lists.
     Setting(String),
     Scratch(String),
@@ -107,6 +162,12 @@ impl Refusal {
                  Install the tested core version named on the entry, then try again."
             ),
             Self::BadCheat => "The cheat in this entry is not in a form Explore accepts.".into(),
+            Self::UnsupportedCore(core) => format!(
+                "Explore cannot start {core} games yet. Read the steps and try it yourself."
+            ),
+            Self::WrongFileType { expected } => format!(
+                "Explore needs the plain game file ({expected}). Unpack your copy, then try again."
+            ),
             Self::Setting(why) => format!(
                 "This entry asks for a setting Explore does not allow, so it was not started: {why}"
             ),
@@ -172,13 +233,16 @@ fn safe_stem(rom: &Path) -> String {
     if stem.is_empty() { "game".into() } else { stem }
 }
 
-fn cheat_text(cheat: &ResearchCheat<'_>) -> Result<String, Refusal> {
+/// N64 codes are hexadecimal; other systems also have lettered codes with
+/// dashes (Game Genie).
+fn cheat_text(cheat: &ResearchCheat<'_>, lettered: bool) -> Result<String, Refusal> {
     let code_ok = !cheat.code.is_empty()
         && cheat.code.len() <= 400
-        && cheat
-            .code
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == ' ' || c == '+' || c == ':');
+        && cheat.code.chars().all(|c| {
+            matches!(c, ' ' | '+' | ':')
+                || c.is_ascii_hexdigit()
+                || (lettered && (c.is_ascii_alphabetic() || c == '-'))
+        });
     let desc_ok = !cheat.description.is_empty()
         && cheat.description.len() <= 120
         && cheat
@@ -275,7 +339,13 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     if want_core.len() != 64 || !want_core.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Refusal::NoCoreHash);
     }
-    let cheat_text = request.cheat.as_ref().map(cheat_text).transpose()?;
+    let system = system_of(request.launch)?;
+    let n64 = system.core == N64_CORE;
+    let cheat_text = request
+        .cheat
+        .as_ref()
+        .map(|cheat| cheat_text(cheat, !n64))
+        .transpose()?;
     // Core settings only from the finder's fixed list; bindings from ours.
     let options = request
         .launch
@@ -287,9 +357,28 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     let options = core_options_text(&options).map_err(Refusal::Setting)?;
     let bindings = bindings_text(&request.launch.input_bindings)?;
 
-    // The exact ROM, by its complete SHA-1 in z64 order.
+    // The exact ROM, by its complete SHA-1 (N64 in z64 order).
+    let extension = request
+        .rom
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    // An N64 file is recognised by its first bytes; the others by their name,
+    // which the core also goes by (a Game Gear game must stay `.gg`).
+    if !n64 && !system.extensions.contains(&extension.as_str()) {
+        return Err(Refusal::WrongFileType {
+            expected: format!(".{}", system.extensions.join(", .")),
+        });
+    }
     let raw = read_capped(request.rom, MAX_ROM_BYTES).map_err(Refusal::RomUnreadable)?;
-    let rom = to_z64(raw).ok_or_else(|| Refusal::RomUnreadable("not an N64 game file".into()))?;
+    let (rom, extension) = if n64 {
+        let rom =
+            to_z64(raw).ok_or_else(|| Refusal::RomUnreadable("not an N64 game file".into()))?;
+        (rom, "z64".to_string())
+    } else {
+        (raw, extension)
+    };
     let found = hex(&Sha1::digest(&rom));
     if found != request.launch.rom_sha1.trim().to_ascii_lowercase() {
         return Err(Refusal::RomMismatch { found });
@@ -335,7 +424,7 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
             .map_err(|e| Refusal::Scratch(format!("{}: {e}", path.display())))
     };
     let stem = safe_stem(request.rom);
-    let rom_copy = scratch.join("content").join(format!("{stem}.z64"));
+    let rom_copy = scratch.join("content").join(format!("{stem}.{extension}"));
     write(rom_copy.clone(), &rom)?;
     let core_name = request
         .core
@@ -355,7 +444,7 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     }
     write(scratch.join("cfg/core-options.opt"), options.as_bytes())?;
     if let Some(text) = &cheat_text {
-        let folder = scratch.join("cheats").join(core_label(request.launch));
+        let folder = scratch.join("cheats").join(system.cheat_folder);
         make(&folder)?;
         write(folder.join(format!("{stem}.cht")), text.as_bytes())?;
     }
@@ -448,14 +537,6 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         env,
         instructions,
     })
-}
-
-/// The cheat folder RetroArch looks in: the core's display name.
-fn core_label(launch: &KnownLaunch) -> &'static str {
-    match launch.core.as_str() {
-        "parallel_n64_libretro" => "ParaLLEl N64",
-        _ => "Explore",
-    }
 }
 
 #[cfg(test)]
@@ -743,5 +824,104 @@ mod tests {
             .find(|(k, _)| k == "FLATPAK_USER_DIR")
             .unwrap();
         assert_eq!(user_dir.1, "/home/x/.local/share/flatpak");
+    }
+
+    /// The test world with its game and core swapped for another system's.
+    fn world_for(core: &str, file_name: &str) -> World {
+        let mut w = world();
+        let rom = w.rom.with_file_name(file_name);
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 249) as u8).collect();
+        std::fs::write(&rom, &bytes).unwrap();
+        w.rom = rom;
+        w.launch.core = core.into();
+        w.launch.core_options = Default::default();
+        w.launch.rom_sha1 = hex(&Sha1::digest(&bytes));
+        w
+    }
+
+    #[test]
+    fn each_other_system_runs_its_exact_file_with_its_own_cheat_folder() {
+        for (core, file, folder, code) in [
+            (
+                "genesis_plus_gx_libretro",
+                "Ristar.md",
+                "Genesis Plus GX",
+                "ATBT-AA5G+2LGA-L5EW",
+            ),
+            (
+                "genesis_plus_gx_libretro",
+                "Columns.gg",
+                "Genesis Plus GX",
+                "00C123:0001",
+            ),
+            ("gambatte_libretro", "Kirby.gbc", "Gambatte", "01013BD0"),
+            ("mgba_libretro", "Riviera.gba", "mGBA", "3200AEC8 0003"),
+            ("snes9x_libretro", "Mario.sfc", "Snes9x", "00CC84F0"),
+        ] {
+            let w = world_for(core, file);
+            let cheat = ResearchCheat {
+                description: "A hidden menu",
+                code,
+            };
+            let prepared = prepare(&request(&w, Some(cheat))).unwrap();
+            let copy = prepared.scratch.join("content").join(file);
+            assert_eq!(
+                std::fs::read(&copy).unwrap(),
+                std::fs::read(&w.rom).unwrap(),
+                "{core}"
+            );
+            let stem = w.rom.file_stem().unwrap().to_str().unwrap();
+            let cht = prepared
+                .scratch
+                .join("cheats")
+                .join(folder)
+                .join(format!("{stem}.cht"));
+            assert!(
+                std::fs::read_to_string(cht).unwrap().contains(code),
+                "{core}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_systems_refuse_a_wrong_hash_file_type_or_core() {
+        let mut w = world_for("genesis_plus_gx_libretro", "Ristar.md");
+        w.launch.rom_sha1 = "0".repeat(40);
+        assert!(matches!(
+            prepare(&request(&w, None)),
+            Err(Refusal::RomMismatch { .. })
+        ));
+        for (core, file) in [
+            ("genesis_plus_gx_libretro", "Ristar.zip"),
+            ("mgba_libretro", "Ristar.md"),
+        ] {
+            let w = world_for(core, file);
+            assert!(matches!(
+                prepare(&request(&w, None)),
+                Err(Refusal::WrongFileType { .. })
+            ));
+        }
+        let w = world_for("mednafen_saturn_libretro", "Game.bin");
+        assert!(matches!(
+            prepare(&request(&w, None)),
+            Err(Refusal::UnsupportedCore(_))
+        ));
+        assert!(
+            !w.parent.read_dir().unwrap().any(|_| true),
+            "nothing was written"
+        );
+    }
+
+    #[test]
+    fn n64_codes_stay_hexadecimal_only() {
+        let w = world();
+        let cheat = ResearchCheat {
+            description: "Not an N64 code",
+            code: "ATBT-AA5G",
+        };
+        assert_eq!(
+            prepare(&request(&w, Some(cheat))).unwrap_err(),
+            Refusal::BadCheat
+        );
     }
 }
