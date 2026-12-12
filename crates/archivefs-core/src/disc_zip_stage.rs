@@ -4,14 +4,15 @@
 //! route. A compressed one cannot be: Ratarmount reads ZIP members through
 //! Python's `zipfile`, so every backward seek decompresses from the start
 //! again, and a disc never finishes loading. Those are unpacked into a
-//! private folder that is removed when the emulator exits. The ZIP is only
-//! ever read.
+//! private folder that is removed when the emulator exits, unless the player
+//! chose to keep it (see [`crate::disc_keep`]). The ZIP is only ever read.
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::disc_keep::{DiscPlayMode, DiscPlaySettings, KEPT_PREFIX, KeptSource};
 use crate::game_identity::{StableFileMetadata, open_read_only_regular, still_same_file};
 use crate::safe_read::TrustedRoots;
 use crate::zip_cartridge_stage::StagedCartridge;
@@ -46,6 +47,16 @@ impl DiscInZip {
     /// The size of the unpacked copy.
     pub fn copy_bytes(&self) -> u64 {
         self.size.saturating_sub(self.skip)
+    }
+
+    fn why_not_mounted(&self) -> &'static str {
+        if !self.stored {
+            "This disc is compressed inside its ZIP, so it cannot be played in place."
+        } else if self.skip > 0 {
+            "This disc is a full dump, and xemu needs only its game partition."
+        } else {
+            "Ratarmount is not installed, so nothing can be mounted."
+        }
     }
 
     fn file_name(&self) -> &str {
@@ -98,8 +109,8 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
     Ok(disc)
 }
 
-/// Where unpacked copies are made: in the cache, never beside the game.
-pub fn disc_play_folder() -> Result<PathBuf, String> {
+/// EmuWiz's own cache folder.
+pub(crate) fn cache_folder() -> Result<PathBuf, String> {
     let absolute = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -109,26 +120,51 @@ pub fn disc_play_folder() -> Result<PathBuf, String> {
         .or_else(|| absolute("XDG_CACHE_HOME"))
         .or_else(|| absolute("HOME").map(|home| home.join(".cache")))
         .ok_or("no cache folder is known")?;
-    let folder = cache.join("emuwiz").join("disc-play");
+    Ok(cache.join("emuwiz"))
+}
+
+/// Where temporary copies are made: in the cache, never beside the game.
+pub fn disc_play_folder() -> Result<PathBuf, String> {
+    let folder = cache_folder()?.join("disc-play");
     std::fs::create_dir_all(&folder)
         .map_err(|error| format!("the cache folder could not be made: {error}"))?;
     Ok(folder)
 }
 
-/// Mounts or unpacks the disc image in `zip` for one play. `progress` is told
-/// bytes done of bytes to do while unpacking; setting `cancel` stops it and
-/// leaves nothing behind. Slow: never call it on the GUI thread.
+/// Makes the disc image in `zip` openable for one play, as `settings` say.
+/// `progress` is told bytes done of bytes to do while unpacking; setting
+/// `cancel` stops it and leaves nothing behind. Slow: never call it on the
+/// GUI thread.
 pub fn stage_disc_for_play(
     zip: &Path,
     platform_id: &str,
     folder: &Path,
+    settings: &DiscPlaySettings,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<StagedCartridge, String> {
     let file = open_read_only_regular(zip, &TrustedRoots::none())?;
     let before = StableFileMetadata::from_file(&file).map_err(|error| error.to_string())?;
     let disc = disc_in(file, platform_id)?;
-    if !disc.needs_copy() {
+    let mode = settings.mode;
+    if matches!(mode, DiscPlayMode::Automatic | DiscPlayMode::Keep) {
+        let source = KeptSource::read(zip, &disc.member, disc.skip)?;
+        if let Some(path) = crate::disc_keep::reuse(&settings.kept_folder()?, &source) {
+            return Ok(StagedCartridge::kept(path));
+        }
+    }
+    let mount = match mode {
+        DiscPlayMode::Automatic => !disc.needs_copy(),
+        DiscPlayMode::Mount if disc.needs_copy() => {
+            return Err(format!(
+                "{} Choose Automatic or Temporary extraction for this disc.",
+                disc.why_not_mounted()
+            ));
+        }
+        DiscPlayMode::Mount => true,
+        DiscPlayMode::Temporary | DiscPlayMode::Keep => false,
+    };
+    if mount {
         let mount = crate::archive_mount_stage::mount_briefly(zip, &before)?;
         let path = mount.root().join(&disc.member);
         let shown = std::fs::symlink_metadata(&path)
@@ -138,18 +174,67 @@ pub fn stage_disc_for_play(
         }
         return Ok(StagedCartridge::mounted(mount, path));
     }
-    unpack(zip, &before, &disc, folder, cancel, progress)
+    if mode == DiscPlayMode::Keep {
+        return keep(zip, &before, &disc, settings, cancel, progress);
+    }
+    sweep(folder, PREFIX);
+    let dir = private_folder(folder, PREFIX)?;
+    let path = dir.path().join(disc.file_name());
+    unpack(zip, &before, &disc, &path, cancel, progress)?;
+    Ok(StagedCartridge::copied(dir, path))
+}
+
+/// Unpacks into a kept copy, within the player's limit.
+fn keep(
+    zip: &Path,
+    before: &StableFileMetadata,
+    disc: &DiscInZip,
+    settings: &DiscPlaySettings,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<StagedCartridge, String> {
+    let kept = settings.kept_folder()?;
+    std::fs::create_dir_all(&kept)
+        .map_err(|error| format!("the folder for kept copies could not be made: {error}"))?;
+    sweep_unfinished(&kept);
+    let used: u64 = crate::disc_keep::kept_copies(&kept)
+        .iter()
+        .map(|copy| copy.bytes)
+        .sum();
+    if used.saturating_add(disc.copy_bytes()) > settings.limit_bytes() {
+        return Err(format!(
+            "keeping this disc needs {} GB, and kept copies already use {} of the {} GB allowed. \
+             Remove a kept copy, raise the limit, or choose Temporary extraction.",
+            disc.copy_bytes().div_ceil(1_000_000_000),
+            used.div_ceil(1_000_000_000),
+            settings.limit_gb
+        ));
+    }
+    let dir = private_folder(&kept, KEPT_PREFIX)?;
+    let path = dir.path().join(disc.file_name());
+    unpack(zip, before, disc, &path, cancel, progress)?;
+    crate::disc_keep::finish(&path, KeptSource::read(zip, &disc.member, disc.skip)?)?;
+    // Finished: from here only the player removes it.
+    let _ = dir.keep();
+    Ok(StagedCartridge::kept(path))
+}
+
+fn private_folder(folder: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}{}-", std::process::id()))
+        .tempdir_in(folder)
+        .map_err(|error| format!("no private folder could be made: {error}"))
 }
 
 fn unpack(
     zip: &Path,
     before: &StableFileMetadata,
     disc: &DiscInZip,
-    folder: &Path,
+    path: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<StagedCartridge, String> {
-    sweep(folder);
+) -> Result<(), String> {
+    let folder = path.parent().ok_or("the copy has no folder")?;
     let total = disc.copy_bytes();
     let needed = total.saturating_add(RESERVE_BYTES);
     let free = crate::recovery::prepared_media::available_bytes(folder)?;
@@ -160,15 +245,10 @@ fn unpack(
             free / 1_000_000_000
         ));
     }
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("{PREFIX}{}-", std::process::id()))
-        .tempdir_in(folder)
-        .map_err(|error| format!("no private folder could be made: {error}"))?;
-    let path = dir.path().join(disc.file_name());
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(path)
         .map_err(|error| format!("the copy could not be created: {error}"))?;
     let file = open_read_only_regular(zip, &TrustedRoots::none())?;
     let mut archive = crate::zip_open::open_zip_for_use(file)
@@ -204,35 +284,53 @@ fn unpack(
     if !still_same_file(zip, &TrustedRoots::none(), before) {
         return Err("the ZIP changed while it was unpacked".into());
     }
-    Ok(StagedCartridge::copied(dir, path))
+    Ok(())
 }
 
 /// Removes copies whose EmuWiz is gone (a crash or forced quit), unless an
 /// emulator was started with a file inside.
-fn sweep(folder: &Path) {
-    let Ok(folder) = folder.canonicalize() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let owner = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix(PREFIX))
-            .and_then(|rest| rest.split('-').next())
-            .and_then(|pid| pid.parse::<u32>().ok());
-        let Some(owner) = owner else { continue };
-        let real_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if real_folder
-            && owner != std::process::id()
-            && !Path::new(&format!("/proc/{owner}")).exists()
-            && !crate::archive_mount_stage::named_by_a_process(&entry.path())
-        {
-            let _ = std::fs::remove_dir_all(entry.path());
+fn sweep(folder: &Path, prefix: &str) {
+    for (path, _) in abandoned(folder, prefix) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// The same for a kept copy that was never finished. A finished one has its
+/// note and is left alone.
+fn sweep_unfinished(kept: &Path) {
+    for (path, finished) in abandoned(kept, KEPT_PREFIX) {
+        if !finished {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
+}
+
+/// Folders of `prefix` whose maker has exited and nothing names, each with
+/// whether it holds a kept copy's note.
+fn abandoned(folder: &Path, prefix: &str) -> Vec<(PathBuf, bool)> {
+    let Ok(folder) = folder.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let owner = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(prefix))
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|pid| pid.parse::<u32>().ok())?;
+            let gone = entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && owner != std::process::id()
+                && !Path::new(&format!("/proc/{owner}")).exists()
+                && !crate::archive_mount_stage::named_by_a_process(&entry.path());
+            let finished = entry.path().join("emuwiz-kept.json").exists();
+            gone.then(|| (entry.path(), finished))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -263,6 +361,7 @@ mod tests {
             &zip,
             "Xbox360",
             temp.path(),
+            &settings(temp.path(), DiscPlayMode::Automatic),
             &AtomicBool::new(false),
             &mut |done, total| last = (done, total),
         )
@@ -285,6 +384,7 @@ mod tests {
             &zip,
             "Xbox360",
             &play,
+            &settings(temp.path(), DiscPlayMode::Temporary),
             &AtomicBool::new(true),
             &mut |_, _| {},
         );
@@ -292,5 +392,74 @@ mod tests {
         assert_eq!(std::fs::read_dir(&play).unwrap().count(), 0);
         let zip = zip_with(temp.path(), &["a.iso", "b.iso"], &[1_u8; 16]);
         assert!(disc_in_zip(&zip, "Xbox360").is_err());
+    }
+
+    fn settings(dir: &Path, mode: DiscPlayMode) -> DiscPlaySettings {
+        DiscPlaySettings {
+            mode,
+            keep_folder: Some(dir.join("kept")),
+            limit_gb: 1,
+        }
+    }
+
+    fn stage(
+        zip: &Path,
+        temp: &Path,
+        settings: &DiscPlaySettings,
+    ) -> Result<StagedCartridge, String> {
+        stage_disc_for_play(
+            zip,
+            "Xbox360",
+            temp,
+            settings,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+    }
+
+    #[test]
+    fn a_kept_copy_is_reused_listed_and_removed_without_touching_the_zip() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip = zip_with(temp.path(), &["Game.iso"], &[5_u8; 4096]);
+        let original = std::fs::read(&zip).unwrap();
+        let keep = settings(temp.path(), DiscPlayMode::Keep);
+        let first = stage(&zip, temp.path(), &keep).unwrap();
+        let copy = first.path().to_path_buf();
+        drop(first);
+        assert!(copy.exists(), "a kept copy outlives the play");
+        let again = stage(
+            &zip,
+            temp.path(),
+            &settings(temp.path(), DiscPlayMode::Automatic),
+        );
+        assert_eq!(again.unwrap().path(), copy);
+
+        let kept = keep.kept_folder().unwrap();
+        let listed = crate::disc_keep::kept_copies(&kept);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].bytes, 4096);
+        // Something of the player's own in the folder is never deleted.
+        let other = listed[0].folder.join("mine.sav");
+        std::fs::write(&other, b"save").unwrap();
+        assert!(crate::disc_keep::remove_kept(&kept, &listed[0].folder).is_err());
+        assert!(other.exists());
+        assert!(crate::disc_keep::remove_kept(&kept, temp.path()).is_err());
+        assert_eq!(std::fs::read(&zip).unwrap(), original);
+    }
+
+    #[test]
+    fn the_limit_stops_a_copy_and_a_compressed_disc_cannot_be_mounted() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip = zip_with(temp.path(), &["Game.iso"], &[5_u8; 4096]);
+        let mut small = settings(temp.path(), DiscPlayMode::Keep);
+        small.limit_gb = 0;
+        let refused = stage(&zip, temp.path(), &small).unwrap_err();
+        assert!(refused.contains("Remove a kept copy"), "{refused}");
+        let refused = stage(
+            &zip,
+            temp.path(),
+            &settings(temp.path(), DiscPlayMode::Mount),
+        );
+        assert!(refused.unwrap_err().contains("compressed"));
     }
 }

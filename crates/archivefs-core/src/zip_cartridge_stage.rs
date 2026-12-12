@@ -244,6 +244,8 @@ pub struct StagedCartridge {
 enum Backing {
     Copy(tempfile::TempDir),
     Mount(crate::archive_mount_stage::PrivateMount),
+    /// A copy the player chose to keep: never removed by being dropped.
+    Kept,
 }
 
 impl StagedCartridge {
@@ -251,6 +253,15 @@ impl StagedCartridge {
     pub(crate) fn copied(dir: tempfile::TempDir, path: PathBuf) -> Self {
         Self {
             _backing: Backing::Copy(dir),
+            path,
+            playlist: None,
+        }
+    }
+
+    /// A disc copy the player chose to keep.
+    pub(crate) fn kept(path: PathBuf) -> Self {
+        Self {
+            _backing: Backing::Kept,
             path,
             playlist: None,
         }
