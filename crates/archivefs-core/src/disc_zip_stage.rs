@@ -67,7 +67,9 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
         let member = archive
             .by_index_raw(index)
             .map_err(|error| format!("the ZIP could not be read: {error}"))?;
-        if !member.name().to_ascii_lowercase().ends_with(".iso") {
+        let name = crate::zip_member_name::owned(member.name())
+            .map_err(|_| "a file name in this ZIP cannot be read")?;
+        if !name.to_ascii_lowercase().ends_with(".iso") {
             continue;
         }
         if found.is_some() {
@@ -80,7 +82,7 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
             0
         };
         found = Some(DiscInZip {
-            member: member.name().to_string(),
+            member: name,
             size,
             stored: member.compression() == zip::CompressionMethod::Stored,
             skip,
