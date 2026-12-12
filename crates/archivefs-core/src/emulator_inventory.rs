@@ -34,6 +34,7 @@ pub enum InventoryEmulator {
     Xemu,
     ShadPs4,
     Flycast,
+    Stella,
 }
 
 impl InventoryEmulator {
@@ -48,6 +49,7 @@ impl InventoryEmulator {
             Self::Xemu => "xemu",
             Self::ShadPs4 => "shadPS4",
             Self::Flycast => "Flycast",
+            Self::Stella => "Stella",
         }
     }
 
@@ -63,6 +65,8 @@ impl InventoryEmulator {
             Self::Xemu => &["xemu"],
             Self::ShadPs4 => &["shadps4", "shadPS4"],
             Self::Flycast => &["flycast"],
+            // Stella documents one installed name, always lower case.
+            Self::Stella => &["stella"],
         }
     }
 }
@@ -337,6 +341,8 @@ fn throwaway_profile_environment(
 fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
     // shadPS4 has no read-only version probe: user paths are initialized
     // before argument parsing. Its adapter uses static recognition instead.
+    // Stella is recognised by name and never executed for discovery: its
+    // command line is not a documented version query and it opens a window.
     // Flycast has no version CLI; its cheat installer uses pinned artifact hashes.
     // PCSX2-Qt rejects `--version` with a modal "Unknown parameter" dialog and
     // keeps running, so it is never executed to read a version.
@@ -348,6 +354,7 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
         emulator,
         InventoryEmulator::ShadPs4
             | InventoryEmulator::Flycast
+            | InventoryEmulator::Stella
             | InventoryEmulator::Pcsx2
             | InventoryEmulator::Xemu
     ) {
@@ -454,6 +461,7 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
             InventoryEmulator::Ppsspp,
             InventoryEmulator::DuckStation,
             InventoryEmulator::Xemu,
+            InventoryEmulator::Stella,
         ] {
             for name in emulator.executable_names() {
                 let path = directory.join(name);
@@ -530,6 +538,35 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn a_stella_on_path_is_found_by_name_and_never_executed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("was-run");
+        let stella = dir.path().join("stella");
+        std::fs::write(
+            &stella,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stella, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Probe mode is the one that would run a version query.
+        let inventory = discover_in_path_entries(vec![dir.path().to_path_buf()], true);
+        assert!(
+            inventory
+                .installations
+                .iter()
+                .any(|i| i.emulator == InventoryEmulator::Stella && i.executable_path == stella),
+            "{:?}",
+            inventory.installations
+        );
+        assert!(
+            !marker.exists(),
+            "Stella must not be executed for discovery"
+        );
+    }
+
     #[test]
     fn version_parsing_fails_closed() {
         assert_eq!(

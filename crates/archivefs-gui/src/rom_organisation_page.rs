@@ -1191,12 +1191,10 @@ impl RomOrganisationPageState {
         }
         // The same refusals again, read fresh: a cue sheet, playlist or save
         // that appeared since the preview refuses the whole Apply.
-        if let Err(reason) = bulk_guard::refuse_if_newly_blocked(
-            &database,
-            plan,
-            &self.approved,
-            &RetroArchSaveLocations::discover(),
-        ) {
+        let save_locations = RetroArchSaveLocations::discover();
+        if let Err(reason) =
+            bulk_guard::refuse_if_newly_blocked(&database, plan, &self.approved, &save_locations)
+        {
             self.error = Some(reason);
             return;
         }
@@ -1206,7 +1204,17 @@ impl RomOrganisationPageState {
             self.error = Some(reason);
             return;
         }
-        let approved = self.approved.clone();
+        let mut approved = self.approved.clone();
+        // Each game's RetroArch saves are renamed with it, in this same
+        // journalled transaction, so one Undo puts everything back.
+        let saves = match bulk_guard::bulk_save_entries(&database, plan, &approved, &save_locations)
+        {
+            Ok(saves) => saves,
+            Err(reason) => {
+                self.error = Some(reason);
+                return;
+            }
+        };
         // Apply reads each approved file (to check it against its catalogue
         // check and journal it): at idle disk priority, and for a large batch
         // at a capped rate, so other users of the disk (Plex) keep theirs.
@@ -1241,9 +1249,12 @@ impl RomOrganisationPageState {
             self.error = Some(error);
             return;
         }
+        transaction.entries.extend(saves.entries);
+        approved.extend(saves.approved);
         let journal = self.applied_journal.clone();
         std::fs::create_dir_all(&journal).ok();
         let mut trusted_roots = vec![master_root.clone()];
+        trusted_roots.extend(saves.roots);
         for source in &self.sources {
             if let Some(parent) = source.parent()
                 && let Ok(canonical) = std::fs::canonicalize(parent)
@@ -1511,17 +1522,30 @@ impl RomOrganisationPageState {
                 // Undo moved things back (fully or in part): list them again.
                 self.scan_sources();
                 let kept = &outcome.tombstones.kept;
-                self.result_message = Some(if fully && kept.is_empty() {
+                let put_back = transaction
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.state == archivefs_core::dat::rename_apply::EntryState::RolledBack
+                    })
+                    .count();
+                let undone = if self.mode == OrganisationMode::RenameInPlace {
                     format!(
-                        "Rolled back organisation; {} empty platform director(ies) removed.",
-                        dirs
+                        "Put {put_back} file{} back to {}old name{}.",
+                        if put_back == 1 { "" } else { "s" },
+                        if put_back == 1 { "its " } else { "their " },
+                        if put_back == 1 { "" } else { "s" },
                     )
+                } else {
+                    format!("Undone; {dirs} empty platform folder(s) removed.")
+                };
+                self.result_message = Some(if fully && kept.is_empty() {
+                    undone
                 } else if fully {
                     format!(
-                        "Rolled back organisation; {} empty platform director(ies) removed. \
+                        "{undone} \
                          {} hidden undone link(s) were left in place because they could not be \
                          proved safe to remove: {}",
-                        dirs,
                         kept.len(),
                         kept.iter()
                             .map(|(path, why)| format!("{} ({why})", path.display()))
@@ -1692,10 +1716,21 @@ fn apply_result_report(
                 summary.applied
             )
         } else {
-            format!(
-                "Applied {} organisation(s). Roll back is available for this transaction.",
-                summary.applied
-            )
+            let files = |n: usize| format!("{n} file{}", if n == 1 { "" } else { "s" });
+            match mode {
+                OrganisationMode::RenameInPlace => format!(
+                    "Renamed {}. Undo puts them back to their old names.",
+                    files(summary.applied)
+                ),
+                OrganisationMode::MoveRealFile => format!(
+                    "Moved {}. Undo puts them back where they were.",
+                    files(summary.applied)
+                ),
+                _ => format!(
+                    "Applied {} organisation(s). Roll back is available for this transaction.",
+                    summary.applied
+                ),
+            }
         };
         return (message, true);
     }
@@ -2179,12 +2214,16 @@ pub(crate) fn validate_r2_selection(
     let database = default_database_path().map_err(|e| e.to_string())?;
     hint_gate::check_live_names(plan, approved, &database, &names)?;
     let library = Database::open_read_only(&database).map_err(|e| e.to_string())?;
-    bulk_guard::refuse_if_newly_blocked(
-        &library,
-        plan,
-        approved,
-        &RetroArchSaveLocations::discover(),
-    )?;
+    let save_locations = RetroArchSaveLocations::discover();
+    bulk_guard::refuse_if_newly_blocked(&library, plan, approved, &save_locations)?;
+    // Advanced Protection does not carry saves: a game with saves is renamed
+    // from Rename Games, which moves them in the same journal.
+    if !bulk_guard::bulk_save_entries(&library, plan, approved, &save_locations)?
+        .entries
+        .is_empty()
+    {
+        return Err("A selected game has RetroArch saves, which Advanced Protection does not rename with it. Nothing was changed. Rename it from Rename Games instead.".into());
+    }
     let tx = build_organisation_transaction(plan, approved, plan.generation)?;
     // Catalogue-backed files (owner option 1): the library entries must still
     // be exactly as the preview saw them, the same check Standard Apply makes.
@@ -4703,10 +4742,7 @@ mod tests {
         let (message, complete) =
             apply_result_report(OrganisationMode::RenameInPlace, &summary(3, 0, 0, 0));
         assert!(complete);
-        assert!(
-            message.starts_with("Applied 3 organisation(s)"),
-            "{message}"
-        );
+        assert!(message.starts_with("Renamed 3 files."), "{message}");
     }
 
     #[test]
@@ -6736,9 +6772,6 @@ pub(crate) mod scope;
 
 #[path = "rom_organisation_page_external.rs"]
 pub(crate) mod external;
-
-#[path = "rom_organisation_page_rename_view.rs"]
-pub(crate) mod rename_view;
 
 #[cfg(test)]
 #[path = "rom_organisation_page_d2_tests.rs"]

@@ -312,3 +312,88 @@ fn equal_root_inodes_with_different_mount_contexts_are_not_isolated() {
         );
     }
 }
+
+/// A real library's data folder holds far more files than the peer walk's
+/// cap. Before this, that made every development copy of EmuWiz a possible
+/// second writer that closed the journal gate of the real instance.
+#[test]
+fn a_very_large_own_profile_does_not_stop_a_separate_profile_being_proven() {
+    let f = Fixture::new();
+    let cache = f.ours.path().join(".local/share/emuwiz/cheat-sources");
+    std::fs::create_dir_all(&cache).unwrap();
+    for n in 0..(16_384 + 200) {
+        std::fs::write(cache.join(format!("{n}.jpg")), b"x").unwrap();
+    }
+    assert!(f.isolated(), "own profile size must not matter");
+}
+
+/// What the bounded own-profile view still refuses: a root or a top-level
+/// entry that is itself an alias.
+#[test]
+fn an_aliased_own_profile_entry_still_fails_closed() {
+    let f = Fixture::new();
+    let data = f.ours.path().join(".local/share/emuwiz");
+    symlink(f.peer.path(), data.join("peer-link")).unwrap();
+    assert!(!f.isolated());
+}
+
+/// An XDG variable set to its own default location names the same folder
+/// twice; that is one folder, not an alias, so a separate profile is still
+/// recognised (a distinct path to the same inode is refused, as above).
+#[test]
+fn the_same_own_root_named_twice_is_one_root_not_an_alias() {
+    let f = Fixture::new();
+    let home = f.ours.path();
+    let env: Environment = vec![
+        ("HOME".into(), home.into()),
+        ("XDG_CONFIG_HOME".into(), home.join(".config").into()),
+        ("XDG_DATA_HOME".into(), home.join(".local/share").into()),
+    ];
+    assert!(isolated(f.table.path(), 4_800_002, &env, || {}).is_some());
+}
+
+/// The folders that hold journals and Undo records stay fully inspected even
+/// though the rest of the own profile is not walked.
+#[test]
+fn an_alias_inside_the_own_journal_folder_still_fails_closed() {
+    let f = Fixture::new();
+    let journals = f
+        .ours
+        .path()
+        .join(".local/share/emuwiz/rename-transactions");
+    std::fs::create_dir_all(journals.join("2026")).unwrap();
+    assert!(f.isolated());
+    symlink(
+        f.peer.path().join(".local/share/emuwiz"),
+        journals.join("2026/shared"),
+    )
+    .unwrap();
+    assert!(!f.isolated());
+}
+
+/// A folder that is not on the explicit bulky list is walked in full, whatever
+/// it is called, so a new or oddly named folder cannot hide an alias.
+#[test]
+fn an_alias_in_an_unknown_named_own_folder_fails_closed() {
+    let f = Fixture::new();
+    let odd = f.ours.path().join(".local/share/emuwiz/misc-state/deep");
+    std::fs::create_dir_all(&odd).unwrap();
+    assert!(f.isolated());
+    symlink(
+        f.peer.path().join(".local/share/emuwiz"),
+        odd.join("shared"),
+    )
+    .unwrap();
+    assert!(!f.isolated());
+}
+
+/// A listed bulky folder is skipped, which is what keeps a real library's
+/// data folder provable.
+#[test]
+fn a_listed_bulky_folder_is_not_walked() {
+    let f = Fixture::new();
+    let covers = f.ours.path().join(".local/share/emuwiz/cheat-sources/pack");
+    std::fs::create_dir_all(&covers).unwrap();
+    symlink(f.peer.path(), covers.join("link")).unwrap();
+    assert!(f.isolated());
+}

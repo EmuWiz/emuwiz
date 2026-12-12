@@ -113,6 +113,10 @@ struct Binding {
         skip_serializing_if = "Vec::is_empty"
     )]
     disc_sets: Vec<DiscSetCarry>,
+    /// Set when the person chose to keep the library title as it is: the
+    /// rename (and its Undo) then leave the title alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep_title: bool,
 }
 
 /// One saved whole-disc check (`disc_members` non-empty, the sheet first)
@@ -879,6 +883,7 @@ pub(crate) fn bind(
             fingerprint: fingerprint(c, &old)?,
             proofs: carried_proofs(c, ids[0], entry)?,
             disc_sets: disc_set_proofs(c, ids[0], entry, &transaction.entries)?,
+            keep_title: false,
             old,
             new,
             projections,
@@ -1007,11 +1012,18 @@ impl CatalogueMove {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|e| e.to_string())?;
-        if observed
-            != (
-                Some(i64::try_from(entry.identity.size_bytes).map_err(|e| e.to_string())?),
-                Some(entry.identity.modified_unix),
-            )
+        // A disc sheet whose text was rewritten is judged by its recorded
+        // content hashes (original or rewritten), not by size and time: a
+        // crash may leave the library and the journal one step apart.
+        let sheet = entry
+            .unknown
+            .contains_key(crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY);
+        if !sheet
+            && observed
+                != (
+                    Some(i64::try_from(entry.identity.size_bytes).map_err(|e| e.to_string())?),
+                    Some(entry.identity.modified_unix),
+                )
         {
             return Err(
                 "catalogue file metadata is stale; regenerate after reviewing the source".into(),
@@ -1174,6 +1186,20 @@ impl CatalogueMove {
             }
             if b.fingerprint {
                 self.connection.execute("UPDATE scan_fingerprints SET source_folder_id=?1,relative_path=?2 WHERE source_folder_id=?3 AND relative_path=?4",params![to.folder,to.relative,from.folder,from.relative]).map_err(|e|e.to_string())?;
+            }
+            // The shown title follows the file name only while it was the
+            // title the scan derived from the old name: a title the person
+            // chose, or one set by anything else, is never overwritten. The
+            // same rule runs backwards on Undo, so it restores the old title.
+            let (old_title, _) =
+                crate::file_name_titles(Path::new(OsStr::from_bytes(&from.absolute)));
+            let (new_title, new_search) =
+                crate::file_name_titles(Path::new(OsStr::from_bytes(&to.absolute)));
+            if old_title != new_title && !b.keep_title {
+                self.connection.execute("UPDATE archives SET display_name=?1,normalized_name=?2 WHERE id=?3 AND display_name=?4",params![new_title,new_search,b.archive,old_title]).map_err(|e|e.to_string())?;
+                if b.fingerprint {
+                    self.connection.execute("UPDATE scan_fingerprints SET display_name=?1,normalized_name=?2 WHERE source_folder_id=?3 AND relative_path=?4 AND display_name=?5",params![new_title,new_search,to.folder,to.relative,old_title]).map_err(|e|e.to_string())?;
+                }
             }
             if let Some(exchange) = &self.leftover {
                 leftover::take_place(&self.connection, exchange, to, from)?;

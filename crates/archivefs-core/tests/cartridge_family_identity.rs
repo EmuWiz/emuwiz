@@ -304,9 +304,14 @@ fn aliases_resolve_and_existing_platforms_are_unaffected() {
             "{alias}"
         );
     }
-    // Atari 2600 .bin and MegaDrive formats are not widened by this change.
+    // Atari 2600 loose cartridges (.bin) are supported since the Stella work;
+    // other Atari systems stay refused.
     assert_eq!(
         supported_loose_rom_format(Path::new("x.bin"), IdentityPlatform::Atari2600),
+        Some("bin")
+    );
+    assert_eq!(
+        supported_loose_rom_format(Path::new("x.bin"), IdentityPlatform::Atari8Bit),
         None
     );
     assert_eq!(

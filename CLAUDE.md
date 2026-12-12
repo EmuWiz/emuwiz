@@ -67,9 +67,10 @@ alongside all existing project rules and task-specific restrictions:
 
 ## Merging into main
 
-`main` requires branches to be up to date before merging (enabled 2026-11-28). If
-another PR merges first, update the next PR against `main` and let its required checks
-pass on the new head before a pinned merge. See the CI section of `AGENTS.md`.
+Branch freshness is not required (owner 2026-12-10): do not update a branch solely
+because another PR merged first. Agents may enable the pinned auto-merge on their own PRs
+when required checks and reviews pass and no owner HOLD exists. See the CI section of
+`AGENTS.md`.
 
 ## AI Agent Efficiency and Usage Policy
 

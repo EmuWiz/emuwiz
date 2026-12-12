@@ -4,11 +4,11 @@
 use eframe::egui;
 
 use super::App;
-use super::routes::ToolPage;
+use super::routes::{Route, ToolPage};
 
 mod arcade_shelf;
 mod openrct2;
-mod rpcs3_installed;
+pub(in crate::gui_v2) mod rpcs3_installed;
 mod vita3k_titles;
 
 #[derive(Default)]
@@ -44,6 +44,8 @@ pub(super) struct ToolPagesState {
     pub save_editor: super::save_editor::State,
     pub hex_workshop: super::hex_workshop::State,
     pub game_recovery: super::game_recovery::State,
+    pub unknown_games: super::unknown_identify::State,
+    pub unknown_games_inventory: super::unknown_identify::InventoryCache,
 }
 
 impl ToolPagesState {
@@ -73,6 +75,8 @@ impl ToolPagesState {
             save_editor: Default::default(),
             hex_workshop: Default::default(),
             game_recovery: Default::default(),
+            unknown_games: Default::default(),
+            unknown_games_inventory: Default::default(),
             host_diagnostics: Default::default(),
             homebrew_browser: Default::default(),
             patch_package_preview: Default::default(),
@@ -86,6 +90,9 @@ impl ToolPagesState {
 
 impl App {
     pub(super) fn tool_page(&mut self, ui: &mut egui::Ui, tool: ToolPage) {
+        if tool.follows_game() {
+            self.game_context_strip(ui);
+        }
         match tool {
             ToolPage::HostDiagnostics => {
                 super::host_diagnostics::show(ui, &mut self.tools.host_diagnostics)
@@ -175,12 +182,19 @@ impl App {
                 #[cfg(not(target_os = "linux"))]
                 ui.label("Moving games between library folders is available on Linux only.");
             }
+            ToolPage::UnknownGames => self.unknown_games_page(ui),
             ToolPage::OpenRct2 => self.openrct2_page(ui),
             ToolPage::MemoryCards => super::memory_cards::show(ui, &mut self.tools.memory_cards),
             ToolPage::SaveManager => {
                 use super::save_manager::{Request, show};
+                let wanted = self
+                    .active_game
+                    .and_then(|id| self.library.game(id).map(|game| (id, game.title.clone())));
                 let state = &mut self.tools.save_manager;
                 state.follow(&self.library);
+                if let Some((id, title)) = wanted {
+                    state.start_on_game(id, &title);
+                }
                 match show(ui, state) {
                     Some(Request::OpenGame(id)) => self.go(super::routes::Route::Game(id)),
                     Some(Request::OpenCard(path)) => {
@@ -286,6 +300,55 @@ impl App {
                     None => {}
                 }
             }
+        }
+    }
+}
+
+impl ToolPage {
+    /// Tools that work on a game's saves, cheats or options: they show which
+    /// game the person came from instead of asking again.
+    pub(super) fn follows_game(self) -> bool {
+        matches!(
+            self,
+            Self::SaveManager
+                | Self::SaveEditor
+                | Self::MemoryCards
+                | Self::SaveContinuity
+                | Self::WhdloadOptions
+                | Self::CheatExtras
+                | Self::ModsPatches
+                | Self::Graphics
+                | Self::GameRecovery
+        )
+    }
+}
+
+impl App {
+    /// "Working on: <game>" with a way back to the game and a way to drop it.
+    /// Draws nothing when no game has been opened or it left the library.
+    pub(super) fn game_context_strip(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.active_game else { return };
+        let Some(title) = self.library.game(id).map(|game| game.title.clone()) else {
+            self.active_game = None;
+            return;
+        };
+        let mut open = false;
+        let mut forget = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Working on:").weak());
+            ui.label(egui::RichText::new(title).strong());
+            open = ui.button("Open this game").clicked();
+            forget = ui
+                .button("Not this game")
+                .on_hover_text("Stop carrying this game between pages.")
+                .clicked();
+        });
+        ui.add_space(6.0);
+        if open {
+            self.go(Route::Game(id));
+        }
+        if forget {
+            self.active_game = None;
         }
     }
 }

@@ -147,6 +147,7 @@ mod psp_iso_analyser;
 mod quarantine_confirm;
 mod quarantine_outcome;
 mod r2_rename;
+mod rename_by_rule;
 mod rename_games;
 mod rename_scope;
 mod research_centre;
@@ -205,6 +206,7 @@ mod thumbnail;
 mod title_fit;
 mod tool_pages;
 mod tosec_inventory;
+mod unknown_identify;
 mod update_check;
 #[cfg(test)]
 pub(crate) mod verified_game_fixture;
@@ -475,6 +477,7 @@ pub(super) struct App {
     collections: collections::State,
     one_per_game: one_per_game::State,
     game_rename: game_rename::State,
+    rename_rule: rename_by_rule::RuleState,
     filter_generation: u64,
     filter_inflight: bool,
     big_picture: Option<Box<big_picture::BigPicture>>,
@@ -520,6 +523,10 @@ pub(super) struct App {
     /// The current game a navigation was redirected to because the requested
     /// catalogue entry is from an older library location.
     moved_game: Option<i64>,
+    /// The game the person last worked on. Tools that are not about one game
+    /// (saves, cards, cheats extras, options) open already knowing it, so the
+    /// game never has to be picked again.
+    active_game: Option<i64>,
     review: identity_review_page::ReviewUi,
     game_dat_check: game_dat_check::State,
     saved_recheck: saved_recheck::State,
@@ -670,6 +677,7 @@ impl App {
             ),
             one_per_game: one_per_game::State::default(),
             game_rename: game_rename::State::default(),
+            rename_rule: Default::default(),
             filter_generation: 0,
             filter_inflight: false,
             big_picture: None,
@@ -705,6 +713,7 @@ impl App {
             library_failure: None,
             library_repair,
             moved_game: None,
+            active_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
@@ -1355,6 +1364,9 @@ impl App {
         {
             workflows.leave_platform_check();
         }
+        if let Some(id) = resolved.game() {
+            self.active_game = Some(id);
+        }
         self.router.go(resolved);
         // Back alone returns to where the person was on a page.
         self.reset_page_scroll = true;
@@ -1423,6 +1435,11 @@ impl App {
         self.simple.all_tools = false;
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
+        // Back and forward land on a game too: that game is the one being
+        // worked on.
+        if let Some(id) = self.router.current.game() {
+            self.active_game = Some(id);
+        }
         self.interacted = true;
         self.preferences_dirty = Some(Instant::now());
         self.screenshots = false;
@@ -1871,6 +1888,13 @@ impl App {
         ) {
             // Files may have moved, also when it stopped part way.
             self.forget_zip_loose_results();
+        }
+        if kind == CanonicalOrganisationJobKind::Apply {
+            // The library rows were re-pointed at the new file names: read
+            // them again, so the Library and Game Details show the new names
+            // and paths (not "file not found" until a restart). A refused or
+            // empty Apply costs one harmless re-read.
+            self.game_rename.reload_pending = true;
         }
         let previous_transaction_id = self
             .canonical_organisation

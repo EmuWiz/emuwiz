@@ -328,6 +328,17 @@ impl App {
                 || self.tools.database.upgrading()
                 || self.tools.homebrew_browser.changing_library();
         }
+        // "Check again" on a game asks for the library to be read again, so a
+        // renamed or moved game is looked for at its path in the database.
+        // Here, on the path every frame takes (eframe and tests alike).
+        if self.load_job.is_none()
+            && self
+                .native_workflows
+                .as_mut()
+                .is_some_and(|workflows| workflows.take_library_reload())
+        {
+            self.load(false);
+        }
         // Kept until no other load is in flight, so the reload is not lost.
         if self.load_job.is_none() && std::mem::take(&mut self.tools.database.library_changed) {
             self.load(false);
@@ -2252,6 +2263,7 @@ impl App {
             self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
             self.identify_read_only_note(ui);
+            self.identify_online_entry(ui);
             ui.add_space(8.0);
             self.identify_system_cards(ui);
             return;
@@ -3363,7 +3375,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("More for this game").color(theme::muted(ui)));
             if ui
-                .small_button("Rename…")
+                .button("Rename this game\u{2026}")
                 .on_hover_text(
                     "Rename this game's file. You see exactly what changes first; Undo is in History.",
                 )
@@ -4462,15 +4474,28 @@ impl App {
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {
             super::play_history_settings::show(ui, &mut self.play_history);
         });
-        collapsible_section(
-            ui,
-            "settings_ai_providers",
-            "AI Providers (for ROSETTA research)",
-            false,
-            &mut |ui| {
-                super::ai_providers::show(ui, &mut self.rosetta);
-            },
-        );
+        let open_providers = std::mem::take(&mut self.rosetta.setup_from_research);
+        if open_providers {
+            // Arrived from the Research Centre: bring the section into view (it is opened below), and offer the way back.
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+            self.rosetta.back_to_research = true;
+        }
+        if self.rosetta.back_to_research
+            && crate::ui::page_kit::secondary_button(ui, "‹ Back to the Research Centre").clicked()
+        {
+            self.rosetta.back_to_research = false;
+            self.go(Route::Tool(super::routes::ToolPage::ResearchCentre));
+        }
+        // Opened with egui's own `open`, so it never depends on matching the header's hashed id.
+        let mut providers = egui::CollapsingHeader::new(
+            egui::RichText::new("AI Providers (for ROSETTA research)").strong(),
+        )
+        .id_salt("settings_ai_providers")
+        .default_open(false);
+        if expand || open_providers {
+            providers = providers.open(Some(true));
+        }
+        providers.show(ui, |ui| super::ai_providers::show(ui, &mut self.rosetta));
         collapsible_section(
             ui,
             "settings_shortcuts",

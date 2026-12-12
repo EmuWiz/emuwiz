@@ -728,6 +728,13 @@ pub struct PersistedLibraryDatIdentity {
     /// makes this identity stale until the disc is audited again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disc_members: Vec<crate::identity_source::hashing::FileFingerprint>,
+    /// The content hashes the audit found for each of `disc_members`, in the
+    /// same order, so a later recheck can read every track again and compare
+    /// content (not just the sheet's). Empty on rows saved before this
+    /// existed; such a disc cannot be rechecked on storage that cannot prove
+    /// its files unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disc_member_hashes: Vec<LibraryItemHashes>,
     /// Native hash-bound outer-file proof. Absent on historical snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_file: Option<crate::identity_source::hashing::FileFingerprint>,
@@ -963,6 +970,7 @@ impl PersistedLibraryDatIdentity {
             completeness,
             archive_member: None,
             disc_members: Vec::new(),
+            disc_member_hashes: Vec::new(),
             audit_file: None,
         }
     }

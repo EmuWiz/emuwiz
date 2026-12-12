@@ -5414,7 +5414,9 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     // A `.bin` directly in a folder naming a cartridge system with raw `.bin`
     // dumps: catalogued when its size/header fits, unless it is a proven
     // identical copy of a sibling ZIP (see `loose_cartridge`).
-    if extension == "bin" && loose_cartridge::candidate_platform(path).is_some() {
+    if matches!(extension.as_str(), "bin" | "rom")
+        && loose_cartridge::candidate_platform(path).is_some()
+    {
         return loose_cartridge::classify(path)
             .is_catalogued()
             .then_some(ArchiveKind::DirectGameImage);
@@ -8427,6 +8429,9 @@ fn non_archive_verdict_is_still_current(path: &Path, verdict: &str) -> bool {
         "unsupported" => {
             !media_registry::is_recognized_extension(&extension)
                 && !media_registry::is_corroboration_candidate(&extension)
+                // A cached "unsupported" for an Atari 2600 `.rom` must not
+                // outlive the rule that now catalogues it.
+                && loose_cartridge::candidate_platform(path).is_none()
         }
         // A loose cartridge candidate is always re-classified: its verdict
         // depends on the size/header rules and on sibling ZIPs, which the
@@ -8899,6 +8904,13 @@ pub fn safe_mount_name(path: impl AsRef<Path>) -> String {
 
 fn normalized_title(path: &Path) -> String {
     safe_mount_name(path).to_lowercase()
+}
+
+/// The library title and search name a scan derives from a file's own name.
+/// Rename and Undo use it to move a title that was derived from the old file
+/// name to the new one, and to leave any other title alone.
+pub(crate) fn file_name_titles(path: &Path) -> (String, String) {
+    (archive_title(path), normalized_title(path))
 }
 
 fn system_time_to_unix_nanos(time: std::time::SystemTime) -> Option<i128> {

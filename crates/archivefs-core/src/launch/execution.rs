@@ -619,6 +619,22 @@ fn flatpak_save_access(
     }])
 }
 
+/// The extra folders Play shows a Flatpak RetroArch for this game because of
+/// where its own settings keep saves (the game's folder read-write when they
+/// are kept beside the game), or why Play refuses: exactly what the launch
+/// computes, for the launch command preview.
+///
+/// It reads RetroArch's settings files, the mount table and the game's folder
+/// (which may be on slow storage), so it must never run on the GUI thread.
+pub fn flatpak_play_save_grants(
+    profile: &crate::emulator_environment::retroarch::RetroArchProfile,
+    core_stem: &str,
+    platform_id: &str,
+    content_path: &Path,
+) -> Result<Vec<crate::launch::installation::VisibilityGrant>, String> {
+    flatpak_save_access(profile, core_stem, platform_id, content_path)
+}
+
 /// A multi-disc playlist for a Flatpak RetroArch: RetroArch keeps saves
 /// "beside the game" beside the playlist it was given, which is EmuWiz's own
 /// playlist file, shown to the sandbox read-only. Such saves would be lost,

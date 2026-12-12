@@ -70,7 +70,7 @@ impl Family {
         match self {
             Self::VerificationRename => "Verification / Rename",
             Self::Repair => "Repair",
-            Self::Organisation => "Organisation",
+            Self::Organisation => "Rename / organise",
             Self::Mame => "MAME",
         }
     }
@@ -392,17 +392,69 @@ fn summary_of(transaction: &RenameTransaction, source: Source) -> String {
                     "Organised {} as links or copies",
                     plural(count, "file", "files")
                 )
-            } else if transaction
-                .entries
-                .iter()
-                .all(|entry| entry.source_path.parent() == entry.destination_path.parent())
-            {
-                format!("Renamed {}", plural(count, "file", "files"))
+            } else if let Some(text) = renamed_games_text(transaction) {
+                text
             } else {
                 format!("Moved {}", plural(count, "file", "files"))
             }
         }
     }
+}
+
+/// Plain words for a rename (a game renamed in place, with its own folder
+/// and its saves): "Renamed 3 games and 2 saves (approved on the Rename
+/// page)". `None` when the transaction moved files between folders.
+pub(super) fn renamed_games_text(transaction: &RenameTransaction) -> Option<String> {
+    use archivefs_core::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY;
+    use archivefs_core::dat::rom_organisation::game_rename::APPROVAL_SURFACE_KEY;
+    use archivefs_core::dat::rom_organisation::game_rename::SAVE_ENTRY_KEY as SAVE_KEY;
+    let is_save = |entry: &TransactionEntry| entry.unknown.contains_key(SAVE_KEY);
+    let games: Vec<_> = transaction.entries.iter().filter(|e| !is_save(e)).collect();
+    let with_folder = games
+        .iter()
+        .filter(|entry| entry.unknown.contains_key(RECREATE_SOURCE_DIR_KEY))
+        .count();
+    // A move into another folder is only a rename when it is the game's own
+    // folder being renamed with it.
+    if !games.iter().all(|entry| {
+        entry.source_path.parent() == entry.destination_path.parent()
+            || entry.unknown.contains_key(RECREATE_SOURCE_DIR_KEY)
+    }) {
+        return None;
+    }
+    let counts = archivefs_core::dat::rom_organisation::game_rename::rename_counts(transaction);
+    let saves = counts.saves;
+    let disc_files = counts.disc_files;
+    let game_count = counts.games;
+    let approver = games
+        .iter()
+        .find_map(|entry| entry.unknown.get(APPROVAL_SURFACE_KEY))
+        .and_then(|value| value.as_str());
+    if with_folder == 0 && saves == 0 && disc_files == 0 && approver.is_none() {
+        return Some(format!("Renamed {}", plural(games.len(), "file", "files")));
+    }
+    let mut text = format!("Renamed {}", plural(game_count, "game", "games"));
+    if with_folder > 0 {
+        text.push_str(&format!(
+            " with {}",
+            plural(with_folder, "folder", "folders")
+        ));
+    }
+    if disc_files > 0 {
+        text.push_str(&format!(
+            " with {} of its disc set",
+            plural(disc_files, "other file", "other files")
+        ));
+    }
+    if saves > 0 {
+        text.push_str(&format!(" and {}", plural(saves, "save", "saves")));
+    }
+    match approver {
+        Some("assistant_chat") => text.push_str(" (approved in Mr Wizzy's chat)"),
+        Some("rename_page") => text.push_str(" (approved on the Rename page)"),
+        _ => {}
+    }
+    Some(text)
 }
 
 fn family_of(transaction: &RenameTransaction, source: Source) -> Family {

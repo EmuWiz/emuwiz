@@ -15,6 +15,53 @@ pub fn discovered_native_save_root() -> Option<PersistentStateRoot> {
     native_save_root_for(&native_user_scope())
 }
 
+/// The scopes records are compared against now, one for each RetroArch
+/// whose launches are observed: a record is current only against the scope
+/// of its own profile (the profile is part of a scope), so any of them may
+/// be offered.
+pub(super) trait CurrentScopes: Copy {
+    /// Whether `recorded` is one of the current scopes.
+    fn includes(self, recorded: &Scope) -> bool;
+}
+impl CurrentScopes for Option<&Scope> {
+    fn includes(self, recorded: &Scope) -> bool {
+        self == Some(recorded)
+    }
+}
+impl CurrentScopes for &[Scope] {
+    fn includes(self, recorded: &Scope) -> bool {
+        self.iter().any(|scope| scope == recorded)
+    }
+}
+
+/// The current scopes of every observed RetroArch that can be found now:
+/// the native one and the user's Flatpak RetroArch (S2, Flatpak tracking).
+pub(super) fn current_scopes() -> Vec<Scope> {
+    [native_user_profile(), flatpak_user_profile()]
+        .into_iter()
+        .filter_map(|profile| discover_scope(profile, None, false).ok())
+        .map(|(scope, _)| scope)
+        .collect()
+}
+
+fn flatpak_user_profile() -> ProfileRef {
+    ProfileRef {
+        profile_kind: ProfileKind::Flatpak,
+        scope: ProfileScope::User,
+    }
+}
+
+/// The user's Flatpak RetroArch's own save folder, which the Saves page lists
+/// beside the native one, when a Flatpak RetroArch is installed and set up.
+pub(super) fn discovered_flatpak_save_root() -> Option<PersistentStateRoot> {
+    let saves = discover_save_root(flatpak_user_profile()).ok()?;
+    Some(PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        saves,
+        Some(PersistentStateType::NativeSave),
+    ))
+}
+
 pub(super) fn native_user_scope() -> Result<Scope, String> {
     discover_scope(native_user_profile(), None, false).map(|(scope, _)| scope)
 }
@@ -59,7 +106,11 @@ pub fn with_native_save_root(
 /// separate, sealed, per-artifact origin fact and never fills game_identity.
 pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentStateInventory {
     let scope = native_user_scope();
-    let roots = with_native_save_root(roots, native_save_root_for(&scope));
+    let scopes = current_scopes();
+    let roots = with_native_save_root(
+        &with_native_save_root(roots, native_save_root_for(&scope)),
+        discovered_flatpak_save_root(),
+    );
     let mut result = inventory::inventory_persistent_state(&roots);
     if let Ok(d) = DIAGNOSTIC.lock()
         && let Some(reason) = d.as_ref()
@@ -80,17 +131,19 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
     // S4 migration: seeing the settings file as it is now is enough to
     // upgrade every record made with exactly this file; no game is played.
     // EmuWiz's own record only; best effort.
-    if let (Ok(store), Ok(scope)) = (store::Store::open(&root, false), scope.as_ref()) {
-        let _ = store.remember_settings(scope);
+    if let Ok(store) = store::Store::open(&root, false) {
+        for scope in &scopes {
+            let _ = store.remember_settings(scope);
+        }
     }
     match store::Store::open(&root, false).and_then(|s| s.receipts()) {
         Ok(receipts) => {
             let put_back = PutBack::recorded();
-            project_with(&mut result, receipts, scope.as_ref().ok(), &put_back);
+            project_with(&mut result, receipts, scopes.as_slice(), &put_back);
             if let Ok(store) = store::Store::open(&root, false) {
                 match adopt::live(&store) {
                     Ok(adopted) => {
-                        project_adopted(&mut result, adopted, scope.as_ref().ok(), &put_back)
+                        project_adopted(&mut result, adopted, scopes.as_slice(), &put_back)
                     }
                     Err(e) => result.warnings.push(format!(
                         "Confirmed saves need review: {e}. No confirmation was applied."
@@ -114,8 +167,8 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
     }
     result
 }
-pub(super) fn context_current(ctx: &Context, scope: Option<&Scope>) -> Result<(), String> {
-    if scope != Some(&ctx.scope) {
+pub(super) fn context_current(ctx: &Context, scope: impl CurrentScopes) -> Result<(), String> {
+    if !scope.includes(&ctx.scope) {
         return Err("Selected RetroArch configuration/save scope changed or is unavailable".into());
     }
     use crate::game_identity::{IdentityKind, IdentityStatus};
@@ -139,7 +192,7 @@ pub(super) fn context_current(ctx: &Context, scope: Option<&Scope>) -> Result<()
 pub(super) fn project_adopted(
     result: &mut PersistentStateInventory,
     adopted: Vec<adopt::AdoptionRecord>,
-    scope: Option<&Scope>,
+    scope: impl CurrentScopes,
     put_back: &PutBack,
 ) {
     for adoption in adopted {
@@ -195,7 +248,7 @@ pub(crate) const NEEDS_REVIEW: &str = "SRAM origin needs review: ";
 pub(super) fn project(
     result: &mut PersistentStateInventory,
     receipts: Vec<Receipt>,
-    scope: Option<&Scope>,
+    scope: impl CurrentScopes,
 ) {
     project_with(result, receipts, scope, &PutBack::default());
 }
@@ -203,7 +256,7 @@ pub(super) fn project(
 pub(super) fn project_with(
     result: &mut PersistentStateInventory,
     receipts: Vec<Receipt>,
-    scope: Option<&Scope>,
+    scope: impl CurrentScopes,
     put_back: &PutBack,
 ) {
     let mut by_path: BTreeMap<PathBuf, Vec<SramOrigin>> = BTreeMap::new();

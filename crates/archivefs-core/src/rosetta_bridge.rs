@@ -15,17 +15,17 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Longest a quick bridge call (listing, saving, status) may take.
 /// The oldest research helper (`tools/rosetta_bridge.py` in the ROSETTA folder) this build can drive. The helper lives outside
-/// this repository, so a stale copy would otherwise be used silently: version 2 is the first where `job-status --from N`
-/// follows the latest job (version 1 read N as a job name and the live activity stayed empty).
-pub const REQUIRED_HELPER_VERSION: u64 = 2;
+/// this repository, so a stale copy would otherwise be used silently. Version 2 made `job-status --from N` follow the latest job;
+/// version 3 builds the supported-systems list from `rosetta_systems.py` (SNES added). Raise it with `BRIDGE_VERSION` whenever a
+/// platform is added or a command changes, and sync `tools/rosetta/` with the working helper in the same change.
+pub const REQUIRED_HELPER_VERSION: u64 = 3;
 
-/// The research helper scripts shipped inside this build (source: `tools/rosetta/`). They are the generic JSON bridge, the
-/// job runner and the provider layer only: no game data, no findings and no keys. The research engine and the collection stay in
-/// the person's own ROSETTA folder. "Update research tools" writes exactly these files, so the helper installs and updates
-/// together with EmuWiz and a stale copy cannot linger unnoticed.
-pub const HELPER_FILES: [(&str, &str); 3] = [
+/// The research helper scripts shipped inside this build (source: `tools/rosetta/`): the generic JSON bridge, the job runner, the
+/// provider layer and the per-system profile table. No game data, no findings, no keys, no personal paths (a test guards that). The
+/// research engine and the collection stay in the person's own ROSETTA folder. Every non-test `.py` file in `tools/rosetta/` must be
+/// listed here (a test fails otherwise), so a new dependency cannot be forgotten and later platforms need only a table entry.
+pub const HELPER_FILES: [(&str, &str); 4] = [
     (
         "rosetta_bridge.py",
         include_str!("../../../tools/rosetta/rosetta_bridge.py"),
@@ -38,11 +38,24 @@ pub const HELPER_FILES: [(&str, &str); 3] = [
         "rosetta_providers.py",
         include_str!("../../../tools/rosetta/rosetta_providers.py"),
     ),
+    (
+        "rosetta_systems.py",
+        include_str!("../../../tools/rosetta/rosetta_systems.py"),
+    ),
 ];
 
-/// The `BRIDGE_VERSION` of the shipped helper.
-pub fn shipped_helper_version() -> Option<u64> {
-    let (_, text) = HELPER_FILES[0];
+/// What `install_helper` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperUpdate {
+    /// These files were written (the replaced ones are kept as `<name>.previous`).
+    Installed(Vec<String>),
+    /// Everything was already as shipped.
+    AlreadyCurrent,
+    /// The folder already holds a newer helper (this version); nothing was changed.
+    KeptNewer(u64),
+}
+
+fn bridge_version_of(text: &str) -> Option<u64> {
     text.lines()
         .find_map(|l| l.strip_prefix("BRIDGE_VERSION = "))
         .and_then(|rest| rest.split_whitespace().next())
@@ -80,10 +93,21 @@ fn write_beside(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     done
 }
 
-/// Writes the shipped helper into `<collection>/tools/`, which must already be a real folder (it holds the research engine).
-/// Only the three helper files are touched; a differing file that is replaced is first kept as `<name>.previous`.
-/// Returns the names written. Symlinks are refused and nothing is written outside that folder.
-pub fn install_helper(collection: &Path) -> Result<Vec<String>, BridgeError> {
+/// The `BRIDGE_VERSION` of the shipped helper.
+pub fn shipped_helper_version() -> Option<u64> {
+    bridge_version_of(HELPER_FILES[0].1)
+}
+
+/// Installs the shipped helper into `<collection>/tools/`, which must already be a real folder (it holds the research engine).
+/// Never replaces a newer helper with an older bundle. The complete bundle is staged and checked (the bridge must start and report
+/// the shipped version, the job runner must parse) before anything in the folder changes; a replaced file is first kept as
+/// `<name>.previous`. Symlinks are refused and nothing is written outside that folder.
+pub fn install_helper(collection: &Path) -> Result<HelperUpdate, BridgeError> {
+    install_files(collection, &HELPER_FILES)
+}
+
+fn install_files(collection: &Path, files: &[(&str, &str)]) -> Result<HelperUpdate, BridgeError> {
+    let fail = |m: String| BridgeError::Failed(m);
     let tools = collection.join("tools");
     match std::fs::symlink_metadata(&tools) {
         Ok(m) if m.file_type().is_dir() => {}
@@ -94,34 +118,146 @@ pub fn install_helper(collection: &Path) -> Result<Vec<String>, BridgeError> {
             )));
         }
     }
-    let mut written = Vec::new();
-    for (name, text) in HELPER_FILES {
+    let shipped = bridge_version_of(files[0].1)
+        .ok_or_else(|| fail("the bundled helper has no version".to_string()))?;
+    for (name, _) in files {
         let target = tools.join(name);
-        match std::fs::symlink_metadata(&target) {
-            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => {
-                return Err(BridgeError::Failed(format!(
-                    "{} is not a regular file; refusing to replace it",
-                    target.display()
+        if let Ok(m) = std::fs::symlink_metadata(&target)
+            && (m.file_type().is_symlink() || !m.file_type().is_file())
+        {
+            return Err(fail(format!(
+                "{} is not a regular file; refusing to replace it",
+                target.display()
+            )));
+        }
+    }
+    let installed = std::fs::read_to_string(tools.join(files[0].0))
+        .ok()
+        .and_then(|t| bridge_version_of(&t));
+    if let Some(v) = installed
+        && v > shipped
+    {
+        return Ok(HelperUpdate::KeptNewer(v));
+    }
+    // Older, unreadable or missing: replace every differing file. The same version with other contents is the person's own
+    // working copy: only fill in files that are missing.
+    let replace_differing = installed.is_none_or(|v| v < shipped);
+    let mut todo: Vec<(&str, &str, bool)> = Vec::new(); // (name, text, replaces an existing file)
+    for (name, text) in files {
+        match std::fs::read_to_string(tools.join(name)) {
+            Ok(old) if old == *text => {}
+            Ok(_) if replace_differing => todo.push((name, text, true)),
+            Ok(_) => {}
+            // Not UTF-8 (or unreadable) is not the same as missing: the person's file is there, so replacing it needs the same
+            // .previous backup, and only when the helper is older.
+            Err(_) if tools.join(name).exists() => {
+                if replace_differing {
+                    todo.push((name, text, true));
+                }
+            }
+            Err(_) => todo.push((name, text, false)),
+        }
+    }
+    if todo.is_empty() {
+        return Ok(HelperUpdate::AlreadyCurrent);
+    }
+
+    // Stage the complete result and prove it works before touching the folder.
+    let stage = tools.join(format!(".helper-staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage);
+    let staged = (|| -> Result<(), BridgeError> {
+        std::fs::create_dir(&stage)
+            .map_err(|e| fail(format!("could not stage the update: {e}")))?;
+        for (name, text) in files {
+            let final_text = match todo.iter().find(|t| t.0 == *name) {
+                Some(t) => t.1.to_string(),
+                None => {
+                    std::fs::read_to_string(tools.join(name)).unwrap_or_else(|_| text.to_string())
+                }
+            };
+            std::fs::write(stage.join(name), final_text)
+                .map_err(|e| fail(format!("could not stage {name}: {e}")))?;
+        }
+        let probe = RosettaBridge {
+            script: stage.join(files[0].0),
+            python: "python3".to_string(),
+        };
+        let reported = probe
+            .call(&["version"], None, QUICK)
+            .ok()
+            .and_then(|v| v.get("bridge_version").and_then(Value::as_u64));
+        let wanted = std::fs::read_to_string(stage.join(files[0].0))
+            .ok()
+            .and_then(|t| bridge_version_of(&t));
+        if reported.is_none() || reported != wanted {
+            return Err(fail(
+                "the updated research tools did not start cleanly, so nothing was changed"
+                    .to_string(),
+            ));
+        }
+        for (name, _) in files.iter().skip(1).filter(|f| f.0.ends_with(".py")) {
+            let ok = std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    "import ast,sys; ast.parse(open(sys.argv[1]).read())",
+                ])
+                .arg(stage.join(name))
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !ok {
+                return Err(fail(format!(
+                    "the updated {name} is not valid, so nothing was changed"
                 )));
             }
-            Ok(_) => {
-                if std::fs::read_to_string(&target).is_ok_and(|old| old == text) {
-                    continue;
-                }
-                let old = std::fs::read(&target)
-                    .map_err(|e| BridgeError::Failed(format!("could not keep {name}: {e}")))?;
-                write_beside(&tools, &format!("{name}.previous"), &old)
-                    .map_err(|e| BridgeError::Failed(format!("could not keep {name}: {e}")))?;
-            }
-            Err(_) => {}
         }
-        write_beside(&tools, name, text.as_bytes())
-            .map_err(|e| BridgeError::Failed(format!("could not write {name}: {e}")))?;
-        written.push(name.to_string());
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
     }
-    Ok(written)
+
+    // Replace: keep the old file, then swap the staged one in. On any failure put back what was already swapped.
+    let mut swapped: Vec<&str> = Vec::new();
+    let mut result: Result<(), BridgeError> = Ok(());
+    for (name, _, existed) in &todo {
+        let target = tools.join(name);
+        let step = (|| -> std::io::Result<()> {
+            // Neither the backup nor the new file is ever written through a link (see `write_beside`).
+            if *existed {
+                write_beside(
+                    &tools,
+                    &format!("{name}.previous"),
+                    &std::fs::read(&target)?,
+                )?;
+            }
+            write_beside(&tools, name, &std::fs::read(stage.join(name))?)
+        })();
+        match step {
+            Ok(()) => swapped.push(name),
+            Err(e) => {
+                result = Err(fail(format!("could not write {name}: {e}")));
+                break;
+            }
+        }
+    }
+    if result.is_err() {
+        for name in &swapped {
+            let keep = tools.join(format!("{name}.previous"));
+            if keep.exists() {
+                let _ = std::fs::copy(&keep, tools.join(name));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&stage);
+    result?;
+    Ok(HelperUpdate::Installed(
+        todo.iter().map(|t| t.0.to_string()).collect(),
+    ))
 }
 
+/// Longest a quick bridge call (listing, saving, status) may take.
 pub const QUICK: Duration = Duration::from_secs(20);
 /// Longest a call that talks to a model server (test, models, capability check) may take.
 pub const NETWORK: Duration = Duration::from_secs(300);
@@ -610,28 +746,165 @@ mod tests {
     }
 
     #[test]
-    fn install_helper_writes_only_the_three_files_and_keeps_what_it_replaces() {
+    fn every_helper_script_in_the_source_folder_is_in_the_bundle() {
+        // A dependency added to tools/rosetta/ but forgotten in HELPER_FILES would be missing after an update.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/rosetta");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            if name.ends_with(".py") && !name.starts_with("test_") {
+                assert!(
+                    HELPER_FILES.iter().any(|f| f.0 == name),
+                    "{name} is not in HELPER_FILES"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_bundle_holds_no_personal_paths_or_secrets() {
+        for (name, text) in HELPER_FILES {
+            for bad in ["/home/", "/mnt/", "davedap", "192.168."] {
+                assert!(!text.contains(bad), "{name} contains {bad}");
+            }
+        }
+    }
+
+    fn helper_dir(old_version: Option<u64>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let tools = dir.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
-        std::fs::write(tools.join("rosetta_bridge.py"), "old helper").unwrap();
         std::fs::write(tools.join("local_researcher.py"), "engine, untouched").unwrap();
-        let written = install_helper(dir.path()).unwrap();
-        assert_eq!(written.len(), 3);
+        if let Some(v) = old_version {
+            std::fs::write(
+                tools.join("rosetta_bridge.py"),
+                format!("BRIDGE_VERSION = {v}\n"),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn read(dir: &tempfile::TempDir, name: &str) -> String {
+        std::fs::read_to_string(dir.path().join("tools").join(name)).unwrap()
+    }
+
+    #[test]
+    fn an_older_helper_file_that_is_not_utf8_is_backed_up_not_treated_as_missing() {
+        let dir = helper_dir(Some(1));
+        let raw: &[u8] = &[0xff, 0xfe, b'm', b'i', b'n', b'e'];
+        std::fs::write(dir.path().join("tools/rosetta_providers.py"), raw).unwrap();
+        install_helper(dir.path()).unwrap();
         assert_eq!(
-            std::fs::read_to_string(tools.join("rosetta_bridge.py")).unwrap(),
-            HELPER_FILES[0].1
+            std::fs::read(dir.path().join("tools/rosetta_providers.py.previous")).unwrap(),
+            raw,
+            "the person's undecodable file is kept byte for byte before it is replaced"
         );
+    }
+
+    #[test]
+    fn an_older_helper_is_replaced_whole_keeping_the_old_and_the_engine() {
+        let dir = helper_dir(Some(1));
+        let HelperUpdate::Installed(names) = install_helper(dir.path()).unwrap() else {
+            panic!("expected an install");
+        };
+        assert_eq!(names.len(), HELPER_FILES.len());
+        for (name, text) in HELPER_FILES {
+            assert_eq!(read(&dir, name), text);
+        }
         assert_eq!(
-            std::fs::read_to_string(tools.join("rosetta_bridge.py.previous")).unwrap(),
-            "old helper"
+            read(&dir, "rosetta_bridge.py.previous"),
+            "BRIDGE_VERSION = 1\n"
         );
+        assert_eq!(read(&dir, "local_researcher.py"), "engine, untouched");
+        // no staging folder or half-written file is left behind
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("tools"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        // and a second update changes nothing
         assert_eq!(
-            std::fs::read_to_string(tools.join("local_researcher.py")).unwrap(),
-            "engine, untouched"
+            install_helper(dir.path()).unwrap(),
+            HelperUpdate::AlreadyCurrent
         );
-        // Running it again changes nothing.
-        assert!(install_helper(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_helper_is_installed_in_full() {
+        let dir = helper_dir(None);
+        assert!(matches!(
+            install_helper(dir.path()).unwrap(),
+            HelperUpdate::Installed(n) if n.len() == HELPER_FILES.len()
+        ));
+        assert!(!dir.path().join("tools/rosetta_bridge.py.previous").exists());
+    }
+
+    #[test]
+    fn a_newer_helper_is_never_replaced_by_the_older_bundle() {
+        let dir = helper_dir(Some(shipped_helper_version().unwrap() + 5));
+        let newer = read(&dir, "rosetta_bridge.py");
+        let update = install_helper(dir.path()).unwrap();
+        assert_eq!(
+            update,
+            HelperUpdate::KeptNewer(shipped_helper_version().unwrap() + 5)
+        );
+        assert_eq!(read(&dir, "rosetta_bridge.py"), newer);
+        assert!(!dir.path().join("tools/rosetta_job.py").exists());
+        assert!(!dir.path().join("tools/rosetta_bridge.py.previous").exists());
+    }
+
+    #[test]
+    fn the_same_version_keeps_the_persons_copy_and_only_fills_in_missing_files() {
+        let v = shipped_helper_version().unwrap();
+        let dir = helper_dir(None);
+        // the person's own working copy: same version, their own edit
+        let own = format!("{}\n# my local note\n", HELPER_FILES[0].1);
+        std::fs::write(dir.path().join("tools/rosetta_bridge.py"), &own).unwrap();
+        assert_eq!(v, shipped_helper_version().unwrap());
+        let HelperUpdate::Installed(names) = install_helper(dir.path()).unwrap() else {
+            panic!("the other files are missing");
+        };
+        assert!(!names.contains(&"rosetta_bridge.py".to_string()));
+        assert_eq!(read(&dir, "rosetta_bridge.py"), own);
+        assert_eq!(names.len(), HELPER_FILES.len() - 1);
+    }
+
+    #[test]
+    fn a_bundle_that_does_not_start_is_refused_and_nothing_changes() {
+        let dir = helper_dir(Some(1));
+        let broken = [(
+            "rosetta_bridge.py",
+            "BRIDGE_VERSION = 9\nraise SystemExit('broken')\n",
+        )];
+        let err = install_files(dir.path(), &broken).unwrap_err().to_string();
+        assert!(err.contains("did not start cleanly"), "{err}");
+        assert_eq!(read(&dir, "rosetta_bridge.py"), "BRIDGE_VERSION = 1\n");
+        assert!(!dir.path().join("tools/rosetta_bridge.py.previous").exists());
+        assert!(
+            std::fs::read_dir(dir.path().join("tools"))
+                .unwrap()
+                .all(|e| !e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".helper-staging"))
+        );
+    }
+
+    #[test]
+    fn a_job_runner_that_does_not_parse_is_refused() {
+        let dir = helper_dir(Some(1));
+        let bundle = [
+            (
+                "rosetta_bridge.py",
+                "BRIDGE_VERSION = 9\nimport sys\nprint('{\"bridge_version\": 9}')\n",
+            ),
+            ("rosetta_job.py", "def broken(:\n"),
+        ];
+        let err = install_files(dir.path(), &bundle).unwrap_err().to_string();
+        assert!(err.contains("rosetta_job.py is not valid"), "{err}");
+        assert_eq!(read(&dir, "rosetta_bridge.py"), "BRIDGE_VERSION = 1\n");
     }
 
     #[test]
@@ -686,7 +959,7 @@ mod tests {
 
     #[test]
     fn the_shipped_helper_passes_its_own_self_test() {
-        // The self-test is the regression guard for `job-status --from N` (it failed on the broken helper).
+        // The self-test is the regression guard for `job-status --from N` and the systems table (it fails on the old helper).
         let Ok(python) = std::process::Command::new("python3")
             .arg("--version")
             .output()

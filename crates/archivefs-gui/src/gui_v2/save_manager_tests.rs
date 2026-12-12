@@ -101,7 +101,9 @@ fn disc_check_entry() {
 }
 
 fn wait(state: &mut State, ctx: &egui::Context) {
-    let end = Instant::now() + Duration::from_secs(20);
+    // Only a guard against a worker that never finishes: on a busy CI runner
+    // one of these waits can take more than 20 seconds.
+    let end = Instant::now() + Duration::from_secs(120);
     let working = |state: &State| {
         state.job.is_some()
             || !state.disc_jobs.is_empty()
@@ -1262,10 +1264,22 @@ fn a_card_is_restored_from_its_backup_and_undone_on_the_page() {
     };
     assert_eq!(names(&scene), ["BASLUS-00067SAVE"]);
     assert_eq!(scene.state.kept.card_backups.len(), 2);
+    // Keep Progress was never used here, so it has no folder. That must not
+    // take away the Undo, or the hold on the backup the Undo needs.
+    assert!(!scene.root.join("data/kept-progress").exists());
     let text = draw(&mut scene, 1400.0);
+    wait(&mut scene.state, &ctx);
     assert!(
-        text.contains("Card changes") && text.contains("restored from a backup"),
+        text.contains("Card changes") && text.contains("restored from a backup; Undo available"),
         "{text}"
+    );
+    assert!(
+        scene
+            .state
+            .kept
+            .holds
+            .values()
+            .any(|holds| !holds.is_empty())
     );
 
     let journal = scene.state.kept.changes.records[0].path.clone();

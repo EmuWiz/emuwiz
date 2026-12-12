@@ -51,6 +51,14 @@ fn text_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, 
 
 /// A rank as a whole number, whether the file wrote it as 7 or 7.0; anything
 /// else counts as 0.
+/// A short plain string; anything else becomes empty (never refuses an entry).
+fn lenient_text<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) if s.len() <= 64 && !s.chars().any(char::is_control) => s,
+        _ => String::new(),
+    })
+}
+
 fn lenient_rank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(value
@@ -88,8 +96,8 @@ pub struct KnownProvenance {
     pub reuse: Vec<String>,
 }
 
-/// What a person is looking at in the Museum. Exactly one per entry; the
-/// first that applies wins, so a limit is never hidden behind "playable".
+/// A Museum filter. Independent: one entry can be in several (playable with
+/// an unsolved side, or playable on one emulator with a known limit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MuseumKind {
     /// Verified, with a launch recipe, and nothing known to stop it working.
@@ -183,6 +191,13 @@ pub struct KnownDiscovery {
     pub mystery: Option<KnownMystery>,
     #[serde(default)]
     pub provenance: Option<KnownProvenance>,
+    /// Producer hints, display only: `retroarch_verified`, `emulator_verified`,
+    /// `verified_no_launch`, `published_untested`, `documented`, `lead`.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub verification: String,
+    /// `cheat_code`, `manual_steps` or `none`.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub activation_kind: String,
 }
 
 /// Structured, data-only launch instructions. Never a script: every field is
@@ -224,7 +239,8 @@ pub enum LaunchRefusal {
 }
 
 const MAX_LAUNCH_OPTIONS: usize = 16;
-const MAX_LAUNCH_TEXT: usize = 400;
+/// Steps are written instructions shown to a person, never run: long ones are fine.
+const MAX_LAUNCH_TEXT: usize = 2000;
 
 impl KnownLaunch {
     /// A core name is `name_libretro` in lowercase letters, digits and `_`;
@@ -260,7 +276,7 @@ impl KnownLaunch {
             .iter()
             .chain(&self.needs)
             .any(|s| s.len() > MAX_LAUNCH_TEXT || s.chars().any(char::is_control))
-            || self.steps.len() > 32
+            || self.steps.len() > 64
             || self.needs.len() > 16
         {
             return Err(LaunchRefusal::TooMuchText);
@@ -389,16 +405,68 @@ impl KnownDiscovery {
             .collect()
     }
 
-    /// The Museum group this entry belongs to.
+    /// Whether the entry belongs to a Museum group. The groups are
+    /// independent filters: a discovery can be playable and still have an
+    /// unsolved side, and is found under either.
+    pub fn has_kind(&self, kind: MuseumKind) -> bool {
+        let limited = !self.compat_issue.trim().is_empty();
+        let playable = !limited && self.playable_gap().is_none();
+        let mystery = self.mystery.is_some() || self.tier() == Some(Tier::Lead);
+        match kind {
+            MuseumKind::Limited => limited,
+            MuseumKind::Playable => playable,
+            MuseumKind::Mystery => mystery,
+            MuseumKind::Documented => !limited && !playable && !mystery,
+        }
+    }
+
+    /// Every group this entry belongs to (at least one).
+    pub fn kinds(&self) -> Vec<MuseumKind> {
+        MuseumKind::ALL
+            .into_iter()
+            .filter(|k| self.has_kind(*k))
+            .collect()
+    }
+
+    /// The most important group, for places that show only one.
     pub fn kind(&self) -> MuseumKind {
-        if !self.compat_issue.trim().is_empty() {
-            MuseumKind::Limited
-        } else if self.mystery.is_some() {
-            MuseumKind::Mystery
-        } else if self.launch.is_some() && self.tier() == Some(Tier::Verified) {
-            MuseumKind::Playable
-        } else {
-            MuseumKind::Documented
+        [
+            MuseumKind::Limited,
+            MuseumKind::Playable,
+            MuseumKind::Mystery,
+        ]
+        .into_iter()
+        .find(|k| self.has_kind(*k))
+        .unwrap_or(MuseumKind::Documented)
+    }
+
+    /// Whether the discovery's recipe was verified in real RetroArch. A
+    /// complete recipe alone does not say activation worked through EmuWiz.
+    pub fn recipe_verified_in_retroarch(&self) -> bool {
+        self.verification == "retroarch_verified"
+            || self
+                .launch
+                .as_ref()
+                .is_some_and(KnownLaunch::verified_in_retroarch)
+    }
+
+    /// Why a verified entry cannot be opened from the Museum yet, or `None`
+    /// when it can (verified, with a complete, valid launch recipe). Not
+    /// verified entries have no such gap: they are simply not playable.
+    pub fn playable_gap(&self) -> Option<&'static str> {
+        if self.tier() != Some(Tier::Verified) {
+            return Some("Not verified yet");
+        }
+        // Checked in the test host only: shown as verified, never as openable.
+        if self.verification == "emulator_verified" {
+            return Some("Verified in the test host, not launchable yet");
+        }
+        match &self.launch {
+            None => Some("No launch recipe yet"),
+            Some(launch) if launch.validate().is_err() => {
+                Some("The launch recipe is incomplete (no game-file hash yet)")
+            }
+            Some(_) => None,
         }
     }
 
@@ -443,7 +511,7 @@ impl KnownDiscovery {
     /// True when this entry's name is only a truncated start of `title`
     /// (an N64 header name): a possible match, never a confirmed one.
     pub fn is_truncated_name_match(&self, title: &str) -> bool {
-        let wanted = normalise(title);
+        let wanted = normalise(without_game_extension(title));
         !self.names(&wanted) && self.truncated_name_of(&wanted)
     }
 
@@ -508,6 +576,10 @@ impl std::error::Error for KnownDiscoveriesError {}
 /// Reads the file at `path` in place. Never writes, never follows a link out
 /// of a plain file, and keeps every entry with a tier it understands.
 pub fn load_known_discoveries(path: &Path) -> Result<KnownDiscoveries, KnownDiscoveriesError> {
+    parse_known_discoveries(&read_list_bytes(path)?)
+}
+
+fn read_list_bytes(path: &Path) -> Result<Vec<u8>, KnownDiscoveriesError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| KnownDiscoveriesError::Unreadable(error.to_string()))?;
     if !metadata.is_file() {
@@ -524,7 +596,136 @@ pub fn load_known_discoveries(path: &Path) -> Result<KnownDiscoveries, KnownDisc
     if bytes.len() as u64 > KNOWN_DISCOVERIES_MAX_BYTES {
         return Err(KnownDiscoveriesError::TooLarge);
     }
-    parse_known_discoveries(&bytes)
+    Ok(bytes)
+}
+
+/// What a refresh changed, for showing before and after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshReport {
+    /// Entries per group (see [`MuseumKind::ALL`]) in the file replaced, when
+    /// there was a readable one.
+    pub before: Option<(usize, [usize; 4])>,
+    /// Whether a list was in place and is now kept as the previous list
+    /// (true even when it could not be read as a list).
+    pub previous_kept: bool,
+    pub after: (usize, [usize; 4]),
+    pub skipped: usize,
+}
+
+/// The name of the kept copy of the list a refresh replaced.
+pub const PREVIOUS_LIST_NAME: &str = "index.json.previous";
+
+/// Create `folder/<stem>.<pid>.<nanos>.tmp` exclusively (never following or
+/// truncating an existing path, so a planted link cannot be written through),
+/// fill it, flush it and return its path. The caller renames it into place.
+fn stage_private(
+    folder: &Path,
+    stem: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, KnownDiscoveriesError> {
+    use std::io::Write;
+    let io = |e: std::io::Error| KnownDiscoveriesError::Unreadable(e.to_string());
+    for attempt in 0..8u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let path = folder.join(format!(
+            ".{stem}.{}.{nanos}.{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
+            Ok(mut file) => {
+                let done = file.write_all(bytes).and_then(|()| file.sync_all());
+                if let Err(error) = done {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(io(error));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Err(KnownDiscoveriesError::Unreadable(
+        "could not create a private staging file".to_string(),
+    ))
+}
+
+/// Replace the list at `dest` with the list at `source`, but only if `source`
+/// loads cleanly and has entries. Whatever is at `dest` now (even a list that
+/// no longer parses) is first kept byte for byte as [`PREVIOUS_LIST_NAME`]
+/// beside it (one step of Undo), and the new list is put in place atomically,
+/// so a failure leaves the old list untouched.
+pub fn refresh_known_discoveries(
+    source: &Path,
+    dest: &Path,
+) -> Result<RefreshReport, KnownDiscoveriesError> {
+    let io = |e: std::io::Error| KnownDiscoveriesError::Unreadable(e.to_string());
+    let bytes = read_list_bytes(source)?;
+    let new = parse_known_discoveries(&bytes)?;
+    if new.is_empty() {
+        return Err(KnownDiscoveriesError::NotADiscoveriesFile(
+            "it has no usable entries".to_string(),
+        ));
+    }
+    let folder = dest
+        .parent()
+        .ok_or_else(|| KnownDiscoveriesError::Unreadable("the list has no folder".to_string()))?;
+    std::fs::create_dir_all(folder).map_err(io)?;
+    // A missing list is a first install; anything else that cannot be read
+    // as a plain file is refused rather than replaced.
+    let old_bytes = match std::fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io(e)),
+        Ok(_) => Some(read_list_bytes(dest)?),
+    };
+    let before = old_bytes
+        .as_deref()
+        .and_then(|b| parse_known_discoveries(b).ok())
+        .map(|old| (old.len(), old.kind_counts()));
+    let staged = stage_private(folder, "index.json", &bytes)?;
+    if let Some(old_bytes) = &old_bytes {
+        let previous_staged = match stage_private(folder, "index.json.previous", old_bytes) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(error);
+            }
+        };
+        if let Err(error) = std::fs::rename(&previous_staged, folder.join(PREVIOUS_LIST_NAME)) {
+            let _ = std::fs::remove_file(&previous_staged);
+            let _ = std::fs::remove_file(&staged);
+            return Err(io(error));
+        }
+    }
+    if let Err(error) = std::fs::rename(&staged, dest) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(io(error));
+    }
+    Ok(RefreshReport {
+        before,
+        previous_kept: old_bytes.is_some(),
+        after: (new.len(), new.kind_counts()),
+        skipped: new.skipped,
+    })
+}
+
+/// Put the list kept by the last refresh back. The list being replaced is
+/// not kept: this is one step of Undo.
+pub fn undo_refresh(dest: &Path) -> Result<(), KnownDiscoveriesError> {
+    let io = |e: std::io::Error| KnownDiscoveriesError::Unreadable(e.to_string());
+    let folder = dest
+        .parent()
+        .ok_or_else(|| KnownDiscoveriesError::Unreadable("the list has no folder".to_string()))?;
+    let previous = folder.join(PREVIOUS_LIST_NAME);
+    // The kept list is the person's own earlier file, restored as it was
+    // even if it is one this version cannot read; it only has to be a plain file.
+    read_list_bytes(&previous)?;
+    std::fs::rename(&previous, dest).map_err(io)
 }
 
 pub fn parse_known_discoveries(bytes: &[u8]) -> Result<KnownDiscoveries, KnownDiscoveriesError> {
@@ -547,6 +748,29 @@ pub fn parse_known_discoveries(bytes: &[u8]) -> Result<KnownDiscoveries, KnownDi
         entries: kept,
         skipped,
     })
+}
+
+/// Game-file extensions that may trail a loose, unidentified file's name.
+const GAME_FILE_EXTENSIONS: &[&str] = &[
+    "md", "smd", "gen", "bin", "32x", "sms", "gg", "gb", "gbc", "gba", "nes", "fds", "sfc", "smc",
+    "snes", "z64", "n64", "v64", "ndd", "nds", "3ds", "iso", "cue", "chd", "gcm", "rvz", "wbfs",
+    "pce", "a26", "a78", "lnx", "j64", "ws", "wsc", "ngp", "ngc", "vb", "d64", "t64", "tap", "tzx",
+    "z80", "sna", "adf", "adz", "dsk", "ipf",
+];
+
+/// The name without one trailing known game-file extension ("Comix Zone
+/// (USA).md" -> "Comix Zone (USA)"). Only an allowlisted extension after a
+/// non-empty name is cut; any other dot in a title is part of the title.
+fn without_game_extension(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.trim().is_empty()
+                && GAME_FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) =>
+        {
+            stem
+        }
+        _ => name,
+    }
 }
 
 fn normalise(value: &str) -> String {
@@ -576,11 +800,63 @@ impl KnownDiscoveries {
     pub fn kind_counts(&self) -> [usize; 4] {
         let mut counts = [0; 4];
         for entry in &self.entries {
-            if let Some(i) = MuseumKind::ALL.iter().position(|k| *k == entry.kind()) {
-                counts[i] += 1;
+            for (i, kind) in MuseumKind::ALL.iter().enumerate() {
+                if entry.has_kind(*kind) {
+                    counts[i] += 1;
+                }
             }
         }
         counts
+    }
+
+    /// The systems in the list with their entry counts, biggest first.
+    pub fn systems(&self) -> Vec<(String, usize)> {
+        let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for entry in &self.entries {
+            if !entry.system.trim().is_empty() {
+                *counts.entry(entry.system.as_str()).or_default() += 1;
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list
+    }
+
+    /// A few playable discoveries to show first: real-RetroArch ones before
+    /// the rest, then by rank, one per game, spread over systems.
+    pub fn featured(&self, limit: usize) -> Vec<&KnownDiscovery> {
+        let mut playable: Vec<&KnownDiscovery> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.has_kind(MuseumKind::Playable))
+            .collect();
+        playable.sort_by_key(|entry| {
+            (
+                !entry
+                    .launch
+                    .as_ref()
+                    .is_some_and(KnownLaunch::verified_in_retroarch),
+                std::cmp::Reverse(entry.rank),
+            )
+        });
+        let mut games = std::collections::HashSet::new();
+        let mut per_system: std::collections::HashMap<&str, usize> = Default::default();
+        let mut out = Vec::new();
+        for entry in playable {
+            let seen = per_system.entry(entry.system.as_str()).or_default();
+            if *seen >= 2 || !games.insert((entry.system.as_str(), normalise(&entry.game))) {
+                continue;
+            }
+            *seen += 1;
+            out.push(entry);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
     }
 
     /// Entries matching every word of `query`, only those of `kind` when given.
@@ -590,11 +866,23 @@ impl KnownDiscoveries {
         kind: Option<MuseumKind>,
         limit: usize,
     ) -> Vec<&KnownDiscovery> {
+        self.browse_in(query, kind, None, limit)
+    }
+
+    /// Like [`Self::browse`], also only entries of one exact `system` name.
+    pub fn browse_in(
+        &self,
+        query: &str,
+        kind: Option<MuseumKind>,
+        system: Option<&str>,
+        limit: usize,
+    ) -> Vec<&KnownDiscovery> {
         let words: Vec<String> = query.split_whitespace().map(normalise).collect();
         let mut found: Vec<&KnownDiscovery> = self
             .entries
             .iter()
-            .filter(|entry| kind.is_none_or(|k| entry.kind() == k))
+            .filter(|entry| kind.is_none_or(|k| entry.has_kind(k)))
+            .filter(|entry| system.is_none_or(|name| entry.system == name))
             .filter(|entry| {
                 let hay = normalise(&format!(
                     "{} {} {} {} {} {} {}",
@@ -630,7 +918,7 @@ impl KnownDiscoveries {
         let Some(platform) = crate::canonical_platform_for_alias(platform) else {
             return Vec::new();
         };
-        let wanted = normalise(title);
+        let wanted = normalise(without_game_extension(title));
         // Only N64 names are cut to a 20-character header; elsewhere a short
         // name that begins another title is a different game.
         let truncating = crate::canonical_platform_for_alias("Nintendo 64") == Some(platform);
@@ -828,7 +1116,7 @@ mod tests {
     fn entries_fall_in_exactly_one_museum_group_and_a_limit_is_never_hidden() {
         let list = parse_known_discoveries(
             br#"{"version":2,"entries":[
-              {"id":"a","system":"s","game":"g","tier":"verified","title":"play","launch":{"core":"c_libretro"}},
+              {"id":"a","system":"s","game":"g","tier":"verified","title":"play","launch":{"core":"c_libretro","rom_sha1":"3837f44cda784b466c9a2d99df70d77c322b97a0"}},
               {"id":"b","system":"s","game":"g","tier":"research_note","title":"doc"},
               {"id":"c","system":"s","game":"g","tier":"lead","title":"mys","mystery":{"what_we_know":"x","next_leads":["a","b"],"solved_by":null,"contributions":[]}},
               {"id":"d","system":"s","game":"g","tier":"verified","title":"lim","launch":{"core":"c_libretro"},"compat_issue":"black screen","mystery":{"what_we_know":"x"}},
@@ -851,9 +1139,11 @@ mod tests {
         };
         assert_eq!(by(MuseumKind::Playable), ["a"]);
         assert_eq!(by(MuseumKind::Documented), ["b"]);
-        assert_eq!(by(MuseumKind::Mystery).len(), 2);
+        // Independent filters: the limited entry d also has an unsolved card.
+        assert_eq!(by(MuseumKind::Mystery).len(), 3);
         assert_eq!(by(MuseumKind::Limited), ["d"]);
-        assert_eq!(list.kind_counts(), [1, 1, 2, 1]);
+        assert_eq!(list.kind_counts(), [1, 1, 3, 1]);
+        assert_eq!(list.search("lim", 9)[0].kinds().len(), 2);
         let _ = kind;
         // A mystery keeps its own tier: the card never upgrades verification.
         let c = list.browse("mys", None, 9)[0];
@@ -970,5 +1260,289 @@ mod tests {
         let list = load_known_discoveries(Path::new(&path)).unwrap();
         assert!(!list.is_empty());
         assert_eq!(list.skipped, 0, "entries the loader did not understand");
+    }
+
+    fn entry_json(id: &str, game: &str, system: &str, tier: &str, extra: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","game":"{game}","title":"{game} {id}","system":"{system}","tier":"{tier}","kind":"debug_menu","text":"t"{extra}}}"#
+        )
+    }
+
+    const GOOD_LAUNCH: &str = r#","launch":{"core":"parallel_n64_libretro","rom_sha1":"3837f44cda784b466c9a2d99df70d77c322b97a0","verified_with":"RetroArch 1.22.2"}"#;
+
+    fn list_of(entries: &[String]) -> KnownDiscoveries {
+        let text = format!(r#"{{"version":2,"entries":[{}]}}"#, entries.join(","));
+        parse_known_discoveries(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn leads_are_unsolved_and_playable_needs_a_complete_recipe() {
+        let list = list_of(&[
+            entry_json(
+                "a",
+                "Paper Mario",
+                "Nintendo - Nintendo 64",
+                "verified",
+                GOOD_LAUNCH,
+            ),
+            entry_json("b", "Zoom", "Sega - Mega Drive - Genesis", "verified", ""),
+            entry_json(
+                "c",
+                "Disc",
+                "Sony - PlayStation",
+                "verified",
+                r#","launch":{"core":"pcsx_rearmed_libretro","rom_sha1":""}"#,
+            ),
+            entry_json("d", "Ristar", "Sega - Mega Drive - Genesis", "lead", ""),
+            entry_json(
+                "e",
+                "Note",
+                "Sega - Mega Drive - Genesis",
+                "research_note",
+                "",
+            ),
+        ]);
+        let kind = |id: &str| list.entries.iter().find(|e| e.id == id).unwrap().kind();
+        assert_eq!(kind("a"), MuseumKind::Playable);
+        assert_eq!(kind("b"), MuseumKind::Documented);
+        assert_eq!(kind("c"), MuseumKind::Documented);
+        assert_eq!(kind("d"), MuseumKind::Mystery);
+        assert_eq!(kind("e"), MuseumKind::Documented);
+        let gap = |id: &str| {
+            list.entries
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap()
+                .playable_gap()
+        };
+        assert_eq!(gap("a"), None);
+        assert_eq!(gap("b"), Some("No launch recipe yet"));
+        assert!(gap("c").unwrap().contains("incomplete"));
+        assert_eq!(list.kind_counts(), [1, 3, 1, 0]);
+        assert!(list.entries[0].recipe_verified_in_retroarch());
+        assert!(!list.entries[1].recipe_verified_in_retroarch());
+    }
+
+    #[test]
+    fn systems_filter_and_featured_one_per_game() {
+        let list = list_of(&[
+            entry_json(
+                "a",
+                "Paper Mario",
+                "Nintendo - Nintendo 64",
+                "verified",
+                GOOD_LAUNCH,
+            ),
+            entry_json(
+                "b",
+                "Paper Mario",
+                "Nintendo - Nintendo 64",
+                "verified",
+                GOOD_LAUNCH,
+            ),
+            entry_json("c", "Ristar", "Sega - Mega Drive - Genesis", "lead", ""),
+            entry_json(
+                "d",
+                "Mario Kart 64",
+                "Nintendo - Nintendo 64",
+                "verified",
+                GOOD_LAUNCH,
+            ),
+        ]);
+        assert_eq!(list.systems()[0], ("Nintendo - Nintendo 64".to_string(), 3));
+        assert_eq!(
+            list.browse_in("", None, Some("Sega - Mega Drive - Genesis"), 9)
+                .len(),
+            1
+        );
+        assert_eq!(list.browse_in("", None, Some("Nope"), 9).len(), 0);
+        let names: Vec<&str> = list.featured(9).iter().map(|e| e.game.as_str()).collect();
+        assert_eq!(names.len(), 2, "one entry per game: {names:?}");
+    }
+
+    #[test]
+    fn producer_hints_are_read_leniently() {
+        let list = list_of(&[entry_json(
+            "a",
+            "G",
+            "S",
+            "lead",
+            r#","verification":"lead","activation_kind":["not","a","string"]"#,
+        )]);
+        assert_eq!(list.entries[0].verification, "lead");
+        assert_eq!(list.entries[0].activation_kind, "");
+    }
+
+    #[test]
+    fn refresh_replaces_atomically_keeps_the_old_list_and_undoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("known-discoveries/index.json");
+        let src = dir.path().join("new.json");
+        let write = |path: &Path, entries: &[String]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                format!(r#"{{"version":2,"entries":[{}]}}"#, entries.join(",")),
+            )
+            .unwrap();
+        };
+        let one = entry_json("a", "G", "S", "known_untested", "");
+        write(&dest, std::slice::from_ref(&one));
+        let old_bytes = std::fs::read(&dest).unwrap();
+        write(&src, &[one.clone(), entry_json("b", "H", "S", "lead", "")]);
+        let report = refresh_known_discoveries(&src, &dest).unwrap();
+        assert_eq!(report.before.unwrap().0, 1);
+        assert_eq!(report.after, (2, [0, 1, 1, 0]));
+        assert_eq!(load_known_discoveries(&dest).unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read(dest.parent().unwrap().join(PREVIOUS_LIST_NAME)).unwrap(),
+            old_bytes
+        );
+        undo_refresh(&dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), old_bytes);
+        assert!(undo_refresh(&dest).is_err(), "one step of Undo");
+        // A bad or empty source never touches the list.
+        std::fs::write(&src, b"{not json").unwrap();
+        assert!(refresh_known_discoveries(&src, &dest).is_err());
+        write(&src, &[]);
+        assert!(refresh_known_discoveries(&src, &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), old_bytes);
+        // First ever list: no "before".
+        let fresh = dir.path().join("other/index.json");
+        write(&src, &[one]);
+        assert!(
+            refresh_known_discoveries(&src, &fresh)
+                .unwrap()
+                .before
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn long_steps_are_accepted_and_playable_and_unsolved_are_independent() {
+        let long = "x".repeat(900);
+        let extra = format!(
+            r#","launch":{{"core":"parallel_n64_libretro","rom_sha1":"3837f44cda784b466c9a2d99df70d77c322b97a0","steps":["{long}"]}},"mystery":{{"what_we_know":["part of it is unsolved"]}}"#
+        );
+        let list = list_of(&[entry_json("a", "Paper Mario", "S", "verified", &extra)]);
+        let entry = &list.entries[0];
+        assert_eq!(entry.launch.as_ref().unwrap().validate(), Ok(()));
+        // Independent filters: found as Playable and as Unsolved.
+        assert!(entry.has_kind(MuseumKind::Playable));
+        assert!(entry.has_kind(MuseumKind::Mystery));
+        assert!(!entry.has_kind(MuseumKind::Documented));
+        assert!(entry.mystery.is_some(), "the card is still shown");
+    }
+
+    #[test]
+    fn a_loose_file_name_matches_by_name_only_never_exact() {
+        let list = list_of(&[
+            entry_json(
+                "a",
+                "Comix Zone (USA)",
+                "Sega - Mega Drive - Genesis",
+                "lead",
+                r#","sha1":"0123456789abcdef0123456789abcdef01234567""#,
+            ),
+            entry_json(
+                "b",
+                "Dr. Mario (USA)",
+                "Nintendo - Nintendo Entertainment System",
+                "lead",
+                "",
+            ),
+        ]);
+        let md = "Sega - Mega Drive - Genesis";
+        let name_only = list.for_game(md, "Comix Zone (USA).md", None);
+        assert_eq!(name_only.len(), 1);
+        assert_eq!(
+            name_only[0].fit(None),
+            Fit::Unchecked,
+            "name-only, never exact"
+        );
+        assert_eq!(list.for_game(md, "COMIX ZONE (USA).MD", None).len(), 1);
+        // Exact still needs the complete hash.
+        let file_sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(name_only[0].fit(Some(file_sha)), Fit::Exact);
+        assert_eq!(
+            name_only[0].fit(Some("ffffffffffffffffffffffffffffffffffffffff")),
+            Fit::Other
+        );
+        // Parts of a real title that look like extensions are kept.
+        assert_eq!(without_game_extension("Dr. Mario (USA)"), "Dr. Mario (USA)");
+        assert_eq!(
+            without_game_extension("Sega Rally.Championship"),
+            "Sega Rally.Championship"
+        );
+        assert_eq!(without_game_extension("Game.Gear Demo"), "Game.Gear Demo");
+        assert_eq!(without_game_extension(".md"), ".md");
+        assert_eq!(without_game_extension("Some Game.exe"), "Some Game.exe");
+        let nes = "Nintendo - Nintendo Entertainment System";
+        assert_eq!(list.for_game(nes, "Dr. Mario (USA).nes", None).len(), 1);
+        assert_eq!(list.for_game(nes, "Dr. Mario (USA)", None).len(), 1);
+    }
+
+    #[test]
+    fn a_headless_only_verification_is_never_playable() {
+        let list = list_of(&[
+            entry_json(
+                "h",
+                "Zoom",
+                "S",
+                "verified",
+                &format!(r#"{GOOD_LAUNCH},"verification":"emulator_verified""#),
+            ),
+            entry_json(
+                "r",
+                "Zoom",
+                "S",
+                "verified",
+                &format!(r#"{GOOD_LAUNCH},"verification":"retroarch_verified""#),
+            ),
+        ]);
+        assert!(!list.entries[0].has_kind(MuseumKind::Playable));
+        assert_eq!(
+            list.entries[0].playable_gap(),
+            Some("Verified in the test host, not launchable yet")
+        );
+        assert!(list.entries[1].has_kind(MuseumKind::Playable));
+    }
+
+    #[test]
+    fn refresh_never_writes_through_a_planted_link_and_keeps_an_unreadable_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("known-discoveries");
+        std::fs::create_dir_all(&folder).unwrap();
+        let dest = folder.join("index.json");
+        let src = dir.path().join("new.json");
+        let one = entry_json("a", "G", "S", "known_untested", "");
+        std::fs::write(&src, format!(r#"{{"version":2,"entries":[{one}]}}"#)).unwrap();
+        // Old predictable staging names planted as links to an unrelated file.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, folder.join("index.json.new")).unwrap();
+            std::os::unix::fs::symlink(&victim, folder.join("index.json.previous.new")).unwrap();
+        }
+        // The current list no longer parses: it must still be kept, not lost.
+        std::fs::write(&dest, b"{this is not json").unwrap();
+        let report = refresh_known_discoveries(&src, &dest).unwrap();
+        assert!(report.before.is_none() && report.previous_kept);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert_eq!(
+            std::fs::read(folder.join(PREVIOUS_LIST_NAME)).unwrap(),
+            b"{this is not json"
+        );
+        assert_eq!(load_known_discoveries(&dest).unwrap().len(), 1);
+        undo_refresh(&dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"{this is not json");
+        // No staging files are left behind.
+        let leftovers = std::fs::read_dir(&folder)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }

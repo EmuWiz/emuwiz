@@ -318,7 +318,7 @@ matters more than process and paperwork.
 
 | Risk | Examples | How to work |
 |---|---|---|
-| **Low** | UI work, ordinary fixes, tests, docs, inactive build caches, recoverable development artefacts (scratch fixtures, sandboxes, your own targets) | Implement, run focused tests, push, open a PR and merge it (head pinned) when CI passes. No separate approval, review or full local test run. |
+| **Low** | UI work, ordinary fixes, tests, docs, inactive build caches, recoverable development artefacts (scratch fixtures, sandboxes, your own targets) | Implement, run the lightweight source checks, push, open a PR and merge it (head pinned) when CI passes. No separate approval, review, compile gate or local test run. |
 | **Medium** | Recoverable application installs, database migrations with a backup, service changes | Take a backup or rollback point, then act on an existing owner approval for that kind of work. Don't ask again for every step. Report the rollback path. |
 | **High** | Irreplaceable data, unique source, other people's collections, genuinely destructive operations | Keep the full safeguards: read-only by default, journal, backup, rollback and explicit owner approval. |
 
@@ -333,7 +333,8 @@ Stop doing:
 These protections stay non-negotiable: game files and source archives are
 read-only, real user data is never used for destructive tests, the HOLD lists and
 guard hooks are never weakened or bypassed, no virtual input devices, stop only your
-own processes, no `gh pr merge --auto`, and hints never become verified identity.
+own processes, `gh pr merge --auto` only in the pinned form authorised in the CI section (own PR, required checks
+and reviews passed, base protected `main`, no owner HOLD), and hints never become verified identity.
 
 ## Automatic repair and security policy
 
@@ -493,8 +494,9 @@ rules; efficiency never overrides those guarantees.
    with `scripts/qa/gui_wait.py` (`--window NAME --stable 2`, `--window-gone`,
    `--log FILE --pattern RE --new-only`, `--pid-exit PID`, bounded `--timeout`),
    or `xdotool search --sync`.
-4. Run focused tests during implementation. For low-risk changes, CI is the final
-   gate; don't repeat the full suite locally.
+4. GitHub's required CI is the primary compiler and validator (owner 2026-12-11). Local
+   builds, Fox and GitLab are optional tools for a demonstrable advantage, never a
+   compulsory stage; don't repeat the full suite locally.
 5. Reuse successful test and review evidence. Repeat it only when subsequent
    changes invalidate that evidence; safety-sensitive changes still require
    independent review of the exact final commit.
@@ -521,8 +523,9 @@ rules; efficiency never overrides those guarantees.
     validation or preservation guarantees to save usage.
 14. Do not start a new development campaign while assigned work is unfinished
     unless explicitly authorised.
-15. After focused local tests and required source checks, push (low-risk work is
-    pre-authorised; see "Proportionate risk policy"), open/update the PR, and verify CI targets the exact reviewed head. Then
+15. After the lightweight source checks (format, scope, security/credential scan; no
+    compile, Clippy or test run is required before a push, owner 2026-12-11), push
+    (low-risk work is pre-authorised; see "Proportionate risk policy"), open/update the PR, and verify CI targets the exact reviewed head. Then
     (owner policy 2026-11-17):
     - Prefer GitHub's completion notification (`docs/ci-notifications.md`).
     - For an authorised long-running job, monitor with sensible cadence: first check
@@ -535,14 +538,18 @@ rules; efficiency never overrides those guarantees.
       artifact downloads; a guard hook denies them. This applies equally to subagents.
     - When CI passes, complete an already-authorised merge only after verifying the
       exact head SHA, the required checks and the merge state on GitHub.
-    - `main` requires branches to be up to date before merging (ruleset "Protect main
-      branch", `strict_required_status_checks_policy`, enabled 2026-11-28 by owner
-      decision): "CI gate" must pass on a head that already contains the current
-      `main`. When another PR merges first, update the next PR against `main`
-      (rebase or merge `main` in), wait for its required checks on the new head, and
-      only then merge it pinned. Passing checks on an older base, or disjoint file
-      lists, are not enough: two PRs can conflict without sharing a file. No merge
-      queue is used.
+    - Branch freshness is NOT required (owner 2026-12-10): `strict_required_status_checks_policy`
+      on the "Protect main" ruleset is false. Do not update, rebase or re-validate a branch
+      solely because another PR merged first; a PR whose required checks (CI gate and the
+      CodeQL checks) passed on its own head merges. Never restore strict freshness
+      automatically. Agents may enable the pinned auto-merge
+      (`gh pr merge <N> -R kiehntre/emuwiz --auto --merge --match-head-commit <full head SHA>`)
+      on their own PRs without asking the owner when required checks and reviews pass, the
+      base is protected `main` and no explicit owner HOLD exists. If an integration
+      regression reaches `main`, investigate and promptly fix or revert the offending
+      change. `main` keeps being fully validated, and an exact commit that failed validation
+      is never installed. Merge queue activation, repository transfer and removal of
+      required CodeQL checks need separate owner approval.
     - When CI fails, report the actual failure (failing job and log excerpt) instead
       of checking again.
     Never claim green CI early or merge without approval; all security, preservation,

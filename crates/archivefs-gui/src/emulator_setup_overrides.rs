@@ -47,10 +47,13 @@ pub(crate) enum OverridableEmulator {
     /// standard `<data home>/Xenia` profile is started with. Xenia is never
     /// searched for by name.
     Xenia,
+    /// Executable only: a Stella program kept outside `PATH` (for example a
+    /// custom build). Stella has no configuration folder EmuWiz needs.
+    Stella,
 }
 
 impl OverridableEmulator {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Mame,
         Self::ShadPs4,
         Self::Pcsx2,
@@ -60,6 +63,7 @@ impl OverridableEmulator {
         Self::Xemu,
         Self::Dolphin,
         Self::Xenia,
+        Self::Stella,
     ];
 
     /// The `LAUNCH_COMPATIBILITY`/`EmulatorSetupCandidate` adapter id this
@@ -76,6 +80,7 @@ impl OverridableEmulator {
             Self::Xemu => "xemu",
             Self::Dolphin => "dolphin",
             Self::Xenia => "xenia",
+            Self::Stella => "stella",
         }
     }
 
@@ -100,7 +105,10 @@ impl OverridableEmulator {
     /// which must come from an already-known configuration, never a blind
     /// user pick).
     pub(crate) fn supports_configuration_folder_override(self) -> bool {
-        !matches!(self, Self::Pcsx2 | Self::ShadPs4 | Self::Xenia)
+        !matches!(
+            self,
+            Self::Pcsx2 | Self::ShadPs4 | Self::Xenia | Self::Stella
+        )
     }
 
     fn executable_override_file_name(self) -> Option<&'static str> {
@@ -113,13 +121,14 @@ impl OverridableEmulator {
             Self::DuckStation => Some("duckstation_executable_override.txt"),
             Self::Xemu => Some("xemu_executable_override.txt"),
             Self::Xenia => Some("xenia_executable_override.txt"),
+            Self::Stella => Some("stella_executable_override.txt"),
             Self::Dolphin => None,
         }
     }
 
     fn configuration_folder_override_file_name(self) -> Option<&'static str> {
         match self {
-            Self::Mame | Self::ShadPs4 | Self::Xenia => None,
+            Self::Mame | Self::ShadPs4 | Self::Xenia | Self::Stella => None,
             Self::Pcsx2 => None,
             Self::Rpcs3 => Some("rpcs3_configuration_folder_override.txt"),
             Self::Ppsspp => Some("ppsspp_configuration_folder_override.txt"),
@@ -147,6 +156,7 @@ pub(crate) struct EmulatorPathOverrides {
     pub(crate) xemu_configuration_folder: Option<PathBuf>,
     pub(crate) dolphin_configuration_folder: Option<PathBuf>,
     pub(crate) xenia_executable: Option<PathBuf>,
+    pub(crate) stella_executable: Option<PathBuf>,
 }
 
 impl EmulatorPathOverrides {
@@ -176,6 +186,7 @@ impl EmulatorPathOverrides {
             OverridableEmulator::DuckStation => self.duckstation_executable.as_deref(),
             OverridableEmulator::Xemu => self.xemu_executable.as_deref(),
             OverridableEmulator::Xenia => self.xenia_executable.as_deref(),
+            OverridableEmulator::Stella => self.stella_executable.as_deref(),
             OverridableEmulator::Dolphin => None,
         }
     }
@@ -184,7 +195,8 @@ impl EmulatorPathOverrides {
         match emulator {
             OverridableEmulator::Mame
             | OverridableEmulator::ShadPs4
-            | OverridableEmulator::Xenia => None,
+            | OverridableEmulator::Xenia
+            | OverridableEmulator::Stella => None,
             OverridableEmulator::Pcsx2 => None,
             OverridableEmulator::Rpcs3 => self.rpcs3_configuration_folder.as_deref(),
             OverridableEmulator::Ppsspp => self.ppsspp_configuration_folder.as_deref(),
@@ -204,6 +216,7 @@ impl EmulatorPathOverrides {
             OverridableEmulator::DuckStation => self.duckstation_executable = value,
             OverridableEmulator::Xemu => self.xemu_executable = value,
             OverridableEmulator::Xenia => self.xenia_executable = value,
+            OverridableEmulator::Stella => self.stella_executable = value,
             OverridableEmulator::Dolphin => {}
         }
     }
@@ -216,7 +229,8 @@ impl EmulatorPathOverrides {
         match emulator {
             OverridableEmulator::Mame
             | OverridableEmulator::ShadPs4
-            | OverridableEmulator::Xenia => {}
+            | OverridableEmulator::Xenia
+            | OverridableEmulator::Stella => {}
             OverridableEmulator::Pcsx2 => {}
             OverridableEmulator::Rpcs3 => self.rpcs3_configuration_folder = value,
             OverridableEmulator::Ppsspp => self.ppsspp_configuration_folder = value,

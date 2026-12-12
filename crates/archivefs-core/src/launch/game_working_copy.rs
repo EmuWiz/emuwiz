@@ -2247,7 +2247,18 @@ mod tests {
             let none = RetroArchSaveLocations::default();
             let preview = preview_game_rename(&self.db, game, name, 1, &none).unwrap();
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            apply_game_rename(&preview, &self.db, &self.journal(), &cancel, &none).unwrap();
+            apply_game_rename(
+                &preview,
+                &crate::dat::rom_organisation::game_rename::approve_preview(
+                    &[&preview],
+                    crate::dat::rom_organisation::game_rename::ApprovalSurface::RenamePageButton,
+                ),
+                &self.db,
+                &self.journal(),
+                &cancel,
+                &none,
+            )
+            .unwrap();
             preview.destination
         }
 

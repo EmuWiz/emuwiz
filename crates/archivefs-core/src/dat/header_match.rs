@@ -240,6 +240,145 @@ pub fn hash_after_header(
     kind: HeaderNormalizationKind,
     audited: &FileFingerprint,
 ) -> HeaderHashOutcome {
+    hash_after_prefix(
+        path,
+        trusted,
+        cancel,
+        kind,
+        audited,
+        &|header, payload_len| validate_header(header, payload_len, kind).map(|()| 0),
+    )
+}
+
+/// Which iNES header revision a [`NesPayloadLayout`] was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum NesHeaderRevision {
+    INes,
+    Nes20,
+}
+
+/// The validated parts that follow a 16-byte iNES / NES 2.0 header. Their
+/// sum is exactly the file's length after the header; anything else is
+/// rejected, so no byte is ever dropped on a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NesPayloadLayout {
+    pub revision: NesHeaderRevision,
+    /// A 512-byte trainer the header declares between it and PRG-ROM.
+    pub trainer_bytes: u64,
+    pub prg_bytes: u64,
+    pub chr_bytes: u64,
+}
+
+/// One NES 2.0 ROM area size: the plain 12-bit unit count, or the
+/// exponent-multiplier form when the high nibble is `0xF`.
+fn nes20_rom_size(lsb: u8, msb_nibble: u8, unit: u64) -> Option<u64> {
+    if msb_nibble == 0x0F {
+        let exponent = u32::from(lsb >> 2);
+        let multiplier = u64::from(lsb & 0b11) * 2 + 1;
+        // Far beyond any cartridge; refuse rather than overflow.
+        if exponent > 32 {
+            return None;
+        }
+        Some((1_u64 << exponent) * multiplier)
+    } else {
+        Some(((u64::from(msb_nibble) << 8) | u64::from(lsb)) * unit)
+    }
+}
+
+/// Validates an iNES 1.0 or NES 2.0 header against `payload_len` (the bytes
+/// after the 16-byte header) and returns where trainer, PRG and CHR lie.
+/// iNES 1.0 uses [`validate_header`] unchanged. NES 2.0 is decoded from its
+/// own size fields; a header that declares miscellaneous ROM areas (whose
+/// size is not given) is rejected.
+pub fn nes_payload_layout(
+    prefix: &[u8],
+    payload_len: u64,
+) -> Result<NesPayloadLayout, HeaderRejection> {
+    let kind = HeaderNormalizationKind::INes16;
+    let trainer_bytes = |prefix: &[u8]| if prefix[6] & 0b100 != 0 { 512 } else { 0 };
+    match validate_header(prefix, payload_len, kind) {
+        Ok(()) => Ok(NesPayloadLayout {
+            revision: NesHeaderRevision::INes,
+            trainer_bytes: trainer_bytes(prefix),
+            prg_bytes: u64::from(prefix[4]) * 16 * 1024,
+            chr_bytes: u64::from(prefix[5]) * 8 * 1024,
+        }),
+        Err(HeaderRejection::UnsupportedRevision) => {
+            if prefix[14] & 0b11 != 0 {
+                return Err(HeaderRejection::UnsupportedRevision);
+            }
+            let prg = nes20_rom_size(prefix[4], prefix[9] & 0x0F, 16 * 1024)
+                .ok_or(HeaderRejection::Malformed)?;
+            let chr = nes20_rom_size(prefix[5], prefix[9] >> 4, 8 * 1024)
+                .ok_or(HeaderRejection::Malformed)?;
+            if prg == 0 {
+                return Err(HeaderRejection::Malformed);
+            }
+            let trainer = trainer_bytes(prefix);
+            let declared = trainer + prg + chr;
+            if declared != payload_len {
+                return Err(HeaderRejection::LengthMismatch {
+                    declared,
+                    actual: payload_len,
+                });
+            }
+            Ok(NesPayloadLayout {
+                revision: NesHeaderRevision::Nes20,
+                trainer_bytes: trainer,
+                prg_bytes: prg,
+                chr_bytes: chr,
+            })
+        }
+        Err(rejection) => Err(rejection),
+    }
+}
+
+/// Hashes only a loose NES ROM's PRG and CHR data: the validated iNES /
+/// NES 2.0 header and any declared trainer are left out, so the hashes are
+/// of the cartridge payload alone. Bound to `audited` exactly like
+/// [`hash_after_header`]; read-only. Unlike that function (whose DAT-audit
+/// behaviour is unchanged and keeps a trainer in its payload), this is for
+/// optional lookups that describe the cartridge contents.
+pub fn hash_nes_payload(
+    path: &Path,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    audited: &FileFingerprint,
+) -> (HeaderHashOutcome, Option<NesPayloadLayout>) {
+    let layout = std::cell::Cell::new(None);
+    let outcome = hash_after_prefix(
+        path,
+        trusted,
+        cancel,
+        HeaderNormalizationKind::INes16,
+        audited,
+        &|header, payload_len| {
+            let found = nes_payload_layout(header, payload_len)?;
+            layout.set(Some(found));
+            Ok(found.trainer_bytes)
+        },
+    );
+    let layout = matches!(outcome, HeaderHashOutcome::Hashed(_))
+        .then(|| layout.get())
+        .flatten();
+    (outcome, layout)
+}
+
+/// Checks a header against the payload length; returns leading payload bytes
+/// to leave out.
+type HeaderCheck<'a> = dyn Fn(&[u8], u64) -> Result<u64, HeaderRejection> + 'a;
+
+/// The shared bounded read behind both header hashes: `validate` checks the
+/// header against the payload length and says how many leading payload bytes
+/// to leave out (a trainer); the rest is hashed.
+fn hash_after_prefix(
+    path: &Path,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    kind: HeaderNormalizationKind,
+    audited: &FileFingerprint,
+    validate: &HeaderCheck<'_>,
+) -> HeaderHashOutcome {
     use md5::Md5;
     use sha1::Sha1;
     use sha1::digest::Digest;
@@ -274,10 +413,19 @@ pub fn hash_after_header(
     if reader.read_exact(&mut header).is_err() {
         return HeaderHashOutcome::Refused;
     }
-    let payload_len = before.size_bytes - header_len as u64;
-    if let Err(rejection) = validate_header(&header, payload_len, kind) {
-        return HeaderHashOutcome::Rejected(rejection);
+    let after_header = before.size_bytes - header_len as u64;
+    let skip = match validate(&header, after_header) {
+        Ok(skip) if skip <= after_header => skip,
+        Ok(_) => return HeaderHashOutcome::Rejected(HeaderRejection::Malformed),
+        Err(rejection) => return HeaderHashOutcome::Rejected(rejection),
+    };
+    if skip > 0 {
+        let mut skipped = vec![0_u8; skip as usize];
+        if reader.read_exact(&mut skipped).is_err() {
+            return HeaderHashOutcome::Refused;
+        }
     }
+    let payload_len = after_header - skip;
 
     let mut crc = Crc32::new();
     let mut md5 = Md5::new();
@@ -305,9 +453,17 @@ pub fn hash_after_header(
     }
     HeaderHashOutcome::Hashed(HeaderRemovalMatch {
         platform: platform_id_for_kind(kind).to_string(),
-        transform_id: kind.transform_id().to_string(),
-        header_label: kind.label().to_string(),
-        header_len: header_len as u64,
+        transform_id: if skip == 0 {
+            kind.transform_id().to_string()
+        } else {
+            format!("{}-and-trainer-{skip}", kind.transform_id())
+        },
+        header_label: if skip == 0 {
+            kind.label().to_string()
+        } else {
+            format!("{} and {skip}-byte trainer", kind.label())
+        },
+        header_len: header_len as u64 + skip,
         headerless_size: payload_len,
         headerless_crc32: crc.finish_hex(),
         headerless_md5: hex(&md5.finalize()),
@@ -490,6 +646,102 @@ mod tests {
             validate_header(&header, 16 * 1024, INES),
             Err(HeaderRejection::UnsupportedRevision)
         );
+    }
+
+    #[test]
+    fn nes_payload_layout_reads_ines_and_nes2_sizes_and_rejects_the_rest() {
+        let ines1 = nes_payload_layout(&ines(2, 1, 0b100, 0), 512 + 32 * 1024 + 8 * 1024);
+        assert_eq!(
+            ines1,
+            Ok(NesPayloadLayout {
+                revision: NesHeaderRevision::INes,
+                trainer_bytes: 512,
+                prg_bytes: 32 * 1024,
+                chr_bytes: 8 * 1024,
+            })
+        );
+        // NES 2.0, plain form: PRG MSB nibble 1 -> (0x100 | 2) x 16 KiB.
+        let mut nes2 = ines(2, 0, 0, 0b0000_1000);
+        nes2[9] = 0x01;
+        let prg = 0x102 * 16 * 1024;
+        assert_eq!(
+            nes_payload_layout(&nes2, prg).map(|layout| (layout.revision, layout.prg_bytes)),
+            Ok((NesHeaderRevision::Nes20, prg))
+        );
+        // NES 2.0 exponent-multiplier form: 2^10 x (2*1+1) bytes of PRG.
+        let mut exp = ines((10 << 2) | 1, 0, 0, 0b0000_1000);
+        exp[9] = 0x0F;
+        assert_eq!(
+            nes_payload_layout(&exp, 3 * 1024).map(|layout| layout.prg_bytes),
+            Ok(3 * 1024)
+        );
+        // Miscellaneous ROM areas have no declared size: refused.
+        let mut misc = ines(1, 0, 0, 0b0000_1000);
+        misc[14] = 1;
+        assert_eq!(
+            nes_payload_layout(&misc, 16 * 1024 + 100),
+            Err(HeaderRejection::UnsupportedRevision)
+        );
+        // A NES 2.0 length that does not add up is refused, not trimmed.
+        assert!(matches!(
+            nes_payload_layout(&ines(1, 0, 0, 0b0000_1000), 16 * 1024 + 1),
+            Err(HeaderRejection::LengthMismatch { .. })
+        ));
+        assert_eq!(
+            nes_payload_layout(&ines(0, 1, 0, 0b0000_1000), 8 * 1024),
+            Err(HeaderRejection::Malformed)
+        );
+        // Not an iNES file at all.
+        assert_eq!(
+            nes_payload_layout(&[0_u8; 16], 16 * 1024),
+            Err(HeaderRejection::MagicMissing)
+        );
+    }
+
+    #[test]
+    fn nes_payload_hash_leaves_out_header_and_trainer_and_keeps_audit_hash_unchanged() {
+        use sha1::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game.nes");
+        let trainer = vec![0xEE_u8; 512];
+        let prg: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+        let chr = vec![0x5A_u8; 8 * 1024];
+        let mut bytes = ines(1, 1, 0b100, 0);
+        bytes.extend_from_slice(&trainer);
+        bytes.extend_from_slice(&prg);
+        bytes.extend_from_slice(&chr);
+        std::fs::write(&path, &bytes).unwrap();
+        let roots = TrustedRoots::from_paths([dir.path()]);
+        let cancel = AtomicBool::new(false);
+        let audited = FileFingerprint::observe(&path).unwrap();
+
+        let (outcome, layout) = hash_nes_payload(&path, &roots, &cancel, &audited);
+        let HeaderHashOutcome::Hashed(found) = outcome else {
+            panic!("expected a payload hash, got {outcome:?}");
+        };
+        let payload: Vec<u8> = prg.iter().chain(&chr).copied().collect();
+        assert_eq!(found.headerless_sha1, hex(&sha1::Sha1::digest(&payload)));
+        assert_eq!(found.headerless_size, payload.len() as u64);
+        assert_eq!(found.header_len, 16 + 512);
+        assert_eq!(layout.map(|layout| layout.trainer_bytes), Some(512));
+
+        // The DAT audit's own header hash still keeps the trainer.
+        let HeaderHashOutcome::Hashed(audit) =
+            hash_after_header(&path, &roots, &cancel, INES, &audited)
+        else {
+            panic!("audit header hash changed behaviour");
+        };
+        assert_eq!(
+            audit.headerless_sha1,
+            hex(&sha1::Sha1::digest(&bytes[16..]))
+        );
+        assert_eq!(audit.transform_id, INES.transform_id());
+
+        // A file that changed since it was fingerprinted is refused.
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        let (changed, layout) = hash_nes_payload(&path, &roots, &cancel, &audited);
+        assert_eq!(changed, HeaderHashOutcome::Refused);
+        assert_eq!(layout, None);
     }
 
     #[test]

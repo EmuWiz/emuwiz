@@ -52,6 +52,7 @@ pub mod reconcile;
 mod replacement;
 pub mod rollback;
 pub mod seal;
+pub mod sheet_text;
 pub mod writer_gate;
 
 pub use exact_resume::{

@@ -337,6 +337,10 @@ pub struct TransactionEntry {
     pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
+/// Journal marker on a game entry whose own (now empty) folder was removed
+/// after the move: the folder to put back before Undo moves the file home.
+pub const RECREATE_SOURCE_DIR_KEY: &str = "emuwiz_recreate_source_dir_v1";
+
 impl TransactionEntry {
     /// Bind a newly created link object to this journal entry. Existing links
     /// and older journals have no proof and cannot authorize link Undo.

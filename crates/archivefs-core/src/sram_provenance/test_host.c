@@ -14,7 +14,18 @@ int main(int argc,char **argv){
     if(argc!=6)return 2;
     const char *mode=argv[5];
     FILE *cfg=fopen(argv[4],"rb");if(!cfg)return 3;fgetc(cfg);fclose(cfg);
+    // "reopened"/"reloaded": the core is opened, asked for one function and
+    // closed before it is opened again to play, as RetroArch may do. Memory
+    // is held in between so the second opening is a different object.
+    void *probe=NULL;
+    if(!strcmp(mode,"reopened")||!strcmp(mode,"reloaded")){
+        probe=dlopen(argv[1],RTLD_NOW);if(!probe)return 4;
+        if(!dlsym(probe,!strcmp(mode,"reopened")?"retro_get_memory_size":"retro_load_game"))return 4;
+        dlclose(probe);
+        for(size_t z=64;z<=8192;z+=16)for(int i=0;i<4;i++)if(!malloc(z))return 4;
+    }
     void *core=dlopen(argv[1],RTLD_NOW);if(!core)return 4;
+    if(probe&&core==probe)return 12;
     bool(*load)(const struct game*)=dlsym(core,"retro_load_game");
     void(*unload)(void)=dlsym(core,"retro_unload_game");
     void*(*data)(unsigned)=dlsym(core,"retro_get_memory_data");

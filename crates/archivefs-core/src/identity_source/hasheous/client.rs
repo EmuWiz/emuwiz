@@ -503,9 +503,12 @@ impl<'a, T: HasheousTransport> HasheousClient<'a, T> {
                     })?;
                 Ok(HasheousLookupOutcome::Found(Box::new(parsed)))
             }
-            // The documented no-match status is supported only with an empty
-            // entity. Arbitrary JSON/text errors cannot establish a hash result.
-            404 if response.body.is_empty() => Ok(HasheousLookupOutcome::NoMatch),
+            // The no-match status is supported only with an empty entity or
+            // the live service's own fixed JSON message, matched exactly.
+            // Arbitrary JSON/text errors cannot establish a hash result.
+            404 if response.body.is_empty() || is_live_not_found(media, &response.body) => {
+                Ok(HasheousLookupOutcome::NoMatch)
+            }
             404 => Err(HasheousRequestError::InvalidResponse {
                 detail: "HTTP 404: response does not satisfy the supported no-match contract"
                     .into(),
@@ -568,6 +571,24 @@ impl<'a, T: HasheousTransport> HasheousClient<'a, T> {
         }
         out
     }
+}
+
+/// The exact body hasheous.org sends with a no-match 404 (observed live
+/// 2026-11-10: `application/json`, a single JSON string).
+pub const LIVE_NOT_FOUND_MESSAGE: &str =
+    "The provided hash was not found in any signature database.";
+
+/// True only for a JSON media type whose whole body is exactly
+/// [`LIVE_NOT_FOUND_MESSAGE`] as one JSON string.
+fn is_live_not_found(media: Option<&str>, body: &[u8]) -> bool {
+    let json = media.is_some_and(|media| {
+        media
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    });
+    json && serde_json::from_slice::<String>(body)
+        .is_ok_and(|message| message == LIVE_NOT_FOUND_MESSAGE)
 }
 
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {

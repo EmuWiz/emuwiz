@@ -120,12 +120,37 @@ fn observe_config(
     opened: &Object,
     expected: &Stamp,
 ) -> protocol::Transcript {
+    observe_through(
+        t,
+        ctx,
+        mode,
+        eligible,
+        name,
+        opened,
+        expected,
+        false,
+        protocol::Launcher::Direct,
+    )
+}
+/// [`observe_config`], with the host started either directly or (`shell`)
+/// as a child of `/bin/sh`, which is then the process started, as `flatpak`
+/// is for a sandboxed RetroArch; the reader holds the sender to `launcher`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[allow(clippy::too_many_arguments)]
+fn observe_through(
+    t: &Path,
+    ctx: Context,
+    mode: &str,
+    eligible: std::collections::BTreeMap<PathBuf, SramOrigin>,
+    name: &str,
+    opened: &Object,
+    expected: &Stamp,
+    shell: bool,
+    launcher: protocol::Launcher,
+) -> protocol::Transcript {
     let config_stamp = expected.clone();
     use std::{
-        os::{
-            fd::AsRawFd,
-            unix::{net::UnixStream, process::CommandExt},
-        },
+        os::{fd::AsRawFd, unix::process::CommandExt},
         process::Command,
         sync::{
             Arc,
@@ -139,7 +164,7 @@ fn observe_config(
         include_bytes!(concat!(env!("OUT_DIR"), "/sram-observer.so")),
     )
     .unwrap();
-    let (parent, child) = UnixStream::pair().unwrap();
+    let (parent, child) = protocol::observer_pair().unwrap();
     let fd = child.as_raw_fd();
     let mut cookie = 0u64;
     let mut len = 8;
@@ -167,18 +192,34 @@ fn observe_config(
             eligible,
             reader_pid,
             reader_stop,
+            launcher,
         )
     });
-    let mut command = Command::new(&ctx.executable.path);
+    let save = ctx.scope.saves.join(name);
+    let host_arguments = [
+        ctx.core.path.as_os_str(),
+        ctx.cartridge.path.as_os_str(),
+        save.as_os_str(),
+        opened.path.as_os_str(),
+        std::ffi::OsStr::new(mode),
+    ];
+    let mut command = if shell {
+        // The shell is started without the observer and starts the host
+        // with it, as a child (not by exec: a command follows it).
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("LD_PRELOAD=\"$1\" \"$0\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"; exit $?")
+            .arg(&ctx.executable.path)
+            .arg(&lib)
+            .args(host_arguments);
+        command
+    } else {
+        let mut command = Command::new(&ctx.executable.path);
+        command.args(host_arguments).env("LD_PRELOAD", &lib);
+        command
+    };
     command
-        .args([
-            ctx.core.path.as_os_str(),
-            ctx.cartridge.path.as_os_str(),
-            ctx.scope.saves.join(name).as_os_str(),
-            opened.path.as_os_str(),
-            std::ffi::OsStr::new(mode),
-        ])
-        .env("LD_PRELOAD", &lib)
         .env("EMUWIZ_SRAM_OBSERVER_FD", fd.to_string())
         .env("EMUWIZ_SRAM_COOKIE", cookie.to_string())
         .env("EMUWIZ_SRAM_CORE", &ctx.core.path)
@@ -238,6 +279,47 @@ fn actual_native_witness_and_refusals() {
             "incorrect provenance in {mode}"
         );
     }
+}
+/// S1 in a real session: RetroArch reads a save no origin names and writes
+/// it back. The session's end must leave it "made before tracking" (so the
+/// save is offered for confirmation), never complete and never a failure.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_save_made_before_tracking_is_still_offered_when_the_session_ends() {
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let name = "made-before-tracking.srm";
+    std::fs::write(ctx.scope.saves.join(name), [7u8; 8192]).unwrap();
+    let transcript = observe_named(t.path(), ctx, "historical", Default::default(), name);
+    assert!(!transcript.complete());
+    assert!(
+        transcript.complete_but_unrecorded(),
+        "{:?}",
+        transcript.reason
+    );
+    assert!(capture::made_before_tracking(
+        &transcript,
+        &Default::default()
+    ));
+}
+/// Flatpak RetroArch 1.22 on a new profile opens the core, reads from it and
+/// closes it before opening it again to play. That session is witnessed;
+/// a core closed after its game-loading function was handed out is not.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_core_closed_before_its_game_loads_may_be_opened_again() {
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let transcript = observe(t.path(), ctx.clone(), "reopened", Default::default());
+    assert!(transcript.complete(), "{:?}", transcript.reason);
+    assert_eq!(transcript.artifacts.len(), 1);
+    let transcript = observe(t.path(), ctx, "reloaded", Default::default());
+    assert!(
+        !transcript.complete() || transcript.artifacts.is_empty(),
+        "a core reopened after its game loader was resolved gave provenance"
+    );
 }
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
@@ -1001,12 +1083,12 @@ fn the_configured_save_folder_is_found_without_a_gambatte_core() {
     let saves = fs::canonicalize(root.join("saves")).unwrap();
     assert_eq!(discover_save_root_in(&env, profile).unwrap(), saves);
     assert!(
-        discover_scope_in(&env, profile, Some("gambatte"), |_| None)
+        discover_scope_in(&env, profile, Some("gambatte"), |_, _| None)
             .unwrap_err()
             .contains("core is unavailable")
     );
     // The Saves page's own scope needs no core, and names none.
-    let page = discover_scope_in(&env, profile, None, |_| None).unwrap();
+    let page = discover_scope_in(&env, profile, None, |_, _| None).unwrap();
     assert!(page.selected_core.as_os_str().is_empty());
     assert!(
         !page
@@ -1017,16 +1099,16 @@ fn the_configured_save_folder_is_found_without_a_gambatte_core() {
     // With exactly one Gambatte core, observation agrees on the same folder,
     // and the Saves page's scope is the same scope as that launch's (S6).
     fs::write(root.join("cores/gambatte_libretro.so"), b"stub").unwrap();
-    let launch = discover_scope_in(&env, profile, Some("gambatte"), |_| None).unwrap();
+    let launch = discover_scope_in(&env, profile, Some("gambatte"), |_, _| None).unwrap();
     assert_eq!(launch.saves, saves);
-    let page = discover_scope_in(&env, profile, None, |_| None).unwrap();
+    let page = discover_scope_in(&env, profile, None, |_, _| None).unwrap();
     assert!(page.also_installed.contains(&launch.selected_core));
     assert_eq!(page, launch);
     // A core that is not tracked is never part of the page's scope.
     fs::write(root.join("cores/untracked_libretro.so"), b"stub").unwrap();
-    let other = discover_scope_in(&env, profile, Some("untracked"), |_| None).unwrap();
+    let other = discover_scope_in(&env, profile, Some("untracked"), |_, _| None).unwrap();
     assert_ne!(
-        discover_scope_in(&env, profile, None, |_| None).unwrap(),
+        discover_scope_in(&env, profile, None, |_, _| None).unwrap(),
         other
     );
     assert_ne!(launch, other);
@@ -1095,8 +1177,8 @@ fn unsupported_cheat_tracking_is_information_and_supported_failure_is_a_warning(
         "gambatte",
         "Game Boy Color"
     ));
-    // Phantasy Star on Master System, another Game Boy core, Flatpak, a
-    // system-wide profile: no tracking exists.
+    // Phantasy Star on Master System, another Game Boy core, a system-wide
+    // profile: no tracking exists.
     assert!(!applies(
         ProfileKind::Native,
         ProfileScope::User,
@@ -1123,9 +1205,17 @@ fn unsupported_cheat_tracking_is_information_and_supported_failure_is_a_warning(
             platform
         ));
     }
-    assert!(!applies(
+    // Since 2026-12-05 the user's own Flatpak RetroArch is observed too,
+    // with the same cores; a system-wide Flatpak still is not.
+    assert!(applies(
         ProfileKind::Flatpak,
         ProfileScope::User,
+        "gambatte",
+        "Game Boy"
+    ));
+    assert!(!applies(
+        ProfileKind::Flatpak,
+        ProfileScope::System,
         "gambatte",
         "Game Boy"
     ));
@@ -2255,6 +2345,339 @@ fn a_game_reached_through_a_file_link_is_proved_by_its_bytes_under_the_link_path
     assert!(game_object(&a).is_err());
 }
 
+/// Who sent each observer message is what the kernel says, not what the
+/// message claims (Flatpak tracking, 2026-12-05). A genuine native session is
+/// accepted exactly as before; a message written by another process that
+/// claims to be the launched one is refused at once, as is any message from
+/// a process that does not descend from a sandbox launcher.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_native_session_is_accepted_and_a_forged_sender_is_refused() {
+    use std::{
+        io::Write,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU32},
+        },
+    };
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let genuine = observe(t.path(), ctx.clone(), "normal", Default::default());
+    assert!(genuine.complete(), "{:?}", genuine.reason);
+    assert_eq!(genuine.artifacts.len(), 1);
+    for launcher in [protocol::Launcher::Direct, protocol::Launcher::Sandboxed] {
+        let (parent, mut child) = protocol::observer_pair().unwrap();
+        // The launched process: started, and never sending anything.
+        let mut started = std::process::Command::new("/bin/true").spawn().unwrap();
+        let pid = Arc::new(AtomicU32::new(started.id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = ctx.scope.configuration.stamp.clone();
+        let reader_ctx = ctx.clone();
+        let reader = std::thread::spawn(move || {
+            protocol::read(
+                parent,
+                reader_ctx,
+                &config,
+                Default::default(),
+                pid,
+                stop,
+                launcher,
+            )
+        });
+        // This test process writes the observer's first message, claiming
+        // in it to be the launched process.
+        let mut forged = Vec::new();
+        forged.extend(1u32.to_le_bytes());
+        forged.extend(0u32.to_le_bytes());
+        forged.extend(started.id().to_le_bytes());
+        forged.extend(0u32.to_le_bytes());
+        child.write_all(&forged).unwrap();
+        drop(child);
+        let transcript = reader.join().unwrap();
+        assert!(started.wait().unwrap().success());
+        assert_eq!(
+            transcript.reason.as_deref(),
+            Some(protocol::FOREIGN_SENDER),
+            "{launcher:?}"
+        );
+        assert!(!transcript.complete());
+    }
+}
+
+/// A sandboxed RetroArch (Flatpak) runs as a descendant of the started
+/// `flatpak`, in its own process namespace: its messages are accepted from
+/// that descendant, and only from the one seen first. A native launch still
+/// accepts only the started process itself.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn a_sandboxed_session_is_accepted_from_one_descendant_only() {
+    use protocol::{CHANGED_SENDER, FOREIGN_SENDER, Launcher, accept_sender, descends_from};
+    let t = tempfile::tempdir().unwrap();
+    build_host(t.path());
+    let ctx = context(t.path());
+    let config = ctx.scope.configuration.clone();
+    let through = |launcher| {
+        observe_through(
+            t.path(),
+            ctx.clone(),
+            "normal",
+            Default::default(),
+            "arbitrary-name.srm",
+            &config,
+            &config.stamp,
+            true,
+            launcher,
+        )
+    };
+    // The whole lifecycle, sent by the host the shell started.
+    let sandboxed = through(Launcher::Sandboxed);
+    assert!(sandboxed.complete(), "{:?}", sandboxed.reason);
+    assert_eq!(sandboxed.artifacts.len(), 1);
+    // The same session is not accepted as a native launch.
+    let direct = through(Launcher::Direct);
+    assert_eq!(direct.reason.as_deref(), Some(FOREIGN_SENDER));
+    // Descendants of this process, and the pinning of the first sender.
+    let spawn = || {
+        std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (mut first, mut second) = (spawn(), spawn());
+    let me = std::process::id();
+    assert!(descends_from(first.id(), me));
+    assert!(!descends_from(me, first.id()));
+    let mut pinned = None;
+    accept_sender(Launcher::Sandboxed, &mut pinned, first.id(), me, 2).unwrap();
+    assert_eq!(pinned, Some(first.id()));
+    accept_sender(Launcher::Sandboxed, &mut pinned, first.id(), me, 7).unwrap();
+    assert_eq!(
+        accept_sender(Launcher::Sandboxed, &mut pinned, second.id(), me, 2).unwrap_err(),
+        CHANGED_SENDER
+    );
+    // Not a descendant (the started process's parent), or the started
+    // process itself (the sandbox launcher must never carry the observer).
+    assert_eq!(
+        accept_sender(Launcher::Sandboxed, &mut None, me, first.id(), 2).unwrap_err(),
+        FOREIGN_SENDER
+    );
+    assert_eq!(
+        accept_sender(Launcher::Sandboxed, &mut None, me, me, 2).unwrap_err(),
+        FOREIGN_SENDER
+    );
+    // Native: only the started process, claiming its own id.
+    accept_sender(
+        Launcher::Direct,
+        &mut None,
+        first.id(),
+        first.id(),
+        first.id(),
+    )
+    .unwrap();
+    assert_eq!(
+        accept_sender(Launcher::Direct, &mut None, first.id(), first.id(), 2).unwrap_err(),
+        FOREIGN_SENDER
+    );
+    assert_eq!(
+        accept_sender(Launcher::Direct, &mut None, first.id(), me, first.id()).unwrap_err(),
+        FOREIGN_SENDER
+    );
+    for child in [&mut first, &mut second] {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+/// The Flatpak command EmuWiz plans gets the observer through `flatpak run`
+/// options only: its folder read-only and its variables as `--env=`, before
+/// the application id, with nothing planned changed. RetroArch's own
+/// arguments are read after the application id, and the paths the observer
+/// compares must be the same inside the sandbox.
+#[test]
+fn a_flatpak_launch_carries_the_observer_in_its_options_and_is_read_past_its_prefix() {
+    use crate::emulator_environment::retroarch::{
+        FLATPAK_APP_ID, ProfileKind, ProfileRef, ProfileScope,
+    };
+    use std::ffi::OsString;
+    let os = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let planned = os(&[
+        "run",
+        "--filesystem=/games/Game Boy:ro",
+        FLATPAK_APP_ID,
+        "-L",
+        "/home/p/.var/app/org.libretro.RetroArch/config/retroarch/cores/gambatte_libretro.so",
+        "/games/Game Boy/zelda.gb",
+    ]);
+    let environment = vec![
+        (
+            OsString::from("LD_PRELOAD"),
+            OsString::from("/tmp/emuwiz-sram-observer-x/observer.so"),
+        ),
+        (
+            OsString::from("EMUWIZ_SRAM_OBSERVER_FD"),
+            OsString::from("7"),
+        ),
+    ];
+    let observed = crate::launch::retroarch_command::flatpak_arguments_with_observer(
+        &planned,
+        Path::new("/tmp/emuwiz-sram-observer-x"),
+        &environment,
+    )
+    .unwrap();
+    assert_eq!(
+        observed,
+        os(&[
+            "run",
+            "--filesystem=/games/Game Boy:ro",
+            "--filesystem=/tmp/emuwiz-sram-observer-x:ro",
+            "--env=LD_PRELOAD=/tmp/emuwiz-sram-observer-x/observer.so",
+            "--env=EMUWIZ_SRAM_OBSERVER_FD=7",
+            FLATPAK_APP_ID,
+            "-L",
+            "/home/p/.var/app/org.libretro.RetroArch/config/retroarch/cores/gambatte_libretro.so",
+            "/games/Game Boy/zelda.gb",
+        ])
+    );
+    // Not the planned shape, a broad folder, or a variable Flatpak would
+    // misread: refused.
+    let mut unplanned = planned.clone();
+    unplanned.insert(1, OsString::from("--filesystem=host"));
+    unplanned.insert(1, OsString::from("--talk-name=x"));
+    for refused in [
+        crate::launch::retroarch_command::flatpak_arguments_with_observer(
+            &unplanned,
+            Path::new("/tmp/emuwiz-sram-observer-x"),
+            &environment,
+        ),
+        crate::launch::retroarch_command::flatpak_arguments_with_observer(
+            &planned,
+            Path::new("/tmp"),
+            &environment,
+        ),
+        crate::launch::retroarch_command::flatpak_arguments_with_observer(
+            &planned,
+            Path::new("/tmp/emuwiz-sram-observer-x"),
+            &[(OsString::from("A=B"), OsString::from("c"))],
+        ),
+        crate::launch::retroarch_command::flatpak_arguments_with_observer(
+            &planned,
+            Path::new("/tmp/emuwiz-sram-observer-x"),
+            &[(OsString::from("A"), OsString::from("c\nd"))],
+        ),
+    ] {
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    // RetroArch's arguments begin after the application id: a settings
+    // file named there is seen, and the Flatpak options are not read as
+    // RetroArch's.
+    let flatpak = ProfileRef {
+        profile_kind: ProfileKind::Flatpak,
+        scope: ProfileScope::User,
+    };
+    let native = ProfileRef {
+        profile_kind: ProfileKind::Native,
+        scope: ProfileScope::User,
+    };
+    assert_eq!(
+        capture::retroarch_arguments(flatpak, &planned).unwrap(),
+        &planned[3..]
+    );
+    assert_eq!(
+        capture::retroarch_arguments(native, &planned).unwrap(),
+        &planned[..]
+    );
+    assert!(capture::retroarch_arguments(flatpak, &unplanned).is_err());
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let ctx = context(t.path());
+    let mut with_config = planned.clone();
+    with_config.extend(os(&["--config", "/elsewhere/retroarch.cfg"]));
+    let refused = capture::launch_settings(
+        capture::retroarch_arguments(flatpak, &with_config).unwrap(),
+        &ctx.scope,
+        None,
+    )
+    .unwrap_err();
+    assert!(refused.contains("differs"), "{refused}");
+    let mut appended = planned.clone();
+    appended.push(OsString::from("--appendconfig=/x.cfg"));
+    assert!(
+        capture::launch_settings(
+            capture::retroarch_arguments(flatpak, &appended).unwrap(),
+            &ctx.scope,
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        capture::launch_settings(
+            capture::retroarch_arguments(flatpak, &planned).unwrap(),
+            &ctx.scope,
+            None
+        )
+        .unwrap()
+        .is_none()
+    );
+    // Same paths inside the sandbox: settings and saves in the data folder,
+    // the core there or in a granted folder, saves elsewhere only when
+    // granted read-write.
+    let data = Path::new("/home/p/.var/app").join(FLATPAK_APP_ID);
+    let scope = |saves: &Path, core: &Path| Scope {
+        configuration: Object {
+            path: data.join("config/retroarch/retroarch.cfg"),
+            ..ctx.scope.configuration.clone()
+        },
+        saves: saves.to_path_buf(),
+        selected_core: core.to_path_buf(),
+        ..ctx.scope.clone()
+    };
+    let in_data = data.join("config/retroarch/saves");
+    let core = data.join("config/retroarch/cores/gambatte_libretro.so");
+    capture::sandbox_sees_the_same_paths(&scope(&in_data, &core), &planned).unwrap();
+    let elsewhere = Path::new("/data/saves");
+    assert!(capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), &planned).is_err());
+    let mut granted = planned.clone();
+    granted.insert(1, OsString::from("--filesystem=/data/saves"));
+    capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), &granted).unwrap();
+    let mut read_only = planned.clone();
+    read_only.insert(1, OsString::from("--filesystem=/data/saves:ro"));
+    assert!(capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), &read_only).is_err());
+    let app_core = Path::new("/home/p/.local/share/flatpak/app/x/files/lib/core.so");
+    assert!(capture::sandbox_sees_the_same_paths(&scope(&in_data, app_core), &planned).is_err());
+    let native_settings = Scope {
+        configuration: Object {
+            path: PathBuf::from("/home/p/.config/retroarch/retroarch.cfg"),
+            ..ctx.scope.configuration.clone()
+        },
+        ..scope(&in_data, &core)
+    };
+    assert!(capture::sandbox_sees_the_same_paths(&native_settings, &planned).is_err());
+}
+
+/// An installed Flatpak program has more than one name (Flatpak's own store
+/// shares the file); it is proved, and later checked unchanged, as such.
+/// Every other observed file must still have exactly one name.
+#[test]
+fn a_flatpak_program_may_have_store_links_and_nothing_else_may() {
+    let t = tempfile::tempdir().unwrap();
+    let program = t.path().join("retroarch");
+    fs::write(&program, b"program").unwrap();
+    fs::hard_link(&program, t.path().join("store-copy")).unwrap();
+    assert!(object(&program).is_err());
+    let proved = program_object(&program).unwrap().0;
+    assert_eq!(proved.stamp.links, 2);
+    current(&proved).unwrap();
+    let single = t.path().join("save.srm");
+    fs::write(&single, b"save").unwrap();
+    let recorded = object(&single).unwrap().0;
+    fs::hard_link(&single, t.path().join("alias.srm")).unwrap();
+    assert!(current(&recorded).is_err());
+    fs::write(&program, b"changed").unwrap();
+    assert!(current(&proved).is_err());
+}
+
 /// Owner 2026-12-06: a core installed under another core's name as a link
 /// (`nestopia_libretro.so` -> `mesen_libretro.so` on the test machine) is
 /// known by the file it points to, and that file is what is recorded.
@@ -2426,4 +2849,32 @@ fn two_launches_from_fresh_copies_of_one_zip_record_the_same_game() {
     // The copies are gone (their folders were removed); the record is still
     // current because it names the unchanged ZIP.
     super::current_game(&container).unwrap();
+}
+
+/// A record is current only against the scope of its own RetroArch: a Flatpak
+/// record is not current under a native-only set of scopes and a native record
+/// is not accepted against the Flatpak scope (a conflicting origin then needs
+/// review, never reads as current).
+#[test]
+fn a_record_is_current_only_under_the_scope_of_its_own_retroarch() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("host"), b"host").unwrap();
+    fs::write(t.path().join("core.so"), b"core").unwrap();
+    let native = context(t.path());
+    let mut flatpak = native.clone();
+    flatpak.scope.profile = format!("flatpak-{}", native.scope.profile);
+    assert_ne!(native.scope, flatpak.scope);
+    let only_native: &[Scope] = std::slice::from_ref(&native.scope);
+    let only_flatpak: &[Scope] = std::slice::from_ref(&flatpak.scope);
+    let both: &[Scope] = &[native.scope.clone(), flatpak.scope.clone()];
+    inventory::context_current(&native, only_native).unwrap();
+    inventory::context_current(&flatpak, only_flatpak).unwrap();
+    assert!(inventory::context_current(&flatpak, only_native).is_err());
+    assert!(inventory::context_current(&native, only_flatpak).is_err());
+    assert!(inventory::context_current(&native, Some(&flatpak.scope)).is_err());
+    assert!(inventory::context_current(&flatpak, Some(&native.scope)).is_err());
+    inventory::context_current(&native, both).unwrap();
+    inventory::context_current(&flatpak, both).unwrap();
+    // No scope found now (the RetroArch is gone): nothing is current.
+    assert!(inventory::context_current(&flatpak, &[][..] as &[Scope]).is_err());
 }

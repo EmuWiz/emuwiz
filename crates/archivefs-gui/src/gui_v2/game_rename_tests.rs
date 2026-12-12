@@ -54,6 +54,26 @@ fn preview_then_confirm_renames_and_keeps_the_game() {
     assert!(matches!(&card.outcome, Some(Ok(message)) if message.contains("Undo is in History")));
 }
 
+/// The preview is one short sentence first; the long list of consequences
+/// stays available as details.
+#[test]
+fn the_preview_has_a_short_summary_and_the_details_stay_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, game, _) = library(temp.path());
+    let mut card = state(temp.path(), database);
+    card.typed = "New Game (USA)".into();
+    card.preview_now(&game);
+    let Some(Ok(preview)) = &card.preview else {
+        panic!("preview failed");
+    };
+    let summary = super::preview_summary(preview);
+    assert_eq!(
+        summary,
+        "Old.nes becomes New Game (USA).nes. Undo is in History."
+    );
+    assert!(preview.notes.len() >= 5, "the details keep every note");
+}
+
 #[test]
 fn a_clash_is_shown_and_nothing_changes() {
     let temp = tempfile::tempdir().unwrap();

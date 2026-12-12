@@ -411,7 +411,13 @@ fn a_flatpak_saturn_core_chosen_in_launch_details_is_what_play_previews() {
     let spec = super::super::launch_command_preview(
         &plan,
         candidate,
-        Some(&super::super::retroarch_launch_context(&report)),
+        Some(
+            &super::super::retroarch_launch_context(&report).with_flatpak_save_grants(
+                crate::emulator_setup::flatpak_save_grants::Snapshot::known(
+                    [("kronos".to_string(), Ok(Vec::new()))].into(),
+                ),
+            ),
+        ),
         None,
         None,
         None,

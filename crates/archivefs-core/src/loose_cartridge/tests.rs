@@ -34,6 +34,10 @@ fn only_a_bin_directly_in_a_supported_system_folder_is_a_candidate() {
         ("/g/loopy/Anime Land (Japan)_1.bin", Some("CasioLoopy")),
         ("/g/videopac/Chess (Europe).bin", Some("Videopac")),
         ("/g/atari2600/Game.BIN", Some("Atari2600")),
+        // Stella documents `.rom` for Atari 2600 only.
+        ("/g/atari2600/Adventure (USA).rom", Some("Atari2600")),
+        ("/g/videopac/Chess (Europe).rom", None),
+        ("/g/atari800/Desert Falcon (USA).rom", None),
         // Nested game data, arcade chips and other systems stay out.
         ("/g/atari2600/extras/data.bin", None),
         ("/g/arcade/pacman/pacman.bin", None),

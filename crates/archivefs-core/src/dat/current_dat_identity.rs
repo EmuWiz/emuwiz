@@ -115,6 +115,16 @@ pub struct CandidateName {
     pub source: CandidateSource,
     /// The hashes the audit compared: what a recheck must find again.
     pub audited: LibraryItemHashes,
+    /// For a loose disc (CUE/GDI): every file of the disc with the hashes the
+    /// audit found, sheet first. A recheck reads every one of them.
+    pub disc_tracks: Vec<DiscTrack>,
+}
+
+/// One file of a verified loose disc and what the audit found in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscTrack {
+    pub path: std::path::PathBuf,
+    pub audited: LibraryItemHashes,
 }
 
 impl CandidateName {
@@ -135,6 +145,7 @@ impl CandidateName {
                 sha1: None,
                 sha256: None,
             },
+            disc_tracks: Vec::new(),
         }
     }
 }
@@ -165,12 +176,7 @@ pub fn current_dat_names_for_items(
                 }
                 // The file's identity cannot be proven here (weak storage),
                 // but nothing says it, or its catalogue, changed.
-                // A loose disc is judged by its sheet and every track file;
-                // the recheck below reads only one file, so it cannot vouch
-                // for a disc. Withheld until a whole-disc recheck exists.
-                (DiscFileState::IdentityUncertain(_), DatProvenanceFreshness::Unknown)
-                    if identity.persisted.disc_members.is_empty() =>
-                {
+                (DiscFileState::IdentityUncertain(_), DatProvenanceFreshness::Unknown) => {
                     CandidateNameStatus::RecheckRequired
                 }
                 _ => continue,
@@ -178,12 +184,31 @@ pub fn current_dat_names_for_items(
             let Some(name) = summary.canonical.canonical_dat_name.clone() else {
                 continue;
             };
+            // A loose disc is judged by its sheet and every track. A recheck
+            // must read each of them, so a disc saved without per-file
+            // hashes cannot be rechecked and is withheld on weak storage.
+            let persisted = &identity.persisted;
+            let disc_tracks: Vec<DiscTrack> = persisted
+                .disc_members
+                .iter()
+                .zip(&persisted.disc_member_hashes)
+                .map(|(member, hashes)| DiscTrack {
+                    path: member.path.clone(),
+                    audited: hashes.clone(),
+                })
+                .collect();
+            if freshness == CandidateNameStatus::RecheckRequired
+                && disc_tracks.len() != persisted.disc_members.len()
+            {
+                continue;
+            }
             let candidate = CandidateName {
                 name,
                 source_label: summary.source.source_name.clone(),
                 status: freshness,
                 source: CandidateSource::Catalogue,
-                audited: identity.persisted.audited_hashes.clone(),
+                audited: persisted.audited_hashes.clone(),
+                disc_tracks,
             };
             if !names.contains(&candidate) {
                 names.push(candidate);
@@ -222,11 +247,50 @@ pub fn recheck_candidate_content(
     trusted: &crate::safe_read::TrustedRoots,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> RecheckOutcome {
+    // A disc is its sheet and every track: each is read again, and one
+    // changed file withdraws the name.
+    if !candidate.disc_tracks.is_empty() {
+        for track in &candidate.disc_tracks {
+            match recheck_file(&track.path, &track.audited, candidate, trusted, cancel) {
+                RecheckOutcome::Matches => {}
+                other => return other,
+            }
+        }
+        return RecheckOutcome::Matches;
+    }
+    // A disc sheet alone is not the disc. A candidate for a CUE/GDI that
+    // carries no tracks (built without the audit's disc record) fails closed
+    // instead of passing on the sheet's hash.
+    let is_sheet = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cue") || extension.eq_ignore_ascii_case("gdi")
+        });
+    if is_sheet {
+        return RecheckOutcome::Unreadable(
+            "this disc's track files are not known here, so the sheet alone cannot vouch for it"
+                .to_string(),
+        );
+    }
+    recheck_file(path, &candidate.audited, candidate, trusted, cancel)
+}
+
+fn recheck_file(
+    path: &Path,
+    audited: &LibraryItemHashes,
+    candidate: &CandidateName,
+    trusted: &crate::safe_read::TrustedRoots,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> RecheckOutcome {
     let hashes = match crate::identity_source::hashing::hash_file(path, trusted, cancel) {
         Ok(hashes) => hashes,
         Err(refusal) => return RecheckOutcome::Unreadable(format!("{refusal:?}")),
     };
-    let audited = &candidate.audited;
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let checks = [
         ("SHA-256", audited.sha256.as_deref(), None),
         ("SHA-1", audited.sha1.as_deref(), Some(hashes.sha1.as_str())),
@@ -243,8 +307,8 @@ pub fn recheck_candidate_content(
             compared = true;
             if !saved.trim().eq_ignore_ascii_case(now.trim()) {
                 return RecheckOutcome::Differs(format!(
-                    "the file's {label} is no longer the one {} matched, so the catalogue name \
-                     is withdrawn",
+                    "the {label} of {file} is no longer the one {} matched, so the catalogue \
+                     name is withdrawn",
                     candidate.source_label
                 ));
             }
@@ -253,9 +317,9 @@ pub fn recheck_candidate_content(
     if compared {
         RecheckOutcome::Matches
     } else {
-        RecheckOutcome::Unreadable(
-            "no saved fingerprint can be compared with the file now".to_string(),
-        )
+        RecheckOutcome::Unreadable(format!(
+            "no saved fingerprint can be compared with {file} now"
+        ))
     }
 }
 
@@ -318,12 +382,23 @@ mod candidate_name_tests {
     }
 
     fn verified_item_on(source_name: &str, weak_storage: bool) -> Fixture {
-        verified_item_with(source_name, weak_storage, false)
+        verified_item_with(source_name, weak_storage, Disc::None)
+    }
+
+    /// How the fixture's saved row describes a loose disc.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Disc {
+        /// An ordinary single-file item.
+        None,
+        /// Sheet plus a track, each with the hashes the audit found.
+        WithHashes,
+        /// Sheet plus a track, saved before per-file hashes were kept.
+        Legacy,
     }
 
     /// `loose_disc`: the saved row also records the disc's track files (a
     /// loose CUE/GDI), as the audit of such a disc does.
-    fn verified_item_with(source_name: &str, weak_storage: bool, loose_disc: bool) -> Fixture {
+    fn verified_item_with(source_name: &str, weak_storage: bool, loose_disc: Disc) -> Fixture {
         let disk = OrdinaryDisk::pretend(weak_storage);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -389,8 +464,24 @@ mod candidate_name_tests {
             audited_at: "2026-06-01T00:00:00Z".into(),
             completeness: crate::dat::library_identity_summary::DatAuditCompleteness::Exhaustive,
             archive_member: None,
-            disc_members: if loose_disc {
-                vec![FileFingerprint::observe(&path).expect("fingerprint")]
+            disc_members: if loose_disc == Disc::None {
+                Vec::new()
+            } else {
+                std::fs::write(root.join("Game.bin"), b"track").unwrap();
+                vec![
+                    FileFingerprint::observe(&path).expect("fingerprint"),
+                    FileFingerprint::observe(&root.join("Game.bin")).expect("fingerprint"),
+                ]
+            },
+            disc_member_hashes: if loose_disc == Disc::WithHashes {
+                let sha1 = |value: &str| LibraryItemHashes {
+                    size_bytes: None,
+                    crc32: None,
+                    md5: None,
+                    sha1: Some(value.into()),
+                    sha256: None,
+                };
+                vec![sha1(SHA1), sha1("42aef171c1c0accaeee38c605d98ab5db51a13f5")]
             } else {
                 Vec::new()
             },
@@ -478,6 +569,7 @@ mod candidate_name_tests {
                     .first()
                     .map(|n| n.audited.clone())
                     .unwrap_or_else(|| panic!("no name returned: {seen:?}")),
+                disc_tracks: Vec::new(),
             }],
             "{seen:?}"
         );
@@ -523,15 +615,77 @@ mod candidate_name_tests {
     }
 
     #[test]
-    fn a_loose_disc_on_remote_storage_is_withheld_until_every_track_can_be_rechecked() {
-        let fx = verified_item_with("Sony - PlayStation", true, true);
+    fn a_loose_disc_saved_without_per_file_hashes_is_withheld_on_remote_storage() {
+        let fx = verified_item_with("Sony - PlayStation", true, Disc::Legacy);
         assert!(
             names(&fx, &configured("v1")).is_empty(),
-            "a sheet-only recheck would pass a disc whose track changed"
+            "a disc that cannot be rechecked file by file must not be offered"
         );
         // On storage that can prove the files unchanged the disc is unaffected.
-        let local = verified_item_with("Sony - PlayStation", false, true);
+        let local = verified_item_with("Sony - PlayStation", false, Disc::Legacy);
         assert_eq!(names(&local, &configured("v1")).len(), 1);
+    }
+
+    #[test]
+    fn a_remote_loose_disc_is_rechecked_track_by_track() {
+        use crate::safe_read::TrustedRoots;
+        let fx = verified_item_with("Sony - PlayStation", true, Disc::WithHashes);
+        let seen: Vec<_> =
+            current_dat_identities(&fx.database, fx.archive_id, &fx.path, &configured("v1"))
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    (
+                        format!("{:?}", i.file_state),
+                        i.summary
+                            .as_ref()
+                            .map(|s| (format!("{:?}", s.provenance_freshness), s.is_verified())),
+                        i.source_configured,
+                    )
+                })
+                .collect();
+        let candidate = names(&fx, &configured("v1"))
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no candidate: {seen:?}"));
+        assert_eq!(candidate.status, CandidateNameStatus::RecheckRequired);
+        assert_eq!(candidate.disc_tracks.len(), 2, "sheet and track");
+        let trusted = TrustedRoots::from_paths([fx.dir.path()]);
+        assert_eq!(
+            recheck_candidate_content(&fx.path, &candidate, &trusted, None),
+            RecheckOutcome::Matches
+        );
+        // The sheet is untouched; only a track changes. The old sheet-only
+        // recheck passed this.
+        std::fs::write(fx.dir.path().join("Game.bin"), b"damaged").unwrap();
+        match recheck_candidate_content(&fx.path, &candidate, &trusted, None) {
+            RecheckOutcome::Differs(why) => {
+                assert!(why.contains("Game.bin"), "{why}");
+                assert!(why.contains("withdrawn"), "{why}");
+            }
+            other => panic!("a changed track must withdraw the name, got {other:?}"),
+        }
+        // A missing track is not a pass either.
+        std::fs::remove_file(fx.dir.path().join("Game.bin")).unwrap();
+        assert!(matches!(
+            recheck_candidate_content(&fx.path, &candidate, &trusted, None),
+            RecheckOutcome::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn a_disc_sheet_candidate_without_its_tracks_fails_closed() {
+        use crate::safe_read::TrustedRoots;
+        let fx = verified_item_on("Sony - PlayStation", true);
+        let mut candidate = names(&fx, &configured("v1")).remove(0);
+        candidate.disc_tracks.clear();
+        let sheet = fx.dir.path().join("Game.cue");
+        std::fs::write(&sheet, b"FILE \"Game.bin\" BINARY").unwrap();
+        let trusted = TrustedRoots::from_paths([fx.dir.path()]);
+        assert!(matches!(
+            recheck_candidate_content(&sheet, &candidate, &trusted, None),
+            RecheckOutcome::Unreadable(_)
+        ));
     }
 
     #[test]

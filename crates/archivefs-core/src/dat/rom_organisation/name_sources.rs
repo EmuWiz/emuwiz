@@ -1,0 +1,1153 @@
+//! Candidate-name sources for renaming. A new file name can come from several
+//! places, and a verified catalogue name is only one of them: a name the
+//! person typed, a find-and-replace on the current name, a template, or a
+//! clean-up of the current name. None of the others needs a verified
+//! catalogue identity or a master ROM root. A later source (names derived
+//! from metadata or filename analysis) is one more [`NameSource`] variant.
+//!
+//! A source only proposes a name (the file stem; the file's own extension
+//! always stays). Applying it is the one-game rename's preview, journal and
+//! Undo ([`super::game_rename`]), so every safety refusal stays in one place.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Where a proposed file name comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameSource {
+    /// Exactly this name, typed by the person.
+    Typed(String),
+    /// Replace `find` with `replace` in the current file stem.
+    FindReplace {
+        find: String,
+        replace: String,
+        case_sensitive: bool,
+    },
+    /// A template over the current name: `{name}` (current stem), `{title}`
+    /// (the library title), `{platform}`, `{n}` (1, 2, 3 ... in the order the
+    /// games are listed, or `{n:3}` zero-padded to 3 digits).
+    Template(String),
+    /// Tidy the current name: underscores to spaces, runs of spaces
+    /// collapsed, trimmed.
+    Cleanup,
+    /// The names the saved, verified catalogue check gives the game, one
+    /// candidate per catalogue (see [`catalogue_candidates`]).
+    Catalogue,
+    /// One candidate chosen from a list shown for the game (a catalogue name,
+    /// a remote-storage catalogue name, a Hasheous suggestion). Its status
+    /// decides whether it can be applied.
+    Candidate(CandidateName),
+}
+
+/// What the person's game looks like to a source.
+#[derive(Debug, Clone)]
+pub struct NameInput<'a> {
+    pub path: &'a Path,
+    /// The library title (never the file name).
+    pub title: &'a str,
+    pub platform: &'a str,
+    /// 1-based position in the list being renamed.
+    pub position: usize,
+}
+
+/// One proposed name and where it came from, shown beside the old name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateName {
+    /// The new file stem.
+    pub stem: String,
+    pub label: String,
+    pub status: CandidateStatus,
+    /// What the audit matched, for a candidate that needs a recheck.
+    pub audited: Option<crate::dat::library_identity_summary::LibraryItemHashes>,
+    /// A verified loose disc (CUE/GDI): the sheet and every track with the
+    /// hashes the audit found, taken from the core candidate. Empty for an
+    /// ordinary single file.
+    pub disc_tracks: Vec<crate::dat::current_dat_identity::DiscTrack>,
+}
+
+/// Whether a candidate may be applied as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateStatus {
+    /// Backed by current evidence or typed by the person: applicable.
+    Applicable,
+    /// A catalogue name whose file the storage cannot prove unchanged (a
+    /// remote-backed file). Shown, never applied until the file is rechecked
+    /// on a worker (`recheck_candidate_content`, AUTODAT) says it matches.
+    RecheckRequired,
+    /// A suggestion from a lookup service (Hasheous): shown and clearly
+    /// labelled, never applied automatically; the person must choose it.
+    SuggestionOnly,
+}
+
+impl NameSource {
+    /// The proposed stem for one game, or `None` when this source has no
+    /// change to offer for it (the name stays). `Err` says in plain words why
+    /// the result cannot be used.
+    pub fn propose(&self, input: &NameInput<'_>) -> Result<Option<CandidateName>, String> {
+        let stem = input
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .ok_or("This game has no file name.")?;
+        let (new, label) = match self {
+            Self::Typed(text) => (text.clone(), "typed name"),
+            Self::FindReplace {
+                find,
+                replace,
+                case_sensitive,
+            } => {
+                if find.is_empty() {
+                    return Err("Type the text to find.".into());
+                }
+                (
+                    replace_in(&stem, find, replace, *case_sensitive),
+                    "find and replace",
+                )
+            }
+            Self::Template(template) => (expand(template, &stem, input)?, "template"),
+            Self::Cleanup => (tidy(&stem), "tidied name"),
+            Self::Catalogue => return Ok(None),
+            Self::Candidate(candidate) => {
+                return match candidate.status {
+                    CandidateStatus::Applicable => {
+                        check_stem(&candidate.stem)?;
+                        Ok((candidate.stem != stem).then(|| candidate.clone()))
+                    }
+                    CandidateStatus::RecheckRequired => Err(format!(
+                        "Recheck required: the name \"{}\" ({}) cannot be applied until the file is rechecked.",
+                        candidate.stem, candidate.label
+                    )),
+                    CandidateStatus::SuggestionOnly => Err(format!(
+                        "The name \"{}\" is only a suggestion ({}) and is never applied automatically. Choose it to use it.",
+                        candidate.stem, candidate.label
+                    )),
+                };
+            }
+        };
+        let new = new.trim().to_owned();
+        if new == stem {
+            return Ok(None);
+        }
+        check_stem(&new)?;
+        Ok(Some(CandidateName {
+            stem: new,
+            label: label.into(),
+            status: CandidateStatus::Applicable,
+            audited: None,
+            disc_tracks: Vec::new(),
+        }))
+    }
+}
+
+/// A stem is usable as a file name.
+fn check_stem(stem: &str) -> Result<(), String> {
+    if stem.is_empty() {
+        return Err("The new name would be empty.".into());
+    }
+    if stem.contains(['/', '\\']) || stem.chars().any(char::is_control) {
+        return Err("A file name cannot contain / or \\ or control characters.".into());
+    }
+    if stem.starts_with('.') {
+        return Err("A file name cannot start with a dot.".into());
+    }
+    Ok(())
+}
+
+fn replace_in(text: &str, find: &str, replace: &str, case_sensitive: bool) -> String {
+    if case_sensitive {
+        return text.replace(find, replace);
+    }
+    let lower = text.to_lowercase();
+    let needle = find.to_lowercase();
+    // Lower-casing can change byte lengths; only trust positions when it did not.
+    if lower.len() != text.len() || needle.len() != find.len() {
+        return text.replace(find, replace);
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(hit) = lower[at..].find(&needle) {
+        out.push_str(&text[at..at + hit]);
+        out.push_str(replace);
+        at += hit + needle.len();
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn tidy(stem: &str) -> String {
+    stem.replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn expand(template: &str, stem: &str, input: &NameInput<'_>) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = after
+            .find('}')
+            .ok_or("The template has a { without a closing }.")?;
+        let field = &after[..close];
+        match field {
+            "name" => out.push_str(stem),
+            "title" => out.push_str(input.title),
+            "platform" => out.push_str(input.platform),
+            "n" => out.push_str(&input.position.to_string()),
+            _ => match field
+                .strip_prefix("n:")
+                .and_then(|w| w.parse::<usize>().ok())
+            {
+                Some(width) if width <= 9 => out.push_str(&format!("{:0width$}", input.position)),
+                _ => {
+                    return Err(format!(
+                        "The template field {{{field}}} is not known. Use {{name}}, {{title}}, {{platform}} or {{n}}."
+                    ));
+                }
+            },
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Catalogue candidates for one game from the one shared freshness rule
+/// ([`crate::dat::current_dat_identity::current_dat_identities`]): only rows
+/// whose file is unchanged, whose catalogue is still configured and whose
+/// summary is fresh and a verified single match. Several catalogues give
+/// several candidates, each labelled with its catalogue, never picked
+/// silently. No such row means no candidate: every other source still works.
+pub fn catalogue_candidates(
+    database: &crate::Database,
+    archive_id: i64,
+    path: &Path,
+    configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> Vec<CandidateName> {
+    use crate::dat::current_dat_identity::{CandidateNameStatus, current_dat_names_for_items};
+    let Ok(mut found) =
+        current_dat_names_for_items(database, &[(archive_id, path.to_path_buf())], configured)
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<CandidateName> = Vec::new();
+    for core in found.remove(&archive_id).unwrap_or_default() {
+        if check_stem(&core.name).is_err() {
+            continue;
+        }
+        let status = match core.status {
+            CandidateNameStatus::Applicable => CandidateStatus::Applicable,
+            CandidateNameStatus::RecheckRequired => CandidateStatus::RecheckRequired,
+            CandidateNameStatus::SuggestionOnly => CandidateStatus::SuggestionOnly,
+        };
+        let candidate = CandidateName {
+            stem: core.name,
+            label: format!("catalogue {}", core.source_label),
+            status,
+            audited: Some(core.audited),
+            disc_tracks: core.disc_tracks,
+        };
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// Reads the file again (on a worker) and, when it is still what the
+/// catalogue matched, returns the candidate as applicable. Otherwise says in
+/// words why it is withdrawn. Never changes anything.
+pub fn recheck_rule_candidate(
+    path: &Path,
+    candidate: &CandidateName,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<CandidateName, String> {
+    use crate::dat::current_dat_identity::{
+        CandidateName as Core, CandidateNameStatus, CandidateSource, RecheckOutcome,
+        recheck_candidate_content,
+    };
+    let audited = candidate
+        .audited
+        .clone()
+        .ok_or("This name has no saved fingerprint to recheck.")?;
+    let core = Core {
+        name: candidate.stem.clone(),
+        source_label: candidate.label.clone(),
+        status: CandidateNameStatus::RecheckRequired,
+        source: CandidateSource::Catalogue,
+        audited,
+        disc_tracks: candidate.disc_tracks.clone(),
+    };
+    // A loose disc is its sheet and every track: with no tracks the sheet
+    // alone cannot vouch for it, so there is nothing to recheck.
+    let is_sheet = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cue") || e.eq_ignore_ascii_case("gdi"));
+    if is_sheet && core.disc_tracks.is_empty() {
+        return Err(
+            "Recheck is unavailable: the disc's tracks were not saved, and the sheet alone cannot vouch for it"
+                .into(),
+        );
+    }
+    let parent = path.parent().ok_or("This game has no folder.")?;
+    let mut roots = vec![parent.to_path_buf()];
+    roots.extend(
+        core.disc_tracks
+            .iter()
+            .filter_map(|track| track.path.parent().map(|p| p.to_path_buf())),
+    );
+    let trusted = crate::safe_read::TrustedRoots::from_paths(roots);
+    match recheck_candidate_content(path, &core, &trusted, cancel) {
+        RecheckOutcome::Matches => Ok(CandidateName {
+            status: CandidateStatus::Applicable,
+            ..candidate.clone()
+        }),
+        RecheckOutcome::Differs(why) | RecheckOutcome::Unreadable(why) => Err(why),
+    }
+}
+
+/// Progress and cancel for a long preview: the worker counts games done and
+/// stops between games when asked.
+#[derive(Default)]
+pub struct PreviewControl {
+    pub done: std::sync::atomic::AtomicUsize,
+    /// While an Apply runs: the batch being worked on (1-based) and how many
+    /// batches there are, so the page can say what it is doing before the
+    /// first batch finishes.
+    pub step: std::sync::atomic::AtomicUsize,
+    pub steps: std::sync::atomic::AtomicUsize,
+    pub cancel: std::sync::atomic::AtomicBool,
+}
+
+/// One game's row in a rename by rule: what it is now, what the rule would
+/// make it, and the reviewed one-game rename (or why there is none).
+#[derive(Debug, Clone)]
+pub struct RuleRow {
+    pub source: std::path::PathBuf,
+    pub title: String,
+    pub current: String,
+    /// `None` when the rule leaves the name alone.
+    pub proposed: Option<CandidateName>,
+    /// Names the saved checks offer for this game, each labelled with where
+    /// it comes from. Never picked silently: the person chooses one.
+    pub candidates: Vec<CandidateName>,
+    /// The reviewed rename, or the plain-words reason it cannot be done.
+    pub preview: Result<super::game_rename::GameRenamePreview, String>,
+}
+
+/// A game offered to a rule.
+#[derive(Debug, Clone)]
+pub struct RuleGame {
+    pub path: std::path::PathBuf,
+    pub title: String,
+    pub platform: String,
+}
+
+/// Previews `source` for every game, read-only. Each row is the one-game
+/// rename's own preview, so it refuses exactly what the one-game rename
+/// refuses (saves that cannot be told apart, a name already taken, a disc
+/// list naming the file, an arcade set); two games that would get the same
+/// name are refused here too, the second one.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_by_rule(
+    database: &crate::Database,
+    games: &[RuleGame],
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+) -> Vec<RuleRow> {
+    preview_by_rule_with_control(
+        database,
+        games,
+        source,
+        overrides,
+        catalogues,
+        generation,
+        save_locations,
+        with_folder,
+        None,
+    )
+}
+
+/// [`preview_by_rule`] with progress and cancel: there is no cap on the
+/// number of games. A cancelled preview returns the rows made so far.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_by_rule_with_control(
+    database: &crate::Database,
+    games: &[RuleGame],
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+    control: Option<&PreviewControl>,
+) -> Vec<RuleRow> {
+    let mut all = Vec::with_capacity(games.len());
+    preview_by_rule_streaming(
+        database,
+        games,
+        source,
+        overrides,
+        catalogues,
+        generation,
+        save_locations,
+        with_folder,
+        control,
+        &mut |chunk| all.extend(chunk),
+    );
+    all
+}
+
+/// Games previewed per chunk handed to the page.
+pub const PREVIEW_CHUNK: usize = 200;
+
+/// The preview built in chunks of [`PREVIEW_CHUNK`] rows: each full chunk is
+/// handed to `sink` and dropped here, so this worker's memory stays bounded
+/// whatever the number of games (no cap). Stops between games on cancel.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_by_rule_streaming(
+    database: &crate::Database,
+    games: &[RuleGame],
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+    control: Option<&PreviewControl>,
+    sink: &mut dyn FnMut(Vec<RuleRow>),
+) {
+    // A preview changes nothing, so every game's path lookup is answered from
+    // one pass over the library instead of one table scan per game.
+    let run = |sink: &mut dyn FnMut(Vec<RuleRow>)| {
+        // A playlist-led disc set whose every disc is selected is one game,
+        // named by its playlist.
+        let led = super::run_cache::scoped(|| lead_disc_sets(games));
+        preview_by_rule_streaming_inner(
+            database,
+            &led,
+            source,
+            overrides,
+            catalogues,
+            generation,
+            save_locations,
+            with_folder,
+            control,
+            sink,
+        )
+    };
+    if database
+        .with_path_lookup(|| super::run_cache::scoped(|| run(&mut *sink)))
+        .is_err()
+    {
+        run(sink);
+    }
+}
+
+/// Selected discs that a playlist (.m3u) names, when the selection holds EVERY
+/// disc the playlist names, become one game: the playlist, which renames the
+/// whole set (its discs, their tracks and the sheets' text) together. A disc
+/// whose playlist has a disc that is not selected stays as it is and is
+/// refused in words, as renaming it alone would stop the set launching.
+fn lead_disc_sets(games: &[RuleGame]) -> Vec<RuleGame> {
+    use super::disc_sets::{SheetKind, is_plain_reference, read_references, sheet_kind};
+    let selected: std::collections::HashSet<&Path> =
+        games.iter().map(|game| game.path.as_path()).collect();
+    let mut taken: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> =
+        Default::default();
+    let mut emitted: std::collections::HashSet<std::path::PathBuf> = Default::default();
+    let mut out = Vec::with_capacity(games.len());
+    for game in games {
+        let (Some(folder), Some(name)) = (game.path.parent(), game.path.file_name()) else {
+            out.push(game.clone());
+            continue;
+        };
+        if sheet_kind(&game.path) == Some(SheetKind::Playlist) {
+            out.push(game.clone());
+            continue;
+        }
+        let name = name.to_string_lossy().to_lowercase();
+        let Ok(sidecars) = super::run_cache::sidecars(folder) else {
+            out.push(game.clone());
+            continue;
+        };
+        let playlists: Vec<&std::path::PathBuf> = sidecars
+            .iter()
+            .filter(|(path, text)| {
+                sheet_kind(path) == Some(SheetKind::Playlist) && text.contains(&name)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        let [playlist] = playlists.as_slice() else {
+            out.push(game.clone());
+            continue;
+        };
+        let covered = taken.entry((*playlist).clone()).or_insert_with(|| {
+            let references = read_references(playlist, SheetKind::Playlist).ok()?;
+            let mut all = !references.is_empty();
+            for reference in &references {
+                all &= is_plain_reference(reference)
+                    && selected.contains(folder.join(reference).as_path());
+            }
+            all.then(|| (*playlist).clone())
+        });
+        match covered {
+            Some(top) => {
+                if emitted.insert(top.clone()) {
+                    out.push(RuleGame {
+                        path: top.clone(),
+                        title: game.title.clone(),
+                        platform: game.platform.clone(),
+                    });
+                }
+            }
+            None => out.push(game.clone()),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_by_rule_streaming_inner(
+    database: &crate::Database,
+    games: &[RuleGame],
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+    control: Option<&PreviewControl>,
+    sink: &mut dyn FnMut(Vec<RuleRow>),
+) {
+    use std::sync::atomic::Ordering;
+    let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
+    let mut rows = Vec::with_capacity(PREVIEW_CHUNK);
+    for (index, game) in games.iter().enumerate() {
+        if let Some(control) = control {
+            if control.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            control.done.store(index, Ordering::Relaxed);
+        }
+        let current = game
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let candidates = database
+            .find_archive_id_by_absolute_path(&game.path)
+            .ok()
+            .flatten()
+            .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
+            .unwrap_or_default();
+        // A name chosen for this one game (typed, or one of its candidates)
+        // replaces the rule's result for it.
+        let resolved;
+        let mut catalogue_problem: Option<String> = None;
+        let source = match overrides.get(&game.path) {
+            Some(chosen) => chosen,
+            None if matches!(source, NameSource::Catalogue) => match candidates.as_slice() {
+                [one] => {
+                    resolved = NameSource::Candidate(one.clone());
+                    &resolved
+                }
+                [] => {
+                    catalogue_problem = Some(
+                            "No verified catalogue name for this game (it has not been checked, or the check is out of date)."
+                                .into(),
+                        );
+                    source
+                }
+                _ => {
+                    catalogue_problem = Some(
+                        "Several catalogues name this game differently. Choose one below.".into(),
+                    );
+                    source
+                }
+            },
+            None => source,
+        };
+        let proposed = match catalogue_problem {
+            Some(problem) => Err(problem),
+            None => source.propose(&NameInput {
+                path: &game.path,
+                title: &game.title,
+                platform: &game.platform,
+                position: index + 1,
+            }),
+        };
+        let (proposed, preview) = match proposed {
+            Err(reason) => (None, Err(reason)),
+            Ok(None) => (None, Err("The name stays as it is.".into())),
+            Ok(Some(candidate)) => {
+                let file_only = || {
+                    // A playlist or cue sheet renames with its whole disc set.
+                    if super::disc_sets::sheet_kind(&game.path).is_some() {
+                        super::game_rename::preview_disc_set_rename(
+                            database,
+                            &game.path,
+                            &candidate.stem,
+                            generation,
+                            save_locations,
+                        )
+                    } else {
+                        super::game_rename::preview_game_rename(
+                            database,
+                            &game.path,
+                            &candidate.stem,
+                            generation,
+                            save_locations,
+                        )
+                    }
+                };
+                // With "also rename the folder": a game that has a folder of
+                // its own to itself moves with it; any other keeps its folder,
+                // and the preview says why in words.
+                let preview = if with_folder {
+                    match super::game_rename::preview_game_folder_rename(
+                        database,
+                        &game.path,
+                        &candidate.stem,
+                        generation,
+                        save_locations,
+                    ) {
+                        Ok(preview) => Ok(preview),
+                        Err(reason) => file_only().map(|mut preview| {
+                            preview
+                                .notes
+                                .push(format!("Its folder is kept as it is: {reason}"));
+                            preview
+                        }),
+                    }
+                } else {
+                    file_only()
+                }
+                .and_then(|preview| {
+                    if taken.insert(preview.destination.clone()) {
+                        Ok(preview)
+                    } else {
+                        Err(format!(
+                            "Another game in this list would also be named {}. Nothing was changed.",
+                            preview.new_file_name
+                        ))
+                    }
+                });
+                (Some(candidate), preview)
+            }
+        };
+        rows.push(RuleRow {
+            source: game.path.clone(),
+            title: game.title.clone(),
+            current,
+            proposed,
+            candidates,
+            preview,
+        });
+        if rows.len() >= PREVIEW_CHUNK {
+            sink(std::mem::take(&mut rows));
+        }
+    }
+    if !rows.is_empty() {
+        sink(rows);
+    }
+}
+
+/// The previews a rule's reviewed rows would apply, with the person's
+/// library-title choice already in them. This is what the person is shown,
+/// what an approval is minted for ([`super::game_rename::approve_preview`]),
+/// and what [`apply_by_rule`] applies. Rows whose preview was refused are
+/// left out.
+pub fn rule_previews(
+    rows: &[RuleRow],
+    keep_library_title: bool,
+) -> Vec<super::game_rename::GameRenamePreview> {
+    rows.iter()
+        .filter_map(|row| row.preview.as_ref().ok().cloned())
+        .map(|mut preview| {
+            if keep_library_title {
+                preview.keep_library_title();
+            }
+            preview
+        })
+        .collect()
+}
+
+/// Applies the approved previews as ONE journalled transaction with ONE Undo
+/// in History: every game and all its saves are renamed together or not at
+/// all. Returns the History transaction id. The approval must be for exactly
+/// these previews (see [`rule_previews`]); they must share one library folder.
+pub fn apply_by_rule(
+    previews: &[super::game_rename::GameRenamePreview],
+    approval: &super::game_rename::RenameApproval,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+) -> Result<String, String> {
+    apply_by_rule_in_group(
+        previews,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+        None,
+    )
+}
+
+/// [`apply_by_rule`] as one step of a split bulk rename.
+pub fn apply_by_rule_in_group(
+    previews: &[super::game_rename::GameRenamePreview],
+    approval: &super::game_rename::RenameApproval,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    group: Option<&super::game_rename::RenameGroup>,
+) -> Result<String, String> {
+    let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
+    super::game_rename::apply_game_rename_batch_in_group(
+        &refs,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+        group,
+    )
+    .map(|outcome| outcome.transaction.transaction_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input<'a>(path: &'a Path, position: usize) -> NameInput<'a> {
+        NameInput {
+            path,
+            title: "My Title",
+            platform: "SNES",
+            position,
+        }
+    }
+
+    fn stem(source: &NameSource, file: &str, position: usize) -> Option<String> {
+        source
+            .propose(&input(Path::new(file), position))
+            .unwrap()
+            .map(|c| c.stem)
+    }
+
+    #[test]
+    fn find_and_replace_needs_no_catalogue_and_ignores_case_when_asked() {
+        let find = |case_sensitive| NameSource::FindReplace {
+            find: "final v2".into(),
+            replace: "".into(),
+            case_sensitive,
+        };
+        assert_eq!(
+            stem(&find(false), "/g/zelda_FINAL V2.sfc", 1).as_deref(),
+            Some("zelda_")
+        );
+        assert_eq!(stem(&find(true), "/g/zelda_FINAL V2.sfc", 1), None);
+        assert!(
+            NameSource::FindReplace {
+                find: "".into(),
+                replace: "x".into(),
+                case_sensitive: false
+            }
+            .propose(&input(Path::new("/g/a.sfc"), 1))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn templates_cleanup_and_typed_names() {
+        let t = NameSource::Template("{n:3} - {title} [{platform}]".into());
+        assert_eq!(
+            stem(&t, "/g/a.sfc", 7).as_deref(),
+            Some("007 - My Title [SNES]")
+        );
+        assert!(
+            NameSource::Template("{bogus}".into())
+                .propose(&input(Path::new("/g/a.sfc"), 1))
+                .is_err()
+        );
+        assert_eq!(
+            stem(&NameSource::Cleanup, "/g/zelda__link_past.sfc", 1).as_deref(),
+            Some("zelda link past")
+        );
+        assert_eq!(stem(&NameSource::Cleanup, "/g/Clean Name.sfc", 1), None);
+        assert!(
+            NameSource::Typed("a/b".into())
+                .propose(&input(Path::new("/g/a.sfc"), 1))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_recheck_required_or_suggested_candidate_is_never_applicable() {
+        let path = Path::new("/g/old.sfc");
+        let make = |status| {
+            NameSource::Candidate(CandidateName {
+                stem: "New (USA)".into(),
+                label: "Hasheous".into(),
+                status,
+                audited: None,
+                disc_tracks: Vec::new(),
+            })
+        };
+        assert_eq!(
+            make(CandidateStatus::Applicable)
+                .propose(&input(path, 1))
+                .unwrap()
+                .map(|c| c.stem),
+            Some("New (USA)".into())
+        );
+        let recheck = make(CandidateStatus::RecheckRequired)
+            .propose(&input(path, 1))
+            .unwrap_err();
+        assert!(recheck.starts_with("Recheck required"), "{recheck}");
+        let suggestion = make(CandidateStatus::SuggestionOnly)
+            .propose(&input(path, 1))
+            .unwrap_err();
+        assert!(
+            suggestion.contains("never applied automatically"),
+            "{suggestion}"
+        );
+    }
+
+    fn audited_abc(sha1: &str) -> crate::dat::library_identity_summary::LibraryItemHashes {
+        crate::dat::library_identity_summary::LibraryItemHashes {
+            size_bytes: Some(3),
+            crc32: Some("352441c2".into()),
+            md5: Some("900150983cd24fb0d6963f7d28e17f72".into()),
+            sha1: Some(sha1.into()),
+            sha256: None,
+        }
+    }
+
+    /// A catalogue name on storage that cannot prove the file unchanged is
+    /// shown but never applied; the recheck reads the file again and only a
+    /// match makes it applicable, a different file withdraws it in words.
+    #[test]
+    fn a_recheck_required_name_applies_only_after_the_file_matches_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let candidate = |sha1: &str| CandidateName {
+            stem: "Verified Name".into(),
+            label: "catalogue Redump".into(),
+            status: CandidateStatus::RecheckRequired,
+            audited: Some(audited_abc(sha1)),
+            disc_tracks: Vec::new(),
+        };
+        // Not applicable before the recheck.
+        let before = NameSource::Candidate(candidate("a9993e364706816aba3e25717850c26c9cd0d89d"));
+        assert!(
+            before
+                .propose(&input(&path, 1))
+                .unwrap_err()
+                .contains("Recheck required")
+        );
+        // Still the matched file: applicable.
+        let done = recheck_rule_candidate(
+            &path,
+            &candidate("a9993e364706816aba3e25717850c26c9cd0d89d"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(done.status, CandidateStatus::Applicable);
+        assert!(
+            NameSource::Candidate(done)
+                .propose(&input(&path, 1))
+                .unwrap()
+                .is_some()
+        );
+        // A different file: withdrawn, with the reason.
+        let why = recheck_rule_candidate(
+            &path,
+            &candidate("0000000000000000000000000000000000000000"),
+            None,
+        )
+        .unwrap_err();
+        assert!(why.contains("no longer"), "{why}");
+    }
+
+    /// There is no cap on a preview, and a cancel stops it between games.
+    #[test]
+    fn a_preview_has_no_cap_and_a_cancel_stops_it_between_games() {
+        let games: Vec<RuleGame> = (0..3000)
+            .map(|n| RuleGame {
+                path: std::path::PathBuf::from(format!("/nowhere/game {n}.nes")),
+                title: format!("game {n}"),
+                platform: "NES".into(),
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Database::open_or_create(dir.path().join("l.sqlite3")).unwrap();
+        let rule = NameSource::Cleanup;
+        let all = preview_by_rule(
+            &db,
+            &games,
+            &rule,
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+        );
+        assert_eq!(all.len(), 3000, "every game gets a row");
+        let control = PreviewControl::default();
+        control
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let stopped = preview_by_rule_with_control(
+            &db,
+            &games,
+            &rule,
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+            Some(&control),
+        );
+        assert!(stopped.is_empty());
+    }
+
+    /// A loose disc's candidate rechecks EVERY track: a changed second track
+    /// withdraws the name and names the file; a disc candidate with no
+    /// tracks is unavailable, never a match.
+    #[test]
+    fn a_loose_disc_candidate_rechecks_every_track_and_one_without_tracks_is_unavailable() {
+        use crate::dat::current_dat_identity::DiscTrack;
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join("Game.cue");
+        let track = dir.path().join("Game.bin");
+        std::fs::write(&sheet, b"abc").unwrap();
+        std::fs::write(&track, b"abc").unwrap();
+        let hashes = audited_abc("a9993e364706816aba3e25717850c26c9cd0d89d");
+        let candidate = CandidateName {
+            stem: "Verified Disc".into(),
+            label: "catalogue Redump".into(),
+            status: CandidateStatus::RecheckRequired,
+            audited: Some(hashes.clone()),
+            disc_tracks: vec![
+                DiscTrack {
+                    path: sheet.clone(),
+                    audited: hashes.clone(),
+                },
+                DiscTrack {
+                    path: track.clone(),
+                    audited: hashes,
+                },
+            ],
+        };
+        let ok = recheck_rule_candidate(&sheet, &candidate, None).unwrap();
+        assert_eq!(ok.status, CandidateStatus::Applicable);
+        // Only the second track changes; the sheet is untouched.
+        std::fs::write(&track, b"damaged").unwrap();
+        let why = recheck_rule_candidate(&sheet, &candidate, None).unwrap_err();
+        assert!(why.contains("Game.bin"), "{why}");
+        // No saved tracks: never a match.
+        let bare = CandidateName {
+            disc_tracks: Vec::new(),
+            ..candidate
+        };
+        let why = recheck_rule_candidate(&sheet, &bare, None).unwrap_err();
+        assert!(why.contains("sheet alone"), "{why}");
+    }
+
+    /// Benchmark on a COPY of a big library (ignored; set EMUWIZ_BENCH_DB to
+    /// the copy, EMUWIZ_BENCH_FOLDER to a source folder id, EMUWIZ_BENCH_LIMIT
+    /// to a game count). Prints games per second per 500-game slice.
+    #[test]
+    fn bench_preview_by_rule_on_a_copied_library() {
+        let Ok(db_path) = std::env::var("EMUWIZ_BENCH_DB") else {
+            return;
+        };
+        let folders: Vec<i64> = std::env::var("EMUWIZ_BENCH_FOLDER")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        let limit: usize = std::env::var("EMUWIZ_BENCH_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX);
+        let connection = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut statement = connection
+            .prepare(
+                "SELECT absolute_path_cached, display_name FROM archives \
+                 WHERE source_folder_id IN (SELECT value FROM json_each(?1)) \
+                 AND last_verified_missing_at IS NULL ORDER BY id",
+            )
+            .unwrap();
+        let games: Vec<RuleGame> = statement
+            .query_map([format!("{folders:?}")], |row| {
+                let path: Vec<u8> = row.get(0)?;
+                let title: String = row.get(1)?;
+                Ok(RuleGame {
+                    path: std::path::PathBuf::from(
+                        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path),
+                    ),
+                    title,
+                    platform: "bench".into(),
+                })
+            })
+            .unwrap()
+            .flatten()
+            .take(limit)
+            .collect();
+        let db = crate::Database::open_read_only(std::path::Path::new(&db_path)).unwrap();
+        let started = std::time::Instant::now();
+        let mut done = 0usize;
+        let mut slice_start = std::time::Instant::now();
+        preview_by_rule_streaming(
+            &db,
+            &games,
+            &NameSource::FindReplace {
+                find: "(".into(),
+                replace: "[".into(),
+                case_sensitive: true,
+            },
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+            None,
+            &mut |chunk| {
+                done += chunk.len();
+                if done % 500 < PREVIEW_CHUNK {
+                    eprintln!(
+                        "BENCH {done} games, last slice {:.1} games/s",
+                        500.0 / slice_start.elapsed().as_secs_f64()
+                    );
+                    slice_start = std::time::Instant::now();
+                }
+            },
+        );
+        eprintln!(
+            "BENCH total {} games in {:.1}s = {:.1} games/s",
+            games.len(),
+            started.elapsed().as_secs_f64(),
+            games.len() as f64 / started.elapsed().as_secs_f64()
+        );
+    }
+
+    /// Benchmark of Apply and Undo on a COPY (ignored; EMUWIZ_BENCH_DB is a
+    /// copy whose paths point at a copied library, EMUWIZ_BENCH_JOURNAL an
+    /// empty scratch journal folder). One batch of EMUWIZ_BENCH_LIMIT games.
+    #[test]
+    fn bench_apply_and_undo_on_a_copied_library() {
+        use super::super::game_rename::{ApprovalSurface, approve_preview, undo_rename_by_id};
+        let (Ok(db_path), Ok(journal)) = (
+            std::env::var("EMUWIZ_BENCH_APPLY_DB"),
+            std::env::var("EMUWIZ_BENCH_JOURNAL"),
+        ) else {
+            return;
+        };
+        let limit: usize = std::env::var("EMUWIZ_BENCH_APPLY_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(250);
+        let folder: i64 = std::env::var("EMUWIZ_BENCH_APPLY_FOLDER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let connection = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let games: Vec<RuleGame> = connection
+            .prepare(
+                "SELECT absolute_path_cached, display_name FROM archives \
+                 WHERE source_folder_id=?1 AND absolute_path_cached LIKE '%(%' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([folder], |row| {
+                let path: Vec<u8> = row.get(0)?;
+                Ok(RuleGame {
+                    path: std::path::PathBuf::from(
+                        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path),
+                    ),
+                    title: row.get(1)?,
+                    platform: "bench".into(),
+                })
+            })
+            .unwrap()
+            .flatten()
+            .take(limit)
+            .collect();
+        drop(connection);
+        let db = crate::Database::open_or_create(std::path::Path::new(&db_path)).unwrap();
+        let mut rows = Vec::new();
+        let t = std::time::Instant::now();
+        preview_by_rule_streaming(
+            &db,
+            &games,
+            &NameSource::FindReplace {
+                find: "(".into(),
+                replace: "[".into(),
+                case_sensitive: true,
+            },
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+            None,
+            &mut |chunk| rows.extend(chunk),
+        );
+        eprintln!(
+            "BENCH preview {} games {:.2}s",
+            rows.len(),
+            t.elapsed().as_secs_f64()
+        );
+        let previews = rule_previews(&rows, false);
+        let refs: Vec<&_> = previews.iter().collect();
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let id = apply_by_rule(
+            &previews,
+            &approval,
+            &db,
+            std::path::Path::new(&journal),
+            &cancel,
+            &Default::default(),
+        )
+        .unwrap();
+        let apply = t.elapsed().as_secs_f64();
+        eprintln!(
+            "BENCH apply {} files {:.2}s = {:.1} files/s",
+            previews.len(),
+            apply,
+            previews.len() as f64 / apply
+        );
+        let t = std::time::Instant::now();
+        let said = undo_rename_by_id(std::path::Path::new(&journal), &id, &cancel).unwrap();
+        let undo = t.elapsed().as_secs_f64();
+        eprintln!(
+            "BENCH undo {} files {:.2}s = {:.1} files/s ({said})",
+            previews.len(),
+            undo,
+            previews.len() as f64 / undo
+        );
+    }
+}

@@ -18,6 +18,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Pick a game and see the patches, fixes and texture packs found for it. You preview every change before it is installed, and can undo it.",
             button: "Choose a game",
             route: Route::Section(Section::Mods),
+            limit: "",
         },
         Card {
             title: "Patch or translate a game",
@@ -25,6 +26,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Apply an IPS or BPS patch, such as a fan translation, to a copy of a game. Your original file is only read.",
             button: "Open Hex Workshop",
             route: Route::Tool(ToolPage::HexWorkshop),
+            limit: "",
         },
         Card {
             title: "Look inside a patch first",
@@ -32,6 +34,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "See what a patch package contains and which games it fits before you use it.",
             button: "Inspect a patch",
             route: Route::Tool(ToolPage::PatchPackagePreview),
+            limit: "",
         },
         Card {
             title: "Amiga game settings",
@@ -39,6 +42,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Review the settings an Amiga game's launcher will use before it runs.",
             button: "Review settings",
             route: Route::Tool(ToolPage::WhdloadOptions),
+            limit: "",
         },
         Card {
             title: "Undo a change",
@@ -46,6 +50,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "See what EmuWiz changed and put things back the way they were.",
             button: "Open history",
             route: Route::Section(Section::History),
+            limit: "",
         },
         Card {
             title: "Picture styles and shaders",
@@ -53,6 +58,7 @@ pub(super) fn cards() -> Vec<Card> {
             line: "Sharp pixels, a CRT look or widescreen live in Graphics & Enhancements.",
             button: "Open Graphics & Enhancements",
             route: Route::Tool(ToolPage::Graphics),
+            limit: "",
         },
     ]
 }

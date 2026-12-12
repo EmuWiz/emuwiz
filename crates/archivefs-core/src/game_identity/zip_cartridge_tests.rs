@@ -328,6 +328,52 @@ fn single_atari_2600_bin_member_is_verified_as_local_identity() {
 }
 
 #[test]
+fn loose_atari_2600_bin_and_rom_are_verified_in_a_trusted_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["Adventures of Tron.bin", "Combat.ROM", "Pitfall.a26"] {
+        let rom = a2600_rom(4096);
+        let path = dir.path().join(name);
+        fs::write(&path, &rom).unwrap();
+        let r = inspect(&path, "Atari2600");
+        assert_eq!(r.format, IdentityImageFormat::LooseCartridgeRom, "{name}");
+        assert_eq!(
+            r.verified_value(IdentityKind::LooseRomSha256),
+            Some(sha(&rom).as_str()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn loose_atari_2600_bin_that_is_another_system_or_odd_sized_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // An iNES header, a Mega Drive header and a Game Boy logo in a 2600 folder.
+    let mut nes = a2600_rom(8192);
+    nes[..4].copy_from_slice(b"NES\x1a");
+    let mut mega_drive = a2600_rom(8192);
+    mega_drive[0x100..0x104].copy_from_slice(b"SEGA");
+    let mut game_boy = a2600_rom(32_768);
+    game_boy[0x104..0x108].copy_from_slice(&[0xCE, 0xED, 0x66, 0x66]);
+    for (name, bytes) in [
+        ("nes.bin", nes),
+        ("md.bin", mega_drive),
+        ("gb.rom", game_boy),
+        ("odd.bin", a2600_rom(3000)),
+        ("empty.bin", Vec::new()),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, &bytes).unwrap();
+        let r = inspect(&path, "Atari2600");
+        assert!(refused(&r), "{name} must not verify as Atari 2600");
+        assert_eq!(
+            r.verified_value(IdentityKind::LooseRomSha256),
+            None,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn headerless_nes_unh_member_is_staged_as_nes_with_bytes_unchanged() {
     let _serial = crate::launch::execution::tests::staging_serial();
     let dir = tempfile::tempdir().unwrap();
@@ -424,18 +470,29 @@ fn bin_is_accepted_in_a_zip_only_for_atari_2600_and_a26_is_unchanged() {
         inspect(&zip, "Atari2600").verified_value(IdentityKind::LooseRomSha256),
         Some(sha(&odd).as_str())
     );
-    // A loose .bin stays unsupported: the extension alone is ambiguous.
+    // A loose .bin is accepted for Atari 2600 only (real collections hold their
+    // games as .bin and Stella documents it), still needing exact platform
+    // evidence plus the size and other-system checks; for every other
+    // cartridge system the extension alone stays unsupported.
     let loose = dir.path().join("loose.bin");
     fs::write(&loose, &rom).unwrap();
-    assert!(
-        inspect(&loose, "Atari2600")
-            .verified_value(IdentityKind::LooseRomSha256)
-            .is_none()
+    assert_eq!(
+        inspect(&loose, "Atari2600").verified_value(IdentityKind::LooseRomSha256),
+        Some(sha(&rom).as_str())
     );
     assert_eq!(
         supported_loose_rom_format(Path::new("g.bin"), IdentityPlatform::Atari2600),
-        None
+        Some("bin")
     );
+    for other in [
+        IdentityPlatform::Atari5200,
+        IdentityPlatform::Atari7800,
+        IdentityPlatform::MasterSystem,
+        IdentityPlatform::Atari8Bit,
+    ] {
+        assert_eq!(supported_loose_rom_format(Path::new("g.bin"), other), None);
+        assert_eq!(supported_loose_rom_format(Path::new("g.rom"), other), None);
+    }
     assert_eq!(
         supported_zip_member_rom_format(Path::new("g.BIN"), IdentityPlatform::Atari2600),
         Some("bin")

@@ -107,6 +107,7 @@ impl Fixture {
             completeness: DatAuditCompleteness::Exhaustive,
             archive_member: None,
             disc_members: Vec::new(),
+            disc_member_hashes: Vec::new(),
             audit_file: FileFingerprint::observe(path),
         };
         self.database

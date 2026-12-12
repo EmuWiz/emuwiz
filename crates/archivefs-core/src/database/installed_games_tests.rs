@@ -472,6 +472,8 @@ fn one_of_the_players_own_game_folders_is_never_listed_as_an_installation() {
 /// checked the same way before its file's count is changed here: it must
 /// not be able to plan a change to an installed game.
 const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
+    // Test-only helpers that list a scratch library's scanned games to build rule games.
+    ("dat/rom_organisation/name_sources.rs", 2),
     // 39th: the MAME ZIP set audit lookup; read-only and `archive_kind = 'zip'`.
     ("database.rs", 39),
     ("database/amiga_adf_identity.rs", 1),

@@ -34,6 +34,8 @@ const MODES: [(&str, &str, &str); 3] = [
 ];
 
 pub(super) struct Form {
+    /// The system being researched (an id from `SYSTEMS`).
+    pub system: String,
     pub mode: String,
     pub chosen_profiles: BTreeSet<String>,
     pub chosen_games: BTreeSet<i64>,
@@ -46,6 +48,7 @@ pub(super) struct Form {
 impl Default for Form {
     fn default() -> Self {
         Self {
+            system: "megadrive".into(),
             mode: "independent".into(),
             chosen_profiles: BTreeSet::new(),
             chosen_games: BTreeSet::new(),
@@ -56,10 +59,56 @@ impl Default for Form {
     }
 }
 
+/// The systems this window knows how to pick games for: (id as the research tools know it, label, library platform name).
+const SYSTEMS: [(&str, &str, &str); 2] = [
+    ("megadrive", "Mega Drive", "MegaDrive"),
+    ("snes", "Super Nintendo", "SNES"),
+];
+
+/// Which research system can take this library game as a plain game file, if any. Archives are never offered: research needs a
+/// plain file it can copy. A game is matched by what it is, never by its name alone.
+pub(super) fn research_system_of(game: &super::library::Game) -> Option<&'static str> {
+    let kind = game.archive.archive_kind.as_str();
+    if kind == "megadrive_rom" {
+        return Some("megadrive");
+    }
+    let ext = game
+        .archive
+        .absolute_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if kind == "direct_game_image"
+        && game.platform == SYSTEMS[1].2
+        && matches!(ext.as_deref(), Some("sfc" | "smc"))
+    {
+        return Some("snes");
+    }
+    None
+}
+
+fn system_label(id: &str) -> &'static str {
+    SYSTEMS
+        .iter()
+        .find(|s| s.0 == id)
+        .map_or("this system", |s| s.1)
+}
+
 impl Rosetta {
-    /// Opens the Research Centre with this game already ticked (from Game Details).
-    pub(super) fn preselect(&mut self, game: i64) {
+    /// Opens the Research Centre with this game already ticked (from Game Details), on that game's system.
+    pub(super) fn preselect(&mut self, game: i64, system: Option<&str>) {
         self.research.chosen_games = BTreeSet::from([game]);
+        if let Some(system) = system {
+            self.research.system = system.to_string();
+        }
+    }
+
+    /// The research tools report this system as supported (before the list has loaded, only Mega Drive is assumed).
+    pub(super) fn system_ready(&self, system: &str) -> bool {
+        if self.systems.is_empty() {
+            return system == "megadrive";
+        }
+        self.systems.iter().any(|(id, ok, _)| id == system && *ok)
     }
 }
 
@@ -69,14 +118,9 @@ fn wrapped(ui: &mut egui::Ui, text: impl Into<String>, size: f32) {
 
 impl App {
     pub(super) fn research_centre(&mut self, ui: &mut egui::Ui) {
-        kit::page_header(
-            ui,
-            "Research Centre",
-            "Investigate games for hidden menus, debug features and unused content, using an AI model you run yourself.",
-            None,
-        );
         let ctx = ui.ctx().clone();
         self.rosetta.drain(&ctx);
+        let mut open_setup = false;
         if let Err(message) = self.rosetta.bridge.clone() {
             kit::card_frame(ui, |ui| {
                 wrapped(
@@ -86,22 +130,91 @@ impl App {
                 );
                 wrapped(
                     ui,
-                    "Open Settings, AI Providers, and set the ROSETTA folder.",
+                    "Set the ROSETTA folder under Settings, AI Providers.",
                     kit::BODY,
                 );
                 super::ai_providers::helper_update_row(ui, &mut self.rosetta);
+                if kit::primary_button(ui, "Open AI Providers").clicked() {
+                    open_setup = true;
+                }
             });
+            if open_setup {
+                self.open_ai_providers();
+            }
             return;
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.research_model_state(ui) {
+                    open_setup = true;
+                }
                 self.research_options(ui, &ctx);
                 self.research_games(ui);
                 self.research_controls(ui, &ctx);
                 self.research_activity(ui);
                 self.research_compare(ui, &ctx);
             });
+        if open_setup {
+            self.open_ai_providers();
+        }
+    }
+
+    /// Takes the person to Settings > AI Providers, expanded, keeping everything chosen here for the way back.
+    pub(super) fn open_ai_providers(&mut self) {
+        self.rosetta.setup_from_research = true;
+        self.go(super::routes::Route::Section(
+            super::routes::Section::Settings,
+        ));
+    }
+
+    /// Whether an AI model is ready for research, shown at the top of the page: a clear "ready" line, or a card with a button
+    /// that opens provider setup. Returns true when that button was pressed.
+    fn research_model_state(&mut self, ui: &mut egui::Ui) -> bool {
+        let r = &self.rosetta;
+        let ready: Vec<String> = r
+            .profiles
+            .iter()
+            .filter(|p| p.tools_ok == Some(true) && !p.model.is_empty())
+            .map(|p| format!("{} ({})", p.name, p.model))
+            .collect();
+        let mut open = false;
+        if !ready.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                kit::status_chip(ui, "AI model ready", Chip::Good);
+                wrapped(ui, ready.join(", "), kit::BODY);
+                if kit::secondary_button(ui, "Change models").clicked() {
+                    open = true;
+                }
+            });
+            ui.add_space(kit::GAP);
+            return open;
+        }
+        if !r.profiles_loaded {
+            return false;
+        }
+        kit::card_frame(ui, |ui| {
+            kit::status_chip(ui, "No AI model set up", Chip::Attention);
+            wrapped(
+                ui,
+                if r.profiles.is_empty() {
+                    "Researching a game needs an AI model that you run yourself, such as a llama.cpp or LM Studio server. Add its address, choose a model and test it. Your games and choices here are kept while you do."
+                } else {
+                    "A model is saved but has not passed its test yet. Open AI Providers, choose it and press Test, then Check capabilities."
+                },
+                kit::BODY,
+            );
+            if kit::primary_button(ui, "Set up an AI model").clicked() {
+                open = true;
+            }
+            wrapped(
+                ui,
+                "The mode \"Previously documented discoveries\" below needs no AI model.",
+                kit::SMALL,
+            );
+        });
+        ui.add_space(kit::GAP);
+        open
     }
 
     fn research_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -123,14 +236,27 @@ impl App {
         // label inside whatever width was left on the row, so near the edge each word got its own line and the page
         // grew far past its content (seen in the real GUI).
         ui.horizontal_wrapped(|ui| {
-            for (id, _, reason) in r.systems.iter().filter(|(_, supported, _)| *supported) {
-                kit::status_chip(ui, &format!("{id}: supported"), Chip::Good).on_hover_text(reason);
+            for (id, label, _) in SYSTEMS {
+                if !r.system_ready(id) {
+                    continue;
+                }
+                if ui
+                    .selectable_label(
+                        r.research.system == id,
+                        egui::RichText::new(label).size(kit::BODY),
+                    )
+                    .clicked()
+                    && r.research.system != id
+                {
+                    r.research.system = id.to_string();
+                    r.research.chosen_games.clear();
+                }
             }
         });
         let others: Vec<&str> = r
             .systems
             .iter()
-            .filter(|(_, supported, _)| !*supported)
+            .filter(|(id, supported, _)| !*supported || !SYSTEMS.iter().any(|s| s.0 == id))
             .map(|(id, _, _)| id.as_str())
             .collect();
         if !others.is_empty() {
@@ -142,7 +268,7 @@ impl App {
         }
         wrapped(
             ui,
-            "Only systems marked supported can be researched. The others have no disassembler or emulator tools wired in yet.",
+            "Choose the system above. Only systems with a disassembler and emulator tools can be researched; the others are not wired in yet.",
             kit::SMALL,
         );
 
@@ -214,26 +340,26 @@ impl App {
     fn research_games(&mut self, ui: &mut egui::Ui) {
         ui.add_space(kit::GAP);
         kit::section_title(ui, "3 · Which games (from your library)");
+        let system = self.rosetta.research.system.clone();
+        let label = system_label(&system);
         ui.add(
             egui::TextEdit::singleline(&mut self.rosetta.research.filter)
-                .hint_text("Search your Mega Drive games by name...")
+                .hint_text(format!("Search your {label} games by name..."))
                 .font(egui::FontId::proportional(kit::BODY))
                 .desired_width(f32::INFINITY),
         );
         let wanted = self.rosetta.research.filter.trim().to_lowercase();
         let library = self.library.clone();
+        let platform = SYSTEMS.iter().find(|s| s.0 == system).map_or("", |s| s.2);
         let mega: Vec<_> = library
             .games
             .iter()
-            .filter(|g| g.archive.archive_kind == "megadrive_rom")
+            .filter(|g| research_system_of(g) == Some(system.as_str()))
             .collect();
         let others = library
             .games
             .iter()
-            .filter(|g| {
-                g.platform.to_lowercase().contains("mega drive")
-                    && g.archive.archive_kind != "megadrive_rom"
-            })
+            .filter(|g| research_system_of(g).is_none() && g.platform == platform)
             .count();
         let shown: Vec<_> = mega
             .iter()
@@ -243,7 +369,7 @@ impl App {
         wrapped(
             ui,
             format!(
-                "{} Mega Drive game file(s) in your library; {} ticked.",
+                "{} {label} game file(s) in your library; {} ticked.",
                 mega.len(),
                 self.rosetta.research.chosen_games.len()
             ),
@@ -253,7 +379,7 @@ impl App {
             wrapped(
                 ui,
                 format!(
-                    "{others} Mega Drive game(s) inside archives are not listed: research needs a plain game file for now."
+                    "{others} {label} game(s) inside archives are not listed: research needs a plain game file for now."
                 ),
                 kit::SMALL,
             );
@@ -261,7 +387,7 @@ impl App {
         if mega.is_empty() {
             wrapped(
                 ui,
-                "No plain Mega Drive game files in your library yet.",
+                format!("No plain {label} game files in your library yet."),
                 kit::BODY,
             );
         }
@@ -323,7 +449,7 @@ impl App {
             .iter()
             .filter(|g| {
                 r.research.chosen_games.contains(&g.archive.id)
-                    && g.archive.archive_kind == "megadrive_rom"
+                    && research_system_of(g) == Some(r.research.system.as_str())
             })
             .map(|g| g.archive.absolute_path.display().to_string())
             .collect();
@@ -336,7 +462,7 @@ impl App {
         }
         let parse = |s: &str| s.trim().parse::<u32>().ok().filter(|n| *n > 0);
         let request = JobRequest {
-            system: "megadrive".into(),
+            system: r.research.system.clone(),
             mode: r.research.mode.clone(),
             profiles: if documented {
                 Vec::new()
@@ -483,7 +609,7 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.cheats_centre.known.show(ui, None);
+                self.cheats_centre.known.show_in_museum(ui);
             });
     }
 }
@@ -496,9 +622,10 @@ impl App {
         ui: &mut egui::Ui,
         game: &super::library::Game,
     ) {
-        let supported = game.archive.archive_kind == "megadrive_rom";
+        let system = research_system_of(game);
+        let supported = system.is_some_and(|s| self.rosetta.system_ready(s));
         if kit::secondary_button(ui, "Investigate with ROSETTA").clicked() {
-            self.rosetta.preselect(game.archive.id);
+            self.rosetta.preselect(game.archive.id, system);
             self.go(super::routes::Route::Tool(
                 super::routes::ToolPage::ResearchCentre,
             ));
@@ -506,7 +633,7 @@ impl App {
         if !supported {
             wrapped(
                 ui,
-                "ROSETTA research supports plain Mega Drive game files for now; this game is not supported yet.",
+                "ROSETTA research supports plain Mega Drive and Super Nintendo game files for now; this game is not supported yet.",
                 kit::SMALL,
             );
         }

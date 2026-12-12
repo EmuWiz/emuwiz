@@ -15,7 +15,7 @@ use crate::launch::planning::CanonicalIdentityStatus;
 use crate::launch::process_spawn::{
     self, CapturedFileIdentity, PreparedProcessCommand, WatchedProcess,
 };
-use crate::launch::stella_command::{STELLA_SUPPORTED_PLATFORM_ID, direct_atari2600_extension};
+use crate::launch::stella_command::STELLA_SUPPORTED_PLATFORM_ID;
 use crate::patch_manager::{
     StellaProfileDiscoveryRoots, discover_stella_profiles, resolve_stella_native_launch_binding,
 };
@@ -104,18 +104,11 @@ pub fn preflight_stella_launch(
         ));
     }
     if request.expected_platform_id != STELLA_SUPPORTED_PLATFORM_ID
-        || !direct_atari2600_extension(&request.selected_content_path)
+        || !crate::launch::stella_command::stella_accepts_content(&request.selected_content_path)
     {
         return Err(error(
             StellaLaunchPreflightErrorKind::ContentFormatUnsupported,
-            "native Stella accepts only direct .a26 Atari 2600 content",
-        ));
-    }
-    if crate::archive_kind(&request.selected_content_path).is_some_and(|kind| kind.is_mount_input())
-    {
-        return Err(error(
-            StellaLaunchPreflightErrorKind::ContentFormatUnsupported,
-            "content path is an outer archive/mount-input path, not direct content",
+            "native Stella accepts only an Atari 2600 cartridge file (.a26, .bin, .rom) or a ZIP of one",
         ));
     }
     if file(&request.selected_content_path)? != request.content_identity {
@@ -359,7 +352,7 @@ mod tests {
     #[test]
     fn unsupported_extension_is_refused() {
         let fx = fixture();
-        let bin = fx.rom.with_extension("bin");
+        let bin = fx.rom.with_extension("nes");
         fs::write(&bin, b"cart").unwrap();
         let mut req = request(&fx);
         req.selected_content_path = bin.clone();

@@ -502,9 +502,23 @@ fn open_directory(path: &Path, create: bool) -> Result<File, String> {
 fn object(path: &Path) -> Result<(Object, File), String> {
     object_file(path, open_object(path)?)
 }
-fn object_file(path: &Path, mut file: File) -> Result<(Object, File), String> {
+/// The most names an installed Flatpak RetroArch program may have: Flatpak
+/// deploys an application's files as hard links to its own store's copies,
+/// one more for each installed version that shares the file.
+const FLATPAK_PROGRAM_LINKS: u64 = 4;
+/// [`object`] for an installed Flatpak RetroArch program (see
+/// [`FLATPAK_PROGRAM_LINKS`]). Every other observation file must have one
+/// name. A change through any name changes the file's own times, which every
+/// later [`current`] check compares.
+fn program_object(path: &Path) -> Result<(Object, File), String> {
+    object_file_with(path, open_object(path)?, FLATPAK_PROGRAM_LINKS)
+}
+fn object_file(path: &Path, file: File) -> Result<(Object, File), String> {
+    object_file_with(path, file, 1)
+}
+fn object_file_with(path: &Path, mut file: File, links: u64) -> Result<(Object, File), String> {
     let before = Stamp::from_metadata(&file.metadata().map_err(|e| e.to_string())?);
-    if before.size > MAX_FILE || before.links != 1 {
+    if before.size > MAX_FILE || before.links == 0 || before.links > links {
         return Err("Unbounded or hard-linked observation file refused".into());
     }
     let mut bytes = Vec::new();
@@ -658,7 +672,14 @@ pub(super) fn as_now(object_expected: &Object, put_back: &PutBack) -> Result<Obj
     }
 }
 fn current(object_expected: &Object) -> Result<(), String> {
-    let (now, _) = object(&object_expected.path)?;
+    // Only a Flatpak RetroArch program is ever recorded with more than one
+    // name; everything else is held to one, as when it was recorded.
+    let links = object_expected.stamp.links.clamp(1, FLATPAK_PROGRAM_LINKS);
+    let (now, _) = object_file_with(
+        &object_expected.path,
+        open_object(&object_expected.path)?,
+        links,
+    )?;
     if &now != object_expected {
         return Err(format!(
             "Evidence changed: {}",
@@ -787,17 +808,65 @@ fn discover_scope(
     measure: bool,
 ) -> Result<(Scope, Option<settings_check::Defaults>), String> {
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
+    use crate::emulator_environment::retroarch::ProfileKind;
     let mut found = None;
-    let scope = discover_scope_in(
-        &DiscoveryEnvironment::from_process_environment(),
-        profile,
-        core,
-        |executable| {
-            found = native_defaults(executable, measure);
-            found.clone()
-        },
-    )?;
+    let env = DiscoveryEnvironment::from_process_environment();
+    let scope = discover_scope_in(&env, profile, core, |executable, selected| {
+        found = match profile.profile_kind {
+            ProfileKind::Flatpak => flatpak_defaults(executable, selected, &env, measure),
+            _ => native_defaults(executable, measure),
+        };
+        found.clone()
+    })?;
     Ok((scope, found))
+}
+/// The Flatpak counterpart of [`native_defaults`]: the sealed (or, with
+/// `measure`, newly measured) own settings values of the installed Flatpak
+/// RetroArch whose program is `executable`, keyed by that program's bytes.
+/// It is measured through the `flatpak` program discovery found, from the
+/// user installation discovery reads (never derived from HOME). Inside its
+/// sandbox a Flatpak RetroArch always keeps its folder where it was
+/// measured, so its folder defaults hold as measured.
+fn flatpak_defaults(
+    executable: &Path,
+    profile: &crate::emulator_environment::retroarch::RetroArchProfile,
+    env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
+    measure: bool,
+) -> Option<settings_check::Defaults> {
+    let (program, _) = program_object(executable).ok()?;
+    let store = store::Store::open(&catalogue_root().ok()?, measure).ok()?;
+    let flatpak = profile
+        .evidence
+        .flatpak_program
+        .as_ref()
+        .filter(|p| !p.lossy)
+        .map(|p| PathBuf::from(&p.display));
+    let installation = flatpak
+        .as_deref()
+        .map(|flatpak| defaults_probe::Installation::Flatpak {
+            flatpak,
+            user_dir: Some(&env.user_flatpak_root),
+        });
+    defaults_probe::installation_defaults(
+        &store,
+        &defaults_probe::flatpak_installation(&program.sha256),
+        installation.as_ref().filter(|_| measure),
+    )
+}
+/// The installed program of the user's Flatpak RetroArch, as the host sees
+/// it: its `current` and `active` links resolved once, so that the file
+/// itself can then be proved without following any link.
+pub(super) fn flatpak_program_path(user_flatpak_root: &Path) -> Result<PathBuf, String> {
+    let deployed = user_flatpak_root
+        .join("app")
+        .join(crate::emulator_environment::retroarch::FLATPAK_APP_ID)
+        .join("current/active/files/bin/retroarch");
+    let program = fs::canonicalize(&deployed)
+        .map_err(|e| format!("The Flatpak RetroArch program is unavailable: {e}"))?;
+    if !program.starts_with(user_flatpak_root) {
+        return Err("The Flatpak RetroArch program is outside its installation".into());
+    }
+    Ok(program)
 }
 /// The sealed (or, with `measure`, newly measured) own settings values of
 /// the native RetroArch program at `executable`, with its folder defaults
@@ -831,8 +900,12 @@ fn discover_scope_in(
     env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
     profile: crate::emulator_environment::retroarch::ProfileRef,
     core: Option<&str>,
-    defaults: impl FnOnce(&Path) -> Option<settings_check::Defaults>,
+    defaults: impl FnOnce(
+        &Path,
+        &crate::emulator_environment::retroarch::RetroArchProfile,
+    ) -> Option<settings_check::Defaults>,
 ) -> Result<Scope, String> {
+    use crate::emulator_environment::retroarch::{ProfileKind, ProfileScope};
     let p = selected_profile(env, profile)?;
     let configuration = &p.config_file.path;
     if configuration.lossy {
@@ -841,8 +914,25 @@ fn discover_scope_in(
     let save_path = explicit_saves(&p)?;
     let save_directory = open_directory(&save_path, false)?;
     let stamp = Stamp::from_metadata(&save_directory.metadata().map_err(|e| e.to_string())?);
-    let [exe] = p.evidence.executables.as_slice() else {
-        return Err("Selected native executable is unavailable or ambiguous".into());
+    // The program that runs: a native RetroArch's own executable, or the
+    // installed program of the user's Flatpak RetroArch (what its sandbox
+    // runs as `/app/bin/retroarch`), never the `flatpak` program.
+    let exe: PathBuf = match (profile.profile_kind, profile.scope) {
+        (ProfileKind::Flatpak, ProfileScope::User) if p.evidence.flatpak_metadata_found => {
+            flatpak_program_path(&env.user_flatpak_root)?
+        }
+        (ProfileKind::Flatpak, _) => {
+            return Err("The selected Flatpak RetroArch is not observed".into());
+        }
+        _ => {
+            let [exe] = p.evidence.executables.as_slice() else {
+                return Err("Selected native executable is unavailable or ambiguous".into());
+            };
+            if exe.lossy {
+                return Err("Lossy selected installation path refused".into());
+            }
+            exe.display.clone().into()
+        }
     };
     // Exactly one installed core of a kind, with a path that can be named,
     // as the file it really is (see [`real_core`]).
@@ -855,9 +945,6 @@ fn discover_scope_in(
             _ => None,
         }
     };
-    if exe.lossy {
-        return Err("Lossy selected installation path refused".into());
-    }
     let (selected_core, also_installed) = match core {
         Some(stem) => (
             only(stem).ok_or("Selected RetroArch core is unavailable or ambiguous")?,
@@ -872,7 +959,7 @@ fn discover_scope_in(
         ),
     };
     let (configuration_object, configuration_file) = object(Path::new(&configuration.display))?;
-    let defaults = defaults(Path::new(&exe.display));
+    let defaults = defaults(&exe, &p);
     // RetroArch reads `~/` against the HOME it is started with: this one.
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -882,7 +969,7 @@ fn discover_scope_in(
         .filter(|bytes| sha(bytes) == configuration_object.sha256)
         .and_then(|bytes| settings_check::effective(&bytes, home.as_deref(), defaults.as_ref()));
     let scope = Scope {
-        selected_executable: exe.display.clone().into(),
+        selected_executable: exe,
         selected_core,
         also_installed,
         configuration: configuration_object.clone(),
@@ -903,3 +990,34 @@ fn discover_scope_in(
 }
 #[cfg(test)]
 mod tests;
+
+/// The wording a save's origin is shown in. Records written before the
+/// wording was settled say "verified cartridge"; a file's checksum confirmed
+/// for tracking is not a catalogue verification, so every record reads the
+/// same: "game file confirmed" (catalogue verified and name hint only are
+/// separate statements about a game's identity).
+pub fn plain_origin_explanation(text: &str) -> String {
+    text.replace(
+        "this verified cartridge's SRAM",
+        "this confirmed game file's SRAM",
+    )
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::plain_origin_explanation;
+
+    #[test]
+    fn a_record_never_calls_a_checked_file_a_verified_game() {
+        let old = "Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session.";
+        let shown = plain_origin_explanation(old);
+        assert!(shown.starts_with("Blue observed this confirmed game file's SRAM"));
+        assert!(!shown.contains("verified"));
+        // New wording and unrelated text pass through unchanged.
+        assert_eq!(plain_origin_explanation(&shown), shown);
+        assert_eq!(
+            plain_origin_explanation("You confirmed it."),
+            "You confirmed it."
+        );
+    }
+}

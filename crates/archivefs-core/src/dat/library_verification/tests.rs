@@ -810,7 +810,13 @@ fn cue_verification_hashes_only_required_files_with_plain_and_tricky_names() {
                 .iter()
                 .any(|name| name == "unrelated.bin")
         );
-        assert_eq!(cue_identity(&f).disc_members.len(), 3);
+        let verified = cue_identity(&f);
+        assert_eq!(verified.disc_members.len(), 3);
+        assert_eq!(
+            verified.disc_member_hashes.len(),
+            3,
+            "every file of the disc keeps its audited hashes for a later recheck"
+        );
         assert_eq!((cue_run(&f).verified, cue_run(&f).saved), (1, 1));
     }
 }

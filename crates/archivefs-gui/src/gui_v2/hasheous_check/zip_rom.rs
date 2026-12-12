@@ -70,6 +70,12 @@ fn limits() -> ArchiveLimits {
     }
 }
 
+/// Whether a ZIP of `platform` is one this reader accepts at all (the same
+/// guard [`select`] applies), so a caller can say so before reading it.
+pub(super) fn platform_supported(platform: &str) -> bool {
+    is_loose_cartridge_platform(IdentityPlatform::from_catalogue(Some(platform)))
+}
+
 /// Core's shared selection for `path`, read under the normal read policy.
 pub(super) fn select(
     path: &Path,

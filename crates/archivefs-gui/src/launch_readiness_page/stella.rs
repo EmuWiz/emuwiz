@@ -42,12 +42,14 @@ impl Request {
             .resolved_path
             .as_deref()
             .ok_or("No direct Atari 2600 cartridge path is available.")?;
-        if !path.is_absolute()
-            || !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("a26"))
-        {
-            return Err("Stella accepts only a direct .a26 file; archives are unsupported.".into());
+        // Name only: this runs while the card is drawn, so a ZIP is not opened here.
+        // Readiness already holds the worker-backed answer that its one member
+        // fits, and the launch worker checks the ZIP afresh before starting.
+        if !path.is_absolute() || !archivefs_core::launch::stella_accepts_extension(path) {
+            return Err(
+                "Stella is given an Atari 2600 cartridge file (.a26, .bin, .rom) or a ZIP of one."
+                    .into(),
+            );
         }
         Ok(Self {
             plan: plan.clone(),
@@ -68,7 +70,14 @@ impl Request {
     }
 
     pub(crate) fn execute(self) -> Result<WatchedProcess, String> {
-        self.execute_with_roots(StellaProfileDiscoveryRoots::from_environment())
+        let mut roots = StellaProfileDiscoveryRoots::from_environment();
+        // The installation the player confirmed with "Use this installation".
+        if let Some(executable) = crate::emulator_setup_overrides::EmulatorPathOverrides::load()
+            .executable(crate::emulator_setup_overrides::OverridableEmulator::Stella)
+        {
+            roots.explicit_executables.push(executable.to_path_buf());
+        }
+        self.execute_with_roots(roots)
     }
 
     fn execute_with_roots(
@@ -140,6 +149,23 @@ fn fresh_identity(
     if opened != *authorized_file || content_capture(path)? != opened {
         return Err("Atari 2600 cartridge changed since launch was selected.".into());
     }
+    if archivefs_core::zip_cartridge_stage::is_zipped_cartridge_request(path, "Atari2600") {
+        // A ZIP: the one ROM inside is extracted into a private temporary
+        // folder (the ZIP is never changed), held to the selected game's key,
+        // and removed again. Stella is then given the ZIP itself.
+        drop(file);
+        let staged =
+            archivefs_core::zip_cartridge_stage::stage_zip_cartridge_for_launch(path, "Atari2600")
+                .map_err(|error| {
+                    format!("The game inside this ZIP could not be checked: {error:?}")
+                })?;
+        if content_capture(path)? != opened {
+            return Err("Atari 2600 ZIP changed during identity inspection.".into());
+        }
+        let bytes = std::fs::read(staged.path())
+            .map_err(|error| format!("The game inside this ZIP could not be read: {error}"))?;
+        return resolve_if_key_matches(&bytes, expected_key);
+    }
     let mut bytes = Vec::new();
     file.take(archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -150,7 +176,14 @@ fn fresh_identity(
     if content_capture(path)? != opened {
         return Err("Atari 2600 cartridge changed during identity inspection.".into());
     }
-    let actual_key = Sha256::digest(&bytes)
+    resolve_if_key_matches(&bytes, expected_key)
+}
+
+fn resolve_if_key_matches(
+    bytes: &[u8],
+    expected_key: &str,
+) -> Result<CanonicalIdentityStatus, String> {
+    let actual_key = Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
@@ -539,5 +572,22 @@ mod tests {
         let request = blue_request(&plan);
         roots.explicit_executables.clear();
         assert!(request.execute_with_roots(roots).is_err());
+    }
+
+    #[test]
+    fn offering_a_zip_never_reads_the_zip() {
+        // A path that does not exist: any attempt to stat or open it would
+        // fail with a filesystem error, or (for the synchronous ZIP fit check)
+        // refuse the file. The name-only check accepts it without touching disk.
+        let zip = std::path::Path::new("/nonexistent-volume/slow-remote/Adventure.zip");
+        assert!(archivefs_core::launch::stella_accepts_extension(zip));
+        assert!(!archivefs_core::launch::stella_accepts_content(zip));
+        let (_dir, _roots, plan, mut candidate) = fixture(0);
+        candidate.content.resolved_path = Some(zip.to_path_buf());
+        // Not refused as the wrong kind of file; it only waits for the row's
+        // own off-thread file check ("Checking this game's file.").
+        let error = Request::offer(&plan, &candidate).err().unwrap();
+        assert!(!error.contains("cartridge file (.a26"), "{error}");
+        assert_eq!(error, super::super::row_link::CHECKING);
     }
 }

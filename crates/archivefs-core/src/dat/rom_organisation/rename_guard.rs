@@ -9,9 +9,13 @@
 //!   stops the disc (or the whole multi-disc set) launching. In Move mode a
 //!   file of a complete disc set moves with its sheets, names unchanged
 //!   ([`super::disc_sets`]), so only a sheet outside its set refuses it;
-//! - RetroArch finds saves and save states by the game's file name. Bulk
-//!   rename does not move saves yet, so a game with saves is left for the
-//!   one-game Rename, which moves them in the same journal.
+//! - RetroArch finds saves and save states by the game's file name. A bulk
+//!   rename in place carries each game's saves with it in the same journal
+//!   ([`bulk_save_entries`]), exactly as the one-game Rename does, and
+//!   refuses only the games whose saves the one-game Rename also refuses
+//!   (RetroArch open, a save another game could own, a taken save name).
+//!   Move mode keeps the file name, so it still leaves a game with saves
+//!   for the one-game Rename.
 //!
 //! The guard never changes a file. It turns affected `Suggested` entries into
 //! `Blocked` entries with a plain reason, using the one-game Rename's own
@@ -24,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use super::game_rename::{
     RetroArchSaveLocations, SaveSearchIndex, SaveSearchStats, find_retroarch_saves_with,
-    folder_sidecars, owning_source_root_in, refuse_arcade_set_in,
+    folder_sidecars, owning_source_root_in, plan_save_renames, refuse_arcade_set_in, save_entry,
 };
 use super::model::{OrganisationMode, OrganisationPlan, OrganisationStatus};
 use super::split_disc_lock::{SplitSetLock, split_set_locks};
@@ -63,7 +67,7 @@ impl<'a> LiveResolutions<'a> {
                     .unwrap_or_default();
                 resolve_platform_identity(generation, evidence)
             }
-            None => PlatformIdentityResolution::Unknown { generation },
+            None => super::transaction::playlist_disc_resolution(self.database, source, generation),
         }
     }
 }
@@ -186,6 +190,7 @@ pub(crate) fn guard_with_index(
                 folders,
                 &resolutions,
                 &entry.source_path,
+                &entry.destination_path,
                 &plan.master_root,
                 plan.generation,
                 plan.mode,
@@ -251,6 +256,7 @@ fn refusal_for(
     folders: &[crate::SourceFolderRecord],
     resolutions: &LiveResolutions<'_>,
     source: &Path,
+    destination: &Path,
     plan_root: &Path,
     generation: u64,
     mode: OrganisationMode,
@@ -311,14 +317,107 @@ fn refusal_for(
     }
     match find_retroarch_saves_with(source, save_locations, saves) {
         Err(reason) => Some(reason),
-        Ok(saves) if !saves.is_empty() => Some(format!(
-            "This game has {} RetroArch save{} or save state{} named after it. Bulk rename does not move saves yet: rename it on its own from Game Details, which moves its saves with it. Nothing will change for this file.",
+        Ok(found) if found.is_empty() => None,
+        // Rename in place: the saves go with the game, as in the one-game
+        // Rename. Only what that rename refuses is refused here.
+        Ok(found) if mode == OrganisationMode::RenameInPlace => {
+            let new_name = destination
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            plan_save_renames(
+                resolutions.database,
+                source,
+                &new_name,
+                &found,
+                save_locations.retroarch_running,
+            )
+            .err()
+            .map(|reason| {
+                format!(
+                    "{reason} Rename this game on its own from Game Details to see its saves and decide."
+                )
+            })
+        }
+        Ok(saves) => Some(format!(
+            "This game has {} RetroArch save{} or save state{} named after it. Moving does not rename saves: rename it on its own from Game Details, which moves its saves with it. Nothing will change for this file.",
             saves.len(),
             if saves.len() == 1 { "" } else { "s" },
             if saves.len() == 1 { "" } else { "s" },
         )),
-        Ok(_) => None,
     }
+}
+
+/// The journal entries that carry the saves of every approved game of a
+/// rename-in-place plan, to add to the same transaction as the games. The
+/// saves are read afresh (so is every refusal), identities are captured now
+/// and re-checked by the executor, and Undo puts each save back with its
+/// game. `Err` refuses the whole Apply with nothing changed.
+pub struct BulkSaveEntries {
+    pub entries: Vec<crate::dat::rename_apply::model::TransactionEntry>,
+    /// Sources of the save entries, to add to the approved set.
+    pub approved: Vec<String>,
+    /// Save folders outside `plan.master_root`, to trust for the renames.
+    pub roots: Vec<PathBuf>,
+}
+
+pub fn bulk_save_entries(
+    database: &crate::Database,
+    plan: &OrganisationPlan,
+    approved: &BTreeSet<String>,
+    save_locations: &RetroArchSaveLocations,
+) -> Result<BulkSaveEntries, String> {
+    let mut out = BulkSaveEntries {
+        entries: Vec::new(),
+        approved: Vec::new(),
+        roots: Vec::new(),
+    };
+    if plan.mode != OrganisationMode::RenameInPlace {
+        return Ok(out);
+    }
+    let mut index = SaveSearchIndex::default();
+    let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
+    for entry in plan.suggested() {
+        if entry.destination_path == entry.source_path
+            || !approved.contains(entry.source_path.to_string_lossy().as_ref())
+        {
+            continue;
+        }
+        let found = find_retroarch_saves_with(&entry.source_path, save_locations, &mut index)?;
+        if found.is_empty() {
+            continue;
+        }
+        let new_name = entry
+            .destination_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let renames = plan_save_renames(
+            database,
+            &entry.source_path,
+            &new_name,
+            &found,
+            save_locations.retroarch_running,
+        )?;
+        for save in &renames {
+            if !taken.insert(save.destination.clone()) {
+                return Err(format!(
+                    "Two games would give their saves the same name ({}). Nothing was changed.",
+                    save.destination.display()
+                ));
+            }
+            out.entries.push(save_entry(&entry.source_path, save));
+            out.approved
+                .push(save.source.to_string_lossy().into_owned());
+            if let Some(folder) = save.source.parent()
+                && !folder.starts_with(&plan.master_root)
+                && !out.roots.iter().any(|root| folder.starts_with(root))
+            {
+                out.roots.push(folder.to_path_buf());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Each folder's sidecars, read once per guard run.
