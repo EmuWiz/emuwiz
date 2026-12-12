@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalogue_health::{ScanCoverageState, SourceScanCoverage};
+use crate::catalogue_health::{ScanCoverageState, SourceRootBinding, SourceScanCoverage};
 
 fn config(roots: Vec<PathBuf>, temp: &Path) -> Config {
     Config {

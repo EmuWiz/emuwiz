@@ -741,14 +741,14 @@ mod tests {
             }
         );
         assert_eq!(routes[1], Route::CheatFinder(7));
+        assert_eq!(routes[2], Route::Game(7));
         assert_eq!(
-            routes[2],
+            routes[3],
             Route::Task {
                 section: Section::Launch,
                 game: 7
             }
         );
-        assert_eq!(routes[3], Route::Game(7));
         // Save pages are the single existing implementations.
         assert_eq!(routes[4], Route::Tool(ToolPage::SaveManager));
         assert_eq!(routes[5], Route::Tool(ToolPage::SaveEditor));
