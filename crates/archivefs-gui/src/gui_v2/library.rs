@@ -1366,7 +1366,7 @@ mod tests {
             ("Comet_v2 demo", "SNES", "Comet_v2 demo"),
             ("Smile :)", "SNES", "Smile :)"),
         ] {
-            assert_eq!(clean_title(title, platform), shown);
+            assert_eq!(super::clean_title(title, platform), shown);
         }
     }
 
