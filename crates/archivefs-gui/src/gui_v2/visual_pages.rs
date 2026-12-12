@@ -35,7 +35,7 @@ fn tiles_that_fit(available: f32, tile: f32) -> usize {
 
 impl App {
     /// Real systems (never "Unknown system"), largest collection first.
-    fn largest_systems(&self, limit: usize) -> Vec<(String, usize)> {
+    pub(super) fn largest_systems(&self, limit: usize) -> Vec<(String, usize)> {
         let mut systems: Vec<_> = self
             .library
             .platforms
@@ -50,7 +50,7 @@ impl App {
         systems
     }
 
-    fn open_platform_games(&mut self, platform: String) {
+    pub(super) fn open_platform_games(&mut self, platform: String) {
         self.filter.select_platform(platform);
         self.filter.readiness = super::library::ReadinessFilter::All;
         self.change_filter();

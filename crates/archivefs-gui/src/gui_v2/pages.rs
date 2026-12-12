@@ -2006,7 +2006,7 @@ impl App {
                 ui,
                 &mut self.imagery,
                 rect,
-                &game.title,
+                &game.shown_title(),
                 &game.platform,
                 &label,
                 detail_on_tile,

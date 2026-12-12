@@ -23,10 +23,12 @@ use super::{
 };
 use crate::ui::{
     components::{Cue, paint_cue},
+    page_kit,
     theme::{self, blue},
 };
 
 pub(super) mod front;
+mod lower;
 
 /// One "What would you like to do?" tile: the legacy Home card's own title
 /// and explanation, onto an existing route.
@@ -168,7 +170,10 @@ impl App {
             SetupRow {
                 name: "Game folders",
                 detail: if environment.unavailable_sources.is_empty() {
-                    format!("{folders} folders")
+                    format!(
+                        "{folders} {}",
+                        if folders == 1 { "folder" } else { "folders" }
+                    )
                 } else {
                     format!(
                         "{folders} folders · {} unavailable",
@@ -208,6 +213,18 @@ impl App {
     /// Blue Home: the approved first screen (`front`), then the everyday
     /// tasks, Setup status, Recent activity and systems below it.
     pub(super) fn home_blue(&mut self, ui: &mut egui::Ui) {
+        // The same margin on both sides, as in the design.
+        let side = if crate::ui::components::blue_compact(ui) {
+            0
+        } else {
+            12
+        };
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(side, 0))
+            .show(ui, |ui| self.home_page(ui));
+    }
+
+    fn home_page(&mut self, ui: &mut egui::Ui) {
         // Home and Problems & Repair count the same findings: one summary.
         if self.loaded && self.problem_summary.is_none() {
             self.start_problem_summary();
@@ -250,7 +267,10 @@ impl App {
         if compact {
             self.home_setup_strip(ui);
         }
-        self.home_whats_new(ui);
+        if self.loaded && !first_run {
+            self.home_systems_blue(ui);
+            ui.add_space(gap);
+        }
         self.home_tiles(ui);
         if !compact {
             if width >= front::TWO_COLUMNS {
@@ -269,8 +289,9 @@ impl App {
                 self.home_activity_card(ui);
             }
         }
+        ui.add_space(gap);
+        self.home_whats_new(ui);
         if self.loaded && !first_run {
-            self.home_systems(ui);
             self.home_history_notes(ui);
         }
     }
@@ -282,7 +303,12 @@ impl App {
             ui.add_space(10.0);
         } else {
             ui.add_space(18.0);
-            ui.label(theme::section_title("What would you like to do?"));
+            lower::heading(
+                ui,
+                super::nav_groups::NavIcon::Tools,
+                "What would you like to do?",
+                false,
+            );
             ui.add_space(6.0);
         }
         // Compact shows four, as on the compact board; every task is also on
@@ -581,8 +607,9 @@ fn two_columns(
 fn blue_card<R>(ui: &mut egui::Ui, padding: i8, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(blue::CARD_SURFACE_TOP)
-        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
+        .stroke(egui::Stroke::new(1.0_f32, blue::VIOLET.gamma_multiply(0.6)))
         .corner_radius(14)
+        .shadow(page_kit::glow(blue::VIOLET))
         .inner_margin(egui::Margin::same(padding))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -659,20 +686,30 @@ fn home_tile(
                 palette::CARD_SURFACE
             },
             egui::Stroke::new(
-                1.0_f32,
+                1.2_f32,
                 if active {
                     palette::SELECTED_OUTLINE
                 } else {
-                    palette::BORDER_SUBTLE
+                    tile.tint.gamma_multiply(0.8)
                 },
             ),
             egui::StrokeKind::Inside,
+        );
+        page_kit::paint_gradient(
+            painter,
+            rect.shrink2(egui::vec2(14.0, 2.0)),
+            &[
+                egui::Color32::TRANSPARENT,
+                tile.tint.gamma_multiply(0.3),
+                egui::Color32::TRANSPARENT,
+            ],
         );
         let tile_side = tile_icon_side(compact);
         let icon = egui::Rect::from_min_size(
             rect.min + egui::vec2(TILE_PADDING, TILE_PADDING),
             egui::vec2(tile_side, tile_side),
         );
+        painter.add(page_kit::glow(tile.tint).as_shape(icon, 10));
         painter.rect_filled(icon, 10.0, tile.tint);
         paint_tile_icon(painter, tile.section, icon.center(), tile_side / 46.0);
         let title = tile_title(painter, tile, rect.width(), compact);

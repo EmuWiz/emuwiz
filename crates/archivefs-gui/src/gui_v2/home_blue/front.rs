@@ -33,11 +33,13 @@ pub(in crate::gui_v2) const EXPLORE_TOOLS: &str = "Explore Tools";
 pub(in crate::gui_v2) const RECENTLY_PLAYED: &str = "Recently Played";
 
 /// EmuWiz's own picture: an original night scene with the owner's Mr Wizzy.
-const HERO_JPG: &[u8] = include_bytes!("../../../assets/emuwiz_home_hero.jpg");
+pub(super) const HERO: &[u8] = include_bytes!("../../../assets/emuwiz_home_hero.jpg");
+/// The owner's Mr Wizzy, waist up on a clear background.
+pub(super) const WIZZY: &[u8] = include_bytes!("../../../assets/emuwiz_home_wizzy.webp");
 
 const GAP: f32 = 14.0;
 /// The least share of the hero's width the picture covers.
-const ART_SHARE: f32 = 0.6;
+const ART_SHARE: f32 = 0.5;
 const CARD_MIN_WIDTH: f32 = 164.0;
 const CARD_MAX_WIDTH: f32 = 250.0;
 const MAX_CARDS: usize = 8;
@@ -58,64 +60,64 @@ pub(in crate::gui_v2) const ACTIONS: [(&str, &str); 4] = [
 ];
 
 #[derive(Clone)]
-enum HeroArt {
+enum Art {
     Loading(Arc<Mutex<Receiver<Option<egui::ColorImage>>>>),
     Ready(egui::TextureHandle),
     Unavailable,
 }
 
-/// The hero picture, decoded once on a worker thread. `None` until then: the
-/// hero shows its plain gradient.
-fn hero_texture(context: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new("v2_home_hero_art");
+/// A bundled picture, decoded once on a worker thread. `None` until then; its
+/// place is kept and shows the plain surface.
+pub(super) fn bundled_art(
+    context: &egui::Context,
+    name: &'static str,
+    bytes: &'static [u8],
+) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("v2_home_art", name));
     let art = context
-        .data(|data| data.get_temp::<HeroArt>(id))
+        .data(|data| data.get_temp::<Art>(id))
         .unwrap_or_else(|| {
             let (sender, receiver) = mpsc::channel();
             let repaint = context.clone();
             let started = std::thread::Builder::new()
-                .name("emuwiz-home-hero".into())
+                .name("emuwiz-home-art".into())
                 .spawn_worker_thread(move || {
-                    let _ = sender.send(decode_hero());
+                    let _ = sender.send(decode_art(bytes));
                     repaint.request_repaint();
                 });
             if started.is_ok() {
-                HeroArt::Loading(Arc::new(Mutex::new(receiver)))
+                Art::Loading(Arc::new(Mutex::new(receiver)))
             } else {
-                HeroArt::Unavailable
+                Art::Unavailable
             }
         });
     let next = match &art {
-        HeroArt::Loading(receiver) => {
+        Art::Loading(receiver) => {
             let answer = receiver
                 .lock()
                 .map_or(Err(TryRecvError::Disconnected), |receiver| {
                     receiver.try_recv()
                 });
             match answer {
-                Ok(Some(image)) => HeroArt::Ready(context.load_texture(
-                    "v2-home-hero",
-                    image,
-                    egui::TextureOptions::LINEAR,
-                )),
+                Ok(Some(image)) => {
+                    Art::Ready(context.load_texture(name, image, egui::TextureOptions::LINEAR))
+                }
                 Err(TryRecvError::Empty) => art,
-                Ok(None) | Err(TryRecvError::Disconnected) => HeroArt::Unavailable,
+                Ok(None) | Err(TryRecvError::Disconnected) => Art::Unavailable,
             }
         }
-        HeroArt::Ready(_) | HeroArt::Unavailable => art,
+        Art::Ready(_) | Art::Unavailable => art,
     };
     let texture = match &next {
-        HeroArt::Ready(texture) => Some(texture.clone()),
+        Art::Ready(texture) => Some(texture.clone()),
         _ => None,
     };
     context.data_mut(|data| data.insert_temp(id, next));
     texture
 }
 
-pub(super) fn decode_hero() -> Option<egui::ColorImage> {
-    let image = image::load_from_memory_with_format(HERO_JPG, image::ImageFormat::Jpeg)
-        .ok()?
-        .into_rgba8();
+pub(super) fn decode_art(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),
@@ -128,7 +130,8 @@ pub(super) fn hero_height(width: f32, compact: bool) -> f32 {
     if compact {
         208.0
     } else {
-        (width * 0.24).clamp(264.0, 380.0)
+        // A wide page (a small scale) keeps it low, so the games stay in view.
+        (width * 0.2).clamp(250.0, 310.0)
     }
 }
 
@@ -264,13 +267,13 @@ impl App {
         let width = ui.available_width();
         let (rect, _) =
             ui.allocate_exact_size(vec2(width, hero_height(width, compact)), Sense::hover());
-        let art = hero_texture(ui.ctx());
+        let art = bundled_art(ui.ctx(), "home-hero", HERO);
         paint_hero(ui.painter(), rect, art.as_ref());
         let margin = if compact { 18.0 } else { 30.0 };
         let title_size = if compact {
             30.0
         } else {
-            (width * 0.034).clamp(42.0, 60.0)
+            (width * 0.034).clamp(42.0, 56.0)
         };
         // The words stand in the middle of the hero's height.
         let above = if compact {
@@ -477,7 +480,13 @@ impl App {
             .map_or(&[][..], |loaded| loaded.sessions.as_slice());
         let recorded = sessions.iter().any(|session| Filter::Played.shows(session));
         let mut games = played_games(sessions, &retroarch);
-        games.retain(|game| library.game(game.id).is_some());
+        // One card per game: its other files and versions share a name.
+        let mut names = std::collections::HashSet::new();
+        games.retain(|played| {
+            library
+                .game(played.id)
+                .is_some_and(|game| names.insert((game.shown_title(), game.platform.clone())))
+        });
         if !games.is_empty() {
             return Some(CardRow {
                 title: RECENTLY_PLAYED,
@@ -594,7 +603,7 @@ impl App {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 true,
-                format!("{}, {detail}", game.title),
+                format!("{}, {detail}", game.shown_title()),
             )
         });
         if !ui.is_rect_visible(rect) {
@@ -633,7 +642,7 @@ impl App {
         );
         words.spacing_mut().item_spacing.y = 1.0;
         words.add(
-            egui::Label::new(RichText::new(&game.title).size(17.0).strong())
+            egui::Label::new(RichText::new(game.shown_title()).size(17.0).strong())
                 .truncate()
                 .selectable(false),
         );
@@ -719,16 +728,108 @@ impl App {
         let Some((words, action, pictured)) = self.home_wizzy_line() else {
             return;
         };
-        let mascot = pictured
-            .then(|| self.imagery.mascot(ui.ctx()).map(|texture| texture.id()))
-            .flatten();
         let label = action.as_ref().map(|(label, _)| *label);
-        if neon::wiz_panel(ui, mascot, &words, label)
+        if wizzy_strip(ui, pictured, &words, label)
             && let Some((_, route)) = action
         {
             self.go(route);
         }
     }
+}
+
+/// Mr Wizzy standing out above his speech strip, his name, his words and an
+/// optional action. True when the action was clicked.
+fn wizzy_strip(ui: &mut egui::Ui, pictured: bool, words: &str, action: Option<&str>) -> bool {
+    const FIGURE: f32 = 176.0;
+    const STRIP: f32 = 112.0;
+    const PAD: f32 = 16.0;
+    let art = pictured.then(|| bundled_art(ui.ctx(), "home-wizzy", WIZZY));
+    let width = ui.available_width();
+    // A narrow page keeps the words and gives up the figure.
+    let figure = match &art {
+        Some(_) if width >= 560.0 => FIGURE,
+        _ => 0.0,
+    };
+    let figure_width = figure * 543.0 / 400.0;
+    let left = if figure > 0.0 {
+        figure_width + PAD
+    } else {
+        PAD
+    };
+    let words_width = (width - left - PAD).max(120.0);
+    let galley = ui.painter().layout(
+        words.to_owned(),
+        egui::FontId::proportional(page_kit::BODY),
+        blue::PRIMARY_TEXT,
+        words_width,
+    );
+    let name = ui.painter().layout_no_wrap(
+        "Mr Wizzy".to_owned(),
+        egui::FontId::proportional(page_kit::SMALL),
+        Color32::WHITE,
+    );
+    let badge = name.size() + vec2(22.0, 8.0);
+    let button = action.map_or(0.0, |_| page_kit::TARGET + 8.0);
+    let content = badge.y + 6.0 + galley.size().y + button;
+    let strip = (content + 2.0 * 12.0).max(STRIP);
+    let above = (figure - strip).max(0.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, strip + above), Sense::hover());
+    let panel = rect.with_min_y(rect.top() + above);
+    let painter = ui.painter();
+    painter.add(page_kit::glow(blue::CYAN).as_shape(panel, 24));
+    painter.rect(
+        panel,
+        24.0,
+        blue::CARD_SURFACE_TOP,
+        Stroke::new(1.5_f32, blue::CYAN.gamma_multiply(0.8)),
+        egui::StrokeKind::Inside,
+    );
+    page_kit::paint_gradient(
+        painter,
+        panel.shrink2(vec2(24.0, 2.0)),
+        &[
+            Color32::TRANSPARENT,
+            blue::VIOLET.gamma_multiply(0.36),
+            blue::VIOLET.gamma_multiply(0.14),
+            Color32::TRANSPARENT,
+        ],
+    );
+    if figure > 0.0
+        && let Some(Some(texture)) = &art
+    {
+        painter.image(
+            texture.id(),
+            Rect::from_min_size(
+                pos2(panel.left() + 8.0, panel.bottom() - figure),
+                vec2(figure_width, figure),
+            ),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    let top = panel.top() + (strip - content) / 2.0;
+    let badge = Rect::from_min_size(pos2(panel.left() + left, top), badge);
+    painter.add(page_kit::glow(blue::VIOLET).as_shape(badge, 12));
+    painter.rect(
+        badge,
+        12.0,
+        blue::VIOLET.lerp_to_gamma(blue::DEEP_BACKGROUND, 0.25),
+        Stroke::new(1.0_f32, blue::VIOLET),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(badge.center() - name.size() / 2.0, name, Color32::WHITE);
+    let below = Rect::from_min_max(
+        pos2(badge.left(), badge.bottom() + 6.0),
+        panel.max - vec2(PAD, 0.0),
+    );
+    let mut area = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("home-wizzy")
+            .max_rect(below)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    area.add(egui::Label::new(RichText::new(words).size(page_kit::BODY)).wrap());
+    action.is_some_and(|action| neon::outline_button(&mut area, None, action).clicked())
 }
 
 fn figure_look(label: &str) -> (NavIcon, Color32) {
@@ -742,7 +843,7 @@ fn figure_look(label: &str) -> (NavIcon, Color32) {
 }
 
 /// The hover edge and keyboard focus ring of a whole-card button.
-fn lit_edge(ui: &egui::Ui, response: &egui::Response, radius: f32, accent: Color32) {
+pub(super) fn lit_edge(ui: &egui::Ui, response: &egui::Response, radius: f32, accent: Color32) {
     if response.hovered() {
         ui.painter().rect_stroke(
             response.rect,

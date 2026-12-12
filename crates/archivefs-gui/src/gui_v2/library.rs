@@ -70,6 +70,69 @@ pub(crate) fn project_platforms(
 /// Resolves a persisted platform ID or alias without rewriting the stored
 /// catalogue. Unknown assigned IDs remain visible verbatim; only an absent
 /// assignment becomes the explicit unknown bucket.
+/// A stored title as a card shows it: no file extension the scanner left on,
+/// no trailing release tags such as `(USA)`, and an Amiga WHDLoad name
+/// (`BubbleDizzy_v1.1_1644`) as words. See [`Game::shown_title`].
+fn clean_title(title: &str, platform: &str) -> String {
+    const EXTENSIONS: [&str; 5] = ["md", "gen", "bin", "hdf", "cue"];
+    let mut shown = title.trim();
+    if let Some((stem, extension)) = shown.rsplit_once('.')
+        && EXTENSIONS
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        shown = stem.trim_end();
+    }
+    let untagged = |text: &str| {
+        let open = match text.chars().last()? {
+            ')' => '(',
+            ']' => '[',
+            _ => return None,
+        };
+        let at = text.rfind(open)?;
+        Some(text[..at].trim_end().len())
+    };
+    while let Some(end) = untagged(shown).filter(|end| *end > 0) {
+        shown = &shown[..end];
+    }
+    let words = platform
+        .starts_with("Amiga")
+        .then(|| whdload_words(shown))
+        .flatten();
+    match words {
+        Some(words) => words,
+        None if shown.is_empty() => title.to_owned(),
+        None => shown.to_owned(),
+    }
+}
+
+/// `CrystalKingdomDizzy_v1.0` as "Crystal Kingdom Dizzy". `None` when the
+/// name does not have WHDLoad's `Name_v<version>` form.
+fn whdload_words(name: &str) -> Option<String> {
+    let (stem, version) = name.split_once("_v")?;
+    if stem.is_empty() || stem.contains(' ') || !version.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut words = String::with_capacity(stem.len() + 8);
+    let mut before: Option<char> = None;
+    for letter in stem.chars() {
+        if letter == '_' {
+            words.push(' ');
+        } else {
+            let starts_word = before.is_some_and(|last| {
+                letter.is_uppercase() && last.is_lowercase()
+                    || letter.is_ascii_digit() && last.is_alphabetic()
+            });
+            if starts_word && !words.ends_with("Mc") {
+                words.push(' ');
+            }
+            words.push(letter);
+        }
+        before = Some(letter);
+    }
+    Some(words)
+}
+
 pub(crate) fn canonical_platform_name(platform: Option<&str>) -> String {
     let Some(raw) = platform.filter(|raw| !raw.trim().is_empty()) else {
         return UNKNOWN_PLATFORM.to_string();
@@ -251,6 +314,12 @@ impl VerificationCounts {
 }
 
 impl Game {
+    /// The title for cards and headings. Never for a file name, a rename or a
+    /// comparison with a stored title: those use `title`.
+    pub fn shown_title(&self) -> String {
+        clean_title(&self.title, &self.platform)
+    }
+
     pub fn from_archive(archive: PersistedArchive) -> Self {
         let title =
             crate::media_sets_page::title_without_cue_suffix(&archive.display_name).to_string();
@@ -1249,6 +1318,29 @@ mod tests {
         canonical_platform_name,
     };
     use archivefs_core::PersistedArchive;
+
+    #[test]
+    fn card_titles_lose_extensions_tags_and_whdload_versions_only() {
+        for (title, platform, shown) in [
+            ("Turbo Comet.md", "MegaDrive", "Turbo Comet"),
+            (
+                "Star Harbour (USA) (Rev A).BIN",
+                "Atari 2600",
+                "Star Harbour",
+            ),
+            ("Moss Kingdom [FD] [Set 2]", "Sharp X68000", "Moss Kingdom"),
+            ("CloudRacers_v1.1_1644.hdf", "Amiga", "Cloud Racers"),
+            ("1000ccComet_v1.0", "Amiga", "1000cc Comet"),
+            ("RobotGarden2_v2.0_AGA", "Amiga", "Robot Garden 2"),
+            // Not touched: no such ending, or nothing would be left.
+            ("Dr. Comet", "SNES", "Dr. Comet"),
+            ("(Untitled)", "SNES", "(Untitled)"),
+            ("Comet_v2 demo", "SNES", "Comet_v2 demo"),
+            ("Smile :)", "SNES", "Smile :)"),
+        ] {
+            assert_eq!(clean_title(title, platform), shown);
+        }
+    }
 
     #[test]
     fn scummvm_aliases_project_to_the_canonical_selector_identity() {
