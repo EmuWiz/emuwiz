@@ -1433,6 +1433,10 @@ impl App {
     fn navigation_changed(&mut self) {
         // Choosing any location closes the All Tools browser.
         self.simple.all_tools = false;
+        // Only the tile on Game Details opens the Museum on one game.
+        if self.router.current != Route::Tool(routes::ToolPage::RosettaMuseum) {
+            self.cheats_centre.known.set_museum_game(None);
+        }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
         // Back and forward land on a game too: that game is the one being

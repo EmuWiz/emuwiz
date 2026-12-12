@@ -50,6 +50,8 @@ pub(super) struct KnownView {
     /// Entries for the picked game, recomputed only when the game changes.
     for_game: Vec<(KnownDiscovery, KnownFit, bool)>,
     for_game_key: Option<(String, String, Option<String>)>,
+    /// The game whose exhibits the Museum page shows first.
+    museum_game: Option<Box<Game>>,
     /// Where the loaded list lives; its `evidence` folder holds screenshots.
     list_folder: Option<PathBuf>,
     thumbs: Thumbs,
@@ -69,6 +71,7 @@ impl Default for KnownView {
             kind: None,
             for_game: Vec::new(),
             for_game_key: None,
+            museum_game: None,
             list_folder: None,
             thumbs: Thumbs::default(),
             explore: Explore::default(),
@@ -293,7 +296,22 @@ impl KnownView {
     /// The Museum page: its own header already names the page, so the
     /// repeated heading and blurb are left out and the list starts higher.
     pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
-        self.show_with(ui, None, false);
+        let game = self.museum_game.take();
+        let mut whole = false;
+        if let Some(game) = &game {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Exhibits for {}", game.shown_title()))
+                        .size(kit::H3)
+                        .strong(),
+                );
+                whole = kit::secondary_button(ui, "Show the whole Museum").clicked();
+            });
+        }
+        self.show_with(ui, game.as_deref(), false);
+        if !whole {
+            self.museum_game = game;
+        }
     }
 
     fn show_with(&mut self, ui: &mut egui::Ui, game: Option<&Game>, heading: bool) {
@@ -364,28 +382,61 @@ impl KnownView {
         }
     }
 
+    /// Fills `for_game` with the list's entries for `game`, once per game.
+    fn match_game(&mut self, list: &KnownDiscoveries, game: &Game) {
+        let file_sha1 = game_sha1(game);
+        let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
+        if self.for_game_key.as_ref() != Some(&key) {
+            let mut kept: Vec<(KnownDiscovery, KnownFit, bool)> = list
+                .for_game(&game.platform, &game.title, file_sha1.as_deref())
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.clone(),
+                        entry.fit(file_sha1.as_deref()),
+                        entry.is_truncated_name_match(&game.title),
+                    )
+                })
+                .collect();
+            // Confirmed first, then possible, unchecked and other versions.
+            kept.sort_by_key(|(entry, fit, _)| (*fit, entry.tier()));
+            kept.truncate(MAX_ROWS);
+            self.for_game = kept;
+            self.for_game_key = Some(key);
+        }
+    }
+
+    /// The verified exhibits for `game`, best fit first, from the same list
+    /// and matching as the Museum page. Another version's exhibits are left
+    /// out. Empty while the list is being read.
+    pub(super) fn verified_for(
+        &mut self,
+        context: &egui::Context,
+        game: &Game,
+    ) -> Vec<(&KnownDiscovery, KnownFit)> {
+        self.poll(context);
+        let Load::Ready(list) = &self.load else {
+            return Vec::new();
+        };
+        let list = list.clone();
+        self.match_game(&list, game);
+        self.for_game
+            .iter()
+            .filter(|(entry, fit, _)| {
+                entry.tier() == Some(KnownTier::Verified) && *fit != KnownFit::Other
+            })
+            .map(|(entry, fit, _)| (entry, *fit))
+            .collect()
+    }
+
+    /// Opens the Museum page on this game's exhibits, or on all (`None`).
+    pub(super) fn set_museum_game(&mut self, game: Option<&Game>) {
+        self.museum_game = game.map(|game| Box::new(game.clone()));
+    }
+
     fn show_list(&mut self, ui: &mut egui::Ui, list: &Arc<KnownDiscoveries>, game: Option<&Game>) {
         if let Some(game) = game {
-            let file_sha1 = game_sha1(game);
-            let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
-            if self.for_game_key.as_ref() != Some(&key) {
-                let mut kept: Vec<(KnownDiscovery, KnownFit, bool)> = list
-                    .for_game(&game.platform, &game.title, file_sha1.as_deref())
-                    .into_iter()
-                    .map(|entry| {
-                        (
-                            entry.clone(),
-                            entry.fit(file_sha1.as_deref()),
-                            entry.is_truncated_name_match(&game.title),
-                        )
-                    })
-                    .collect();
-                // Confirmed first, then possible, unchecked and other versions.
-                kept.sort_by_key(|(entry, fit, _)| (*fit, entry.tier()));
-                kept.truncate(MAX_ROWS);
-                self.for_game = kept;
-                self.for_game_key = Some(key);
-            }
+            self.match_game(list, game);
             kit::section_title(ui, "Known for this game");
             if self.for_game.is_empty() {
                 ui.label(

@@ -34,7 +34,7 @@ pub(in crate::gui_v2) const EXPLORE_TOOLS: &str = "Explore Tools";
 pub(in crate::gui_v2) const RECENTLY_PLAYED: &str = "Recently Played";
 
 /// EmuWiz's own picture: an original night scene with the owner's Mr Wizzy.
-pub(super) const HERO: &[u8] = include_bytes!("../../../assets/emuwiz_home_hero.jpg");
+pub(in crate::gui_v2) const HERO: &[u8] = include_bytes!("../../../assets/emuwiz_home_hero.jpg");
 /// The owner's Mr Wizzy, waist up on a clear background.
 pub(super) const WIZZY: &[u8] = include_bytes!("../../../assets/emuwiz_home_wizzy.webp");
 
@@ -215,7 +215,7 @@ pub(super) fn grouped(number: usize) -> String {
 
 /// "just now", "2h ago", "Yesterday", "5 days ago"; nothing for a time that
 /// is not in the past.
-pub(super) fn played_ago(then: i64, now: i64) -> Option<String> {
+pub(in crate::gui_v2) fn played_ago(then: i64, now: i64) -> Option<String> {
     let seconds = now.checked_sub(then).filter(|seconds| *seconds >= 0)?;
     let (minutes, hours, days) = (seconds / 60, seconds / 3600, seconds / 86_400);
     Some(match (minutes, hours, days) {
@@ -230,7 +230,7 @@ pub(super) fn played_ago(then: i64, now: i64) -> Option<String> {
 
 /// A game on the Recently Played row, and when (if EmuWiz recorded it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PlayedGame {
+pub(in crate::gui_v2) struct PlayedGame {
     pub id: i64,
     pub at: Option<i64>,
 }
@@ -238,7 +238,10 @@ pub(super) struct PlayedGame {
 /// Games from EmuWiz's own sessions (which have times), then RetroArch's
 /// history (which has none), each game once. Launches that never started and
 /// games whose name play history may not show are left out.
-pub(super) fn played_games(sessions: &[ShownSession], retroarch: &[i64]) -> Vec<PlayedGame> {
+pub(in crate::gui_v2) fn played_games(
+    sessions: &[ShownSession],
+    retroarch: &[i64],
+) -> Vec<PlayedGame> {
     let mut games: Vec<PlayedGame> = Vec::new();
     let recorded = sessions
         .iter()

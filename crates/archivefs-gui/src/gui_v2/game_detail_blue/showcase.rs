@@ -267,6 +267,28 @@ impl App {
         } else {
             0
         };
+        let on_this_computer = self.artwork.index.as_ref().is_some_and(|index| {
+            (0..count.min(3)).all(|ordinal| {
+                matches!(
+                    index.source(id, Kind::Screenshot(ordinal)),
+                    Some(Source::Local(_))
+                )
+            })
+        });
+        if self.simple.simple_navigation() && !self.screenshots && count > 1 && on_this_computer {
+            if let Some(ordinal) = self.detail_screenshot_strip(ui, game, count) {
+                ui.data_mut(|data| data.insert_temp(selection_id(id), ordinal));
+                self.screenshots = true;
+            }
+            ui.add_space(6.0);
+            if ui
+                .button(format!("Show all screenshots ({count})"))
+                .clicked()
+            {
+                self.screenshots = true;
+            }
+            return;
+        }
         let size = preview_size(ui.available_width());
         self.picture(ui, game, Kind::Screenshot(selected), size);
         ui.add_space(6.0);
