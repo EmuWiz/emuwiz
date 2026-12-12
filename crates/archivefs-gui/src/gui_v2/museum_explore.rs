@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{Receiver, channel};
 
-use archivefs_core::patch_manager::KnownDiscovery;
+use archivefs_core::patch_manager::{KnownDiscovery, session_state_name};
 use archivefs_core::research_launch::{Refusal, ResearchCheat, ResearchRequest, Runner, prepare};
 use eframe::egui;
 use sha2::{Digest as _, Sha256};
@@ -92,14 +92,22 @@ impl Explore {
     }
 
     /// Starts exploring `entry` with the person's own game file.
-    pub(super) fn start(&mut self, ctx: &egui::Context, entry: &KnownDiscovery, rom: PathBuf) {
+    /// `list_folder` is where the loaded list lives: a saved starting point
+    /// is looked for beside it.
+    pub(super) fn start(
+        &mut self,
+        ctx: &egui::Context,
+        entry: &KnownDiscovery,
+        rom: PathBuf,
+        list_folder: Option<PathBuf>,
+    ) {
         if self.busy() {
             return;
         }
         let (sender, updates) = channel();
         let (entry_copy, repaint) = (entry.clone(), ctx.clone());
         std::thread::spawn(move || {
-            run(&entry_copy, &rom, |update| {
+            run(&entry_copy, &rom, list_folder.as_deref(), |update| {
                 let _ = sender.send(update);
                 repaint.request_repaint();
             });
@@ -241,7 +249,12 @@ fn passthrough_env() -> Vec<(OsString, OsString)> {
 
 const ARCHIVE_SUFFIXES: [&str; 6] = ["zip", "7z", "rar", "tar", "gz", "chd"];
 
-pub(super) fn run(entry: &KnownDiscovery, rom: &Path, say: impl Fn(Update)) {
+pub(super) fn run(
+    entry: &KnownDiscovery,
+    rom: &Path,
+    list_folder: Option<&Path>,
+    say: impl Fn(Update),
+) {
     let fail = |text: String| say(Update::Failed(text));
     let Some(launch) = entry.launch.as_ref() else {
         return fail(
@@ -292,15 +305,15 @@ pub(super) fn run(entry: &KnownDiscovery, rom: &Path, say: impl Fn(Update)) {
             description: &entry.title,
             code: &n.code,
         });
-    let state = super::known_discoveries_view::list_path()
-        .and_then(|list| list.parent().map(|folder| folder.join("evidence")))
+    let state = list_folder
         .filter(|_| {
             entry
                 .id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         })
-        .map(|evidence| evidence.join(&entry.id).join("session.state"));
+        .zip(session_state_name(&launch.state_sha256))
+        .map(|(folder, name)| folder.join("evidence").join(&entry.id).join(name));
     let request = ResearchRequest {
         state: state.as_deref(),
         launch,
@@ -480,7 +493,7 @@ mod tests {
         )
         .unwrap();
         let (sender, receiver) = channel();
-        run(&entry, Path::new("/games/pm.zip"), |u| {
+        run(&entry, Path::new("/games/pm.zip"), None, |u| {
             let _ = sender.send(u);
         });
         match receiver.try_recv() {
@@ -520,7 +533,7 @@ mod tests {
         let (sender, receiver) = channel();
         let rom = PathBuf::from(rom);
         let worker = std::thread::spawn(move || {
-            run(&entry, &rom, |u| {
+            run(&entry, &rom, None, |u| {
                 let _ = sender.send(u);
             })
         });

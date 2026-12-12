@@ -779,7 +779,7 @@ pub use known_discoveries::{
     KnownProvenance, LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading,
     MAX_SESSION_STATE_BYTES, MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME,
     RefreshReport as KnownRefreshReport, Tier as KnownTier, load_known_discoveries,
-    parse_known_discoveries, refresh_known_discoveries, undo_refresh,
+    parse_known_discoveries, refresh_known_discoveries, session_state_name, undo_refresh,
 };
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,
