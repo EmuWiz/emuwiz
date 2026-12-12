@@ -92,7 +92,14 @@ pub(crate) fn disc_zip_roots(
                 "xemu",
             ),
         )
-        .map(DiscZipRoots::Xbox);
+        .map(|roots| {
+            let remembered = readiness
+                .remembered_emulator_profiles
+                .iter()
+                .find(|profile| profile.adapter == "xemu")
+                .map(|profile| profile.profile_id.clone());
+            DiscZipRoots::Xbox(roots, remembered)
+        });
     }
     None
 }

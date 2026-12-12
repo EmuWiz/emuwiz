@@ -21,7 +21,8 @@ pub(crate) struct DiscProgress {
 
 #[derive(Clone, Debug)]
 pub(crate) enum DiscZipRoots {
-    Xbox(XemuProfileDiscoveryRoots),
+    /// With the xemu setup the person chose to keep using, if any.
+    Xbox(XemuProfileDiscoveryRoots, Option<String>),
     Xbox360(XeniaProfileDiscoveryRoots),
 }
 
@@ -43,18 +44,20 @@ impl DiscZipRequest {
 
     pub(super) fn adapter(&self) -> &'static str {
         match self.roots {
-            DiscZipRoots::Xbox(_) => "xemu",
+            DiscZipRoots::Xbox(..) => "xemu",
             DiscZipRoots::Xbox360(_) => "xenia",
         }
     }
 
     pub(super) fn execute(self) -> Result<StandaloneProcess, String> {
         let platform = match self.roots {
-            DiscZipRoots::Xbox(_) => "Xbox",
+            DiscZipRoots::Xbox(..) => "Xbox",
             DiscZipRoots::Xbox360(_) => "Xbox360",
         };
         match &self.roots {
-            DiscZipRoots::Xbox(roots) => archivefs_core::launch::xemu_for_disc(roots).map(drop),
+            DiscZipRoots::Xbox(roots, remembered) => {
+                archivefs_core::launch::xemu_for_disc(roots, remembered.as_deref()).map(drop)
+            }
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
         }?;
         let folder = disc_zip_stage::disc_play_folder()?;
@@ -71,9 +74,13 @@ impl DiscZipRequest {
                 progress.done.store(done, Ordering::Relaxed);
             },
         )?;
+        // Cancel pressed as the disc became ready: start nothing.
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         match self.roots {
-            DiscZipRoots::Xbox(roots) => {
-                archivefs_core::launch::launch_xemu_from_zip(staged, &roots)
+            DiscZipRoots::Xbox(roots, remembered) => {
+                archivefs_core::launch::launch_xemu_from_zip(staged, &roots, remembered.as_deref())
                     .map(StandaloneProcess::Xemu)
             }
             DiscZipRoots::Xbox360(roots) => {
