@@ -8,7 +8,7 @@ use super::routes::{Route, ToolPage};
 
 mod arcade_shelf;
 mod openrct2;
-mod rpcs3_installed;
+pub(in crate::gui_v2) mod rpcs3_installed;
 mod vita3k_titles;
 
 #[derive(Default)]

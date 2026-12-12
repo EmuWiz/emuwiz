@@ -151,6 +151,20 @@ pub fn discover_appimages(def: &KnownEmulator, roots: &KnownInstallRoots) -> Vec
             }
         }
     }
+    // The other places people keep a downloaded AppImage: a folder directly
+    // under the home folder named for the emulator (`~/RPCS3-AppImage`), and
+    // the plain `~/AppImages` and `~/Downloads` folders. Only files directly
+    // inside are looked at, so nothing is searched recursively.
+    directories.push(roots.home.join("AppImages"));
+    directories.push(roots.home.join("Downloads"));
+    for entry in list(&roots.home) {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && def.appimage_stems.iter().any(|s| name.starts_with(s))
+        {
+            directories.push(entry.path());
+        }
+    }
     let mut found: Vec<FoundAppImage> = Vec::new();
     for directory in directories {
         for entry in list(&directory) {

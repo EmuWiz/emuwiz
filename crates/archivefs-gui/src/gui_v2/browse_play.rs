@@ -2427,6 +2427,23 @@ impl App {
                         )
                         .wrap(),
                     );
+                    if line.contains(super::tool_pages::rpcs3_installed::PS3_FIRMWARE_URL) {
+                        ui.hyperlink_to(
+                            "Official PlayStation 3 system software",
+                            super::tool_pages::rpcs3_installed::PS3_FIRMWARE_URL,
+                        );
+                    }
+                }
+                if play.rpcs3_missing
+                    && ui
+                        .add_sized(
+                            [width, 34.0],
+                            egui::Button::new(super::tool_pages::rpcs3_installed::SET_UP_RPCS3),
+                        )
+                        .on_hover_text(super::tool_pages::rpcs3_installed::RPCS3_MISSING_GUIDANCE)
+                        .clicked()
+                {
+                    this.go(Route::Section(Section::Emulators));
                 }
             }
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
