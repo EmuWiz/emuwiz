@@ -256,11 +256,32 @@ pub struct KnownLaunch {
     /// Fixed controller bindings (single-key objects), checked at launch.
     #[serde(default)]
     pub input_bindings: Vec<std::collections::BTreeMap<String, String>>,
-    #[serde(default)]
+    /// A list, or one text with a step on each line.
+    #[serde(default, deserialize_with = "steps_or_text")]
     pub steps: Vec<String>,
     /// Ids of other entries (cheats) the exploration needs.
     #[serde(default)]
     pub needs: Vec<String>,
+}
+
+/// A recipe written with one text in place of a list of steps is still read:
+/// otherwise the whole entry would disappear from the list.
+fn steps_or_text<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Steps {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(match Steps::deserialize(from)? {
+        Steps::List(steps) => steps,
+        Steps::Text(text) => text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect(),
+    })
 }
 
 /// Why a launch block was refused.
@@ -1591,6 +1612,24 @@ mod tests {
         let nes = "Nintendo - Nintendo Entertainment System";
         assert_eq!(find(&list, nes, "Dr. Mario (USA).nes", None).len(), 1);
         assert_eq!(find(&list, nes, "Dr. Mario (USA)", None).len(), 1);
+    }
+
+    #[test]
+    fn a_recipe_with_its_steps_as_one_text_is_kept() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let read = |steps: serde_json::Value| {
+            let text = serde_json::json!({"version": 2, "entries": [{
+                "id": "s", "system": "Sony - PlayStation", "game": "Zed", "title": "Warp",
+                "tier": "verified", "launch": {
+                    "core": "pcsx_rearmed_libretro", "rom_sha1": sha, "steps": steps},
+            }]});
+            let list = parse_known_discoveries(text.to_string().as_bytes()).unwrap();
+            assert_eq!(list.skipped, 0);
+            list.search("", 9)[0].launch.as_ref().unwrap().steps.clone()
+        };
+        let both = vec!["Pause.".to_string(), "Open CHEAT MENU.".to_string()];
+        assert_eq!(read(serde_json::json!(both)), both);
+        assert_eq!(read("Pause.\n\n Open CHEAT MENU.\n".into()), both);
     }
 
     #[test]
