@@ -96,6 +96,12 @@ pub(super) enum Outcome {
         removed: usize,
         kept: usize,
     },
+    /// A bulk rename of which some files are back under their old names and
+    /// some are still renamed.
+    PartlyPutBack {
+        back: usize,
+        still: usize,
+    },
     /// Interrupted, or an undo that did not finish; recovery state is recorded.
     NeedsAttention,
 }
@@ -111,6 +117,12 @@ impl Outcome {
             Self::Undone => "Undone".into(),
             Self::PartlyUndone { removed, kept } => {
                 format!("Partly undone ({removed} removed, {kept} kept)")
+            }
+            Self::PartlyPutBack { back, still } => {
+                format!(
+                    "Partly undone ({still} of {} still to put back)",
+                    back + still
+                )
             }
             Self::NeedsAttention => "Needs attention".into(),
         }
@@ -250,6 +262,20 @@ fn partly_undone(transaction: &RenameTransaction) -> Option<Outcome> {
 fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
     match transaction.state {
         TransactionState::Applied => partly_undone(transaction).unwrap_or(Outcome::Completed),
+        // A rename whose Undo left files behind says how many, and is retried.
+        TransactionState::RollbackFailed if source == Source::CanonicalOrganisation => {
+            let count = |wanted: &[EntryState]| {
+                transaction
+                    .entries
+                    .iter()
+                    .filter(|entry| wanted.contains(&entry.state))
+                    .count()
+            };
+            Outcome::PartlyPutBack {
+                back: count(&[EntryState::RolledBack]),
+                still: count(&[EntryState::Applied, EntryState::RollbackFailed]),
+            }
+        }
         TransactionState::Finalised => Outcome::Completed,
         TransactionState::RolledBack
             if source == Source::DuplicateQuarantine && !transaction.is_fully_rolled_back() =>
@@ -335,6 +361,20 @@ fn undo_status_of(transaction: &RenameTransaction, source: Source) -> UndoStatus
                     .entries
                     .iter()
                     .any(super::duplicate_undo::needs_restore) =>
+        {
+            UndoStatus::Available
+        }
+        // A rename whose Undo left files behind can be tried again: the Undo
+        // checks each one afresh and never overwrites.
+        TransactionState::RollbackFailed
+            if source == Source::CanonicalOrganisation
+                && archivefs_core::dat::rom_organisation::is_organisation_transaction(
+                    transaction,
+                )
+                && transaction
+                    .entries
+                    .iter()
+                    .all(|entry| entry.operation == TransactionOperation::RenameMove) =>
         {
             UndoStatus::Available
         }
@@ -947,8 +987,12 @@ pub(super) fn build_entries(
             None,
         ));
     }
+    let bulk = BulkRenames::of(sources.organisation);
     for transaction in sources.organisation {
         use archivefs_core::lossless_recompress as rvz;
+        if bulk.holds(transaction) {
+            continue;
+        }
         // The journal that moved an original aside is part of its conversion,
         // not a second entry: it is folded into the conversion when that is
         // loaded too (and shown, never separately undoable, when it is not).
@@ -973,6 +1017,7 @@ pub(super) fn build_entries(
         }
         entries.push(entry);
     }
+    entries.extend(bulk.entries(sources.organisation));
     for transaction in sources.mame {
         entries.push(HistoryEntry::from_transaction(
             transaction,
@@ -991,6 +1036,134 @@ pub(super) fn build_entries(
         attach_games(&mut entries, library);
     }
     entries
+}
+
+/// The journals of bulk renames that were applied in several steps: each
+/// bulk rename is ONE History row with one Undo, after a restart too. A step
+/// that did not finish normally keeps its own row, so its recovery is not
+/// hidden. Journals that record no group are never grouped by guesswork.
+struct BulkRenames<'a> {
+    groups: BTreeMap<String, Vec<(usize, &'a RenameTransaction)>>,
+}
+
+impl<'a> BulkRenames<'a> {
+    fn of(transactions: &'a [RenameTransaction]) -> Self {
+        use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
+        let mut groups: BTreeMap<String, Vec<(usize, &RenameTransaction)>> = BTreeMap::new();
+        for transaction in transactions {
+            let grouped = match transaction.state {
+                TransactionState::Applied | TransactionState::RollbackFailed => true,
+                TransactionState::RolledBack => transaction.is_fully_rolled_back(),
+                _ => false,
+            };
+            if grouped
+                && source_of(transaction) == Source::CanonicalOrganisation
+                && let Some(group) = rename_group_of(transaction)
+            {
+                groups
+                    .entry(group.id)
+                    .or_default()
+                    .push((group.step, transaction));
+            }
+        }
+        for steps in groups.values_mut() {
+            steps.sort_by_key(|(step, _)| *step);
+        }
+        Self { groups }
+    }
+
+    fn holds(&self, transaction: &RenameTransaction) -> bool {
+        self.groups
+            .values()
+            .flatten()
+            .any(|(_, step)| step.transaction_id == transaction.transaction_id)
+    }
+
+    fn entries(&self, all: &[RenameTransaction]) -> Vec<HistoryEntry> {
+        use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
+        let mut entries = Vec::new();
+        for (id, steps) in &self.groups {
+            // The step Undo is opened on: the newest one still renamed, else
+            // the newest whose Undo did not finish, else the newest.
+            let newest = |wanted: TransactionState| {
+                steps.iter().rev().find(|(_, step)| step.state == wanted)
+            };
+            let representative = newest(TransactionState::Applied)
+                .or_else(|| newest(TransactionState::RollbackFailed))
+                .or_else(|| steps.last());
+            let Some((_, representative)) = representative else {
+                continue;
+            };
+            let Some(group) = rename_group_of(representative) else {
+                continue;
+            };
+            // Every step's files, so counts, games, the Undo preview and its
+            // confirmation are those of the whole bulk rename.
+            let mut whole = (*representative).clone();
+            whole.entries = steps
+                .iter()
+                .flat_map(|(_, step)| step.entries.iter().cloned())
+                .collect();
+            let states = |wanted| steps.iter().any(|(_, step)| step.state == wanted);
+            whole.state = if states(TransactionState::RollbackFailed) {
+                TransactionState::RollbackFailed
+            } else if states(TransactionState::Applied) {
+                TransactionState::Applied
+            } else {
+                TransactionState::RolledBack
+            };
+            let mut entry =
+                HistoryEntry::from_transaction(&whole, Source::CanonicalOrganisation, None);
+            let back = whole
+                .entries
+                .iter()
+                .filter(|item| item.state == EntryState::RolledBack)
+                .count();
+            // A file whose Undo failed is still under its new name.
+            let still = whole
+                .entries
+                .iter()
+                .filter(|item| {
+                    matches!(item.state, EntryState::Applied | EntryState::RollbackFailed)
+                })
+                .count();
+            if back > 0 && still > 0 {
+                entry.outcome = Outcome::PartlyPutBack { back, still };
+            }
+            entry.summary.push_str(" in one bulk rename");
+            let journals = all
+                .iter()
+                .filter(|other| rename_group_of(other).is_some_and(|g| g.id == *id))
+                .count();
+            if journals < group.of {
+                entry.summary.push_str(&format!(
+                    "; it stopped after {journals} of {} steps",
+                    group.of
+                ));
+            }
+            if journals > steps.len() {
+                entry.summary.push_str(&format!(
+                    "; {} listed separately because {} not finish normally",
+                    plural(journals - steps.len(), "step is", "steps are"),
+                    if journals - steps.len() == 1 {
+                        "it did"
+                    } else {
+                        "they did"
+                    },
+                ));
+            }
+            entry.advanced.push((
+                "Bulk rename journals".into(),
+                steps
+                    .iter()
+                    .map(|(_, step)| step.transaction_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+            entries.push(entry);
+        }
+        entries
+    }
 }
 
 fn attach_games(entries: &mut [HistoryEntry], library: &Library) {
@@ -1158,7 +1331,10 @@ pub(super) fn filter_entries<'a>(
             StatusFilter::Completed => entry.outcome == Outcome::Completed,
             StatusFilter::Failed => matches!(
                 entry.outcome,
-                Outcome::Failed | Outcome::StoppedPartway { .. } | Outcome::NeedsAttention
+                Outcome::Failed
+                    | Outcome::StoppedPartway { .. }
+                    | Outcome::PartlyPutBack { .. }
+                    | Outcome::NeedsAttention
             ),
         })
         .filter(|entry| state.family.is_none_or(|family| entry.family == family))
@@ -1350,11 +1526,15 @@ fn check_entry(entry: &TransactionEntry, blockers: &mut Vec<Blocker>) {
     }
 }
 
+/// Said by the preview and the confirmation of a bulk rename's Undo.
+const STAY_RENAMED: &str = "cannot be put back now and will stay renamed";
+
 /// A read-only, bounded look at whether undo still looks safe. It compares
 /// recorded sizes, times and identities with what is on disk right now and
 /// changes nothing. The backend repeats the full verification when undo runs,
 /// and its refusal reason is shown if it declines.
 pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
+    use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
     let transaction = &entry.transaction;
     let mut blockers = Vec::new();
     let known_owned = transaction
@@ -1402,11 +1582,44 @@ pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
             .iter()
             .filter(|item| super::duplicate_undo::needs_restore(item))
             .count()
+    } else if rename_group_of(transaction).is_some()
+        || transaction.state == TransactionState::RollbackFailed
+    {
+        // A file whose Undo did not finish is still renamed and tried again.
+        transaction
+            .entries
+            .iter()
+            .filter(|item| matches!(item.state, EntryState::Applied | EntryState::RollbackFailed))
+            .count()
     } else {
         applied_count(transaction)
     };
     let not_checked = applied.saturating_sub(checked);
     let mut warnings = Vec::new();
+    // Renames are separate files: one that cannot go back does not stop Undo
+    // for the rest, in a bulk rename or in a single one.
+    let separate = rename_group_of(transaction).is_some()
+        || (entry.source == Source::CanonicalOrganisation
+            && archivefs_core::dat::rom_organisation::is_organisation_transaction(transaction)
+            && transaction
+                .entries
+                .iter()
+                .all(|item| item.operation == TransactionOperation::RenameMove));
+    let owned = blockers
+        .iter()
+        .any(|blocker| matches!(blocker, Blocker::WorkflowOwned(_)));
+    // A retry is always offered: it re-checks each file, changes nothing it
+    // cannot, and says why.
+    let retry = transaction.state == TransactionState::RollbackFailed;
+    if separate && !owned && !blockers.is_empty() && (retry || blockers.len() < checked) {
+        // Only the first items are looked at, so there may be more.
+        warnings.push(format!(
+            "{}{} {STAY_RENAMED}; the others are put back.",
+            if not_checked > 0 { "At least " } else { "" },
+            plural(blockers.len(), "file", "files"),
+        ));
+        warnings.extend(blockers.drain(..).take(5).map(|blocker| blocker.describe()));
+    }
     if not_checked > 0 {
         warnings.push(format!(
             "{} not checked here; they are fully re-verified when you undo.",
@@ -2023,7 +2236,12 @@ impl super::App {
                             transaction,
                         )
                 })
-                .cloned()
+                .map(|step| {
+                    view.entries
+                        .iter()
+                        .find(|entry| entry.transaction_id == step.transaction_id)
+                        .map_or_else(|| step.clone(), |entry| entry.transaction.clone())
+                })
         {
             let busy = self.canonical_organisation_job.is_some();
             let mut confirmed = false;
@@ -2042,6 +2260,15 @@ impl super::App {
                         crate::rom_organisation_page::undo_confirmation_lines(&transaction, 8)
                     {
                         ui.label(line);
+                    }
+                    for warning in view
+                        .previews
+                        .get(&id)
+                        .into_iter()
+                        .flat_map(|preview| &preview.warnings)
+                        .filter(|warning| warning.contains(STAY_RENAMED))
+                    {
+                        ui.strong(warning);
                     }
                     ui.label(ORGANISATION_UNDO_RECHECK);
                     if busy {

@@ -1,5 +1,6 @@
 //! The game the person opened follows them into the tools that work on a
 //! game's saves, cheats and options, so it is never picked twice.
+use super::verify_games_entry::click_text;
 use super::*;
 use crate::gui_v2::routes::ToolPage;
 
@@ -73,4 +74,33 @@ fn a_new_game_replaces_the_saves_search_it_filled_but_not_the_persons_own() {
     state.type_search("my own words");
     state.start_on_game(3, "Third");
     assert_eq!(state.search_text(), "my own words");
+}
+
+#[test]
+fn the_all_saves_page_offers_to_narrow_to_the_game_being_worked_on() {
+    let context = egui::Context::default();
+    let mut app = app_with_games(&context);
+    app.go(Route::BrowsePlayGame(3));
+    // The list of every save; `SavesStates` is the overview of shortcuts.
+    app.go(Route::Section(Section::Saves));
+    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(strings.iter().any(|s| s == "Working on:"), "{strings:?}");
+    assert!(strings.iter().any(|s| s == "Show only this game's saves"));
+    // Pressing it lands on that game's saves page, not a handoff, and the
+    // per-game page is already about that game: no second strip.
+    click_text(
+        &context,
+        &mut app,
+        [1400.0, 900.0],
+        "Show only this game's saves",
+    );
+    assert_eq!(
+        app.router.current,
+        Route::Task {
+            section: Section::Saves,
+            game: 3,
+        }
+    );
+    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(!strings.iter().any(|s| s == "Show only this game's saves"));
 }
