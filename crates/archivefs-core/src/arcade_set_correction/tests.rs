@@ -357,7 +357,12 @@ fn a_missing_shared_bios_is_named_and_found_in_an_extra_folder_under_any_archive
     );
     let judged = bench.judge("gam", &bench.path("arcade/gam"), &extras);
     assert_eq!(judged.condition, ArcadeSetCondition::Corrected);
-    let link = judged.rompaths[0].join("gam.zip");
+    // The set's own good file comes before the other archive.
+    let [files, archive] = judged.rompaths.as_slice() else {
+        panic!("{:?}", judged.rompaths)
+    };
+    assert!(files.join("gam/g.bin").is_symlink());
+    let link = archive.join("gam.zip");
     assert_eq!(std::fs::read_link(link).unwrap(), zip);
 }
 
