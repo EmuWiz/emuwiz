@@ -20,6 +20,7 @@ use crate::ui::components::{
 };
 use archivefs_core::collection_intelligence::{LinkFinding, LinkGrade, ReconciliationReport};
 use archivefs_core::job_progress::JobProgress;
+use archivefs_core::repair::link_check::{BrokenLinkKind, kind_of};
 use archivefs_core::repair::link_repair::{
     LinkChange, LinkRepairOutcome, LinkRepairReceipt, latest_link_repair, plan_link_changes_in,
     repair_links, undo_link_repair,
@@ -72,6 +73,10 @@ pub(super) struct Preview {
     pub proposed: Vec<Proposed>,
     /// Broken links left alone, with why.
     pub left_alone: Vec<(PathBuf, String)>,
+    /// Of those left alone: the real file is already in the link's folder.
+    pub not_needed: usize,
+    /// Of those left alone: the storage they lead to is not there now.
+    pub unavailable: usize,
     pub library_folders: Vec<PathBuf>,
 }
 
@@ -90,16 +95,38 @@ impl Preview {
                     new_target: found.clone(),
                     found: link.found_device.zip(link.found_inode),
                 }),
-                _ => preview
-                    .left_alone
-                    .push((link.link.clone(), why_left_alone(link))),
+                _ => {
+                    let kind = kind_of(link);
+                    match kind {
+                        Some(BrokenLinkKind::AlreadyHere(_)) => preview.not_needed += 1,
+                        Some(BrokenLinkKind::Unavailable(_)) => preview.unavailable += 1,
+                        _ => {}
+                    }
+                    preview
+                        .left_alone
+                        .push((link.link.clone(), why_left_alone(link, kind)));
+                }
             }
         }
         preview
     }
 }
 
-fn why_left_alone(link: &LinkFinding) -> String {
+fn why_left_alone(link: &LinkFinding, kind: Option<BrokenLinkKind>) -> String {
+    if let Some(BrokenLinkKind::AlreadyHere(found)) = &kind {
+        return format!(
+            "not needed: a real file with this name is already in the same folder ({})",
+            found.display()
+        );
+    }
+    if link.grade == LinkGrade::Unresolved
+        && let Some(BrokenLinkKind::Unavailable(location)) = &kind
+    {
+        return format!(
+            "not available: {} is not connected, or is empty; connect it and check again",
+            location.display()
+        );
+    }
     match (link.grade, &link.found) {
         (LinkGrade::PlausibleCandidate, Some(found)) => format!(
             "only a possible match was found ({}); it is not chosen without certainty",
@@ -127,6 +154,9 @@ pub(super) struct Results {
     pub stopped: bool,
     /// The receipt, when anything was changed (for Undo).
     pub receipt: Option<PathBuf>,
+    /// The library folders holding the repaired links: their games appear
+    /// in the library after a scan of these.
+    pub scan_folders: Vec<PathBuf>,
 }
 
 enum Message {
@@ -161,6 +191,10 @@ pub(super) struct State {
     show_left_alone: bool,
     /// The records being looked at off the UI thread.
     looking: Option<std::sync::mpsc::Receiver<Look>>,
+    /// A library scan is running, so another cannot be started.
+    pub(super) scan_running: bool,
+    /// The person asked for these folders to be scanned.
+    scan_asked: Option<Vec<PathBuf>>,
 }
 
 /// What a look at the repair records found: the newest repair that can be
@@ -220,6 +254,11 @@ impl State {
         self.worker
             .as_ref()
             .and_then(|worker| worker.job.cancel.clone())
+    }
+
+    /// The folders to scan, once, when the person asked for it.
+    pub(super) fn take_scan_request(&mut self) -> Option<Vec<PathBuf>> {
+        self.scan_asked.take()
     }
 
     fn preview(&mut self, report: &ReconciliationReport) -> Arc<Preview> {
@@ -506,6 +545,11 @@ fn run_repair(
             .into_iter()
             .map(|(link, why)| (link, format!("not repaired: {why}"))),
     );
+    results.scan_folders = roots
+        .iter()
+        .filter(|root| repaired.iter().any(|link| link.starts_with(root)))
+        .cloned()
+        .collect();
     results.repaired = repaired;
     results.failed = failed;
     results.stopped = stopped;
@@ -586,6 +630,26 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
             "Left alone",
             &plural(preview.left_alone.len(), "link", "links"),
         );
+        if preview.not_needed > 0 {
+            detail_row(
+                ui,
+                "Of these, not needed",
+                &format!(
+                    "{} (the real file is already in the same folder)",
+                    plural(preview.not_needed, "link", "links")
+                ),
+            );
+        }
+        if preview.unavailable > 0 {
+            detail_row(
+                ui,
+                "Of these, not available now",
+                &format!(
+                    "{} (the storage is not connected, or is empty)",
+                    plural(preview.unavailable, "link", "links")
+                ),
+            );
+        }
         ui.label("A link is repaired only when the check found its file at the same place inside the folder it was moved to, and that file is older than the link.");
         ui.label(WHAT_CHANGES);
         ui.label(LEFT_ALONE);
@@ -706,6 +770,26 @@ fn show_results(ui: &mut egui::Ui, state: &mut State, results: &Results) {
         });
         ui.label("Run the check again to see your links as they are now.");
     });
+    if !results.scan_folders.is_empty() {
+        card(ui, |ui| {
+            ui.strong("Show the repaired games in your library");
+            ui.label("The repaired games appear in your library after a scan. It is the ordinary library scan and changes no game file:");
+            for folder in &results.scan_folders {
+                ui.monospace(folder.to_string_lossy());
+            }
+            let label = if results.scan_folders.len() == 1 {
+                "Scan this folder now"
+            } else {
+                "Scan these folders now"
+            };
+            if action_button(ui, label, ActionStyle::Primary, !state.scan_running).clicked() {
+                state.scan_asked = Some(results.scan_folders.clone());
+            }
+            if state.scan_running {
+                ui.label("A library scan is already running; its progress is in Activity.");
+            }
+        });
+    }
     if !results.failed.is_empty() {
         ui.label("Failed:");
         reasons(ui, "link_repair_failed", &results.failed);
@@ -806,6 +890,7 @@ mod tests {
             proposed,
             left_alone: vec![(games.join("Lost.st"), "its file was not found".into())],
             library_folders: vec![library.clone()],
+            ..Preview::default()
         };
         Scene {
             _dir: dir,
@@ -854,6 +939,7 @@ mod tests {
         assert_eq!(results.repaired.len(), 3);
         assert!(results.failed.is_empty());
         assert!(!results.stopped);
+        assert_eq!(results.scan_folders, std::slice::from_ref(&s.library));
         assert_eq!(
             results.skipped, s.preview.left_alone,
             "left alone, with why"
@@ -1119,5 +1205,66 @@ mod tests {
             std::fs::read_link(s.games.join("Game 1.st")).unwrap(),
             found
         );
+    }
+
+    #[test]
+    fn after_a_repair_the_scan_of_its_library_folder_is_offered_and_asked_for_once() {
+        let s = scene(2);
+        let ctx = egui::Context::default();
+        let mut state = State::with_records(s.records.clone());
+        state.start_repair(&ctx, &s.preview);
+        finish(&mut state);
+        let results = state.results().unwrap().clone();
+        let mut draw = |state: &mut State, events: Vec<egui::Event>| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 1200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| show_results(ui, state, &results));
+                },
+            );
+            (
+                crate::gui_v2::tests::text(&output),
+                crate::gui_v2::tests::text_pos(&output, "Scan this folder now"),
+            )
+        };
+        draw(&mut state, Vec::new());
+        let (strings, button) = draw(&mut state, Vec::new());
+        let shown = strings.join("\n");
+        assert!(
+            shown.contains("The repaired games appear in your library after a scan."),
+            "{shown}"
+        );
+        assert!(shown.contains(&*s.library.to_string_lossy()), "{shown}");
+        let button = button.expect("the scan is offered");
+        let mut click = |state: &mut State| {
+            for pressed in [true, false] {
+                draw(
+                    state,
+                    vec![
+                        egui::Event::PointerMoved(button),
+                        egui::Event::PointerButton {
+                            pos: button,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        state.scan_running = true;
+        click(&mut state);
+        assert_eq!(state.take_scan_request(), None, "one scan at a time");
+        state.scan_running = false;
+        click(&mut state);
+        assert_eq!(state.take_scan_request(), Some(vec![s.library.clone()]));
+        assert_eq!(state.take_scan_request(), None, "asked for once");
     }
 }

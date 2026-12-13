@@ -1135,7 +1135,11 @@ impl App {
             if ui.button("Back to Problems").clicked() {
                 self.go(Route::Section(Section::Problems));
             }
+            self.reconcile.evidence.repair.scan_running = self.library_scan_running();
             super::collection_reconcile::show(ui, &mut self.reconcile.evidence);
+            if let Some(folders) = self.reconcile.evidence.repair.take_scan_request() {
+                self.rescan_folders(folders);
+            }
             return;
         }
         let view = self.reconcile.view.clone();
