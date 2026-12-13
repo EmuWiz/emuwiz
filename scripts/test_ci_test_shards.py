@@ -201,7 +201,7 @@ class WorkflowStepTests(unittest.TestCase):
                     self.assertEqual(calls[4:], extra)
 
     def test_a_test_program_that_ends_early_with_exit_code_0_fails_the_step(self) -> None:
-        with self.assertRaisesRegex(AssertionError, "INCOMPLETE: src/lib.rs"):
+        with self.assertRaisesRegex(AssertionError, "INCOMPLETE: a test program started 1 tests"):
             self.argv("full", "gui-v2", STUB_ENDS_EARLY="1")
 
     def test_an_unknown_tier_or_shard_fails_the_step(self) -> None:

@@ -20,20 +20,33 @@ class CompleteTests(unittest.TestCase):
     def test_finished_programs_pass(self):
         log = [GUI, "running 3 tests", "test a ... ok", result(2, ignored=1),
                CORE, "running 0 tests", result(0), "   Doc-tests core", "running 1 test", result(1)]
-        self.assertEqual(incomplete(log), (3, []))
+        self.assertEqual(incomplete(log), (3, None, 0))
 
-    def test_a_program_that_ends_early_is_named(self):
+    def test_the_order_of_program_names_and_results_does_not_matter(self):
+        log = [GUI, CORE, "running 3 tests", result(3), "running 2 tests", result(2)]
+        self.assertEqual(incomplete(log), (2, None, 0))
+        log = [GUI, "running 3 tests", CORE, result(3), "running 2 tests", result(2)]
+        self.assertEqual(incomplete(log), (2, None, 0))
+
+    def test_a_program_that_ends_early_is_reported(self):
         log = [GUI, "running 3153 tests", "test a ... ok", "test b ... FAILED",
                CORE, "running 1 test", result(1)]
-        self.assertEqual(incomplete(log),
-                         (2, [("src/main.rs (target/debug/deps/gui-1)", 3153)]))
+        self.assertEqual(incomplete(log), (2, 3153, 1))
 
     def test_a_nested_result_does_not_stand_in_for_the_program(self):
         log = [GUI, "running 40 tests", "running 1 test", result(1), "test a ... ok"]
-        self.assertEqual(incomplete(log)[1][0][1], 40)
+        self.assertEqual(incomplete(log), (1, 40, 0))
+
+    def test_a_test_may_end_its_own_test_program_early(self):
+        log = [GUI, "running 40 tests", "running 1 test", "test a ... ok", result(40)]
+        self.assertEqual(incomplete(log), (1, None, 0))
+
+    def test_an_early_end_is_reported_when_the_next_program_has_as_many_tests(self):
+        log = [GUI, "running 2 tests", CORE, "running 2 tests", result(2)]
+        self.assertEqual(incomplete(log), (2, None, 1))
 
     def test_a_program_that_never_announces_its_tests_is_incomplete(self):
-        self.assertEqual(incomplete([GUI])[1][0][1], None)
+        self.assertEqual(incomplete([GUI]), (1, None, 1))
 
     def test_the_shard_step_checks_its_own_log(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
