@@ -17,6 +17,10 @@ use super::search::Place;
 use super::{CorrectionRequest, Wanted};
 
 const PREFIX: &str = "emuwiz-arcade-set-";
+/// Most prepared sets kept. They are links of a few bytes; the limit keeps the
+/// folder from growing for ever. The ones made longest ago go first, and are
+/// made again when their game is opened.
+const KEPT: usize = 2000;
 
 pub(super) struct Prepared {
     pub(super) rompaths: Vec<PathBuf>,
@@ -107,6 +111,7 @@ pub(super) fn prepare(
 ) -> std::io::Result<Prepared> {
     let folder = folder.canonicalize()?;
     sweep(&folder);
+    keep_newest(&folder, KEPT - 1);
     let links = plan(request.set, wanted, places)?;
     let home = folder.join(name_for(request));
     if !matches(&home, &links) {
@@ -179,6 +184,25 @@ fn remove_folder(home: &Path) -> std::io::Result<()> {
 pub(super) fn remove(folder: &Path, request: &CorrectionRequest<'_>) {
     if let Ok(folder) = folder.canonicalize() {
         let _ = remove_folder(&folder.join(name_for(request)));
+    }
+}
+
+/// Leaves at most `limit` prepared sets, the ones made last.
+pub(super) fn keep_newest(folder: &Path, limit: usize) {
+    let mut sets: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(PREFIX))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    if sets.len() <= limit {
+        return;
+    }
+    sets.sort();
+    let excess = sets.len() - limit;
+    for (_, path) in &sets[..excess] {
+        let _ = remove_folder(path);
     }
 }
 

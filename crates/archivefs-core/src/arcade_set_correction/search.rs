@@ -18,6 +18,35 @@ use super::{Wanted, rom_index};
 use crate::dat::arcade_member_hashes::{FileFingerprint, MemberHashCache};
 use crate::dat::mame_arcade_join::PhysicalReader;
 use crate::identity_source::hashing::{is_remote, storage_is_weak};
+use crate::repair::duplicate_storage::{StorageClass, StorageMap};
+
+/// Whether a file may be looked at and linked for a set. Network, FUSE and
+/// archive-mounted storage may stop answering, and then so would everything
+/// that follows the link: such a file is used only for a set on that same
+/// mount, which needs it anyway. Told from the mount table: nothing is touched.
+pub(super) struct Reachable {
+    storage: StorageMap,
+    home: Option<PathBuf>,
+}
+
+impl Reachable {
+    pub(super) fn from(storage: StorageMap, own: &Path) -> Self {
+        let home = storage.mount_point_of(own).map(Path::to_path_buf);
+        Self { storage, home }
+    }
+
+    pub(super) fn allows(&self, path: &Path) -> bool {
+        !may_hang(&self.storage, path)
+            || self.home.is_some() && self.storage.mount_point_of(path) == self.home.as_deref()
+    }
+}
+
+pub(super) fn may_hang(storage: &StorageMap, path: &Path) -> bool {
+    matches!(
+        storage.class_of(path),
+        StorageClass::Network | StorageClass::Virtual
+    )
+}
 
 /// Most bytes read outside the set's own folder in one search.
 const READ_ELSEWHERE: u64 = 256 * 1024 * 1024;
@@ -90,6 +119,7 @@ pub(super) fn run(search: &Search) -> Found {
 }
 
 fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
+    let reachable = Reachable::from(StorageMap::load(), &search.own);
     let done = |found: &Found| {
         found.places.len() == search.wanted.len() || search.stop.load(Ordering::Relaxed)
     };
@@ -111,7 +141,7 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
         try_zip(search, found, &search.own);
     }
     for name in &search.near {
-        for root in &search.roots {
+        for root in search.roots.iter().filter(|root| reachable.allows(root)) {
             if done(found) {
                 return;
             }
@@ -129,7 +159,12 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
     }
     // The extra folders are the person's own BIOS folders: small, and their
     // archives may have any name.
-    for root in search.roots.iter().skip(1) {
+    for root in search
+        .roots
+        .iter()
+        .skip(1)
+        .filter(|root| reachable.allows(root))
+    {
         for (path, size) in files_in(root) {
             if done(found) {
                 return;
@@ -145,7 +180,7 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
         let known: Vec<(usize, PathBuf)> = missing(search, found)
             .filter_map(|(at, item)| {
                 let path = cache.holding(item.crc32.as_deref()?, item.sha1.as_deref()?)?;
-                Some((at, path))
+                reachable.allows(&path).then_some((at, path))
             })
             .collect();
         for (_, path) in known {
@@ -166,7 +201,7 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
             if search.stop.load(Ordering::Relaxed) || found.places.contains_key(&at) {
                 break;
             }
-            if !search.roots.iter().any(|root| place.starts_with(root)) {
+            if !reachable.allows(&place) {
                 continue;
             }
             if is_zip(&place) {

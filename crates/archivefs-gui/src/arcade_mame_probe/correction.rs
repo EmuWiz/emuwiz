@@ -65,7 +65,7 @@ pub(super) fn correct(job: &Job, first: ArcadeProbe, cancel: &AtomicBool) -> Cor
         first,
     );
     if let (true, Some(folder)) = (corrected.look_further, folder)
-        && look_through(folder, set_path, extras)
+        && look_through(folder, set_path, extras, job.places.library.clone())
         && let Some(said) = corrected.probe.verdict.blockers.first_mut()
     {
         said.push_str(". EmuWiz is still looking through the rest of your arcade folders");
@@ -91,7 +91,12 @@ pub(super) fn outdated(since: u64, condition: ArcadeSetCondition) -> bool {
 
 /// Lists the arcade folders once, in the background, and has the games that
 /// miss files checked again when that is done. `true` while it is running.
-fn look_through(folder: PathBuf, set_path: &Path, extras: &[PathBuf]) -> bool {
+fn look_through(
+    folder: PathBuf,
+    set_path: &Path,
+    extras: &[PathBuf],
+    library: Option<PathBuf>,
+) -> bool {
     let mut roots: Vec<PathBuf> = set_path
         .parent()
         .map(Path::to_path_buf)
@@ -109,20 +114,25 @@ fn look_through(folder: PathBuf, set_path: &Path, extras: &[PathBuf]) -> bool {
     *running += 1;
     drop((started, running));
     std::thread::spawn(move || {
+        // The other drives' arcade folders too: a file may be in any of them.
+        for other in library
+            .filter(|library| library.is_file())
+            .map(|library| rom_index::arcade_folders(&library))
+            .unwrap_or_default()
+        {
+            if !roots.contains(&other) {
+                roots.push(other);
+            }
+        }
         rom_index::refresh(&folder, &roots, &AtomicBool::new(false));
         if let Ok(mut running) = RUNNING.lock() {
             *running -= 1;
         }
         if let Ok(mut state) = manager().state.lock() {
             FINISHED.fetch_add(1, Ordering::AcqRel);
-            state.done.retain(|id, entry| {
-                !wants_files(entry.probe.condition)
-                    || !id
-                        .1
-                        .parent()
-                        .is_some_and(|root| roots.iter().any(|r| r == root))
-                        && !id.2.iter().any(|extra| roots.contains(extra))
-            });
+            state
+                .done
+                .retain(|_, entry| !wants_files(entry.probe.condition));
         }
         wake_ui();
     });

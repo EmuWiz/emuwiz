@@ -490,6 +490,64 @@ fn the_index_finds_files_elsewhere_lists_only_changes_and_keeps_an_absent_folder
 }
 
 #[test]
+fn a_file_on_another_drive_is_used_once_that_drive_is_listed() {
+    let bench = Bench::new(&machine(
+        "name=\"gam\"",
+        &format!(
+            "{}{}{GOOD}",
+            rom("a.bin", b"aaaa", ""),
+            rom("b.bin", b"bbbbbb", "")
+        ),
+    ));
+    bench.put("arcade/gam/a.bin", b"aaaa");
+    bench.put("drive2/sets/other/x.bin", b"bbbbbb");
+    let roots = [bench.path("arcade"), bench.path("drive2/sets")];
+    let never = AtomicBool::new(false);
+    assert!(rom_index::refresh(&bench.path("play"), &roots, &never));
+    let judged = bench.judge("gam", &bench.path("arcade/gam"), &[]);
+    assert_eq!(judged.condition, ArcadeSetCondition::Corrected);
+}
+
+#[test]
+fn a_mount_that_can_hang_is_used_only_by_the_sets_on_it() {
+    use crate::repair::duplicate_storage::StorageMap;
+    let table = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                 2 1 0:50 / /mnt/cloud rw - fuse.rclone remote rw\n\
+                 3 1 0:51 / /mnt/nas rw - nfs4 nas:/ rw\n\
+                 4 1 8:2 / /mnt/ntfs rw - fuseblk /dev/sdb1 rw\n";
+    let from = |own: &str| search::Reachable::from(StorageMap::from_mountinfo(table), own.as_ref());
+    let local = from("/games/arcade/mk2");
+    assert!(local.allows("/bios/arcade".as_ref()));
+    assert!(local.allows("/mnt/ntfs/arcade".as_ref()));
+    assert!(!local.allows("/mnt/cloud/arcade".as_ref()));
+    assert!(!local.allows("/mnt/nas/bios".as_ref()));
+    let cloud = from("/mnt/cloud/arcade/mk2");
+    assert!(cloud.allows("/mnt/cloud/arcade/mk2r30".as_ref()));
+    assert!(!cloud.allows("/mnt/nas/bios".as_ref()));
+}
+
+#[test]
+fn only_the_newest_prepared_sets_are_kept() {
+    let folder = tempfile::tempdir().unwrap();
+    let set = |name: &str, age: u64| {
+        let path = folder.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        let time = std::time::SystemTime::now() - Duration::from_secs(age);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        path
+    };
+    let oldest = set("emuwiz-arcade-set-a-1", 300);
+    let middle = set("emuwiz-arcade-set-b-1", 200);
+    let newest = set("emuwiz-arcade-set-c-1", 100);
+    let other = set("not-a-set", 900);
+    prepared::keep_newest(folder.path(), 2);
+    assert!(!oldest.exists() && middle.exists() && newest.exists() && other.exists());
+}
+
+#[test]
 fn a_cancelled_check_makes_nothing() {
     let bench = Bench::new(&machine(
         "name=\"gam\"",

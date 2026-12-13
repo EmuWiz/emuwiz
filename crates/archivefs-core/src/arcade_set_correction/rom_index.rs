@@ -121,11 +121,14 @@ pub fn refresh(folder: &Path, roots: &[PathBuf], stop: &AtomicBool) -> bool {
     let Some(mut connection) = open(&index) else {
         return false;
     };
+    let storage = crate::repair::duplicate_storage::StorageMap::load();
     for root in roots {
         if is_fresh(&index, std::slice::from_ref(root)) {
             continue;
         }
-        if !crate::identity_source::hashing::is_remote(root)
+        // The mount table first: a drive that hangs is not touched.
+        if !super::search::may_hang(&storage, root)
+            && !crate::identity_source::hashing::is_remote(root)
             && refresh_root(&mut connection, root, stop).is_none()
         {
             return false;
@@ -136,6 +139,24 @@ pub fn refresh(folder: &Path, roots: &[PathBuf], stop: &AtomicBool) -> bool {
             .push((index.clone(), root.clone()));
     }
     true
+}
+
+/// Every folder the library keeps arcade sets in, on whatever drive.
+pub fn arcade_folders(library: &Path) -> Vec<PathBuf> {
+    let rows = crate::Database::open_read_only(library)
+        .and_then(|database| database.collection_record_rows())
+        .unwrap_or_default();
+    let folders: std::collections::BTreeSet<PathBuf> = rows
+        .into_iter()
+        .filter(|row| row.last_verified_missing_at.is_none())
+        .filter(|row| {
+            row.platform
+                .as_deref()
+                .is_some_and(|platform| platform.eq_ignore_ascii_case("arcade"))
+        })
+        .filter_map(|row| Some(row.absolute_path.parent()?.to_path_buf()))
+        .collect();
+    folders.into_iter().collect()
 }
 
 fn refresh_root(connection: &mut Connection, root: &Path, stop: &AtomicBool) -> Option<()> {
