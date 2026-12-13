@@ -1127,10 +1127,22 @@ pub struct CoreInfo {
 /// starts with `~/` and `home` is known. Read from the raw seed text, so
 /// the allowlist does not need to pass it.
 fn seed_info_path(seed: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    seed_folder(seed, "libretro_info_path", home)
+}
+
+/// The system folder of the RetroArch `config` belongs to: the one it names,
+/// or the folder beside it, RetroArch's own default.
+pub fn system_folder(config: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let seed = read_seed_once(Some(config)).text;
+    seed_folder(seed.as_deref(), "system_directory", home)
+        .or_else(|| Some(config.parent()?.join("system")))
+}
+
+fn seed_folder(seed: Option<&str>, key: &str, home: Option<&Path>) -> Option<PathBuf> {
     let value = seed?
         .lines()
         .filter_map(|l| l.split_once('='))
-        .filter(|(k, _)| k.trim() == "libretro_info_path")
+        .filter(|(k, _)| k.trim() == key)
         .map(|(_, v)| v.trim().trim_matches('"').to_string())
         .next_back()?;
     if let Some(rest) = value.strip_prefix("~/") {

@@ -805,6 +805,45 @@ pub const PROFILES: &[Profile] = &[
     },
 ];
 
+/// System files a machine's core reads from RetroArch's system folder, by
+/// exact name; the finder copies those that are there. `needed`: without any
+/// of them no game starts.
+pub struct SystemFiles {
+    pub names: &'static [&'static str],
+    pub needed: bool,
+}
+
+/// The system files of a profile's machine; `None`: its core needs none.
+pub fn system_files(profile_id: &str) -> Option<SystemFiles> {
+    match profile_id {
+        "msx-fmsx" => Some(SystemFiles {
+            names: &[
+                "MSX.ROM",
+                "MSX2.ROM",
+                "MSX2EXT.ROM",
+                "MSX2P.ROM",
+                "MSX2PEXT.ROM",
+                "DISK.ROM",
+                "FMPAC.ROM",
+                "KANJI.ROM",
+                "MSXDOS2.ROM",
+            ],
+            needed: true,
+        }),
+        // The core has a replacement system of its own.
+        "atari-8bit-atari800" => Some(SystemFiles {
+            names: &[
+                "ATARIXL.ROM",
+                "ATARIOSA.ROM",
+                "ATARIOSB.ROM",
+                "ATARIBAS.ROM",
+            ],
+            needed: false,
+        }),
+        _ => None,
+    }
+}
+
 /// The profile with this id.
 pub fn by_id(id: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.id == id)

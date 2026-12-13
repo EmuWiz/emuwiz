@@ -1471,6 +1471,38 @@ pub fn started_from_line(from: &[super::retroarch_stdin::session::SeededFile]) -
     )
 }
 
+/// The machine's system files from the player's own RetroArch, to be copied
+/// into the session (they are only read), without those already `given`. An
+/// error when the machine cannot start without any and none is there.
+fn own_system_files(
+    profile: &Profile,
+    config: Option<&Path>,
+    home: Option<&Path>,
+    given: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let Some(wanted) = super::profiles::system_files(profile.id) else {
+        return Ok(Vec::new());
+    };
+    let is_given = |name: &str| given.iter().any(|g| g.file_name() == Some(name.as_ref()));
+    let folder = config.and_then(|c| super::retroarch_stdin::session::system_folder(c, home));
+    let found: Vec<PathBuf> = folder
+        .iter()
+        .flat_map(|f| wanted.names.iter().map(move |n| (n, f.join(n))))
+        .filter(|(name, path)| !is_given(name) && path.is_file())
+        .map(|(_, path)| path)
+        .collect();
+    if wanted.needed && found.is_empty() && !wanted.names.iter().any(|n| is_given(n)) {
+        return Err(format!(
+            "{} games need this computer's own system files (such as {}), and there are none in \
+             RetroArch's system folder{}. Nothing was started.",
+            profile.title,
+            wanted.names[0],
+            folder.map_or(String::new(), |f| format!(" ({})", f.display())),
+        ));
+    }
+    Ok(found)
+}
+
 /// Why a run did not start, with what happened to its scratch folder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartFailure {
@@ -1509,6 +1541,17 @@ impl FinderRun {
         }
         let core = resolve_core(args.profile, &args.core).map_err(fail)?;
         let core_options = core_options(args.profile).map_err(fail)?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut firmware = args.firmware.clone();
+        firmware.extend(
+            own_system_files(
+                args.profile,
+                args.seed_config.as_deref(),
+                home.as_deref(),
+                &args.firmware,
+            )
+            .map_err(fail)?,
+        );
         let scratch = ScratchFolder::create(&args.scratch_parent)
             .map_err(|e| fail(format!("scratch folder: {e}")))?;
         let launch = FinderLaunch {
@@ -1517,7 +1560,7 @@ impl FinderRun {
             core,
             content: args.content.clone(),
             seed_config: args.seed_config.clone(),
-            firmware: args.firmware.clone(),
+            firmware,
             scratch: scratch.scratch(),
             environment: args.environment.clone(),
             options: stdin_options(args.profile, args.blind),
@@ -1756,6 +1799,50 @@ mod tests {
     use archivefs_memscan::testing::{FakeBackend, FrameCounter};
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
+
+    /// Live 2026-12-13: an MSX game stayed black, because the session's
+    /// system folder was empty.
+    #[test]
+    fn a_machine_gets_its_system_files_from_the_players_retroarch() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("retroarch.cfg");
+        let beside = dir.path().join("system");
+        let named = dir.path().join("bios");
+        for d in [&beside, &named] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(&config, "video_driver = \"gl\"\n").unwrap();
+        let msx = by_id("msx-fmsx").unwrap();
+        let of = |p, given: &[PathBuf]| own_system_files(p, Some(&config), None, given);
+        let why = of(msx, &[]).unwrap_err();
+        assert!(
+            why.contains("MSX.ROM") && why.contains("Nothing was started"),
+            "{why}"
+        );
+        assert!(
+            of(by_id("atari-8bit-atari800").unwrap(), &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            of(by_id("commodore-64-vice-x64sc").unwrap(), &[])
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(beside.join("MSX.ROM"), b"a").unwrap();
+        std::fs::write(beside.join("OTHER.ROM"), b"a").unwrap();
+        assert_eq!(of(msx, &[]).unwrap(), [beside.join("MSX.ROM")]);
+        // One given by hand is not copied twice.
+        assert!(of(msx, &["/x/MSX.ROM".into()]).unwrap().is_empty());
+        // The folder the settings name comes first.
+        std::fs::write(
+            &config,
+            format!("system_directory = \"{}\"\n", named.display()),
+        )
+        .unwrap();
+        std::fs::write(named.join("MSX2.ROM"), b"a").unwrap();
+        assert_eq!(of(msx, &[]).unwrap(), [named.join("MSX2.ROM")]);
+    }
 
     #[test]
     fn a_failed_start_keeps_the_folder_unless_retroarch_and_the_bus_are_both_stopped() {
