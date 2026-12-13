@@ -335,6 +335,8 @@ fn zip_platform(system: &str) -> Option<&'static str> {
         ("32x", "32x"),
         ("nintendo 64", "n64"),
         ("virtual boy", "virtual boy"),
+        ("super nintendo", "snes"),
+        ("nintendo entertainment system", "nes"),
     ]
     .into_iter()
     .find(|(name, _)| s.contains(name))
@@ -976,6 +978,14 @@ mod tests {
             Some("megadrive")
         );
         assert_eq!(zip_platform("Sega - Master System - Mark III"), Some("sms"));
+        assert_eq!(
+            zip_platform("Nintendo - Super Nintendo Entertainment System"),
+            Some("snes")
+        );
+        assert_eq!(
+            zip_platform("Nintendo - Nintendo Entertainment System"),
+            Some("nes")
+        );
         assert_eq!(zip_platform("Sony - PlayStation 2"), None);
     }
 
