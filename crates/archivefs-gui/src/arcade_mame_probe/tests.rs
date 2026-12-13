@@ -628,3 +628,24 @@ fn a_flatpak_launcher_is_followed_to_the_deployed_commit() {
     let native = fake(root.path(), "mame", "", "", GOOD);
     assert!(flatpak_deployments(&native, &roots).is_empty());
 }
+
+#[test]
+fn a_bios_rewritten_in_an_extra_rom_path_discards_the_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let (games, bios) = (root.path().join("games"), root.path().join("bios"));
+    std::fs::create_dir_all(&games).unwrap();
+    std::fs::create_dir_all(bios.join("loose")).unwrap();
+    let set = games.join("game.zip");
+    std::fs::write(&set, b"set").unwrap();
+    std::fs::write(bios.join("neogeo.zip"), b"good").unwrap();
+    std::fs::write(bios.join("loose/a.bin"), b"good").unwrap();
+    let extras = vec![bios.clone()];
+    let names = vec!["neogeo".to_string(), "loose".to_string()];
+    let take = || fingerprint(&set, &set, &extras, &names);
+
+    for dependency in ["neogeo.zip", "loose/a.bin"] {
+        let before = take();
+        std::fs::write(bios.join(dependency), b"no longer the right bytes").unwrap();
+        assert!(before != take(), "{dependency}");
+    }
+}

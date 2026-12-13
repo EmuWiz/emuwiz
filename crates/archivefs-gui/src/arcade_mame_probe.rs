@@ -293,18 +293,42 @@ fn fingerprint(
         newest_entry: newest_entry.map(Some).unwrap_or_default(),
         parent: parent.and_then(stamp),
         extras: extras.iter().map(|p| stamp(p)).collect(),
-        // A parent or BIOS set may be a folder or an archive.
-        deps: dep_names
-            .iter()
-            .flat_map(|name| {
-                ["", ".zip", ".7z"].into_iter().filter_map(move |suffix| {
-                    let path = parent?.join(format!("{name}{suffix}"));
-                    let stamp = stamp(&path);
-                    Some((path, stamp))
-                })
-            })
-            .collect(),
+        deps: dependency_stamps(parent, extras, dep_names),
     }
+}
+
+/// A parent or BIOS set may be a folder or an archive, beside the set or in
+/// an extra ROM path. A file rewritten in place changes neither folder's
+/// stamp, so each is stamped itself.
+fn dependency_stamps(
+    parent: Option<&Path>,
+    extras: &[PathBuf],
+    dep_names: &[String],
+) -> Vec<(PathBuf, Stamp)> {
+    let mut stamps = Vec::new();
+    for root in parent
+        .into_iter()
+        .chain(extras.iter().map(PathBuf::as_path))
+    {
+        for name in dep_names {
+            for suffix in ["", ".zip", ".7z"] {
+                let path = root.join(format!("{name}{suffix}"));
+                if suffix.is_empty()
+                    && let Ok(entries) = std::fs::read_dir(&path)
+                {
+                    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                    files.sort();
+                    stamps.extend(files.into_iter().map(|file| {
+                        let stamp = stamp(&file);
+                        (file, stamp)
+                    }));
+                }
+                let stamp = stamp(&path);
+                stamps.push((path, stamp));
+            }
+        }
+    }
+    stamps
 }
 
 /// The set name when `path` is a safely named set folder or ZIP set, which
@@ -587,13 +611,6 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         PROBE_TIMEOUT,
         cancel,
     );
-    if let Ok(mut state) = manager().state.lock() {
-        state.running = state.running.saturating_sub(1);
-    }
-    if cancel.load(Ordering::Relaxed) {
-        finish(true);
-        return None;
-    }
     let failed = probe.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed);
     let blocked = probe.verdict.readiness == ArcadeReadiness::Blocked;
     let dep_names = {
@@ -629,6 +646,14 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         names.dedup();
         names
     };
+    // Held until the parent query above, a MAME process too, has ended.
+    if let Ok(mut state) = manager().state.lock() {
+        state.running = state.running.saturating_sub(1);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        finish(true);
+        return None;
+    }
     let mut fp = before;
     fp.deps = fingerprint(&job.executable, set_dir, extras, &dep_names).deps;
     let mut built = answer(job, probe.verdict);
