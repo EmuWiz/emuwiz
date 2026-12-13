@@ -323,17 +323,30 @@ pub(super) fn run(
             "This discovery has no launch recipe yet. Read its steps and try it yourself.".into(),
         );
     };
-    if rom
+    let extension = rom
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| ARCHIVE_SUFFIXES.contains(&e.to_ascii_lowercase().as_str()))
-    {
-        return fail(
-            "Explore needs the plain game file, and this copy is inside an archive. Extract the \
-             game next to it (or use the unpacked copy), then try again."
-                .into(),
-        );
-    }
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    // A game in a ZIP is taken out into a private temporary folder for this
+    // session; it is removed when this function returns.
+    let staged;
+    let rom: &Path = if extension == "zip" {
+        match archivefs_core::research_launch::stage_zipped_game(&entry.system, rom) {
+            Ok(copy) => {
+                staged = copy;
+                staged.path()
+            }
+            Err(message) => return fail(message),
+        }
+    } else if ARCHIVE_SUFFIXES.contains(&extension.as_str()) {
+        return fail(format!(
+            "Explore needs the plain game file, and this copy is inside a .{extension} archive. \
+             Extract the game next to it (or use the unpacked copy), then try again."
+        ));
+    } else {
+        rom
+    };
     let home = std::env::var_os("HOME").map(PathBuf::from);
     // For PlayStation 2 the "core" is the player's BIOS, and the exact
     // emulator build is checked instead of a core file.
@@ -559,11 +572,11 @@ mod tests {
         )
         .unwrap();
         let (sender, receiver) = channel();
-        run(&entry, Path::new("/games/pm.zip"), None, |u| {
+        run(&entry, Path::new("/games/pm.7z"), None, |u| {
             let _ = sender.send(u);
         });
         match receiver.try_recv() {
-            Ok(Update::Failed(text)) => assert!(text.contains("inside an archive"), "{text}"),
+            Ok(Update::Failed(text)) => assert!(text.contains("inside a .7z archive"), "{text}"),
             _ => panic!("expected an explanation"),
         }
     }
