@@ -115,22 +115,32 @@ pub(super) fn preview() -> Result<ForgetMissingPlan, String> {
     preview_at(&db_path()?, &roots())
 }
 
-/// Keeps the person's word that these games are gone, then checks again. The
-/// losses are the ones shown; one that changed since is asked about again.
-pub(super) fn confirm_gone(losses: &[SuddenLoss]) -> Result<ForgetMissingPlan, String> {
-    confirm_gone_at(&db_path()?, &roots(), losses)
+/// Keeps the person's word that these games are gone, and that the storage
+/// these folder links lead to is the right one, then checks again. They are
+/// the ones shown; one that changed since is asked about again.
+pub(super) fn confirm_gone(
+    losses: &[SuddenLoss],
+    storage: &[PathBuf],
+) -> Result<ForgetMissingPlan, String> {
+    confirm_gone_at(&db_path()?, &roots(), losses, storage)
 }
 
 fn confirm_gone_at(
     db: &Path,
     roots: &[PathBuf],
     losses: &[SuddenLoss],
+    storage: &[PathBuf],
 ) -> Result<ForgetMissingPlan, String> {
     {
         let database = Database::open_catalogue_health_read_only(db).map_err(|e| e.to_string())?;
         for loss in losses {
             database
                 .confirm_games_gone(loss)
+                .map_err(|e| e.to_string())?;
+        }
+        for link in storage {
+            database
+                .accept_linked_storage(link)
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -205,7 +215,7 @@ impl App {
         self.send(id, Command::MissingPreview);
     }
 
-    fn start_confirm_gone(&mut self, losses: Vec<SuddenLoss>) {
+    fn start_confirm_gone(&mut self, losses: Vec<SuddenLoss>, storage: Vec<PathBuf>) {
         if self.missing.job.is_some() {
             return;
         }
@@ -216,7 +226,7 @@ impl App {
         );
         self.missing.job = Some(id);
         self.missing.plan = None;
-        self.send(id, Command::MissingGone { losses });
+        self.send(id, Command::MissingGone { losses, storage });
     }
 
     /// Folders that lost most of their games at once: nothing is offered for
@@ -252,10 +262,37 @@ impl App {
                     }
                     if ui.button("Yes, they are gone").clicked() {
                         self.missing.confirm_gone = false;
-                        self.start_confirm_gone(losses.to_vec());
+                        self.start_confirm_gone(losses.to_vec(), Vec::new());
                     }
                 });
         }
+    }
+
+    /// Folder links that lead to another disk than was scanned: the games of
+    /// the first one stay until the person says the new one is right.
+    fn other_storage_notice(&mut self, ui: &mut egui::Ui, links: &[PathBuf]) {
+        if links.is_empty() {
+            return;
+        }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong("Other storage than before");
+            for link in links {
+                ui.label(format!(
+                    "{} leads to other storage than the one EmuWiz scanned.",
+                    link.display()
+                ));
+            }
+            ui.label("EmuWiz keeps the games of the storage that was there before. If it is only disconnected, connect it. If you replaced it, say so and scan the folder again: games that are not on it are then listed as missing.");
+            if ui
+                .add_enabled(
+                    self.missing.job.is_none(),
+                    egui::Button::new("I replaced this storage"),
+                )
+                .clicked()
+            {
+                self.start_confirm_gone(Vec::new(), links.to_vec());
+            }
+        });
     }
 
     fn start_missing_apply(&mut self, token: String) {
@@ -423,6 +460,7 @@ impl App {
             return;
         }
         self.sudden_loss_notice(ui, &plan.unconfirmed_losses);
+        self.other_storage_notice(ui, &plan.other_storage);
         if !has_findings(&plan) {
             ui.label("No missing-game findings in this preview.");
             return;
@@ -964,6 +1002,8 @@ mod tests {
     #[test]
     fn a_folder_that_lost_most_games_asks_about_its_storage_before_any_removal() {
         let (mut f, _) = fixture();
+        // Marks are told apart by the second they were made in.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
         let folder = f.roots[0].join("atari2600");
         fs::create_dir(&folder).unwrap();
         for number in 0..12 {
@@ -1002,12 +1042,22 @@ mod tests {
         );
         assert!(app.missing.job.is_none());
 
-        let after = confirm_gone_at(&f.db_path(), &f.roots, &plan.unconfirmed_losses).unwrap();
+        let after = confirm_gone_at(&f.db_path(), &f.roots, &plan.unconfirmed_losses, &[]).unwrap();
         assert!(after.unconfirmed_losses.is_empty());
         assert_eq!(
             after.counts.confirmed_missing,
             before.counts.confirmed_missing + 12
         );
+
+        // A folder link onto another disk is asked about by itself.
+        app.missing.confirm_gone = false;
+        let mut plan = after;
+        plan.other_storage = vec!["/emuwiz-test/games/nes".into()];
+        app.missing.plan = Some(Box::new(plan));
+        let output = panel_frame(&context, &mut app, PANEL);
+        assert!(visible_text(&output, "Other storage than before"));
+        click_text(&context, &mut app, "I replaced this storage");
+        assert!(app.missing.job.is_some());
     }
 
     #[test]

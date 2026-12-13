@@ -51,6 +51,20 @@ impl SourceRootBinding {
                 && (self.inode, self.filesystem_type, &self.filesystem_id)
                     == (other.inode, other.filesystem_type, &other.filesystem_id))
     }
+    /// Whether `now` is on the filesystem recorded here, whatever the folder.
+    /// `None` when that cannot be told: only ext keeps an identity of its own
+    /// through a restart, others number themselves by device or not at all.
+    pub(crate) fn same_filesystem(&self, now: &Self) -> Option<bool> {
+        const EXT: i64 = 0xef53;
+        if self.filesystem_type != now.filesystem_type {
+            return Some(false);
+        }
+        let named = self.filesystem_id.iter().any(|byte| *byte != 0);
+        if self.filesystem_id == now.filesystem_id && (named || self.device == now.device) {
+            return Some(true);
+        }
+        (named && self.filesystem_type == EXT).then_some(false)
+    }
     pub fn inspect(path: &Path) -> Option<Self> {
         BoundRoot::open(path).map(|root| root.binding)
     }
@@ -216,13 +230,33 @@ pub struct PathObservation {
 /// Why a folder's storage cannot be relied on now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderState {
-    /// Not there, or only the empty place where it is mounted.
+    /// The recorded drive or mount is not there: nothing is at the folder, or
+    /// only the empty place where it is mounted, and that is on other storage.
     Away,
     /// It did not answer in time.
     NotResponding,
     /// Something is there, but nothing shows it is the storage the library
     /// recorded.
     NotConfirmed,
+    /// The recorded storage is there and the folder is not: moved or deleted.
+    FolderGone,
+    /// The folder is there, on the recorded storage, with nothing in it.
+    FolderEmpty,
+    /// Nothing is there, and nothing shows whether the storage is away or the
+    /// files are gone.
+    Uncertain,
+}
+
+impl FolderState {
+    /// The storage itself is away or not answering.
+    pub fn is_away(self) -> bool {
+        matches!(self, Self::Away | Self::NotResponding)
+    }
+
+    /// Nothing is at the folder, so no game in it is there.
+    pub fn holds_nothing(self) -> bool {
+        !matches!(self, Self::NotConfirmed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +267,90 @@ pub struct FolderFinding {
 
 fn is_empty_folder(path: &Path) -> bool {
     fs::read_dir(path).is_ok_and(|mut names| names.next().is_none())
+}
+
+/// What the storage that is there now says about a folder with nothing in it.
+/// An empty or absent folder alone never means its storage is disconnected:
+/// that takes a recorded filesystem which is not the one there now.
+fn nothing_there(
+    recorded: Option<&SourceRootBinding>,
+    now: &SourceRootBinding,
+    on_recorded_storage: FolderState,
+) -> FolderState {
+    match recorded.and_then(|recorded| recorded.same_filesystem(now)) {
+        Some(true) => on_recorded_storage,
+        Some(false) => FolderState::Away,
+        None => FolderState::Uncertain,
+    }
+}
+
+/// A source folder as it is now. Its root is open only where there is
+/// something to look at inside it.
+pub(crate) fn look_at_source(
+    path: &Path,
+    recorded: Option<&SourceRootBinding>,
+) -> (Option<path_probe::BoundRoot>, Option<FolderState>) {
+    let root = match path_probe::BoundRoot::try_open(path) {
+        Ok(root) => root,
+        Err(error) => return (None, Some(folder_not_open(path, recorded, &error))),
+    };
+    let empty = match fs::read_dir(path) {
+        Ok(mut names) => names.next().is_none(),
+        Err(error) => return (None, Some(unreadable(&error))),
+    };
+    let same = recorded.is_some_and(|recorded| root.binding.same_storage(recorded));
+    match (same, empty) {
+        (true, false) => (Some(root), None),
+        (true, true) => (Some(root), Some(FolderState::FolderEmpty)),
+        (false, false) => (Some(root), Some(FolderState::NotConfirmed)),
+        (false, true) => {
+            let state = nothing_there(recorded, &root.binding, FolderState::FolderEmpty);
+            (None, Some(state))
+        }
+    }
+}
+
+fn folder_not_open(
+    path: &Path,
+    recorded: Option<&SourceRootBinding>,
+    error: &std::io::Error,
+) -> FolderState {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        // Something is there that is not a plain folder, such as a link.
+        return match fs::read_dir(path) {
+            Ok(mut names) => match names.next() {
+                Some(_) => FolderState::NotConfirmed,
+                None => FolderState::Uncertain,
+            },
+            Err(_) => unreadable(error),
+        };
+    }
+    // The nearest folder that is there tells which storage is there.
+    for parent in path.ancestors().skip(1) {
+        match path_probe::BoundRoot::try_open(parent) {
+            Ok(there) => return nothing_there(recorded, &there.binding, FolderState::FolderGone),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return unreadable(&error),
+        }
+    }
+    FolderState::Uncertain
+}
+
+/// A mount that lost its storage says so; any other refusal tells nothing.
+fn unreadable(error: &std::io::Error) -> FolderState {
+    match error.raw_os_error() {
+        Some(
+            libc::ENOTCONN
+            | libc::ESTALE
+            | libc::EIO
+            | libc::ENODEV
+            | libc::ENXIO
+            | libc::EHOSTDOWN
+            | libc::EHOSTUNREACH
+            | libc::ETIMEDOUT,
+        ) => FolderState::Away,
+        _ => FolderState::Uncertain,
+    }
 }
 
 /// Sources, and remembered mounts inside them, whose storage is away or cannot
@@ -254,36 +372,18 @@ pub fn storage_findings(
             .catalogue_source_binding(source.source_id)?
             .and_then(|(json, _)| serde_json::from_str::<SourceRootBinding>(&json).ok());
         let path = source.root.clone();
-        let root = gate.ask(&source.root, move || {
-            let root = path_probe::BoundRoot::open(&path)?;
-            fs::read_dir(&path).ok()?;
-            // A source never bound to its storage, or bound to another, cannot
-            // be told from an empty mount point while nothing is in it.
-            let same = bound.is_some_and(|bound| root.binding.same_storage(&bound));
-            if !same && is_empty_folder(&path) {
-                return None;
-            }
-            Some((std::sync::Arc::new(root), same))
-        });
-        let (root, state) = match root {
-            None => (None, Some(FolderState::NotResponding)),
-            Some(None) => (None, Some(FolderState::Away)),
-            Some(Some((root, true))) => (Some(root), None),
-            Some(Some((root, false))) => (Some(root), Some(FolderState::NotConfirmed)),
-        };
+        let (root, state) = gate
+            .ask(&source.root, move || {
+                let (root, state) = look_at_source(&path, bound.as_ref());
+                (root.map(std::sync::Arc::new), state)
+            })
+            .unwrap_or((None, Some(FolderState::NotResponding)));
         if let Some(state) = state {
             let folder = source.root.clone();
             found.push(FolderFinding { folder, state });
         }
         let Some(root) = root else { continue };
         for (folder, state) in database.linked_folder_states(&source.root, gate) {
-            use crate::database::LinkedFolderState;
-            let state = match state {
-                Some(LinkedFolderState::Same) => continue,
-                Some(LinkedFolderState::Away) => FolderState::Away,
-                Some(LinkedFolderState::OtherStorage) => FolderState::NotConfirmed,
-                None => FolderState::NotResponding,
-            };
             found.push(FolderFinding { folder, state });
         }
         for (folder, expected) in database.remembered_nested_mounts(source.source_id, &root)? {

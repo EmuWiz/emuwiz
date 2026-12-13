@@ -156,7 +156,6 @@ pub use platform_corrections::{
 mod missing_cleanup;
 mod storage_away;
 pub use missing_cleanup::MissingCleanupTarget;
-pub(crate) use storage_away::LinkedFolderState;
 pub use storage_away::SuddenLoss;
 #[cfg(test)]
 #[path = "database/dat_evidence_history_tests.rs"]

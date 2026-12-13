@@ -7,8 +7,9 @@
 //! * a followed folder link that leads to the place where a disk is mounted.
 //!   Without the disk that place is an ordinary empty folder. The storage each
 //!   followed folder link led to is therefore remembered when it is scanned,
-//!   and games under a link that leads to an empty folder or to other storage
-//!   are not marked missing;
+//!   and games under a link that leads to other storage, or to a place that
+//!   cannot be told to be on the same, are not marked missing. Other storage
+//!   is only accepted in its place when the person says so;
 //! * a folder that loses most of its games at once although its own storage is
 //!   there (a pooled folder without one of its disks, a share that lists
 //!   nothing). Those games are marked missing, which a later scan takes back,
@@ -25,7 +26,9 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{ArchiveFsError, Database, Result, db_error};
-use crate::catalogue_health::SourceRootBinding;
+use crate::bounded_paths::PathGate;
+use crate::catalogue_health::{FolderState, SourceRootBinding, look_at_source};
+use crate::scan_links::{BrokenLinkCause, LinkResolver, is_link};
 
 const FILE_NAME: &str = "storage-seen.json";
 /// Fewer games than this vanishing together is ordinary tidying.
@@ -74,63 +77,109 @@ impl Remembered {
             .find(|seen| seen.link == link)
             .map(|seen| &seen.storage)
     }
-}
 
-/// What a followed folder link leads to now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LinkedFolderState {
-    /// The storage it led to when it was scanned, or the first look at it.
-    Same,
-    /// Nothing, or an empty folder.
-    Away,
-    /// A folder with something in it, on other storage than was scanned.
-    OtherStorage,
-}
-
-fn linked_folder_state(link: &Path, seen: Option<&SourceRootBinding>) -> LinkedFolderState {
-    let Ok(target) = std::fs::canonicalize(link) else {
-        return LinkedFolderState::Away;
-    };
-    let Ok(mut names) = std::fs::read_dir(&target) else {
-        return LinkedFolderState::Away;
-    };
-    if names.next().is_none() {
-        return LinkedFolderState::Away;
-    }
-    match (seen, SourceRootBinding::inspect(&target)) {
-        (Some(seen), Some(now)) if !now.same_storage(seen) => LinkedFolderState::OtherStorage,
-        (_, Some(_)) => LinkedFolderState::Same,
-        (_, None) => LinkedFolderState::Away,
+    fn set(&mut self, link: PathBuf, storage: SourceRootBinding) {
+        self.linked.retain(|seen| seen.link != link);
+        self.linked.push(LinkedStorage { link, storage });
+        self.linked.sort_by(|a, b| a.link.cmp(&b.link));
     }
 }
 
-/// The folder links between `root` and `path`, outermost first.
-fn links_above<'a>(root: &'a Path, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+/// What is wrong with the storage a followed folder link leads to, if
+/// anything. A link seen for the first time has nothing to compare with.
+fn look_at_link(link: &Path, seen: Option<&SourceRootBinding>) -> Option<FolderState> {
+    let target = std::fs::canonicalize(link).or_else(|_| {
+        let stored = std::fs::read_link(link)?;
+        std::io::Result::Ok(link.parent().unwrap_or(Path::new("/")).join(stored))
+    });
+    let Ok(target) = target else {
+        return Some(FolderState::Uncertain);
+    };
+    match look_at_source(&target, seen).1 {
+        Some(FolderState::NotConfirmed) if seen.is_none() => None,
+        state => state,
+    }
+}
+
+/// Not finding a game there says nothing about the game. The recorded storage
+/// with an empty folder, or without the folder, does say something.
+fn withholds(state: Option<FolderState>) -> bool {
+    !matches!(
+        state,
+        None | Some(FolderState::FolderEmpty | FolderState::FolderGone)
+    )
+}
+
+/// A folder link, and where to ask about what it leads to.
+type Link = (PathBuf, PathBuf);
+
+/// The folder links between `root` and `path`, outermost first. `None` when
+/// storage on the way did not answer. Below a link into a network or FUSE
+/// mount every look is one at that mount, which `gate` does not wait for.
+fn links_above(gate: &PathGate, root: &Path, path: &Path) -> Option<Vec<Link>> {
     let mut above: Vec<&Path> = path
         .ancestors()
         .skip(1)
-        .take_while(move |folder| *folder != root && folder.starts_with(root))
+        .take_while(|folder| *folder != root && folder.starts_with(root))
         .collect();
     above.reverse();
-    above.into_iter().filter(|folder| {
-        std::fs::symlink_metadata(folder).is_ok_and(|found| found.file_type().is_symlink())
-    })
+    let mut links = Vec::new();
+    let mut mount: Option<PathBuf> = None;
+    for folder in above {
+        let at = mount.clone().unwrap_or_else(|| folder.to_path_buf());
+        let looked = folder.to_path_buf();
+        if !gate.ask(&at, move || is_link(&looked))? {
+            continue;
+        }
+        if mount.is_none()
+            && let Err(BrokenLinkCause::NotChecked { mount: remote }) =
+                LinkResolver::live(None).resolve(folder)
+        {
+            mount = Some(remote);
+        }
+        let at = mount.clone().unwrap_or(at);
+        links.push((folder.to_path_buf(), at));
+    }
+    Some(links)
 }
 
-/// Answers, for one scan, whether a game that was not found lies behind a
-/// folder link whose storage is away. Each link is looked at once.
+/// Where to ask about `link` itself; `Some(None)` when it is no link now.
+fn link_at(gate: &PathGate, root: &Path, link: &Path) -> Option<Option<PathBuf>> {
+    let links = links_above(gate, root, &link.join("game"))?;
+    Some(
+        links
+            .into_iter()
+            .find(|(at, _)| at == link)
+            .map(|(_, at)| at),
+    )
+}
+
+fn storage_behind(gate: &PathGate, link: &Path, at: &Path) -> Option<SourceRootBinding> {
+    let link = link.to_path_buf();
+    gate.ask(at, move || {
+        SourceRootBinding::inspect(&std::fs::canonicalize(link).ok()?)
+    })
+    .flatten()
+}
+
+/// Answers, for one scan or preview, whether a game that was not found lies
+/// behind a folder link whose storage is away. Each link is looked at once,
+/// and storage that does not answer is not waited for.
 pub(super) struct LinkedFolders {
     remembered: Remembered,
-    links: HashMap<PathBuf, Vec<PathBuf>>,
-    away: HashMap<PathBuf, bool>,
+    gate: PathGate,
+    /// By folder: the links above its games, or none when that is not known.
+    links: HashMap<PathBuf, Option<Vec<Link>>>,
+    states: BTreeMap<PathBuf, Option<FolderState>>,
 }
 
 impl LinkedFolders {
     pub(super) fn new(database: &Path) -> Self {
         Self {
             remembered: Remembered::load(database),
+            gate: PathGate::new(),
             links: HashMap::new(),
-            away: HashMap::new(),
+            states: BTreeMap::new(),
         }
     }
 
@@ -141,13 +190,28 @@ impl LinkedFolders {
         let links = self
             .links
             .entry(folder.to_path_buf())
-            .or_insert_with(|| links_above(root, game).map(Path::to_path_buf).collect());
-        links.iter().any(|link| {
-            *self.away.entry(link.clone()).or_insert_with(|| {
-                linked_folder_state(link, self.remembered.storage_of(link))
-                    != LinkedFolderState::Same
-            })
+            .or_insert_with(|| links_above(&self.gate, root, game));
+        let Some(links) = links else {
+            return true;
+        };
+        links.iter().any(|(link, at)| {
+            let state = self.states.entry(link.clone()).or_insert_with(|| {
+                let (looked, seen) = (link.clone(), self.remembered.storage_of(link).cloned());
+                self.gate
+                    .ask(at, move || look_at_link(&looked, seen.as_ref()))
+                    .unwrap_or(Some(FolderState::NotResponding))
+            });
+            withholds(*state)
         })
+    }
+
+    /// The links met that lead to other storage than was scanned.
+    pub(super) fn on_other_storage(self) -> Vec<PathBuf> {
+        self.states
+            .into_iter()
+            .filter(|(_, state)| *state == Some(FolderState::NotConfirmed))
+            .map(|(link, _)| link)
+            .collect()
     }
 }
 
@@ -309,39 +373,43 @@ impl Database {
     }
 
     /// Remembers which storage the folder links led to under which a scan
-    /// found `games`. Best effort: without it an empty place is still
-    /// recognised, only another disk in its place is not.
+    /// found `games`. Other storage than the remembered one never takes its
+    /// place here ([`Self::accept_linked_storage`] does that). Best effort:
+    /// without it an empty place is still recognised, only another disk in
+    /// its place is not.
     pub(super) fn remember_linked_storage<'a>(
         &self,
         root: &Path,
         games: impl Iterator<Item = &'a Path>,
     ) {
+        let gate = PathGate::new();
         let mut folders = HashSet::new();
-        let mut links = HashSet::new();
+        let mut links: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
         for game in games {
             if let Some(folder) = game.parent()
                 && folders.insert(folder)
             {
-                links.extend(links_above(root, game).map(Path::to_path_buf));
+                links.extend(links_above(&gate, root, game).unwrap_or_default());
             }
         }
         let mut remembered = Remembered::load(&self.path);
         let before = remembered.linked.clone();
         // A link that is gone, or is a folder now, has nothing to remember.
-        remembered
-            .linked
-            .retain(|seen| !seen.link.starts_with(root) || crate::scan_links::is_link(&seen.link));
-        for link in links {
-            let Some(storage) = std::fs::canonicalize(&link)
-                .ok()
-                .and_then(|target| SourceRootBinding::inspect(&target))
-            else {
+        remembered.linked.retain(|seen| {
+            !seen.link.starts_with(root) || link_at(&gate, root, &seen.link) != Some(None)
+        });
+        for (link, at) in links {
+            let Some(storage) = storage_behind(&gate, &link, &at) else {
                 continue;
             };
-            remembered.linked.retain(|seen| seen.link != link);
-            remembered.linked.push(LinkedStorage { link, storage });
+            if remembered
+                .storage_of(&link)
+                .is_some_and(|seen| !storage.same_storage(seen))
+            {
+                continue;
+            }
+            remembered.set(link, storage);
         }
-        remembered.linked.sort_by(|a, b| a.link.cmp(&b.link));
         if remembered.linked != before
             && let Err(error) = remembered.save(&self.path)
         {
@@ -349,23 +417,44 @@ impl Database {
         }
     }
 
+    /// The person's word that the storage `link` leads to now is the right
+    /// one. Changes no game entry: the next scan compares with this storage.
+    pub fn accept_linked_storage(&self, link: &Path) -> Result<()> {
+        let gate = PathGate::new();
+        let storage = link
+            .parent()
+            .and_then(|root| link_at(&gate, root, link)?)
+            .and_then(|at| storage_behind(&gate, link, &at))
+            .ok_or_else(|| {
+                ArchiveFsError::Database(format!("{} cannot be reached now", link.display()))
+            })?;
+        let mut remembered = Remembered::load(&self.path);
+        remembered.set(link.to_path_buf(), storage);
+        remembered.save(&self.path)
+    }
+
     /// The remembered folder links under `root` whose storage is not the one
     /// that was scanned, each looked at through `gate`.
     pub(crate) fn linked_folder_states(
         &self,
         root: &Path,
-        gate: &crate::bounded_paths::PathGate,
-    ) -> Vec<(PathBuf, Option<LinkedFolderState>)> {
+        gate: &PathGate,
+    ) -> Vec<(PathBuf, FolderState)> {
         Remembered::load(&self.path)
             .linked
             .into_iter()
-            .filter(|seen| seen.link.starts_with(root) && crate::scan_links::is_link(&seen.link))
-            .map(|seen| {
-                let link = seen.link.clone();
-                let state = gate.ask(&seen.link, move || {
-                    linked_folder_state(&link, Some(&seen.storage))
-                });
-                (seen.link, state)
+            .filter(|seen| seen.link.starts_with(root))
+            .filter_map(|seen| {
+                let state = match link_at(gate, root, &seen.link) {
+                    None => Some(FolderState::NotResponding),
+                    Some(None) => None,
+                    Some(Some(at)) => {
+                        let link = seen.link.clone();
+                        gate.ask(&at, move || look_at_link(&link, Some(&seen.storage)))
+                            .unwrap_or(Some(FolderState::NotResponding))
+                    }
+                };
+                Some((seen.link, state?))
             })
             .collect()
     }
@@ -400,10 +489,11 @@ mod tests {
         /// `count` games in `folder`.
         fn fill(&self, folder: &Path, count: usize) {
             fs::create_dir_all(folder).unwrap();
+            let system = folder.file_name().unwrap().to_string_lossy();
             for number in 0..count {
                 fs::write(
-                    folder.join(format!("Game {number}.zip")),
-                    format!("game {number}"),
+                    folder.join(format!("{system} {number}.zip")),
+                    format!("{system} game {number}"),
                 )
                 .unwrap();
             }
@@ -471,7 +561,7 @@ mod tests {
             MissingClassification::SourceUnavailable
         );
         assert!(entry.reason.contains("20 of 20 games"), "{}", entry.reason);
-        let refused = library.remove(&atari.join("Game 1.zip")).unwrap_err();
+        let refused = library.remove(&atari.join("atari2600 1.zip")).unwrap_err();
         assert!(
             refused.to_string().contains("disappeared at once"),
             "{refused}"
@@ -493,7 +583,7 @@ mod tests {
         library.db.confirm_games_gone(&loss).unwrap();
         assert!(library.db.sudden_losses().unwrap().is_empty());
         assert_eq!(library.removable(), 20);
-        library.remove(&atari.join("Game 1.zip")).unwrap();
+        library.remove(&atari.join("atari2600 1.zip")).unwrap();
     }
 
     #[test]
@@ -503,7 +593,7 @@ mod tests {
         library.fill(&atari, 20);
         library.scan();
         for number in 0..6 {
-            fs::remove_file(atari.join(format!("Game {number}.zip"))).unwrap();
+            fs::remove_file(atari.join(format!("atari2600 {number}.zip"))).unwrap();
         }
         assert_eq!(library.scan(), 6);
         assert!(library.db.sudden_losses().unwrap().is_empty());
@@ -528,49 +618,94 @@ mod tests {
         assert!(library.db.sudden_losses().unwrap().is_empty());
     }
 
-    /// The links between the library folder and a game, and what they lead to.
     #[test]
-    fn a_linked_folder_is_away_when_empty_gone_or_on_other_storage() {
-        let library = Library::new();
+    fn a_linked_folder_keeps_the_storage_it_was_scanned_on_until_other_storage_is_accepted() {
+        let mut library = Library::new();
         let disk = library.path("disk");
         library.fill(&disk.join("set"), 1);
         library.fill(&library.games().join("nes"), 1);
-        let mut library = library;
         library.scan();
-        let link = library.games().join("atari2600");
+        let (games, link) = (library.games(), library.games().join("atari2600"));
         symlink(&disk, &link).unwrap();
-        let game = link.join("set/Game 0.zip");
+        let game = link.join("set/set 0.zip");
         assert_eq!(
-            links_above(&library.games(), &game).collect::<Vec<_>>(),
-            [link.as_path()]
+            links_above(&PathGate::new(), &games, &game).unwrap(),
+            [(link.clone(), link.clone())]
         );
-        let away = || LinkedFolders::new(&library.db.path).storage_is_away(&library.games(), &game);
-        assert!(!away(), "the first look has nothing to compare with");
-        library
-            .db
-            .remember_linked_storage(&library.games(), std::iter::once(game.as_path()));
-        assert!(!away());
-        let states = |library: &Library| {
-            storage_findings(&library.db, &crate::bounded_paths::PathGate::new())
+        let away = || LinkedFolders::new(&library.db.path).storage_is_away(&games, &game);
+        let remember = || {
+            library
+                .db
+                .remember_linked_storage(&games, std::iter::once(game.as_path()))
+        };
+        let states = || {
+            storage_findings(&library.db, &PathGate::new())
                 .unwrap()
                 .into_iter()
                 .filter(|finding| finding.folder == link)
                 .map(|finding| finding.state)
                 .collect::<Vec<_>>()
         };
+        assert!(!away(), "the first look has nothing to compare with");
+        remember();
+        assert!(!away());
+        assert!(states().is_empty());
+
+        // Deleted on the disk that was scanned: that is no disk that is away.
         let kept = library.path("kept");
         fs::rename(&disk, &kept).unwrap();
-        assert!(away(), "the place is gone");
-        assert_eq!(states(&library), [FolderState::Away]);
+        assert_eq!((states(), away()), (vec![FolderState::FolderGone], false));
         fs::create_dir(&disk).unwrap();
-        assert!(away(), "only the empty place is there");
-        assert_eq!(states(&library), [FolderState::Away]);
-        fs::write(disk.join("other.zip"), "other").unwrap();
-        assert!(away(), "another disk is there");
-        assert_eq!(states(&library), [FolderState::NotConfirmed]);
+        assert_eq!((states(), away()), (vec![FolderState::FolderEmpty], false));
+
+        // Another disk with games of its own: scans do not make it the one.
+        fs::create_dir(disk.join("set")).unwrap();
+        fs::write(disk.join("set/other.zip"), "other").unwrap();
+        for _ in 0..2 {
+            assert_eq!((states(), away()), (vec![FolderState::NotConfirmed], true));
+            remember();
+        }
+        let mut met = LinkedFolders::new(&library.db.path);
+        met.storage_is_away(&games, &game);
+        assert_eq!(met.on_other_storage(), std::slice::from_ref(&link));
+        library.db.accept_linked_storage(&link).unwrap();
+        assert_eq!((states(), away()), (Vec::new(), false));
+
+        // The same empty or absent place, when the scanned disk was another.
+        let mut remembered = Remembered::load(&library.db.path);
+        remembered.linked[0].storage.filesystem_type ^= 0x55;
+        remembered.save(&library.db.path).unwrap();
         fs::remove_dir_all(&disk).unwrap();
-        fs::rename(&kept, &disk).unwrap();
-        assert!(!away());
-        assert!(states(&library).is_empty());
+        assert_eq!((states(), away()), (vec![FolderState::Away], true));
+        fs::create_dir(&disk).unwrap();
+        assert_eq!((states(), away()), (vec![FolderState::Away], true));
+    }
+
+    #[test]
+    fn a_linked_mount_that_does_not_answer_is_given_up_and_counts_as_away() {
+        let library = Library::new();
+        let disk = library.path("disk");
+        library.fill(&disk, 1);
+        let link = library.games().join("nes");
+        symlink(&disk, &link).unwrap();
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {} rw - nfs4 server:/x rw\n",
+            disk.display()
+        );
+        let gate = PathGate::with(
+            crate::repair::duplicate_storage::StorageMap::from_mountinfo(&table),
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(5),
+        );
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(gate.ask(&disk, move || held.recv().is_ok()), None);
+        let mut linked = LinkedFolders::new(&library.db.path);
+        linked.gate = gate;
+        linked
+            .links
+            .insert(link.clone(), Some(vec![(link.clone(), disk)]));
+        assert!(linked.storage_is_away(&library.games(), &link.join("nes 0.zip")));
+        assert_eq!(linked.states[&link], Some(FolderState::NotResponding));
+        drop(release);
     }
 }

@@ -193,6 +193,9 @@ pub struct ForgetMissingPlan {
     /// Folders that lost most of their games at once and wait for a person's
     /// word ([`Database::confirm_games_gone`]); their games are not offered.
     pub unconfirmed_losses: Vec<super::SuddenLoss>,
+    /// Folder links that lead to other storage than was scanned, with games
+    /// that were on it ([`Database::accept_linked_storage`]).
+    pub other_storage: Vec<PathBuf>,
     database_path: PathBuf,
     epoch: i64,
     configured_roots: Vec<PathBuf>,
@@ -625,7 +628,7 @@ impl Database {
                 }
             };
             let (classification, reason, evidence) = match (classification, unconfirmed.of(a.id)) {
-                (MissingClassification::ConfirmedMissing, Some(loss)) => (
+                (class, Some(loss)) if is_removable(class) => (
                     MissingClassification::SourceUnavailable,
                     format!(
                         "{}. Connect it and scan again, or confirm that these games are gone",
@@ -690,6 +693,7 @@ impl Database {
             counts,
             entries,
             unconfirmed_losses: unconfirmed.losses,
+            other_storage: linked.on_other_storage(),
             database_path: self.path.clone(),
             epoch,
             configured_roots: configured_roots.to_vec(),

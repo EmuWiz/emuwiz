@@ -3,50 +3,29 @@
 //! found; nothing is looked at here.
 
 use super::App;
+use super::home_blue::front::{storage_line, storage_title};
 use super::routes::{Route, Section};
 use crate::ui::components::{ActionStyle, action_button, card};
-use archivefs_core::catalogue_health::FolderState;
 use eframe::egui;
 
 const FOLDERS_NAMED: usize = 5;
 
-fn line(state: FolderState, folder: &str, games: usize) -> String {
-    let games = match games {
-        0 => String::new(),
-        1 => " 1 game is kept in your list.".into(),
-        many => format!(" {many} games are kept in your list."),
-    };
-    match state {
-        FolderState::Away => format!("{folder} is not connected, or is empty.{games}"),
-        FolderState::NotResponding => format!("{folder} does not answer.{games}"),
-        FolderState::NotConfirmed => {
-            format!(
-                "{folder} is there, but it does not look like the storage that was scanned.{games}"
-            )
-        }
-    }
-}
-
 impl App {
     pub(super) fn doctor_storage_card(&mut self, ui: &mut egui::Ui) {
-        let away = &self.library.storage_away;
+        let away = &self.library.storage_findings;
         if away.is_empty() {
             return;
         }
         let (mut folders, mut missing) = (false, false);
         card(ui, |ui| {
-            ui.strong("Some of your game storage is not available");
+            ui.strong(storage_title(away));
             for (finding, games) in away.iter().take(FOLDERS_NAMED) {
-                ui.label(line(
-                    finding.state,
-                    &finding.folder.to_string_lossy(),
-                    *games,
-                ));
+                ui.label(storage_line(finding, *games));
             }
             if let Some(more @ 1..) = away.len().checked_sub(FOLDERS_NAMED) {
                 ui.label(format!("And {more} more folders."));
             }
-            ui.label("EmuWiz does not treat these games as deleted. Connect the drive or network folder, then scan your library again.");
+            ui.label("Nothing has been removed from your library. If a drive or network folder is not connected, connect it and scan your library again.");
             ui.horizontal_wrapped(|ui| {
                 folders =
                     action_button(ui, "Review game folders", ActionStyle::Primary, true).clicked();
@@ -68,7 +47,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::gui_v2::tests::{fixture, frame, text};
-    use archivefs_core::catalogue_health::FolderFinding;
+    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 
     #[test]
     fn doctor_names_storage_that_is_not_available_and_says_the_games_are_kept() {
@@ -81,21 +60,20 @@ mod tests {
             frame(&context, app, [1440.0, 1600.0]);
             text(&frame(&context, app, [1440.0, 1600.0])).join("\n")
         };
-        assert!(!shown(&mut app).contains("game storage is not available"));
+        assert!(!shown(&mut app).contains("Unavailable storage"));
         let mut library = (*app.library).clone();
-        library.set_storage(&[FolderFinding {
-            folder: "/emuwiz-test/disk".into(),
-            state: FolderState::Away,
-        }]);
-        library.storage_away[0].1 = 1200;
+        library.storage_findings = vec![(
+            FolderFinding {
+                folder: "/emuwiz-test/disk".into(),
+                state: FolderState::Away,
+            },
+            1200,
+        )];
         app.library = std::sync::Arc::new(library);
         let text = shown(&mut app);
+        assert!(text.contains("Unavailable storage: 1,200 games"), "{text}");
         assert!(
-            text.contains("Some of your game storage is not available"),
-            "{text}"
-        );
-        assert!(
-            text.contains("/emuwiz-test/disk is not connected, or is empty. 1200 games are kept"),
+            text.contains("/emuwiz-test/disk · 1,200 games: the drive or mount is not connected"),
             "{text}"
         );
     }

@@ -7,17 +7,23 @@
 
 use eframe::egui::{self, RichText};
 
+mod look;
 mod showcase;
 
+pub(super) use look::tool_tile;
+
 use super::{library::Game, simple_shell::palette};
-use crate::ui::theme::{self, blue};
+use crate::ui::{
+    neon,
+    theme::{self, blue},
+};
 
 /// Below this page width Blue Game Details keeps the single column.
 pub(super) const SIDE_BY_SIDE_MIN_WIDTH: f32 = 1100.0;
-/// The hero cover: 3:4, about 230 wide at 1920.
-pub(super) const HERO_COVER: egui::Vec2 = egui::vec2(232.0, 309.0);
+/// The hero cover: 3:4, about 250 wide at 1920.
+pub(super) const HERO_COVER: egui::Vec2 = egui::vec2(252.0, 336.0);
 
-/// The hero panel around the cover, title and actions.
+/// A plain leading panel; the Mounts page uses it.
 pub(super) fn hero_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(blue::CARD_SURFACE_TOP)
@@ -31,21 +37,17 @@ pub(super) fn hero_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(theme::SPACE_MD);
 }
 
-/// One card in the right-hand column, with an optional title.
+/// One card in the right-hand column, with an optional title: the shared
+/// lit panel, clear enough to read over the artwork.
 pub(super) fn side_card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(blue::CARD_SURFACE_TOP)
-        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
-        .corner_radius(14)
-        .inner_margin(egui::Margin::same(18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if !title.is_empty() {
-                ui.label(theme::card_title(title));
-                ui.add_space(6.0);
-            }
-            add(ui);
-        });
+    let accent = (!title.is_empty()).then_some(blue::CYAN);
+    neon::panel(ui, accent, |ui| {
+        if !title.is_empty() {
+            ui.label(theme::card_title(title));
+            ui.add_space(6.0);
+        }
+        add(ui);
+    });
     ui.add_space(theme::SPACE_MD);
 }
 

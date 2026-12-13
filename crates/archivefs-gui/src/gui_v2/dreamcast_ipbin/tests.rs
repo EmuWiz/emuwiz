@@ -44,7 +44,7 @@ fn dreamcast_ipbin_panel_has_explicit_read_only_flow_and_disabled_apply() {
     assert!(text.contains("Inspect / refresh IP.BIN"));
     assert!(text.contains("Preview DCP contents & compatibility"));
     assert!(text.contains("Apply unavailable"));
-    assert!(text.contains("Mr Wiz · Why this is blocked"));
+    assert!(text.contains("Mr Wizzy · Why this is blocked"));
     assert!(text.contains("Patch compatibility cannot yet be established reliably"));
     assert!(text.contains("independently reviewed binding"));
     assert!(text.contains("DAT match alone"));
@@ -71,7 +71,7 @@ fn dcp_refusal_wraps_at_small_widths_and_apply_stays_disabled() {
             });
         });
         let text = text(&output.shapes);
-        assert!(text.contains("Mr Wiz · Why this is blocked"));
+        assert!(text.contains("Mr Wizzy · Why this is blocked"));
         assert!(text.contains("Your original media stays untouched"));
         assert!(text.contains("Apply DCP to disc image"));
     }

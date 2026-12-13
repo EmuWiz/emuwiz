@@ -281,6 +281,8 @@ pub(super) enum Command {
     /// a fresh preview.
     MissingGone {
         losses: Vec<archivefs_core::catalogue_health::SuddenLoss>,
+        /// Folder links whose storage the person replaced.
+        storage: Vec<std::path::PathBuf>,
     },
     MissingApply {
         token: String,
@@ -889,8 +891,8 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::MissingPreview => Ok(Payload::MissingPreview(Box::new(
             super::missing_review::preview()?,
         ))),
-        Command::MissingGone { losses } => Ok(Payload::MissingPreview(Box::new(
-            super::missing_review::confirm_gone(&losses)?,
+        Command::MissingGone { losses, storage } => Ok(Payload::MissingPreview(Box::new(
+            super::missing_review::confirm_gone(&losses, &storage)?,
         ))),
         Command::MissingApply { token } => Ok(Payload::MissingApplied(Box::new(
             super::missing_review::apply(&token)?,
