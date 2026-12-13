@@ -423,16 +423,6 @@ impl KnownDiscovery {
         }
     }
 
-    /// Whether a library game on `platform` with this title is named by the
-    /// entry. A name is a hint only: Explore still checks the file itself.
-    pub fn is_named_by(&self, platform: &str, title: &str) -> bool {
-        let wanted = normalise(without_game_extension(title));
-        !wanted.is_empty()
-            && crate::canonical_platform_for_alias(&self.system)
-                == crate::canonical_platform_for_alias(platform)
-            && self.names(&wanted)
-    }
-
     /// Screenshot names that are safe to join to the evidence folder: bare
     /// file names ending png/jpg/jpeg, no directories, no `..`, no control
     /// characters.
