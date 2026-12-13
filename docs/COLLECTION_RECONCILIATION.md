@@ -441,6 +441,14 @@ How a repair runs:
 - **Preview:** every proposed link with its new target, and every link left alone with why.
   Planning refuses a link outside the library folders, a path that is not a link, and a target
   that is not absolute, is itself a link, or is not a regular, non-empty file.
+- **How sure each file is:** links whose folder was moved are chosen from the start. A file that
+  only shares the link's name is listed apart, says so, and is never chosen unless the person ticks
+  it. "Check the found files by checksum" reads each found file once (local storage only, 16 MiB at
+  most) and looks its SHA-1 up in the person's own catalogues (`repair::link_confirm`): listed under
+  the link's own name is shown as confirmed, and a name-only file is then chosen unless the link is
+  not needed. Listed under another name, or not listed, is said and changes no choice.
+- **Never into an archive mount:** a target on a FUSE or network mount is refused. A link into a
+  ratarmount folder would work only while that mount is up, and break again without it.
 - **Only what the check saw:** each change carries the link text the check read and the found
   file's device and inode. Planning, the check before each part and the apply step refuse a link
   that now says anything else, or a target that is now another file object (a copy put in its
