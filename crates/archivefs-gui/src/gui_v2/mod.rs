@@ -174,6 +174,7 @@ mod routes;
 mod saturn_manifest;
 mod save_centre_rows;
 mod save_compatibility;
+mod save_content_hints;
 mod save_continuity_page;
 mod save_manager;
 mod save_snapshots;
@@ -2639,6 +2640,7 @@ impl App {
                                     adopted,
                                     state_names,
                                     name_matches,
+                                    content_hints,
                                     modified,
                                     generation,
                                 } => {
@@ -2650,6 +2652,7 @@ impl App {
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
+                                        self.saves_states.content_hints = content_hints;
                                         self.saves_states.modified = modified;
                                         self.saves_states.row_games = self
                                             .saves_states

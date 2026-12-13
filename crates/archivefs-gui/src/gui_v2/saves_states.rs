@@ -55,6 +55,8 @@ pub(super) struct SavesStatesState {
     pub(super) state_names: archivefs_core::save_library::state_names::Associations,
     /// Each listed state's file-name match, as the inventory worker found it.
     pub(super) name_matches: NameMatches,
+    /// What an unmatched save's own contents suggest, read by the worker.
+    pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
     pub(super) modified: super::save_centre_rows::Modified,
     /// The library game each listed save is verifiably tied to (the same
@@ -710,6 +712,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                         record,
                         RowContext {
                             game: app.saves_states.row_games.get(&record.path),
+                            hint: app.saves_states.content_hints.get(&record.path),
                             modified: &app.saves_states.modified,
                             now,
                             imagery: &mut app.imagery,
@@ -1472,6 +1475,9 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                         theme::warning(ui),
                         "Not matched to a game yet. EmuWiz never guesses from a file name.",
                     );
+                    if let Some(hint) = row.hint {
+                        super::save_content_hints::show(ui, hint);
+                    }
                 }
                 if let Some(origin) = record.sram_origin.as_ref() {
                     let (label, good) = match origin.state {
@@ -1573,6 +1579,7 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
 /// last changed, "now", and the picture caches.
 pub(super) struct RowContext<'a> {
     pub game: Option<&'a super::save_centre_rows::RowGame>,
+    pub hint: Option<&'a super::save_content_hints::ContentHint>,
     pub modified: &'a super::save_centre_rows::Modified,
     pub now: i64,
     pub imagery: &'a mut super::imagery::Imagery,

@@ -90,7 +90,10 @@ pub fn content_evidence(bytes: Vec<u8>) -> SaveContentEvidence {
         Err(OpenError::Blank) => SaveContentEvidence::Blank,
         Err(OpenError::Damaged { game, .. }) => SaveContentEvidence::Damaged { game },
         Err(OpenError::Ambiguous(games)) => SaveContentEvidence::Ambiguous(games),
-        Err(OpenError::Unsupported) => SaveContentEvidence::Unknown,
+        // Template cases belong to the user-template path, not to detection.
+        Err(OpenError::Unsupported | OpenError::BuiltIn(_) | OpenError::Template(_)) => {
+            SaveContentEvidence::Unknown
+        }
     }
 }
 
