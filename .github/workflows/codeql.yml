@@ -56,6 +56,7 @@ jobs:
         run: |
           scripts/codeql-rust-relevant.sh --self-test
           scripts/codeql-pr-languages.sh --self-test
+          python3 -B scripts/test_gitlab_route.py
       - id: decide
         name: Does this change reach the Rust build?
         env:
@@ -184,17 +185,46 @@ jobs:
       needs.rust-relevance.outputs.rust == 'true' &&
       !(github.event_name == 'pull_request' && github.event.pull_request.draft)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Up to 75 minutes waiting for a labelled pull request's GitLab run, then a
+    # full scan here if that did not produce an acceptable result.
+    timeout-minutes: 180
     permissions:
       actions: read
       contents: read
+      pull-requests: read
+      statuses: read
       security-events: write
     steps:
       - uses: actions/checkout@v5
+      # A pull request labelled gitlab-codeql may be analysed on GitLab's runners
+      # instead (docs/GITLAB_CI.md). The step accepts only a result for this exact
+      # tree and head, with main's CodeQL version and rule count and no finding
+      # main does not already have. Anything else, any error included, scans here.
+      - id: gitlab
+        name: Take a verified GitLab analysis, if one was dispatched
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B scripts/gitlab_route.py await "$PR" "$HEAD_SHA" "$GITHUB_SHA" "$RUNNER_TEMP/gitlab-rust.sarif"
+      - id: reuse
+        name: Upload the verified GitLab analysis as this job's result
+        if: steps.gitlab.outputs.used == 'true'
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/gitlab-rust.sarif
+          category: /language:rust
       - uses: github/codeql-action/init@v4
+        if: steps.reuse.outcome != 'success'
         with:
           languages: rust
           build-mode: none
       - uses: github/codeql-action/analyze@v4
+        if: steps.reuse.outcome != 'success'
         with:
           category: /language:rust

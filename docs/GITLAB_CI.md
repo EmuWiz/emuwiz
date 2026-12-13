@@ -1,0 +1,83 @@
+# GitLab as extra compute
+
+GitHub is the source of truth and alone controls pull requests, `main` and merging. GitLab
+(`gitlab.com/emuwiz/emuwiz`, project 89748103) only adds runners. Fox (`wp-ci`) stays the
+optional development tester. One coordinating machine ("Saltbox") moves work between them.
+
+## What runs where
+
+| Work | Runs on |
+|---|---|
+| Required checks, merging, `main` | GitHub |
+| Rust CodeQL of a pull request | GitHub, or GitLab when the pull request is labelled `gitlab-codeql` |
+| Extra full build, tests or lint | GitLab, only when labelled `gitlab-build`, `gitlab-test` or `gitlab-lint` |
+| Rust CodeQL of `main`, releases | GitHub only |
+
+Nothing goes to GitLab unless a label asks. Only branches of this repository are dispatched,
+never forks. GitLab results other than CodeQL are advisory commit statuses and cannot
+replace a required check.
+
+## How it works
+
+1. Every 2 minutes cron runs `gitlab_route.py tick` on Saltbox. For each labelled open pull
+   request it pushes the exact commit to a disposable GitLab ref (`ci/gh-pr-N` or
+   `ci-dev/gh-pr-N--MODE`) and starts one pipeline. CodeQL runs GitHub's merge commit; the
+   other jobs run the head commit. An identical running or successful pipeline is reused.
+   A new head, a closed pull request or a removed label cancels the pipeline it started.
+2. Results become commit statuses `gitlab/test`, `gitlab/build`, `gitlab/lint` and
+   `gitlab/codeql-upload` on the head commit. Result files are kept, with their checksums
+   checked, under `~/.local/state/emuwiz-gitlab-route/results/<commit>/`.
+3. For CodeQL, Saltbox checks the manifest (commit, CodeQL version, suite, SARIF digest),
+   the rule count and the extraction figures, compares the findings with `main`'s latest
+   native analysis, and uploads the SARIF to GitHub code scanning. It uploads only when
+   there is no finding that `main` does not already have.
+4. The required job `Analyze (rust)` checks the labelled pull request again for itself:
+   same source tree and head, `main`'s CodeQL version and rule count, no new finding,
+   status posted by the repository owner. Only then does it upload that analysis as its
+   own result and skip the scan. In every other case, errors included, it scans on GitHub.
+
+GitHub holds no GitLab credential, and nothing is made public: GitLab job files stay
+private, and SARIF travels only through GitHub code scanning.
+
+## Failures
+
+| What happened | What you see |
+|---|---|
+| Tests or lint failed, or a test program crashed | status `failure` |
+| GitLab unreachable, runner fault, cancelled, timed out (90 to 100 minutes) | status `error` |
+| Too few GitLab minutes, or the count cannot be read | status `error`, nothing started |
+| CodeQL found something new, or its result was refused | status `failure` or `error`; GitHub scans itself |
+| Coordinator not running | no status; `Analyze (rust)` waits 6 minutes and scans itself |
+
+To retry a failed job on the same commit, remove the label, wait 2 minutes and add it again.
+
+GitLab test containers lack Landlock, non-free `rar` and a few other things, so some tests
+always fail there. `gitlab/test` is green when every failure is on the recorded list
+(`~/emuwiz-audit-ledger/2026-12-10-gitlab-dev/`) and the description says how many. It
+does not mean those tests passed; GitHub runs them for real.
+
+## Minutes and time
+
+50,000 compute minutes a month. Roughly: CodeQL 280 (about 46 minutes on a 16-core runner,
+no quicker than GitHub), tests 140, build 60 to 100, lint 55. New jobs are refused above
+48,500 (`GITLAB_ROUTE_CAP`). `gitlab-ci usage` shows the count, worked out from the job list.
+
+## Who is trusted
+
+A GitLab CodeQL result is only as good as the people who could alter it: the owner's GitHub
+login on Saltbox, the GitLab project token or a GitLab maintainer (both can change the CI
+definition on `gitlab-ci-config`), and the code of the pull request itself, which runs
+inside the job as it does on GitHub. Any of them could in principle produce a clean-looking
+analysis. `main` is always scanned natively, which catches that after merge, not before.
+
+The `ci/*` and `ci-dev/*` refs on GitLab are not protected refs and are not deleted
+automatically.
+
+## Operating it
+
+- Installed copy: `~/emuwiz-audit-ledger/2026-12-13-gitlab-dispatch/gitlab_route.py`, log
+  `tick.log` beside it. Update it by hand after a merge; keep the old file under a new name.
+- Stop: remove the `gitlab_route.py` line with `crontab -e`.
+- Tests: `python3 -B scripts/test_gitlab_route.py` (no network).
+- GitLab CI definition: branch `gitlab-ci-config` on GitLab. Token and its renewal:
+  `~/.config/emuwiz-gitlab-token`, `gl-rotate`; never print it.
