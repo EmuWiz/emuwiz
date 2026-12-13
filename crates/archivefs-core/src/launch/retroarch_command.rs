@@ -404,6 +404,33 @@ pub(crate) fn flatpak_arguments_with_private_copy(
     planned: &[OsString],
     folders: &[PathBuf],
 ) -> Result<Vec<OsString>, String> {
+    with_writable_folders(
+        planned,
+        folders,
+        "EmuWiz's private writable copy of the game",
+    )
+}
+
+/// An already planned `flatpak run` command that also shows the sandbox the
+/// folder EmuWiz made for this one launch (its settings copy and cheat
+/// file), read-write. Nothing else is shown, and only for this launch: no
+/// Flatpak override is written.
+pub(crate) fn flatpak_arguments_with_launch_folder(
+    planned: &[OsString],
+    folder: &std::path::Path,
+) -> Result<Vec<OsString>, String> {
+    with_writable_folders(
+        planned,
+        &[folder.to_path_buf()],
+        "EmuWiz's folder for this launch",
+    )
+}
+
+fn with_writable_folders(
+    planned: &[OsString],
+    folders: &[PathBuf],
+    what: &str,
+) -> Result<Vec<OsString>, String> {
     let application = planned
         .iter()
         .position(|argument| argument == FLATPAK_APP_ID)
@@ -418,11 +445,11 @@ pub(crate) fn flatpak_arguments_with_private_copy(
         .ok_or("the Flatpak RetroArch command is not the one EmuWiz planned")?;
     let mut visibility = VisibilityPlan::new();
     for folder in folders {
-        visibility.read_write(folder, "EmuWiz's private writable copy of the game");
+        visibility.read_write(folder, what);
     }
-    let options = visibility.flatpak_options().map_err(|error| {
-        format!("the private copy cannot be shown to the Flatpak RetroArch: {error}")
-    })?;
+    let options = visibility
+        .flatpak_options()
+        .map_err(|error| format!("{what} cannot be shown to the Flatpak RetroArch: {error}"))?;
     let mut arguments = planned[..application].to_vec();
     for option in options {
         let mut read_only = option.clone();

@@ -38,7 +38,7 @@ use archivefs_core::launch::retroarch_cheat_candidates::{
     ExcludedCheat, retroarch_launch_candidates,
 };
 use archivefs_core::launch::retroarch_overrides::discover_retroarch_overrides;
-use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
+use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_cheat_launch};
 use archivefs_core::patch_manager::{
     CheatPackAssociation, CheatPackCatalogueGame, CheatPackLimits, UserCheatLibraryGame,
     preview_cheat_pack,
@@ -267,11 +267,6 @@ pub(super) fn unavailable_reason(
             "Cheats are not available for multi-disc games (they launch through a playlist). The game launches normally.",
         );
     }
-    if request.profile.profile_kind == ProfileKind::Flatpak {
-        return Some(
-            "Cheats are not supported for a Flatpak RetroArch. The game launches normally.",
-        );
-    }
     None
 }
 
@@ -455,12 +450,13 @@ pub(super) fn launch_selection_protected(
 ) -> Result<RetroArchCheatLaunch, String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
     let filesystem = HostReadOnlyFilesystem;
-    let command = preflight_retroarch_launch(request, &filesystem, environment).map_err(|e| {
-        refuse(
-            symlinked_settings_explanation(request, &filesystem, environment)
-                .unwrap_or_else(|| preflight_message(e)),
-        )
-    })?;
+    let command =
+        preflight_retroarch_cheat_launch(request, &filesystem, environment).map_err(|e| {
+            refuse(
+                symlinked_settings_explanation(request, &filesystem, environment)
+                    .unwrap_or_else(|| preflight_message(e)),
+            )
+        })?;
     if selection
         .expected_executable
         .as_ref()

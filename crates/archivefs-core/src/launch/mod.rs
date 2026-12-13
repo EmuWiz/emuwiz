@@ -405,9 +405,9 @@ pub use execution::{
     LaunchExitReport, LaunchPreflightError, LaunchPreflightErrorKind, LaunchSpawnError,
     LaunchedRetroArchProcess, PreparedRetroArchLaunch, RetroArchLaunchRequest,
     apply_zipped_cartridge_save_safety, preflight_and_launch_retroarch,
-    preflight_and_launch_retroarch_with_playlist, preflight_retroarch_launch,
-    preflight_retroarch_launch_with_playlist, prepare_retroarch_launch_with_playlist,
-    spawn_retroarch, zipped_cartridge_save_findings,
+    preflight_and_launch_retroarch_with_playlist, preflight_retroarch_cheat_launch,
+    preflight_retroarch_launch, preflight_retroarch_launch_with_playlist,
+    prepare_retroarch_launch_with_playlist, spawn_retroarch, zipped_cartridge_save_findings,
 };
 pub use fbneo_command::{
     FBNEO_SUPPORTED_PLATFORM_ID, FbneoCommand, FbneoCommandPlan, FbneoIdentityEvidence,

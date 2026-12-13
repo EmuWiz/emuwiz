@@ -10,10 +10,12 @@
 //! read/write. Visibility that cannot be established fails closed; nothing
 //! here executes a process or writes a file.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::emulator_environment::retroarch::FLATPAK_APP_ID;
 use crate::launch::retroarch_resource_projection::approved_retroarch_launch_root;
 
 /// How the executable that will be spawned reaches RetroArch.
@@ -315,6 +317,33 @@ pub struct RetroArchLaunchResources<'a> {
     pub states: &'a Path,
 }
 
+impl RetroArchLaunchResources<'_> {
+    /// Names the first one `reachable(path, write)` denies.
+    fn all_reachable(
+        &self,
+        reachable: impl Fn(&Path, bool) -> bool,
+    ) -> Result<(), RetroArchRootError> {
+        let checks: [(&'static str, Option<&Path>, bool); 5] = [
+            ("launch workspace", Some(self.workspace), true),
+            ("game content", Some(self.content), false),
+            ("emulator core", self.core, false),
+            ("save directory", Some(self.saves), true),
+            ("save-state directory", Some(self.states), true),
+        ];
+        for (resource, path, write) in checks {
+            if let Some(path) = path
+                && !reachable(path, write)
+            {
+                return Err(RetroArchRootError::ResourceNotVisible {
+                    resource,
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Proves that RetroArch, launched via `executable`, can reach every resource
 /// in `needs`; otherwise names the first one it cannot. A native RetroArch
 /// shares the host filesystem. An unknown sandbox is refused. For Flatpak the
@@ -334,30 +363,46 @@ pub fn ensure_retroarch_resources_visible(
                 .ok_or_else(|| RetroArchRootError::FlatpakPermissionsUnavailable(app_id.clone()))?;
             let filesystems = FlatpakFilesystems::load(host, &app_id)
                 .ok_or(RetroArchRootError::FlatpakPermissionsUnavailable(app_id))?;
-            let checks: [(&'static str, Option<&Path>, bool); 5] = [
-                ("launch workspace", Some(needs.workspace), true),
-                ("game content", Some(needs.content), false),
-                ("emulator core", needs.core, false),
-                ("save directory", Some(needs.saves), true),
-                ("save-state directory", Some(needs.states), true),
-            ];
-            for (resource, path, write) in checks {
-                let Some(path) = path else { continue };
-                let reachable = if write {
+            needs.all_reachable(|path, write| {
+                if write {
                     filesystems.grants_read_write(host, path)
                 } else {
                     filesystems.grants_read(host, path)
-                };
-                if !reachable {
-                    return Err(RetroArchRootError::ResourceNotVisible {
-                        resource,
-                        path: path.to_path_buf(),
-                    });
                 }
-            }
-            Ok(())
+            })
         }
     }
+}
+
+/// [`ensure_retroarch_resources_visible`] for a `flatpak run` command EmuWiz
+/// planned itself: the proof is the folders that command shows the sandbox
+/// for this launch, and the application's own data folder. What the
+/// installation grants besides is not relied on.
+pub fn ensure_planned_flatpak_resources_visible(
+    arguments: &[OsString],
+    needs: &RetroArchLaunchResources<'_>,
+    host: Option<&FlatpakHost>,
+) -> Result<(), RetroArchRootError> {
+    let own = host
+        .ok_or_else(|| RetroArchRootError::FlatpakPermissionsUnavailable(FLATPAK_APP_ID.into()))?
+        .home
+        .join(".var/app")
+        .join(FLATPAK_APP_ID);
+    let shown: Vec<(&Path, bool)> = arguments
+        .iter()
+        .take_while(|argument| *argument != FLATPAK_APP_ID)
+        .filter_map(|argument| argument.to_str()?.strip_prefix("--filesystem="))
+        .map(|folder| match folder.strip_suffix(":ro") {
+            Some(folder) => (Path::new(folder), false),
+            None => (Path::new(folder), true),
+        })
+        .collect();
+    needs.all_reachable(|path, write| {
+        path.starts_with(&own)
+            || shown
+                .iter()
+                .any(|(folder, writable)| path.starts_with(folder) && (*writable || !write))
+    })
 }
 
 /// The directory under which a launch's cheat workspace is created: the
@@ -380,6 +425,52 @@ pub fn select_retroarch_approved_root(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_planned_flatpak_launch_is_judged_by_what_its_own_command_shows() {
+        let host = layout().host;
+        let own = host.home.join(".var/app").join(FLATPAK_APP_ID);
+        let (saves, states) = (own.join("config/saves"), own.join("config/states"));
+        let core = own.join("config/cores/a.so");
+        let needs = RetroArchLaunchResources {
+            workspace: Path::new("/data/launches/one"),
+            content: Path::new("/games/nes/Game.nes"),
+            core: Some(&core),
+            saves: &saves,
+            states: &states,
+        };
+        let planned: Vec<OsString> = ["run", "--filesystem=/games/nes:ro", FLATPAK_APP_ID, "-L"]
+            .map(OsString::from)
+            .to_vec();
+        let check = |arguments: &[OsString], needs: &RetroArchLaunchResources<'_>| {
+            ensure_planned_flatpak_resources_visible(arguments, needs, Some(&host))
+        };
+        let missing = |result: Result<(), RetroArchRootError>| match result {
+            Err(RetroArchRootError::ResourceNotVisible { resource, .. }) => resource,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(missing(check(&planned, &needs)), "launch workspace");
+        let shown = crate::launch::retroarch_command::flatpak_arguments_with_launch_folder(
+            &planned,
+            needs.workspace,
+        )
+        .unwrap();
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|a| *a == "--filesystem=/data/launches/one")
+                .count(),
+            1
+        );
+        assert_eq!(shown.len(), planned.len() + 1, "nothing else is added");
+        assert_eq!(check(&shown, &needs), Ok(()));
+        // A folder shown read-only is not one saves can go to.
+        let beside = RetroArchLaunchResources {
+            saves: Path::new("/games/nes"),
+            ..needs.clone()
+        };
+        assert_eq!(missing(check(&shown, &beside)), "save directory");
+    }
 
     struct Layout {
         temp: tempfile::TempDir,

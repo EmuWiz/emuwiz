@@ -16,7 +16,7 @@ use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
 use archivefs_core::cheat_finder::retroarch_stdin::session::FinderProgress;
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::DiscoveryEnvironment;
-use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
+use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_cheat_launch};
 use eframe::egui;
 
 use super::LaunchPaths;
@@ -76,7 +76,7 @@ impl App {
 pub(in crate::gui_v2) fn resolve_launch(
     request: RetroArchLaunchRequest,
 ) -> Result<LaunchPaths, String> {
-    let command = preflight_retroarch_launch(
+    let command = preflight_retroarch_cheat_launch(
         &request,
         &HostReadOnlyFilesystem,
         &DiscoveryEnvironment::from_process_environment(),

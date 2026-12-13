@@ -238,11 +238,6 @@ impl Prepared {
             );
         }
         let flatpak = command.selection.profile.profile_kind == ProfileKind::Flatpak;
-        // Play with cheats needs a native RetroArch (refused before this for
-        // a Flatpak); never observed through a sandbox.
-        if flatpak && cheats.is_some() {
-            return Err(UNSUPPORTED_LAUNCH.into());
-        }
         // A launch may measure the installation's own settings values.
         let (scope, defaults) = discover_scope(
             command.selection.profile,
@@ -275,7 +270,13 @@ impl Prepared {
             );
         }
         if flatpak {
-            sandbox_sees_the_same_paths(&scope, &command.arguments)?;
+            sandbox_sees_the_same_paths(
+                &scope,
+                launch_config
+                    .as_ref()
+                    .map(|(config, _)| config.path.as_path()),
+                &command.arguments,
+            )?;
         }
         let ctx = Context {
             cartridge,
@@ -950,10 +951,12 @@ fn flatpak_options(arguments: &[OsString]) -> Result<(Vec<&str>, &[OsString]), S
 /// one holding its settings) and the folders its command grants at the same
 /// paths as the host. The observer compares the paths RetroArch opens with
 /// the settings file, save folder and core proved here, so each must be one
-/// of those: the settings inside the data folder, the core inside it or a
+/// of those: the settings inside the data folder (a launch with cheats has its
+/// own, in a folder granted read-write), the core inside it or a
 /// granted folder, the save folder inside it or a folder granted read-write.
 pub(super) fn sandbox_sees_the_same_paths(
     scope: &Scope,
+    launch_config: Option<&Path>,
     arguments: &[OsString],
 ) -> Result<(), String> {
     let settings = &scope.configuration.path;
@@ -981,6 +984,12 @@ pub(super) fn sandbox_sees_the_same_paths(
     if !scope.selected_core.starts_with(data) && !granted(&scope.selected_core, false) {
         return Err(
             "The Flatpak RetroArch's core is not at the same place inside its sandbox".into(),
+        );
+    }
+    if launch_config.is_some_and(|config| !granted(config, true)) {
+        return Err(
+            "The launch's own settings are not at the same place inside the Flatpak RetroArch's sandbox"
+                .into(),
         );
     }
     if !scope.saves.starts_with(data) && !granted(&scope.saves, true) {

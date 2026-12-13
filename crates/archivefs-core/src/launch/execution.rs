@@ -401,6 +401,27 @@ pub fn preflight_retroarch_launch(
     )
 }
 
+/// [`preflight_retroarch_launch`] for a launch with cheats, which accepts a
+/// Flatpak RetroArch too: the command's `executable` is then the `flatpak`
+/// program ([`own_program`] names RetroArch itself), and the caller shows
+/// the sandbox its own launch folder
+/// ([`super::retroarch_command::flatpak_arguments_with_launch_folder`]).
+///
+/// [`own_program`]: crate::cheat_finder::retroarch_stdin::flatpak::own_program
+pub fn preflight_retroarch_cheat_launch(
+    request: &RetroArchLaunchRequest,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) -> Result<RetroArchCommand, LaunchPreflightError> {
+    preflight_retroarch_launch_for(
+        request,
+        filesystem,
+        environment,
+        FlatpakProfiles::PlainPlay,
+        &[],
+    )
+}
+
 /// Whether a preflight may return a command for a Flatpak RetroArch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlatpakProfiles {
@@ -409,7 +430,8 @@ enum FlatpakProfiles {
     /// `flatpak` program and every path must stay inside what the sandbox is
     /// shown, so such a caller is refused.
     Refused,
-    /// Plain Play: the command is started exactly as planned.
+    /// Plain Play, where the command is started exactly as planned, and
+    /// launches with cheats, which only add to it.
     PlainPlay,
 }
 
@@ -726,7 +748,7 @@ fn preflight_retroarch_launch_for(
     if request.profile.profile_kind == ProfileKind::Flatpak && flatpak == FlatpakProfiles::Refused {
         return Err(preflight_error(
             LaunchPreflightErrorKind::UnsupportedProfileKind,
-            "this kind of launch needs RetroArch's own program on this computer; the Flatpak RetroArch is supported for plain Play only",
+            "this kind of launch needs RetroArch's own program on this computer; the Flatpak RetroArch is supported for Play, with or without cheats",
         ));
     }
 

@@ -2637,17 +2637,31 @@ fn a_flatpak_launch_carries_the_observer_in_its_options_and_is_read_past_its_pre
     };
     let in_data = data.join("config/retroarch/saves");
     let core = data.join("config/retroarch/cores/gambatte_libretro.so");
-    capture::sandbox_sees_the_same_paths(&scope(&in_data, &core), &planned).unwrap();
+    capture::sandbox_sees_the_same_paths(&scope(&in_data, &core), None, &planned).unwrap();
     let elsewhere = Path::new("/data/saves");
-    assert!(capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), &planned).is_err());
+    assert!(
+        capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), None, &planned).is_err()
+    );
     let mut granted = planned.clone();
     granted.insert(1, OsString::from("--filesystem=/data/saves"));
-    capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), &granted).unwrap();
+    capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), None, &granted).unwrap();
+    // A launch with cheats: its own settings must be shown to it, writable.
+    let own = Some(Path::new("/launches/one/retroarch.cfg"));
+    let sees = |option: &str| {
+        let mut shown = granted.clone();
+        shown.insert(1, format!("--filesystem={option}").into());
+        capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), own, &shown).is_ok()
+    };
+    assert!(sees("/launches/one") && !sees("/launches/one:ro") && !sees("/launches/two"));
     let mut read_only = planned.clone();
     read_only.insert(1, OsString::from("--filesystem=/data/saves:ro"));
-    assert!(capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), &read_only).is_err());
+    assert!(
+        capture::sandbox_sees_the_same_paths(&scope(elsewhere, &core), None, &read_only).is_err()
+    );
     let app_core = Path::new("/home/p/.local/share/flatpak/app/x/files/lib/core.so");
-    assert!(capture::sandbox_sees_the_same_paths(&scope(&in_data, app_core), &planned).is_err());
+    assert!(
+        capture::sandbox_sees_the_same_paths(&scope(&in_data, app_core), None, &planned).is_err()
+    );
     let native_settings = Scope {
         configuration: Object {
             path: PathBuf::from("/home/p/.config/retroarch/retroarch.cfg"),
@@ -2655,7 +2669,7 @@ fn a_flatpak_launch_carries_the_observer_in_its_options_and_is_read_past_its_pre
         },
         ..scope(&in_data, &core)
     };
-    assert!(capture::sandbox_sees_the_same_paths(&native_settings, &planned).is_err());
+    assert!(capture::sandbox_sees_the_same_paths(&native_settings, None, &planned).is_err());
 }
 
 /// An installed Flatpak program has more than one name (Flatpak's own store

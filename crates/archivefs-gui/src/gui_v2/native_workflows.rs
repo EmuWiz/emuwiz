@@ -1912,16 +1912,6 @@ impl NativeWorkflows {
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
-                // The Flatpak RetroArch cannot apply cheats yet. The game
-                // still starts, and Play says plainly that its turned-on
-                // cheats were left out; never after "Play without cheats".
-                let cheats_not_applied = match &*request {
-                    launch_readiness_page::TypedLaunchRequest::RetroArch(r, _) if !plain => {
-                        launch_readiness_page::library_cheats::flatpak_cheats_note(r)
-                            .map(|note| (r.clone(), note))
-                    }
-                    _ => None,
-                };
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -1929,11 +1919,6 @@ impl NativeWorkflows {
                     &mut self.app.launch_standalone,
                     &mut self.app.launch_amiga_whdload,
                 );
-                if let Some((request, note)) = cheats_not_applied {
-                    self.app
-                        .launch_retroarch
-                        .note_cheats_not_applied(&request, note);
-                }
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
                 PlayOutcome::Started

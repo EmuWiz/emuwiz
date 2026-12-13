@@ -3086,15 +3086,16 @@ impl RetroArchLaunchState {
         let Some((game_key, launched)) = self.run_note.take() else {
             return;
         };
-        // For a Flatpak launch the program EmuWiz started is `flatpak`, not
-        // RetroArch, so there is no RetroArch build to fingerprint: nothing
-        // is recorded and the states it wrote stay Unknown, never Verified
-        // against the wrong program.
-        if facts.profile.profile_kind == ProfileKind::Flatpak {
+        // For a Flatpak launch the program EmuWiz started is `flatpak`; what
+        // made the states is the RetroArch inside it. Not found: nothing is
+        // recorded and they stay Unknown.
+        let Ok(executable) =
+            archivefs_core::cheat_finder::retroarch_stdin::flatpak::own_program(&facts.executable)
+        else {
             return;
-        }
+        };
         let run = archivefs_core::save_library::state_origin::RetroArchRun {
-            executable: facts.executable.clone(),
+            executable,
             arguments: facts.arguments.clone(),
             content: facts.content_path.clone(),
             game_key: Some(game_key),
@@ -3372,20 +3373,6 @@ impl RetroArchLaunchState {
             let _ = sender.send(result);
         });
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
-    }
-
-    /// Says, where a Play with cheats says which cheats it left out, why the
-    /// launch just started for `request` did not apply the game's cheats at
-    /// all. Call after [`Self::start`]; nothing is said for another launch.
-    pub(crate) fn note_cheats_not_applied(&mut self, request: &RetroArchLaunchRequest, note: &str) {
-        let key = RetroArchLaunchKey::from_request(request);
-        if self
-            .tracked
-            .as_ref()
-            .is_some_and(|(tracked, _)| *tracked == key)
-        {
-            self.cheats_left_out = Some((key, CheatsLeftOut::Known(note.to_string())));
-        }
     }
 
     /// Stage B: Play with the cheats saved for this game in EmuWiz's cheat

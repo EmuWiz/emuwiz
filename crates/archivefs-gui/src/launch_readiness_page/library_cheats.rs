@@ -25,7 +25,7 @@ use archivefs_core::launch::cheat_runtime_retroarch::RetroArchCheatLaunch;
 use archivefs_core::launch::libretro_probe::ProbeLauncher;
 use archivefs_core::launch::retroarch_cheat_candidates::retroarch_launch_candidates;
 use archivefs_core::launch::{
-    Pcsx2LaunchRequest, RetroArchLaunchRequest, preflight_retroarch_launch,
+    Pcsx2LaunchRequest, RetroArchLaunchRequest, preflight_retroarch_cheat_launch,
 };
 use archivefs_core::patch_manager::{
     CheatApplicabilityIssue, CheatApplicabilityMatch, CheatApplicabilityReport,
@@ -46,31 +46,10 @@ const MAX_GAME_BYTES: u64 = 8 * 1024 * 1024;
 /// 2026-12-13). Reads the file only when the first checks pass. Any doubt is
 /// `false` (plain Play).
 pub(crate) fn has_cheats(request: &RetroArchLaunchRequest) -> bool {
-    // The cheat launch drives RetroArch's own program; a Flatpak RetroArch is
-    // started through `flatpak` and plays without cheats instead of having
-    // its Play refused. That is never silent: see [`flatpak_cheats_note`].
-    !is_flatpak(request) && saved_cheats(request).is_some()
+    saved_cheats(request).unwrap_or(false)
 }
 
-/// Said at Play when a game with cheats turned on is started with the
-/// Flatpak RetroArch, which cannot apply them yet.
-pub(crate) const FLATPAK_CHEATS_NOT_APPLIED: &str = "This game's cheats were not applied: cheats are not yet supported with the Flatpak RetroArch, so the game was started without them. A native or AppImage RetroArch applies them.";
-
-/// What to say when this Play leaves the game's turned-on cheats out because
-/// it uses the Flatpak RetroArch. `None` when there is nothing to say: any
-/// other RetroArch, or no cheat turned on for exactly this file.
-pub(crate) fn flatpak_cheats_note(request: &RetroArchLaunchRequest) -> Option<&'static str> {
-    (is_flatpak(request) && saved_cheats(request) == Some(true))
-        .then_some(FLATPAK_CHEATS_NOT_APPLIED)
-}
-
-fn is_flatpak(request: &RetroArchLaunchRequest) -> bool {
-    request.profile.profile_kind
-        == archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak
-}
-
-/// Whether a cheat saved for exactly this game file is turned on, whichever
-/// RetroArch would play it. `None`: it has none.
+/// `None` where it cannot be told.
 fn saved_cheats(request: &RetroArchLaunchRequest) -> Option<bool> {
     let content = &request.selected_content_path;
     if !native_export::has_rule_for_core(&request.core_stem)
@@ -94,7 +73,7 @@ fn saved_cheats(request: &RetroArchLaunchRequest) -> Option<bool> {
         return None;
     }
     let cheats = store.list(&GameKey::of_file(content).ok()?).ok()?;
-    (!cheats.is_empty()).then(|| cheats.iter().any(|c| c.enabled))
+    Some(!cheats.is_empty())
 }
 
 /// Said when a game whose cheats are all off could not be started with them
@@ -141,7 +120,7 @@ pub(super) fn launch(
     restart: Option<&RestartWithout>,
 ) -> Result<(RetroArchCheatLaunch, Option<String>), String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
-    let command = preflight_retroarch_launch(request, &HostReadOnlyFilesystem, environment)
+    let command = preflight_retroarch_cheat_launch(request, &HostReadOnlyFilesystem, environment)
         .map_err(|e| refuse(format!("{e:?}")))?;
     let root = CheatStore::default_root().map_err(refuse)?;
     let store = CheatStore::open(&root).map_err(refuse)?;

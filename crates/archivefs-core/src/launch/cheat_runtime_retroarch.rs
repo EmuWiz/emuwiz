@@ -50,17 +50,18 @@ use super::cheat_runtime::{
 };
 use super::execution::{
     LaunchPreflightError, LaunchSpawnError, LaunchedRetroArchProcess, RetroArchLaunchRequest,
-    preflight_retroarch_launch, spawn_retroarch,
+    preflight_retroarch_cheat_launch, spawn_retroarch,
 };
 use super::resource_grants::{LaunchProjectionMethod, LaunchResourceRole};
-use super::retroarch_command::RetroArchCommand;
+use super::retroarch_command::{RetroArchCommand, flatpak_arguments_with_launch_folder};
 use super::retroarch_launch_visibility::{
-    FlatpakHost, RetroArchLaunchResources, RetroArchRootError, ensure_retroarch_resources_visible,
+    FlatpakHost, RetroArchLaunchResources, RetroArchRootError,
+    ensure_planned_flatpak_resources_visible, ensure_retroarch_resources_visible,
     select_retroarch_approved_root,
 };
 use super::retroarch_resource_projection::approved_retroarch_data_launch_root;
 use crate::emulator_environment::retroarch::{
-    DiscoveryEnvironment, DiscoveryError, PathPurpose, discover_retroarch_environment,
+    DiscoveryEnvironment, DiscoveryError, PathPurpose, ProfileKind, discover_retroarch_environment,
 };
 use crate::emulator_environment::{EncodedPath, ReadOnlyHostFilesystem};
 use crate::sram_provenance::CheatsUsed;
@@ -747,7 +748,7 @@ pub fn preflight_and_launch_retroarch_with_cheats(
             },
         ));
     }
-    let command = preflight_retroarch_launch(request, filesystem, environment)
+    let command = preflight_retroarch_cheat_launch(request, filesystem, environment)
         .map_err(RetroArchCheatLaunchError::Preflight)?;
     if cheats.selections.is_empty() {
         let process = spawn_retroarch(command).map_err(RetroArchCheatLaunchError::Spawn)?;
@@ -810,7 +811,7 @@ fn cheat_run_attestation(
 #[allow(clippy::too_many_arguments)]
 pub fn launch_prepared_command(
     request: &RetroArchLaunchRequest,
-    command: RetroArchCommand,
+    mut command: RetroArchCommand,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
     cheats: &RetroArchCheatSelection,
@@ -882,17 +883,23 @@ pub fn launch_prepared_command(
             "RetroArch's save or save-state directory is not resolved".into(),
         ));
     };
-    ensure_retroarch_resources_visible(
-        &command.executable,
-        &RetroArchLaunchResources {
-            workspace: &launch_root,
-            content: &command.selection.content_path,
-            core: core.as_deref(),
-            saves,
-            states,
-        },
-        host,
-    )
+    let flatpak = command.selection.profile.profile_kind == ProfileKind::Flatpak;
+    if flatpak {
+        command.arguments = flatpak_arguments_with_launch_folder(&command.arguments, &launch_root)
+            .map_err(RetroArchCheatLaunchError::Facts)?;
+    }
+    let needs = RetroArchLaunchResources {
+        workspace: &launch_root,
+        content: &command.selection.content_path,
+        core: core.as_deref(),
+        saves,
+        states,
+    };
+    if flatpak {
+        ensure_planned_flatpak_resources_visible(&command.arguments, &needs, host)
+    } else {
+        ensure_retroarch_resources_visible(&command.executable, &needs, host)
+    }
     .map_err(RetroArchCheatLaunchError::Sandbox)?;
     let seed_path = facts.real_config_path.clone();
     let planner_request = CheatLaunchRequest {

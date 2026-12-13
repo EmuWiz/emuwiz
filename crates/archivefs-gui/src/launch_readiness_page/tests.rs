@@ -1875,28 +1875,8 @@ fn flatpak_candidate_gets_a_plain_play_request_bound_to_the_flatpak_program() {
             "{FLATPAK_DATA}/config/retroarch/retroarch.cfg"
         )))
     );
-    // Cheats turned on in the library never turn this Play into a cheat
-    // launch, which a Flatpak RetroArch cannot run.
+    // No cheat is saved for this game, so it is a plain Play.
     assert!(!library_cheats::has_cheats(&request));
-    // With no cheat turned on there is nothing to say either.
-    assert_eq!(library_cheats::flatpak_cheats_note(&request), None);
-    // When there is, Play says so for the launch it started, and only that.
-    let mut state = RetroArchLaunchState::default();
-    let note = library_cheats::FLATPAK_CHEATS_NOT_APPLIED;
-    assert!(note.contains("cheats were not applied") && note.contains("native or AppImage"));
-    state.note_cheats_not_applied(&request, note);
-    assert_eq!(state.cheats_left_out_for(&request), None, "nothing started");
-    let (_keep, receiver) = mpsc::channel();
-    state.tracked = Some((
-        RetroArchLaunchKey::from_request(&request),
-        RetroArchLaunchStage::Starting { receiver },
-    ));
-    let mut other = request.clone();
-    other.selected_content_path = PathBuf::from("/games/other.gb");
-    state.note_cheats_not_applied(&other, note);
-    assert_eq!(state.cheats_left_out_for(&request), None, "another game");
-    state.note_cheats_not_applied(&request, note);
-    assert_eq!(state.cheats_left_out_for(&request).as_deref(), Some(note));
 
     // Until where this RetroArch keeps saves is known (found off the GUI
     // thread), no command is shown as fact, and the preview says why.
