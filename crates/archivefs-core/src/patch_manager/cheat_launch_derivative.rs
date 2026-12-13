@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::cheat_code_form::codes_for_core;
 use super::cht_document::{ChtEntry, ChtInstallEntry, render_cht_file};
 
 /// Upper bound on entries in one launch derivative. A launch composes what the
@@ -94,6 +95,12 @@ pub enum CheatDerivativeError {
     UnsafeNamePart {
         part: String,
     },
+    /// The code cannot take the form the core reads (for example one part is
+    /// longer than the core reads), so it is refused rather than sent cut.
+    CodeNotForCore {
+        logical_id: String,
+        reason: String,
+    },
 }
 
 /// Whether `part` is a plain, single folder-name component (no separators,
@@ -162,22 +169,37 @@ pub fn render_retroarch_selected_derivative(
 
     let mut install = Vec::with_capacity(ordered.len());
     let mut records = Vec::with_capacity(ordered.len());
-    for (position, input) in ordered.iter().enumerate() {
+    for input in &ordered {
         let Some(entry) = ChtInstallEntry::from_entry(input.entry, true) else {
             return Err(CheatDerivativeError::EntryNotSelectable {
                 logical_id: input.logical_id.to_string(),
                 variant_id: input.variant_id.to_string(),
             });
         };
+        // Each core reads a multi-part code its own way; a part it would
+        // silently ignore or cut is worse than a refusal.
+        let forms = codes_for_core(core_library_name, &entry.code).map_err(|error| {
+            CheatDerivativeError::CodeNotForCore {
+                logical_id: input.logical_id.to_string(),
+                reason: error.to_string(),
+            }
+        })?;
         records.push(CheatDerivativeEntryRecord {
             logical_id: input.logical_id.to_string(),
             variant_id: input.variant_id.to_string(),
             source: input.source.clone(),
             source_entry_index: input.entry.index,
-            output_index: position,
+            output_index: install.len(),
             title: entry.description.clone(),
         });
-        install.push(entry);
+        for (part, code) in forms.into_iter().enumerate() {
+            let mut piece = entry.clone();
+            piece.code = code;
+            if part > 0 {
+                piece.description = format!("{} (part {})", entry.description, part + 1);
+            }
+            install.push(piece);
+        }
     }
 
     let sources: BTreeSet<String> = ordered
@@ -341,5 +363,51 @@ mod tests {
                 "{game}"
             );
         }
+    }
+
+    #[test]
+    fn a_multi_part_game_boy_code_reaches_gambatte_with_semicolons_and_genesis_never_cut() {
+        let text = "cheats = 1\n\ncheat0_desc = \"Menu\"\ncheat0_code = \"030-4EB-E6A+C53-D8F-2AC+043-D9F-E6B\"\ncheat0_enable = false\n";
+        let entries = parse_cht_text(text).unwrap().entries;
+        let src_a = source("a");
+        let inputs = [CheatDerivativeInput {
+            logical_id: "menu",
+            variant_id: "v",
+            source: &src_a,
+            entry: &entries[0],
+        }];
+        let gb = render_retroarch_selected_derivative("Gambatte", "Mega Man V", &inputs).unwrap();
+        let gb_text = String::from_utf8(gb.bytes).unwrap();
+        assert!(
+            gb_text.contains("030-4EB-E6A;C53-D8F-2AC;043-D9F-E6B"),
+            "{gb_text}"
+        );
+        assert!(!gb_text.contains('+'));
+        let other = render_retroarch_selected_derivative("mGBA", "Mega Man V", &inputs).unwrap();
+        assert!(
+            String::from_utf8(other.bytes)
+                .unwrap()
+                .contains("030-4EB-E6A+C53-D8F-2AC")
+        );
+
+        let long = vec!["0123AB:CDEF"; 25].join("+");
+        let text = format!(
+            "cheats = 1\n\ncheat0_desc = \"Long\"\ncheat0_code = \"{long}\"\ncheat0_enable = false\n"
+        );
+        let entries = parse_cht_text(&text).unwrap().entries;
+        let src_b = source("b");
+        let inputs = [CheatDerivativeInput {
+            logical_id: "long",
+            variant_id: "v",
+            source: &src_b,
+            entry: &entries[0],
+        }];
+        let md =
+            render_retroarch_selected_derivative("Genesis Plus GX", "Rocket", &inputs).unwrap();
+        let md_text = String::from_utf8(md.bytes).unwrap();
+        assert!(md_text.contains("cheats = 2"), "{md_text}");
+        assert!(md_text.contains("(part 2)"));
+        assert_eq!(md.entries.len(), 1);
+        assert_eq!(md.entries[0].output_index, 0);
     }
 }

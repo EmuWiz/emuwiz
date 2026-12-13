@@ -41,6 +41,7 @@ mod cheat_consolidation_tests;
 pub(crate) use whdload_trainer_discovery::tests as whdload_trainer_discovery_fixtures;
 #[cfg(unix)]
 pub mod anchored_fs;
+mod cheat_code_form;
 mod cheat_conversion;
 mod cheat_coverage;
 mod cheat_history;
