@@ -259,7 +259,8 @@ pub(super) fn unconfirmed_losses(
         .prepare(
             "SELECT s.path, a.id, CAST(a.relative_path AS BLOB), a.last_verified_missing_at \
              FROM archives a JOIN source_folders s ON s.id=a.source_folder_id \
-             WHERE s.removed_from_config_at IS NULL AND (?1 IS NULL OR s.id=?1)",
+             WHERE s.removed_from_config_at IS NULL AND (?1 IS NULL OR s.id=?1) \
+             AND a.archive_kind <> 'installed_game'",
         )
         .map_err(|e| db_error("prepare sudden loss check", e))?;
     let rows = statement
