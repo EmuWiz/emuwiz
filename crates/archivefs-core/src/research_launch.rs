@@ -959,7 +959,7 @@ mod tests {
             &[("a.gb", &[1u8; 4096]), ("b.gb", &[2u8; 4096])],
         );
         let message = stage_zipped_game("Nintendo - Game Boy", &two).unwrap_err();
-        assert!(message.contains("Extract the game"), "{message}");
+        assert!(message.contains("multiple candidate"), "{message}");
         let message = stage_zipped_game("Sony - PlayStation", &two).unwrap_err();
         assert!(message.contains("cannot open zipped games"), "{message}");
     }
