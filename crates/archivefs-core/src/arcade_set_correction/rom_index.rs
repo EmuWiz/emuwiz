@@ -5,8 +5,11 @@
 //! only when its own size or times changed, and a folder that could not be
 //! read keeps what was known about it. An entry is a hint: whoever uses it
 //! looks at the file itself.
+//!
+//! Only disks of this computer are listed. A mount or link inside an arcade
+//! folder that leads anywhere else is not touched, only noted.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,7 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, params};
 
+use super::places::LocalDisks;
 use super::search::{is_zip, zip_members};
+use crate::repair::duplicate_storage::StorageMap;
 
 /// Roots brought up to date since EmuWiz was started.
 static FRESH: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
@@ -37,6 +42,8 @@ fn open(file: &Path) -> Option<Connection> {
                  stamp TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS files (
                  container INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, crc32 TEXT);
+             CREATE TABLE IF NOT EXISTS unsearched (
+                 path BLOB PRIMARY KEY, root BLOB NOT NULL);
              CREATE INDEX IF NOT EXISTS files_crc ON files(crc32, size);
              CREATE INDEX IF NOT EXISTS files_size ON files(size, name);
              CREATE INDEX IF NOT EXISTS files_container ON files(container);",
@@ -55,48 +62,82 @@ pub(super) fn is_fresh(index: &Path, roots: &[PathBuf]) -> bool {
 /// Files that may hold this content: ZIPs with a member of this CRC32 and
 /// size, then loose files of this name and size, then of this size.
 pub(super) fn candidates(index: &Path, name: &str, size: u64, crc32: Option<&str>) -> Vec<PathBuf> {
+    let Ok(size) = i64::try_from(size) else {
+        return Vec::new();
+    };
+    let mut asked: Vec<(&str, Vec<&dyn rusqlite::ToSql>, bool)> = Vec::new();
+    if let Some(crc32) = &crc32 {
+        asked.push((
+            "SELECT c.path, f.name FROM files f JOIN containers c ON c.id = f.container
+             WHERE f.crc32 = ?1 AND f.size = ?2 LIMIT ?3",
+            vec![crc32, &size, &CANDIDATES],
+            false,
+        ));
+    }
+    for same_name in [&true, &false] {
+        asked.push((
+            "SELECT c.path, f.name FROM files f JOIN containers c ON c.id = f.container
+             WHERE f.crc32 IS NULL AND f.size = ?1 AND (f.name = ?2) = ?3 LIMIT ?4",
+            vec![&size, &name, same_name, &CANDIDATES],
+            true,
+        ));
+    }
+    ask(index, &asked)
+}
+
+/// Disk images, the one of this name first. MAME gives no size for them; the
+/// header of each says which one it is.
+pub(super) fn disk_candidates(index: &Path, name: &str) -> Vec<PathBuf> {
+    let file = format!("{name}.chd");
+    ask(
+        index,
+        &[(
+            "SELECT c.path, f.name FROM files f JOIN containers c ON c.id = f.container
+             WHERE f.crc32 IS NULL AND f.name LIKE '%.chd'
+             ORDER BY f.name = ?1 COLLATE NOCASE DESC, c.path LIMIT ?2",
+            vec![&file, &CANDIDATES],
+            true,
+        )],
+    )
+}
+
+/// Folders the last listing left alone because they are not on a local disk.
+pub(super) fn not_searched(index: &Path) -> Vec<PathBuf> {
+    ask(
+        index,
+        &[(
+            "SELECT path, '' FROM unsearched ORDER BY path",
+            Vec::new(),
+            false,
+        )],
+    )
+}
+
+/// The paths these queries give, each once; `true` adds the file's name.
+fn ask(index: &Path, asked: &[(&str, Vec<&dyn rusqlite::ToSql>, bool)]) -> Vec<PathBuf> {
     if !index.is_file() {
         return Vec::new();
     }
     let Some(connection) = open(index) else {
         return Vec::new();
     };
-    let Ok(size) = i64::try_from(size) else {
-        return Vec::new();
-    };
     let mut paths: Vec<PathBuf> = Vec::new();
-    let mut ask = |sql: &str, values: &[&dyn rusqlite::ToSql], loose: bool| {
+    for (sql, values, loose) in asked {
         let Ok(mut statement) = connection.prepare(sql) else {
-            return;
+            continue;
         };
-        let rows = statement.query_map(values, |row| {
+        let rows = statement.query_map(values.as_slice(), |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
         });
         for (container, file) in rows.into_iter().flatten().flatten() {
             let mut path = PathBuf::from(std::ffi::OsString::from_vec(container));
-            if loose {
+            if *loose {
                 path.push(file);
             }
             if !paths.contains(&path) {
                 paths.push(path);
             }
         }
-    };
-    if let Some(crc32) = crc32 {
-        ask(
-            "SELECT c.path, f.name FROM files f JOIN containers c ON c.id = f.container
-             WHERE f.crc32 = ?1 AND f.size = ?2 LIMIT ?3",
-            &[&crc32, &size, &CANDIDATES],
-            false,
-        );
-    }
-    for same_name in [true, false] {
-        ask(
-            "SELECT c.path, f.name FROM files f JOIN containers c ON c.id = f.container
-             WHERE f.crc32 IS NULL AND f.size = ?1 AND (f.name = ?2) = ?3 LIMIT ?4",
-            &[&size, &name, &same_name, &CANDIDATES],
-            true,
-        );
     }
     paths
 }
@@ -163,23 +204,28 @@ fn stamp(meta: &std::fs::Metadata) -> String {
 }
 
 /// Brings the index up to date for the folders MAME searches. Slow the first
-/// time (one listing per set); afterwards one look per set. Folders on
-/// network or archive-mounted storage are left out. `true` when it finished.
+/// time (one listing per set); afterwards one look per set. `true` when it
+/// finished.
 pub fn refresh(folder: &Path, roots: &[PathBuf], stop: &AtomicBool) -> bool {
+    refresh_on(&StorageMap::load(), folder, roots, stop)
+}
+
+pub(super) fn refresh_on(
+    storage: &StorageMap,
+    folder: &Path,
+    roots: &[PathBuf],
+    stop: &AtomicBool,
+) -> bool {
     let index = file(folder);
     let Some(mut connection) = open(&index) else {
         return false;
     };
-    let storage = crate::repair::duplicate_storage::StorageMap::load();
+    let disks = LocalDisks::of(storage);
     for root in roots {
         if is_fresh(&index, std::slice::from_ref(root)) {
             continue;
         }
-        // The mount table first: a drive that hangs is not touched.
-        if !super::search::may_hang(&storage, root)
-            && !crate::identity_source::hashing::is_remote(root)
-            && refresh_root(&mut connection, root, stop).is_none()
-        {
+        if refresh_root(&mut connection, &disks, root, stop).is_none() {
             return false;
         }
         FRESH
@@ -208,130 +254,177 @@ pub fn arcade_folders(library: &Path) -> Vec<PathBuf> {
     folders.into_iter().collect()
 }
 
-fn refresh_root(connection: &mut Connection, root: &Path, stop: &AtomicBool) -> Option<()> {
-    // A folder that is away keeps what was known about it.
-    let Ok(entries) = std::fs::read_dir(root) else {
+type Files = Vec<(String, u64, Option<String>)>;
+
+/// One set folder or ZIP as it was listed.
+struct Listed {
+    path: Vec<u8>,
+    stamp: String,
+    files: Files,
+}
+
+/// Lists first and writes in short steps: a disk that is slow to answer does
+/// not keep others from the index.
+fn refresh_root(
+    connection: &mut Connection,
+    disks: &LocalDisks<'_>,
+    root: &Path,
+    stop: &AtomicBool,
+) -> Option<()> {
+    let root_bytes = root.as_os_str().as_bytes();
+    let Some(real_root) = disks.place(root) else {
+        // Elsewhere, or away: what was known about it is kept.
+        let elsewhere = disks.leads_away(root);
+        return note_unsearched(connection, root_bytes, elsewhere.then_some(root_bytes));
+    };
+    let Ok(entries) = std::fs::read_dir(&real_root) else {
         return Some(());
     };
-    let root_bytes = root.as_os_str().as_bytes();
+    let known = known(connection, root_bytes)?;
     let mut present: HashSet<Vec<u8>> = HashSet::new();
+    let mut unsearched: Vec<Vec<u8>> = Vec::new();
+    let mut listed: Vec<Listed> = Vec::new();
     let mut whole = true;
-    let mut transaction = connection.transaction().ok()?;
-    let mut changed = 0usize;
     for entry in entries {
         if stop.load(Ordering::Relaxed) {
-            let _ = transaction.commit();
+            store(connection, root_bytes, &listed, &[])?;
             return None;
         }
         let Ok(entry) = entry else {
             whole = false;
             continue;
         };
-        let path = entry.path();
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let path = root.join(entry.file_name());
+        let bytes = path.as_os_str().as_bytes().to_vec();
+        let Some(place) = disks.entry(&real_root, &entry.file_name(), || entry.file_type()) else {
+            if disks.leads_away(&path) {
+                present.insert(bytes.clone());
+                unsearched.push(bytes);
+            }
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&place) else {
             continue;
         };
         if !meta.is_dir() && !(meta.is_file() && is_zip(&path)) {
             continue;
         }
-        let bytes = path.as_os_str().as_bytes().to_vec();
         let stamp = stamp(&meta);
-        let known: Option<(i64, String)> = transaction
-            .query_row(
-                "SELECT id, stamp FROM containers WHERE path = ?1",
-                [&bytes],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok();
         present.insert(bytes.clone());
-        if known.as_ref().is_some_and(|(_, then)| *then == stamp) {
+        if known.get(&bytes).is_some_and(|(_, then)| *then == stamp) {
             continue;
         }
-        let listed = if meta.is_dir() {
-            loose_files(&path)
+        let files = if meta.is_dir() {
+            loose_files(disks, &place)
         } else {
             // A damaged ZIP is remembered as empty until it changes.
             Some(
-                zip_members(&path)
+                zip_members(&place)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(name, size, crc)| (name, size, Some(crc)))
                     .collect(),
             )
         };
-        let Some(files) = listed else { continue };
-        let id = match known {
-            Some((id, _)) => {
-                transaction
-                    .execute("DELETE FROM files WHERE container = ?1", [id])
-                    .ok()?;
-                transaction
-                    .execute(
-                        "UPDATE containers SET stamp = ?2, root = ?3 WHERE id = ?1",
-                        params![id, stamp, root_bytes],
-                    )
-                    .ok()?;
-                id
-            }
-            None => {
-                transaction
-                    .execute(
-                        "INSERT INTO containers (root, path, stamp) VALUES (?1, ?2, ?3)",
-                        params![root_bytes, bytes, stamp],
-                    )
-                    .ok()?;
-                transaction.last_insert_rowid()
-            }
-        };
-        for (name, size, crc) in files {
+        let Some(files) = files else { continue };
+        listed.push(Listed {
+            path: bytes,
+            stamp,
+            files,
+        });
+        if listed.len() >= 500 {
+            store(connection, root_bytes, &listed, &[])?;
+            listed.clear();
+        }
+    }
+    let gone: Vec<i64> = known
+        .iter()
+        .filter(|(path, _)| whole && !present.contains(*path))
+        .map(|(_, (id, _))| *id)
+        .collect();
+    store(connection, root_bytes, &listed, &gone)?;
+    note_unsearched(connection, root_bytes, unsearched.iter().map(Vec::as_slice))
+}
+
+/// The sets listed under this root before, with their stamps.
+fn known(connection: &Connection, root: &[u8]) -> Option<HashMap<Vec<u8>, (i64, String)>> {
+    let mut statement = connection
+        .prepare("SELECT path, id, stamp FROM containers WHERE root = ?1")
+        .ok()?;
+    let rows = statement
+        .query_map([root], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))
+        .ok()?;
+    rows.collect::<Result<_, _>>().ok()
+}
+
+fn store(connection: &mut Connection, root: &[u8], listed: &[Listed], gone: &[i64]) -> Option<()> {
+    let transaction = connection.transaction().ok()?;
+    for set in listed {
+        let id: i64 = transaction
+            .query_row(
+                "INSERT INTO containers (root, path, stamp) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(path) DO UPDATE SET root = ?1, stamp = ?3 RETURNING id",
+                params![root, set.path, set.stamp],
+                |row| row.get(0),
+            )
+            .ok()?;
+        transaction
+            .execute("DELETE FROM files WHERE container = ?1", [id])
+            .ok()?;
+        for (name, size, crc) in &set.files {
             transaction
                 .execute(
                     "INSERT INTO files (container, name, size, crc32) VALUES (?1, ?2, ?3, ?4)",
-                    params![id, name, i64::try_from(size).ok()?, crc],
+                    params![id, name, i64::try_from(*size).ok()?, crc],
                 )
                 .ok()?;
         }
-        changed += 1;
-        if changed.is_multiple_of(500) {
-            transaction.commit().ok()?;
-            transaction = connection.transaction().ok()?;
-        }
     }
-    if whole {
-        let gone: Vec<i64> = {
-            let mut statement = transaction
-                .prepare("SELECT id, path FROM containers WHERE root = ?1")
-                .ok()?;
-            statement
-                .query_map([root_bytes], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })
-                .ok()?
-                .flatten()
-                .filter(|(_, path)| !present.contains(path))
-                .map(|(id, _)| id)
-                .collect()
-        };
-        for id in gone {
-            transaction
-                .execute("DELETE FROM files WHERE container = ?1", [id])
-                .ok()?;
-            transaction
-                .execute("DELETE FROM containers WHERE id = ?1", [id])
-                .ok()?;
-        }
+    for id in gone {
+        transaction
+            .execute("DELETE FROM files WHERE container = ?1", [id])
+            .ok()?;
+        transaction
+            .execute("DELETE FROM containers WHERE id = ?1", [id])
+            .ok()?;
     }
     transaction.commit().ok()
 }
 
-fn loose_files(folder: &Path) -> Option<Vec<(String, u64, Option<String>)>> {
+fn note_unsearched<'a>(
+    connection: &mut Connection,
+    root: &[u8],
+    paths: impl IntoIterator<Item = &'a [u8]>,
+) -> Option<()> {
+    let transaction = connection.transaction().ok()?;
+    transaction
+        .execute("DELETE FROM unsearched WHERE root = ?1", [root])
+        .ok()?;
+    for path in paths {
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO unsearched (path, root) VALUES (?1, ?2)",
+                params![path, root],
+            )
+            .ok()?;
+    }
+    transaction.commit().ok()
+}
+
+/// The files of a set's folder on a local disk. Those a link or mount takes
+/// elsewhere are left out.
+fn loose_files(disks: &LocalDisks<'_>, folder: &Path) -> Option<Files> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(folder).ok()? {
         let entry = entry.ok()?;
-        let Ok(meta) = std::fs::metadata(entry.path()) else {
+        let name = entry.file_name();
+        let Some(place) = disks.entry(folder, &name, || entry.file_type()) else {
             continue;
         };
-        if let Ok(name) = entry.file_name().into_string()
+        let Ok(meta) = std::fs::metadata(place) else {
+            continue;
+        };
+        if let Ok(name) = name.into_string()
             && meta.is_file()
         {
             files.push((name, meta.len(), None));
