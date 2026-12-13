@@ -1568,6 +1568,30 @@ mod tests {
         assert!(text_rect(&output, "Not renamed:").is_none());
     }
 
+    /// The longest status word must not push its row out of the columns.
+    #[test]
+    fn unchanged_rows_keep_the_same_columns_as_ready_ones() {
+        let (f, games) = fixture(&[("", "plain.nes"), ("", "two__spaces_here.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::Cleanup;
+        state.start_preview(games);
+        wait(&mut state);
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "No change needed (1)").is_some());
+        let buttons: Vec<f32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "\u{2026}" => Some(text.pos.x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2, "{buttons:?}");
+        assert!((buttons[0] - buttons[1]).abs() < 1.0, "{buttons:?}");
+    }
+
     /// At 80% and 150% the header actions and chips are all drawn, inside the
     /// page, and none overlaps another.
     #[test]
