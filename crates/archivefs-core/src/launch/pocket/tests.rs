@@ -333,9 +333,28 @@ fn a_program_name_cannot_write_lua() {
     .unwrap();
     let script = std::fs::read_to_string(session.game().join("start.lua")).unwrap();
     assert!(
-        script.contains(r#"launcher = "x\034\046\046os\046exit\040\041\046\046\034\092""#),
+        script.contains(r#"launcher = "x\034\046\046os\046exit\040\041\046\046\034\092\000""#),
         "{script}"
     );
+}
+
+#[test]
+fn a_program_named_with_digits_is_started_and_not_the_home_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("2048.prc");
+    std::fs::write(&source, database("2048", b"appl", b"2048", b"1")).unwrap();
+    let installation = pumpkinos::check_emulator(&pumpkin(dir.path())).unwrap();
+    let program = pumpkinos::read_program(&source).unwrap();
+    let (session, _) = pumpkinos::prepare(
+        &dir.path().join("palm-games"),
+        &installation,
+        &program,
+        &[],
+        None,
+    )
+    .unwrap();
+    let script = std::fs::read_to_string(session.game().join("start.lua")).unwrap();
+    assert!(script.contains(r#"launcher = "2048\000""#), "{script}");
 }
 
 #[test]

@@ -313,6 +313,10 @@ fn install(
 
 /// The start script. The program's name comes from the game file, so every
 /// byte that is not a plain letter or digit is written as a number.
+///
+/// PumpkinOS takes a text of digits ("2048") for a number, ignores it and
+/// shows its home screen instead of the game. The closing zero byte keeps the
+/// name a text, and PumpkinOS stops reading at it.
 fn script(name: &str, scale: u32) -> String {
     let name: String = name
         .chars()
@@ -333,7 +337,7 @@ end
 pit.mount("./vfs/", "/")
 pumpkin = pit.loadlib("libos")
 pumpkin.init()
-pumpkin.start {{ dia = true, width = 320, height = 480, xfactor = {scale}, yfactor = {scale}, density = 144, depth = 16, hdepth = lib.hdepth, launcher = "{name}" }}
+pumpkin.start {{ dia = true, width = 320, height = 480, xfactor = {scale}, yfactor = {scale}, density = 144, depth = 16, hdepth = lib.hdepth, launcher = "{name}\000" }}
 "#
     )
 }
