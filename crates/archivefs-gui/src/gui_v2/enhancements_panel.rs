@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use archivefs_core::apollo::pcsx2::{self, Pcsx2Stores, patches};
+use archivefs_core::apollo::pcsx2::{Pcsx2Stores, patches};
 use archivefs_core::enhancements::{EnhancementList, EnhancementState};
 use eframe::egui;
 

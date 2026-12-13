@@ -53,12 +53,13 @@ pub fn parse_pnach_labels(text: &str) -> Vec<PatchEntry> {
                 });
                 entries.len() - 1
             });
-        } else if let (Some(i), Some((key, value))) = (current, line.split_once('=')) {
-            if key.trim().eq_ignore_ascii_case("description") && !value.trim().is_empty() {
-                entries[i]
-                    .description
-                    .get_or_insert_with(|| value.trim().chars().take(240).collect());
-            }
+        } else if let (Some(i), Some((key, value))) = (current, line.split_once('='))
+            && key.trim().eq_ignore_ascii_case("description")
+            && !value.trim().is_empty()
+        {
+            entries[i]
+                .description
+                .get_or_insert_with(|| value.trim().chars().take(240).collect());
         }
     }
     entries
@@ -697,7 +698,12 @@ mod tests {
                 ),
             ],
         );
-        let found = find_patches(&f.data, &[zip.clone()], "SLUS-12345", "aabbccdd");
+        let found = find_patches(
+            &f.data,
+            std::slice::from_ref(&zip),
+            "SLUS-12345",
+            "aabbccdd",
+        );
         assert_eq!(found.confidence, Confidence::Exact);
         assert_eq!(found.entries.len(), 2);
         assert_eq!(found.other_versions, ["11111111"]);
