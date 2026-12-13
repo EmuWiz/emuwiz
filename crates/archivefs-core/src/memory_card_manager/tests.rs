@@ -1144,7 +1144,15 @@ fn backup_is_a_verified_separate_copy() {
 fn external_editors_are_found_by_name_and_started_without_a_card() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("started");
-    let script = format!("#!/bin/sh\necho \"args=$#\" > '{}'\n", marker.display());
+    // Written aside and renamed: `>` creates the file before `echo` fills it,
+    // so the marker must only appear once it is complete.
+    let part = dir.path().join("started.part");
+    let script = format!(
+        "#!/bin/sh\necho \"args=$#\" > '{}'\nmv '{}' '{}'\n",
+        part.display(),
+        part.display(),
+        marker.display()
+    );
     let tool = dir.path().join("myMCpp-v0.3.3-linux-x64-clang.AppImage");
     fs::write(&tool, script).unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
