@@ -58,7 +58,7 @@ fn capture_identity_with_budget(
     }
     let kind = classify_metadata(path, &metadata);
     let freshness = match kind {
-        ObjectKind::RegularFile => Some(capture_regular(path, &metadata, None)?),
+        ObjectKind::RegularFile => Some(capture_regular_reusing(path, &metadata)?),
         ObjectKind::Symlink | ObjectKind::BrokenSymlink => {
             let target = std::fs::read_link(path)?;
             #[cfg(unix)]
@@ -214,11 +214,102 @@ pub fn content_identity_matches(expected: &ObjectIdentity, current: &ObjectIdent
             if a.version == FRESHNESS_VERSION && b.version == FRESHNESS_VERSION && a.sha256 == b.sha256)
 }
 
-fn capture_regular(
-    path: &Path,
-    before: &Metadata,
-    mut also_sha1: Option<&mut sha1::Sha1>,
-) -> io::Result<ObjectFreshness> {
+/// What a content proof was read from: the file (device and inode), its size
+/// and its modification time to the nanosecond. Not the path or ctime, which a
+/// rename changes.
+type ReadKey = (u64, u64, u64, i64, i64);
+
+thread_local! {
+    static READS: std::cell::RefCell<Option<std::collections::HashMap<ReadKey, [u8; 32]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While held, this thread reads each unchanged file's contents once: a later
+/// capture of the same file, size and modification time reuses that SHA256.
+/// Any difference reads it again. Only one rename or one Undo holds it
+/// (owner decision 2026-12-13) and it never outlives that operation, including
+/// any put-back the operation does itself. Repair, copy checks and startup
+/// recovery do not enter it. Accepted limit: a rewrite during the operation
+/// that keeps inode, size and modification time goes unnoticed.
+pub(crate) struct ReuseReads {
+    entered: bool,
+    /// The cache is per thread, so the guard must be dropped where it began.
+    _same_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl ReuseReads {
+    pub(crate) fn enter() -> Self {
+        let entered = READS.with(|reads| {
+            let mut reads = reads.borrow_mut();
+            let fresh = reads.is_none();
+            if fresh {
+                *reads = Some(Default::default());
+            }
+            fresh
+        });
+        Self {
+            entered,
+            _same_thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ReuseReads {
+    fn drop(&mut self) {
+        if self.entered {
+            READS.with(|reads| *reads.borrow_mut() = None);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn capture_regular_reusing(path: &Path, before: &Metadata) -> io::Result<ObjectFreshness> {
+    use std::os::unix::fs::MetadataExt;
+    let key = (
+        before.dev(),
+        before.ino(),
+        before.len(),
+        before.mtime(),
+        before.mtime_nsec(),
+    );
+    let known = READS.with(|reads| reads.borrow().as_ref().and_then(|r| r.get(&key).copied()));
+    if let Some(sha256) = known {
+        // Still open it: a lost or unreadable file must fail, and a network
+        // share refreshes its attributes on open.
+        require_same_snapshot(before, &open_for_reading(path)?.metadata()?)?;
+        require_same_snapshot(before, &std::fs::symlink_metadata(path)?)?;
+        return Ok(ObjectFreshness {
+            version: FRESHNESS_VERSION,
+            modified: before.modified()?,
+            sha256,
+        });
+    }
+    let proof = capture_regular(path, before, None)?;
+    READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut() {
+            reads.insert(key, proof.sha256);
+        }
+    });
+    Ok(proof)
+}
+
+#[cfg(not(unix))]
+fn capture_regular_reusing(path: &Path, before: &Metadata) -> io::Result<ObjectFreshness> {
+    capture_regular(path, before, None)
+}
+
+/// Whole-file reads made on this thread.
+#[cfg(test)]
+pub(crate) fn full_reads() -> usize {
+    FULL_READS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn open_for_reading(path: &Path) -> io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -228,8 +319,18 @@ fn capture_regular(
         // blocking the worker before fstat can reject the replacement.
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
-    let mut file = options.open(path)?;
+    options.open(path)
+}
+
+fn capture_regular(
+    path: &Path,
+    before: &Metadata,
+    mut also_sha1: Option<&mut sha1::Sha1>,
+) -> io::Result<ObjectFreshness> {
+    let mut file = open_for_reading(path)?;
     require_same_snapshot(before, &file.metadata()?)?;
+    #[cfg(test)]
+    FULL_READS.with(|reads| reads.set(reads.get() + 1));
     let mut digest = Sha256::new();
     let mut bytes_read = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];

@@ -3280,3 +3280,127 @@ fn a_shared_folder_listing_still_refuses_a_case_only_clash() {
         preview_game_rename(&lib.db, &games[0].0, "taken", 1, &none()).unwrap();
     });
 }
+
+/// One rename reads each file once and so does its Undo; nothing is carried
+/// from one operation to the next.
+#[test]
+fn a_rename_and_its_undo_each_read_every_file_once() {
+    use crate::dat::rename_apply::identity::full_reads;
+    let (lib, games, _) = three_games();
+    let previews: Vec<_> = games
+        .iter()
+        .map(|(old, new, _)| {
+            let stem = new.file_stem().unwrap().to_str().unwrap();
+            preview_game_rename(&lib.db, old, stem, 1, &none()).unwrap()
+        })
+        .collect();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let before = full_reads();
+    let applied = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    )
+    .unwrap();
+    assert_eq!(full_reads() - before, 3);
+    let before = full_reads();
+    undo_rename_by_id(
+        &lib.journal(),
+        &applied.transaction.transaction_id,
+        &no_cancel(),
+    )
+    .unwrap();
+    assert_eq!(full_reads() - before, 3);
+}
+
+#[test]
+fn a_reused_read_is_dropped_when_size_or_time_changes() {
+    use crate::dat::rename_apply::identity::{
+        ReuseReads, capture_identity, full_reads, identity_matches,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.nes");
+    let moved = dir.path().join("b.nes");
+    std::fs::write(&path, b"first").unwrap();
+    let held = ReuseReads::enter();
+    let first = capture_identity(&path).unwrap();
+    std::fs::rename(&path, &moved).unwrap();
+    let before = full_reads();
+    assert!(identity_matches(&first, &capture_identity(&moved).unwrap()));
+    assert_eq!(full_reads(), before, "a rename alone needs no new read");
+    // Same size, later modification time.
+    std::fs::write(&moved, b"other").unwrap();
+    let later = first.freshness.as_ref().unwrap().modified + std::time::Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(&moved)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    assert!(!identity_matches(
+        &first,
+        &capture_identity(&moved).unwrap()
+    ));
+    assert_eq!(full_reads(), before + 1);
+    drop(held);
+    capture_identity(&moved).unwrap();
+    capture_identity(&moved).unwrap();
+    assert_eq!(
+        full_reads(),
+        before + 3,
+        "outside an operation every capture reads"
+    );
+}
+
+/// Another file with the same size and time is not the file that was read; a
+/// reused result still needs the file to open; and a nested guard does not end
+/// the outer one.
+#[test]
+fn a_reused_read_belongs_to_one_openable_file() {
+    use crate::dat::rename_apply::identity::{
+        ReuseReads, capture_identity, full_reads, identity_matches,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, other) = (dir.path().join("a.nes"), dir.path().join("b.nes"));
+    std::fs::write(&path, b"first").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let set_time = |file: &std::path::Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    set_time(&other);
+    let held = ReuseReads::enter();
+    let first = capture_identity(&path).unwrap();
+    drop(ReuseReads::enter());
+    let before = full_reads();
+    capture_identity(&path).unwrap();
+    assert_eq!(full_reads(), before, "the outer guard still holds");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+    // Root opens anything, so the refusal only shows for an ordinary user.
+    if std::fs::File::open(&path).is_err() {
+        assert!(capture_identity(&path).is_err());
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    std::fs::rename(&other, &path).unwrap();
+    assert!(!identity_matches(&first, &capture_identity(&path).unwrap()));
+    assert_eq!(full_reads(), before + 1, "a different inode is read");
+
+    // Longer, with the old time.
+    std::fs::write(&path, b"longer than before").unwrap();
+    set_time(&path);
+    capture_identity(&path).unwrap();
+    assert_eq!(full_reads(), before + 2, "a different size is read");
+    drop(held);
+}
