@@ -554,15 +554,7 @@ impl App {
                     );
                 });
         }
-        // The design keeps the same space either side of a page.
-        let mut page = egui::CentralPanel::default();
-        if self.simple.simple_navigation() {
-            page = page.frame(
-                egui::Frame::central_panel(&context.style())
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
-            );
-        }
-        page.show(context, |ui| {
+        egui::CentralPanel::default().show(context, |ui| {
             // Organisation's views share the page scroller; each starts at its top.
             let view_changed = self.organisation.view != self.scrolled_organisation_view;
             self.scrolled_organisation_view = self.organisation.view;
@@ -2383,7 +2375,7 @@ impl App {
                     ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(58.0, 58.0)));
                 }
                 ui.heading("Nothing has been compared yet");
-                ui.label("Mr Wiz compares verified file evidence, not filenames alone.");
+                ui.label("Mr Wizzy compares verified file evidence, not filenames alone.");
                 ui.label("Finding duplicates never deletes anything; review comes first.");
                 clicked = primary(ui, "Find duplicates");
             });

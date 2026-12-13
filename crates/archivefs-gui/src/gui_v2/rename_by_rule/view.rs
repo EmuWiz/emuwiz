@@ -489,8 +489,19 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
 }
 
 /// Include or leave out every listed game that can be renamed.
-fn include_listed(state: &mut RuleState, include: bool) {
-    for index in state.listed() {
+/// The listed rows drawn on the page on show.
+fn on_page(state: &RuleState, listed: &[usize]) -> Vec<usize> {
+    let per_page = state.per_page();
+    listed
+        .iter()
+        .copied()
+        .skip(state.page * per_page)
+        .take(per_page)
+        .collect()
+}
+
+fn include_rows(state: &mut RuleState, rows: &[usize], include: bool) {
+    for &index in rows {
         let row = &state.rows[index];
         if row.preview.is_err() {
             continue;
@@ -522,13 +533,28 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     ui.horizontal_wrapped(|ui| {
         page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
         ui.menu_button("Bulk actions", |ui| {
-            if ui.button("Include all listed").clicked() {
-                include_listed(state, true);
-                ui.close();
-            }
-            if ui.button("Leave out all listed").clicked() {
-                include_listed(state, false);
-                ui.close();
+            let listed = state.listed();
+            let choices = |ui: &mut egui::Ui, state: &mut RuleState, rows: &[usize], of: &str| {
+                for (word, include) in [("Include", true), ("Leave out", false)] {
+                    if ui.button(format!("{word} {of}")).clicked() {
+                        include_rows(state, rows, include);
+                        ui.close();
+                    }
+                }
+            };
+            if listed.len() > state.per_page() {
+                let page = on_page(state, &listed);
+                choices(
+                    ui,
+                    state,
+                    &page,
+                    &format!("the {} on this page", page.len()),
+                );
+                ui.separator();
+                let every = format!("all {} listed, on every page", listed.len());
+                choices(ui, state, &listed, &every);
+            } else {
+                choices(ui, state, &listed, "all listed");
             }
         });
         if wide {
@@ -575,6 +601,15 @@ fn table(
     state.page = state.page.min(pages.saturating_sub(1));
     if listed.len() > PAGE_SIZES[0] {
         pager(ui, state, pages, listed.len());
+    }
+    if pages > 1 {
+        ui.label(
+            egui::RichText::new(format!(
+                "Rename covers every ticked game on all {pages} pages, not only this one."
+            ))
+            .size(page_kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
     }
     let (line, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), egui::Sense::hover());
@@ -758,7 +793,8 @@ fn middle<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R
 }
 
 fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
-    let renamable: Vec<&std::path::PathBuf> = listed
+    let page = on_page(state, listed);
+    let renamable: Vec<&std::path::PathBuf> = page
         .iter()
         .map(|index| &state.rows[*index])
         .filter(|row| row.preview.is_ok())
@@ -778,7 +814,12 @@ fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
             )
         });
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, all, "Select all listed")
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                true,
+                all,
+                "Select all on this page",
+            )
         });
         if response.changed() {
             change = Some(all);
@@ -802,7 +843,7 @@ fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
         }
     });
     if let Some(include) = change {
-        include_listed(state, include);
+        include_rows(state, &page, include);
     }
 }
 

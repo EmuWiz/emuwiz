@@ -1197,7 +1197,7 @@ impl App {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.colored_label(theme::warning(ui), "Some library locations could not be fully checked.");
                 ui.label("The counts below cover only what EmuWiz could examine; they are not a complete picture of your library.");
-                ui.label(egui::RichText::new("Mr Wiz · Some storage locations could not be checked.").small());
+                ui.label(egui::RichText::new("Mr Wizzy · Some storage locations could not be checked.").small());
                 for note in &view.coverage {
                     ui.label(note);
                 }
@@ -1207,7 +1207,7 @@ impl App {
         let nothing = view.problem_count() == 0 && s.disc_files == 0;
         if nothing && view.complete() {
             ui.label(
-                egui::RichText::new("Mr Wiz · Everything EmuWiz checked is accounted for.")
+                egui::RichText::new("Mr Wizzy · Everything EmuWiz checked is accounted for.")
                     .strong(),
             );
         }
@@ -1280,7 +1280,7 @@ impl App {
         let items = view.items.get(&tab).map(Vec::as_slice).unwrap_or(&[]);
         if items.is_empty() {
             ui.label(match tab {
-                Tab::NotCatalogued => "Mr Wiz · No uncatalogued game or media files found.",
+                Tab::NotCatalogued => "Mr Wizzy · No uncatalogued game or media files found.",
                 _ => "Nothing here.",
             });
             return;
