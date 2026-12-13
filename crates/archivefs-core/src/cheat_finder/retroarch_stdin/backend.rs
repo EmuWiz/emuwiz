@@ -914,6 +914,46 @@ impl RetroArchStdinBackend {
             .map(|(s, l)| s + l)
     }
 
+    /// A read of the running memory itself, inside the request cap.
+    fn read_live(&mut self, addr: u64, max_len: usize) -> Result<ReadReply, BackendError> {
+        let segment_end = self.segment_end(addr);
+        // Never ask past the segment: a segment discovery cut out of a larger
+        // descriptor (cart RAM over work RAM) would otherwise be answered with
+        // the descriptor's bytes beyond it.
+        let len = match segment_end {
+            Some(end) => (max_len as u64).min(end - addr),
+            None => max_len as u64,
+        };
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        match self.raw_read(addr, len)? {
+            MemoryReply::Refused { message, .. } => match segment_end {
+                Some(_) => Err(BackendError::Protocol(format!(
+                    "refused inside the discovered map at {addr:#x}: {message}"
+                ))),
+                None => Err(BackendError::Refused(message)),
+            },
+            MemoryReply::Bytes { bytes, .. } => {
+                let Some(end) = segment_end else {
+                    return Err(BackendError::Protocol(format!(
+                        "{} bytes returned at {addr:#x}, outside the discovered map",
+                        bytes.len()
+                    )));
+                };
+                let expected = u64::from(len).min(end - addr);
+                if bytes.len() as u64 != expected {
+                    return Err(BackendError::Protocol(format!(
+                        "expected exactly {expected} bytes at {addr:#x}, got {}",
+                        bytes.len()
+                    )));
+                }
+                Ok(ReadReply {
+                    echoed_addr: addr,
+                    bytes,
+                })
+            }
+        }
+    }
+
     fn read_witness(&mut self, check: FrameWitness) -> Result<u64, BackendError> {
         let ty = match check.width {
             1 => ValueType::U8,
@@ -925,7 +965,8 @@ impl RetroArchStdinBackend {
                 ));
             }
         };
-        let reply = self.read(check.address, check.width)?;
+        // Always live: a saved state is a frame old, and taking one steps.
+        let reply = self.read_live(check.address, check.width)?;
         Value::decode(ty, &reply.bytes, check.order)
             .and_then(|v| v.as_i128())
             .map(|v| v as u64)
@@ -1118,42 +1159,7 @@ impl MemoryBackend for RetroArchStdinBackend {
                 bytes,
             });
         }
-        let segment_end = self.segment_end(addr);
-        // Never ask past the segment: a segment discovery cut out of a larger
-        // descriptor (cart RAM over work RAM) would otherwise be answered with
-        // the descriptor's bytes beyond it.
-        let len = match segment_end {
-            Some(end) => (max_len as u64).min(end - addr),
-            None => max_len as u64,
-        };
-        let len = u32::try_from(len).unwrap_or(u32::MAX);
-        match self.raw_read(addr, len)? {
-            MemoryReply::Refused { message, .. } => match segment_end {
-                Some(_) => Err(BackendError::Protocol(format!(
-                    "refused inside the discovered map at {addr:#x}: {message}"
-                ))),
-                None => Err(BackendError::Refused(message)),
-            },
-            MemoryReply::Bytes { bytes, .. } => {
-                let Some(end) = segment_end else {
-                    return Err(BackendError::Protocol(format!(
-                        "{} bytes returned at {addr:#x}, outside the discovered map",
-                        bytes.len()
-                    )));
-                };
-                let expected = u64::from(len).min(end - addr);
-                if bytes.len() as u64 != expected {
-                    return Err(BackendError::Protocol(format!(
-                        "expected exactly {expected} bytes at {addr:#x}, got {}",
-                        bytes.len()
-                    )));
-                }
-                Ok(ReadReply {
-                    echoed_addr: addr,
-                    bytes,
-                })
-            }
-        }
+        self.read_live(addr, max_len)
     }
 
     fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {

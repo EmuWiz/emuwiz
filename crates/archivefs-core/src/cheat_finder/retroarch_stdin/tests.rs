@@ -4227,7 +4227,9 @@ fn every_ram_bank_is_read_from_one_moment_after_frames_were_stepped() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("game.state");
     let mock = MockRetroArch::spectrum().with_state_file(path.clone());
-    let (mut b, _h) = connect(mock, None).unwrap();
+    // With the machine's own frame counter, as every real session has: it is
+    // checked at each step and must never ask for another state.
+    let (mut b, _h) = connect(mock, Some(FrameWitness::SPECTRUM_FRAMES)).unwrap();
     b.frame_advance().unwrap();
     let regions = b.enable_banks(path.clone(), 0).unwrap();
     assert_eq!(regions.len(), 5);
