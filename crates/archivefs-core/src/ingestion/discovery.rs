@@ -1141,6 +1141,13 @@ fn discover_direct_file(
         return discover_ngp_cartridge(path, source_root, &extension);
     }
 
+    if matches!(extension.as_str(), "jar" | "jad") {
+        return discover_phone_game(path, source_root, &extension);
+    }
+    if matches!(extension.as_str(), "prc" | "pdb") {
+        return discover_palm_file(path, source_root);
+    }
+
     let Some(content) = content_kind_for_extension(&extension) else {
         // A misleading extension is only a weak filename hint. Let the
         // bounded registry reuse existing byte-level parsers before treating
@@ -3184,6 +3191,128 @@ fn discover_dos_executable(path: &Path, source_root: &Path) -> GameDiscovery {
             skip_reason: Some(SkipReason::RecognizedContentNoIdentityMatch),
         },
     }
+}
+
+/// A phone game's JAR by its manifest; a JAD only describes the JAR beside it.
+fn discover_phone_game(path: &Path, source_root: &Path, extension: &str) -> GameDiscovery {
+    use crate::midlet::{self, JarProblem};
+    let refuse = |content, reason, explanation| {
+        skipped(
+            path.to_path_buf(),
+            ContainerKind::DirectFile,
+            content,
+            reason,
+            explanation,
+        )
+    };
+    if extension == "jad" {
+        return match midlet::jar_beside(path) {
+            Some(jar) => refuse(
+                None,
+                SkipReason::UnsupportedContent("descriptor".into()),
+                format!(
+                    "Describes the mobile phone game {} beside it; it is not a game of its own.",
+                    jar.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            ),
+            None => refuse(
+                None,
+                SkipReason::MissingPairedFile,
+                "Describes a mobile phone game, but the game itself is missing: put the .jar with the same name beside this .jad."
+                    .into(),
+            ),
+        };
+    }
+    match midlet::inspect_jar(path) {
+        Ok(game) => {
+            let mut explanation = format!("Java mobile phone game: {}", game.name);
+            if let Some(version) = &game.version {
+                explanation.push_str(&format!(", version {version}"));
+            }
+            if let Some(vendor) = &game.vendor {
+                explanation.push_str(&format!(", by {vendor}"));
+            }
+            explanation.push('.');
+            accepted(
+                path.to_path_buf(),
+                ContainerKind::DirectFile,
+                ContentKind::Executable,
+                pocket_identity(path, source_root, midlet::PLATFORM_ID, game.name),
+                explanation,
+            )
+        }
+        Err(problem) => {
+            let text = problem.explanation();
+            let reason = match problem {
+                JarProblem::OrdinaryJava => {
+                    SkipReason::UnsupportedContent("not a phone game".into())
+                }
+                JarProblem::Damaged(why) => SkipReason::InvalidContent(why),
+                JarProblem::Unavailable(why) => SkipReason::InspectionUnavailable(why),
+            };
+            refuse(None, reason, text)
+        }
+    }
+}
+
+/// A Palm file by its database header: only type `appl` is a game.
+fn discover_palm_file(path: &Path, source_root: &Path) -> GameDiscovery {
+    use crate::palm_database::{self, PalmProblem};
+    let (reason, explanation) = match palm_database::inspect(path) {
+        Ok(database) if database.is_program() => {
+            return accepted(
+                path.to_path_buf(),
+                ContainerKind::DirectFile,
+                ContentKind::Executable,
+                pocket_identity(
+                    path,
+                    source_root,
+                    palm_database::PLATFORM_ID,
+                    database.name.clone(),
+                ),
+                format!("Palm OS program: {}.", database.name),
+            );
+        }
+        Ok(database) => (
+            SkipReason::UnsupportedContent("Palm OS data file".into()),
+            format!(
+                "{} (\"{}\"). A Palm game's data only works beside its program, a .prc file.",
+                palm_database::DATA_FILE_TEXT,
+                database.name
+            ),
+        ),
+        Err(PalmProblem::NotPalm) => (
+            SkipReason::UnsupportedContent("not a Palm OS file".into()),
+            "Not a Palm OS file: other programs use this extension too.".into(),
+        ),
+        Err(PalmProblem::Unavailable(why)) => {
+            let text = format!("This file could not be checked: {why}.");
+            (SkipReason::InspectionUnavailable(why), text)
+        }
+    };
+    skipped(
+        path.to_path_buf(),
+        ContainerKind::DirectFile,
+        None,
+        reason,
+        explanation,
+    )
+}
+
+/// The identity of a file whose own header named its system and title.
+fn pocket_identity(
+    path: &Path,
+    source_root: &Path,
+    platform: &str,
+    title: String,
+) -> Option<IdentitySummary> {
+    let metadata = std::fs::metadata(path).ok();
+    let mut identity = ArchiveIdentity::from_path(path, source_root, metadata.as_ref());
+    identity.platform = Some(platform.into());
+    identity.platform_provenance = Some(crate::PlatformProvenance::HeaderIdentity);
+    identity.normalized_name = crate::safe_mount_name(title.replace('/', " ")).to_lowercase();
+    identity.display_name = title;
+    Some(IdentitySummary::from(&identity))
 }
 
 fn identity_for(path: &Path, source_root: &Path) -> Option<IdentitySummary> {
