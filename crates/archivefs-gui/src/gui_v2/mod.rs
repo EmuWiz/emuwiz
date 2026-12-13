@@ -32,6 +32,7 @@ mod database_status_page;
 mod detail_identity;
 mod doctor_launch_check;
 mod doctor_links;
+mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
@@ -378,6 +379,7 @@ pub fn run() -> eframe::Result<()> {
                     path,
                 )))
             } else {
+                museum_explore::retire_left_over_sessions();
                 let mut app = App::new(context.egui_ctx.clone());
                 app.setup_portability.set_dialog_parent(context);
                 if big_picture {

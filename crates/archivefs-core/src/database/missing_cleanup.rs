@@ -160,6 +160,7 @@ fn remove_with_hooks(
     if targets.is_empty() {
         return Err(refused("at least one archive id or path is required"));
     }
+    let database = db.path.clone();
     // Reserve the writer BEFORE reading any source, row or generation evidence.
     let tx = db
         .connection
@@ -222,14 +223,14 @@ fn remove_with_hooks(
             directory: crate::archive_kind_is_directory_item(&kind),
         });
     }
-    validate(&tx, &candidates, &mut probe)?;
+    validate(&tx, &database, &candidates, &mut probe)?;
     boundary(Boundary::Reviewed, &tx)?;
     // Recheck even if a file returned after the initial review inside this call.
-    validate(&tx, &candidates, &mut probe)?;
+    validate(&tx, &database, &candidates, &mut probe)?;
     delete_verified(&tx, &ids)?;
     boundary(Boundary::Deleted, &tx)?;
     // A late failure drops the transaction, restoring all rows and metadata.
-    validate(&tx, &candidates, &mut probe)?;
+    validate(&tx, &database, &candidates, &mut probe)?;
     tx.commit()
         .map_err(|e| db_error("commit catalogue cleanup", e))?;
     Ok(MissingArchiveRemovalResult {
@@ -429,11 +430,25 @@ fn delete_verified(tx: &Connection, ids: &[i64]) -> Result<()> {
 
 fn validate(
     connection: &Connection,
+    database: &Path,
     candidates: &[Candidate],
     probe: &mut impl FnMut(&BoundRoot, &Path, bool) -> FsProbe,
 ) -> Result<()> {
+    let mut losses = HashMap::new();
     for c in candidates {
         let root = c.root.root_path();
+        let unconfirmed = match losses.entry(c.source) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(new) => new.insert(
+                storage_away::unconfirmed_losses(connection, database, Some(c.source))?,
+            ),
+        };
+        if let Some(loss) = unconfirmed.of(c.id) {
+            return Err(refused(format!(
+                "{}. Connect it and scan again, or confirm in Problems & Repair that these games are gone",
+                loss.describe()
+            )));
+        }
         if !c.root.current() || fs::read_dir(root).is_err() {
             return Err(refused(format!(
                 "source {} became unavailable, unreadable or replaced",
