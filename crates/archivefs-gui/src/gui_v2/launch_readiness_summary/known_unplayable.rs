@@ -182,7 +182,7 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         KnownUnplayable::XboxDiscInZip => (
             Cause::FormatUnsupported,
             "xemu needs this disc image taken out of its ZIP",
-            "This ZIP holds an original Xbox disc image (.iso). xemu cannot open a ZIP, so EmuWiz unpacks the disc to a temporary copy (about 7 GB, about two minutes from a local drive), plays it, and removes it when you close xemu. Your file is fine and nothing was changed.",
+            "This ZIP holds an original Xbox disc image (.iso). xemu cannot open a ZIP, so EmuWiz unpacks the disc to a temporary copy (about 7 GB, about two minutes from a local drive), plays it, and removes it when you close xemu. Settings can keep the copy instead. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::Xbox360DiscInZip => (
             Cause::PlatformUnsupported,
@@ -192,7 +192,7 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         KnownUnplayable::Xbox360DiscInZipFiled => (
             Cause::FormatUnsupported,
             "Play this disc from its ZIP",
-            "Xenia cannot open a ZIP, so EmuWiz makes the disc inside it openable first. A compressed disc is unpacked to a temporary copy (about 8 GB, about two minutes from a local drive), played, and removed when you close Xenia. An uncompressed one is played in place and can take several minutes to appear. Your file is fine and nothing was changed.",
+            "Xenia cannot open a ZIP, so EmuWiz makes the disc inside it openable first. A compressed disc is unpacked to a temporary copy (about 8 GB, about two minutes from a local drive), played, and removed when you close Xenia. Settings can keep the copy instead. An uncompressed one is played in place and can take several minutes to appear. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::Ps3Package => (
             Cause::FormatUnsupported,

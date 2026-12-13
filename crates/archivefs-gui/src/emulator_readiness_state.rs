@@ -20,6 +20,7 @@ pub(crate) struct EmulatorReadinessState {
     pub(crate) hatari: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::hatari::Controller>>,
     pub(crate) beebjit:
         std::sync::Arc<std::sync::Mutex<crate::emulator_setup::beebjit::Controller>>,
+    pub(crate) pocket: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::pocket::Controller>>,
     pub(crate) ryujinx:
         std::sync::Arc<std::sync::Mutex<crate::emulator_setup::ryujinx::Controller>>,
     pub(crate) flycast_gdi: crate::emulator_setup::flycast_gdi::Controller,
@@ -52,6 +53,8 @@ pub(crate) struct EmulatorReadinessState {
     pub(crate) bios_projection_page: bios_projection_page::BiosProjectionPageState,
     pub(crate) ready_to_play_page: ready_to_play_page::ReadyToPlayPageState,
     pub(crate) emulator_setup_overrides: emulator_setup_overrides::EmulatorPathOverrides,
+    /// Which xemu Play uses and where its saves are, in words.
+    pub(crate) xemu_drive: crate::emulator_setup::xemu_drive::XemuDriveNote,
     pub(crate) pcsx2_profiles: Pcsx2ProfilesState,
     pub(crate) dolphin_profiles: DolphinProfilesState,
     pub(crate) dolphin_local_profiles: DolphinLocalProfilesState,
@@ -90,11 +93,13 @@ pub(crate) struct EmulatorReadinessState {
 impl Default for EmulatorReadinessState {
     fn default() -> Self {
         Self {
+            xemu_drive: Default::default(),
             mesen: Default::default(),
             flatpak_save_grants: Default::default(),
             cemu: Default::default(),
             hatari: Default::default(),
             beebjit: Default::default(),
+            pocket: Default::default(),
             ryujinx: Default::default(),
             flycast_gdi: Default::default(),
             xroar_cassette: Default::default(),

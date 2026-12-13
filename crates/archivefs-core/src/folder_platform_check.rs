@@ -166,7 +166,18 @@ pub fn load_cartridge_catalogues(
     >,
     cancel: &AtomicBool,
 ) -> (Vec<Catalogue>, bool) {
-    let wanted = cartridge_platforms();
+    load_catalogues_for(configured, &cartridge_platforms(), cancel)
+}
+
+/// [`load_cartridge_catalogues`] for the systems in `wanted`.
+pub fn load_catalogues_for(
+    configured: &std::collections::HashMap<
+        String,
+        crate::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+    wanted: &[&'static str],
+    cancel: &AtomicBool,
+) -> (Vec<Catalogue>, bool) {
     let mut ids: Vec<&String> = configured.keys().collect();
     ids.sort();
     let mut out = Vec::new();
@@ -185,7 +196,7 @@ pub fn load_cartridge_catalogues(
             continue;
         };
         if let Some(catalogue) =
-            catalogue_from_parsed(&outcome.dat, &row.source_id, &row.display_name, &wanted)
+            catalogue_from_parsed(&outcome.dat, &row.source_id, &row.display_name, wanted)
         {
             out.push(catalogue);
         }

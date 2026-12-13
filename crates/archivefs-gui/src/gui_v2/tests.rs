@@ -94,6 +94,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         active_game: None,
         review: Default::default(),
         game_dat_check: Default::default(),
+        disc_play: Default::default(),
         session_checks: (None, None),
         saved_recheck: Default::default(),
         scan_pause: Default::default(),
@@ -2932,7 +2933,7 @@ fn gui_v2_beginner_hints_can_be_disabled_without_hiding_advanced_tools() {
     app.router.current = Route::Section(Section::Games);
 
     let strings = text(&frame(&context, &mut app, [1280.0, 720.0]));
-    assert!(strings.iter().all(|value| value != "Mr Wiz"));
+    assert!(strings.iter().all(|value| value != "Mr Wizzy"));
 
     app.router.current = Route::Section(Section::Advanced);
     assert_eq!(app.router.current, Route::Section(Section::Advanced));
@@ -6538,7 +6539,7 @@ fn browse_first_guidance_is_home_only_and_hubs_show_no_unrelated_tip() {
     app.router.current = Route::Section(Section::DatVerification);
     frame(&context, &mut app, [1280.0, 3200.0]);
     let strings = text(&frame(&context, &mut app, [1280.0, 3200.0]));
-    assert!(!strings.iter().any(|v| v.starts_with("Mr Wiz")));
+    assert!(!strings.iter().any(|v| v.starts_with("Mr Wizzy")));
 }
 
 #[test]
@@ -12354,7 +12355,8 @@ mod duckstation_profile_resolution {
             view: Box::new(nothing_found()),
         };
         // Tall viewport: the panel sits below the candidate grid.
-        let strings = text(&frame(&context, &mut app, [1280.0, 6000.0]));
+        // FreeJ2ME-Plus and PumpkinOS added a row of cards, past the old 6000.
+        let strings = text(&frame(&context, &mut app, [1280.0, 8000.0]));
         // Existing Setup page is unchanged...
         assert!(strings.iter().any(|text| text == "Emulators"));
         assert!(

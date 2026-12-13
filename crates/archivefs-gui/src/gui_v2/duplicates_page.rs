@@ -726,7 +726,7 @@ impl App {
                 // The hero above already shows Mr Wiz: once per screen.
                 EmptyArt::Glyph("console"),
                 "Nothing has been compared yet",
-                "Mr Wiz compares file evidence and verified hashes, not filenames alone. Only files of the same size are read, and files in remote folders or mounted archives are left alone. Finding duplicates never deletes anything; results are reviewed before any recoverable quarantine.",
+                "Mr Wizzy compares file evidence and verified hashes, not filenames alone. Only files of the same size are read, and files in remote folders or mounted archives are left alone. Finding duplicates never deletes anything; results are reviewed before any recoverable quarantine.",
                 Some("Find duplicates"),
             )
         };

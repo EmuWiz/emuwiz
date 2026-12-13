@@ -190,6 +190,12 @@ pub struct ForgetMissingPlan {
     pub counts: ForgetMissingCounts,
     /// Every non-`NotMissing` row, ordered by archive id.
     pub entries: Vec<ForgetMissingEntry>,
+    /// Folders that lost most of their games at once and wait for a person's
+    /// word ([`Database::confirm_games_gone`]); their games are not offered.
+    pub unconfirmed_losses: Vec<super::SuddenLoss>,
+    /// Folder links that lead to other storage than was scanned, with games
+    /// that were on it ([`Database::accept_linked_storage`]).
+    pub other_storage: Vec<PathBuf>,
     database_path: PathBuf,
     epoch: i64,
     configured_roots: Vec<PathBuf>,
@@ -483,6 +489,19 @@ impl Database {
             .collect();
         let mut counts = ForgetMissingCounts::default();
         let mut entries = Vec::new();
+        let unconfirmed =
+            super::storage_away::unconfirmed_losses(&self.connection, &self.path, None)?;
+        let mut linked = super::storage_away::LinkedFolders::new(&self.path);
+        let roots: HashMap<i64, _> = report
+            .sources
+            .iter()
+            .map(|s| {
+                (
+                    s.source_id,
+                    (s.root.as_path(), source_root_identity(&s.root)),
+                )
+            })
+            .collect();
         for row in &report.rows {
             let a = &row.archive;
             let auth = authority.get(&a.source_folder_id);
@@ -565,6 +584,39 @@ impl Database {
                     "the owning source is no longer configured".into(),
                     None,
                 ),
+                // A game behind a library link: present through the link, or
+                // behind a link whose storage is not connected.
+                CatalogueHealth::NotChecked
+                    if roots
+                        .get(&a.source_folder_id)
+                        .is_some_and(|(root, identity)| {
+                            crate::catalogue_health::owned_link_row(
+                                root,
+                                *identity,
+                                &a.absolute_path,
+                                crate::archive_kind_is_directory_item(&a.archive_kind),
+                            )
+                        }) =>
+                {
+                    (
+                        MissingClassification::NotMissing,
+                        "the file is present through its link".to_string(),
+                        None,
+                    )
+                }
+                CatalogueHealth::NotChecked
+                    if roots.get(&a.source_folder_id).is_some_and(|(root, _)| {
+                        linked.storage_is_away(root, &a.absolute_path)
+                    }) =>
+                {
+                    (
+                        MissingClassification::SourceUnavailable,
+                        "the folder link above it leads to storage that is not connected, or \
+                         not to the storage that was scanned"
+                            .to_string(),
+                        None,
+                    )
+                }
                 CatalogueHealth::NotChecked | CatalogueHealth::Missing => {
                     let confirmed_row = row.health == CatalogueHealth::Missing;
                     classify_absent(
@@ -574,6 +626,17 @@ impl Database {
                         audited.contains(&a.id),
                     )
                 }
+            };
+            let (classification, reason, evidence) = match (classification, unconfirmed.of(a.id)) {
+                (class, Some(loss)) if is_removable(class) => (
+                    MissingClassification::SourceUnavailable,
+                    format!(
+                        "{}. Connect it and scan again, or confirm that these games are gone",
+                        loss.describe()
+                    ),
+                    None,
+                ),
+                other => (other.0, reason, evidence),
             };
             counts.total += 1;
             match classification {
@@ -629,6 +692,8 @@ impl Database {
             checked_at: now_utc_string(),
             counts,
             entries,
+            unconfirmed_losses: unconfirmed.losses,
+            other_storage: linked.on_other_storage(),
             database_path: self.path.clone(),
             epoch,
             configured_roots: configured_roots.to_vec(),

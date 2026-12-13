@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{History, digest_of, is_note, keep_loose, named_link, note_played, refuse_unsettled};
+use crate::launch::amiga_hdf_working_copy::small_working_copy_as;
+use crate::launch::beebjit;
 
 /// Name of the row note in a kept folder.
 pub const ROW_NOTE: &str = "emuwiz-row.json";
@@ -202,6 +204,49 @@ pub fn shared_with_rows(folder: &Path, row: &Path, real: &Path) -> Vec<PathBuf> 
     others
 }
 
+/// The BBC Micro disc `real` holds, when it is a ZIP of exactly one: a game
+/// saves onto the disc, so the disc is what is kept, not the ZIP.
+fn zipped_disc(real: &Path) -> Option<beebjit::Disc> {
+    beebjit::is_zipped_disc(real, beebjit::PLATFORM_ID)
+        .then(|| beebjit::read_disc(real).ok())
+        .flatten()
+}
+
+/// The SHA-256 a game's kept folder is named by: of the file, or of the disc
+/// inside a ZIP of one. The same disc, zipped or not, has one folder.
+fn original_digest(real: &Path) -> Result<String, String> {
+    match zipped_disc(real) {
+        Some(disc) => Ok(disc.sha256),
+        None => digest_of(real),
+    }
+}
+
+/// [`keep_loose`], taking the disc out of a ZIP of one first.
+fn keep_original(root: &Path, real: &Path, history: History) -> Result<PathBuf, String> {
+    let Some(disc) = zipped_disc(real) else {
+        return keep_loose(root, real, history);
+    };
+    let folder = root.join(&disc.sha256[..KEY_LENGTH]);
+    refuse_unsettled(&folder)?;
+    let copy = match single_disk(&folder) {
+        Some(disk) => disk,
+        None => {
+            let taken_out = tempfile::NamedTempFile::new()
+                .and_then(|file| std::fs::write(file.path(), &disc.bytes).map(|()| file))
+                .map_err(|e| format!("cannot take the disc out of its ZIP: {e}"))?;
+            let name = Path::new(real.file_stem().ok_or("the game has no name")?).to_path_buf();
+            let mut name = name.into_os_string();
+            name.push(format!(".{}", disc.kind.extension()));
+            small_working_copy_as(taken_out.path(), &name, root)?
+        }
+    };
+    if copy.parent() != Some(folder.as_path()) {
+        return Err("the game changed while it was being read".into());
+    }
+    note_played(&folder, real)?;
+    Ok(copy)
+}
+
 /// Which kept folder the row plays now.
 enum Resolved {
     /// The folder named by the original as it is now (it may not exist yet).
@@ -213,7 +258,7 @@ enum Resolved {
 }
 
 fn resolve(root: &Path, row: &Path, real: &Path, history: History) -> Result<Resolved, String> {
-    resolve_known(root, row, real, history, digest_of(real)?)
+    resolve_known(root, row, real, history, original_digest(real)?)
 }
 
 fn resolve_known(
@@ -271,7 +316,7 @@ pub fn kept_status_for_row(
     real: &Path,
     history: History,
 ) -> RowKeptStatus {
-    match digest_of(real) {
+    match original_digest(real) {
         Ok(digest) => kept_status_for_row_known(root, row, real, history, digest),
         Err(reason) => RowKeptStatus::Unavailable(reason),
     }
@@ -329,7 +374,7 @@ fn held_digest(real: &Path) -> Result<String, String> {
     if let Some(digest) = before.as_ref().and_then(held) {
         return Ok(digest);
     }
-    let digest = digest_of(real)?;
+    let digest = original_digest(real)?;
     // Held only when the file did not change while it was read.
     if let Some(stamp) = before.filter(|stamp| stamp_of(real).as_ref() == Some(stamp)) {
         let mut digests = HELD_DIGESTS
@@ -533,7 +578,7 @@ pub fn keep_disk_for_row_as(
         }
         Resolved::Current { digest } => {
             let folder = root.join(&digest[..KEY_LENGTH]);
-            let disk = copy_itself(keep_loose(root, real, history)?);
+            let disk = copy_itself(keep_original(root, real, history)?);
             if disk.parent() != Some(folder.as_path()) {
                 return Err(KeptRefusal::Other(
                     "the game changed while it was being read".into(),
@@ -590,7 +635,7 @@ pub fn start_again_for_row(
         return Err("there is nothing to choose for this game".into());
     };
     let folder = root.join(&digest[..KEY_LENGTH]);
-    let disk = copy_itself(keep_loose(root, real, history)?);
+    let disk = copy_itself(keep_original(root, real, history)?);
     if disk.parent() != Some(folder.as_path()) {
         return Err("the game changed while it was being read".into());
     }
@@ -617,7 +662,7 @@ pub fn play_folder_for_row(
     real: &Path,
     history: History,
 ) -> Result<(), String> {
-    let digest = digest_of(real)?;
+    let digest = original_digest(real)?;
     for other in folders_of_row(root, row, real, history) {
         if other != folder
             && let Some(mut note) = read_row_note(&other)

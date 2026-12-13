@@ -383,15 +383,29 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else {
             "Your game saves, memory cards and savestates in one place. Inspection never changes them."
         };
-        let primary = if app.saves_states.vault_open {
-            None
-        } else if has_inventory {
-            Some("Refresh save locations")
-        } else {
-            Some("Find my saves")
+        crate::ui::page_kit::hero_banner(ui, title, subtitle, None);
+        if !app.saves_states.vault_open {
+            let label = if has_inventory {
+                "Refresh save locations"
+            } else {
+                "Find my saves"
+            };
+            if page_kit::primary_button(ui, label).clicked() && !loading {
+                refresh = true;
+            }
+            ui.add_space(8.0);
+        }
+        // Original Xbox saves are inside xemu's virtual hard drive, so say
+        // which one Play uses.
+        let xbox = match &selected_game {
+            Some(game) => game.platform == "Xbox",
+            None => app.library.games.iter().any(|game| game.platform == "Xbox"),
         };
-        if page_kit::page_header(ui, title, subtitle, primary) && !loading {
-            refresh = true;
+        if xbox
+            && !app.saves_states.vault_open
+            && let Some(workflows) = app.native_workflows.as_mut()
+        {
+            workflows.app.emulator_readiness.show_xemu_drive(ui);
         }
         if app.saves_states.vault_open {
             // Restoring changes a card: the cue stays where the person acts.
@@ -407,36 +421,29 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ui.add_space(8.0);
         }
         if !app.saves_states.vault_open {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
-                if let Some([saves, cards, states]) = counts {
-                    for (n, what) in [
-                        (saves, "game saves"),
-                        (states, "save states"),
-                        (cards, "memory cards"),
-                    ] {
-                        page_kit::status_chip(ui, &format!("{n} {what}"), page_kit::Chip::Neutral);
-                    }
-                } else if loading {
+            if let Some([saves, cards, states]) = counts {
+                count_tiles(ui, saves, states, cards);
+            } else if loading {
+                ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Looking for your saves…");
-                }
-                // What this page does to your files, at the top where it is
-                // seen: it only looks until you confirm an action.
-                page_kit::status_chip(
-                    ui,
-                    if loading {
-                        "Inspecting save locations"
-                    } else {
-                        "Read-only inspection"
-                    },
-                    page_kit::Chip::Good,
-                );
-            });
+                });
+            }
+            // What this page does to your files, at the top where it is
+            // seen: it only looks until you confirm an action.
+            page_kit::status_chip(
+                ui,
+                if loading {
+                    "Inspecting save locations"
+                } else {
+                    "Read-only inspection"
+                },
+                page_kit::Chip::Good,
+            );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
-                if page_kit::secondary_button(ui, "Save Editor").clicked() {
+                if page_kit::primary_button(ui, "Save Editor").clicked() {
                     app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
                 }
                 if page_kit::secondary_button(ui, "Memory Cards").clicked() {
@@ -470,7 +477,6 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     }
     if app.saves_states.vault_open {
         ui.horizontal(|ui| {
-            ui.heading("Save Vault");
             if ui.button("Back to save inventory").clicked() {
                 app.saves_states.vault_open = false;
             }
@@ -1056,6 +1062,31 @@ fn serial_match_note(ui: &mut egui::Ui) {
 }
 
 /// Game-page snapshot status: last result and unreadable snapshot entries.
+/// The three real counts, side by side where they fit.
+fn count_tiles(ui: &mut egui::Ui, saves: usize, states: usize, cards: usize) {
+    use crate::ui::{neon, page_kit, theme::blue};
+    let tiles = [
+        (saves, "game saves", blue::CYAN),
+        (states, "save states", blue::VIOLET),
+        (cards, "memory cards", blue::MAGENTA),
+    ];
+    let columns = page_kit::columns_for(ui.available_width(), 180.0).min(3);
+    ui.columns(columns, |cells| {
+        for (i, (count, what, accent)) in tiles.into_iter().enumerate() {
+            neon::stat_tile(
+                &mut cells[i % columns],
+                &|painter, rect, colour| {
+                    painter.circle_stroke(rect.center(), 9.0, egui::Stroke::new(2.0_f32, colour));
+                },
+                &count.to_string(),
+                what,
+                accent,
+            );
+        }
+    });
+    ui.add_space(8.0);
+}
+
 fn snapshot_overview(ui: &mut egui::Ui, panel: &super::save_snapshots::SnapshotPanelState) {
     if let Some((ok, message)) = &panel.feedback {
         ui.colored_label(

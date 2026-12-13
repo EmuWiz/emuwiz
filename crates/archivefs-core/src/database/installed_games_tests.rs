@@ -494,6 +494,8 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/preservation_fingerprint.rs", 4),
     ("database/reconciliation.rs", 1),
     ("database/restore.rs", 2),
+    // Counts games that vanished at once to hold back removals; installed games excluded.
+    ("database/storage_away.rs", 1),
     ("database/tosec_disk_identity.rs", 1),
     ("lib.rs", 1),
 ];

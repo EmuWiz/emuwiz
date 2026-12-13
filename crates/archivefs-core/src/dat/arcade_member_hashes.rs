@@ -100,6 +100,31 @@ impl MemberHashCache {
             .find(|path| path.is_file())
     }
 
+    /// The CRC32 of every file read so far, by path. Not checked against the
+    /// files as they are now: a hint for an overview, never proof.
+    pub fn known_crc32(&self) -> std::collections::HashMap<PathBuf, String> {
+        use std::os::unix::ffi::OsStringExt as _;
+        let Some(connection) = self.connection.as_ref() else {
+            return Default::default();
+        };
+        let Ok(mut statement) = connection.prepare("SELECT path, crc32 FROM member_hashes") else {
+            return Default::default();
+        };
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+        });
+        rows.into_iter()
+            .flatten()
+            .flatten()
+            .map(|(path, crc32)| {
+                (
+                    PathBuf::from(std::ffi::OsString::from_vec(path)),
+                    crc32.to_ascii_lowercase(),
+                )
+            })
+            .collect()
+    }
+
     /// Remembers hashes read while the file had fingerprint `read_as`
     /// (saved by [`Self::save`]).
     pub fn record(&mut self, read_as: FileFingerprint, sha1: &str, crc32: &str) {

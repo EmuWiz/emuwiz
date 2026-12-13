@@ -145,7 +145,7 @@ fn oric_registry_and_aliases_are_family_scoped() {
     let registry = archivefs_core::platform::PLATFORMS;
     let position = registry.iter().position(|p| p.id == "Oric").unwrap();
     assert_eq!(registry[position - 1].id, "NGage");
-    assert_eq!(registry[position + 1].id, "PC");
+    assert_eq!(registry[position + 1].id, "Palm OS");
     for alias in ["Oric", "ORIC-1", "Oric Atmos"] {
         assert_eq!(platform_for_alias(alias).unwrap().id, "Oric");
     }

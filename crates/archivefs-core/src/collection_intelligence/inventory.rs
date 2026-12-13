@@ -111,7 +111,6 @@ impl Inventory {
         self.summary.roots.iter().any(|root| root.root == path)
     }
 
-    #[cfg(test)]
     pub(crate) fn from_entries(mut entries: Vec<Entry>, roots: Vec<RootSummary>) -> Self {
         entries.sort_by(|a, b| {
             a.path
@@ -172,6 +171,13 @@ fn entry_from(path: PathBuf, metadata: &fs::Metadata, kind: EntryKind) -> Entry 
         device: metadata.dev(),
         born: seconds(metadata.created()),
     }
+}
+
+/// The entry for `path` when it is a link now.
+pub(super) fn link_entry(path: &Path) -> Option<Entry> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    (kind_of(&metadata)? == EntryKind::Link)
+        .then(|| entry_from(path.to_path_buf(), &metadata, EntryKind::Link))
 }
 
 struct Walk<'a> {

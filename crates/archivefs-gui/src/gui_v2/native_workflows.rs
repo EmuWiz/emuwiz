@@ -882,7 +882,15 @@ impl NativeWorkflows {
                 .finished(self.launch_game_at_start.take(), failure);
             activity.finish(
                 job,
-                if error.is_some() {
+                if matches!(self.launch_kind, Some(LaunchKind::Standalone))
+                    && let Some(words) = self.app.launch_standalone.failure_message()
+                {
+                    words.into()
+                } else if matches!(self.launch_kind, Some(LaunchKind::Standalone))
+                    && self.app.launch_standalone.was_cancelled()
+                {
+                    "Cancelled before the game started. Your ZIP was not changed.".into()
+                } else if error.is_some() {
                     "The game could not be launched safely.".into()
                 } else {
                     "The emulator launch process finished.".into()
@@ -2550,6 +2558,8 @@ impl NativeWorkflows {
         ui: &mut egui::Ui,
         environment: Option<&EnvironmentSnapshot>,
     ) {
+        // First, so it is seen without scrolling past every emulator.
+        self.app.emulator_readiness.show_xemu_drive(ui);
         if let Some(environment) = environment {
             lifecycle_setup_panel(ui, &environment.lifecycle, &mut self.app);
         }
@@ -5138,6 +5148,7 @@ impl NativeWorkflows {
             }
             launch_readiness_page::LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
             launch_readiness_page::LaunchReadinessInput::Bbc(_) => "Bbc".into(),
+            launch_readiness_page::LaunchReadinessInput::Pocket(_) => "Pocket".into(),
             launch_readiness_page::LaunchReadinessInput::Switch(_) => "Switch".into(),
             launch_readiness_page::LaunchReadinessInput::DosBoxReview => "DosBoxReview".into(),
         }
@@ -5456,6 +5467,7 @@ impl NativeWorkflows {
             Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_message(),
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_message(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_message(),
+            Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_message(),
             _ => None,
         };
         launch_readiness_summary::LaunchFailure::new(message, technical)
@@ -6307,8 +6319,7 @@ fn lifecycle_setup_panel(
                             .clicked()
                     {
                         app.emulator_readiness
-                            .emulator_setup_overrides
-                            .set_executable(emulator, Some(path.to_path_buf()));
+                            .choose_program(emulator, Some(path.to_path_buf()));
                         ui.label("Selection saved through the existing emulator setup backend. Refresh to inspect it again.");
                     }
                     // RetroArch keeps its own installation choice (the sidecar

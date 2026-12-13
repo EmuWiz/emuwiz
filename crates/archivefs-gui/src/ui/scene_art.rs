@@ -104,59 +104,58 @@ fn cartridge(painter: &egui::Painter, centre: Pos2, size: f32, edge: Color32, na
 const HERO_JPG: &[u8] = include_bytes!("../../assets/emuwiz_home_hero.jpg");
 
 #[derive(Clone)]
-enum Hero {
+enum Art {
     Loading(Arc<Mutex<Receiver<Option<egui::ColorImage>>>>),
     Ready(egui::TextureHandle),
     Unavailable,
 }
 
-/// The picture, decoded once on a worker. `None` until then.
-fn hero(context: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new("emuwiz-scene-hero");
+/// A bundled picture, decoded once on a worker. `None` until then.
+pub(crate) fn bundled(
+    context: &egui::Context,
+    name: &'static str,
+    bytes: &'static [u8],
+) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("emuwiz-bundled-art", name));
     let art = context
-        .data(|data| data.get_temp::<Hero>(id))
+        .data(|data| data.get_temp::<Art>(id))
         .unwrap_or_else(|| {
             let (sender, receiver) = mpsc::channel();
             let repaint = context.clone();
             let started = std::thread::Builder::new()
-                .name("emuwiz-scene-hero".into())
+                .name("emuwiz-bundled-art".into())
                 .spawn(move || {
-                    let image =
-                        image::load_from_memory_with_format(HERO_JPG, image::ImageFormat::Jpeg)
-                            .ok()
-                            .map(|image| {
-                                let image = image.into_rgba8();
-                                egui::ColorImage::from_rgba_unmultiplied(
-                                    [image.width() as usize, image.height() as usize],
-                                    image.as_raw(),
-                                )
-                            });
+                    let image = image::load_from_memory(bytes).ok().map(|image| {
+                        let image = image.into_rgba8();
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [image.width() as usize, image.height() as usize],
+                            image.as_raw(),
+                        )
+                    });
                     let _ = sender.send(image);
                     repaint.request_repaint();
                 });
             match started {
-                Ok(_) => Hero::Loading(Arc::new(Mutex::new(receiver))),
-                Err(_) => Hero::Unavailable,
+                Ok(_) => Art::Loading(Arc::new(Mutex::new(receiver))),
+                Err(_) => Art::Unavailable,
             }
         });
     let next = match &art {
-        Hero::Loading(receiver) => match receiver
+        Art::Loading(receiver) => match receiver
             .lock()
             .map_or(Err(TryRecvError::Disconnected), |receiver| {
                 receiver.try_recv()
             }) {
-            Ok(Some(image)) => Hero::Ready(context.load_texture(
-                "emuwiz-scene-hero",
-                image,
-                egui::TextureOptions::LINEAR,
-            )),
+            Ok(Some(image)) => {
+                Art::Ready(context.load_texture(name, image, egui::TextureOptions::LINEAR))
+            }
             Err(TryRecvError::Empty) => art,
-            Ok(None) | Err(TryRecvError::Disconnected) => Hero::Unavailable,
+            Ok(None) | Err(TryRecvError::Disconnected) => Art::Unavailable,
         },
-        Hero::Ready(_) | Hero::Unavailable => art,
+        Art::Ready(_) | Art::Unavailable => art,
     };
     let texture = match &next {
-        Hero::Ready(texture) => Some(texture.clone()),
+        Art::Ready(texture) => Some(texture.clone()),
         _ => None,
     };
     context.data_mut(|data| data.insert_temp(id, next));
@@ -167,7 +166,7 @@ fn hero(context: &egui::Context) -> Option<egui::TextureHandle> {
 /// Mr Wizzy's face and faded in from the left, with the two cartridges before
 /// it. Falls back to the drawn scene until the picture is ready.
 pub(crate) fn paint_banner_art(ui: &egui::Ui, rect: Rect) {
-    let Some(texture) = hero(ui.ctx()) else {
+    let Some(texture) = bundled(ui.ctx(), "scene-hero", HERO_JPG) else {
         paint_scene(ui.painter(), rect);
         return;
     };

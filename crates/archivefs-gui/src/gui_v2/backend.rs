@@ -277,6 +277,13 @@ pub(super) enum Command {
         discs: Vec<PathBuf>,
     },
     MissingPreview,
+    /// The person's word that the games of these sudden losses are gone, then
+    /// a fresh preview.
+    MissingGone {
+        losses: Vec<archivefs_core::catalogue_health::SuddenLoss>,
+        /// Folder links whose storage the person replaced.
+        storage: Vec<std::path::PathBuf>,
+    },
     MissingApply {
         token: String,
     },
@@ -884,6 +891,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         }
         Command::MissingPreview => Ok(Payload::MissingPreview(Box::new(
             super::missing_review::preview()?,
+        ))),
+        Command::MissingGone { losses, storage } => Ok(Payload::MissingPreview(Box::new(
+            super::missing_review::confirm_gone(&losses, &storage)?,
         ))),
         Command::MissingApply { token } => Ok(Payload::MissingApplied(Box::new(
             super::missing_review::apply(&token)?,
@@ -1758,6 +1768,16 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].mark_dat_exact(ecosystem);
             library.games[index].dat_exact_hashes =
                 dat_evidence.exact_hashes.get(&archive_id).cloned();
+            let entries = dat_evidence.exact_entries.get(&archive_id);
+            library.games[index].verified_content =
+                Some(Box::new(super::library::VerifiedContent {
+                    names: entries
+                        .into_iter()
+                        .flatten()
+                        .map(|entry| entry.game_name.clone())
+                        .collect(),
+                    sha1: dat_evidence.content_sha1.get(&archive_id).cloned(),
+                }));
         }
     }
     for (archive_id, system) in dat_evidence.verified_systems {

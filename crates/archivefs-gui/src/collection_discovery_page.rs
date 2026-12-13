@@ -123,11 +123,7 @@ pub(super) fn show_skipped_files_window(
                     {
                         ui.horizontal(|ui| {
                             if selected_filter.is_none() {
-                                widgets::status_badge(
-                                    ui,
-                                    item.reason.label(),
-                                    widgets::StatusTone::Info,
-                                );
+                                widgets::status_badge(ui, item.label(), widgets::StatusTone::Info);
                             }
                             let filename = item
                                 .path
