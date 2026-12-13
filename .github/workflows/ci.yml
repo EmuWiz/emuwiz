@@ -11,7 +11,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Main pushes share one group: finish the running check, keep only the newest waiting check.
+  # PR checks stay isolated per PR; merge-group and manual runs stay isolated per commit.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -402,6 +404,15 @@ jobs:
       - name: Install bubblewrap, DOSBox, Xvfb and Ubuntu's extra AppArmor profiles
         timeout-minutes: 8
         run: |
+          # GitHub's Ubuntu image may include a Microsoft apt source that returns
+          # 403. These packages come from Ubuntu's archive, so disable only that
+          # runner-provided source for this ephemeral job.
+          for source in /etc/apt/sources.list.d/*; do
+            if [ -f "$source" ] && grep -qF 'packages.microsoft.com' "$source"; then
+              echo "Temporarily disabling runner-provided Microsoft apt source: $source"
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap dosbox xvfb xauth apparmor-utils apparmor-profiles
           test -x /usr/bin/bwrap
@@ -617,7 +628,18 @@ jobs:
       # and the desktop entry's Desktop Entry Specification syntax is
       # never actually checked in CI. Installed for every suite.
       - name: Install desktop-file-utils
-        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
+        run: |
+          # GitHub's Ubuntu image may include a Microsoft apt source that returns
+          # 403. These jobs install only Ubuntu archive packages, so disable that
+          # runner-provided source for this ephemeral job before refreshing indexes.
+          for source in /etc/apt/sources.list.d/*; do
+            if [ -f "$source" ] && grep -qF 'packages.microsoft.com' "$source"; then
+              echo "Temporarily disabling runner-provided Microsoft apt source: $source"
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils
       - name: Known installer suite
         env:
           SUITE: ${{ matrix.suite }}
@@ -688,7 +710,18 @@ jobs:
       # build-release.sh's and verify-release-artifact.sh's
       # desktop-file-validate checks silently no-op in CI.
       - name: Install desktop-file-utils
-        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
+        run: |
+          # GitHub's Ubuntu image may include a Microsoft apt source that returns
+          # 403. These jobs install only Ubuntu archive packages, so disable that
+          # runner-provided source for this ephemeral job before refreshing indexes.
+          for source in /etc/apt/sources.list.d/*; do
+            if [ -f "$source" ] && grep -qF 'packages.microsoft.com' "$source"; then
+              echo "Temporarily disabling runner-provided Microsoft apt source: $source"
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils
       - name: Build and internally verify artifact
         run: scripts/build-release.sh --output-dir "$RUNNER_TEMP/release"
       - name: Check binaries run on Ubuntu 24.04 (glibc 2.39)
@@ -734,7 +767,18 @@ jobs:
           name: archivefs-release-candidate
           path: ${{ runner.temp }}/download
       - name: Install desktop-file-utils
-        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
+        run: |
+          # GitHub's Ubuntu image may include a Microsoft apt source that returns
+          # 403. These jobs install only Ubuntu archive packages, so disable that
+          # runner-provided source for this ephemeral job before refreshing indexes.
+          for source in /etc/apt/sources.list.d/*; do
+            if [ -f "$source" ] && grep -qF 'packages.microsoft.com' "$source"; then
+              echo "Temporarily disabling runner-provided Microsoft apt source: $source"
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils
       - run: scripts/verify-release-artifact.sh "$RUNNER_TEMP/download/"*.tar.xz
       - name: Check downloaded binaries run on Ubuntu 24.04 (glibc 2.39)
         run: |
@@ -762,7 +806,18 @@ jobs:
           name: archivefs-release-candidate
           path: ${{ runner.temp }}/download
       - name: Install desktop-file-utils
-        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
+        run: |
+          # GitHub's Ubuntu image may include a Microsoft apt source that returns
+          # 403. These jobs install only Ubuntu archive packages, so disable that
+          # runner-provided source for this ephemeral job before refreshing indexes.
+          for source in /etc/apt/sources.list.d/*; do
+            if [ -f "$source" ] && grep -qF 'packages.microsoft.com' "$source"; then
+              echo "Temporarily disabling runner-provided Microsoft apt source: $source"
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils
       - name: This is the canonical job's archive
         env:
           EXPECTED_SHA256: ${{ needs.release-artifact.outputs.sha256 }}
