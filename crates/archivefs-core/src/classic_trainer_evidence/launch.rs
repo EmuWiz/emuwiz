@@ -947,7 +947,8 @@ mod installed_backend_probe {
             pin
         );
         eprintln!(
-            "Verified core digest: {VERIFIED_FUSE_CORE_SHA256}; Fuse acknowledged both Gold-generated M/Z writes. This is synthetic API evidence, not gameplay evidence."
+            "Core: {}; Fuse acknowledged both Gold-generated M/Z writes. This is synthetic API evidence, not gameplay evidence.",
+            prepared.sources[prepared.sources.len() - 2].expected_sha256
         );
     }
 }
