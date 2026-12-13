@@ -187,7 +187,7 @@ impl KnownRestoration {
     pub fn blocked(&self) -> Option<&'static str> {
         (self.origin() == RestorationOrigin::Community
             && (self.credit().is_none() || self.link().is_none() || self.licence().is_none()))
-        .then_some("Its author, source or licence is not recorded, so it cannot be started here.")
+        .then_some("You can read about this one, but it can't be started until its author, source and licence are all recorded.")
     }
 
     /// Whether it may ever be offered as an optional enhancement: fully

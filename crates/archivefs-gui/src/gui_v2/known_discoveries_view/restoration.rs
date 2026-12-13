@@ -106,19 +106,18 @@ pub(super) fn facts(ui: &mut egui::Ui, entry: &KnownDiscovery) {
         part(ui, "Tested", &it.tested, Some("Not stated."));
     });
     if it.origin() == RestorationOrigin::Community {
-        let credit = [it.credit(), it.licence()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if !credit.is_empty() {
-            part(ui, "Made by", &[credit], None);
-        }
-        if let Some(link) = it.link() {
-            ui.hyperlink_to(
-                egui::RichText::new("The author's page").size(kit::BODY),
-                link,
-            );
+        // Each part is named even when missing, so it is clear what is needed.
+        let line = |text: Option<&str>| [text.unwrap_or("Not recorded.").to_string()];
+        part(ui, "Made by", &line(it.credit()), None);
+        part(ui, "Licence", &line(it.licence()), None);
+        match it.link() {
+            Some(link) => {
+                ui.hyperlink_to(
+                    egui::RichText::new("The author's page").size(kit::BODY),
+                    link,
+                );
+            }
+            None => part(ui, "The author's page", &line(None), None),
         }
     }
     if let Some(reason) = it.blocked() {
@@ -213,7 +212,11 @@ mod tests {
         let mut it = serde_json::json!({"origin": "community", "credit": "A. Maker"});
         let texts = shown(it.clone());
         assert!(says(&texts, "Community enhancement"), "{texts:?}");
-        assert!(says(&texts, "cannot be started here"), "{texts:?}");
+        assert!(says(&texts, "can't be started"), "{texts:?}");
+        // Still readable, with what is known and what is missing named.
+        for words in ["Lost scenes", "A. Maker", "Licence", "Not recorded."] {
+            assert!(says(&texts, words), "{words}: {texts:?}");
+        }
         assert!(!says(&texts, "Explore this"), "{texts:?}");
         it["link"] = "https://example.org/p".into();
         it["licence"] = "MIT".into();
