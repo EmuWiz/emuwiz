@@ -22,6 +22,7 @@ use self::storage::{Guard, Storage};
 use crate::memory_card_manager::{
     self as cards, CardFormat, CardHealth, CardPlatform,
     discovery::{self, FoundCard},
+    vmu,
 };
 use crate::patch_manager::duckstation_native::ini_value;
 use serde::Serialize;
@@ -410,6 +411,9 @@ pub struct SaveLibrary {
     /// What RetroArch knows about the disc codes seen here. Suggestions only.
     #[serde(skip)]
     pub catalogue: catalogue::Catalogue,
+    /// The pictures Dreamcast saves carry, by card file and save name.
+    #[serde(skip)]
+    pub icons: BTreeMap<(PathBuf, String), vmu::VmuIcon>,
     /// Save folders left alone for the storage they are on.
     pub skipped: Vec<SkippedFolder>,
     /// What could not be read, in plain words.
@@ -789,6 +793,18 @@ fn read_card(card: &FoundCard, library: &mut SaveLibrary) {
     let modified_unix = fs::symlink_metadata(&card.path)
         .ok()
         .map(|meta| meta.mtime());
+    if report.format == CardFormat::DreamcastVmu {
+        match vmu::read_icons(&card.path) {
+            Ok(icons) => library.icons.extend(
+                icons
+                    .into_iter()
+                    .map(|icon| ((card.path.clone(), icon.save_name.clone()), icon)),
+            ),
+            Err(error) => library
+                .problems
+                .push(format!("{}: {error}", card.path.display())),
+        }
+    }
     for save in &report.saves {
         library.entries.push(SaveEntry {
             kind: EntryKind::CardSave {

@@ -5,7 +5,9 @@
 //! sixteen `0x55` bytes and says where the block table (FAT) and the
 //! directory are. The directory is read downwards from its first block.
 
-use super::{CardFormat, CardHealth, CardReport, CardSave, decode_title};
+use super::{
+    CardError, CardFormat, CardHealth, CardReport, CardSave, decode_title, read_card_bytes,
+};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -242,6 +244,11 @@ pub fn icons(card: &[u8]) -> Vec<VmuIcon> {
             })
         })
         .collect()
+}
+
+/// The pictures on the card file at `path`. Read-only; links are refused.
+pub fn read_icons(path: &Path) -> Result<Vec<VmuIcon>, CardError> {
+    Ok(icons(&read_card_bytes(path)?))
 }
 
 /// The bytes of one save's blocks, in order; `None` for a save whose block

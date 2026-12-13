@@ -1,4 +1,4 @@
-//! Blue page: the Save Manager. Every PS1 and PS2 save and save state on this
+//! Blue page: the Save Manager. Every PS1, PS2 and Dreamcast save and save state on this
 //! machine, by game, with the library game it belongs to, and verified
 //! backups and exports.
 //!
@@ -390,6 +390,7 @@ pub(super) struct State {
     old_shots: Vec<Weak<()>>,
     shots_for: Option<String>,
     textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    icons: super::save_icon::SaveIcons,
     /// Holds every worker up, like storage that does not answer.
     #[cfg(test)]
     hold: Arc<Mutex<()>>,
@@ -713,6 +714,7 @@ impl State {
             Outcome::Loaded(loaded) => {
                 self.games = saves::by_game(&loaded.library);
                 self.library = Arc::new(loaded.library);
+                self.icons.clear();
                 self.kept = loaded.kept;
                 self.restoring = None;
                 self.folders.get_or_insert(loaded.folders);

@@ -2068,6 +2068,12 @@ fn dreamcast_saves_are_listed_and_grouped_by_their_file() {
         library.cards[0].free_space.as_deref(),
         Some("196 of 200 blocks free")
     );
+    assert_eq!(
+        library.icons[&(card.clone(), "EMUWIZ__DEMO".to_string())]
+            .frames
+            .len(),
+        3
+    );
     let games = by_game(&library);
     assert_eq!(games.len(), 1);
     assert_eq!(games[0].platform, CardPlatform::Dreamcast);
