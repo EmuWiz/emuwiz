@@ -109,6 +109,7 @@ pub struct LiveControls {
     shared: Arc<Mutex<Shared>>,
     requests: Sender<LiveRequest>,
     used: CheatsUsed,
+    pub(super) hardcore: bool,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -152,12 +153,20 @@ impl LiveControls {
             })),
             requests: mpsc::channel().0,
             used,
+            hardcore: false,
         }
     }
 
     /// Whether a cheat was on, or asked for, at any time in this run.
     pub fn used(&self) -> bool {
         self.used.get()
+    }
+
+    /// Whether the first cheat switched on will end hardcore achievements:
+    /// RetroArch stops them for the session when a cheat is applied, and not
+    /// before.
+    pub fn ends_hardcore(&self) -> bool {
+        self.hardcore && !self.used()
     }
 
     pub fn request(&self, request: LiveRequest) {
@@ -673,6 +682,7 @@ impl Worker {
             shared,
             requests,
             used,
+            hardcore: false,
         }
     }
 

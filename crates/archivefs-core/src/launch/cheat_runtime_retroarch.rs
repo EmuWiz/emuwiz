@@ -218,17 +218,25 @@ pub fn beside_the_settings(seed: Option<&str>, real: &Path) -> Vec<(&'static str
 /// it does not, nothing changed during play is kept, as in normal Play.
 #[must_use]
 pub fn saves_settings_on_exit(seed: Option<&str>) -> bool {
-    seed.is_none_or(|seed| {
-        seed.lines()
-            .rfind(|l| config_key(l) == Some("config_save_on_exit"))
-            .and_then(|l| l.split_once('='))
-            .is_none_or(|(_, v)| {
-                !matches!(
-                    v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
-                    "false" | "0"
-                )
-            })
-    })
+    setting_on(seed, "config_save_on_exit").unwrap_or(true)
+}
+
+/// Whether the person plays for hardcore achievements. RetroArch writes both
+/// settings into its file; a missing second one counts as on, so the page
+/// rather warns too often.
+fn asks_for_hardcore(seed: Option<&str>) -> bool {
+    setting_on(seed, "cheevos_enable") == Some(true)
+        && setting_on(seed, "cheevos_hardcore_mode_enable") != Some(false)
+}
+
+/// A yes/no setting in the person's file, if it is there.
+fn setting_on(seed: Option<&str>, key: &str) -> Option<bool> {
+    let (_, value) = seed?
+        .lines()
+        .rfind(|l| config_key(l) == Some(key))?
+        .split_once('=')?;
+    let value = value.trim().trim_matches('"').to_ascii_lowercase();
+    Some(!matches!(value.as_str(), "false" | "0"))
 }
 
 /// Builds the final scratch config: the user's real settings first (without
@@ -1024,6 +1032,9 @@ pub fn launch_prepared_command(
             )
             .map_err(RetroArchCheatLaunchError::Facts)?,
         );
+        if let Some(live) = &mut live {
+            live.hardcore = asks_for_hardcore(seed_text.as_deref());
+        }
     }
     let writeback = match (&seed_path, &seed_text, &plan.retroarch) {
         (Some(real), Some(seed), Some(settings)) if saves_on_exit => crate::app_dirs::data_dir()
@@ -1287,6 +1298,8 @@ struct Live {
     places: Vec<Vec<u32>>,
     /// The entries in Game Boy work RAM bank 1.
     bank1: Vec<u32>,
+    /// The launch's settings ask for hardcore achievements.
+    hardcore: bool,
 }
 
 /// Writes which entries start on, and the settings the connection needs.
@@ -1329,6 +1342,7 @@ fn prepare_live(
         .ok_or("the launch has no settings of its own")?;
     settings.base_config_contents = live::settings(&settings.base_config_contents);
     Ok(Live {
+        hardcore: false,
         cheats: cheats.to_vec(),
         places,
         bank1: later,
@@ -1394,7 +1408,9 @@ fn finish_connection(
         &live.bank1,
         left_off.as_deref(),
     );
-    Some(worker.start(conn, used))
+    let mut controls = worker.start(conn, used);
+    controls.hardcore = live.hardcore;
+    Some(controls)
 }
 
 /// Convenience for callers that only want the receipt.

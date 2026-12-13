@@ -315,11 +315,13 @@ fn a_run_counts_as_one_with_cheats_only_once_one_is_asked_for() {
             shared: Arc::new(Mutex::new(shared)),
             requests,
             used: CheatsUsed::new(used),
+            hardcore: true,
         };
         (controls, incoming)
     };
     let (ready, _keep) = controls(false);
     assert!(!ready.used());
+    assert!(ready.ends_hardcore());
     ready.request(LiveRequest::On(0));
     assert!(ready.used());
     let (once, _keep) = controls(false);

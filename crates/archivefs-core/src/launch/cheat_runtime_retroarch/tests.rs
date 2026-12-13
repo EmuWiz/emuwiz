@@ -1416,3 +1416,16 @@ fn a_launch_with_cheats_shows_the_remembered_picture_style() {
     assert!(!text.contains("aspect_ratio_index = \"0\""));
     assert!(text.contains("aspect_ratio_index = \"22\"") && text.contains("video_smooth"));
 }
+
+#[test]
+fn hardcore_is_announced_only_when_achievements_are_on() {
+    let on = "cheevos_enable = \"true\"\n";
+    assert!(asks_for_hardcore(Some(on)));
+    assert!(!asks_for_hardcore(Some(&format!(
+        "{on}cheevos_hardcore_mode_enable = \"false\"\n"
+    ))));
+    assert!(!asks_for_hardcore(Some(
+        "cheevos_hardcore_mode_enable = \"true\"\n"
+    )));
+    assert!(!asks_for_hardcore(None));
+}

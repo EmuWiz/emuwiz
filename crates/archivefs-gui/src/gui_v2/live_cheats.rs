@@ -20,6 +20,9 @@ use crate::ui::page_kit::{self, Chip};
 /// Always shown with the switches.
 pub(crate) const NOT_UNDONE: &str =
     "Switching a cheat off stops it. What it already changed in the game stays changed.";
+/// Shown until the first cheat is used, when the person's settings ask for
+/// hardcore achievements.
+const ENDS_HARDCORE: &str = "Switching a cheat on ends hardcore achievements for this session.";
 /// Off until a restart is proved to keep a newer in-game save, the place in
 /// the game and the other cheats (owner 2026-12-13; Gambatte puts an older
 /// battery save back when a state is loaded).
@@ -55,6 +58,9 @@ pub(crate) fn show_running(ui: &mut egui::Ui, controls: Option<&LiveControls>) -
     let states = controls.states();
     if states.is_empty() {
         return Shown::Nothing;
+    }
+    if controls.ends_hardcore() {
+        ui.label(egui::RichText::new(ENDS_HARDCORE).size(page_kit::SMALL));
     }
     let pressed = show(ui, &states);
     let waiting = pressed.is_some() || states.iter().any(|s| s.changing);
