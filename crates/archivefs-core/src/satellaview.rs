@@ -106,22 +106,44 @@ pub fn bios_path(report: &RetroArchEnvironmentReport, profile: ProfileRef) -> Op
     Some(folder.join(BIOS_NAME))
 }
 
-/// The refusal for a BIOS of `size` bytes (`None`: there is no such file).
-fn bios_refusal(bios: &Path, size: Option<u64>) -> Option<String> {
+/// The refusal when the core finds a BIOS of `size` bytes (`None`: none).
+fn bios_refusal(system_bios: &Path, size: Option<u64>) -> Option<String> {
     let problem = match size {
         Some(BIOS_BYTES) => return None,
-        Some(_) => "the file there is not the 1 MB Satellaview BIOS",
+        Some(_) => "the file EmuWiz found is not the 1 MB Satellaview BIOS",
         None => "it is not there",
     };
     Some(format!(
         "{BIOS_REFUSAL}. It must be named exactly {BIOS_NAME} in RetroArch's system folder ({}); {problem}. Put your copy there, then check this game again.",
-        bios.parent().unwrap_or(bios).display()
+        system_bios.parent().unwrap_or(system_bios).display()
     ))
 }
 
 /// Whether a blocker's text is [`bios_refusal`]'s.
 pub fn is_bios_refusal(detail: &str) -> bool {
     detail.starts_with(BIOS_REFUSAL)
+}
+
+/// The size of the BIOS the core would open: the one beside a loose broadcast
+/// comes first, then the system folder's. `size` gives the size of a file
+/// (`Some(None)`: no such file; `None`: not known yet).
+fn bios_found(
+    content: Option<&Path>,
+    system_bios: &Path,
+    size: &impl Fn(&Path) -> Option<Option<u64>>,
+) -> Option<Option<u64>> {
+    let beside = content
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("bs"))
+        })
+        .map(|path| path.with_file_name(BIOS_NAME));
+    if let Some(beside) = beside
+        && let Some(found) = size(&beside)?
+    {
+        return Some(Some(found));
+    }
+    size(system_bios)
 }
 
 /// The launch-time check, reading the file and the BIOS's size now. `None`
@@ -137,20 +159,23 @@ pub(crate) fn launch_refusal(
         return None;
     }
     let broadcast = inspect(content)?;
-    let bios = bios_path(report, profile);
-    let size = bios
+    let size = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok().filter(|found| found.is_file());
+        Some(metadata.map(|found| found.len()))
+    };
+    let system = bios_path(report, profile);
+    let found = system
         .as_deref()
-        .and_then(|bios| std::fs::metadata(bios).ok())
-        .filter(std::fs::Metadata::is_file)
-        .map(|metadata| metadata.len());
-    refusal(broadcast, core_stem, bios.as_deref(), size)
+        .and_then(|system| Some((system, bios_found(Some(content), system, &size)?)));
+    refusal(broadcast, core_stem, found)
 }
 
+/// `bios` is where the system folder's BIOS belongs, and the size of the one
+/// the core would open; `None` when that is not known, so nothing is claimed.
 fn refusal(
     broadcast: Broadcast,
     core_stem: &str,
-    bios: Option<&Path>,
-    size: Option<u64>,
+    bios: Option<(&Path, Option<u64>)>,
 ) -> Option<(LaunchBlockerKind, String)> {
     if broadcast == Broadcast::NoHeader {
         return Some((LaunchBlockerKind::ContentNotResolved, NO_HEADER.into()));
@@ -158,17 +183,18 @@ fn refusal(
     if core_stem != CORE {
         return Some((LaunchBlockerKind::ContentNotResolved, OTHER_EMULATOR.into()));
     }
-    bios_refusal(bios?, size).map(|detail| (LaunchBlockerKind::RequiredFirmwareMissing, detail))
+    let (system, size) = bios?;
+    bios_refusal(system, size).map(|detail| (LaunchBlockerKind::RequiredFirmwareMissing, detail))
 }
 
 /// Shows the same refusals before Play. `broadcast` is [`inspect`]'s answer
-/// for this game, and `bios_size` gives the size of a BIOS file (`Some(None)`:
-/// there is none; `None`: not known yet, so nothing is claimed).
+/// for this game, and `size` gives the size of a file (`Some(None)`: there is
+/// none; `None`: not known yet).
 pub fn apply(
     plan: &mut LaunchPlan,
     report: &RetroArchEnvironmentReport,
     broadcast: Broadcast,
-    bios_size: impl Fn(&Path) -> Option<Option<u64>>,
+    size: impl Fn(&Path) -> Option<Option<u64>>,
 ) {
     if plan.platform_id.as_deref() != Some(PLATFORM) {
         return;
@@ -178,18 +204,14 @@ pub fn apply(
             LaunchTarget::RetroArchCore {
                 profile, core_stem, ..
             } => {
-                let bios = bios_path(report, *profile);
-                match bios.as_deref().map(&bios_size) {
-                    Some(None) => continue,
-                    size => refusal(
-                        broadcast,
-                        core_stem,
-                        bios.as_deref(),
-                        size.flatten().flatten(),
-                    ),
-                }
+                let system = bios_path(report, *profile);
+                let content = candidate.content.resolved_path.as_deref();
+                let bios = system
+                    .as_deref()
+                    .and_then(|system| Some((system, bios_found(content, system, &size)?)));
+                refusal(broadcast, core_stem, bios)
             }
-            LaunchTarget::Standalone { .. } => refusal(broadcast, "", None, None),
+            LaunchTarget::Standalone { .. } => refusal(broadcast, "", None),
         };
         if let Some((kind, detail)) = found {
             candidate
@@ -247,7 +269,7 @@ mod tests {
     #[test]
     fn a_missing_or_wrong_bios_is_named_with_its_folder_and_a_present_one_passes() {
         let bios = Path::new("/ra/system/BS-X.bin");
-        let refuse = |size| refusal(Broadcast::Valid, CORE, Some(bios), size);
+        let refuse = |size| refusal(Broadcast::Valid, CORE, Some((bios, size)));
         assert_eq!(refuse(Some(BIOS_BYTES)), None);
         for size in [None, Some(512)] {
             let (kind, detail) = refuse(size).unwrap();
@@ -258,10 +280,20 @@ mod tests {
             );
             assert!(is_bios_refusal(&detail));
         }
-        let (_, detail) = refusal(Broadcast::Valid, "bsnes", Some(bios), Some(BIOS_BYTES)).unwrap();
+        let (_, detail) = refusal(Broadcast::Valid, "bsnes", None).unwrap();
         assert!(detail.contains("Snes9x"));
-        let (_, detail) = refusal(Broadcast::NoHeader, CORE, Some(bios), None).unwrap();
+        let (_, detail) = refusal(Broadcast::NoHeader, CORE, None).unwrap();
         assert!(detail.contains("no Satellaview broadcast header"));
+    }
+
+    #[test]
+    fn a_bios_beside_a_loose_broadcast_counts_as_it_does_for_the_core() {
+        let system = Path::new("/ra/system/BS-X.bin");
+        let size = |path: &Path| Some((path == Path::new("/games/BS-X.bin")).then_some(BIOS_BYTES));
+        let found = |content: &str| bios_found(Some(Path::new(content)), system, &size);
+        assert_eq!(found("/games/x.bs"), Some(Some(BIOS_BYTES)));
+        assert_eq!(found("/games/x.zip"), Some(None));
+        assert_eq!(bios_found(None, system, &|_: &Path| None), None);
     }
 
     #[test]
