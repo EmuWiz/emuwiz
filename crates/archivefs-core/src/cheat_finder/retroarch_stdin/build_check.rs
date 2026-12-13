@@ -877,7 +877,9 @@ pub fn test_program(profile_id: &str) -> Option<TestProgram> {
             program("emuwiz-check.sfc", p, 0x7E_0200)
         }
         "pc-engine-mednafen-pce" | "pc-engine-mednafen-pce-fast" => {
-            let mut p = vec![0xFF; 0x8000];
+            // The smallest HuCard the content rule accepts; a smaller
+            // program is refused before the check can run.
+            let mut p = vec![0xFF; 0x2_0000];
             put_code(&mut p, 0, CODE_PC_ENGINE);
             for vector in p[0x1FF6..0x2000].chunks_exact_mut(2) {
                 vector.copy_from_slice(&[0, 0xE0]);
@@ -974,7 +976,7 @@ mod tests {
                     "ae720f09173fc37d8cca43dde7d10b787c678a80d83219cca329584c14452427"
                 }
                 "emuwiz-check.pce" => {
-                    "7b635b9fd235a2810d15b497e2ae130c31e7d86bdd5a2d99d867b51c62d4b588"
+                    "400d30edb0eb3b6edbdb5f7cd45f9fc3e946fb72136e004d9eff2c8c6b645bcf"
                 }
                 "emuwiz-check.sms" => {
                     "2244dc628d56c171b1537d5e1484c6069287ca2bf8f1d2e5ef0cff8cc494d6aa"

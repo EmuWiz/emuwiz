@@ -259,7 +259,7 @@ impl Choice {
 
 /// Where cheats cannot be offered at all.
 pub(super) fn unavailable_reason(
-    request: &RetroArchLaunchRequest,
+    _request: &RetroArchLaunchRequest,
     multi_disc: bool,
 ) -> Option<&'static str> {
     if multi_disc {

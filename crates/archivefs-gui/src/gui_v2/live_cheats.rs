@@ -297,8 +297,10 @@ mod tests {
         let context = egui::Context::default();
         let _ = context.run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
+                // The panel itself fills its room, so compare, not zero.
+                let before = ui.cursor();
                 assert_eq!(show_running(ui, None), Shown::Nothing);
-                assert_eq!(ui.min_rect().height(), 0.0);
+                assert_eq!(ui.cursor(), before);
             });
         });
     }
