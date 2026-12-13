@@ -26,6 +26,7 @@ use crate::arcade_mame_routing::{
 use crate::dat::limits::DatLimits;
 use crate::dat::model::{DatGameEntry, ParsedDat};
 
+mod alike;
 pub mod overview;
 mod places;
 pub mod prepared;

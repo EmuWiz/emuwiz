@@ -460,7 +460,7 @@ impl Playable {
         egui::CollapsingHeader::new("Missing files that hold back the most games")
             .id_salt("arcade-most-wanted")
             .show(ui, |ui| {
-                ui.label("Each of these is the only file its games still lack. They are in none of your arcade folders.");
+                ui.label("Each of these is the only file its games still lack, as far as your files were read. Checking a game with MAME reads further.");
                 for (at, file) in wanted.iter().take(WANTED_SHOWN).enumerate() {
                     let chosen = self.filter == Some(Filter::Wanted(at));
                     ui.horizontal_wrapped(|ui| {
@@ -487,7 +487,7 @@ impl Playable {
             ui.horizontal_wrapped(|ui| {
                 let part = check.done as f32 / check.total.max(1) as f32;
                 let text = format!("{} of {} checked with MAME", check.done, check.total);
-                ui.add(egui::ProgressBar::new(part).desired_width(240.0).text(text));
+                ui.add(egui::ProgressBar::new(part).desired_width(320.0).text(text));
                 if ui
                     .button(if paused { "Continue" } else { "Pause" })
                     .clicked()

@@ -2,8 +2,9 @@
 //! once, without running MAME on each.
 //!
 //! The installed MAME's own `-listxml` says what every game needs; the file
-//! index says what the folders hold. No game file is read: a loose file's
-//! content is known only where the library's arcade check already read it.
+//! index says what the folders hold. A loose file's content is known where the
+//! library's arcade check already read it; beyond that only a few files are
+//! read, those that may be a file which alone holds games back.
 //! So this is a forecast. MAME decides for each game when it is opened.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::ArcadeSetCondition as Condition;
+use super::alike::{self, Budget};
 use super::rom_index::{self, Held};
 use crate::dat::arcade_member_hashes::MemberHashCache;
 use crate::dat::limits::{ABSOLUTE_MAX_FILE_SIZE, DatLimits};
@@ -191,7 +193,7 @@ pub(super) struct Machine {
     title: String,
     clone_of: Option<String>,
     rom_of: Option<String>,
-    devices: Vec<String>,
+    pub(super) devices: Vec<String>,
     roms: Vec<Rom>,
     disks: Vec<String>,
     bios: bool,
@@ -295,7 +297,20 @@ pub fn overview(
             }
         }
     }
-    let (rows, wanted) = judge(&machines, &held, request.collections);
+    let (mut rows, mut wanted, mut gaps) = judge(&machines, &held, request.collections);
+    // A file that was read may turn out not to be the one it stood for, and
+    // leave another gap: so a few rounds.
+    let mut budget = Budget::default();
+    let place = (request.library, request.cancel);
+    for _ in 0..3 {
+        if !alike::read(&gaps, &machines, &mut held, &mut budget, place, progress) {
+            break;
+        }
+        (rows, wanted, gaps) = judge(&machines, &held, request.collections);
+    }
+    if let Some(stopped) = stopped(request) {
+        return Err(stopped);
+    }
     Ok(Overview {
         mame,
         rows,
@@ -411,7 +426,7 @@ fn listed(request: &OverviewRequest<'_>) -> Result<(String, HashMap<String, Mach
     Ok((version, machines))
 }
 
-fn set_name(container: &Path) -> Option<&str> {
+pub(super) fn set_name(container: &Path) -> Option<&str> {
     let name = container.file_name()?.to_str()?;
     Some(match name.len().checked_sub(4) {
         Some(at) if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case(".zip") => {
@@ -421,12 +436,13 @@ fn set_name(container: &Path) -> Option<&str> {
     })
 }
 
-/// The pure decision, from what MAME needs and what the folders hold.
-pub(super) fn judge(
-    machines: &HashMap<String, Machine>,
+/// The pure decision, from what MAME needs and what the folders hold; and
+/// every file found nowhere, as far as the files were read.
+pub(super) fn judge<'m>(
+    machines: &'m HashMap<String, Machine>,
     held: &HashMap<PathBuf, (String, Vec<Held>)>,
     collections: &[PathBuf],
-) -> (Vec<OverviewRow>, Vec<WantedFile>) {
+) -> (Vec<OverviewRow>, Vec<WantedFile>, Vec<&'m Rom>) {
     let mut sets: HashMap<&str, Vec<&Held>> = HashMap::new();
     let mut homes: HashMap<&str, Vec<Home<'_>>> = HashMap::new();
     let mut content: Content<'_> = HashMap::new();
@@ -459,6 +475,7 @@ pub(super) fn judge(
         }
     }
     let mut wanted: BTreeMap<(u64, &str), WantedFile> = BTreeMap::new();
+    let mut gaps: BTreeMap<(u64, &str, &str), &Rom> = BTreeMap::new();
     let rows = games
         .into_iter()
         .filter_map(|(set, path)| {
@@ -468,7 +485,12 @@ pub(super) fn judge(
             }
             let (files, missing) = machine
                 .map(|machine| {
-                    let (files, missing, only_gap) = one(set, machine, machines, &sets, &content);
+                    let (files, missing, lacking, only) =
+                        one(set, machine, machines, &sets, &content);
+                    for &rom in &lacking {
+                        gaps.insert((rom.size, rom.crc32.as_str(), rom.name.as_str()), rom);
+                    }
+                    let only_gap = lacking.first().copied().filter(|_| only);
                     if let (Some(rom), false) = (only_gap, machine.preliminary) {
                         wanted
                             .entry((rom.size, rom.crc32.as_str()))
@@ -497,7 +519,7 @@ pub(super) fn judge(
         .collect();
     let mut wanted: Vec<_> = wanted.into_values().collect();
     wanted.sort_by_key(|file| std::cmp::Reverse(file.sets.len()));
-    (rows, wanted)
+    (rows, wanted, gaps.into_values().collect())
 }
 
 /// The sets MAME looks in: the set, its parent, what they take ROMs from.
@@ -569,15 +591,15 @@ fn rests_on(
         .collect()
 }
 
-/// The state, the missing names that go with it, and the missing file when it
-/// is the only thing the set lacks.
+/// The state, the missing names that go with it, every missing file, and
+/// whether there is one and nothing else is lacking.
 fn one<'a>(
     set: &str,
     machine: &'a Machine,
     machines: &'a HashMap<String, Machine>,
     sets: &HashMap<&str, Vec<&Held>>,
     content: &Content<'_>,
-) -> (SetFiles, Vec<String>, Option<&'a Rom>) {
+) -> (SetFiles, Vec<String>, Vec<&'a Rom>, bool) {
     let chain = chain(set, machines);
     let mut renamed = false;
     let mut elsewhere = false;
@@ -686,7 +708,7 @@ fn one<'a>(
     let no_disk_missing = !missing.contains_key(&2);
     if let Some((files, names)) = missing.into_values().next() {
         let only = gaps.len() == 1 && !unread && no_disk_missing;
-        return (files, names, gaps.into_values().next().filter(|_| only));
+        return (files, names, gaps.into_values().collect(), only);
     }
     let files = if unread {
         SetFiles::Unread
@@ -697,7 +719,7 @@ fn one<'a>(
     } else {
         SetFiles::Complete
     };
-    (files, Vec::new(), None)
+    (files, Vec::new(), Vec::new(), false)
 }
 
 #[cfg(test)]
@@ -753,7 +775,7 @@ mod tests {
                     r#"name="short""#,
                     &(rom("s", b"short-s", "") + &rom("gone", b"not-anywhere-at-all", "")),
                 ),
-                machine(r#"name="other""#, &rom("o", b"version-1", "")),
+                machine(r#"name="other""#, &rom("o", b"version-01", "")),
                 machine(r#"name="nobios" isbios="yes""#, &rom("bios.1", b"bios-data", "")),
                 machine(
                     r#"name="cart" romof="nobios""#,
@@ -788,7 +810,7 @@ mod tests {
         loose("short", &[("s", b"short-s")]);
         loose("short2", &[("text", b"a readme")]);
         loose("short3", &[("text", b"a readme")]);
-        zip(&games.join("other.zip"), &[("o", b"version-2")]);
+        zip(&games.join("other.zip"), &[("o", b"version-02")]);
         loose("cart", &[("c", b"cart-c-data")]);
         loose("disc", &[("d", b"disc-d-data-")]);
         loose("early", &[("e", b"early-e-data--")]);
@@ -833,8 +855,8 @@ mod tests {
             ("good", (SetFiles::Complete, vec![])),
             // A ZIP under the right name needs no help with its members' names.
             ("older", (SetFiles::Complete, vec![])),
-            // Its only file is `good`'s, by name and size but never read.
-            ("holes", (SetFiles::RomsMissing, vec!["a"])),
+            // Its only file is `good`'s, which is read to find out.
+            ("holes", (SetFiles::Recoverable, vec![])),
             ("short", (SetFiles::RomsMissing, vec!["gone"])),
             ("short2", (SetFiles::RomsMissing, vec!["gone.2"])),
             ("short3", (SetFiles::RomsMissing, vec!["gone.3"])),
@@ -895,5 +917,85 @@ mod tests {
 
         let lists = std::fs::read_to_string(root.path().join("lists")).unwrap();
         assert_eq!(lists.lines().count(), 1);
+    }
+
+    /// 315-5298.b9 is what MAME calls it now; the collection has it as
+    /// pls153.bin, the older name, in another game's folder.
+    #[test]
+    fn a_missing_file_that_another_set_has_under_an_older_name_is_not_called_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let games = root.path().join("arcade");
+        let folder = root.path().join("play");
+        std::fs::create_dir_all(&folder).unwrap();
+        let loose = |set: &str, name: &str, bytes: &[u8]| {
+            std::fs::create_dir_all(games.join(set)).unwrap();
+            std::fs::write(games.join(set).join(name), bytes).unwrap();
+        };
+        let logic = [0x53; 235];
+        // Many other files share this size, so only likely ones are read.
+        let common = |at: u32| format!("{at:064}").into_bytes();
+        let machine = |name: &str, body: &str| {
+            format!("<machine name=\"{name}\"><description>A game</description>{body}</machine>")
+        };
+        let own = |name: &str| rom("own", format!("{name}'s own program").as_bytes(), "");
+        let xml = format!(
+            "<?xml version=\"1.0\"?>\n<mame build=\"0.264 (mame0264)\">{}</mame>",
+            [
+                machine("hwchamp", &rom("315-5298.b9", &logic, "")),
+                machine("beast", &(own("beast") + &rom("315-5298.b9", &logic, ""))),
+                machine("lender", &rom("sound.1", &common(1), "")),
+                machine("named", &(own("named") + &rom("u20", &common(1), ""))),
+                machine(
+                    "swap",
+                    &(own("swap") + &rom("2v02s502.u190", &common(2), ""))
+                ),
+                machine("lost", &(own("lost") + &rom("gone", &common(9_999), ""))),
+            ]
+            .concat()
+        );
+        loose("hwchamp", "pls153.bin", &logic);
+        for set in ["beast", "named", "swap", "lost"] {
+            loose(set, "own", format!("{set}'s own program").as_bytes());
+        }
+        loose("lender", "sound.1", &common(1));
+        loose("unknown", "2V02S502.bin", &common(2));
+        for at in 10..1_100 {
+            loose("crowd", &format!("part{at}"), &common(at));
+        }
+        std::fs::write(root.path().join("list.xml"), &xml).unwrap();
+        let mame = root.path().join("mame");
+        std::fs::write(
+            &mame,
+            "#!/bin/sh\ncase \"$*\" in *-version*) echo 0.264 ; exit ;; esac\n\
+             exec cat \"${0%/*}/list.xml\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mame, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut told = Vec::new();
+        let result = overview(
+            &OverviewRequest {
+                executable: &mame,
+                folder: &folder,
+                library: None,
+                collections: std::slice::from_ref(&games),
+                extra_rompaths: &[],
+                cancel: &AtomicBool::new(false),
+            },
+            &mut |text| told.push(text.to_string()),
+        )
+        .unwrap();
+        let files = |set: &str| {
+            let row = result.rows.iter().find(|row| row.set == set).unwrap();
+            row.files
+        };
+        for set in ["beast", "named", "swap"] {
+            assert_eq!(files(set), SetFiles::Recoverable, "{set}");
+        }
+        assert_eq!(files("hwchamp"), SetFiles::Repairable);
+        assert_eq!(files("lost"), SetFiles::RomsMissing);
+        let wanted: Vec<&str> = result.wanted.iter().map(|file| &*file.name).collect();
+        assert_eq!(wanted, ["gone"]);
+        // Three candidates, not the thousand others of that size.
+        assert!(told.iter().any(|text| text.ends_with("0 of 3 read")));
     }
 }

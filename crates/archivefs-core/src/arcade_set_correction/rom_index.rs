@@ -479,9 +479,8 @@ fn note_unsearched<'a>(
     transaction.commit().ok()
 }
 
-/// The files of a set's folder on a local disk. Those a link or mount takes
-/// elsewhere are left out.
-/// The files of a set folder, and when the last of them changed.
+/// The files of a set's folder on a local disk, and when the last of them
+/// changed. Those a link or mount takes elsewhere are left out.
 fn loose_files(disks: &LocalDisks<'_>, folder: &Path) -> Option<(Files, (i64, i64))> {
     use std::os::unix::fs::MetadataExt;
     let mut files = Vec::new();
