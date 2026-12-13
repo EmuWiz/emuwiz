@@ -2504,7 +2504,7 @@ impl App {
             this.go(Route::Game(id));
         }
         this.surprise_retry_offer(ui, game);
-        if !game.no_file_launch() && !tight && theme::blue_profile(ui) {
+        if !game.no_file_launch() && !library_compact(ui.ctx()) && theme::blue_profile(ui) {
             ui.add(
                 egui::Label::new(
                     RichText::new(SELECT_VS_PLAY)

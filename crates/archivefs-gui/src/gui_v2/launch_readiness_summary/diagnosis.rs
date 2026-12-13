@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 pub(crate) enum Cause {
     InspectionIncomplete,
     GameFileUnavailable,
+    /// An arcade set that MAME cannot use because files of it are missing.
+    ArcadeSetIncomplete,
     DiscSetProblem,
     DiscSetNeedsReview,
     IdentityNotConfirmed,
@@ -101,6 +103,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
             Some(ReadinessAction::CheckGamesFolder),
         ),
+        Cause::ArcadeSetIncomplete => (
+            "This arcade set is incomplete",
+            "MAME needs every file of this set. Some are missing from your library. Your files are unchanged.",
+            Some(ReadinessAction::CheckGamesFolder),
+        ),
         Cause::GameFileUnavailable => (
             "The game file can't be found",
             "The library remembers this game, but its file or drive can't be reached right now. It may have moved, or its drive may be disconnected.",
@@ -171,6 +178,60 @@ struct Wording {
     why: &'static str,
     fix: Option<ReadinessAction>,
 }
+
+const ARCADE_CATALOGUE_NEEDED: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "A MAME catalogue needs setting up",
+    why: "The game's files are there, but EmuWiz has no checked MAME catalogue to tell which arcade game they are. Set it up once and this game becomes ready. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpArcadeVerification),
+};
+
+const ARCADE_NOT_VERIFIED: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "This arcade game is not verified yet",
+    why: "The game's files are there, but it has not been checked against your MAME catalogue. Verifying only reads the files and never changes them.",
+    fix: Some(ReadinessAction::SetUpArcadeVerification),
+};
+
+const ARCADE_NEEDS_REVIEW: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "This arcade set needs a closer look",
+    why: "EmuWiz's evidence for this set does not allow starting it, and checking the catalogue again will not change that by itself. The technical details say why. Your files are unchanged.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
+/// Whether a MAME set blocker is about something other than a catalogue that
+/// was never checked against this game: stale or changed evidence, an
+/// identity mismatch, or a verdict that needs review.
+pub(super) fn arcade_needs_review(kind: LaunchBlockerKind, detail: &str) -> bool {
+    match kind {
+        LaunchBlockerKind::MameSetIdentityUnavailable => true,
+        LaunchBlockerKind::MameSetVerdictUnavailable => [
+            "lacks current disk/dependency declarations",
+            "evidence is unverified",
+            "requires review",
+            "changed",
+            "no longer",
+        ]
+        .iter()
+        .any(|phrase| detail.contains(phrase)),
+        _ => false,
+    }
+}
+
+const ARCADE_SET_INCOMPLETE: Wording = Wording {
+    cause: Cause::ArcadeSetIncomplete,
+    title: "This arcade set is incomplete",
+    why: "MAME needs every file of this set (and any parent set it depends on). Some are missing from your library. Your files are unchanged.",
+    fix: Some(ReadinessAction::CheckGamesFolder),
+};
+
+const ARCADE_NEEDS_OTHER_FILES: Wording = Wording {
+    cause: Cause::ArcadeSetIncomplete,
+    title: "This arcade set is incomplete",
+    why: "MAME needs the BIOS, device or parent sets this game depends on. If you keep them in another folder, add that folder. Your files are unchanged.",
+    fix: Some(ReadinessAction::AddArcadeFolder),
+};
 
 const XEMU_NEEDS_DISC_IMAGE: Wording = Wording {
     cause: Cause::FormatUnsupported,
@@ -244,6 +305,11 @@ const MESEN_NEEDS_DIRECT_FILE: Wording = Wording {
 fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
     use LaunchBlockerKind::*;
     Some(match kind {
+        ContentNotResolved if adapter == Some("mame") => ARCADE_CATALOGUE_NEEDED,
+        MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
+        MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
+        MameSetIncomplete => ARCADE_SET_INCOMPLETE,
+        MameDependencyBlocked if adapter == Some("mame") => ARCADE_NEEDS_OTHER_FILES,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
         RequiredFirmwareMissing if adapter == Some("xemu") => XEMU_SYSTEM_FILES,
@@ -337,6 +403,13 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         LaunchTarget::RetroArchCore { platform_id, .. } if platform_id.starts_with("Amiga") => {
             Some(RETROARCH_AMIGA)
         }
+        // An arcade game's RetroArch (FBNeo/MAME core) option reads its files
+        // from the same MAME catalogue, so its reasons are the arcade ones.
+        LaunchTarget::RetroArchCore { platform_id, .. }
+            if platform_id.eq_ignore_ascii_case("arcade") =>
+        {
+            Some("mame")
+        }
         LaunchTarget::RetroArchCore { .. } => None,
     };
     // One finding per cause. The first blocker with exact words speaks for
@@ -367,6 +440,9 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         }
         let wording = own_refusal(blocker, adapter)
             .map(|(wording, _)| wording)
+            .or_else(|| {
+                arcade_needs_review(blocker.kind, &blocker.detail).then_some(ARCADE_NEEDS_REVIEW)
+            })
             .or_else(|| specific(blocker.kind, adapter));
         push(
             wording.map_or_else(|| classify(blocker.kind), |wording| wording.cause),
@@ -384,6 +460,17 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         );
     }
     by_cause.sort_by_key(|(cause, _, _)| *cause);
+    // MAME's own list of what it could not find.
+    let mame_said = candidate
+        .blockers
+        .iter()
+        .find(|blocker| {
+            matches!(
+                blocker.kind,
+                LaunchBlockerKind::MameSetIncomplete | LaunchBlockerKind::MameDependencyBlocked
+            )
+        })
+        .map(|blocker| mame_shortfall(&blocker.detail));
     // The one missing thing the plan names exactly: the RetroArch core.
     let missing_core = match &candidate.target {
         LaunchTarget::RetroArchCore { core_stem, .. }
@@ -411,6 +498,7 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 fix,
                 missing: match &refusal {
                     Some((refused, reason)) if refused.cause == cause => Some(reason.clone()),
+                    _ if cause == Cause::ArcadeSetIncomplete => mame_said.clone(),
                     _ => (cause == Cause::EmulatorSetupIncomplete)
                         .then(|| missing_core.clone())
                         .flatten(),
@@ -419,6 +507,51 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             }
         })
         .collect()
+}
+
+/// The card has three short lines: the files MAME cannot find come first, and
+/// the whole explanation stays under the technical details.
+pub(super) fn mame_shortfall(detail: &str) -> String {
+    let listed = |start: &str, end: char| {
+        detail
+            .split_once(start)
+            .and_then(|(_, rest)| rest.split_once(end).map(|(l, _)| l).or(Some(rest)))
+    };
+    let files: Vec<&str> = [
+        listed("missing files: ", ';'),
+        listed("could not find (missing: ", ')'),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if files.is_empty() {
+        return detail.to_string();
+    }
+    let mut said = format!("Your MAME cannot find: {}.", first_three(&files));
+    if detail.contains("identifies this set as complete") {
+        said.push_str(" Your DAT names the game correctly.");
+    }
+    said
+}
+
+/// Three names and a count of the rest; MAME's own "and N more" is included.
+fn first_three(lists: &[&str]) -> String {
+    let mut names = Vec::new();
+    let mut unnamed = 0usize;
+    for list in lists {
+        let (list, more) = list
+            .rsplit_once(" and ")
+            .and_then(|(head, tail)| Some((head, tail.strip_suffix(" more")?.parse().ok()?)))
+            .unwrap_or((list, 0));
+        unnamed += more;
+        names.extend(list.split(", "));
+    }
+    let hidden = names.len().saturating_sub(3) + unnamed;
+    names.truncate(3);
+    match hidden {
+        0 => names.join(", "),
+        n => format!("{} and {n} more", names.join(", ")),
+    }
 }
 
 /// How a launch check words a refusal: "Atari800 was not started: …",

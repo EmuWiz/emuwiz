@@ -585,6 +585,15 @@ impl NativeWorkflows {
             .map(|system| (game.archive.absolute_path.clone(), system));
     }
 
+    /// The system the library lists `path` under, as last handed over.
+    fn filed_system(&self, path: &Path) -> Option<&str> {
+        self.app
+            .catalogued_platform_hint
+            .as_ref()
+            .filter(|(filed, _)| filed == path)
+            .map(|(_, system)| system.as_str())
+    }
+
     /// Hand the page's own catalogue row to the launch planner (see
     /// `ArchiveFsApp::catalogued_scummvm_folder`).
     pub(super) fn note_catalogue_row(&mut self, archive: &archivefs_core::PersistedArchive) {
@@ -799,6 +808,7 @@ impl NativeWorkflows {
             .emulator_inventory_page
             .sync_blue(emulator_running);
 
+        self.app.launch_standalone.show_disc_progress(context);
         let changed = self.app.launch_retroarch.poll()
             | self.app.launch_dolphin.poll()
             | self.app.launch_pcsx2.poll()
@@ -1684,7 +1694,11 @@ impl NativeWorkflows {
             &input,
             &launch_readiness_summary::host_flatpak_graphics(),
         );
-        launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        launch_readiness_summary::note_known_unplayable(
+            &mut summary,
+            path,
+            self.filed_system(path),
+        );
         self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
@@ -1706,6 +1720,10 @@ impl NativeWorkflows {
     ) -> Option<Route> {
         if action == ReadinessAction::PlayWithoutCheats {
             return self.play_without_cheats(context, game_id);
+        }
+        if action == ReadinessAction::PlayFromZip {
+            self.play_from_zip(game_id);
+            return None;
         }
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
@@ -1760,7 +1778,34 @@ impl NativeWorkflows {
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
         }
+        if action == ReadinessAction::SetUpArcadeVerification {
+            self.app.sources_ui.arcade_setup_requested = true;
+        }
+        if action == ReadinessAction::AddArcadeFolder {
+            crate::mame_folders::request_focus(context);
+        }
         route_for_action(action, game_id)
+    }
+
+    /// Mounts or unpacks the disc in the selected game's ZIP and starts it.
+    fn play_from_zip(&mut self, game_id: i64) {
+        if self.selected_game != Some(game_id) || self.launch_active() {
+            return;
+        }
+        let Some(zip) = self.selected.clone() else {
+            return;
+        };
+        let Some(roots) = self.filed_system(&zip).and_then(|system| {
+            crate::emulator_setup::readiness_input::disc_zip_roots(
+                &self.app.emulator_readiness,
+                system,
+            )
+        }) else {
+            return;
+        };
+        self.app.launch_standalone.start_disc_zip(
+            launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
+        );
     }
 
     /// Stage B: Play once without the cheats turned on in Game Details
@@ -2066,7 +2111,11 @@ impl NativeWorkflows {
             &input,
             &launch_readiness_summary::host_flatpak_graphics(),
         );
-        launch_readiness_summary::note_known_unplayable(&mut summary, path);
+        launch_readiness_summary::note_known_unplayable(
+            &mut summary,
+            path,
+            self.filed_system(path),
+        );
         self.note_source_availability(&mut summary, path, repaint);
         Some(summary)
     }
@@ -6728,7 +6777,9 @@ pub(super) enum PlayOutcome {
 /// Review Identity screen.
 pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<Route> {
     match action {
-        ReadinessAction::RecheckReadiness | ReadinessAction::LookUpOnline => None,
+        ReadinessAction::RecheckReadiness
+        | ReadinessAction::LookUpOnline
+        | ReadinessAction::PlayFromZip => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
         ReadinessAction::Play
@@ -6740,10 +6791,13 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
             game: game_id,
         }),
         ReadinessAction::SetUpEmulator => Some(Route::Section(Section::Emulators)),
+        // The Emulators overview, where the folder list is.
+        ReadinessAction::AddArcadeFolder => Some(Route::Section(Section::EmulatorsFamily)),
         ReadinessAction::CheckFirmware => Some(Route::Section(Section::Firmware)),
         ReadinessAction::ReviewIdentity
         | ReadinessAction::VerifyIdentity
         | ReadinessAction::ChooseSystem => Some(Route::ReviewIdentity(game_id)),
+        ReadinessAction::SetUpArcadeVerification => Some(Route::PlatformCheck("Arcade".into())),
         ReadinessAction::CheckGamesFolder => Some(Route::Section(Section::Sources)),
         ReadinessAction::ReviewProblem => Some(Route::Section(Section::Problems)),
     }

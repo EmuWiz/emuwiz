@@ -23,6 +23,9 @@ pub(crate) struct SourcesUiState {
     pub(crate) dat_sources_ui: DatSourcesPageUi,
     pub(crate) media_sets_page: MediaSetsPageState,
     pub(crate) quick_rename_mode: bool,
+    /// A readiness card or the Identify chip asked for the guided arcade
+    /// step; the Check page runs it once its catalogue list is loaded.
+    pub(crate) arcade_setup_requested: bool,
     pub(crate) source_action: Option<RunningSourceAction>,
     pub(crate) mount_root_draft: Option<PathBuf>,
     pub(crate) mount_root_feedback: Option<MountRootFeedback>,

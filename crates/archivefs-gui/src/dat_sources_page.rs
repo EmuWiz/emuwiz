@@ -6830,8 +6830,18 @@ impl DatSourcesPageState {
     }
 
     /// The one guided arcade step: see [`DatSourcesPageAction::SetUpArcadeVerification`].
-    fn set_up_arcade_verification(&mut self) {
+    pub(crate) fn set_up_arcade_verification(&mut self) {
         if self.is_busy() {
+            return;
+        }
+        // The check and the save below write the whole catalogue list, so
+        // unrelated unsaved edits must never ride along with them.
+        if self.is_dirty() {
+            self.recognition_message = Some(Err(
+                "Nothing was changed: you have unsaved catalogue changes. Save or discard them first, then set up arcade verification."
+                    .to_string(),
+            ));
+            self.recognition_checks_finished += 1;
             return;
         }
         self.arcade_setup_pending = true;
@@ -6851,22 +6861,45 @@ impl DatSourcesPageState {
             .into_iter()
             .filter(|item| item.platform == "Arcade")
             .collect();
-        let message = if arcade.is_empty() {
+        let applied = if arcade.is_empty() {
             Ok(String::new())
         } else {
             self.try_apply_recognised(arcade)
         };
+        // A refused apply stops here: nothing further is saved.
+        if let Err(error) = applied {
+            self.recognition_message = Some(Err(error));
+            self.recognition_checks_finished += 1;
+            return;
+        }
         self.save();
-        self.recognition_message = Some(match (message, self.save_state.clone()) {
-            (Err(error), _) => Err(error),
-            (Ok(_), DatSaveState::Failed(error)) => Err(error),
-            (Ok(applied), _) => Ok(if applied.is_empty() {
-                "Arcade catalogues checked and saved.".to_string()
+        self.recognition_message = Some(
+            if let DatSaveState::Failed(error) = self.save_state.clone() {
+                Err(error)
+            } else if !self.has_usable_arcade_catalogue() {
+                Err("No usable MAME catalogue was found. Add or enable a MAME catalogue, then set up arcade verification again."
+                .to_string())
             } else {
-                format!("{applied} Arcade catalogues checked and saved.")
-            }),
-        });
+                Ok("Arcade catalogues checked and saved.".to_string())
+            },
+        );
         self.recognition_checks_finished += 1;
+    }
+
+    /// An enabled MAME catalogue with a readable current header that is set
+    /// to Arcade: the only state in which arcade setup has really worked.
+    fn has_usable_arcade_catalogue(&self) -> bool {
+        self.draft.entries().iter().any(|entry| {
+            entry.enabled
+                && entry.kind == DatSourceKind::File
+                && entry
+                    .platform
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("Arcade"))
+                && entry.display_name.to_ascii_lowercase().contains("mame")
+                && entry.health.current_header().is_some()
+                && !entry.health.is_stale_for(&entry.path, entry.kind)
+        })
     }
 
     /// Checks every catalogue, or (`only_unchecked`) just those whose header
@@ -16045,15 +16078,16 @@ impl ArchiveFsApp {
         );
     }
 
-    /// Whether at least one enabled, validated, unchanged MAME arcade
-    /// catalogue is registered - the same test the platform Check page uses
-    /// before it offers arcade verification. `false` when the registry has
+    /// Where arcade verification stands, from the saved registry - the same
+    /// rows the platform Check page reads. `NoCatalogue` when the registry has
     /// not been loaded.
-    pub(crate) fn arcade_verification_data_ready(&self) -> bool {
+    pub(crate) fn arcade_setup_state(&self) -> simple::ArcadeSetupState {
         self.sources_ui
             .dat_sources_page
             .as_ref()
-            .is_some_and(|page| simple::arcade_ready_count(&page.view()) > 0)
+            .map_or(simple::ArcadeSetupState::NoCatalogue, |page| {
+                simple::arcade_setup_state(&page.view())
+            })
     }
 
     pub(crate) fn show_dat_sources_page_mode(&mut self, ui: &mut egui::Ui, identify_rename: bool) {
@@ -16098,6 +16132,12 @@ impl ArchiveFsApp {
         page.native_verification_busy = self.sources_ui.dat_sources_ui.simple.verification.busy();
         let verification_saved =
             std::mem::take(&mut self.sources_ui.dat_sources_ui.simple.verification.saved);
+        // The guided arcade step asked for from a game card or the Identify
+        // chip: run it once the page is idle, exactly as its own button would.
+        if simple_check && self.sources_ui.arcade_setup_requested && !page.is_busy() {
+            self.sources_ui.arcade_setup_requested = false;
+            page.set_up_arcade_verification();
+        }
         let dat_changed = page.poll() || verification_saved;
         if dat_changed && !page.is_busy() {
             self.sources_ui.dat_sources_ui.catalogue_picker.invalidate();

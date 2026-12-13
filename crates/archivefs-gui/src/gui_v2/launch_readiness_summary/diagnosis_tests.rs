@@ -1,6 +1,8 @@
 //! Behavioural coverage for the "why can't I play this?" journey.
 
-use super::diagnosis::{Attempt, AttemptTracker, Cause, StartFailure, classify_start_failure};
+use super::diagnosis::{
+    Attempt, AttemptTracker, Cause, StartFailure, classify_start_failure, mame_shortfall,
+};
 use super::*;
 use archivefs_core::launch::{LaunchBlocker, LaunchContentRef, LaunchPlanSummary};
 use std::path::PathBuf;
@@ -944,4 +946,89 @@ fn the_library_card_says_the_real_reason_a_game_file_was_refused() {
         technical: String::new(),
     });
     assert_eq!(compact(&summary, false).reason, before);
+}
+
+fn mame_candidate(kinds: &[LaunchBlockerKind]) -> LaunchCandidate {
+    let mut candidate = blocked(kinds, None, FirmwareReadiness::NotRequired);
+    candidate.target = LaunchTarget::Standalone {
+        adapter_id: "mame",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    candidate
+}
+
+/// Owner directive 2026-12-10: an arcade game whose catalogue is not set up
+/// is never told its file "can't be found"; the finding names the catalogue
+/// and offers the guided setup.
+#[test]
+fn arcade_findings_name_the_catalogue_not_a_missing_file() {
+    let catalogue =
+        super::diagnosis::findings_for(&mame_candidate(&[LaunchBlockerKind::ContentNotResolved]));
+    assert_eq!(catalogue[0].title, "A MAME catalogue needs setting up");
+    assert_eq!(
+        catalogue[0].fix,
+        Some(ReadinessAction::SetUpArcadeVerification)
+    );
+    let unverified = super::diagnosis::findings_for(&mame_candidate(&[
+        LaunchBlockerKind::MameSetVerdictUnavailable,
+    ]));
+    assert_eq!(unverified[0].title, "This arcade game is not verified yet");
+    let incomplete =
+        super::diagnosis::findings_for(&mame_candidate(&[LaunchBlockerKind::MameSetIncomplete]));
+    assert_eq!(incomplete[0].cause, Cause::ArcadeSetIncomplete);
+    // Other emulators keep the file wording.
+    let other = super::diagnosis::findings_for(&blocked(
+        &[LaunchBlockerKind::ContentNotResolved],
+        None,
+        FirmwareReadiness::NotRequired,
+    ));
+    assert_eq!(other[0].cause, Cause::GameFileUnavailable);
+}
+
+/// The Browse & Play card of a real arcade game is spoken for by its
+/// RetroArch arcade-core option as often as by standalone MAME; both name the
+/// catalogue, never a missing file.
+#[test]
+fn an_arcade_retroarch_option_also_names_the_catalogue_not_a_missing_file() {
+    use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
+    let mut candidate = blocked(
+        &[LaunchBlockerKind::ContentNotResolved],
+        None,
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::RetroArchCore {
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Native,
+            scope: ProfileScope::User,
+        },
+        core_stem: "fbneo_libretro".into(),
+        platform_id: "Arcade",
+    };
+    let findings = super::diagnosis::findings_for(&candidate);
+    assert_eq!(findings[0].title, "A MAME catalogue needs setting up");
+    assert_eq!(
+        findings[0].fix,
+        Some(ReadinessAction::SetUpArcadeVerification)
+    );
+}
+
+#[test]
+fn a_missing_arcade_file_is_said_first_and_briefly() {
+    let said = mame_shortfall(
+        "galaga: needs BIOS/device set namco51, namco54 which MAME could not find (missing: namco51/51xx.bin, namco54/54xx.bin). Your DAT catalogue identifies this set as complete, but the installed MAME cannot start it as it is",
+    );
+    assert_eq!(
+        said,
+        "Your MAME cannot find: namco51/51xx.bin, namco54/54xx.bin. Your DAT names the game correctly."
+    );
+    assert_eq!(
+        mame_shortfall("gam: missing files: a.bin, b.bin; wrong dump version: c"),
+        "Your MAME cannot find: a.bin, b.bin."
+    );
+    assert_eq!(mame_shortfall("another reason"), "another reason");
+    assert_eq!(
+        mame_shortfall("gam: missing files: a, b, c, d, e, f and 3 more"),
+        "Your MAME cannot find: a, b, c and 6 more."
+    );
 }
