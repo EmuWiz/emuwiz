@@ -55,7 +55,7 @@ pub(super) fn cards() -> Vec<Card> {
         Card {
             title: "Picture styles and shaders",
             icon: NavIcon::Palette,
-            line: "Sharp pixels or a CRT look live in Graphics & Enhancements. Widescreen and frame-rate patches are on a game's own page, under Enhancements.",
+            line: "Sharp pixels or a CRT look live in Graphics & Enhancements. For PlayStation 2 widescreen and frame-rate patches, pick the game in Browse & Play and scroll down the right-hand panel to Enhancements.",
             button: "Open Graphics & Enhancements",
             route: Route::Tool(ToolPage::Graphics),
             limit: "",
