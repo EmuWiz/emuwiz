@@ -16,7 +16,9 @@ use archivefs_core::patch_manager::{
 use eframe::egui;
 
 use super::library::Game;
-use super::museum_copies::{Copies, Offer, Reach, checked_thing, explorable, reach};
+use super::museum_copies::{
+    Copies, Offer, Reach, Way, checked_thing, exhibit_explorable, explorable, reach,
+};
 use super::museum_explore::Explore;
 
 mod gallery;
@@ -792,6 +794,10 @@ fn explore_section(
                 return quiet(ui, why.into());
             }
         },
+        None if !exhibit_explorable(entry) => {
+            let why = "Only tested in an emulator core so far. Its game's own page can try it.";
+            return quiet(ui, why.into());
+        }
         None => match env.copies.map(|copies| copies.offer(entry)) {
             None => return quiet(ui, "Looking for this in your library…".into()),
             Some(Offer::No(why)) => return quiet(ui, why),
@@ -924,7 +930,7 @@ fn row(
             wrap_chip(ui, tier.label(), chip);
             for kind in entry.kinds() {
                 match kind {
-                    MuseumKind::Playable => wrap_chip(ui, "Playable", Chip::Good),
+                    MuseumKind::Playable => wrap_chip(ui, Way::of(entry).label(), Chip::Good),
                     MuseumKind::Documented => wrap_chip(ui, "Documented", Chip::Neutral),
                     MuseumKind::Mystery => wrap_chip(ui, "Unsolved mystery", Chip::Attention),
                     MuseumKind::Limited => wrap_chip(ui, "Emulator limit", Chip::Problem),

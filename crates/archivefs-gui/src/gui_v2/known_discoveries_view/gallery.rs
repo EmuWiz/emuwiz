@@ -7,7 +7,7 @@ use archivefs_core::patch_manager::{KnownDiscoveries, KnownDiscovery, KnownTier,
 use eframe::egui;
 
 use super::{KnownView, Load, RowEnv, Want, row};
-use crate::gui_v2::museum_copies::{Copies, Offer, explorable};
+use crate::gui_v2::museum_copies::{Copies, Offer, Way, exhibit_explorable};
 use crate::ui::neon;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
@@ -63,7 +63,7 @@ fn exhibits(list: &KnownDiscoveries) -> Vec<KnownDiscovery> {
 
 /// Open questions are never started, whatever their entry carries.
 fn can_explore(entry: &KnownDiscovery) -> bool {
-    entry.section != MYSTERIES && explorable(entry)
+    entry.section != MYSTERIES && exhibit_explorable(entry)
 }
 
 fn blurb(entry: &KnownDiscovery) -> String {
@@ -251,6 +251,20 @@ impl KnownView {
                 Chip::Good
             } else {
                 Chip::Attention
+            },
+        );
+        let way = if entry.section == MYSTERIES {
+            Way::Read
+        } else {
+            Way::of(entry)
+        };
+        kit::status_chip(
+            ui,
+            way.label(),
+            match way {
+                Way::Direct | Way::Restoration => Chip::Good,
+                Way::Guided => Chip::Attention,
+                Way::Read => Chip::Neutral,
             },
         );
         ui.label(

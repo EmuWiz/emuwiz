@@ -22,8 +22,8 @@ use crate::ui::theme::blue;
 const MAX_GAMES: usize = 12;
 
 /// Files whose own checksum is not the checksum of the game inside them.
-const CONTAINERS: [&str; 12] = [
-    "zip", "7z", "rar", "gz", "tar", "lha", "chd", "rvz", "wbfs", "cso", "pbp", "cue",
+const CONTAINERS: [&str; 13] = [
+    "zip", "7z", "rar", "gz", "tar", "lha", "chd", "rvz", "wbfs", "cso", "pbp", "cue", "m3u",
 ];
 
 /// What the library has saved about `game`, for matching discoveries only.

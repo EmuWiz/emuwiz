@@ -44,6 +44,53 @@ pub(super) fn explorable(entry: &KnownDiscovery) -> bool {
         && entry.tier() == Some(KnownTier::Verified)
 }
 
+/// The same for an exhibit, which is labelled before a copy is known: one
+/// tested only in an emulator core stays on its game's own page.
+pub(super) fn exhibit_explorable(entry: &KnownDiscovery) -> bool {
+    explorable(entry) && entry.playable_gap().is_none()
+}
+
+/// What an exhibit is to the player, before any copy is looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Way {
+    /// Opens inside the discovery.
+    Direct,
+    /// Starts the game; the steps on screen lead there.
+    Guided,
+    /// Puts back something the released game left out.
+    Restoration,
+    Read,
+}
+
+impl Way {
+    pub(super) fn of(entry: &KnownDiscovery) -> Self {
+        let starts_there = |launch: &archivefs_core::patch_manager::KnownLaunch| {
+            !launch.state_sha256.trim().is_empty()
+                || launch.core_options.contains_key("start-number")
+        };
+        if entry.category == "restoration" {
+            Self::Restoration
+        } else if !exhibit_explorable(entry) {
+            Self::Read
+        } else if ["play", "straight_in"].contains(&entry.explore.as_str())
+            || entry.launch.as_ref().is_some_and(starts_there)
+        {
+            Self::Direct
+        } else {
+            Self::Guided
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "Opens directly",
+            Self::Guided => "Guided: follow the steps",
+            Self::Restoration => "Restoration",
+            Self::Read => "To read",
+        }
+    }
+}
+
 /// What the player calls the thing that is checked first.
 pub(super) fn checked_thing(entry: &KnownDiscovery) -> &'static str {
     match &entry.launch {
@@ -94,7 +141,7 @@ impl Copies {
         fit: KnownFit,
         gap: Option<KnownGap>,
     ) {
-        if explorable(entry) {
+        if exhibit_explorable(entry) {
             self.0.entry(key(entry)).or_default().push(OwnedCopy {
                 title: game.title.clone(),
                 path: game.archive.absolute_path.clone(),
@@ -237,6 +284,33 @@ mod tests {
             let exact = Ok((vec!["1".into()], false));
             assert_eq!(offered(&list, &games), exact, "{system}");
         }
+    }
+
+    #[test]
+    fn exhibits_say_how_they_open() {
+        let way = |extra: serde_json::Value| {
+            let mut entry = serde_json::json!({
+                "id": "warp", "system": "ScummVM", "game": "Zed", "title": "Warp room",
+                "tier": "verified", "sha1": SHA, "verification": "launch_verified",
+                "launch": {"core": "scummvm", "rom_sha1": SHA},
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                entry[key] = value.clone();
+            }
+            let text = serde_json::json!({"version": 2, "entries": [entry]}).to_string();
+            let list = parse_known_discoveries(text.as_bytes()).unwrap();
+            Way::of(list.search("", 9)[0])
+        };
+        assert_eq!(way(serde_json::json!({})), Way::Guided);
+        assert_eq!(way(serde_json::json!({"explore": "play"})), Way::Direct);
+        let numbered = serde_json::json!({"launch": {
+            "core": "scummvm", "rom_sha1": SHA, "core_options": {"start-number": "193"}}});
+        assert_eq!(way(numbered), Way::Direct);
+        let untested = serde_json::json!({"verification": "emulator_verified"});
+        assert_eq!(way(untested), Way::Read);
+        assert_eq!(way(serde_json::json!({"launch": null})), Way::Read);
+        let restored = serde_json::json!({"category": "restoration"});
+        assert_eq!(way(restored), Way::Restoration);
     }
 
     #[test]
