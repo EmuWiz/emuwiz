@@ -4,7 +4,7 @@
 //! `launch::cheat_runtime_retroarch::live`'s own thread.
 //!
 //! Call: `live_cheats::show_running(ui, controls)` with
-//! `RetroArchLaunch::live_cheats_for(request)`, and give
+//! `RetroArchLaunch::live_cheats_for_content(path)`, and give
 //! [`Shown::Restart`]'s cheat to `RetroArchLaunch::restart_without`.
 //!
 //! "Off" is said only when RetroArch confirmed it (owner 2026-12-13). When
@@ -59,6 +59,8 @@ pub(crate) fn show_running(ui: &mut egui::Ui, controls: Option<&LiveControls>) -
     if states.is_empty() {
         return Shown::Nothing;
     }
+    ui.strong("Cheats in the game you are playing");
+    ui.add_space(4.0);
     if controls.ends_hardcore() {
         ui.label(egui::RichText::new(ENDS_HARDCORE).size(page_kit::SMALL));
     }

@@ -1711,6 +1711,14 @@ impl NativeWorkflows {
         (summary, input)
     }
 
+    /// The switches of the game at `path`, while it runs with cheats.
+    pub(super) fn live_cheats(
+        &self,
+        path: &Path,
+    ) -> Option<&archivefs_core::launch::cheat_runtime_retroarch::live::LiveControls> {
+        self.app.launch_retroarch.live_cheats_for_content(path)
+    }
+
     /// Recheck runs in place; every other action routes to its workflow.
     pub(super) fn readiness_action_route(
         &mut self,

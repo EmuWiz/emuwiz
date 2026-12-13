@@ -3601,14 +3601,13 @@ impl RetroArchLaunchState {
     /// The cheats that can be switched in this game while it runs, for the
     /// shared switches (`live_cheats`). `None` when it is not running with
     /// cheats, or they cannot be switched.
-    #[allow(dead_code)] // called with the shared switches
-    pub(crate) fn live_cheats_for(
+    pub(crate) fn live_cheats_for_content(
         &self,
-        request: &RetroArchLaunchRequest,
+        content: &Path,
     ) -> Option<&archivefs_core::launch::cheat_runtime_retroarch::live::LiveControls> {
         match self.tracked.as_ref()? {
             (key, RetroArchLaunchStage::RunningCheats { live, .. })
-                if *key == RetroArchLaunchKey::from_request(request) =>
+                if key.content_path == content =>
             {
                 live.as_ref()
             }

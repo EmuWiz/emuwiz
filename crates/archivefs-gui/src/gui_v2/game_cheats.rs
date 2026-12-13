@@ -239,8 +239,28 @@ impl GameCheats {
         self.cheats.iter().filter(|c| c.enabled).count()
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, content: &Path) -> Option<CardAction> {
+    /// While the game runs, `running` holds its switches: they come first and
+    /// the ticks, which only the next Play reads, step back.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        content: &Path,
+        running: Option<&LiveControls>,
+    ) -> Option<CardAction> {
         self.load(content);
+        let mut action = None;
+        let switches = super::live_cheats::show_running(ui, running) != Shown::Nothing;
+        if switches {
+            ui.add_space(6.0);
+            ui.collapsing("Cheats for the next Play", |ui| {
+                action = self.card(ui, content);
+            });
+            return action;
+        }
+        self.card(ui, content)
+    }
+
+    fn card(&mut self, ui: &mut egui::Ui, content: &Path) -> Option<CardAction> {
         let mut action = None;
         // No cheats yet: one line, so the page is not pushed down.
         if self.cheats.is_empty() && self.error.is_none() && self.note.is_none() {

@@ -2156,7 +2156,12 @@ impl Workshop {
         let text = match seen {
             Seen::Yes => format!(
                 "Noted: the value stayed fixed when the game tried to change it (put back \
-                 {tried} times). You can save this as a cheat."
+                 {}). You can save this as a cheat.",
+                if tried == 1 {
+                    "once".to_owned()
+                } else {
+                    format!("{tried} times")
+                }
             ),
             Seen::No => "Noted: the value did not stay fixed. It is not saved as a cheat: \
                          unfreeze it, then try another place or restore the original."
