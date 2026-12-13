@@ -11,8 +11,8 @@
 //!
 //! Nothing is changed or passed when the person's own setup may already
 //! answer it: VICE itself instead of a script, a script that chooses the
-//! drive, a drive setting in `vicerc`, or a drive ROM where VICE looks by
-//! itself. The script and `vicerc` are only read.
+//! drive, a drive setting in VICE's own settings, or a drive ROM where VICE looks by
+//! itself. The script and the settings are only read.
 
 use std::ffi::OsString;
 use std::fs;
@@ -70,6 +70,7 @@ fn drives(content: &Path) -> &'static [Drive] {
 
 /// Where VICE keeps the person's settings and looks for ROMs by itself.
 pub(super) struct ViceFolders {
+    /// Settings files in VICE's order: it reads the first that exists.
     settings: Vec<PathBuf>,
     roms: Vec<PathBuf>,
 }
@@ -95,20 +96,28 @@ impl ViceFolders {
                         .map(PathBuf::from),
                 )
                 .collect(),
-            settings: settings.into_iter().collect(),
+            // Measured on VICE 3.7.1: with `~/.vicerc` the other is not opened.
+            settings: std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".vicerc"))
+                .into_iter()
+                .chain(settings.map(|folder| folder.join("vicerc")))
+                .collect(),
         }
     }
 
     /// The person's own settings say something about disk drives.
     fn choose_a_drive(&self) -> bool {
-        self.settings.iter().any(|folder| {
-            read_text(&folder.join("vicerc"), 1024 * 1024).is_some_and(|text| {
-                text.lines().any(|l| {
-                    let l = l.trim_start();
-                    ["Drive8", "DosName", "VirtualDevice", "Directory"]
-                        .iter()
-                        .any(|key| l.starts_with(key))
-                })
+        let text = self
+            .settings
+            .iter()
+            .find(|file| file.exists())
+            .and_then(|file| read_text(file, 1024 * 1024));
+        text.is_some_and(|text| {
+            text.lines().any(|l| {
+                let l = l.trim_start();
+                ["Drive8", "DosName", "VirtualDevice", "Directory"]
+                    .iter()
+                    .any(|key| l.starts_with(key))
             })
         })
     }
@@ -249,7 +258,7 @@ mod tests {
         .unwrap();
         Setup {
             folders: ViceFolders {
-                settings: vec![at("config/vice")],
+                settings: vec![at(".vicerc"), at("config/vice/vicerc")],
                 roms: vec![at("config/vice")],
             },
             script,
@@ -321,11 +330,15 @@ mod tests {
             assert!(s.run(disk).unwrap().is_empty(), "{extra}");
         }
         let s = setup("");
-        fs::write(
-            s.folders.settings[0].join("vicerc"),
-            "[C64SC]\nDosName1541=\"jiffy.bin\"\n",
-        )
-        .unwrap();
+        s.rom("dos1541-325302-01+901229-05.bin", 16384);
+        let [home, xdg] = [0, 1].map(|i| s.folders.settings[i].clone());
+        fs::write(&xdg, "[C64SC]\nDosName1541=\"jiffy.bin\"\n").unwrap();
+        assert!(s.run(disk).unwrap().is_empty());
+        // VICE reads only `~/.vicerc` when there is one.
+        fs::write(&home, "[C64SC]\nSoundVolume=50\n").unwrap();
+        assert!(!s.run(disk).unwrap().is_empty());
+        fs::write(&home, "[C64SC]\nDrive8Type=1581\n").unwrap();
+        fs::remove_file(&xdg).unwrap();
         assert!(s.run(disk).unwrap().is_empty());
         let s = setup("");
         fs::create_dir(s.folders.roms[0].join("DRIVES")).unwrap();
