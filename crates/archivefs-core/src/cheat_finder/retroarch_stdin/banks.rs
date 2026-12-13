@@ -30,8 +30,10 @@ use super::backend::RetroArchStdinBackend;
 use super::protocol::{MemoryReply, Request};
 use crate::cheat_finder::banked::{self, BANK_LEN, Snapshot};
 
-/// How long one state may take to appear whole (measured: about 0.15 s).
+/// How long one state may take to appear whole (measured: 0.01 to 0.15 s).
 const STATE_WAIT: Duration = Duration::from_secs(3);
+/// When a save that wrote nothing is asked for again.
+const STATE_AGAIN: Duration = Duration::from_millis(700);
 const STATE_POLL: Duration = Duration::from_millis(5);
 /// Fuse publishes its memory in 2 KiB pieces; a read stops at each.
 const PIECE: u32 = 0x800;
@@ -173,8 +175,15 @@ fn take(link: &mut super::link::Link, path: &std::path::Path) -> Result<Snapshot
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(refused(e.to_string())),
     }
+    // RetroArch drops a save asked for in the frame of another command, such
+    // as the pause just before (measured): two answers are two frames.
+    for _ in 0..2 {
+        link.send(&[Request::GetStatus])?;
+        link.expect_status(STATE_WAIT)?;
+    }
     link.send(&[Request::SaveState])?;
     let deadline = Instant::now() + STATE_WAIT;
+    let mut again = Some(Instant::now() + STATE_AGAIN);
     loop {
         std::thread::sleep(STATE_POLL);
         let whole = fs::symlink_metadata(path)
@@ -184,6 +193,11 @@ fn take(link: &mut super::link::Link, path: &std::path::Path) -> Result<Snapshot
             .map(|bytes| banked::parse(&bytes));
         match whole {
             Some(Ok(snapshot)) => return Ok(snapshot),
+            // Nothing written at all: asked once more.
+            None if again.is_some_and(|at| Instant::now() >= at) => {
+                again = None;
+                link.send(&[Request::SaveState])?;
+            }
             _ if Instant::now() < deadline => {}
             Some(Err(why)) => return Err(refused(why.0)),
             None => {
