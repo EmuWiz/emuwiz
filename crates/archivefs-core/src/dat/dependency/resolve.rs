@@ -517,10 +517,36 @@ impl<'a> Resolver<'a> {
             Ok(RomOwner::Borrowed { owner, declaration }) => (owner, declaration),
             Err(outcome) => return outcome,
         };
-        match self.graph.rom_declared_as(provider, &declaration.name) {
+        let outcome = match self.graph.rom_declared_as(provider, &declaration.name) {
             MemberRef::Unique((key, _)) => self.member_outcome(self.graph.game(provider), key),
             MemberRef::Duplicate => DependencyOutcome::Ambiguous,
             MemberRef::Absent => DependencyOutcome::Contradictory,
+        };
+        if outcome == DependencyOutcome::Missing && self.borrower_holds_it(index, rom) {
+            return DependencyOutcome::Satisfied;
+        }
+        outcome
+    }
+
+    /// True when the borrowing set's OWN row for a merged ROM was verified in
+    /// this run: the archive carries the shared chip itself, as a non-merged
+    /// MAME set does (a real `pacman.zip` holds the chips its parent
+    /// `puckman` also lists). The row was matched by checksum, and a `merge=`
+    /// whose checksum or size disagrees with its target is refused as
+    /// contradictory by `owner::rom_owner_with` before this is reached, so the
+    /// content the parent would have supplied is here. Like the owner path
+    /// (`member_outcome`), this reads the run-wide evidence: dependency
+    /// outcomes are collection-level by design, keyed per declaration.
+    /// Without this a complete non-merged clone could never be Complete when
+    /// its parent set is not in the collection.
+    fn borrower_holds_it(&self, index: usize, rom: &DatRomEntry) -> bool {
+        let flags = self.evidence.flags(self.graph.game(index).name.trim());
+        if flags.duplicate_evidence || flags.ambiguous || flags.used_legacy_evidence {
+            return false;
+        }
+        match self.graph.rom_declared_as(index, &rom.name) {
+            MemberRef::Unique((key, _)) => self.evidence.verified_members.contains(&key),
+            _ => false,
         }
     }
 
@@ -1101,7 +1127,16 @@ impl<'a> Resolver<'a> {
         let game = self.graph.game(index);
         let mut out = Vec::new();
 
-        if let DeclaredName::Named(name) = declared_name(&game.sample_of) {
+        // MAME 0.174 writes a stray `sampleof` (copied from an unrelated
+        // machine) on device nodes. A device that declares no `<sample>` has
+        // no sample files to require, so its `sampleof` alone is not a
+        // dependency; an ordinary machine's `sampleof` still is, and a device
+        // that does declare samples keeps them.
+        let device_without_samples =
+            matches!(parse_flag(&game.is_device), Flag::Yes) && game.samples.is_empty();
+        if device_without_samples {
+            // nothing to require
+        } else if let DeclaredName::Named(name) = declared_name(&game.sample_of) {
             out.push(DependencyRequirement {
                 kind: DependencyKind::Sample,
                 target: DependencyTarget::SampleSet {

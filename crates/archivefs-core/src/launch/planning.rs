@@ -479,7 +479,14 @@ fn build_standalone_candidates(
                     "the discovered profile is not eligible",
                 ));
             }
-            if let Some(blocker) = content_blocker(content) {
+            // MAME plays an arcade set from its ZIP in place, searching its
+            // ROM path: nothing is mounted for it, so "not mounted" is not a
+            // content blocker for MAME. MAME's own command plan still blocks
+            // when the set cannot be resolved.
+            let mame_plays_in_place = profile.adapter_id == "mame"
+                && !content.has_runnable_path()
+                && content.requires_mount;
+            if !mame_plays_in_place && let Some(blocker) = content_blocker(content) {
                 blockers.push(blocker);
             }
             let (firmware_blocker, firmware_warning) = firmware_condition(profile.firmware);

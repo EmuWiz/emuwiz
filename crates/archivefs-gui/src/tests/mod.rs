@@ -1088,6 +1088,7 @@ pub(crate) fn app_for_operation_tests() -> ArchiveFsApp {
             dat_sources_ui: dat_sources_page::DatSourcesPageUi::default(),
             media_sets_page: media_sets_page::MediaSetsPageState::default(),
             quick_rename_mode: false,
+            arcade_setup_requested: false,
             source_action: None,
             mount_root_draft: None,
             mount_root_feedback: None,

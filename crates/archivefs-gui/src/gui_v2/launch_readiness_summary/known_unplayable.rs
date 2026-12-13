@@ -31,6 +31,8 @@ pub(crate) enum KnownUnplayable {
     XboxDiscInZip,
     /// A disc image the size of an Xbox 360 disc, inside a ZIP.
     Xbox360DiscInZip,
+    /// The same disc once the game is filed as Xbox 360.
+    Xbox360DiscInZipFiled,
     /// A PlayStation 3 install package.
     Ps3Package,
     /// A PSP or PS Vita install package.
@@ -180,12 +182,17 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         KnownUnplayable::XboxDiscInZip => (
             Cause::FormatUnsupported,
             "xemu needs this disc image taken out of its ZIP",
-            "This ZIP holds an original Xbox disc image (.iso). xemu starts a game only from the .iso itself, never from inside an archive. Extract the .iso into your games folder and EmuWiz will list it after that folder's next scan. Checking or rescanning the ZIP will not make it playable. Your file is fine and nothing was changed.",
+            "This ZIP holds an original Xbox disc image (.iso). xemu cannot open a ZIP, so EmuWiz unpacks the disc to a temporary copy (about 7 GB, about two minutes from a local drive), plays it, and removes it when you close xemu. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::Xbox360DiscInZip => (
             Cause::PlatformUnsupported,
             "This appears to be an Xbox 360 disc, which xemu cannot run",
-            "The disc image in this ZIP is the size of an Xbox 360 disc, not an original Xbox one. xemu only emulates the original Xbox, so extracting, converting or rescanning it will not help. Xbox 360 games need an Xbox 360 emulator such as Xenia and belong in an Xbox 360 folder. Your file is fine and nothing was changed.",
+            "The disc image in this ZIP is the size of an Xbox 360 disc, not an original Xbox one. xemu only emulates the original Xbox, so extracting, converting or rescanning it will not help. To file it as Xbox 360, press Choose system, then Change system permanently. Your file is fine and nothing was changed.",
+        ),
+        KnownUnplayable::Xbox360DiscInZipFiled => (
+            Cause::FormatUnsupported,
+            "Play this disc from its ZIP",
+            "Xenia cannot open a ZIP, so EmuWiz makes the disc inside it openable first. A compressed disc is unpacked to a temporary copy (about 8 GB, about two minutes from a local drive), played, and removed when you close Xenia. An uncompressed one is played in place and can take several minutes to appear. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::Ps3Package => (
             Cause::FormatUnsupported,
@@ -210,7 +217,15 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
     summary.status = State::Blocked;
     summary.headline = title.to_string();
     summary.explanation = why.to_string();
-    summary.primary_action = None;
+    // A 360 disc filed as something else can be put right from here: the same
+    // Review identity page that holds "Change system permanently".
+    summary.primary_action = match kind {
+        KnownUnplayable::Xbox360DiscInZip => Some(super::ReadinessAction::ChooseSystem),
+        KnownUnplayable::XboxDiscInZip | KnownUnplayable::Xbox360DiscInZipFiled => {
+            Some(super::ReadinessAction::PlayFromZip)
+        }
+        _ => None,
+    };
     summary.warnings.clear();
     summary.findings = vec![Finding {
         cause,
@@ -225,14 +240,26 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
 /// Adds the file's own reason to a not-ready answer. While drawing, the file
 /// is read on a background worker: until it has answered, a launch is neither
 /// offered nor started, because the answer may be that none is possible.
-pub(crate) fn note_known_unplayable(summary: &mut GameReadinessSummary, path: &Path) {
+/// `filed_system` is the system the library lists this game under.
+pub(crate) fn note_known_unplayable(
+    summary: &mut GameReadinessSummary,
+    path: &Path,
+    filed_system: Option<&str>,
+) {
     if matches!(summary.status, State::Ready | State::ReadyWithWarnings) {
         return;
     }
     if !has_extension(path, "zip") && !has_extension(path, "pkg") {
         return;
     }
-    note_answer(summary, media_checks::unplayable(path));
+    let filed_360 = filed_system.is_some_and(|system| system.eq_ignore_ascii_case("Xbox360"));
+    let answer = match media_checks::unplayable(path) {
+        Checked::Known(Some(KnownUnplayable::Xbox360DiscInZip)) if filed_360 => {
+            Checked::Known(Some(KnownUnplayable::Xbox360DiscInZipFiled))
+        }
+        answer => answer,
+    };
+    note_answer(summary, answer);
 }
 
 fn note_answer(summary: &mut GameReadinessSummary, answer: Checked<Option<KnownUnplayable>>) {
@@ -366,7 +393,7 @@ mod tests {
         assert_eq!(inspect(&path), None);
         let mut summary = super::super::not_started_summary();
         let before = summary.clone();
-        note_known_unplayable(&mut summary, &path);
+        note_known_unplayable(&mut summary, &path, None);
         assert_eq!(summary, before);
     }
 
@@ -424,9 +451,21 @@ mod tests {
         assert_eq!(inspect(&xbox), Some(KnownUnplayable::XboxDiscInZip));
 
         let mut summary = super::super::not_started_summary();
-        note_known_unplayable(&mut summary, &x360);
+        note_known_unplayable(&mut summary, &x360, None);
         assert_eq!(summary.status, State::Blocked);
         assert!(summary.headline.contains("Xbox 360 disc"));
+        // Once filed as Xbox 360 it neither blames xemu nor asks again.
+        let mut filed = super::super::not_started_summary();
+        note_known_unplayable(&mut filed, &x360, Some("Xbox360"));
+        assert!(
+            filed.headline.starts_with("Xenia needs"),
+            "{}",
+            filed.headline
+        );
+        assert_eq!(
+            filed.primary_action,
+            Some(super::super::ReadinessAction::PlayFromZip)
+        );
         // Damaged or cut-off archives prove nothing and are never read further.
         std::fs::write(dir.path().join("cut.zip"), b"PK\x05\x06 short").unwrap();
         assert_eq!(inspect(&dir.path().join("cut.zip")), None);
@@ -445,7 +484,14 @@ mod tests {
             summary.primary_action = Some(super::super::ReadinessAction::CheckGamesFolder);
             apply(&mut summary, kind);
             assert_eq!(summary.status, State::Blocked);
-            assert_eq!(summary.primary_action, None, "{kind:?}");
+            let fix = match kind {
+                KnownUnplayable::XboxDiscInZip => Some(super::super::ReadinessAction::PlayFromZip),
+                KnownUnplayable::Xbox360DiscInZip => {
+                    Some(super::super::ReadinessAction::ChooseSystem)
+                }
+                _ => None,
+            };
+            assert_eq!(summary.primary_action, fix, "{kind:?}");
             assert_eq!(summary.findings.len(), 1);
             assert_eq!(summary.findings[0].fix, None);
             assert_eq!(summary.headline, summary.findings[0].title);
@@ -461,7 +507,7 @@ mod tests {
         assert!(title.contains("Xbox 360"));
         assert!(why.contains("extracting, converting or rescanning it will not help"));
         let (_, _, why) = words(KnownUnplayable::XboxDiscInZip);
-        assert!(why.contains("rescanning the ZIP will not make it playable"));
+        assert!(why.contains("temporary copy"));
     }
 
     #[test]
@@ -474,7 +520,7 @@ mod tests {
         );
         let mut summary = super::super::not_started_summary();
         summary.status = State::NeedsSystem;
-        note_known_unplayable(&mut summary, &ps3);
+        note_known_unplayable(&mut summary, &ps3, None);
         assert_eq!(
             summary.headline,
             "RPCS3 can't start an install package (.pkg) directly"

@@ -495,8 +495,31 @@ struct Search {
 /// profile EmuWiz knows, installs the person pointed it at, RetroArch's
 /// folders) but not read. Lets other pages list the very cards this one does.
 pub fn found_cards(roots: &SearchRoots) -> Vec<FoundCard> {
+    search_cards(roots).0
+}
+
+/// [`found_cards`] and the save locations left unread on the way, so a page
+/// can say why a card is missing from its list.
+pub fn search_cards(roots: &SearchRoots) -> (Vec<FoundCard>, Vec<SkippedFolder>) {
     let mut scratch = SaveLibrary::default();
-    discovery::without_duplicates(search(roots, &mut scratch).found)
+    let search = search(roots, &mut scratch);
+    note_refused(&mut scratch, search.refused);
+    scratch.skipped.sort();
+    (discovery::without_duplicates(search.found), scratch.skipped)
+}
+
+/// Adds each refused path that is not already named as skipped.
+fn note_refused(library: &mut SaveLibrary, refused: BTreeSet<(PathBuf, Storage, &'static str)>) {
+    for (path, storage, because) in refused {
+        if !library.skipped.iter().any(|known| known.path == path) {
+            library.skipped.push(SkippedFolder {
+                path,
+                what: "Save or save folder".into(),
+                storage,
+                because,
+            });
+        }
+    }
 }
 
 fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
@@ -652,16 +675,7 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
         read_states(emulator, &folder, &mut seen, &mut library, &allowed);
     }
     drop(allowed);
-    for (path, storage, because) in refused_now.into_inner() {
-        if !library.skipped.iter().any(|known| known.path == path) {
-            library.skipped.push(SkippedFolder {
-                path,
-                what: "Save or save folder".into(),
-                storage,
-                because,
-            });
-        }
-    }
+    note_refused(&mut library, refused_now.into_inner());
     library.skipped.sort();
     library.save_folders.sort();
     library.save_folders.dedup();

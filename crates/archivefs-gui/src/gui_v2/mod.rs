@@ -523,6 +523,8 @@ pub(super) struct App {
     /// The current game a navigation was redirected to because the requested
     /// catalogue entry is from an older library location.
     moved_game: Option<i64>,
+    /// A library reload that was asked for and has not started yet.
+    library_reload_wanted: bool,
     /// The game the person last worked on. Tools that are not about one game
     /// (saves, cards, cheats extras, options) open already knowing it, so the
     /// game never has to be picked again.
@@ -713,6 +715,7 @@ impl App {
             library_failure: None,
             library_repair,
             moved_game: None,
+            library_reload_wanted: false,
             active_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
@@ -1057,6 +1060,19 @@ impl App {
         self.load_from(scan, None);
     }
 
+    /// Whether to read the library again now. A page that changed it asks
+    /// once (`asked`); while something holds the catalogue the load would be
+    /// refused, so the request is kept until it can be served.
+    fn library_reload_due(&mut self, asked: bool) -> bool {
+        // Its worker may finish while History is not being redrawn.
+        self.database_recovery.poll();
+        self.library_reload_wanted |= asked;
+        self.load_job.is_none()
+            && !self.database_recovery.working()
+            && !self.library_repair.working()
+            && std::mem::take(&mut self.library_reload_wanted)
+    }
+
     /// `resume`: scan only what a paused scan left (see `scan_pause`).
     fn load_from(&mut self, scan: bool, resume: Option<archivefs_core::ScanStoppedAt>) {
         if self.load_job.is_some() {
@@ -1330,6 +1346,11 @@ impl App {
         if self.leaving_running_finder(&route) {
             self.finder_leave = Some(FinderLeave::Go(route));
             return;
+        }
+        // The vault is a view inside the Save Centre: asking for the Save
+        // Centre again leaves it.
+        if route == Route::Section(Section::Saves) {
+            self.saves_states.vault_open = false;
         }
         if route == Route::MameWorkflow {
             self.organisation.view = organisation::OrganisationView::MameNormalizer;
@@ -3328,8 +3349,10 @@ impl eframe::App for App {
                 reload_library = true;
             }
         }
-        if reload_library {
+        if self.library_reload_due(reload_library) {
             self.load(false);
+        } else if self.library_reload_wanted {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         if reload_artwork {
             self.refresh_artwork_index();

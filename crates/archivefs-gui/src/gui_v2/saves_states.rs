@@ -103,17 +103,48 @@ pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
 /// The memory cards the Memory cards page finds, as roots for this page's
 /// inventory, so both list the same cards (a card the roots above already
 /// cover is not added twice). Worker only: it reads the emulators' folders.
-pub(super) fn memory_card_roots(existing: &[PersistentStateRoot]) -> Vec<PersistentStateRoot> {
+pub(super) fn memory_card_roots(
+    existing: &[PersistentStateRoot],
+) -> (Vec<PersistentStateRoot>, Vec<String>) {
     #[cfg(test)]
     {
         let _ = existing;
-        Vec::new()
+        (Vec::new(), Vec::new())
     }
     #[cfg(not(test))]
     {
         let found = archivefs_core::memory_card_manager::discovery::find_configured_cards();
-        archivefs_core::memory_card_manager::discovery::card_state_roots(&found.cards, existing)
+        let roots = archivefs_core::memory_card_manager::discovery::card_state_roots(
+            &found.cards,
+            existing,
+        );
+        (roots, found.unavailable)
     }
+}
+
+/// Says, above the list, that storage protections left places unread, so a
+/// shorter list is not mistaken for missing saves.
+fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
+    use archivefs_core::memory_card_manager::discovery::LOCAL_STORAGE_ONLY;
+    let unread: Vec<&String> = warnings
+        .iter()
+        .filter(|line| line.ends_with(LOCAL_STORAGE_ONLY))
+        .collect();
+    if unread.is_empty() {
+        return;
+    }
+    ui.colored_label(
+        theme::warning(ui),
+        format!(
+            "{} save location(s) were not read, because saves are only read from local storage. Any memory cards there are not listed. Your files are unchanged.",
+            unread.len()
+        ),
+    );
+    ui.collapsing("Which locations", |ui| {
+        for line in unread {
+            ui.label(line);
+        }
+    });
 }
 
 /// The library's verified cartridge SHA-256s. Nothing is read from disk.
@@ -257,6 +288,15 @@ pub(super) const RESTORE_FROM_GAME: &str = "To restore this save, open its game'
 /// The page scrolls as one, so a save's restore points and actions sit
 /// beside it in the page's full height (owner 2026-12-06: no cramped list).
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
+    if game_id.is_none()
+        && let Some(game) = app.working_on_strip(ui, "Show only this game's saves")
+    {
+        // The task section a game's saves page is drawn for.
+        app.go(Route::Task {
+            section: Section::Saves,
+            game,
+        });
+    }
     egui::ScrollArea::vertical()
         .id_salt(("v2_saves_states_page", game_id))
         .auto_shrink([false, false])
@@ -546,6 +586,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         })
         .collect();
     ui.separator();
+    storage_note(ui, &inventory.warnings);
     ui.horizontal_wrapped(|ui| {
         for (filter, label) in [
             (Filter::All, "All"),
