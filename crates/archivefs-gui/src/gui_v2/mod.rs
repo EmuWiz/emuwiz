@@ -121,6 +121,7 @@ mod osk;
 mod pad_mouse;
 mod pad_play;
 mod pad_shell;
+mod pico_book;
 mod picture_style;
 mod ps2_style;
 #[cfg(target_os = "linux")]
