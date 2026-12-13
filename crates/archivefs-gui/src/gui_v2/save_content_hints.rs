@@ -43,14 +43,20 @@ pub(super) type ContentHints = BTreeMap<PathBuf, ContentHint>;
 pub(super) fn content_hints(records: &[PersistentStateRecord]) -> ContentHints {
     records
         .iter()
-        .filter(|record| {
-            record.state_type == PersistentStateType::NativeSave && record.game_identity.is_empty()
-        })
+        .filter(|record| wants_hint(record))
         .take(MAX_READS)
         .filter_map(|record| {
             hint_for(&file_content_evidence(&record.path)).map(|hint| (record.path.clone(), hint))
         })
         .collect()
+}
+
+/// A card entry's path is the whole card, which holds other games' saves, so
+/// its contents say nothing about that one entry.
+fn wants_hint(record: &PersistentStateRecord) -> bool {
+    record.state_type == PersistentStateType::NativeSave
+        && record.container_path.is_none()
+        && record.game_identity.is_empty()
 }
 
 pub(super) fn hint_for(evidence: &SaveContentEvidence) -> Option<ContentHint> {
@@ -155,6 +161,34 @@ mod tests {
             names_release,
             integrity,
         }
+    }
+
+    #[test]
+    fn a_card_entry_never_takes_the_whole_cards_suggestion() {
+        use archivefs_core::persistent_state_inventory::{
+            PortabilityClass, StateEmulator, StatePathOrigin,
+        };
+        let mut record = PersistentStateRecord {
+            sram_origin: None,
+            emulator: StateEmulator::DuckStation,
+            selected_installation: None,
+            state_type: PersistentStateType::NativeSave,
+            game_identity: Vec::new(),
+            path: "/fixture/card.mcd".into(),
+            container_path: None,
+            slot_profile_account: None,
+            emulator_version: None,
+            firmware_context: None,
+            portability_class: PortabilityClass::SafeToCopy,
+            source_path_origin: StatePathOrigin::Configured,
+            provenance: "fixture".into(),
+            sha256: None,
+            size_bytes: 0,
+            warnings: Vec::new(),
+        };
+        assert!(wants_hint(&record));
+        record.container_path = Some(record.path.clone());
+        assert!(!wants_hint(&record));
     }
 
     #[test]
