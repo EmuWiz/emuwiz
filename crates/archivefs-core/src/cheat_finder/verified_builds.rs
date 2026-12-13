@@ -39,7 +39,8 @@ pub struct VerifiedBuild {
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Works,
-    /// Tried, and it does not work. Why, for people.
+    /// Tried, and it does not work. Why, in plain words: pages show it as
+    /// it is.
     Fails(String),
     /// Not known. Why, for people. Never shown as working, and never kept:
     /// it is asked again next time.
@@ -65,8 +66,10 @@ pub enum Ability<'a> {
     SameAddresses,
     /// A value can be held while the game runs.
     HoldValue,
-    /// A held value is let go when it is turned off, without a restart.
-    LetGo,
+    /// What was turned on in this way (`memory` for a held value, or a code
+    /// format such as `gameshark`) is let go when it is turned off, without
+    /// a restart. One build can differ by format, so there is no "any".
+    LetGo(&'a str),
     /// A patch of this format (`ips`, `bps`, ...) is applied as the game is
     /// loaded, without changing its file.
     LoadPatch(&'a str),
@@ -83,7 +86,7 @@ impl Ability<'_> {
             Self::WriteMemory => "write_memory".into(),
             Self::SameAddresses => "same_addresses".into(),
             Self::HoldValue => "hold_value".into(),
-            Self::LetGo => "let_go".into(),
+            Self::LetGo(way) => format!("let_go:{}", way.to_ascii_lowercase()),
             Self::LoadPatch(format) => format!("load_patch:{}", format.to_ascii_lowercase()),
             Self::LoadStateFrom(build) => {
                 format!("load_state_from:{}", build.to_ascii_lowercase())
@@ -466,6 +469,7 @@ mod tests {
             &[
                 (Ability::LoadPatch("IPS"), Verdict::Works),
                 (Ability::LoadStateFrom(&other), no.clone()),
+                (Ability::LetGo("gameshark"), Verdict::Works),
             ],
         );
         let answer = |ability, check| builds.answer("mega", &parts, ability, check);
@@ -474,6 +478,8 @@ mod tests {
         assert_eq!(answer(Ability::LoadPatch("bps"), 7), None);
         assert_eq!(answer(Ability::LoadStateFrom(&other), 7), Some(no));
         assert_eq!(answer(Ability::LoadStateFrom(&front), 7), None);
+        assert_eq!(answer(Ability::LetGo("gameshark"), 7), Some(Verdict::Works));
+        assert_eq!(answer(Ability::LetGo("gamegenie"), 7), None);
         assert_eq!(answer(Ability::WriteMemory, 1), None);
         assert!(builds.part_can("mega", &core, Ability::SameAddresses, 1));
         assert!(!builds.part_can("mega", &other, Ability::SameAddresses, 1));
