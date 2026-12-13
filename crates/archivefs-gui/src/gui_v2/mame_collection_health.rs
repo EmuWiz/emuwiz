@@ -9,10 +9,12 @@ use archivefs_core::mame_playing_library::MamePlayingLibraryPlan;
 use eframe::egui;
 
 mod page;
+mod playable;
 mod repair;
 mod view;
 mod worker;
 pub(super) use page::HealthPage;
+pub(super) use playable::Setup as PlayableSetup;
 #[cfg(test)]
 pub(super) use page::tests::{Fixture as HealthFixture, GOOD as HEALTH_GOOD_FIXTURE};
 #[cfg(test)]
@@ -20,7 +22,12 @@ pub(super) use page::{Job as HealthJob, Message as HealthMessage};
 #[cfg(test)]
 pub(super) use worker::run as run_worker_for_test;
 
-pub(super) fn show_read_only(ui: &mut egui::Ui, page: &mut HealthPage) {
+pub(super) fn show_read_only(
+    ui: &mut egui::Ui,
+    page: &mut HealthPage,
+    setup: impl FnOnce() -> PlayableSetup,
+) {
+    page.playable.show(ui, setup);
     page.show(ui);
 }
 

@@ -101,6 +101,53 @@ pub(super) fn candidates(index: &Path, name: &str, size: u64, crc32: Option<&str
     paths
 }
 
+/// One file the index knows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Held {
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) crc32: Option<String>,
+    pub(super) zipped: bool,
+}
+
+/// Everything known about these folders, by set folder or ZIP.
+pub(super) fn held(
+    folder: &Path,
+    roots: &[PathBuf],
+) -> std::collections::HashMap<PathBuf, Vec<Held>> {
+    let mut held = std::collections::HashMap::<PathBuf, Vec<Held>>::new();
+    let Some(connection) = open(&file(folder)) else {
+        return held;
+    };
+    for root in roots {
+        let Ok(mut statement) = connection.prepare(
+            "SELECT c.path, f.name, f.size, f.crc32 FROM files f
+             JOIN containers c ON c.id = f.container WHERE c.root = ?1",
+        ) else {
+            continue;
+        };
+        let rows = statement.query_map([root.as_os_str().as_bytes()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        });
+        for (path, name, size, crc32) in rows.into_iter().flatten().flatten() {
+            held.entry(PathBuf::from(std::ffi::OsString::from_vec(path)))
+                .or_default()
+                .push(Held {
+                    name,
+                    size: size.unsigned_abs(),
+                    zipped: crc32.is_some(),
+                    crc32,
+                });
+        }
+    }
+    held
+}
+
 fn stamp(meta: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
     format!(

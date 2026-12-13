@@ -26,6 +26,7 @@ use crate::arcade_mame_routing::{
 use crate::dat::limits::DatLimits;
 use crate::dat::model::{DatGameEntry, ParsedDat};
 
+pub mod overview;
 pub mod prepared;
 pub mod rom_index;
 mod search;

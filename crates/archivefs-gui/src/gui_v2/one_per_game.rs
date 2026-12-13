@@ -509,11 +509,10 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
         .collect()
 }
 
-/// The MAME EmuWiz launches, or the one on the search path, and what decides
-/// where it would look for a set. No game folder is looked at here.
-fn mame_setup(library: &Library) -> Option<load::MameSetup> {
+/// The MAME EmuWiz launches, or the one on the search path.
+fn mame_program() -> Option<PathBuf> {
     use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
-    let executable = EmulatorPathOverrides::load()
+    EmulatorPathOverrides::load()
         .executable(OverridableEmulator::Mame)
         .map(std::path::Path::to_path_buf)
         .or_else(|| {
@@ -521,7 +520,28 @@ fn mame_setup(library: &Library) -> Option<load::MameSetup> {
                 .filter(|folder| folder.is_absolute())
                 .map(|folder| folder.join("mame"))
                 .find(|file| file.is_file())
-        })?;
+        })
+}
+
+/// The folders that hold the library's arcade sets, and the MAME to ask.
+/// No game folder is looked at here.
+pub(super) fn arcade_folders(library: &Library) -> super::mame_collection_health::PlayableSetup {
+    let collections: std::collections::BTreeSet<PathBuf> = library
+        .games
+        .iter()
+        .filter(|game| game.platform.eq_ignore_ascii_case("arcade"))
+        .filter_map(|game| Some(game.archive.absolute_path.parent()?.to_path_buf()))
+        .collect();
+    super::mame_collection_health::PlayableSetup {
+        executable: mame_program(),
+        collections: collections.into_iter().collect(),
+    }
+}
+
+/// What decides where MAME would look for a set. No game folder is looked at
+/// here.
+fn mame_setup(library: &Library) -> Option<load::MameSetup> {
+    let executable = mame_program()?;
     let files = library
         .games
         .iter()
