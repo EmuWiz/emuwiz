@@ -90,6 +90,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         backend: Backend::start(context.clone()),
         library: Arc::new(Library::default()),
         moved_game: None,
+        library_reload_wanted: false,
         active_game: None,
         review: Default::default(),
         game_dat_check: Default::default(),

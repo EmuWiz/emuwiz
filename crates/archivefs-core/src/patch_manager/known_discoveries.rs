@@ -212,6 +212,14 @@ pub struct KnownLaunch {
     pub core_options: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub rom_sha1: String,
+    /// The cheat stops the game booting if on from the start: Explore loads
+    /// it switched off and the player switches it on with a key.
+    #[serde(default)]
+    pub cheat_after_boot: bool,
+    /// SHA-256 of a saved starting point inside the discovery, kept as
+    /// `evidence/<id>/session.state` beside the list. Empty when there is none.
+    #[serde(default)]
+    pub state_sha256: String,
     /// The complete SHA-256 of the exact core file it was verified with.
     #[serde(default)]
     pub core_sha256: String,
@@ -610,6 +618,8 @@ pub struct RefreshReport {
     pub previous_kept: bool,
     pub after: (usize, [usize; 4]),
     pub skipped: usize,
+    /// Screenshots brought over from beside the new list.
+    pub pictures: usize,
 }
 
 /// The name of the kept copy of the list a refresh replaced.
@@ -706,12 +716,105 @@ pub fn refresh_known_discoveries(
         let _ = std::fs::remove_file(&staged);
         return Err(io(error));
     }
+    let pictures = copy_evidence(source, folder, &new);
     Ok(RefreshReport {
+        pictures,
         before,
         previous_kept: old_bytes.is_some(),
         after: (new.len(), new.kind_counts()),
         skipped: new.skipped,
     })
+}
+
+/// The largest screenshot brought over by a refresh.
+const MAX_EVIDENCE_COPY: u64 = 8 * 1024 * 1024;
+/// The file name of a saved starting point, from its SHA-256. Named after its
+/// contents so a refresh never replaces one that Undo's list still names.
+pub fn session_state_name(sha256: &str) -> Option<String> {
+    let hash = sha256.trim().to_ascii_lowercase();
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("session-{}.state", &hash[..16]))
+}
+/// The largest saved starting point copied or loaded.
+pub const MAX_SESSION_STATE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Copies the screenshots and saved starting points the new list names, from `evidence/<id>/<name>`
+/// beside `source` to the same place beside the installed list. Best effort:
+/// a picture that is missing or not a plain file inside that folder is left
+/// out, links are never followed or written through, and nothing is deleted.
+fn copy_evidence(source: &Path, folder: &Path, list: &KnownDiscoveries) -> usize {
+    let Some(from) = source
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p.join("evidence")).ok())
+    else {
+        return 0;
+    };
+    // Makes `path` a real folder and holds it open. Writes go through the
+    // handle, so swapping the folder for a link afterwards cannot redirect them.
+    let real_folder = |path: &Path| {
+        let _ = std::fs::create_dir(path);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        );
+        options.open(path).ok()
+    };
+    let held = |dir: &std::fs::File| {
+        use std::os::fd::AsRawFd as _;
+        std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    };
+    let to = folder.join("evidence");
+    let mut copied = 0;
+    for entry in &list.entries {
+        let id = entry.id.as_str();
+        let safe_id = !id.is_empty()
+            && id.len() <= 64
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !safe_id {
+            continue;
+        }
+        let state = entry
+            .launch
+            .as_ref()
+            .and_then(|l| session_state_name(&l.state_sha256))
+            .map(|name| (name, MAX_SESSION_STATE_BYTES, false));
+        let pictures = entry
+            .evidence_files()
+            .into_iter()
+            .map(|name| (name.to_string(), MAX_EVIDENCE_COPY, true));
+        for (name, cap, picture) in pictures.chain(state) {
+            let name = name.as_str();
+            let path = from.join(id).join(name);
+            let plain = std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() <= cap);
+            if !plain || !std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&from)) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(parent) = real_folder(&to) else {
+                continue;
+            };
+            let Some(opened) = real_folder(&held(&parent).join(id)) else {
+                continue;
+            };
+            let dest = held(&opened);
+            let Ok(staged) = stage_private(&dest, "picture", &bytes) else {
+                continue;
+            };
+            if std::fs::rename(&staged, dest.join(name)).is_ok() {
+                copied += usize::from(picture);
+            } else {
+                let _ = std::fs::remove_file(&staged);
+            }
+        }
+    }
+    copied
 }
 
 /// Put the list kept by the last refresh back. The list being replaced is
@@ -1167,6 +1270,8 @@ mod tests {
                 core_options: [("parallel-n64-rspplugin".to_string(), "cxd4".to_string())].into(),
                 rom_sha1: "3837f44cda784b466c9a2d99df70d77c322b97a0".into(),
                 core_sha256: String::new(),
+                cheat_after_boot: false,
+                state_sha256: String::new(),
                 input_bindings: vec![],
                 verified_with: "RetroArch 1.22.2".into(),
                 steps: vec!["Hold L+R".into()],
@@ -1371,6 +1476,37 @@ mod tests {
         )]);
         assert_eq!(list.entries[0].verification, "lead");
         assert_eq!(list.entries[0].activation_kind, "");
+    }
+
+    #[test]
+    fn refresh_brings_the_named_screenshots_and_nothing_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("known-discoveries/index.json");
+        let src = dir.path().join("rosetta/list.json");
+        let shots = dir.path().join("rosetta/evidence/a");
+        std::fs::create_dir_all(&shots).unwrap();
+        std::fs::write(shots.join("shot.png"), b"a picture").unwrap();
+        std::fs::write(dir.path().join("private"), b"not a picture").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("private"), shots.join("link.png")).unwrap();
+        let entry = entry_json("a", "G", "S", "known_untested", "").replacen(
+            '{',
+            r#"{"evidence":["shot.png","link.png","../../private.png"],"#,
+            1,
+        );
+        std::fs::write(&src, format!(r#"{{"version":2,"entries":[{entry}]}}"#)).unwrap();
+        let report = refresh_known_discoveries(&src, &dest).unwrap();
+        assert_eq!(report.pictures, 1);
+        let copied = dest.parent().unwrap().join("evidence/a");
+        assert_eq!(
+            std::fs::read(copied.join("shot.png")).unwrap(),
+            b"a picture"
+        );
+        assert!(!copied.join("link.png").exists());
+        assert_eq!(
+            session_state_name(&"AB".repeat(32)).unwrap(),
+            "session-abababababababab.state"
+        );
+        assert_eq!(session_state_name("../x"), None);
     }
 
     #[test]

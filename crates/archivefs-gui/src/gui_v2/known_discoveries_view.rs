@@ -484,8 +484,9 @@ impl KnownView {
                     row(ui, entry, Some(*fit), *truncated, &mut env);
                 }
                 if let Some(entry) = want {
+                    let rom = game.archive.absolute_path.clone();
                     self.explore
-                        .start(ui.ctx(), &entry, game.archive.absolute_path.clone());
+                        .start(ui.ctx(), &entry, rom, self.list_folder.clone());
                 }
             }
         }
@@ -718,6 +719,13 @@ fn explore_section(
             return;
         }
         Some(KnownFit::Exact) => {}
+        // A disc is rarely hashed in the library; Explore hashes it itself
+        // before anything starts.
+        Some(KnownFit::Unchecked)
+            if entry
+                .launch
+                .as_ref()
+                .is_some_and(|l| l.core == "pcsx_rearmed_libretro") => {}
         Some(_) => {
             ui.label(
                 egui::RichText::new(
