@@ -2,10 +2,11 @@
 //! brought back, what it fits, and what was and was not tested. Shown wherever
 //! the entry is shown. Nothing here starts or switches on anything.
 use archivefs_core::patch_manager::{
-    KnownDiscovery, KnownFit, KnownRestoration, RestorationOrigin, TrySaves,
+    KnownDiscovery, KnownFit, KnownRestoration, RestorationOrigin, RestorationRoom, TrySaves,
 };
 use eframe::egui;
 
+use super::gallery::picture;
 use super::{RowEnv, explore_section, long_text, wrap_chip};
 use crate::ui::neon;
 use crate::ui::page_kit::{self as kit, Chip};
@@ -160,6 +161,76 @@ pub(super) fn page(
         story_side(ui, entry, it, fit, env);
         facts_side(ui, entry, it, fit, env);
     }
+    rooms(ui, entry, it, env);
+}
+
+/// The rooms whose title or way in contains the words typed.
+fn matching<'a>(all: &'a [RestorationRoom], words: &str) -> Vec<&'a RestorationRoom> {
+    let words = words.trim().to_lowercase();
+    all.iter()
+        .filter(|room| {
+            words.is_empty()
+                || room.title.to_lowercase().contains(&words)
+                || room.how.to_lowercase().contains(&words)
+        })
+        .collect()
+}
+
+/// The catalogue of places in one restoration, each with its own picture.
+/// Looking only: starting one belongs to the shared Explore.
+fn rooms(ui: &mut egui::Ui, entry: &KnownDiscovery, it: &KnownRestoration, env: &mut RowEnv<'_>) {
+    const PAGE: usize = 12;
+    if it.rooms.is_empty() {
+        return;
+    }
+    ui.add_space(kit::GAP);
+    ui.separator();
+    ui.label(
+        egui::RichText::new(format!("Rooms ({})", it.rooms.len()))
+            .size(kit::H2)
+            .strong()
+            .color(blue::PRIMARY_TEXT),
+    );
+    // What was typed and how many are shown, for as long as EmuWiz is open.
+    let key = egui::Id::new(("restoration_rooms", &entry.id));
+    let (mut words, mut shown) = ui
+        .data(|data| data.get_temp::<(String, usize)>(key))
+        .unwrap_or_default();
+    if it.rooms.len() > PAGE {
+        let box_ = egui::TextEdit::singleline(&mut words)
+            .hint_text("Find a room by name")
+            .desired_width(280.0);
+        if ui.add(box_).changed() {
+            shown = 0;
+        }
+    }
+    let found = matching(&it.rooms, &words);
+    if found.is_empty() {
+        ui.label(egui::RichText::new("No room with that name.").size(kit::BODY));
+    }
+    let count = shown.max(PAGE).min(found.len());
+    kit::card_grid(ui, ("rooms", &entry.id), 220.0, count, |ui, index| {
+        let room = found[index];
+        picture(ui, env.thumbs, env.folder, &entry.id, room.picture(), 130.0);
+        ui.label(
+            egui::RichText::new(&room.title)
+                .size(kit::BODY)
+                .strong()
+                .color(blue::PRIMARY_TEXT),
+        );
+        for line in [&room.how, &room.note] {
+            if !line.trim().is_empty() {
+                ui.label(egui::RichText::new(line).size(kit::SMALL));
+            }
+        }
+    });
+    if count < found.len() {
+        let more = format!("Show more rooms ({} left)", found.len() - count);
+        if kit::secondary_button(ui, &more).clicked() {
+            shown = count + PAGE;
+        }
+    }
+    ui.data_mut(|data| data.insert_temp(key, (words, shown)));
 }
 
 fn story_side(
@@ -169,7 +240,8 @@ fn story_side(
     fit: Option<KnownFit>,
     env: &mut RowEnv<'_>,
 ) {
-    super::gallery::picture(ui, env.thumbs, env.folder, entry, 240.0);
+    let first = entry.evidence_files().first().copied();
+    picture(ui, env.thumbs, env.folder, &entry.id, first, 240.0);
     let words = [&entry.unlocks, &entry.story, &entry.text]
         .into_iter()
         .find(|text| !text.trim().is_empty());
@@ -280,6 +352,38 @@ mod tests {
         let texts = drawn(&list, &game("Zed (USA)", "SNES"));
         assert!(says(&texts, "can't start it yet"), "{texts:?}");
         assert!(!texts.iter().any(|text| text == "Try it"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_long_room_catalogue_is_shown_in_parts_and_never_shows_a_code() {
+        let rooms: Vec<serde_json::Value> = (0..81)
+            .map(|i| serde_json::json!({"id": format!("r{i}"), "title": format!("Room {i:02}"), "code": "4053D32B"}))
+            .collect();
+        let list = vault(serde_json::json!({"origin": "original", "rooms": rooms}));
+        let entry = list.search("", 1)[0].clone();
+        let it = entry.restoration.clone().unwrap();
+        assert_eq!(super::matching(&it.rooms, " ROOM 8").len(), 1);
+        assert_eq!(super::matching(&it.rooms, "").len(), 81);
+        let mut texts = Vec::new();
+        let context = eframe::egui::Context::default();
+        for _ in 0..3 {
+            let output = context.run(eframe::egui::RawInput::default(), |context| {
+                eframe::egui::CentralPanel::default().show(context, |ui| {
+                    ui.set_width(1000.0);
+                    let mut env = super::RowEnv {
+                        thumbs: &mut Default::default(),
+                        folder: None,
+                        explore: &mut Default::default(),
+                        want: &mut None,
+                    };
+                    super::rooms(ui, &entry, &it, &mut env);
+                });
+            });
+            texts = crate::gui_v2::tests::text(&output);
+        }
+        assert!(says(&texts, "Rooms (81)"), "{texts:?}");
+        assert!(says(&texts, "69 left"), "{texts:?}");
+        assert!(!says(&texts, "4053D32B"), "{texts:?}");
     }
 
     #[test]

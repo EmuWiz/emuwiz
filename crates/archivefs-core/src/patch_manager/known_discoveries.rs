@@ -22,7 +22,9 @@ mod matching;
 mod restoration;
 
 pub use matching::{DiscoveryMatch, KnownGame, MatchGap, discovery_serial};
-pub use restoration::{KnownRestoration, RestorationOrigin, RestorationVersion, TrySaves};
+pub use restoration::{
+    KnownRestoration, RestorationOrigin, RestorationRoom, RestorationVersion, TrySaves,
+};
 
 /// The most bytes read from a discoveries file.
 pub const KNOWN_DISCOVERIES_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -231,6 +233,17 @@ pub struct KnownDiscovery {
     /// `play` or `straight_in`: how Explore gets there.
     #[serde(default, deserialize_with = "lenient_text")]
     pub explore: String,
+}
+
+/// A bare picture file name that is safe to join to the evidence folder.
+fn safe_picture(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && name.len() <= 120
+        && !name.contains(['/', '\\'])
+        && !name.starts_with('.')
+        && !name.chars().any(char::is_control)
+        && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e))
 }
 
 /// Structured, data-only launch instructions. Never a script: every field is
@@ -444,15 +457,7 @@ impl KnownDiscovery {
         self.evidence
             .iter()
             .map(String::as_str)
-            .filter(|name| {
-                let lower = name.to_ascii_lowercase();
-                !name.is_empty()
-                    && name.len() <= 120
-                    && !name.contains(['/', '\\'])
-                    && !name.starts_with('.')
-                    && !name.chars().any(char::is_control)
-                    && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e))
-            })
+            .filter(|name| safe_picture(name))
             .take(24)
             .collect()
     }

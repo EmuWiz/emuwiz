@@ -154,21 +154,23 @@ fn blurb(entry: &KnownDiscovery) -> String {
     short.replace('\n', " ")
 }
 
-/// The entry's first screenshot, whole, on black.
+/// One of the entry's screenshots, whole, on black. Read only once it is in
+/// view, so a long list does not read every picture at the start.
 pub(super) fn picture(
     ui: &mut egui::Ui,
     thumbs: &mut Thumbs,
     folder: Option<&std::path::Path>,
-    entry: &KnownDiscovery,
+    id: &str,
+    name: Option<&str>,
     height: f32,
 ) {
     let size = egui::vec2(ui.available_width(), height);
     let (frame, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(frame, 8, egui::Color32::BLACK);
-    let picture = entry
-        .evidence_files()
-        .first()
-        .and_then(|name| thumbs.texture(ui.ctx(), folder, &entry.id, name));
+    if !ui.is_rect_visible(frame) {
+        return;
+    }
+    let picture = name.and_then(|name| thumbs.texture(ui.ctx(), folder, id, name));
     match picture {
         Some(texture) => {
             let size = texture.size_vec2();
@@ -420,7 +422,15 @@ impl KnownView {
         play: &mut Option<KnownDiscovery>,
     ) {
         let folder = self.list_folder.as_deref();
-        picture(ui, &mut self.thumbs, folder, entry, PICTURE_HEIGHT);
+        let first = entry.evidence_files().first().copied();
+        picture(
+            ui,
+            &mut self.thumbs,
+            folder,
+            &entry.id,
+            first,
+            PICTURE_HEIGHT,
+        );
         if let Some(it) = &entry.restoration {
             super::restoration::origin_chip(ui, it);
         }

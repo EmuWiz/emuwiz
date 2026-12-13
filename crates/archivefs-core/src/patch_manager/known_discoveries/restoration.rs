@@ -6,7 +6,7 @@
 //! or not understood is reported as not stated, never as the generous answer.
 use serde::{Deserialize, Deserializer};
 
-use super::{KnownDiscovery, lenient_text, text_list};
+use super::{KnownDiscovery, lenient_text, safe_picture, text_list};
 
 /// Who made the restored CONTENT. How it is switched on is told separately by
 /// [`KnownRestoration::change`], so the two are never mixed.
@@ -57,6 +57,57 @@ pub struct RestorationVersion {
     pub revision: String,
 }
 
+/// The most rooms read for one restoration.
+const MAX_ROOMS: usize = 512;
+
+/// One place in a restoration that has its own picture and its own start.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct RestorationRoom {
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub id: String,
+    #[serde(default, deserialize_with = "text")]
+    pub title: String,
+    /// How a player gets there, in words.
+    #[serde(default, deserialize_with = "text")]
+    pub how: String,
+    /// For the launcher only, never shown.
+    #[serde(default, deserialize_with = "text")]
+    pub code: String,
+    #[serde(default, deserialize_with = "text")]
+    picture: String,
+    #[serde(default, deserialize_with = "text")]
+    pub note: String,
+}
+
+impl RestorationRoom {
+    /// Its screenshot beside the list, when the name is a plain safe one.
+    pub fn picture(&self) -> Option<&str> {
+        safe_picture(&self.picture).then_some(self.picture.as_str())
+    }
+}
+
+/// A short text; anything else becomes empty.
+fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let lines = text_list(deserializer)?;
+    Ok(lines.into_iter().next().unwrap_or_default())
+}
+
+/// Rooms keep their order. One without an id or title, or with an id already
+/// used, is left out: a start must never mean two places.
+fn rooms<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RestorationRoom>, D::Error> {
+    let serde_json::Value::Array(items) = serde_json::Value::deserialize(d)? else {
+        return Ok(Vec::new());
+    };
+    let mut seen = std::collections::HashSet::new();
+    Ok(items
+        .into_iter()
+        .take(MAX_ROOMS)
+        .filter_map(|item| serde_json::from_value::<RestorationRoom>(item).ok())
+        .filter(|room| !room.id.is_empty() && !room.title.trim().is_empty())
+        .filter(|room| seen.insert(room.id.clone()))
+        .collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 struct Saves {
     #[serde(default, rename = "try", deserialize_with = "lenient_text")]
@@ -101,6 +152,8 @@ pub struct KnownRestoration {
     pub save_note: Vec<String>,
     #[serde(default, deserialize_with = "lenient_list")]
     pub versions: Vec<RestorationVersion>,
+    #[serde(default, deserialize_with = "rooms")]
+    pub rooms: Vec<RestorationRoom>,
     #[serde(default, deserialize_with = "lenient_object")]
     saves: Saves,
 }
@@ -250,6 +303,33 @@ mod tests {
         .unwrap();
         assert_eq!(list.len(), 2);
         assert!(list.search("", 5).iter().all(|e| e.restoration.is_none()));
+    }
+
+    #[test]
+    fn all_rooms_are_read_and_an_unclear_one_is_left_out() {
+        let mut rooms: Vec<serde_json::Value> = (0..81)
+            .map(|i| {
+                serde_json::json!({"id": format!("r{i}"), "title": format!("Room {i}"),
+                    "code": "4053D32B", "picture": format!("r{i}.png")})
+            })
+            .collect();
+        let count = |rooms: &[serde_json::Value]| {
+            read(&serde_json::json!({ "rooms": rooms }).to_string())
+                .rooms
+                .len()
+        };
+        assert_eq!(count(&rooms), 81);
+        rooms.push(serde_json::json!({"id": "r1", "title": "The same id again"}));
+        rooms.push(serde_json::json!({"id": "x"}));
+        rooms.push(serde_json::json!("text"));
+        assert_eq!(count(&rooms), 81);
+        let found = read(
+            r#"{"rooms":[{"id":"a","title":"A","picture":"../../secret.png"},{"id":"b","title":"B","picture":"b.png"}]}"#,
+        );
+        assert_eq!(found.rooms[0].picture(), None);
+        assert_eq!(found.rooms[1].picture(), Some("b.png"));
+        assert!(read("{}").rooms.is_empty());
+        assert!(read(r#"{"rooms":{"a":1}}"#).rooms.is_empty());
     }
 
     #[test]

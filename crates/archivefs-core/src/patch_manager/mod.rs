@@ -780,8 +780,8 @@ pub use known_discoveries::{
     KnownGame, KnownLaunch, KnownMystery, KnownProvenance, KnownRestoration,
     LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES,
     MatchGap as KnownGap, MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME,
-    RefreshReport as KnownRefreshReport, RestorationOrigin, RestorationVersion, Tier as KnownTier,
-    TrySaves, discovery_serial, load_known_discoveries, parse_known_discoveries,
+    RefreshReport as KnownRefreshReport, RestorationOrigin, RestorationRoom, RestorationVersion,
+    Tier as KnownTier, TrySaves, discovery_serial, load_known_discoveries, parse_known_discoveries,
     refresh_known_discoveries, session_state_name, undo_refresh,
 };
 pub use local_cheat_install::{
