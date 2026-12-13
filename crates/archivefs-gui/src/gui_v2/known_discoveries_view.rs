@@ -650,14 +650,12 @@ fn explore_section(
             return;
         }
         Some(KnownFit::Exact) => {}
-        // A disc is rarely hashed in the library; Explore hashes it itself
-        // before anything starts.
+        // A disc or a game folder is rarely hashed in the library; Explore
+        // checks it itself before anything starts.
         Some(KnownFit::Unchecked)
-            if entry
-                .launch
-                .as_ref()
-                .is_some_and(|l| ["pcsx_rearmed_libretro", "pcsx2"].contains(&l.core.as_str())) => {
-        }
+            if entry.launch.as_ref().is_some_and(|l| {
+                ["pcsx_rearmed_libretro", "pcsx2", "scummvm"].contains(&l.core.as_str())
+            }) => {}
         Some(_) => {
             ui.label(
                 egui::RichText::new(
@@ -700,8 +698,7 @@ fn explore_section(
         match &*env.explore {
             Explore::Preparing { .. } => {
                 ui.label(
-                    egui::RichText::new("Checking your game and core, then starting RetroArch…")
-                        .size(kit::BODY),
+                    egui::RichText::new("Checking your game, then starting it…").size(kit::BODY),
                 );
             }
             Explore::Running { instructions, .. } => {
