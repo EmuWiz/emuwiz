@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: emuwiz
 Upstream-Contact: David Armstrong <kiehntre@users.noreply.github.com>
-Source: https://github.com/kiehntre/emuwiz
+Source: https://github.com/EmuWiz/emuwiz
 
 Files: *
 Copyright: 2026 David Armstrong - porter

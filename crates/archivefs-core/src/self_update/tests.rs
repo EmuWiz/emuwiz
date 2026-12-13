@@ -67,21 +67,21 @@ fn http_unavailability_is_distinct_from_connection_failure_and_malformed_data() 
 fn release_links_require_the_exact_official_repository_and_tag() {
     let tag = "v1.2.3";
     assert!(validated_emuwiz_release_url(
-        "https://github.com/kiehntre/emuwiz/releases/tag/v1.2.3",
+        "https://github.com/EmuWiz/emuwiz/releases/tag/v1.2.3",
         tag
     ));
     for bad in [
-        "http://github.com/kiehntre/emuwiz/releases/tag/v1.2.3",
+        "http://github.com/EmuWiz/emuwiz/releases/tag/v1.2.3",
         "https://github.com.evil.test/kiehntre/emuwiz/releases/tag/v1.2.3",
         "https://evil.test/kiehntre/emuwiz/releases/tag/v1.2.3",
-        "https://user@github.com/kiehntre/emuwiz/releases/tag/v1.2.3",
+        "https://user@github.com/EmuWiz/emuwiz/releases/tag/v1.2.3",
         "https://github.com:444/kiehntre/emuwiz/releases/tag/v1.2.3",
         "https://github.com/other/emuwiz/releases/tag/v1.2.3",
-        "https://github.com/kiehntre/emuwiz/releases/tag/v2.0.0",
-        "https://github.com/kiehntre/emuwiz/releases/tag/v1.2.3?q=x",
-        "https://github.com/kiehntre/emuwiz/releases/tag/v1.2.3#x",
-        "https://github.com/kiehntre/emuwiz/releases/download/v1.2.3/emuwiz",
-        "https://github.com/kiehntre/emuwiz/releases/tag/%761.2.3",
+        "https://github.com/EmuWiz/emuwiz/releases/tag/v2.0.0",
+        "https://github.com/EmuWiz/emuwiz/releases/tag/v1.2.3?q=x",
+        "https://github.com/EmuWiz/emuwiz/releases/tag/v1.2.3#x",
+        "https://github.com/EmuWiz/emuwiz/releases/download/v1.2.3/emuwiz",
+        "https://github.com/EmuWiz/emuwiz/releases/tag/%761.2.3",
     ] {
         assert!(!validated_emuwiz_release_url(bad, tag), "{bad}");
         let body =
@@ -96,7 +96,7 @@ fn release_links_require_the_exact_official_repository_and_tag() {
 #[test]
 fn release_notes_are_plain_metadata_and_never_trigger_an_artifact_request() {
     let t = FixtureTransport::ok(
-        r#"{"tag_name":"v1.2.3","draft":false,"prerelease":false,"html_url":"https://github.com/kiehntre/emuwiz/releases/tag/v1.2.3","body":"<script>plain text only</script>","assets":[{"browser_download_url":"https://evil.test/artifact"}]}"#,
+        r#"{"tag_name":"v1.2.3","draft":false,"prerelease":false,"html_url":"https://github.com/EmuWiz/emuwiz/releases/tag/v1.2.3","body":"<script>plain text only</script>","assets":[{"browser_download_url":"https://evil.test/artifact"}]}"#,
     );
     let r = check_emuwiz_update(&t);
     assert_eq!(
@@ -291,7 +291,7 @@ impl EmulatorDownloadTransport for FailingTransport {
 
 fn release_json(tag: &str) -> String {
     format!(
-        r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"html_url":"https://github.com/kiehntre/emuwiz/releases/tag/{tag}"}}"#
+        r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"html_url":"https://github.com/EmuWiz/emuwiz/releases/tag/{tag}"}}"#
     )
 }
 

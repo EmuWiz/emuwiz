@@ -6,7 +6,7 @@
 #   RPM:    Version 0.10.0, Release 1%{?dist}
 
 %global app_id io.github.kiehntre.emuwiz
-%global forgeurl https://github.com/kiehntre/emuwiz
+%global forgeurl https://github.com/EmuWiz/emuwiz
 
 Name:           emuwiz
 Version:        0.10.0
