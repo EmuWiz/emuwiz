@@ -430,6 +430,8 @@ pub enum LaunchBlockerKind {
     MameSetIdentityAmbiguous,
     /// The selected MAME set is not storage-complete.
     MameSetIncomplete,
+    /// The installed MAME has no machine of this name.
+    MameSetUnknown,
     /// The selected set's dependency resolver reports a blocking state.
     MameDependencyBlocked,
     /// Set/dependency evidence was not trustworthy enough to launch.

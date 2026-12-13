@@ -704,6 +704,15 @@ impl PhysicalReader {
         }
     }
 
+    /// One file's SHA-1 and CRC32, remembered like a set member's.
+    pub(crate) fn content_of(&mut self, path: &Path) -> Option<(String, String)> {
+        let read = self.members(&[path.to_path_buf()]).pop()?;
+        Some((
+            read.sha1.to_ascii_lowercase(),
+            read.crc32.to_ascii_lowercase(),
+        ))
+    }
+
     fn members(&mut self, paths: &[PathBuf]) -> Vec<PhysicalMemberEvidence> {
         use super::arcade_member_hashes::FileFingerprint;
         paths

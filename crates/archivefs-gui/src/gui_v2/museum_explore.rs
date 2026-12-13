@@ -197,6 +197,68 @@ fn is_elf(path: &Path) -> bool {
 
 /// The Flatpak RetroArch (the build the discoveries were verified with),
 /// else RetroArch's own program.
+/// The player's own BIOS with the wanted SHA-1 and the installed PCSX2
+/// Flatpak, which must be exactly the build the recipe was verified on. Their
+/// settings are only read, to learn where the BIOS folder is.
+fn find_pcsx2(
+    launch: &archivefs_core::patch_manager::KnownLaunch,
+    home: Option<&Path>,
+) -> Result<(PathBuf, Runner), String> {
+    let home = home.ok_or("Your home folder is not known.")?;
+    let program = PathBuf::from("/usr/bin/flatpak");
+    let commit = std::process::Command::new(&program)
+        .args(["info", "--show-commit", "net.pcsx2.PCSX2"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .ok_or("Install the Flatpak net.pcsx2.PCSX2, then try again.")?;
+    if commit != launch.core_sha256 {
+        return Err(format!(
+            "Your PCSX2 is a different build from the one this starting point was made with \
+             ({}), so Explore will not use it. The steps still work in your own PCSX2.",
+            launch.core_version
+        ));
+    }
+    let data = home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let ini = std::fs::read_to_string(data.join("inis/PCSX2.ini")).unwrap_or_default();
+    let folder = ini
+        .lines()
+        .find_map(|l| l.strip_prefix("Bios = "))
+        .map_or_else(|| PathBuf::from("bios"), PathBuf::from);
+    // The configured folder may be a sandbox-only path (a document portal
+    // grant), so the usual places are searched too. Only the hash decides.
+    let folders = [
+        data.join(folder),
+        data.join("bios"),
+        home.join(".config/PCSX2/bios"),
+    ];
+    let want = launch
+        .core_options
+        .get("bios-sha1")
+        .cloned()
+        .unwrap_or_default();
+    let bios = folders
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == 4 * 1024 * 1024))
+        .find(|p| {
+            std::fs::read(p).is_ok_and(|bytes| {
+                let found: String = sha1::Sha1::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                found.eq_ignore_ascii_case(&want)
+            })
+        })
+        .ok_or("The BIOS this starting point was made with is not in your PCSX2 BIOS folders.")?;
+    let user_dir = home.join(".local/share/flatpak");
+    Ok((bios, Runner::Flatpak { program, user_dir }))
+}
+
 fn find_runner(home: Option<&Path>) -> Result<Runner, String> {
     let user_dir = home.map(|h| h.join(".local/share/flatpak"));
     let flatpak = Path::new("/usr/bin/flatpak");
@@ -273,12 +335,16 @@ pub(super) fn run(
         );
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let core = match find_core(&launch.core, &launch.core_sha256, home.as_deref()) {
-        Ok(core) => core,
-        Err(message) => return fail(message),
+    // For PlayStation 2 the "core" is the player's BIOS, and the exact
+    // emulator build is checked instead of a core file.
+    let found = if launch.core == "pcsx2" {
+        find_pcsx2(launch, home.as_deref())
+    } else {
+        find_core(&launch.core, &launch.core_sha256, home.as_deref())
+            .and_then(|core| Ok((core, find_runner(home.as_deref())?)))
     };
-    let runner = match find_runner(home.as_deref()) {
-        Ok(runner) => runner,
+    let (core, runner) = match found {
+        Ok(found) => found,
         Err(message) => return fail(message),
     };
     let parent = match archivefs_core::cheat_finder::finder::scratch_parent(None, || {
@@ -348,7 +414,7 @@ pub(super) fn run(
         Ok(child) => child,
         Err(error) => {
             remove_session(&parent, &prepared.scratch);
-            return fail(format!("RetroArch could not be started: {error}"));
+            return fail(format!("The emulator could not be started: {error}"));
         }
     };
     say(Update::Running {
@@ -367,7 +433,7 @@ pub(super) fn run(
     remove_session(&parent, &prepared.scratch);
     match tail {
         Some(tail) if !tail.is_empty() => say(Update::Failed(format!(
-            "RetroArch stopped with an error. Its last messages:\n{tail}"
+            "The emulator stopped with an error. Its last messages:\n{tail}"
         ))),
         _ => say(Update::Ended),
     }
@@ -523,6 +589,18 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(40);
+        // Tests run under a private HOME; a demonstration may name the one
+        // holding the files a player would have.
+        for (name, key) in [
+            ("EXPLORE_DEMO_HOME", "HOME"),
+            ("EXPLORE_DEMO_RUNTIME", "XDG_RUNTIME_DIR"),
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                // SAFETY: this ignored test is run alone, before any thread starts.
+                unsafe { std::env::set_var(key, value) };
+            }
+        }
+        let folder = Path::new(&list).parent().map(Path::to_path_buf);
         let list = archivefs_core::patch_manager::load_known_discoveries(Path::new(&list)).unwrap();
         let entry = list
             .search(&title, 50)
@@ -533,7 +611,7 @@ mod tests {
         let (sender, receiver) = channel();
         let rom = PathBuf::from(rom);
         let worker = std::thread::spawn(move || {
-            run(&entry, &rom, None, |u| {
+            run(&entry, &rom, folder.as_deref(), |u| {
                 let _ = sender.send(u);
             })
         });

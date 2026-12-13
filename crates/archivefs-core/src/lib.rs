@@ -56,6 +56,9 @@ pub mod arcade_mame_compatibility;
 pub mod arcade_mame_routing;
 /// Deterministic emulator recommendation from existing arcade evidence.
 pub mod arcade_recommendation;
+/// Gives MAME correctly named links to a set's own files, or says what is
+/// really missing.
+pub mod arcade_set_correction;
 /// Bounded Atari 8-bit standard cassette WAV evidence.
 pub mod atari_tape;
 mod atomic_text;

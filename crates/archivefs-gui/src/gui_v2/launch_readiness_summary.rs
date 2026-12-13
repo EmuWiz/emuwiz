@@ -620,7 +620,15 @@ fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameR
     {
         return None;
     }
-    let (status, headline, explanation, identity, action) = if has(K::MameSetIncomplete) {
+    let (status, headline, explanation, identity, action) = if has(K::MameSetUnknown) {
+        (
+            ReadinessPresentationState::Blocked,
+            "Your MAME does not know this game",
+            "The installed MAME has no game of this name. A newer MAME may have it, or yours has it under another name. Your files are unchanged.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::SetUpEmulator,
+        )
+    } else if has(K::MameSetIncomplete) {
         (
             ReadinessPresentationState::Blocked,
             "This arcade set is incomplete",
@@ -2271,6 +2279,13 @@ pub(crate) mod tests {
             catalogue.primary_action,
             Some(ReadinessAction::SetUpArcadeVerification)
         );
+        // A game this MAME lacks is not an incomplete set.
+        let unknown = project(
+            &arcade_plan(LaunchBlockerKind::MameSetUnknown),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(unknown.headline, "Your MAME does not know this game");
+        assert_eq!(unknown.primary_action, Some(ReadinessAction::SetUpEmulator));
         let unverified = project(
             &arcade_plan(LaunchBlockerKind::MameSetVerdictUnavailable),
             ReadinessFreshness::Current,
