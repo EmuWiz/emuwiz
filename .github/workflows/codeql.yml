@@ -198,3 +198,26 @@ jobs:
       - uses: github/codeql-action/analyze@v4
         with:
           category: /language:rust
+
+  # Merge queue only. Code scanning posts its own "CodeQL" check on pull requests
+  # but none on a merge group, and the ruleset requires that name, so a queued
+  # entry would wait for ever. This job reports, under that name and only there,
+  # that every analysis of the merge group commit ran and succeeded. It does not
+  # judge alerts: the pull request's own "CodeQL" check still has to pass before
+  # it can be queued. The name is an expression so that no other event ever
+  # produces a check called "CodeQL".
+  merge-group-codeql:
+    name: ${{ github.event_name == 'merge_group' && 'CodeQL' || 'CodeQL merge group report' }}
+    needs: [rust-relevance, analyze, analyze-c-cpp, analyze-javascript-typescript, analyze-python, analyze-rust]
+    if: always() && github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every analysis to have succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "analysis results: $RESULTS"
+          read -r -a results <<<"$RESULTS"
+          ((${#results[@]} == 6))
+          for result in "${results[@]}"; do [[ "$result" == success ]]; done

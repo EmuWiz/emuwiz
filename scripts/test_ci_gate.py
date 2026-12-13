@@ -199,5 +199,17 @@ class Workflow(unittest.TestCase):
                     self.assertTrue(1 <= int(found[0]) <= 120, found[0])
 
 
+class MergeGroupCodeQLTests(unittest.TestCase):
+    """The stand-in "CodeQL" result of a merge group waits for every analysis."""
+
+    def test_it_needs_every_job_and_only_runs_for_a_merge_group(self) -> None:
+        text = (ROOT / ".github/workflows/codeql.yml").read_text(encoding="utf-8")
+        jobs = re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", text.split("\njobs:\n", 1)[1])
+        block = text.split("\n  merge-group-codeql:\n", 1)[1]
+        needs = re.search(r"needs: \[([^\]]*)\]", block).group(1).split(", ")
+        self.assertEqual(sorted(needs), sorted(j for j in jobs if j != "merge-group-codeql"))
+        self.assertIn("if: always() && github.event_name == 'merge_group'", block)
+        self.assertIn(f"== {len(needs)}))", block)
+
 if __name__ == "__main__":
     unittest.main()
