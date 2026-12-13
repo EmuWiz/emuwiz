@@ -133,6 +133,20 @@ pub struct Overview {
     /// The MAME release this is about.
     pub mame: String,
     pub rows: Vec<OverviewRow>,
+    /// Missing files that alone keep working games from starting, the one
+    /// that holds back most games first.
+    #[serde(default)]
+    pub wanted: Vec<WantedFile>,
+}
+
+/// One missing file and the sets that lack nothing else. Games whose emulation
+/// MAME calls unfinished are left out: the file would not make them work.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WantedFile {
+    pub name: String,
+    pub size: u64,
+    pub crc32: String,
+    pub sets: Vec<String>,
 }
 
 impl Overview {
@@ -268,10 +282,8 @@ pub fn overview(
             }
         }
     }
-    Ok(Overview {
-        mame,
-        rows: judge(&machines, &held, request.collections),
-    })
+    let (rows, wanted) = judge(&machines, &held, request.collections);
+    Ok(Overview { mame, rows, wanted })
 }
 
 fn stopped(request: &OverviewRequest<'_>) -> Option<String> {
@@ -396,7 +408,7 @@ pub(super) fn judge(
     machines: &HashMap<String, Machine>,
     held: &HashMap<PathBuf, (String, Vec<Held>)>,
     collections: &[PathBuf],
-) -> Vec<OverviewRow> {
+) -> (Vec<OverviewRow>, Vec<WantedFile>) {
     let mut sets: HashMap<&str, Vec<&Held>> = HashMap::new();
     let mut content: HashSet<(u64, &str)> = HashSet::new();
     let mut games: BTreeMap<&str, (&Path, &str)> = BTreeMap::new();
@@ -422,7 +434,8 @@ pub(super) fn judge(
                 .or_insert(own);
         }
     }
-    games
+    let mut wanted: BTreeMap<(u64, &str), WantedFile> = BTreeMap::new();
+    let rows = games
         .into_iter()
         .filter_map(|(set, (path, stamp))| {
             let machine = machines.get(set);
@@ -430,7 +443,22 @@ pub(super) fn judge(
                 return None;
             }
             let (files, missing) = machine
-                .map(|machine| one(set, machine, machines, &sets, &content))
+                .map(|machine| {
+                    let (files, missing, only_gap) = one(set, machine, machines, &sets, &content);
+                    if let (Some(rom), false) = (only_gap, machine.preliminary) {
+                        wanted
+                            .entry((rom.size, rom.crc32.as_str()))
+                            .or_insert_with(|| WantedFile {
+                                name: rom.name.clone(),
+                                size: rom.size,
+                                crc32: rom.crc32.clone(),
+                                sets: Vec::new(),
+                            })
+                            .sets
+                            .push(set.to_string());
+                    }
+                    (files, missing)
+                })
                 .unwrap_or((SetFiles::OtherMame, Vec::new()));
             Some(OverviewRow {
                 path: path.to_path_buf(),
@@ -441,7 +469,10 @@ pub(super) fn judge(
                 ..OverviewRow::named(set, machine.map_or(set, |machine| &machine.title))
             })
         })
-        .collect()
+        .collect();
+    let mut wanted: Vec<_> = wanted.into_values().collect();
+    wanted.sort_by_key(|file| std::cmp::Reverse(file.sets.len()));
+    (rows, wanted)
 }
 
 /// The sets MAME looks in: the set, its parent, what they take ROMs from.
@@ -462,17 +493,20 @@ fn chain<'a>(set: &'a str, machines: &'a HashMap<String, Machine>) -> Vec<&'a st
     names
 }
 
-fn one(
+/// The state, the missing names that go with it, and the missing file when it
+/// is the only thing the set lacks.
+fn one<'a>(
     set: &str,
-    machine: &Machine,
-    machines: &HashMap<String, Machine>,
+    machine: &'a Machine,
+    machines: &'a HashMap<String, Machine>,
     sets: &HashMap<&str, Vec<&Held>>,
     content: &HashSet<(u64, &str)>,
-) -> (SetFiles, Vec<String>) {
+) -> (SetFiles, Vec<String>, Option<&'a Rom>) {
     let chain = chain(set, machines);
     let mut renamed = false;
     let mut elsewhere = false;
     let mut unread = false;
+    let mut gaps: BTreeMap<(u64, &str), &Rom> = BTreeMap::new();
     let mut missing: BTreeMap<u8, (SetFiles, Vec<String>)> = BTreeMap::new();
     let mut lacks = |rank: u8, files: SetFiles, name: &str| {
         missing
@@ -556,6 +590,7 @@ fn one(
                 (3, SetFiles::RomsMissing)
             };
             lacks(rank, files, &rom.name);
+            gaps.insert((rom.size, &rom.crc32), rom);
         }
     }
     for disk in &machine.disks {
@@ -572,8 +607,10 @@ fn one(
             lacks(2, SetFiles::DiskMissing, disk);
         }
     }
-    if let Some(first) = missing.into_values().next() {
-        return first;
+    let no_disk_missing = !missing.contains_key(&2);
+    if let Some((files, names)) = missing.into_values().next() {
+        let only = gaps.len() == 1 && !unread && no_disk_missing;
+        return (files, names, gaps.into_values().next().filter(|_| only));
     }
     let files = if unread {
         SetFiles::Unread
@@ -584,7 +621,7 @@ fn one(
     } else {
         SetFiles::Complete
     };
-    (files, Vec::new())
+    (files, Vec::new(), None)
 }
 
 #[cfg(test)]
@@ -659,6 +696,12 @@ mod tests {
                     r#"name="lent""#,
                     &(rom("l", b"lent-l-data-data-data", "") + &rom("x", b"older-a", "")),
                 ),
+                machine(r#"name="short2""#, &rom("gone.2", b"not-anywhere-at-all", "")),
+                machine(
+                    r#"name="short3""#,
+                    &(rom("gone.3", b"not-anywhere-at-all", "")
+                        + r#"<driver status="preliminary"/>"#),
+                ),
                 machine(r#"name="unread""#, &rom("u", b"unread-u-data-data", "")),
             ]
             .concat()
@@ -667,6 +710,8 @@ mod tests {
         zip(&games.join("older.zip"), &[("old.a", b"older-a")]);
         loose("holes", &[("readme", b"nothing of use in here at all")]);
         loose("short", &[("s", b"short-s")]);
+        loose("short2", &[("text", b"a readme")]);
+        loose("short3", &[("text", b"a readme")]);
         zip(&games.join("other.zip"), &[("o", b"version-2")]);
         loose("cart", &[("c", b"cart-c-data")]);
         loose("disc", &[("d", b"disc-d-data-")]);
@@ -715,6 +760,8 @@ mod tests {
             // Its only file is `good`'s, by name and size but never read.
             ("holes", (SetFiles::RomsMissing, vec!["a"])),
             ("short", (SetFiles::RomsMissing, vec!["gone"])),
+            ("short2", (SetFiles::RomsMissing, vec!["gone.2"])),
+            ("short3", (SetFiles::RomsMissing, vec!["gone.3"])),
             ("other", (SetFiles::WrongVersion, vec!["o"])),
             ("cart", (SetFiles::BiosOrDeviceMissing, vec!["bios.1"])),
             ("disc", (SetFiles::DiskMissing, vec!["big"])),
@@ -725,6 +772,11 @@ mod tests {
             ("renamed", (SetFiles::OtherMame, vec![])),
         ]);
         assert_eq!(said, expected);
+        // One file would complete two games; the unfinished one is not counted.
+        let wanted = &result.wanted[0];
+        assert_eq!((wanted.name.as_str(), wanted.size), ("gone", 19));
+        assert_eq!(wanted.sets, ["short", "short2"]);
+        assert!(result.wanted[1..].iter().all(|file| file.sets.len() == 1));
         let early = result.rows.iter().find(|row| row.set == "early").unwrap();
         assert!(early.preliminary && !early.ready(), "complete, not working");
         assert_eq!(result.rows.iter().filter(|row| row.ready()).count(), 2);

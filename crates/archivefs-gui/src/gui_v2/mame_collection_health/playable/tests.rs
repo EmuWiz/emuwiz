@@ -18,6 +18,7 @@ fn page(rows: Vec<OverviewRow>) -> Playable {
         list: Overview {
             mame: "0.264".into(),
             rows,
+            ..Overview::default()
         },
         played: HashSet::new(),
     });
@@ -63,15 +64,26 @@ fn files_and_game_are_said_apart_and_found_by_filter_and_title() {
     assert_eq!(explain(&gone, false), "Missing ROMs: a, b, c and 1 more");
     assert!(checked.ready() && !early.ready() && !refused.ready());
 
-    let rows = [early, checked, refused, gone];
-    let played = HashSet::from([rows[1].path.clone()]);
-    let count = |filter, query: &str| matching(&rows, &played, filter, query).len();
+    let list = Overview {
+        rows: vec![early, checked, refused, gone],
+        wanted: vec![WantedFile {
+            name: "u64".into(),
+            size: 4105,
+            crc32: "4f425218".into(),
+            sets: vec!["umk3".into()],
+        }],
+        ..Overview::default()
+    };
+    let played = HashSet::from([list.rows[1].path.clone()]);
+    let count = |filter, query: &str| matching(&list, &played, filter, query).len();
     assert_eq!(count(None, "kombat"), 3);
     assert_eq!(count(Some(Filter::Files(SetFiles::Repairable)), ""), 2);
     assert_eq!(count(Some(Filter::Unfinished), ""), 1);
     assert_eq!(count(Some(Filter::CheckedPlayable), ""), 1);
     assert_eq!(count(Some(Filter::CheckedNot), ""), 1);
     assert_eq!(count(Some(Filter::Played), ""), 1);
+    assert_eq!(matching(&list, &played, Some(Filter::Wanted(0)), ""), [2]);
+    assert_eq!(wanted_line(&list.wanted[0]), "u64: 1 game");
     assert_eq!(
         chip("Should be repairable", (1642, 659)),
         "Should be repairable 1642 (659 not fully working)"

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::arcade_set_correction::ArcadeSetCondition as Condition;
 use archivefs_core::arcade_set_correction::overview::{
-    Overview, OverviewRequest, OverviewRow, SetFiles, overview,
+    Overview, OverviewRequest, OverviewRow, SetFiles, WantedFile, overview,
 };
 use archivefs_core::save_continuity::play_history::{PlayHistory, PlayOutcome};
 use eframe::egui;
@@ -40,7 +40,12 @@ enum Filter {
     /// MAME was asked and cannot.
     CheckedNot,
     Played,
+    /// The sets that lack only this one of the most wanted files.
+    Wanted(usize),
 }
+
+/// How many of the most wanted files are named.
+const WANTED_SHOWN: usize = 20;
 
 struct Shown {
     list: Overview,
@@ -280,6 +285,10 @@ impl Playable {
         self.played = shown.played;
         self.result = Some(Arc::new(shown.list));
         self.offset = 0;
+        // The most wanted files are others now.
+        if matches!(self.filter, Some(Filter::Wanted(_))) {
+            self.filter = None;
+        }
     }
 
     fn poll(&mut self) {
@@ -451,6 +460,28 @@ impl Playable {
         }
     }
 
+    fn most_wanted(&mut self, ui: &mut egui::Ui, wanted: &[WantedFile]) {
+        if wanted.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new("Missing files that hold back the most games")
+            .id_salt("arcade-most-wanted")
+            .show(ui, |ui| {
+                ui.label("Each of these is the only file its games still lack. They are in none of your arcade folders.");
+                for (at, file) in wanted.iter().take(WANTED_SHOWN).enumerate() {
+                    let chosen = self.filter == Some(Filter::Wanted(at));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.selectable_label(chosen, wanted_line(file)).clicked() {
+                            self.filter = (!chosen).then_some(Filter::Wanted(at));
+                            self.offset = 0;
+                            self.view = None;
+                        }
+                        ui.weak(format!("{} bytes, CRC32 {}", file.size, file.crc32));
+                    });
+                }
+            });
+    }
+
     fn check_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -519,6 +550,7 @@ impl Playable {
         ));
         ui.label("A complete set is not always a working game: the first line is about your files, the second about the game. File states come from names, sizes and checksums until MAME has checked the set.");
         self.filters(ui, result.rows.len());
+        self.most_wanted(ui, &result.wanted);
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Find an arcade game")
@@ -531,7 +563,7 @@ impl Playable {
         let matching = self
             .view
             .take()
-            .unwrap_or_else(|| matching(&result.rows, &self.played, self.filter, &self.query));
+            .unwrap_or_else(|| matching(result, &self.played, self.filter, &self.query));
         self.check_controls(ui, result, &matching, setup);
         self.offset = self
             .offset
@@ -571,14 +603,29 @@ impl Playable {
     }
 }
 
+fn wanted_line(file: &WantedFile) -> String {
+    match file.sets.len() {
+        1 => format!("{}: 1 game", file.name),
+        games => format!("{}: {games} games", file.name),
+    }
+}
+
 fn matching(
-    rows: &[OverviewRow],
+    list: &Overview,
     played: &HashSet<PathBuf>,
     filter: Option<Filter>,
     query: &str,
 ) -> Vec<usize> {
     let query = query.trim().to_lowercase();
-    rows.iter()
+    let wanted: HashSet<&str> = match filter {
+        Some(Filter::Wanted(at)) => list.wanted.get(at),
+        _ => None,
+    }
+    .into_iter()
+    .flat_map(|file| file.sets.iter().map(String::as_str))
+    .collect();
+    list.rows
+        .iter()
         .enumerate()
         .filter(|(_, row)| match filter {
             None => true,
@@ -587,6 +634,7 @@ fn matching(
             Some(Filter::CheckedPlayable) => row.verified_playable(),
             Some(Filter::CheckedNot) => row.verified.is_some() && !row.verified_playable(),
             Some(Filter::Played) => played.contains(&row.path),
+            Some(Filter::Wanted(_)) => wanted.contains(row.set.as_str()),
         })
         .filter(|(_, row)| {
             query.is_empty()
