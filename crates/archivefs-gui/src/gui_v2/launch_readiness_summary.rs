@@ -1291,6 +1291,8 @@ fn human_emulator_name(adapter_id: &str) -> String {
         "mame" => "MAME",
         "amiberry" => "Amiberry",
         "fsuae" => "FS-UAE",
+        "freej2me" => "FreeJ2ME-Plus",
+        "pumpkinos" => "PumpkinOS",
         other => other,
     }
     .into()

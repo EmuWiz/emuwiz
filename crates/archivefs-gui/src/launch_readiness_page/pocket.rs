@@ -7,7 +7,7 @@ use archivefs_core::launch::process_spawn::WatchedProcess;
 const PHONE_LIMITATIONS: &[&str] = &[
     "The game runs sealed off: no internet and no access to your files. That also means no sound and no gamepad for now.",
     "Keys: arrows move, Enter is the middle button, Q and W are the two menu buttons, the number pad is the phone's keypad.",
-    "Progress and settings stay between games, in a folder of this game's own. Many games save when you leave their menu, so go back to the main menu before closing the window. Not every phone game works in FreeJ2ME-Plus.",
+    "Progress and settings stay between games, in a folder of this game's own. Many games save when you leave their menu, so go back to the main menu first; after a game's own Exit, close the window. Not every phone game works in FreeJ2ME-Plus.",
 ];
 const PALM_LIMITATIONS: &[&str] = &[
     "The game runs sealed off: no internet and no access to your files. That also means no sound for now.",

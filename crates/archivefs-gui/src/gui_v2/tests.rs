@@ -12354,7 +12354,7 @@ mod duckstation_profile_resolution {
             view: Box::new(nothing_found()),
         };
         // Tall viewport: the panel sits below the candidate grid.
-        let strings = text(&frame(&context, &mut app, [1280.0, 6000.0]));
+        let strings = text(&frame(&context, &mut app, [1280.0, 8000.0]));
         // Existing Setup page is unchanged...
         assert!(strings.iter().any(|text| text == "Emulators"));
         assert!(
