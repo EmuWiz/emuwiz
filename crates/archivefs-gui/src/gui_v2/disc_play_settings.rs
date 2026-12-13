@@ -143,11 +143,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         let changed = *settings != before;
         let moved = settings.keep_folder != before.keep_folder;
         let limit = settings.limit_bytes();
-        if changed && !cfg!(test) {
-            if let Err(error) = settings.save() {
-                *settings = before;
-                state.message = Some(format!("The setting could not be saved: {error}"));
-            }
+        if changed
+            && !cfg!(test)
+            && let Err(error) = settings.save()
+        {
+            *settings = before;
+            state.message = Some(format!("The setting could not be saved: {error}"));
         }
         if moved {
             state.copies = None;
