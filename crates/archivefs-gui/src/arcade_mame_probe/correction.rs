@@ -5,7 +5,7 @@
 use super::{ArcadeReadiness, Job, PROBE_TIMEOUT, manager, wake_ui};
 use archivefs_core::arcade_mame_routing::ArcadeProbe;
 use archivefs_core::arcade_set_correction::{
-    ArcadeSetCondition, Corrected, CorrectionRequest, correct_arcade_set, rom_index,
+    ArcadeSetCondition, Corrected, CorrectionRequest, MameSlot, correct_arcade_set, rom_index,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -46,7 +46,12 @@ fn folder(places: &Places) -> Option<PathBuf> {
     Some(folder)
 }
 
-pub(super) fn correct(job: &Job, first: ArcadeProbe, cancel: &AtomicBool) -> Corrected {
+pub(super) fn correct(
+    job: &Job,
+    first: ArcadeProbe,
+    cancel: &AtomicBool,
+    slot: &dyn MameSlot,
+) -> Corrected {
     let (_, set_path, extras) = &job.id;
     let folder = (first.verdict.readiness == ArcadeReadiness::Blocked)
         .then(|| folder(&job.places))
@@ -61,6 +66,7 @@ pub(super) fn correct(job: &Job, first: ArcadeProbe, cancel: &AtomicBool) -> Cor
             folder: folder.as_deref(),
             timeout: PROBE_TIMEOUT,
             cancel,
+            slot,
         },
         first,
     );

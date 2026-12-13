@@ -28,18 +28,48 @@ pub(super) struct Prepared {
 }
 
 /// Whether a ROM path is inside a folder made here. Those are searched before
-/// the collection, which may hold another file under the same name.
+/// the collection, which may hold another file under the same name. Told from
+/// where the path really leads, so neither a name nor a link can pass for one.
 pub(crate) fn is_prepared(path: &Path) -> bool {
-    path.parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with(PREFIX))
+    let Some(own) = own_folder().and_then(|folder| folder.canonicalize().ok()) else {
+        return false;
+    };
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    let Some(set) = real.parent() else {
+        return false;
+    };
+    set.parent() == Some(own.as_path())
+        && set
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(PREFIX))
+}
+
+#[cfg(not(test))]
+fn own_folder() -> Option<PathBuf> {
+    folder_name().ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_FOLDER: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn own_folder() -> Option<PathBuf> {
+    TEST_FOLDER.with(|folder| folder.borrow().clone())
+}
+
+fn folder_name() -> Result<PathBuf, String> {
+    Ok(crate::disc_zip_stage::emuwiz_cache()?.join("arcade-play"))
 }
 
 /// Where prepared folders go: in the cache, beside the unpacked discs.
 pub fn play_folder() -> Result<PathBuf, String> {
-    let discs = crate::disc_zip_stage::disc_play_folder()?;
-    let folder = discs.with_file_name("arcade-play");
+    let folder = folder_name()?;
     std::fs::create_dir_all(&folder)
         .and_then(|()| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)))
         .map_err(|error| format!("the cache folder could not be made: {error}"))?;
@@ -71,6 +101,7 @@ fn plan(
     set: &str,
     wanted: &[Wanted],
     places: &std::collections::BTreeMap<usize, Place>,
+    good: &[(String, PathBuf)],
 ) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
     let mut links = Vec::new();
     let mut zips: Vec<&PathBuf> = Vec::new();
@@ -93,6 +124,16 @@ fn plan(
             Place::Zip(_) => {}
         }
     }
+    // MAME falls back on a ZIP member of the right name and the wrong content,
+    // so another set's ZIP must not come before the set's own good files.
+    for (name, source) in good.iter().filter(|_| !zips.is_empty()) {
+        let link = Path::new("files").join(set).join(name);
+        if taken.insert(link.clone()) {
+            links.push((link, std::fs::canonicalize(source)?));
+        }
+    }
+    // "files" is searched first: it has to be the first of the ROM paths.
+    links.sort_by_key(|(link, _)| !link.starts_with("files"));
     for (number, zip) in zips.into_iter().enumerate() {
         links.push((
             Path::new(&format!("zip-{number}")).join(format!("{set}.zip")),
@@ -108,11 +149,12 @@ pub(super) fn prepare(
     request: &CorrectionRequest<'_>,
     wanted: &[Wanted],
     places: &std::collections::BTreeMap<usize, Place>,
+    good: &[(String, PathBuf)],
 ) -> std::io::Result<Prepared> {
     let folder = folder.canonicalize()?;
     sweep(&folder);
     keep_newest(&folder, KEPT - 1);
-    let links = plan(request.set, wanted, places)?;
+    let links = plan(request.set, wanted, places, good)?;
     let home = folder.join(name_for(request));
     if !matches(&home, &links) {
         let fresh = tempfile::Builder::new()

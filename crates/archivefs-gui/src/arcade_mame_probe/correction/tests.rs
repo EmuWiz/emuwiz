@@ -137,3 +137,52 @@ fn a_game_missing_files_is_checked_again_once_the_collection_was_listed() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn only_an_answer_mame_gave_is_ever_saved() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (set, _play, _places) = set_up(&root);
+    std::fs::write(set.join("old.bin"), b"aaaa").unwrap();
+    let file = root.join("saved.json");
+    let exe = mame(&root);
+    let kept = |exe: &Path| saved::find(&file, exe, &set, &[]).is_some();
+
+    // Saved by an earlier EmuWiz, without what is kept now: not an answer.
+    let earlier = serde_json::json!([{ "executable": exe, "set_path": set, "extras": [] }]);
+    std::fs::write(&file, earlier.to_string()).unwrap();
+    assert!(!kept(&exe));
+
+    // Stopped before it began, and while MAME was running.
+    let job = |exe: &Path| Job {
+        id: (exe.to_path_buf(), set.clone(), Vec::new()),
+        set: "gam".into(),
+        executable: exe.to_path_buf(),
+        diagnostics: Vec::new(),
+        saved: Some(file.clone()),
+        places: places(),
+    };
+    let cancel = AtomicBool::new(true);
+    assert!(super::super::run_job(&job(&exe), &cancel).is_none());
+    let slow = root.join("slow");
+    write_script(&slow, "#!/bin/sh\nexec sleep 20\n");
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(super::super::run_job(&job(&slow), &cancel).is_none());
+    });
+    assert!(!kept(&exe) && !kept(&slow));
+
+    // A MAME that cannot be asked.
+    let gone = root.join("no-such-mame");
+    settle(&gone, &set, &[]);
+    assert!(!kept(&gone));
+
+    // The one that did answer.
+    let probe = settle(&exe, &set, &[]);
+    assert_eq!(probe.condition, ArcadeSetCondition::Corrected);
+    assert!(kept(&exe));
+}
