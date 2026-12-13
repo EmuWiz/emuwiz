@@ -1140,8 +1140,6 @@ mod tests {
             .collect();
         assert!(args.contains(&"--nofilesystem=host:reset".to_string()));
         assert!(args.contains(&"--unshare=network".to_string()));
-        // Killing EmuWiz must not leave the emulator running.
-        assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(
             args.iter()
                 .any(|a| a == &format!("--filesystem={}", prepared.scratch.display()))
@@ -1320,6 +1318,8 @@ mod tests {
         let original = std::fs::canonicalize(&w.rom).unwrap();
         assert!(args.contains(&format!("--filesystem={}:ro", original.display())));
         assert!(args.contains(&"--nofilesystem=host:reset".to_string()));
+        // Killing EmuWiz must not leave the emulator running.
+        assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(args.contains(&"-statefile".to_string()));
         let ini =
             std::fs::read_to_string(prepared.scratch.join("pcsx2/PCSX2/inis/PCSX2.ini")).unwrap();
