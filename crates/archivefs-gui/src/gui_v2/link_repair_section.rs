@@ -637,16 +637,17 @@ fn confirm_all(
     progress: &mut dyn FnMut(u64, u64),
 ) -> (HashMap<PathBuf, Confirmation>, bool) {
     let found: Vec<&Proposed> = preview.proposed.iter().chain(&preview.by_name).collect();
+    let system = |link: &Path| {
+        let folder = preview
+            .library_folders
+            .iter()
+            .filter(|folder| link.starts_with(folder))
+            .max_by_key(|folder| folder.components().count())?;
+        system_of(link, folder)
+    };
     let mut systems: Vec<&'static str> = found
         .iter()
-        .filter_map(|proposed| {
-            let folder = preview
-                .library_folders
-                .iter()
-                .filter(|folder| proposed.link.starts_with(folder))
-                .max_by_key(|folder| folder.components().count())?;
-            system_of(&proposed.link, folder)
-        })
+        .filter_map(|proposed| system(&proposed.link))
         .collect();
     systems.sort_unstable();
     systems.dedup();
@@ -667,7 +668,12 @@ fn confirm_all(
         progress(done as u64, total);
         answers.insert(
             proposed.link.clone(),
-            confirm_content(&proposed.link, &proposed.new_target, &catalogues),
+            confirm_content(
+                &proposed.link,
+                &proposed.new_target,
+                system(&proposed.link),
+                &catalogues,
+            ),
         );
     }
     (answers, true)

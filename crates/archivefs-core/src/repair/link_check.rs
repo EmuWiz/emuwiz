@@ -14,13 +14,11 @@
 //! since are counted again.
 
 use std::collections::{BTreeMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::link_repair::{link_repair_records, links_of_repair};
 use crate::collection_intelligence::{
     LinkCause, LinkFinding, LinkGrade, ReconciliationReport, audit_broken_links,
 };
@@ -163,6 +161,23 @@ struct Saved {
     folders: Vec<FolderLinks>,
 }
 
+/// Keeps the moved links of an earlier look that say something else now: they
+/// were repaired, so the new look saw working links, and an Undo makes them
+/// moved links again. Only links an earlier look graded so are kept; one that
+/// was repaired from a file of the same name alone never counts as moved.
+fn keep_repaired(before: &Saved, now: &mut FolderLinks) {
+    let known: HashSet<PathBuf> = now.moved.iter().map(|moved| moved.link.clone()).collect();
+    now.moved.extend(
+        before
+            .folders
+            .iter()
+            .flat_map(|folder| &folder.moved)
+            .filter(|moved| moved.link.starts_with(&now.folder) && !known.contains(&moved.link))
+            .filter(|moved| std::fs::read_link(&moved.link).is_ok_and(|says| says != moved.says))
+            .cloned(),
+    );
+}
+
 /// The file beside the library database.
 pub fn store_path(database_path: &Path) -> PathBuf {
     database_path.with_file_name(FILE_NAME)
@@ -195,6 +210,10 @@ pub fn save_report(store: &Path, report: &ReconciliationReport) -> Result<(), St
         {
             folder.add(finding);
         }
+    }
+    let before = load(store);
+    for folder in &mut folders {
+        keep_repaired(&before, folder);
     }
     folders.retain(|folder| !folder.is_empty());
     let saved = Saved { folders };
@@ -239,6 +258,7 @@ pub(crate) fn save_scan(
         if cancel.load(Ordering::Relaxed) {
             return Ok(()); // a part answer would replace a whole one
         }
+        keep_repaired(&before, &mut folder);
         saved.folders.retain(|known| {
             // The scan saw this folder and everything below it.
             !known.folder.starts_with(root)
@@ -275,47 +295,21 @@ fn still_away(location: &Path, mounts: &LinkResolver) -> bool {
 }
 
 /// Reads what is known for the library folders in `configured`. Reads link
-/// text and records only; call it off the interface thread.
-pub fn findings(store: &Path, records: Option<&Path>, configured: &[PathBuf]) -> LinkFindings {
+/// text only; call it off the interface thread.
+pub fn findings(store: &Path, configured: &[PathBuf]) -> LinkFindings {
     let mut saved = load(store);
     saved.folders.retain(|known| {
         configured
             .iter()
             .any(|folder| known.folder.starts_with(folder))
     });
-    let mut moved: HashSet<PathBuf> = saved
+    let moved: HashSet<PathBuf> = saved
         .folders
         .iter()
         .flat_map(|folder| &folder.moved)
         .filter(|moved| std::fs::read_link(&moved.link).is_ok_and(|now| now == moved.says))
         .map(|moved| moved.link.clone())
         .collect();
-    // A repair made before a look and undone after it: the look saw working
-    // links, and they are broken again.
-    let undone = records.map(link_repair_records).unwrap_or_default();
-    for record in undone.iter().filter(|record| record.undone) {
-        let Some(undone_at) = std::fs::symlink_metadata(&record.path)
-            .ok()
-            .and_then(|metadata| u64::try_from(metadata.ctime()).ok())
-        else {
-            continue;
-        };
-        for link in links_of_repair(record) {
-            let seen_at = saved
-                .folders
-                .iter()
-                .filter(|folder| link.starts_with(&folder.folder))
-                .map(|folder| folder.checked_at_unix)
-                .max();
-            if seen_at.is_none_or(|seen_at| seen_at <= undone_at)
-                && configured.iter().any(|folder| link.starts_with(folder))
-                && std::fs::symlink_metadata(&link).is_ok_and(|found| found.is_symlink())
-                && matches!(std::fs::metadata(&link), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-            {
-                moved.insert(link);
-            }
-        }
-    }
     let mut by_folder: BTreeMap<PathBuf, u64> = BTreeMap::new();
     for link in &moved {
         if let Some(folder) = link.parent() {
@@ -429,7 +423,6 @@ mod tests {
         fn findings(&self) -> LinkFindings {
             findings(
                 &store_path(&self.database),
-                Some(&self.records),
                 std::slice::from_ref(&self.games),
             )
         }
@@ -507,7 +500,7 @@ mod tests {
 
         // A folder that is no longer a library folder is not spoken about.
         assert_eq!(
-            findings(&store, None, &[PathBuf::from("/somewhere/else")]),
+            findings(&store, &[PathBuf::from("/somewhere/else")]),
             LinkFindings::default()
         );
     }
@@ -540,6 +533,31 @@ mod tests {
             3,
             "broken again, so counted again"
         );
+
+        // A link repaired from a file that only shares its name was never a
+        // moved one, and an Undo does not make it one.
+        let gone = library.games.join("atari-st/Gone.st");
+        let other = library.games.with_file_name("same-name.st");
+        std::fs::write(&other, "another disk").unwrap();
+        let plan = plan_link_changes_in(
+            std::slice::from_ref(&library.games),
+            &[LinkChange {
+                expected_stored: None,
+                expected_target: None,
+                link: gone,
+                new_target: Some(other),
+            }],
+        );
+        repair_links(
+            &plan,
+            &library.records,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        library.scan();
+        undo();
+        assert_eq!(library.findings().moved, 3, "still only the moved ones");
     }
 
     #[test]

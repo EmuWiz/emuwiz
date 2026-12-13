@@ -26,14 +26,12 @@ const FOLDERS_NAMED: usize = 4;
 #[derive(Clone)]
 struct Places {
     store: PathBuf,
-    records: Option<PathBuf>,
     folders: Vec<PathBuf>,
 }
 
 fn live_places() -> Option<Places> {
     Some(Places {
         store: link_check::store_path(&archivefs_core::default_database_path().ok()?),
-        records: archivefs_core::repair::link_repair::default_link_repair_dir().ok(),
         folders: archivefs_core::load_source_folder_configs_default()
             .ok()?
             .into_iter()
@@ -101,7 +99,7 @@ impl State {
         let context = context.clone();
         crate::gui_v2::backend::spawn_worker(move || {
             let found = places().map_or_else(LinkFindings::default, |places| {
-                link_check::findings(&places.store, places.records.as_deref(), &places.folders)
+                link_check::findings(&places.store, &places.folders)
             });
             let _ = sender.send(found);
             context.request_repaint();

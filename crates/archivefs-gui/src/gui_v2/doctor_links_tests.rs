@@ -36,7 +36,6 @@ fn saved(dir: &Path, moved: usize) -> Places {
     .unwrap();
     Places {
         store,
-        records: None,
         folders: vec![games],
     }
 }
@@ -135,7 +134,6 @@ fn one_moved_game_is_said_in_the_singular_and_none_says_nothing() {
 
     let nothing = Places {
         store: dir.path().join("never-written.json"),
-        records: None,
         folders: vec![dir.path().join("games")],
     };
     let mut app = doctor(&context, nothing);

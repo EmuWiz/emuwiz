@@ -1151,21 +1151,6 @@ pub fn link_repair_records(journal_dir: &Path) -> Vec<LinkRepairRecord> {
     records
 }
 
-/// Every link `record`'s repair set aside, from its own journals.
-pub(super) fn links_of_repair(record: &LinkRepairRecord) -> Vec<PathBuf> {
-    let Some(journal_dir) = record.path.parent() else {
-        return Vec::new();
-    };
-    record
-        .receipt
-        .parts()
-        .into_iter()
-        .filter_map(|(hold, _)| read_journal(&journal_path(journal_dir, hold)?).ok())
-        .flat_map(|transaction| transaction.entries)
-        .map(|entry| entry.source_path)
-        .collect()
-}
-
 /// Where the library repair page keeps link-repair records and receipts.
 pub fn default_link_repair_dir() -> Result<PathBuf, String> {
     crate::app_dirs::data_dir()

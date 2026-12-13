@@ -62,9 +62,18 @@ fn stem(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-/// Reads the file `found` for `link` once and looks its SHA-1 up. Network
+/// Reads the file `found` for `link` once and looks its SHA-1 up in the
+/// catalogues of `system`, the one the link is filed under. Network
 /// and archive-mounted storage is never read here.
-pub fn confirm(link: &Path, found: &Path, catalogues: &[Catalogue]) -> Confirmation {
+pub fn confirm(
+    link: &Path,
+    found: &Path,
+    system: Option<&str>,
+    catalogues: &[Catalogue],
+) -> Confirmation {
+    let Some(system) = system else {
+        return Confirmation::NotRead("is not filed under a system EmuWiz knows".into());
+    };
     if crate::identity_source::hashing::is_remote(found) {
         return Confirmation::NotRead("is on network or archive-mounted storage".into());
     }
@@ -82,7 +91,10 @@ pub fn confirm(link: &Path, found: &Path, catalogues: &[Catalogue]) -> Confirmat
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut other = None;
-    for catalogue in catalogues {
+    for catalogue in catalogues
+        .iter()
+        .filter(|catalogue| catalogue.platform == system)
+    {
         for rom in catalogue.index.lookup_sha1(&sha1) {
             if same_title(&rom.game_name, &wanted) || same_title(stem(&rom.rom_name), &wanted) {
                 return Confirmation::SameName {
@@ -136,11 +148,22 @@ mod tests {
         std::fs::write(&found, b"the disk").unwrap();
         let catalogues = [catalogue(&dir, "Game (1990)", b"the disk")];
 
-        let same = confirm(Path::new("/g/game  (1990).ST"), &found, &catalogues);
+        let st = crate::canonical_platform_for_alias("atari-st");
+        // Another system's catalogue says nothing about this link.
+        assert_eq!(
+            confirm(
+                Path::new("/g/Game (1990).gba"),
+                &found,
+                crate::canonical_platform_for_alias("gba"),
+                &catalogues
+            ),
+            Confirmation::NotListed
+        );
+        let same = confirm(Path::new("/g/game  (1990).ST"), &found, st, &catalogues);
         assert!(same.is_confirmed(), "{same:?}");
         assert!(same.describe().contains("confirmed by checksum"));
 
-        let other = confirm(Path::new("/g/Another Game.st"), &found, &catalogues);
+        let other = confirm(Path::new("/g/Another Game.st"), &found, st, &catalogues);
         assert!(
             !other.is_confirmed(),
             "the content is not what the link names"
@@ -153,12 +176,18 @@ mod tests {
             confirm(
                 Path::new("/g/Game (1990).st"),
                 &dir.join("Game (1990).st"),
+                st,
                 &catalogues
             ),
             Confirmation::NotListed
         );
         assert!(matches!(
-            confirm(Path::new("/g/Gone.st"), &dir.join("Gone.st"), &catalogues),
+            confirm(
+                Path::new("/g/Gone.st"),
+                &dir.join("Gone.st"),
+                st,
+                &catalogues
+            ),
             Confirmation::NotRead(_)
         ));
     }
