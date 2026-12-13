@@ -6,11 +6,15 @@
 //! catalogue evidence about the disk (a numbered disk, a conflict, a stale or
 //! foreign catalogue) refuses this route. The local media key never becomes
 //! a verified identity or an `AtariStTitle` fact.
+use crate::emulator_setup::hatari_dat;
 use archivefs_core::{
     disk_format::{self, DiskFormat, DiskFormatContext},
     game_firmware_adapters::{self, AdapterFirmwareContext},
     identity_source::hashing::FileFingerprint,
-    launch::{self, CanonicalIdentityStatus, LaunchContentRef, LaunchPlan, LaunchTarget},
+    launch::{
+        self, CanonicalIdentityStatus, LaunchContentRef, LaunchPlan, LaunchTarget,
+        hatari_autostart::DiskStart, hatari_emutos,
+    },
     patch_manager::{self, HatariGameInspection, HatariProfile, HatariProfileDiscoveryRoots},
     safe_read::{TrustedRoots, open_bounded_read},
 };
@@ -39,6 +43,10 @@ struct Profile {
     /// The fully preflighted request this profile would launch with.
     launch_request: Option<launch::HatariLaunchRequest>,
     refusal: Option<String>,
+    /// What is missing from the setup, with the next step, in plain words.
+    setup: Option<String>,
+    /// EmuTOS standing in, and what to do at the desktop.
+    notes: Vec<String>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
@@ -80,12 +88,26 @@ impl Snapshot {
         ))
     }
 
+    /// What the player is told about the profile that will play.
+    fn play_notes(&self) -> &[String] {
+        self.launchable_profile()
+            .map_or(&[], |profile| profile.notes.as_slice())
+    }
+
     pub(crate) fn reason(&self) -> String {
         if let Some(error) = &self.error {
             return error.clone();
         }
         if self.profiles.is_empty() {
-            return "No existing Hatari profile found. Configure Hatari and TOS in Emulator Setup, then re-check. Native launch remains unavailable.".into();
+            return hatari_emutos::HATARI_MISSING.into();
+        }
+        if let [
+            Profile {
+                setup: Some(setup), ..
+            },
+        ] = self.profiles.as_slice()
+        {
+            return setup.clone();
         }
         if self.profiles.len() == 1
             && let Some(refusal) = &self.profiles[0].refusal
@@ -93,7 +115,10 @@ impl Snapshot {
             return format!("Hatari preflight refused: {refusal}. {NOTHING_LAUNCHED}");
         }
         if self.launchable_profile().is_some() {
-            return "Ready: Hatari plays a private copy of this disk with saves kept; your original is never written.".into();
+            return std::iter::once("Ready: Hatari plays a private copy of this disk with saves kept; your original is never written.".to_owned())
+                .chain(self.play_notes().iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" ");
         }
         "Hatari needs exactly one fully set-up profile (Hatari program and TOS). Open Emulator Setup to finish it.".into()
     }
@@ -138,6 +163,7 @@ impl Snapshot {
                         format!("Catalogue check: {caveat} This disk plays as an unverified game."),
                     ));
                 }
+                hatari_dat::say(candidate, self.play_notes());
                 if candidate.readiness == launch::LaunchReadiness::Ready {
                     candidate.readiness = launch::LaunchReadiness::ReadyWithWarnings;
                 }
@@ -215,7 +241,7 @@ impl Snapshot {
                 ui.label("Readiness snapshot expired; reopen/re-check Game Details. This card never authorises Launch.");
             }
             if self.profiles.is_empty() && self.checked.is_some() {
-                ui.label("No existing Hatari profile found. Configure Hatari/TOS in Emulator Setup, then re-check.");
+                ui.label("No Hatari program or profile was found.");
             }
             if self.profiles.len() > 1 {
                 ui.label("Multiple Hatari profiles: none has been selected for execution. These are separate setup observations; no profile is substituted or chosen automatically.");
@@ -229,7 +255,7 @@ impl Snapshot {
                     p.inspection.config.machine.model, p.inspection.health.tos.health
                 ));
                 if let Some(path) = &p.inspection.health.tos.path {
-                    ui.label(format!("Configured TOS: {}", path.display()));
+                    ui.label(format!("TOS used: {}", path.display()));
                 }
                 crate::launch_readiness_page::controller_readiness::hatari_report(
                     &p.inspection.config,
@@ -250,7 +276,7 @@ impl Snapshot {
         });
     }
 }
-fn inspect_media(selection: &Selection) -> Result<(String, String), String> {
+fn inspect_media(selection: &Selection) -> Result<(String, String, DiskStart), String> {
     use sha2::{Digest, Sha256};
     if !selection.path.is_absolute()
         || !matches!(
@@ -313,6 +339,7 @@ fn inspect_media(selection: &Selection) -> Result<(String, String), String> {
     }
     let mut file = file.take(disk_format::MAX_PASTI_BYTES + 1);
     let mut hash = Sha256::new();
+    let mut bytes = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -325,6 +352,7 @@ fn inspect_media(selection: &Selection) -> Result<(String, String), String> {
             return Err("Media grew beyond the read bound".into());
         }
         hash.update(&chunk[..n]);
+        bytes.extend_from_slice(&chunk[..n]);
     }
     if FileFingerprint::observe(&selection.path).as_ref() != Some(&before)
         || total != before.size_bytes
@@ -361,6 +389,7 @@ fn inspect_media(selection: &Selection) -> Result<(String, String), String> {
                 .collect::<String>()
         ),
         detail,
+        launch::hatari_autostart::disk_start(&selection.path, &bytes),
     ))
 }
 /// The local route with no catalogue evidence and no trusted TOS references
@@ -407,7 +436,7 @@ pub(crate) fn gather_checked(
             return result;
         }
     }
-    let (key, media) = match inspect_media(&selection) {
+    let (key, media, start) = match inspect_media(&selection) {
         Ok(v) => v,
         Err(e) => {
             result.error = Some(e);
@@ -433,7 +462,23 @@ pub(crate) fn gather_checked(
             .tos
             .path;
         let tos_references = tos_refs(tos_path.as_deref());
-        let inspection = patch_manager::inspect_hatari_game(&profile, &unresolved, &tos_references);
+        let mut inspection =
+            patch_manager::inspect_hatari_game(&profile, &unresolved, &tos_references);
+        let machine = inspection.config.machine.model;
+        // Only when there is no TOS of the player's own to use.
+        let emutos = (!hatari_emutos::own_tos_is_usable(&inspection.health.tos))
+            .then(|| hatari_emutos::find(machine, &roots))
+            .flatten()
+            .filter(|image| hatari_emutos::stand_in(&mut inspection, Some(image)));
+        let setup = if profile.executable_candidates.is_empty() {
+            Some(hatari_emutos::HATARI_MISSING.to_owned())
+        } else if machine != patch_manager::HatariMachineModel::Unknown
+            && !hatari_emutos::own_tos_is_usable(&inspection.health.tos)
+        {
+            Some(hatari_emutos::missing_message(machine, &roots))
+        } else {
+            None
+        };
         // This opaque key identifies the read bytes for a proposed command;
         // no VerifiedIdentityFact, release title or persisted identity is minted.
         let command = profile
@@ -466,6 +511,7 @@ pub(crate) fn gather_checked(
                         .ok()
                         .map(|m| launch::process_spawn::CapturedFileIdentity::capture(&m)),
                     tos_references: tos_references.clone(),
+                    emutos: emutos.as_ref().map(|image| image.path.clone()),
                 };
                 launch::preflight_hatari_launch(
                     &request,
@@ -488,6 +534,7 @@ pub(crate) fn gather_checked(
                     }
                 })
             });
+        let notes = hatari_dat::notes(&inspection.health.tos, &start);
         let (command, launch_request, refusal) = match command {
             Ok((c, r)) => (Some(c), Some(r), None),
             Err(e) => (None, None, Some(e)),
@@ -498,6 +545,8 @@ pub(crate) fn gather_checked(
             command,
             launch_request,
             refusal,
+            setup,
+            notes,
         });
     }
     result
@@ -554,7 +603,7 @@ impl Controller {
             std::thread::spawn(move || {
                 let _permit = permit;
                 let catalogue = crate::emulator_setup::hatari_dat::verdict(&selection.path);
-                let snapshot = patch_manager::HatariProfileDiscoveryRoots::from_environment()
+                let snapshot = hatari_emutos::launch_roots()
                     .map(|roots| {
                         gather_checked(
                             selection,
@@ -564,7 +613,7 @@ impl Controller {
                         )
                     })
                     .unwrap_or_else(|e| Snapshot {
-                        error: Some(e.to_string()),
+                        error: Some(e),
                         ..Default::default()
                     });
                 let _ = tx.send(snapshot);

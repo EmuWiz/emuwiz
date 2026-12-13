@@ -30,6 +30,9 @@ pub struct HatariLaunchRequest {
     pub expected_content_identity: Option<CapturedFileIdentity>,
     pub expected_config_identity: Option<CapturedFileIdentity>,
     pub tos_references: Vec<HatariTosReference>,
+    /// The EmuTOS the player was told would stand in, when they have no TOS
+    /// Hatari can use. Their own TOS still comes first at preflight.
+    pub emutos: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +200,7 @@ pub fn preflight_hatari_launch(
             "Hatari executable is not executable",
         ));
     }
-    let inspection = inspect_hatari_game(
+    let mut inspection = inspect_hatari_game(
         profile,
         &HatariSelectedGameRequest {
             canonical_platform: Some("AtariST".into()),
@@ -212,6 +215,15 @@ pub fn preflight_hatari_launch(
             "Hatari machine model changed since authorization",
         ));
     }
+    // Read again: only the bytes of a released EmuTOS stand in.
+    crate::launch::hatari_emutos::stand_in(
+        &mut inspection,
+        request
+            .emutos
+            .as_deref()
+            .and_then(crate::launch::hatari_emutos::at)
+            .as_ref(),
+    );
     let firmware =
         crate::launch::readiness::hatari_firmware_readiness(inspection.health.tos.health);
     let readiness = match firmware {
