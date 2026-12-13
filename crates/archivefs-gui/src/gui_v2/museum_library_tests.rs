@@ -96,3 +96,17 @@ fn an_archives_own_checksum_is_not_called_the_games() {
     assert!(known.content_hashed);
     assert_eq!(known.sha1s[0], SHA);
 }
+
+#[test]
+fn an_open_exhibit_page_takes_in_a_later_identification() {
+    let mut view = crate::gui_v2::known_discoveries_view::KnownView::default();
+    let mut library = library(&["Zed (USA)"]);
+    view.set_museum_game(library.game(1));
+    library.games[0].verified_content = Some(Box::new(VerifiedContent {
+        names: Vec::new(),
+        sha1: Some(SHA.into()),
+    }));
+    view.update_museum_game(&library);
+    assert_eq!(view.museum_game(), Some(1));
+    assert_eq!(view.museum_facts().unwrap().sha1s, [SHA]);
+}

@@ -1,5 +1,6 @@
 //! Read-only discovery over existing providers. No title/filename matching.
 use super::library::Library;
+use archivefs_core::emulator_environment::es_de_title_match::{TitleIndex, TitleMatch};
 mod engine;
 mod sparse;
 use archivefs_core::identity_source::{
@@ -131,6 +132,9 @@ pub(super) struct MediaIndex {
     /// result, not an independent precedence table.
     pub resolved: HashMap<i64, metadata_aggregation::ResolvedMetadata>,
     pub diagnostics: HashMap<i64, String>,
+    /// Games without an exact ES-DE entry whose title fits one: whether its
+    /// picture was used, or why none was.
+    pub esde_title_notes: HashMap<i64, &'static str>,
     pub(super) fallback_sources: String,
 }
 
@@ -241,6 +245,9 @@ impl MediaIndex {
                 "ES-DE: no gamelist entry for platform {:?} and this exact path under {} candidate ROM root(s)",
                 game.platform, data.esde_root_count
             ));
+        }
+        if let Some(note) = self.esde_title_notes.get(&game.archive.id) {
+            notes.push((*note).into());
         }
         if data.ambiguous.contains(path) {
             notes.push("RomM: competing records for this exact path were refused".into());
@@ -473,6 +480,10 @@ impl MediaIndex {
                 }
             }
         }
+        let esde_titles: HashMap<&str, TitleIndex> = esde_by_platform
+            .iter()
+            .map(|(platform, indexes)| (*platform, TitleIndex::new(platform, indexes)))
+            .collect();
         if config.is_none() {
             index
                 .warnings
@@ -731,6 +742,35 @@ impl MediaIndex {
                     Provider::EsDe,
                     "ES-DE gamelist cache",
                 );
+            }
+            // No exact entry with a cover: the same title on the same system,
+            // only when one picture fits. It lends the picture and nothing
+            // else: no metadata, and no claim about which game this is.
+            if !artwork_candidates
+                .iter()
+                .any(|(candidate, _)| candidate.kind == AssetKind::CoverFront)
+                && let Some(titles) = esde_titles.get(game.platform.as_str())
+            {
+                match titles.lookup(path) {
+                    TitleMatch::One(entry) => {
+                        external_match = true;
+                        sources.push_str(" ES-DE has artwork for this title.");
+                        index
+                            .esde_title_notes
+                            .insert(id, "ES-DE: artwork matched by title on the same system");
+                        for (mut candidate, source) in esde_artwork_candidates(&entry) {
+                            candidate.provenance.detail.push_str("; matched by title");
+                            artwork_candidates.push((candidate, source));
+                        }
+                    }
+                    TitleMatch::Ambiguous => {
+                        index.esde_title_notes.insert(
+                            id,
+                            "ES-DE: several different pictures fit this title, so none was chosen",
+                        );
+                    }
+                    TitleMatch::None => {}
+                }
             }
             if let Some((provider, found)) = launchbox.iter().find_map(|provider| {
                 provider

@@ -122,11 +122,13 @@ mod osk;
 mod pad_mouse;
 mod pad_play;
 mod pad_shell;
+mod pico_book;
 mod picture_style;
 mod ps2_style;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
+mod satellaview_card;
 mod save_editor;
 mod save_editor_creator;
 mod saved_recheck;
@@ -1455,6 +1457,10 @@ impl App {
     fn navigation_changed(&mut self) {
         // Choosing any location closes the All Tools browser.
         self.simple.all_tools = false;
+        // Only the tile on Game Details opens the Museum on one game.
+        if self.router.current != Route::Tool(routes::ToolPage::RosettaMuseum) {
+            self.cheats_centre.known.set_museum_game(None);
+        }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
         // Back and forward land on a game too: that game is the one being

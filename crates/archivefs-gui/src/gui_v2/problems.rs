@@ -6,6 +6,7 @@
 
 use super::library::{DuplicateReport, Game, Library, UNKNOWN_PLATFORM};
 use super::routes::{Route, Section};
+use archivefs_core::catalogue_health::{FolderFinding, FolderState};
 use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
 use archivefs_core::identity_attention::{
     ChoiceReason, IdentityAttention, IdentityFacts, InformationalReason, classify_identity,
@@ -252,6 +253,11 @@ impl ProblemSummary {
         let mut problems = Vec::new();
         let mut groups: BTreeMap<IdentityGroupKey, IdentityGroup> = BTreeMap::new();
         for game in &library.games {
+            // Nothing can be said about a game while its storage is away, so
+            // it is not a missing game: its folder is one finding below.
+            if game.storage_away() {
+                continue;
+            }
             if game.archive.last_verified_missing_at.is_some()
                 || !path_is_present(game)
                 || matches!(
@@ -288,6 +294,13 @@ impl ProblemSummary {
                 }
             }
         }
+        problems.extend(
+            library
+                .storage_findings
+                .iter()
+                .filter(|(finding, _)| finding.state.is_away())
+                .map(|(finding, games)| storage_away_problem(finding, *games)),
+        );
         problems.extend(
             groups
                 .into_iter()
@@ -368,6 +381,42 @@ impl ProblemSummary {
     }
 }
 
+/// The one finding for a folder whose storage is away.
+fn storage_away_problem(finding: &FolderFinding, games: usize) -> Problem {
+    let folder = finding.folder.display();
+    let games_words = if games == 1 {
+        "1 game is".to_owned()
+    } else {
+        format!("{games} games are")
+    };
+    Problem {
+        id: format!("storage-away-{folder}"),
+        game_id: None,
+        title: format!("{games_words} on storage that is not available"),
+        category: Category::Files,
+        severity: Severity::Warning,
+        state: ProblemState::NeedsEvidence,
+        kind: ProblemKind::FileFolderUnavailable,
+        primary: Some(ProblemAction::new(
+            "Review game folders",
+            Route::Section(Section::Sources),
+        )),
+        secondary: None,
+        affected: folder.to_string(),
+        location: format!("Game folder: {folder}"),
+        why: if finding.state == FolderState::NotResponding {
+            "This storage did not answer in time, so EmuWiz cannot say whether any game on it is missing."
+        } else {
+            "The drive or mount EmuWiz recorded for this folder is not there now, so it cannot say whether any game on it is missing."
+        }
+        .into(),
+        action: "Connect or mount the drive, then refresh the library.".into(),
+        safety: "Read-only. Library entries, artwork and saves are kept while storage is away.".into(),
+        undo: "No file change was made, so there is nothing to undo.".into(),
+        technical: format!("Game folder {folder} · {:?}", finding.state),
+    }
+}
+
 /// Whether the recorded object exists. An arcade set is a folder, not a file.
 fn path_is_present(game: &Game) -> bool {
     // Storage that is away or not answering is not asked again.
@@ -377,7 +426,7 @@ fn path_is_present(game: &Game) -> bool {
     // Storage that may stop answering is not asked game by game, and never
     // from here: only a file on this computer's own disks is looked at.
     if !crate::storage_gate::in_place(&game.archive.absolute_path) {
-        return true;
+        return !game.storage.is_some_and(FolderState::holds_nothing);
     }
     if archivefs_core::archive_kind_is_directory_item(&game.archive.archive_kind) {
         game.archive.absolute_path.is_dir()
@@ -401,7 +450,14 @@ fn file_problem(game: &Game) -> Problem {
         ProblemKind::FileMame
     } else if present {
         ProblemKind::FileUnhealthy
-    } else if folder_reachable {
+    } else if game.storage == Some(FolderState::Uncertain) {
+        ProblemKind::FileFolderUnavailable
+    } else if folder_reachable
+        || matches!(
+            game.storage,
+            Some(FolderState::FolderGone | FolderState::FolderEmpty)
+        )
+    {
         ProblemKind::FileMissing
     } else {
         ProblemKind::FileFolderUnavailable
@@ -422,7 +478,7 @@ fn file_problem(game: &Game) -> Problem {
         ),
         ProblemKind::FileFolderUnavailable => (
             ProblemAction::new("Review game folders", Route::Section(Section::Sources)),
-            "The folder this game lives in is not available. Make sure the drive is connected, then review your game folders.".to_string(),
+            "EmuWiz cannot tell whether this game's storage is disconnected or the file is gone. Make sure the drive is connected, then review your game folders.".to_string(),
         ),
         _ => (
             ProblemAction::new("Review missing games", Route::Section(Section::Problems))
@@ -450,6 +506,12 @@ fn file_problem(game: &Game) -> Problem {
             "Saved health and missing flags are historical evidence, not a fresh verification. Path observation for this view: {}. Game contents have not been reverified.",
             if present {
                 "the recorded file or folder is present"
+            } else if game.storage == Some(FolderState::FolderEmpty) {
+                "its storage is connected, but the game folder is empty"
+            } else if game.storage == Some(FolderState::FolderGone) {
+                "its storage is connected, but the game folder is not there"
+            } else if game.storage == Some(FolderState::Uncertain) {
+                "nothing was found, and EmuWiz cannot tell whether the storage is disconnected or the files are gone"
             } else if folder_reachable {
                 "the recorded path could not be confirmed, but its parent folder is reachable"
             } else {
@@ -708,6 +770,52 @@ pub(in crate::gui_v2) mod tests {
             installed_unchecked: false,
             search: title.to_lowercase(),
         }
+    }
+
+    /// Only storage known to be away takes its games out of the missing ones.
+    #[test]
+    fn only_storage_known_to_be_away_is_one_finding_for_all_its_games() {
+        let of = |state: Option<FolderState>| {
+            let mut library = Library::new(Vec::new());
+            library.games = (1..=3)
+                .map(|id| {
+                    let mut game = game(id, "Game", true, true);
+                    game.archive.absolute_path = format!("/nowhere/games/{id}.zip").into();
+                    game
+                })
+                .collect();
+            let findings = state.map(|state| FolderFinding {
+                folder: "/nowhere/games".into(),
+                state,
+            });
+            library.set_storage(findings.as_slice());
+            let summary = ProblemSummary::from_library(&library, None);
+            (library, summary)
+        };
+        for state in [FolderState::Away, FolderState::NotResponding] {
+            let (library, summary) = of(Some(state));
+            assert_eq!(summary.attention_count(), 0, "{state:?}");
+            assert_eq!(summary.problems.len(), 1);
+            assert!(
+                summary.problems[0]
+                    .title
+                    .starts_with("3 games are on storage")
+            );
+            assert_eq!(library.storage_findings[0].1, 3);
+            assert_eq!(library.games.len(), 3, "nothing leaves the library");
+        }
+        for (state, kind) in [
+            (FolderState::FolderEmpty, ProblemKind::FileMissing),
+            (FolderState::FolderGone, ProblemKind::FileMissing),
+            (FolderState::Uncertain, ProblemKind::FileFolderUnavailable),
+        ] {
+            let (library, summary) = of(Some(state));
+            assert_eq!(summary.attention_count(), 3, "{state:?}");
+            assert!(summary.problems.iter().all(|problem| problem.kind == kind));
+            assert_eq!(library.storage_findings[0].1, 3);
+        }
+        // No finding about the folder: each absent file is still reported.
+        assert_eq!(of(None).1.attention_count(), 3);
     }
 
     #[test]

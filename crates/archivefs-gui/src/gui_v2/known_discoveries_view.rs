@@ -55,6 +55,8 @@ pub(super) struct KnownView {
     /// How many entries matched, also those not listed.
     for_game_total: usize,
     pub(super) in_library: super::museum_library::InLibrary,
+    /// The game whose exhibits the Museum page shows first.
+    museum_game: Option<Box<Game>>,
     /// Where the loaded list lives; its `evidence` folder holds screenshots.
     list_folder: Option<PathBuf>,
     thumbs: Thumbs,
@@ -76,6 +78,7 @@ impl Default for KnownView {
             for_game_key: None,
             for_game_total: 0,
             in_library: Default::default(),
+            museum_game: None,
             list_folder: None,
             thumbs: Thumbs::default(),
             explore: Explore::default(),
@@ -325,7 +328,22 @@ impl KnownView {
     /// The Museum page: its own header already names the page, so the
     /// repeated heading and blurb are left out and the list starts higher.
     pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
-        self.show_with(ui, None, false);
+        let game = self.museum_game.take();
+        let mut whole = false;
+        if let Some(game) = &game {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Exhibits for {}", game.shown_title()))
+                        .size(kit::H3)
+                        .strong(),
+                );
+                whole = kit::secondary_button(ui, "Show the whole Museum").clicked();
+            });
+        }
+        self.show_with(ui, game.as_deref(), false);
+        if !whole {
+            self.museum_game = game;
+        }
     }
 
     fn show_with(&mut self, ui: &mut egui::Ui, game: Option<&Game>, heading: bool) {
@@ -333,7 +351,7 @@ impl KnownView {
         self.explore.poll(ui.ctx());
         self.poll_refresh(ui.ctx());
         if heading {
-            kit::section_title(ui, "4 · Known discoveries");
+            kit::section_title(ui, "Known discoveries");
         }
         if heading {
             ui.label(
@@ -394,6 +412,68 @@ impl KnownView {
         {
             self.load = start_load(ui.ctx(), Some(path));
         }
+    }
+
+    /// The verified exhibits for `game`, best fit first, from the same list
+    /// and matching as the Museum page. Another version's exhibits are left
+    /// out. Empty while the list is being read.
+    pub(super) fn verified_for(
+        &mut self,
+        context: &egui::Context,
+        game: &Game,
+    ) -> Vec<(&KnownDiscovery, KnownFit)> {
+        self.poll(context);
+        let Load::Ready(list) = &self.load else {
+            return Vec::new();
+        };
+        let list = list.clone();
+        self.match_game(&list, game);
+        self.for_game
+            .iter()
+            .filter(|(entry, fit, _)| {
+                entry.tier() == Some(KnownTier::Verified) && *fit != KnownFit::Other
+            })
+            .map(|(entry, fit, _)| (entry, *fit))
+            .collect()
+    }
+
+    pub(super) fn is_loaded(&self) -> bool {
+        matches!(self.load, Load::Ready(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_for_test(&mut self, list: &str) {
+        self.load = Load::Ready(
+            archivefs_core::patch_manager::parse_known_discoveries(list.as_bytes())
+                .unwrap()
+                .into(),
+        );
+    }
+
+    pub(super) fn museum_game(&self) -> Option<i64> {
+        self.museum_game.as_ref().map(|game| game.archive.id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn museum_facts(&self) -> Option<KnownGame> {
+        (self.museum_game.as_deref()).map(super::museum_library::known_game)
+    }
+
+    /// Takes in what the library has learned about that game since.
+    pub(super) fn update_museum_game(&mut self, library: &super::library::Library) {
+        use super::museum_library::known_game;
+        if let Some(shown) = &mut self.museum_game
+            && let Some(now) = library.game(shown.archive.id)
+            && (known_game(now) != known_game(shown)
+                || now.archive.absolute_path != shown.archive.absolute_path)
+        {
+            *shown = Box::new(now.clone());
+        }
+    }
+
+    /// Opens the Museum page on this game's exhibits, or on all (`None`).
+    pub(super) fn set_museum_game(&mut self, game: Option<&Game>) {
+        self.museum_game = game.map(|game| Box::new(game.clone()));
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui, list: &Arc<KnownDiscoveries>, game: Option<&Game>) {
@@ -681,7 +761,8 @@ fn explore_section(
             if entry
                 .launch
                 .as_ref()
-                .is_some_and(|l| l.core == "pcsx_rearmed_libretro") => {}
+                .is_some_and(|l| ["pcsx_rearmed_libretro", "pcsx2"].contains(&l.core.as_str())) => {
+        }
         Some(_) => {
             ui.label(
                 egui::RichText::new(

@@ -14,7 +14,6 @@ use eframe::egui;
 
 use super::App;
 use super::library::{Game, Library};
-use super::routes::{Route, Section};
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
 
@@ -248,11 +247,13 @@ impl App {
         let Some(list) = self.cheats_centre.known.list().cloned() else {
             return;
         };
-        let in_library = &mut self.cheats_centre.known.in_library;
-        in_library.follow(ui.ctx(), &self.library, &list);
-        if let Some(game) = in_library.show(ui) {
-            self.cheats_centre.pick(game);
-            self.go(Route::Section(Section::CheatsMods));
+        let known = &mut self.cheats_centre.known;
+        known.in_library.follow(ui.ctx(), &self.library, &list);
+        // One game's exhibits are open: they come first on the page.
+        if known.museum_game().is_some() {
+            known.update_museum_game(&self.library);
+        } else if let Some(game) = known.in_library.show(ui) {
+            known.set_museum_game(self.library.game(game));
         }
     }
 }

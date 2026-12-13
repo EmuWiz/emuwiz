@@ -4,6 +4,7 @@ use super::super::{
     tests::{archive, fixture},
 };
 use super::*;
+use crate::ui::components::{ActionStyle, action_button};
 use std::sync::Arc;
 
 fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
@@ -44,8 +45,10 @@ fn key(key: egui::Key) -> egui::Event {
     }
 }
 
+/// A very long title stays inside its card, and Tab then Enter opens the
+/// game's page without starting anything.
 #[test]
-fn blue_polish_long_recent_title_keeps_home_actions_compact_and_keyboard_reachable() {
+fn blue_polish_long_recent_title_stays_in_its_card_and_is_keyboard_reachable() {
     for width in [1024.0, 640.0] {
         let context = egui::Context::default();
         let mut app = fixture(&context);
@@ -53,17 +56,14 @@ fn blue_polish_long_recent_title_keeps_home_actions_compact_and_keyboard_reachab
         app.simple.sync_style(&context);
         let title = "The Long Adventures of a Game With Collector's Edition Extras ".repeat(10);
         app.library = Arc::new(Library::new(vec![archive(1, &title, Some("SNES"))]));
+        app.loaded = true;
         app.imagery.note_opened(1);
         let size = egui::vec2(width, 600.0);
         let panel = std::cell::Cell::new(egui::Rect::NOTHING);
         let mut render = |events| {
             context.run(raw(size, events), |context| {
                 egui::CentralPanel::default().show(context, |ui| {
-                    panel.set(
-                        ui.scope(|ui| app.home_welcome_panel(ui, true))
-                            .response
-                            .rect,
-                    );
+                    panel.set(ui.scope(|ui| app.home_recent(ui)).response.rect);
                 });
             })
         };
@@ -71,20 +71,14 @@ fn blue_polish_long_recent_title_keeps_home_actions_compact_and_keyboard_reachab
         capture(&context, &initial, &format!("home-{width}-0"));
         let output = render(vec![]);
         capture(&context, &output, &format!("home-{width}-1"));
-        let labels = texts(&output);
         assert!(
-            panel.get().height() <= 235.0,
-            "Recent title consumes the compact Home: {:?}",
+            panel.get().right() <= width && panel.get().height() <= 400.0,
+            "The long title grew the row: {:?}",
             panel.get()
         );
-        for label in ["Open game", "Open Library"] {
-            let rect = labels.iter().find(|(s, _)| s == label).unwrap().1;
-            assert!(
-                rect.right() <= width && rect.bottom() <= 235.0,
-                "{label}: {rect:?}"
-            );
-        }
-        // Only the two existing navigation actions can receive focus here.
+        assert!(texts(&output).iter().any(|(s, _)| s == "Recently opened"));
+        // "See All", then the card.
+        render(vec![key(egui::Key::Tab)]);
         render(vec![key(egui::Key::Tab)]);
         render(vec![key(egui::Key::Enter)]);
         assert_eq!(app.router.current, Route::Game(1));

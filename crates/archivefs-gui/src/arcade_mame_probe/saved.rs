@@ -22,6 +22,9 @@ pub(super) struct Saved {
     pub(super) build: Stamp,
     pub(super) fingerprint: Fingerprint,
     pub(super) dep_names: Vec<String>,
+    pub(super) condition: archivefs_core::arcade_set_correction::ArcadeSetCondition,
+    /// The ROM paths EmuWiz prepared for this set, searched before its own.
+    pub(super) prepared: Vec<PathBuf>,
     pub(super) warnings: Vec<String>,
     pub(super) notes: Vec<String>,
 }

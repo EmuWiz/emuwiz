@@ -96,6 +96,8 @@ fn classify_adapter_blocker(name: &str) -> Cause {
     }
 }
 
+pub(super) const NO_EMULATOR: &str = "No emulator is set up for this system";
+
 fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction>) {
     match cause {
         Cause::InspectionIncomplete => (
@@ -129,7 +131,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             Some(ReadinessAction::ReviewIdentity),
         ),
         Cause::EmulatorMissing => (
-            "No emulator is set up for this system",
+            NO_EMULATOR,
             "EmuWiz found no usable emulator for this game. If you already installed one, choose its program in Emulator Setup; EmuWiz can't tell an uninstalled emulator from one it simply didn't detect.",
             Some(ReadinessAction::SetUpEmulator),
         ),
@@ -233,6 +235,13 @@ const ARCADE_NEEDS_OTHER_FILES: Wording = Wording {
     fix: Some(ReadinessAction::AddArcadeFolder),
 };
 
+const ARCADE_NEEDS_OTHER_MAME: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Your MAME does not know this game",
+    why: "The installed MAME has no game of this name. A newer MAME may have it, or yours has it under another name. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const XEMU_NEEDS_DISC_IMAGE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "xemu can only start an Xbox disc image (.iso)",
@@ -285,6 +294,13 @@ const AMIGA_IPF_PLUGIN: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const SATELLAVIEW_BIOS: Wording = Wording {
+    cause: Cause::FirmwareMissing,
+    title: "Your Satellaview BIOS is missing",
+    why: "This is a Satellaview broadcast for the Super Nintendo. It starts from your own copy of the Satellaview BIOS: a 1 MB file named exactly BS-X.bin in RetroArch's system folder. It is not there, or is not the right size. Put your copy there, then check again. The technical details name the folder.",
+    fix: Some(ReadinessAction::CheckFirmware),
+};
+
 const AMIGA_SETTINGS: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The Amiga emulator has no settings EmuWiz can use",
@@ -309,6 +325,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,
+        MameSetUnknown => ARCADE_NEEDS_OTHER_MAME,
         MameDependencyBlocked if adapter == Some("mame") => ARCADE_NEEDS_OTHER_FILES,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
@@ -442,6 +459,10 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             .map(|(wording, _)| wording)
             .or_else(|| {
                 arcade_needs_review(blocker.kind, &blocker.detail).then_some(ARCADE_NEEDS_REVIEW)
+            })
+            .or_else(|| {
+                archivefs_core::satellaview::is_bios_refusal(&blocker.detail)
+                    .then_some(SATELLAVIEW_BIOS)
             })
             .or_else(|| specific(blocker.kind, adapter));
         push(

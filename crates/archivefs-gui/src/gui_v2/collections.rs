@@ -663,11 +663,11 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             self.favourite_star(ui, game, title);
-            ui.label(if self.collections.is_favourite(game) {
-                "In Favourites"
+            if self.collections.is_favourite(game) {
+                ui.label(RichText::new("In Favourites").strong().color(STAR_ON));
             } else {
-                "Favourite"
-            });
+                ui.label("Favourite");
+            }
             let library = self.library.clone();
             ui.menu_button("Collections", |ui| {
                 let mut toggled = None;
