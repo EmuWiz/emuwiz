@@ -172,6 +172,9 @@ impl KnownView {
         if self.gallery.everything {
             return false;
         }
+        // Rooms come from each entry's own section, so a refreshed list shows
+        // new exhibits, rooms and systems without a rebuild.
+        self.refresh_controls(ui);
         self.rooms(ui, &exhibits, games);
         true
     }

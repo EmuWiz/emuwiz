@@ -367,12 +367,19 @@ fn check_home_and_end_reveal_actual_viewport_content() {
             let start = readable_texts(&settled(&context, &mut app, size));
             // Both views show one card per system under the page header. A
             // card can be taller than a 1.6x viewport, so its Identify button
-            // (not its title) is what End must bring into view.
+            // (not its title) is what End must bring into view. In a short
+            // window the optional online step follows the systems, so its
+            // button is the last one there.
+            let last = if size[1] < crate::gui_v2::pages::SHORT_GAME_WINDOW {
+                ["Identify", "Identify unknown games online"]
+            } else {
+                ["Identify"; 2]
+            };
             key(&context, &mut app, size, egui::Key::End, false);
             let end = readable_texts(&settled(&context, &mut app, size));
             assert!(
-                end.iter().any(|text| text == "Identify"),
-                "End must reveal a system's Identify button: {case}"
+                end.iter().any(|text| last.contains(&text.as_str())),
+                "End must reveal the page's last button: {case}"
             );
             assert_ne!(end, start, "End must scroll the page: {case}");
             key(&context, &mut app, size, egui::Key::Home, false);

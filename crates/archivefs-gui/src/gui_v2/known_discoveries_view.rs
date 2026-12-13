@@ -300,6 +300,8 @@ impl KnownView {
     /// Its rooms come first; the whole list is one tab away.
     pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui, games: &[Game]) {
         self.poll(ui.ctx());
+        self.explore.poll(ui.ctx());
+        self.poll_refresh(ui.ctx());
         if !self.show_gallery(ui, games) {
             self.show_with(ui, None, false);
         }
