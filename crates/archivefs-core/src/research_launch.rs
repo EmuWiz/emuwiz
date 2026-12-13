@@ -27,6 +27,9 @@ use crate::cheat_finder::retroarch_stdin::profiles::{copy_filtered_profiles, pro
 use crate::cheat_finder::retroarch_stdin::session::{CoreOption, core_options_text};
 use crate::patch_manager::{KnownLaunch, KnownLaunchRefusal};
 
+#[path = "research_launch_scummvm.rs"]
+mod scummvm;
+
 /// The largest game file read (a 64 MiB N64 cartridge is the biggest).
 pub const MAX_ROM_BYTES: u64 = 80 * 1024 * 1024;
 const MAX_CORE_BYTES: u64 = 256 * 1024 * 1024;
@@ -436,6 +439,8 @@ pub enum Refusal {
     /// A core setting or controller binding that is not on the fixed lists.
     Setting(String),
     Scratch(String),
+    /// Already a complete sentence for the person, with the next step.
+    Plain(String),
 }
 
 impl Refusal {
@@ -472,6 +477,7 @@ impl Refusal {
                 "This entry asks for a setting Explore does not allow, so it was not started: {why}"
             ),
             Self::Scratch(why) => format!("The disposable session folder could not be made: {why}"),
+            Self::Plain(text) => text.clone(),
         }
     }
 }
@@ -641,6 +647,9 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     }
     if request.launch.core == PCSX2 {
         return prepare_pcsx2(request);
+    }
+    if request.launch.core == scummvm::SCUMMVM {
+        return scummvm::prepare_scummvm(request);
     }
     let system = system_of(request.launch)?;
     let n64 = system.core == N64_CORE;

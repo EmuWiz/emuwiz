@@ -8,11 +8,14 @@
 //! * ROMs are opened relative to the working directory (`roms/os12.rom`, ...),
 //!   so it must be started inside a folder that has them. EmuWiz never
 //!   supplies or copies a ROM.
-//! * A disc is opened read-only unless `-mutable` is given. EmuWiz never
-//!   passes `-writeable` or `-mutable`, and hands it a private read-only copy,
-//!   so the game file is neither opened by beebjit nor written. The disc is
-//!   write-protected inside the game: saving to disc reports an error instead
-//!   of appearing to work.
+//! * A disc is opened read-only and write-protected unless `-mutable` and
+//!   `-writeable` are given. With both, a track the game changed is written
+//!   to the file as soon as the drive moves on or stops, not at exit
+//!   (measured: the file held a saved value two seconds after `CLOSE#`, and
+//!   still did when beebjit was then killed).
+//! * The game saves onto a private copy of its disc that EmuWiz keeps between
+//!   sessions ([`super::game_working_copy`]). The game file is only read; a
+//!   disc in a ZIP is taken out of it first.
 //! * The disc format is chosen by the file extension.
 //!
 //! The machine is a Model B with one 16K sideways RAM bank (`-swram 4`). Every
@@ -22,15 +25,22 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use super::game_working_copy::{History, KeptDisk, keep_disk_for_row_as, names_in_history};
 use super::process_spawn::{PreparedProcessCommand, WatchedProcess, spawn_watched_process};
+use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
 use crate::safe_read::{TrustedRoots, open_bounded_read};
+use crate::save_snapshots::SaveArtifactType;
+use crate::save_snapshots::history::default_closure_observer;
+use crate::save_snapshots::tree_restore::safety::{
+    DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider, ResolvedSaveGame,
+};
 
 pub const ADAPTER_ID: &str = "beebjit";
 pub const PLATFORM_ID: &str = "BBC Micro";
@@ -39,12 +49,17 @@ const EXECUTABLE: &str = "beebjit";
 /// The ROMs a Model B with the default disc controller needs.
 pub const REQUIRED_ROMS: [&str; 3] = ["roms/os12.rom", "roms/basic.rom", "roms/DFS-0.9.rom"];
 
+/// Where beebjit comes from, and where a person is told to put it.
+pub const OFFICIAL_SOURCE: &str = "https://github.com/scarybeasts/beebjit";
+pub const INSTALL_FOLDER: &str = "Applications/beebjit";
+
 const SECTOR: usize = 256;
 /// Two 80-track sides.
 pub const MAX_DISC_BYTES: u64 = 2 * 800 * SECTOR as u64;
 /// A ZIP around one disc image; far above any real one.
 const MAX_ZIP_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ZIP_MEMBERS: usize = 64;
+/// Read-only copies an earlier EmuWiz made for each start are cleared when old.
 const SESSION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,11 +374,11 @@ pub enum InstallationError {
 impl InstallationError {
     pub fn explanation(&self) -> String {
         match self {
-            Self::NotInstalled => {
-                "beebjit is not installed. Install beebjit (a BBC Micro emulator) so that the `beebjit` command is available, then re-check.".into()
-            }
+            Self::NotInstalled => format!(
+                "beebjit, the BBC Micro emulator EmuWiz uses, is not installed. Its official home is {OFFICIAL_SOURCE}, where its author explains how to build it. Put the finished `beebjit` program, with its `roms` folder beside it, in {INSTALL_FOLDER} in your home folder, then re-check. EmuWiz does not supply the BBC's ROMs."
+            ),
             Self::RomsNotFound { executable } => format!(
-                "beebjit was found at {}, but not the folder with its machine ROMs ({}). Put beebjit's `roms` folder beside the program, or in /opt/beebjit, then re-check.",
+                "beebjit was found at {}, but the BBC's ROMs were not ({}). They belong in beebjit's own `roms` folder: put that folder beside the program, or in {INSTALL_FOLDER} in your home folder, then re-check. beebjit's official home is {OFFICIAL_SOURCE}. EmuWiz does not supply these ROMs.",
                 executable.display(),
                 REQUIRED_ROMS.join(", ")
             ),
@@ -440,7 +455,8 @@ pub fn discover() -> Result<Installation, InstallationError> {
 /// exactly this, and becomes beebjit without an extra process.
 const SETARCH: &str = "/usr/bin/setarch";
 
-/// The command line for `disc`, the private copy beebjit will open.
+/// The command line for `disc`, the game's own kept copy, which beebjit may
+/// write.
 pub fn command(installation: &Installation, disc: &Path) -> PreparedProcessCommand {
     command_with(installation, disc, Path::new(SETARCH))
 }
@@ -464,6 +480,8 @@ fn command_with(
         "-autoboot".into(),
         "-swram".into(),
         "4".into(),
+        "-writeable".into(),
+        "-mutable".into(),
     ]);
     PreparedProcessCommand {
         executable,
@@ -476,7 +494,6 @@ fn command_with(
 /// and nowhere else. A symlink, a folder another user owns, or one others
 /// can read or write is refused: nothing is created in it or removed from it.
 struct SessionDir {
-    path: PathBuf,
     fd: std::os::fd::OwnedFd,
 }
 
@@ -520,13 +537,10 @@ fn session_dir(path: &Path) -> Result<SessionDir, String> {
     {
         return Err(refuse("is not private to this user"));
     }
-    Ok(SessionDir {
-        path: path.to_path_buf(),
-        fd,
-    })
+    Ok(SessionDir { fd })
 }
 
-/// Whether `name` is exactly the name [`private_copy`] gives a copy:
+/// Whether `name` is exactly the name an earlier EmuWiz gave a copy:
 /// `bbc-<16 hex>-<pid>-<nanoseconds>.ssd|dsd`.
 fn is_copy_name(name: &str) -> bool {
     let Some(stem) = name
@@ -591,56 +605,101 @@ fn prune(dir: &SessionDir, age: Duration) {
     }
 }
 
-/// Writes the validated bytes to a new read-only file in EmuWiz's own
-/// session folder under `root`.
-fn private_copy(root: &Path, disc: &Disc) -> Result<PathBuf, String> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let dir = session_dir(root)?;
-    prune(&dir, SESSION_AGE);
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let name = format!(
-        "bbc-{}-{}-{unique}.{}",
-        &disc.sha256[..16],
-        std::process::id(),
-        disc.kind.extension()
-    );
-    let c_name = std::ffi::CString::new(name.as_str()).map_err(|e| e.to_string())?;
-    // SAFETY: valid directory descriptor and NUL-terminated name; the result
-    // is checked.
-    let raw = unsafe {
-        libc::openat(
-            dir.fd.as_raw_fd(),
-            c_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o400 as libc::c_uint,
-        )
-    };
-    if raw < 0 {
-        return Err(format!(
-            "cannot create the private disc copy: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: `raw` is a fresh descriptor this function owns.
-    let mut out = unsafe { std::fs::File::from_raw_fd(raw) };
-    out.write_all(&disc.bytes)
-        .map_err(|e| format!("cannot write the private disc copy: {e}"))?;
-    Ok(dir.path.join(name))
-}
-
 /// Re-reads everything that was checked when Play was offered, then starts the
 /// game. `expected_sha256` binds the disc to the one that was checked.
 pub fn launch(content: &Path, expected_sha256: &str) -> Result<WatchedProcess, String> {
     let installation = discover().map_err(|e| e.explanation())?;
     let disc = launch_disc(content, expected_sha256)?;
-    let root = crate::app_dirs::data_dir()
-        .map_err(|e| e.to_string())?
-        .join("bbc-sessions");
-    let copy = private_copy(&root, &disc)?;
-    spawn_watched_process(&command(&installation, &copy))
+    let root = super::game_working_copy::root()?;
+    let kept = keep_disc(
+        &root,
+        content,
+        &disc,
+        &names_in_history,
+        &default_closure_observer(),
+    )?;
+    if let Some(sessions) = root.parent().map(|data| data.join("bbc-sessions"))
+        && sessions.is_dir()
+        && let Ok(old) = session_dir(&sessions)
+    {
+        prune(&old, SESSION_AGE);
+    }
+    spawn_watched_process(&command(&installation, &kept.handed))
         .map_err(|e| format!("beebjit could not start: {e}"))
+}
+
+/// The kept disc the game at `content` saves onto, checked to be one beebjit
+/// will really write: it goes back to a write-protected disc without a word
+/// when it cannot open the file for writing.
+fn keep_disc(
+    root: &Path,
+    content: &Path,
+    disc: &Disc,
+    history: History,
+    observer: &dyn QuiescenceProvider,
+) -> Result<KeptDisk, String> {
+    let real = match super::linked_content::linked_real_file(content) {
+        Some(real) => real?,
+        None => content.to_path_buf(),
+    };
+    let kept = keep_disk_for_row_as(
+        root,
+        content,
+        &real,
+        ADAPTER_ID,
+        history,
+        Some(disc.kind.extension()),
+    )
+    .map_err(|refusal| refusal.reason().to_owned())?;
+    let saved = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&kept.disk)
+        .and_then(|file| file.metadata())
+        .map_err(|e| {
+            format!(
+                "your saved disc for this game ({}) cannot be written, so nothing could be saved: {e}",
+                kept.disk.display()
+            )
+        })?;
+    if saved.len() == 0
+        || saved.len() > MAX_DISC_BYTES
+        || !saved.len().is_multiple_of(SECTOR as u64)
+    {
+        return Err(format!(
+            "your saved disc for this game ({}) is not a whole disc any more. It was left as it is; Reset on this page starts again from the original and keeps it",
+            kept.disk.display()
+        ));
+    }
+    let use_now = match CardWriteLease::acquire(&kept.disk, None) {
+        CardLeaseAttempt::Held(_) => EmulatorQuiescence::Closed,
+        CardLeaseAttempt::Writers => EmulatorQuiescence::CardInUse,
+        CardLeaseAttempt::Changed => EmulatorQuiescence::Unknown,
+        // No lease on this kind of storage (FUSE, a network folder): the
+        // running programs are looked through instead.
+        CardLeaseAttempt::Unavailable => observer.observe(&DirectorySaveBinding {
+            game: ResolvedSaveGame::Unique(format!("emuwiz-bbc-{}", disc.sha256)),
+            emulator: ADAPTER_ID.into(),
+            profile: kept.disk.to_string_lossy().into_owned(),
+            artifact_type: SaveArtifactType::SaveDirectory,
+        }),
+    };
+    match use_now {
+        EmulatorQuiescence::Closed => Ok(kept),
+        EmulatorQuiescence::CardInUse => Err(
+            "this game's saved disc is open in another program. Close it first, so that neither overwrites the other's saves"
+                .into(),
+        ),
+        EmulatorQuiescence::Running => Err(
+            "beebjit is already running, and on this storage EmuWiz cannot tell which disc it has open. Close it first, so that neither overwrites the other's saves"
+                .into(),
+        ),
+        EmulatorQuiescence::Unknown => Err(format!(
+            "EmuWiz cannot check whether another program has this game's saved disc open, so it was not started: two at once could overwrite each other's saves. The disc is {}",
+            kept.disk.display()
+        )),
+    }
 }
 
 /// The disc read now, refused when its content is not what was checked.

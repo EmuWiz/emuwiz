@@ -33,6 +33,35 @@ pub struct RescanReport {
     /// Folders that could not be read this time, with why. Games in them are
     /// left exactly as they were.
     pub folders_not_read: Vec<(PathBuf, String)>,
+    /// What was found instead of games, where the scan knows it.
+    pub palm_data: Option<String>,
+}
+
+/// Says what a folder of Palm data files without any program is, instead of
+/// leaving a person to wonder where its games are.
+pub fn palm_data_line(summary: &ScanPersistSummary) -> Option<String> {
+    let count = summary
+        .skipped_files
+        .iter()
+        .filter(|file| file.is_palm_data())
+        .count();
+    if count == 0 {
+        return None;
+    }
+    // The retained list is bounded, so a huge folder is a minimum.
+    let least = if summary.skipped_files_truncated() {
+        "at least "
+    } else {
+        ""
+    };
+    let (files, them) = if count == 1 {
+        ("file", "it")
+    } else {
+        ("files", "them")
+    };
+    Some(format!(
+        "Palm OS: {least}{count} data {files}, no game found in {them} (a Palm game is a .prc program)."
+    ))
 }
 
 impl RescanReport {
@@ -49,11 +78,20 @@ impl RescanReport {
             skipped: counts.skipped_unsupported_extension + counts.skipped_ambiguous_platform,
             unidentified,
             folders_not_read: summary.folder_errors.clone(),
+            palm_data: palm_data_line(summary),
         }
     }
 
-    /// One plain sentence for the result card.
+    /// One plain sentence for the result card, and what was found instead of
+    /// games.
     pub fn headline(&self) -> String {
+        match &self.palm_data {
+            Some(palm) => format!("{} {palm}", self.result()),
+            None => self.result(),
+        }
+    }
+
+    fn result(&self) -> String {
         if !self.folders_not_read.is_empty() {
             let folders = self.folders_not_read.len();
             return format!(
@@ -210,6 +248,26 @@ mod tests {
         };
         let report = RescanReport::from_summary(&summary, None);
         assert_eq!((report.changed, report.restored), (1, 1));
+    }
+
+    #[test]
+    fn a_folder_of_palm_data_files_says_there_is_no_game_in_it() {
+        let skipped = |name: &str, reason| crate::SkippedFile {
+            path: PathBuf::from(name),
+            reason,
+        };
+        let summary = ScanPersistSummary {
+            skipped_files: vec![
+                skipped("a.pdb", crate::SkipReason::UnsupportedVariant),
+                skipped("b.pdb", crate::SkipReason::UnsupportedVariant),
+                skipped("notes.txt", crate::SkipReason::UnsupportedExtension),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            RescanReport::from_summary(&summary, None).headline(),
+            "Nothing changed. 0 games checked. Palm OS: 2 data files, no game found in them (a Palm game is a .prc program)."
+        );
     }
 
     #[test]

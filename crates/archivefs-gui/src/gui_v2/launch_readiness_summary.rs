@@ -185,6 +185,22 @@ pub(crate) fn project(
             summary.details.extend(snapshot.details());
             summary
         }
+        LaunchReadinessInput::Pocket(snapshot) if snapshot.is_checking() => checking_summary(),
+        LaunchReadinessInput::Pocket(snapshot) => {
+            let mut summary = project_plan(&snapshot.plan(), true, true);
+            if snapshot.launch_request().is_none() {
+                summary.status = ReadinessPresentationState::Blocked;
+                summary.headline = if snapshot.emulator_missing() {
+                    format!("{} needs setup", snapshot.system().emulator())
+                } else {
+                    "This game cannot start yet".into()
+                };
+                summary.explanation = snapshot.reason();
+                summary.primary_action = None;
+            }
+            summary.details.extend(snapshot.details());
+            summary
+        }
         LaunchReadinessInput::Switch(snapshot) if snapshot.is_checking() => checking_summary(),
         LaunchReadinessInput::Switch(snapshot) => {
             use crate::emulator_setup::ryujinx::Blocked;
@@ -214,7 +230,7 @@ pub(crate) fn project(
         LaunchReadinessInput::AtariSt(snapshot) => {
             let mut summary = project_plan(&snapshot.plan(), true, true);
             summary.status = ReadinessPresentationState::Blocked;
-            summary.headline = "Atari ST / Hatari readiness".into();
+            summary.headline = "This Atari ST game cannot start yet".into();
             summary.explanation = snapshot.reason();
             summary.identity = IdentitySummary::NeedsReview;
             summary.primary_action = None;
@@ -1284,6 +1300,8 @@ fn human_emulator_name(adapter_id: &str) -> String {
         "mame" => "MAME",
         "amiberry" => "Amiberry",
         "fsuae" => "FS-UAE",
+        "freej2me" => "FreeJ2ME-Plus",
+        "pumpkinos" => "PumpkinOS",
         other => other,
     }
     .into()

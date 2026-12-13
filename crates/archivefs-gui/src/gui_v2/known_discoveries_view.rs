@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownLoading, KnownRefreshReport,
-    KnownTier, MuseumKind, PREVIOUS_LIST_NAME, load_known_discoveries, refresh_known_discoveries,
-    undo_refresh,
+    KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownGame, KnownGap,
+    KnownLoading, KnownRefreshReport, KnownTier, MuseumKind, PREVIOUS_LIST_NAME,
+    load_known_discoveries, refresh_known_discoveries, undo_refresh,
 };
 use eframe::egui;
 
@@ -48,8 +48,13 @@ pub(super) struct KnownView {
     /// The Museum group being browsed; `None` shows nothing until a search.
     kind: Option<MuseumKind>,
     /// Entries for the picked game, recomputed only when the game changes.
-    for_game: Vec<(KnownDiscovery, KnownFit, bool)>,
-    for_game_key: Option<(String, String, Option<String>)>,
+    for_game: Vec<(KnownDiscovery, KnownFit, Option<KnownGap>)>,
+    /// What was known about the game then: an identification made since
+    /// matches again.
+    for_game_key: Option<KnownGame>,
+    /// How many entries matched, also those not listed.
+    for_game_total: usize,
+    pub(super) in_library: super::museum_library::InLibrary,
     /// The game whose exhibits the Museum page shows first.
     museum_game: Option<Box<Game>>,
     /// Where the loaded list lives; its `evidence` folder holds screenshots.
@@ -71,6 +76,8 @@ impl Default for KnownView {
             kind: None,
             for_game: Vec::new(),
             for_game_key: None,
+            for_game_total: 0,
+            in_library: Default::default(),
             museum_game: None,
             list_folder: None,
             thumbs: Thumbs::default(),
@@ -289,6 +296,31 @@ impl KnownView {
         }
     }
 
+    /// The list, once it has been read.
+    pub(super) fn list(&self) -> Option<&Arc<KnownDiscoveries>> {
+        match &self.load {
+            Load::Ready(list) => Some(list),
+            _ => None,
+        }
+    }
+
+    /// Fills `for_game` with the list's entries for `game`, once for what is
+    /// known about it. A few table lookups: nothing is read or hashed.
+    fn match_game(&mut self, list: &KnownDiscoveries, game: &Game) {
+        let key = super::museum_library::known_game(game);
+        if self.for_game_key.as_ref() == Some(&key) {
+            return;
+        }
+        let found = list.for_game(&key);
+        self.for_game_total = found.len();
+        self.for_game = found
+            .into_iter()
+            .take(MAX_ROWS)
+            .map(|found| (found.entry.clone(), found.fit(), found.gap))
+            .collect();
+        self.for_game_key = Some(key);
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
         self.show_with(ui, game, true);
     }
@@ -382,30 +414,6 @@ impl KnownView {
         }
     }
 
-    /// Fills `for_game` with the list's entries for `game`, once per game.
-    fn match_game(&mut self, list: &KnownDiscoveries, game: &Game) {
-        let file_sha1 = game_sha1(game);
-        let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
-        if self.for_game_key.as_ref() != Some(&key) {
-            let mut kept: Vec<(KnownDiscovery, KnownFit, bool)> = list
-                .for_game(&game.platform, &game.title, file_sha1.as_deref())
-                .into_iter()
-                .map(|entry| {
-                    (
-                        entry.clone(),
-                        entry.fit(file_sha1.as_deref()),
-                        entry.is_truncated_name_match(&game.title),
-                    )
-                })
-                .collect();
-            // Confirmed first, then possible, unchecked and other versions.
-            kept.sort_by_key(|(entry, fit, _)| (*fit, entry.tier()));
-            kept.truncate(MAX_ROWS);
-            self.for_game = kept;
-            self.for_game_key = Some(key);
-        }
-    }
-
     /// The verified exhibits for `game`, best fit first, from the same list
     /// and matching as the Museum page. Another version's exhibits are left
     /// out. Empty while the list is being read.
@@ -442,9 +450,25 @@ impl KnownView {
         );
     }
 
-    #[cfg(test)]
     pub(super) fn museum_game(&self) -> Option<i64> {
         self.museum_game.as_ref().map(|game| game.archive.id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn museum_facts(&self) -> Option<KnownGame> {
+        (self.museum_game.as_deref()).map(super::museum_library::known_game)
+    }
+
+    /// Takes in what the library has learned about that game since.
+    pub(super) fn update_museum_game(&mut self, library: &super::library::Library) {
+        use super::museum_library::known_game;
+        if let Some(shown) = &mut self.museum_game
+            && let Some(now) = library.game(shown.archive.id)
+            && (known_game(now) != known_game(shown)
+                || now.archive.absolute_path != shown.archive.absolute_path)
+        {
+            **shown = now.clone();
+        }
     }
 
     /// Opens the Museum page on this game's exhibits, or on all (`None`).
@@ -459,16 +483,17 @@ impl KnownView {
             if self.for_game.is_empty() {
                 ui.label(
                     egui::RichText::new(
-                        "Nothing in your list has this exact system and game name. Other regions \
-                         and revisions are never matched by name.",
+                        "Nothing in your list matches this game's checksum, catalogue name, \
+                         serial or title.",
                     )
                     .size(kit::BODY),
                 );
             } else {
                 ui.label(
                     egui::RichText::new(
-                        "Only an entry whose complete SHA-1 equals your file's is confirmed. \
-                         Nothing here is applied for you: read it and try it yourself.",
+                        "Verified for your version means the game's complete checksum is the one \
+                         the entry was made for. A possible match shares the title or serial only, \
+                         and EmuWiz never starts it or turns it on for you.",
                     )
                     .size(kit::SMALL)
                     .color(blue::SECONDARY_TEXT),
@@ -480,8 +505,18 @@ impl KnownView {
                     explore: &mut self.explore,
                     want: &mut want,
                 };
-                for (entry, fit, truncated) in &self.for_game {
-                    row(ui, entry, Some(*fit), *truncated, &mut env);
+                for (entry, fit, gap) in &self.for_game {
+                    row(ui, entry, Some(*fit), gap.as_ref(), &mut env);
+                }
+                if self.for_game_total > self.for_game.len() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "The nearest {} of {} are shown. Search below for the rest.",
+                            self.for_game.len(),
+                            self.for_game_total
+                        ))
+                        .size(kit::SMALL),
+                    );
                 }
                 if let Some(entry) = want {
                     let rom = game.archive.absolute_path.clone();
@@ -573,7 +608,7 @@ impl KnownView {
                     want: &mut want,
                 };
                 for entry in &featured {
-                    row(ui, entry, None, false, &mut env);
+                    row(ui, entry, None, None, &mut env);
                 }
             }
             return;
@@ -598,7 +633,7 @@ impl KnownView {
             want: &mut want,
         };
         for entry in &self.found {
-            row(ui, entry, None, false, &mut env);
+            row(ui, entry, None, None, &mut env);
         }
     }
 }
@@ -617,7 +652,8 @@ fn wrap_chip(ui: &mut egui::Ui, text: &str, tone: Chip) {
         .size()
         .x
         + 40.0;
-    if ui.available_width() < wanted.min(ui.max_rect().width()) {
+    // Before the wrap: `available_width` says a full line once nothing is left.
+    if ui.available_size_before_wrap().x < wanted.min(ui.max_rect().width()) {
         ui.end_row();
     }
     kit::status_chip(ui, text, tone);
@@ -719,14 +755,12 @@ fn explore_section(
             return;
         }
         Some(KnownFit::Exact) => {}
-        // A disc is rarely hashed in the library; Explore hashes it itself
-        // before anything starts.
+        // A disc or a game folder is rarely hashed in the library; Explore
+        // checks it itself before anything starts.
         Some(KnownFit::Unchecked)
-            if entry
-                .launch
-                .as_ref()
-                .is_some_and(|l| ["pcsx_rearmed_libretro", "pcsx2"].contains(&l.core.as_str())) => {
-        }
+            if entry.launch.as_ref().is_some_and(|l| {
+                ["pcsx_rearmed_libretro", "pcsx2", "scummvm"].contains(&l.core.as_str())
+            }) => {}
         Some(_) => {
             ui.label(
                 egui::RichText::new(
@@ -755,9 +789,20 @@ fn explore_section(
         );
     }
     let mine = env.explore.entry() == Some(entry.id.as_str());
-    if kit::primary_button(ui, "Explore this in a disposable session").clicked()
-        && !env.explore.busy()
-    {
+    let button = if fit == Some(KnownFit::Exact) {
+        "Explore this in a disposable session"
+    } else {
+        ui.label(
+            egui::RichText::new(
+                "Your disc's checksum is not known yet. It is checked first, and nothing starts \
+                 unless it is the exact version this was verified on.",
+            )
+            .size(kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
+        "Check my disc, then explore"
+    };
+    if kit::primary_button(ui, button).clicked() && !env.explore.busy() {
         *env.want = Some(entry.clone());
     }
     if env.explore.busy() && !mine {
@@ -769,8 +814,7 @@ fn explore_section(
         match &*env.explore {
             Explore::Preparing { .. } => {
                 ui.label(
-                    egui::RichText::new("Checking your game and core, then starting RetroArch…")
-                        .size(kit::BODY),
+                    egui::RichText::new("Checking your game, then starting it…").size(kit::BODY),
                 );
             }
             Explore::Running { instructions, .. } => {
@@ -790,20 +834,11 @@ fn explore_section(
     }
 }
 
-/// The game's SHA-1 when a DAT match or a saved hash knows it.
-fn game_sha1(game: &Game) -> Option<String> {
-    [&game.dat_exact_hashes, &game.saved_hashes]
-        .into_iter()
-        .flatten()
-        .find_map(|hashes| hashes.sha1.clone())
-        .filter(|sha1| !sha1.trim().is_empty())
-}
-
 fn row(
     ui: &mut egui::Ui,
     entry: &KnownDiscovery,
     fit: Option<KnownFit>,
-    truncated: bool,
+    gap: Option<&KnownGap>,
     env: &mut RowEnv<'_>,
 ) {
     let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
@@ -820,6 +855,15 @@ fn row(
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
+            match fit {
+                Some(KnownFit::Exact) => {
+                    wrap_chip(ui, "Verified for your version", Chip::Good);
+                }
+                Some(_) => {
+                    wrap_chip(ui, "Possible match", Chip::Attention);
+                }
+                None => {}
+            }
             wrap_chip(ui, tier.label(), chip);
             for kind in entry.kinds() {
                 match kind {
@@ -845,19 +889,6 @@ fn row(
                     "publicly_documented" => wrap_chip(ui, "Public reference", Chip::Neutral),
                     _ => wrap_chip(ui, "Source not classified", Chip::Neutral),
                 };
-            }
-            match fit {
-                Some(KnownFit::Exact) => {
-                    wrap_chip(ui, "Matches your file exactly", Chip::Good);
-                }
-                Some(_) => {
-                    wrap_chip(
-                        ui,
-                        "Same title, not confirmed for your file",
-                        Chip::Attention,
-                    );
-                }
-                None => {}
             }
         });
         ui.label(
@@ -895,14 +926,11 @@ fn row(
                 .color(blue::SECONDARY_TEXT),
             );
         }
-        if truncated {
+        if let Some(gap) = gap {
             ui.label(
-                egui::RichText::new(
-                    "The name in the list is a shortened N64 header name that begins this title: \
-                     a possible match, not confirmed.",
-                )
-                .size(kit::SMALL)
-                .color(blue::SECONDARY_TEXT),
+                egui::RichText::new(gap.explain())
+                    .size(kit::BODY)
+                    .color(ui.visuals().warn_fg_color),
             );
         }
         if entry.has_kind(MuseumKind::Playable) {
@@ -910,6 +938,8 @@ fn row(
             ui.label(
                 egui::RichText::new(if entry.recipe_verified_in_retroarch() {
                     "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
+                } else if entry.launch.as_ref().is_some_and(|l| l.core == "scummvm") {
+                    "Recipe checked in ScummVM itself."
                 } else {
                     "Recipe checked in the test host only. Not yet shown working through EmuWiz."
                 })
@@ -1221,7 +1251,7 @@ mod tests {
                             want: &mut want,
                         };
                         for entry in list.search("", 10) {
-                            row(ui, entry, None, false, &mut env);
+                            row(ui, entry, None, None, &mut env);
                         }
                     });
                 });
@@ -1229,5 +1259,140 @@ mod tests {
         }
         // Every entry is a plain, never-enabled record.
         assert_eq!(list.search("", 10).len(), 4);
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// A verified, ready-to-play discovery for a cartridge or a disc.
+    fn playable(system: &str, core: &str) -> Arc<KnownDiscoveries> {
+        let text = serde_json::json!({"version": 2, "entries": [{
+            "id": "warp", "system": system, "game": "Zed (USA)", "title": "Warp room",
+            "tier": "verified", "sha1": SHA, "verification": "retroarch_verified",
+            "native": {"format": "retroarch_cht", "code": "ABCD-1234"},
+            "launch": {"core": core, "rom_sha1": SHA, "verified_with": "RetroArch 1.22.2"},
+        }]});
+        Arc::new(parse_known_discoveries(text.to_string().as_bytes()).unwrap())
+    }
+
+    fn game(title: &str, platform: &str) -> Game {
+        Game::from_archive(super::super::tests::archive(1, title, Some(platform)))
+    }
+
+    fn drawn(list: &Arc<KnownDiscoveries>, game: &Game) -> Vec<String> {
+        let mut view = KnownView {
+            load: Load::Ready(list.clone()),
+            ..KnownView::default()
+        };
+        // Other sections list the same entry without a game; only the rows
+        // for this game are of interest.
+        view.query = "nothing matches this".into();
+        let context = egui::Context::default();
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 2400.0),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| view.show(ui, Some(game)));
+            },
+        );
+        super::super::tests::text(&output)
+    }
+
+    fn says(texts: &[String], words: &str) -> bool {
+        texts.iter().any(|text| text.contains(words))
+    }
+
+    #[test]
+    fn a_possible_match_never_offers_explore_and_a_verified_one_does() {
+        let system = "Sega - Mega Drive - Genesis";
+        let list = playable(system, "genesis_plus_gx_libretro");
+        let sha = |sha1: &str| {
+            Some(Box::new(super::super::library::VerifiedContent {
+                names: Vec::new(),
+                sha1: Some(sha1.into()),
+            }))
+        };
+        // Not identified, another region, another revision, another checksum,
+        // and another checksum under a verified catalogue name.
+        let mut other = game("Zed (USA)", "MegaDrive");
+        other.verified_content = sha(&"f".repeat(40));
+        let mut named = other.clone();
+        named.verified_content.as_mut().unwrap().names = vec!["Zed (USA)".into()];
+        for possible in [
+            game("Zed (USA)", "MegaDrive"),
+            game("Zed (Japan)", "MegaDrive"),
+            game("Zed (USA) (Rev 1)", "MegaDrive"),
+            other.clone(),
+            named,
+        ] {
+            let texts = drawn(&list, &possible);
+            assert!(says(&texts, "Possible match"), "{texts:?}");
+            assert!(!says(&texts, "then explore"), "{texts:?}");
+            assert!(!says(&texts, "Explore this"), "{texts:?}");
+        }
+        // A code for a version known to be another one is not offered to copy.
+        assert!(!says(&drawn(&list, &other), "Copy code"));
+        // The same game, identified since, under any name.
+        let mut verified = game("renamed", "MegaDrive");
+        verified.verified_content = sha(SHA);
+        let texts = drawn(&list, &verified);
+        assert!(
+            says(&texts, "Explore this in a disposable session"),
+            "{texts:?}"
+        );
+        assert!(!says(&texts, "Possible match, "), "{texts:?}");
+        // A demo of it is not it.
+        let texts = drawn(&list, &game("Zed (USA) (Demo)", "MegaDrive"));
+        assert!(says(&texts, "Nothing in your list matches"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_disc_without_a_checksum_is_checked_first_and_says_so() {
+        let list = playable("Sony - PlayStation", "pcsx_rearmed_libretro");
+        let texts = drawn(&list, &game("Zed (USA)", "PSX"));
+        assert!(says(&texts, "Check my disc, then explore"), "{texts:?}");
+        assert!(says(&texts, "nothing starts unless"), "{texts:?}");
+        assert!(!says(&texts, "Explore this in a disposable session"));
+        let texts = drawn(&list, &game("Zed (Europe)", "PSX"));
+        assert!(!says(&texts, "then explore"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_full_line_of_chips_never_squeezes_the_next_one() {
+        let context = egui::Context::default();
+        for width in 300..460 {
+            let mut heights = Vec::new();
+            let _ = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    ui.set_max_width(width as f32);
+                    ui.horizontal_wrapped(|ui| {
+                        for text in ["Verified", "Public reference", "Verified for your version"] {
+                            wrap_chip(ui, text, Chip::Good);
+                            heights.push(ui.min_rect().height());
+                        }
+                    });
+                });
+            });
+            assert!(heights[2] < 120.0, "{width}: {heights:?}");
+        }
+    }
+
+    #[test]
+    fn an_identification_made_while_the_page_is_open_is_taken_in() {
+        let list = playable("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
+        let mut view = KnownView::default();
+        let mut game = game("Zed (USA)", "MegaDrive");
+        view.match_game(&list, &game);
+        assert_eq!(view.for_game[0].1, KnownFit::Unchecked);
+        game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+            names: vec!["Zed (USA)".into()],
+            sha1: Some(SHA.into()),
+        }));
+        view.match_game(&list, &game);
+        assert_eq!(view.for_game[0].1, KnownFit::Exact);
     }
 }

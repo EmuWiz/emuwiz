@@ -293,3 +293,51 @@ fn the_click_time_request_passes_core_preflight_and_binds_tos_evidence() {
         .is_err()
     );
 }
+
+/// EmuTOS never takes a disk from something that already plays it, and
+/// without one the verified disk's page says what to get.
+#[test]
+fn emutos_is_only_considered_when_nothing_else_can_play() {
+    let fixture = fixture();
+    let identity = identity(&fixture.disk);
+    let (mut playable, _) = plan_for(
+        &fixture,
+        Some(identity.game_key.clone()),
+        FirmwareReadiness::Verified,
+    );
+    let inputs = crate::emulator_setup::hatari_dat::inputs_for(
+        &fixture.disk,
+        &identity,
+        &fixture.roots,
+        &|_| Vec::new(),
+    )
+    .unwrap();
+    let before = format!("{playable:?}");
+    crate::emulator_setup::hatari_dat::let_emutos_stand_in(
+        &fixture.disk,
+        &inputs,
+        &mut playable,
+        |_| panic!("a plan that can play is not made again"),
+    );
+    assert_eq!(format!("{playable:?}"), before);
+
+    std::fs::remove_file(&fixture.tos).unwrap();
+    let key = Some(identity.game_key.clone());
+    let (mut blocked, _) = plan_for(&fixture, key.clone(), FirmwareReadiness::Missing);
+    crate::emulator_setup::hatari_dat::let_emutos_stand_in_at(
+        &fixture.disk,
+        &inputs,
+        &mut blocked,
+        &fixture.roots,
+        |profiles| plan_for(&fixture, key, profiles[0].firmware).0,
+    );
+    let candidate = &blocked.candidates[0];
+    assert_eq!(candidate.readiness, LaunchReadiness::Blocked);
+    assert!(
+        candidate.blockers.iter().any(|blocker| blocker
+            .detail
+            .contains(archivefs_core::launch::hatari_emutos::OFFICIAL_SOURCE)),
+        "{:?}",
+        candidate.blockers
+    );
+}

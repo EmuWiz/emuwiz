@@ -1,7 +1,8 @@
 //! Emulator Setup's program choice for the native emulators whose setup is
-//! their own setup file (Atari800, Caprice32).
+//! their own setup file (Atari800, Caprice32), and for the two a person
+//! unpacks anywhere (FreeJ2ME-Plus, PumpkinOS).
 //!
-//! Neither is in [`crate::emulator_setup_overrides`]: their program is not a
+//! None is in [`crate::emulator_setup_overrides`]: their program is not a
 //! discovery-root override but the `executable` field of the emulator's own
 //! setup, which the Launch page's setup panel already edits ("Use this
 //! program"). This card control writes that same field through the same
@@ -15,12 +16,15 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui;
 
+use archivefs_core::launch::pocket::{self, PocketSystem};
+
 use crate::ui::{components as widgets, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeProgram {
     Atari800,
     Caprice32,
+    Pocket(PocketSystem),
 }
 
 impl NativeProgram {
@@ -28,7 +32,10 @@ impl NativeProgram {
         match adapter_id {
             "atari800" if cfg!(target_os = "linux") => Some(Self::Atari800),
             "caprice32" if cfg!(target_os = "linux") => Some(Self::Caprice32),
-            _ => None,
+            _ => PocketSystem::ALL
+                .into_iter()
+                .find(|system| cfg!(target_os = "linux") && system.adapter_id() == adapter_id)
+                .map(Self::Pocket),
         }
     }
 
@@ -36,6 +43,27 @@ impl NativeProgram {
         match self {
             Self::Atari800 => "Atari800",
             Self::Caprice32 => "Caprice32",
+            Self::Pocket(system) => system.emulator(),
+        }
+    }
+
+    /// What is searched when nothing was chosen.
+    fn searched(self) -> &'static str {
+        match self {
+            Self::Pocket(_) => "in ~/Applications, ~/.local/share and /opt",
+            _ => "on PATH",
+        }
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Self::Pocket(PocketSystem::Phone) => {
+                "Choose freej2me_plus.jar from the unpacked download. Nothing else needs setting up."
+            }
+            Self::Pocket(PocketSystem::Palm) => {
+                "Choose the program \"pumpkin\" inside the unpacked folder. Nothing else needs setting up."
+            }
+            _ => LAUNCH_PAGE_NOTE,
         }
     }
 
@@ -45,6 +73,7 @@ impl NativeProgram {
             match self {
                 Self::Atari800 => crate::launch_readiness_page::atari800::selected_program(),
                 Self::Caprice32 => crate::launch_readiness_page::caprice32::selected_program(),
+                Self::Pocket(system) => pocket::selected_program(system),
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -61,6 +90,7 @@ impl NativeProgram {
             match self {
                 Self::Atari800 => crate::launch_readiness_page::atari800::select_program(path),
                 Self::Caprice32 => crate::launch_readiness_page::caprice32::select_program(path),
+                Self::Pocket(system) => pocket::select_program(system, &path),
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -111,14 +141,18 @@ pub(crate) fn show(ui: &mut egui::Ui, program: NativeProgram, state: &mut Native
             Some(path) => ui.label(egui::RichText::new(path.display().to_string()).small()),
             None => ui.label(
                 egui::RichText::new(format!(
-                    "None selected - EmuWiz looks for {} on PATH",
-                    program.name()
+                    "None selected - EmuWiz looks for {} {}",
+                    program.name(),
+                    program.searched()
                 ))
                 .small()
                 .color(theme::muted(ui)),
             ),
         };
     });
+    if let NativeProgram::Pocket(system) = program {
+        ui.hyperlink_to("Official download page", system.download_page());
+    }
     let busy = state.saving.is_some();
     let slot = egui::Id::new(("native_program_pick", program.name()));
     if widgets::action_button(
@@ -152,7 +186,7 @@ pub(crate) fn show(ui: &mut egui::Ui, program: NativeProgram, state: &mut Native
         ui.label(message.as_str());
     }
     ui.label(
-        egui::RichText::new(LAUNCH_PAGE_NOTE)
+        egui::RichText::new(program.note())
             .small()
             .color(theme::muted(ui)),
     );
