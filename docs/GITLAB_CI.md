@@ -49,7 +49,7 @@ private, and SARIF travels only through GitHub code scanning.
 | GitLab unreachable, runner fault, cancelled, timed out (90 to 100 minutes) | status `error` |
 | Too few GitLab minutes, or the count cannot be read | status `error`, nothing started |
 | CodeQL found something new, or its result was refused | status `failure` or `error`; GitHub scans itself |
-| Coordinator not running | no status; `Analyze (rust)` waits 6 minutes and scans itself |
+| Coordinator not running | no status; `Analyze (rust)` stays failed until someone reruns it, which scans natively |
 
 To retry a failed job on the same commit, remove the label, wait 2 minutes and add it again.
 
@@ -61,8 +61,10 @@ does not mean those tests passed; GitHub runs them for real.
 ## Minutes and time
 
 50,000 compute minutes a month, charged at 0.5 per runner minute. Roughly: CodeQL 25 (about 48
-minutes on a 16-core runner), tests 14, build 10, lint 6. A labelled pull request whose
-coordinator stops part way makes `Analyze (rust)` wait up to 75 minutes before it scans. New jobs are refused above
+minutes on a 16-core runner), tests 14, build 10, lint 6. No GitHub runner waits for GitLab: the first attempt of `Analyze (rust)`
+ends red with "Waiting for GitLab", and the coordinator reruns that job when GitLab has
+answered (success, failure or its own time limit). A rerun never defers, so rerunning it by
+hand always scans natively if there is nothing to adopt. New jobs are refused above
 48,500 (`GITLAB_ROUTE_CAP`). `gitlab-ci usage` shows the count, worked out from the job list.
 
 ## Who is trusted

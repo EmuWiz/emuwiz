@@ -2,11 +2,13 @@
 """GitHub <-> GitLab route for EmuWiz: GitHub controls, GitLab only adds compute.
 
   gitlab_route.py tick            on the coordinating machine (timer): start, watch and report GitLab jobs
-  gitlab_route.py await           in GitHub's `Analyze (rust)` job: take a verified GitLab analysis, or say scan here
+  gitlab_route.py await           in GitHub's `Analyze (rust)` job: take a verified GitLab analysis, scan here, or defer
 
 A pull request asks for GitLab jobs with labels (gitlab-codeql, gitlab-test, gitlab-build, gitlab-lint); only branches
 of this repository are dispatched, never forks. Every result is bound to one exact commit. Anything missing, failed,
 late or inconsistent is reported as failure or error, never success; `await` answers "scan here" on any doubt.
+No GitHub runner waits for GitLab: while the result is not there, the job's first attempt fails at once ("defer") and
+the coordinator reruns it when GitLab has answered. A later attempt never defers.
 GitHub holds no GitLab credential. The GitLab token stays in its file and is only used through the `gl` helper.
 See docs/GITLAB_CI.md.
 """
@@ -122,51 +124,50 @@ def pick_upload(analyses: list, head: str, tree: str, native: dict, info=commit_
     return None
 
 
-def await_analysis(pr: int, head: str, checkout_sha: str, out: pathlib.Path, *, sleep=time.sleep, clock=time.monotonic) -> bool:
-    """True only when `out` holds a verified GitLab analysis of this checkout with no result main does not already have."""
+def await_analysis(pr: int, head: str, checkout_sha: str, out: pathlib.Path, attempt: int = 1) -> str:
+    """"used": `out` holds a verified GitLab analysis of this checkout with no result main does not already have.
+    "defer": GitLab has not answered yet; end this job now and let the coordinator rerun it. "scan": scan here.
+    Never waits."""
     def say(text):
         print(f"gitlab route: {text}", flush=True)
 
     if not (SHA_RE.match(head) and SHA_RE.match(checkout_sha)):
         say("bad commit id; scanning here")
-        return False
+        return "scan"
     if "gitlab-codeql" not in labels_of(pr):
         say("pull request has no gitlab-codeql label; scanning here")
-        return False
-    t0 = clock()
-    while True:
-        statuses = [s for s in gh_json(f"repos/{REPO}/commits/{head}/statuses?per_page=100")
-                    if s.get("context") == UPLOAD_CONTEXT and (s.get("creator") or {}).get("login") == OWNER]
-        state = statuses[0]["state"] if statuses else None
-        waited = clock() - t0
-        if state == "success":
-            break
-        if state not in (None, "pending"):
-            say(f"GitLab reported {state}: {statuses[0].get('description')}; scanning here")
-            return False
-        if waited > (6 * 60 if state is None else 75 * 60):
-            say(("nobody dispatched this commit" if state is None else "GitLab took too long") + "; scanning here")
-            return False
-        sleep(30)
+        return "scan"
+    statuses = [s for s in gh_json(f"repos/{REPO}/commits/{head}/statuses?per_page=100")
+                if s.get("context") == UPLOAD_CONTEXT and (s.get("creator") or {}).get("login") == OWNER]
+    state = statuses[0]["state"] if statuses else None
+    if state in (None, "pending"):
+        if attempt > 1:
+            say("no GitLab result on a rerun; scanning here")
+            return "scan"
+        say("GitLab has not answered yet; ending this job so it holds no runner")
+        return "defer"
+    if state != "success":
+        say(f"GitLab reported {state}: {statuses[0].get('description')}; scanning here")
+        return "scan"
     native = main_native_analysis()
     tree, _ = commit_info(checkout_sha)
     analyses = gh_json(f"repos/{REPO}/code-scanning/analyses?ref=refs/pull/{int(pr)}/merge&per_page=50")
     found = pick_upload(analyses, head, tree, native)
     if not found:
         say("no uploaded analysis matches this tree, head, CodeQL version and rule count; scanning here")
-        return False
+        return "scan"
     sarif = gh_sarif(found["id"])
     new = result_keys(sarif) - result_keys(gh_sarif(native["id"]))
     if new:
         say(f"the GitLab analysis has {len(new)} result(s) main does not have; scanning here")
-        return False
+        return "scan"
     for one in sarif["runs"]:  # these describe the upload, not this job
         one.pop("versionControlProvenance", None)
         one.pop("conversion", None)
     out.write_text(json.dumps(sarif))
     say(f"accepted analysis {found['id']} of {found['commit_sha']} ({found['results_count']} results, "
         f"{found['rules_count']} rules, CodeQL {found['tool']['version']}); same tree as {checkout_sha}")
-    return True
+    return "used"
 
 
 # ------------------------------------------------------------------------------------------------ coordinator side
@@ -334,7 +335,25 @@ class Coordinator:
     def finish(self, entry, state, description):
         self.post(entry["head"], self.context(entry["mode"]), state, description, entry.get("url", ""))
         entry.update(phase="done", result=state, description=description)
+        if entry["mode"] == "codeql":
+            entry["rerun"] = True   # `Analyze (rust)` may have ended to free its runner
         self.save()
+
+    def rerun_deferred(self, entry) -> bool:
+        """Rerun this head's `Analyze (rust)` if it failed on its first attempt. False: look again next tick."""
+        head = entry["head"]
+        if gh_json(f"repos/{REPO}/pulls/{int(entry['pr'])}")["head"]["sha"] != head:
+            return True   # a newer head has its own run
+        runs = gh_json(f"repos/{REPO}/actions/workflows/codeql.yml/runs?head_sha={head}&event=pull_request&per_page=10")
+        runs = sorted(runs["workflow_runs"], key=lambda r: r["id"])
+        if not runs or runs[-1]["status"] != "completed":
+            return False   # not there yet, or still running: a job cannot be rerun before its run ends
+        jobs = gh_json(f"repos/{REPO}/actions/runs/{int(runs[-1]['id'])}/jobs?filter=latest&per_page=100")["jobs"]
+        for job in jobs:
+            if job["name"] == "Analyze (rust)" and job["conclusion"] == "failure" and job["run_attempt"] == 1:
+                run(["gh", "api", f"repos/{REPO}/actions/jobs/{int(job['id'])}/rerun", "-X", "POST"])
+                self.log(f"reran Analyze (rust) of {head[:8]}")
+        return True
 
     def cancel(self, entry, why):
         if entry.get("phase") != "running":
@@ -469,7 +488,7 @@ class Coordinator:
                 except Fail as e:
                     errors += 1
                     self.log(f"{key}: could not cancel: {e}")
-            elif not want:
+            elif not want and not entry.get("rerun"):
                 del self.state[key]   # so that removing and re-adding the label asks again
                 self.save()
         for key, want in wanted.items():
@@ -494,6 +513,16 @@ class Coordinator:
                     except Fail as e2:
                         self.log(f"{key}: could not report: {e2}")
                 self.save()
+        for key, entry in list(self.state.items()):
+            if entry.get("phase") != "done" or not entry.get("rerun"):
+                continue
+            try:
+                if self.rerun_deferred(entry):
+                    entry["rerun"] = False
+                    self.save()
+            except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                errors += 1
+                self.log(f"{key}: could not rerun Analyze (rust): {type(e).__name__}: {e}")
         return 1 if errors else 0
 
 
@@ -581,14 +610,14 @@ def main(argv) -> int:
                 return 1
     if argv[:1] == ["await"] and len(argv) == 5:
         pr, head, sha, out = argv[1:]
-        used = False
+        answer = "scan"
         try:
-            used = await_analysis(int(pr), head, sha, pathlib.Path(out))
+            answer = await_analysis(int(pr), head, sha, pathlib.Path(out), int(os.environ.get("ATTEMPT", "1")))
         except Exception as e:  # any doubt at all: scan here
             print(f"gitlab route: {type(e).__name__}: {e}; scanning here", flush=True)
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-                f.write(f"used={'true' if used else 'false'}\n")
+                f.write(f"used={'true' if answer == 'used' else 'false'}\ndefer={'true' if answer == 'defer' else 'false'}\n")
         return 0
     print(__doc__, file=sys.stderr)
     return 2

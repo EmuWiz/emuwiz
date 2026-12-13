@@ -95,7 +95,6 @@ class Await(unittest.TestCase):
         g.gh_json, g.gh_sarif = self.gh, lambda i: sarif(("x",) if i == 1 else self.findings)
         self.tmp = tempfile.TemporaryDirectory()
         self.out = pathlib.Path(self.tmp.name) / "o.sarif"
-        self.now = 0
 
     def tearDown(self):
         g.gh_json, g.gh_sarif = self.old
@@ -112,23 +111,21 @@ class Await(unittest.TestCase):
             return [self.upload]
         return {"tree": {"sha": TREE}, "parents": [{"sha": p} for p in self.parents]}
 
-    def go(self):
-        def sleep(s):
-            self.now += s
+    def go(self, attempt=1):
         with contextlib.redirect_stdout(io.StringIO()):
-            return g.await_analysis(7, HEAD, MERGE, self.out, sleep=sleep, clock=lambda: self.now)
+            return g.await_analysis(7, HEAD, MERGE, self.out, attempt)
 
     def test_accepts_a_matching_upload(self):
-        self.assertTrue(self.go())
+        self.assertEqual(self.go(), "used")
         self.assertTrue(self.out.exists())
 
+    def test_an_unfinished_result_defers_once_and_a_rerun_never_waits(self):
+        for statuses in ([], [dict(self.statuses[0], state="pending")]):
+            self.statuses = statuses
+            self.assertEqual((self.go(1), self.go(2)), ("defer", "scan"))
+            self.assertFalse(self.out.exists())
+
     def test_refusals(self):
-        def none():
-            self.statuses = []
-
-        def stuck():
-            self.statuses[0]["state"] = "pending"
-
         def failed():
             self.statuses[0].update(state="failure", description="d")
 
@@ -153,13 +150,13 @@ class Await(unittest.TestCase):
         def fewer_rules():
             self.upload["rules_count"] = 1
 
-        for case in (none, stuck, failed, forged, unlabelled, new_finding, other_head, native_only, old_version, fewer_rules):
+        for case in (failed, forged, unlabelled, new_finding, other_head, native_only, old_version, fewer_rules):
             with self.subTest(case.__name__):
                 self.tmp.cleanup()
                 g.gh_json, g.gh_sarif = self.old
                 self.setUp()
                 case()
-                self.assertFalse(self.go())
+                self.assertEqual(self.go(2 if case is forged else 1), "scan")   # a forged status is ignored
                 self.assertFalse(self.out.exists())
 
 
@@ -315,6 +312,30 @@ class Tick(unittest.TestCase):
                 setattr(g, n, old[n])
         self.assertEqual((entry["result"], self.states()), ("success", ["success"]))
         self.assertIn("not uploaded", entry["description"])
+
+    def test_a_deferred_job_is_rerun_once_its_run_has_ended(self):
+        calls, run_state = [], {"status": "in_progress"}
+
+        def gh(path, *a, **k):
+            if "/pulls/" in path:
+                return {"head": {"sha": HEAD}}
+            if "/workflows/" in path:
+                return {"workflow_runs": [dict(run_state, id=5)]}
+            return {"jobs": [{"id": 9, "name": "Analyze (rust)", "conclusion": "failure", "run_attempt": 1}]}
+
+        old = g.gh_json, g.run
+        g.gh_json, g.run = gh, lambda argv, **k: calls.append(argv) or b""
+        try:
+            entry = {"pr": 7, "head": HEAD}
+            self.assertFalse(self.c.rerun_deferred(entry))
+            self.assertEqual(calls, [])
+            run_state["status"] = "completed"
+            self.assertTrue(self.c.rerun_deferred(entry))
+            self.assertTrue(calls[0][2].endswith("/actions/jobs/9/rerun"))
+            self.assertTrue(self.c.rerun_deferred({"pr": 7, "head": HEAD2}))
+            self.assertEqual(len(calls), 1)
+        finally:
+            g.gh_json, g.run = old
 
     def test_allowance_refuses_and_says_so(self):
         for used in (48499, None):

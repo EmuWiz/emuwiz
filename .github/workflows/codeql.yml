@@ -185,9 +185,7 @@ jobs:
       needs.rust-relevance.outputs.rust == 'true' &&
       !(github.event_name == 'pull_request' && github.event.pull_request.draft)
     runs-on: ubuntu-latest
-    # Up to 75 minutes waiting for a labelled pull request's GitLab run, then a
-    # full scan here if that did not produce an acceptable result.
-    timeout-minutes: 180
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
@@ -197,7 +195,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       # A pull request labelled gitlab-codeql may be analysed on GitLab's runners
-      # instead (docs/GITLAB_CI.md). The step accepts only a result for this exact
+      # instead (docs/GITLAB_CI.md). No runner waits for GitLab: while there is no
+      # result the first attempt fails and the coordinator reruns this job; a
+      # rerun adopts the result or scans here. The step accepts only a result for this exact
       # tree and head, with main's CodeQL version and rule count and no finding
       # main does not already have. Anything else, any error included, scans here.
       - id: gitlab
@@ -210,7 +210,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ATTEMPT: ${{ github.run_attempt }}
         run: python3 -B scripts/gitlab_route.py await "$PR" "$HEAD_SHA" "$GITHUB_SHA" "$RUNNER_TEMP/gitlab-rust.sarif"
+      - name: Waiting for GitLab; this job is rerun when it answers
+        if: steps.gitlab.outputs.defer == 'true'
+        run: |
+          echo "::error title=Waiting for GitLab::Not analysed yet. The coordinator reruns this job when GitLab answers; to scan here instead, rerun it."
+          exit 1
       - id: reuse
         name: Upload the verified GitLab analysis as this job's result
         if: steps.gitlab.outputs.used == 'true'
