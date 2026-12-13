@@ -12,6 +12,7 @@
 //! possible one with what is missing. Executable
 //! cheats are installed only through the cheat-file import, which requires the
 //! exact game file (see `user_cheat_import` and `local_cheat_install`).
+use super::launch_activation::{ActivationMethod, LaunchMethod, MAME, methods_problem, usable};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -19,8 +20,12 @@ use std::path::Path;
 use serde::{Deserialize, Deserializer};
 
 mod matching;
+mod restoration;
 
 pub use matching::{DiscoveryMatch, KnownGame, MatchGap, discovery_serial};
+pub use restoration::{
+    KnownRestoration, RestorationOrigin, RestorationRoom, RestorationVersion, TrySaves,
+};
 
 /// The most bytes read from a discoveries file.
 pub const KNOWN_DISCOVERIES_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -214,6 +219,9 @@ pub struct KnownDiscovery {
     /// `cheat_code`, `manual_steps` or `none`.
     #[serde(default, deserialize_with = "lenient_text")]
     pub activation_kind: String,
+    /// Present on Restoration Vault entries only.
+    #[serde(default, deserialize_with = "restoration::optional")]
+    pub restoration: Option<KnownRestoration>,
     /// The Museum room this is an exhibit in; empty for an ordinary entry.
     #[serde(default, deserialize_with = "lenient_text")]
     pub section: String,
@@ -226,6 +234,17 @@ pub struct KnownDiscovery {
     /// `play` or `straight_in`: how Explore gets there.
     #[serde(default, deserialize_with = "lenient_text")]
     pub explore: String,
+}
+
+/// A bare picture file name that is safe to join to the evidence folder.
+fn safe_picture(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && name.len() <= 120
+        && !name.contains(['/', '\\'])
+        && !name.starts_with('.')
+        && !name.chars().any(char::is_control)
+        && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e))
 }
 
 /// Structured, data-only launch instructions. Never a script: every field is
@@ -256,11 +275,40 @@ pub struct KnownLaunch {
     /// Fixed controller bindings (single-key objects), checked at launch.
     #[serde(default)]
     pub input_bindings: Vec<std::collections::BTreeMap<String, String>>,
-    #[serde(default)]
+    /// A list, or one text with a step on each line.
+    #[serde(default, deserialize_with = "steps_or_text")]
     pub steps: Vec<String>,
     /// Ids of other entries (cheats) the exploration needs.
     #[serde(default)]
     pub needs: Vec<String>,
+    /// The MAME machine (set) name, when `core` is `mame`. MAME itself checks
+    /// every file of that exact set, so it takes the place of `rom_sha1`.
+    #[serde(default)]
+    pub machine: String,
+    /// How the hidden feature is switched on, best first. Empty: the older
+    /// behaviour, the fixed cheat file and the written steps.
+    #[serde(default)]
+    pub methods: Vec<LaunchMethod>,
+}
+
+/// A recipe written with one text in place of a list of steps is still read:
+/// otherwise the whole entry would disappear from the list.
+fn steps_or_text<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Steps {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(match Steps::deserialize(from)? {
+        Steps::List(steps) => steps,
+        Steps::Text(text) => text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect(),
+    })
 }
 
 /// Why a launch block was refused.
@@ -272,6 +320,10 @@ pub enum LaunchRefusal {
     TooManyOptions,
     RomHash,
     TooMuchText,
+    /// The machine name of an arcade recipe is missing or not plain.
+    Machine,
+    /// The way it is switched on is malformed; says why.
+    Method(String),
 }
 
 const MAX_LAUNCH_OPTIONS: usize = 16;
@@ -289,8 +341,9 @@ impl KnownLaunch {
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
         };
-        // `pcsx2` and `scummvm` are the standalone programs a recipe may name.
-        let standalone = ["pcsx2", "scummvm"].contains(&self.core.as_str());
+        // The standalone programs a recipe may name; the rest are cores.
+        let arcade = self.core == MAME;
+        let standalone = arcade || ["pcsx2", "scummvm"].contains(&self.core.as_str());
         if !((standalone || self.core.ends_with("_libretro")) && plain(&self.core, "_")) {
             return Err(LaunchRefusal::CoreName);
         }
@@ -306,7 +359,13 @@ impl KnownLaunch {
             }
         }
         let sha = self.rom_sha1.trim();
-        if !(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())) {
+        if arcade {
+            if !crate::arcade_mame_routing::is_probe_safe_set_name(&self.machine)
+                || !plain(&self.core_version, ".")
+            {
+                return Err(LaunchRefusal::Machine);
+            }
+        } else if !(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())) {
             return Err(LaunchRefusal::RomHash);
         }
         if self
@@ -319,7 +378,13 @@ impl KnownLaunch {
         {
             return Err(LaunchRefusal::TooMuchText);
         }
-        Ok(())
+        methods_problem(&self.methods).map_or(Ok(()), |why| Err(LaunchRefusal::Method(why)))
+    }
+
+    /// The way this build can switch the feature on by itself, if any.
+    #[must_use]
+    pub fn activation(&self) -> Option<&ActivationMethod> {
+        usable(&self.core, &self.methods)
     }
 
     /// Whether the verification ran in real RetroArch, from the stated tool.
@@ -360,6 +425,28 @@ pub enum Fit {
     Unchecked,
     /// The hashes differ: another revision of the game, incompatible.
     Other,
+}
+
+/// How a discovery can be experienced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Explore opens it in a disposable session.
+    OpensByItself,
+    /// Written steps a person follows in their own emulator.
+    Guided,
+    /// Described only; launch support is still to come.
+    Documented,
+}
+
+impl Access {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpensByItself => "Explore opens this for you",
+            Self::Guided => "Guided: follow the steps in your own emulator",
+            Self::Documented => "Documented: waiting for launch support",
+        }
+    }
 }
 
 /// How far an entry is established, best first.
@@ -430,15 +517,7 @@ impl KnownDiscovery {
         self.evidence
             .iter()
             .map(String::as_str)
-            .filter(|name| {
-                let lower = name.to_ascii_lowercase();
-                !name.is_empty()
-                    && name.len() <= 120
-                    && !name.contains(['/', '\\'])
-                    && !name.starts_with('.')
-                    && !name.chars().any(char::is_control)
-                    && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e))
-            })
+            .filter(|name| safe_picture(name))
             .take(24)
             .collect()
     }
@@ -495,8 +574,19 @@ impl KnownDiscovery {
         if self.tier() != Some(Tier::Verified) {
             return Some("Not verified yet");
         }
+        let by_itself = self
+            .launch
+            .as_ref()
+            .is_some_and(|l| l.validate().is_ok() && l.activation().is_some());
+        // A recipe that needs steps this build cannot carry out.
+        if !by_itself
+            && let Some(launch) = &self.launch
+            && (launch.core == MAME || !launch.methods.is_empty())
+        {
+            return Some("EmuWiz cannot open this one by itself yet");
+        }
         // Checked in the test host only: shown as verified, never as openable.
-        if self.verification == "emulator_verified" {
+        if self.verification == "emulator_verified" && !by_itself {
             return Some("Verified in the test host, not launchable yet");
         }
         match &self.launch {
@@ -505,6 +595,20 @@ impl KnownDiscovery {
                 Some("The launch recipe is incomplete (no game-file hash yet)")
             }
             Some(_) => None,
+        }
+    }
+
+    /// How this discovery can be experienced today.
+    #[must_use]
+    pub fn access(&self) -> Access {
+        if self.has_kind(MuseumKind::Playable) {
+            Access::OpensByItself
+        } else if self.launch.as_ref().is_some_and(|l| !l.steps.is_empty())
+            || (!self.text.trim().is_empty() && self.tier() == Some(Tier::Verified))
+        {
+            Access::Guided
+        } else {
+            Access::Documented
         }
     }
 
@@ -1253,6 +1357,8 @@ mod tests {
                 verified_with: "RetroArch 1.22.2".into(),
                 steps: vec!["Hold L+R".into()],
                 needs: vec!["abc".into()],
+                machine: String::new(),
+                methods: vec![],
             };
             f(&mut launch);
             launch.validate()
@@ -1591,6 +1697,24 @@ mod tests {
         let nes = "Nintendo - Nintendo Entertainment System";
         assert_eq!(find(&list, nes, "Dr. Mario (USA).nes", None).len(), 1);
         assert_eq!(find(&list, nes, "Dr. Mario (USA)", None).len(), 1);
+    }
+
+    #[test]
+    fn a_recipe_with_its_steps_as_one_text_is_kept() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let read = |steps: serde_json::Value| {
+            let text = serde_json::json!({"version": 2, "entries": [{
+                "id": "s", "system": "Sony - PlayStation", "game": "Zed", "title": "Warp",
+                "tier": "verified", "launch": {
+                    "core": "pcsx_rearmed_libretro", "rom_sha1": sha, "steps": steps},
+            }]});
+            let list = parse_known_discoveries(text.to_string().as_bytes()).unwrap();
+            assert_eq!(list.skipped, 0);
+            list.search("", 9)[0].launch.as_ref().unwrap().steps.clone()
+        };
+        let both = vec!["Pause.".to_string(), "Open CHEAT MENU.".to_string()];
+        assert_eq!(read(serde_json::json!(both)), both);
+        assert_eq!(read("Pause.\n\n Open CHEAT MENU.\n".into()), both);
     }
 
     #[test]

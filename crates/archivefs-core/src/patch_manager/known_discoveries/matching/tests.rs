@@ -198,6 +198,17 @@ fn alternative_names_and_cheat_list_spellings_are_the_same_title() {
 }
 
 #[test]
+fn another_disc_of_the_same_game_is_not_a_match() {
+    let psx = "Sony - PlayStation";
+    for entry in ["Zed (NA - Disc 1)", "Zed (NA) (Disc 1)"] {
+        assert!(only(psx, entry, "Zed (NA - Disc 1)").is_some(), "{entry}");
+        assert!(only(psx, entry, "Zed (NA) (Disc 1)").is_some(), "{entry}");
+        assert!(only(psx, entry, "Zed (NA - Disc 2)").is_none(), "{entry}");
+        assert!(only(psx, entry, "Zed (NA) (Disc 2)").is_none(), "{entry}");
+    }
+}
+
+#[test]
 fn a_disc_serial_finds_its_entry_under_any_title_but_does_not_verify_it() {
     let psp = "Sony - PlayStation Portable";
     let list = list(&[

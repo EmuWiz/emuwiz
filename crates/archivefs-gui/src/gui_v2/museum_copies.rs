@@ -1,0 +1,365 @@
+//! Which of the player's games a Museum exhibit can be explored with.
+//!
+//! One rule ([`reach`]) decides for every Explore button: on an exhibit, in
+//! Game Details and in the Cheats Centre. It reads the matches the Museum has
+//! already worked out ([`super::museum_library`]) and hashes nothing;
+//! `research_launch::prepare` still checks the game itself before it starts.
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use archivefs_core::patch_manager::{
+    EXPLORE_MAME, KnownAccess, KnownDiscovery, KnownFit, KnownGap, KnownTier,
+};
+
+use super::library::Game;
+
+/// Programs whose games are discs or folders. The library rarely has their
+/// checksum, so Explore works it out first and refuses any other version.
+const CHECKED_FIRST: [&str; 4] = ["pcsx_rearmed_libretro", "pcsx2", "scummvm", EXPLORE_MAME];
+
+/// How far one copy gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// Its saved checksum is the one the exhibit was verified on.
+    Exact,
+    /// Nothing speaks against it; the checksum is worked out before it starts.
+    CheckFirst,
+    No,
+}
+
+pub(super) fn reach(entry: &KnownDiscovery, fit: KnownFit) -> Reach {
+    let checked = |launch: &archivefs_core::patch_manager::KnownLaunch| {
+        CHECKED_FIRST.contains(&launch.core.as_str())
+    };
+    match fit {
+        KnownFit::Exact => Reach::Exact,
+        KnownFit::Unchecked if entry.launch.as_ref().is_some_and(checked) => Reach::CheckFirst,
+        _ => Reach::No,
+    }
+}
+
+/// Only a verified discovery with a recipe is offered; notes and leads that
+/// merely carry launch data stay cards to read.
+/// A recipe with its own steps, and every arcade one, is offered only when this
+/// build can carry all of them out.
+pub(super) fn explorable(entry: &KnownDiscovery) -> bool {
+    entry.tier() == Some(KnownTier::Verified)
+        && entry.compat_limit().is_none()
+        && entry.restoration_blocked().is_none()
+        && entry.launch.as_ref().is_some_and(|launch| {
+            (launch.methods.is_empty() && launch.core != EXPLORE_MAME)
+                || entry.access() == KnownAccess::OpensByItself
+        })
+}
+
+/// The same for an exhibit, which is labelled before a copy is known: one
+/// tested only in an emulator core stays on its game's own page.
+pub(super) fn exhibit_explorable(entry: &KnownDiscovery) -> bool {
+    explorable(entry) && entry.playable_gap().is_none()
+}
+
+/// What an exhibit is to the player, before any copy is looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Way {
+    /// Opens inside the discovery.
+    Direct,
+    /// Starts the game; the steps on screen lead there.
+    Guided,
+    /// Puts back something the released game left out.
+    Restoration,
+    Read,
+}
+
+impl Way {
+    pub(super) fn of(entry: &KnownDiscovery) -> Self {
+        let starts_there = |launch: &archivefs_core::patch_manager::KnownLaunch| {
+            launch.activation().is_some()
+                || !launch.state_sha256.trim().is_empty()
+                || launch.core_options.contains_key("start-number")
+        };
+        if entry.category == "restoration" {
+            Self::Restoration
+        } else if !exhibit_explorable(entry) {
+            Self::Read
+        } else if ["play", "straight_in"].contains(&entry.explore.as_str())
+            || entry.launch.as_ref().is_some_and(starts_there)
+        {
+            Self::Direct
+        } else {
+            Self::Guided
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "Opens directly",
+            Self::Guided => "Guided: follow the steps",
+            Self::Restoration => "Restoration",
+            Self::Read => "To read",
+        }
+    }
+}
+
+/// What the player calls the thing that is checked first.
+pub(super) fn checked_thing(entry: &KnownDiscovery) -> &'static str {
+    match &entry.launch {
+        Some(launch) if ["pcsx_rearmed_libretro", "pcsx2"].contains(&launch.core.as_str()) => {
+            "disc"
+        }
+        _ => "game",
+    }
+}
+
+/// One library game that shares an exhibit's game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OwnedCopy {
+    pub title: String,
+    pub path: PathBuf,
+    fit: KnownFit,
+    gap: Option<KnownGap>,
+    /// Why its file cannot be opened now.
+    away: Option<&'static str>,
+}
+
+/// What an exhibit can offer.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Offer<'a> {
+    /// These copies fit: never empty, and more than one is the player's choice.
+    Copies {
+        copies: Vec<&'a OwnedCopy>,
+        checked_first: bool,
+    },
+    /// None does, and why.
+    No(String),
+}
+
+/// Every explorable exhibit's copies, for one library and one list.
+#[derive(Debug, Default)]
+pub(super) struct Copies(HashMap<String, Vec<OwnedCopy>>);
+
+/// An id is not promised to be there or to be unique.
+fn key(entry: &KnownDiscovery) -> String {
+    [&entry.id, &entry.system, &entry.game, &entry.title]
+        .map(String::as_str)
+        .join("\n")
+}
+
+impl Copies {
+    pub(super) fn add(
+        &mut self,
+        entry: &KnownDiscovery,
+        game: &Game,
+        fit: KnownFit,
+        gap: Option<KnownGap>,
+    ) {
+        if exhibit_explorable(entry) {
+            self.0.entry(key(entry)).or_default().push(OwnedCopy {
+                title: game.title.clone(),
+                path: game.archive.absolute_path.clone(),
+                fit,
+                gap,
+                away: game.not_here(),
+            });
+        }
+    }
+
+    /// Where an exhibit goes in its room: what can be opened now comes first,
+    /// then what another game would open, then what is only for reading.
+    pub(super) fn place(&self, entry: &KnownDiscovery) -> u8 {
+        if !exhibit_explorable(entry) {
+            return if entry.tier() == Some(KnownTier::Verified) {
+                2
+            } else {
+                3
+            };
+        }
+        u8::from(!matches!(self.offer(entry), Offer::Copies { .. }))
+    }
+
+    /// An exact copy is always preferred to one that has to be checked.
+    pub(super) fn offer(&self, entry: &KnownDiscovery) -> Offer<'_> {
+        let all = self.0.get(&key(entry)).map_or(&[][..], Vec::as_slice);
+        for wanted in [Reach::Exact, Reach::CheckFirst] {
+            let copies: Vec<&OwnedCopy> = all
+                .iter()
+                .filter(|copy| copy.away.is_none() && reach(entry, copy.fit) == wanted)
+                .collect();
+            if !copies.is_empty() {
+                return Offer::Copies {
+                    copies,
+                    checked_first: wanted == Reach::CheckFirst,
+                };
+            }
+        }
+        let away = all
+            .iter()
+            .filter(|copy| reach(entry, copy.fit) != Reach::No);
+        if let Some((copy, why)) = away.filter_map(|copy| Some((copy, copy.away?))).next() {
+            return Offer::No(format!(
+                "Your copy cannot be opened now: {why} ({}).",
+                copy.title
+            ));
+        }
+        let nearest = all.iter().min_by_key(|copy| copy.fit);
+        Offer::No(match nearest.and_then(|copy| copy.gap.as_ref()) {
+            Some(gap) => gap.explain(),
+            None => format!(
+                "None of your games match. This needs {} ({}).",
+                entry.game, entry.system
+            ),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui_v2::library::{Library, VerifiedContent};
+    use crate::gui_v2::museum_library::look;
+    use crate::gui_v2::tests::archive;
+    use archivefs_core::patch_manager::{KnownDiscoveries, parse_known_discoveries};
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn list(system: &str, core: &str) -> KnownDiscoveries {
+        let text = serde_json::json!({"version": 2, "entries": [{
+            "id": "warp", "system": system, "game": "Zed (USA)", "title": "Warp room",
+            "tier": "verified", "sha1": SHA, "verification": "retroarch_verified",
+            "launch": {"core": core, "rom_sha1": SHA},
+        }]});
+        parse_known_discoveries(text.to_string().as_bytes()).unwrap()
+    }
+
+    fn library(platform: &str, names: &[&str]) -> Library {
+        let mut library = Library::new(
+            (1..)
+                .zip(names)
+                .map(|(id, name)| archive(id, name, Some(platform)))
+                .collect(),
+        );
+        for (at, game) in library.games.iter_mut().enumerate() {
+            game.archive.absolute_path = format!("/games/{at}/{}", game.title).into();
+        }
+        library
+    }
+
+    fn identify(game: &mut Game, sha1: &str) {
+        game.verified_content = Some(Box::new(VerifiedContent {
+            names: Vec::new(),
+            sha1: Some(sha1.into()),
+        }));
+    }
+
+    /// The folders offered and whether they are checked first, or the reason.
+    fn offered(list: &KnownDiscoveries, library: &Library) -> Result<(Vec<String>, bool), String> {
+        let answer = look(library, list);
+        match answer.copies.offer(list.search("", 9)[0]) {
+            Offer::Copies {
+                copies,
+                checked_first,
+            } => {
+                let path = |copy: &&OwnedCopy| {
+                    let folder = copy.path.parent().unwrap();
+                    folder.file_name().unwrap().to_string_lossy().into_owned()
+                };
+                Ok((copies.iter().map(path).collect(), checked_first))
+            }
+            Offer::No(why) => Err(why),
+        }
+    }
+
+    #[test]
+    fn the_exact_copy_is_chosen_and_several_exact_ones_are_the_players_choice() {
+        let list = list("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
+        let mut games = library("MegaDrive", &["Zed (USA)", "renamed", "Zed (Europe)"]);
+        identify(&mut games.games[1], SHA);
+        assert_eq!(offered(&list, &games), Ok((vec!["1".into()], false)));
+        identify(&mut games.games[0], SHA);
+        let both = Ok((vec!["0".into(), "1".into()], false));
+        assert_eq!(offered(&list, &games), both);
+    }
+
+    #[test]
+    fn a_cartridge_that_is_not_confirmed_is_explained_and_never_offered() {
+        let list = list("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
+        let why = |names: &[&str]| offered(&list, &library("MegaDrive", names)).unwrap_err();
+        assert!(why(&["Zed (USA)"]).contains("Identify it"));
+        assert!(why(&["Zed (Europe)"]).contains("another region"));
+        assert!(why(&["Other (USA)"]).contains("This needs Zed (USA)"));
+        assert!(why(&[]).contains("None of your games match"));
+        let mut other = library("MegaDrive", &["Zed (USA)"]);
+        identify(&mut other.games[0], &"f".repeat(40));
+        assert!(offered(&list, &other).unwrap_err().contains("checksum"));
+    }
+
+    #[test]
+    fn discs_and_game_folders_without_a_checksum_are_checked_first() {
+        for (system, core, platform) in [
+            ("Sony - PlayStation", "pcsx_rearmed_libretro", "PSX"),
+            ("Sony - PlayStation 2", "pcsx2", "PS2"),
+            ("ScummVM", "scummvm", "ScummVM"),
+        ] {
+            let list = list(system, core);
+            let mut games = library(platform, &["Zed (USA)", "Zed (USA)"]);
+            let both = Ok((vec!["0".into(), "1".into()], true));
+            assert_eq!(offered(&list, &games), both, "{system}");
+            // Once one is known to be exact, there is nothing left to ask.
+            identify(&mut games.games[1], SHA);
+            let exact = Ok((vec!["1".into()], false));
+            assert_eq!(offered(&list, &games), exact, "{system}");
+        }
+    }
+
+    #[test]
+    fn what_can_be_opened_now_comes_first() {
+        let list = list("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
+        let place = |games: &Library| {
+            let answer = look(games, &list);
+            answer.copies.place(list.search("", 9)[0])
+        };
+        let mut owned = library("MegaDrive", &["Zed (USA)"]);
+        identify(&mut owned.games[0], SHA);
+        let other = library("MegaDrive", &["Zed (Europe)"]);
+        assert!(place(&owned) < place(&other));
+        assert_eq!(place(&other), place(&library("MegaDrive", &[])));
+    }
+
+    #[test]
+    fn exhibits_say_how_they_open() {
+        let way = |extra: serde_json::Value| {
+            let mut entry = serde_json::json!({
+                "id": "warp", "system": "ScummVM", "game": "Zed", "title": "Warp room",
+                "tier": "verified", "sha1": SHA, "verification": "launch_verified",
+                "launch": {"core": "scummvm", "rom_sha1": SHA},
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                entry[key] = value.clone();
+            }
+            let text = serde_json::json!({"version": 2, "entries": [entry]}).to_string();
+            let list = parse_known_discoveries(text.as_bytes()).unwrap();
+            Way::of(list.search("", 9)[0])
+        };
+        assert_eq!(way(serde_json::json!({})), Way::Guided);
+        assert_eq!(way(serde_json::json!({"explore": "play"})), Way::Direct);
+        let numbered = serde_json::json!({"launch": {
+            "core": "scummvm", "rom_sha1": SHA, "core_options": {"start-number": "193"}}});
+        assert_eq!(way(numbered), Way::Direct);
+        let untested = serde_json::json!({"verification": "emulator_verified"});
+        assert_eq!(way(untested), Way::Read);
+        assert_eq!(way(serde_json::json!({"launch": null})), Way::Read);
+        let restored = serde_json::json!({"category": "restoration"});
+        assert_eq!(way(restored), Way::Restoration);
+    }
+
+    #[test]
+    fn a_copy_on_storage_that_is_away_is_named_not_started() {
+        let list = list("ScummVM", "scummvm");
+        let mut games = library("ScummVM", &["Zed (USA)"]);
+        games.games[0].storage = Some(archivefs_core::catalogue_health::FolderState::Away);
+        assert!(
+            offered(&list, &games)
+                .unwrap_err()
+                .contains("not connected")
+        );
+    }
+}
