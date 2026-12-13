@@ -142,6 +142,55 @@ fn ask(index: &Path, asked: &[(&str, Vec<&dyn rusqlite::ToSql>, bool)]) -> Vec<P
     paths
 }
 
+/// One file the index knows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Held {
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) crc32: Option<String>,
+    pub(super) zipped: bool,
+}
+
+/// Everything known about these folders, by set folder or ZIP.
+pub(super) fn held(
+    folder: &Path,
+    roots: &[PathBuf],
+) -> std::collections::HashMap<PathBuf, (String, Vec<Held>)> {
+    let mut held = std::collections::HashMap::<PathBuf, (String, Vec<Held>)>::new();
+    let Some(connection) = open(&file(folder)) else {
+        return held;
+    };
+    for root in roots {
+        let Ok(mut statement) = connection.prepare(
+            "SELECT c.path, f.name, f.size, f.crc32, c.stamp FROM files f
+             JOIN containers c ON c.id = f.container WHERE c.root = ?1",
+        ) else {
+            continue;
+        };
+        let rows = statement.query_map([root.as_os_str().as_bytes()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        });
+        for (path, name, size, crc32, stamp) in rows.into_iter().flatten().flatten() {
+            held.entry(PathBuf::from(std::ffi::OsString::from_vec(path)))
+                .or_insert_with(|| (stamp, Vec::new()))
+                .1
+                .push(Held {
+                    name,
+                    size: size.unsigned_abs(),
+                    zipped: crc32.is_some(),
+                    crc32,
+                });
+        }
+    }
+    held
+}
+
 fn stamp(meta: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
     format!(
@@ -158,7 +207,18 @@ fn stamp(meta: &std::fs::Metadata) -> String {
 /// time (one listing per set); afterwards one look per set. `true` when it
 /// finished.
 pub fn refresh(folder: &Path, roots: &[PathBuf], stop: &AtomicBool) -> bool {
-    refresh_on(&StorageMap::load(), folder, roots, stop)
+    let storage = StorageMap::load();
+    refresh_on(&storage, folder, roots, stop, Look::Once, &mut |_, _| ())
+}
+
+/// How thoroughly folders that were listed before are looked at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Look {
+    /// Not again in this session; afterwards only what changed by its date.
+    Once,
+    /// Now, and every loose file too: one overwritten in place leaves the
+    /// date of its folder as it was.
+    Again,
 }
 
 pub(super) fn refresh_on(
@@ -166,6 +226,8 @@ pub(super) fn refresh_on(
     folder: &Path,
     roots: &[PathBuf],
     stop: &AtomicBool,
+    how: Look,
+    tell: &mut dyn FnMut(usize, usize),
 ) -> bool {
     let index = file(folder);
     let Some(mut connection) = open(&index) else {
@@ -173,11 +235,15 @@ pub(super) fn refresh_on(
     };
     let disks = LocalDisks::of(storage);
     for root in roots {
-        if is_fresh(&index, std::slice::from_ref(root)) {
+        let fresh = is_fresh(&index, std::slice::from_ref(root));
+        if fresh && how == Look::Once {
             continue;
         }
-        if refresh_root(&mut connection, &disks, root, stop).is_none() {
+        if refresh_root(&mut connection, &disks, root, (stop, how), tell).is_none() {
             return false;
+        }
+        if fresh {
+            continue;
         }
         FRESH
             .lock()
@@ -214,13 +280,74 @@ struct Listed {
     files: Files,
 }
 
+/// What one entry of an arcade folder turned out to be.
+enum Seen {
+    /// A mount or link that leads off this computer's disks.
+    Elsewhere,
+    /// Nothing new: unchanged, or not readable now.
+    Kept,
+    New(String, Files),
+}
+
+/// How many sets are listed at the same time, and before they are written.
+const READERS: usize = 8;
+const STEP: usize = 400;
+
+/// Entries in the order they lie on the disk. A hard disk answers many times
+/// faster this way than in the order a folder gives its names.
+fn in_disk_order(entries: &mut [std::fs::DirEntry]) {
+    use std::os::unix::fs::DirEntryExt;
+    entries.sort_unstable_by_key(DirEntryExt::ino);
+}
+
+fn look(
+    disks: &LocalDisks<'_>,
+    (root, real_root): (&Path, &Path),
+    entry: &std::fs::DirEntry,
+    known: &HashMap<Vec<u8>, (i64, String)>,
+    how: Look,
+) -> Option<(Vec<u8>, Seen)> {
+    let path = root.join(entry.file_name());
+    let bytes = path.as_os_str().as_bytes().to_vec();
+    let Some(place) = disks.entry(real_root, &entry.file_name(), || entry.file_type()) else {
+        return disks.leads_away(&path).then_some((bytes, Seen::Elsewhere));
+    };
+    let meta = std::fs::metadata(&place).ok()?;
+    if !meta.is_dir() && !(meta.is_file() && is_zip(&path)) {
+        return None;
+    }
+    let mut stamp = stamp(&meta);
+    let same = known
+        .get(&bytes)
+        .is_some_and(|(_, then)| then.split('|').next() == Some(&stamp));
+    if same && !(meta.is_dir() && how == Look::Again) {
+        return Some((bytes, Seen::Kept));
+    }
+    let files = if meta.is_dir() {
+        let Some((files, newest)) = loose_files(disks, &place) else {
+            return Some((bytes, Seen::Kept));
+        };
+        stamp = format!("{stamp}|{}.{}", newest.0, newest.1);
+        files
+    } else {
+        // A damaged ZIP is remembered as empty until it changes.
+        zip_members(&place)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, size, crc)| (name, size, Some(crc)))
+            .collect()
+    };
+    Some((bytes, Seen::New(stamp, files)))
+}
+
 /// Lists first and writes in short steps: a disk that is slow to answer does
 /// not keep others from the index.
 fn refresh_root(
     connection: &mut Connection,
     disks: &LocalDisks<'_>,
     root: &Path,
-    stop: &AtomicBool,
+    (stop, how): (&AtomicBool, Look),
+    tell: &mut dyn FnMut(usize, usize),
 ) -> Option<()> {
     let root_bytes = root.as_os_str().as_bytes();
     let Some(real_root) = disks.place(root) else {
@@ -228,64 +355,54 @@ fn refresh_root(
         let elsewhere = disks.leads_away(root);
         return note_unsearched(connection, root_bytes, elsewhere.then_some(root_bytes));
     };
-    let Ok(entries) = std::fs::read_dir(&real_root) else {
+    let Ok(found) = std::fs::read_dir(&real_root) else {
         return Some(());
     };
     let known = known(connection, root_bytes)?;
+    let mut whole = true;
+    let mut entries: Vec<_> = found
+        .filter_map(|entry| entry.inspect_err(|_| whole = false).ok())
+        .collect();
+    in_disk_order(&mut entries);
     let mut present: HashSet<Vec<u8>> = HashSet::new();
     let mut unsearched: Vec<Vec<u8>> = Vec::new();
-    let mut listed: Vec<Listed> = Vec::new();
-    let mut whole = true;
-    for entry in entries {
-        if stop.load(Ordering::Relaxed) {
-            store(connection, root_bytes, &listed, &[])?;
-            return None;
-        }
-        let Ok(entry) = entry else {
-            whole = false;
-            continue;
-        };
-        let path = root.join(entry.file_name());
-        let bytes = path.as_os_str().as_bytes().to_vec();
-        let Some(place) = disks.entry(&real_root, &entry.file_name(), || entry.file_type()) else {
-            if disks.leads_away(&path) {
-                present.insert(bytes.clone());
-                unsearched.push(bytes);
+    let places = (root, real_root.as_path());
+    for (step, part) in entries.chunks(STEP).enumerate() {
+        tell(step * STEP, entries.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let read = || {
+            let mut seen = Vec::new();
+            while !stop.load(Ordering::Relaxed)
+                && let Some(entry) = part.get(next.fetch_add(1, Ordering::Relaxed))
+            {
+                seen.extend(look(disks, places, entry, &known, how));
             }
-            continue;
+            seen
         };
-        let Ok(meta) = std::fs::metadata(&place) else {
-            continue;
-        };
-        if !meta.is_dir() && !(meta.is_file() && is_zip(&path)) {
-            continue;
+        let seen: Vec<_> = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(read)).collect();
+            readers
+                .into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .ok()?;
+        let mut listed = Vec::new();
+        for (path, seen) in seen.into_iter().flatten() {
+            match seen {
+                Seen::Elsewhere => unsearched.push(path.clone()),
+                Seen::Kept => {}
+                Seen::New(stamp, files) => listed.push(Listed {
+                    path: path.clone(),
+                    stamp,
+                    files,
+                }),
+            }
+            present.insert(path);
         }
-        let stamp = stamp(&meta);
-        present.insert(bytes.clone());
-        if known.get(&bytes).is_some_and(|(_, then)| *then == stamp) {
-            continue;
-        }
-        let files = if meta.is_dir() {
-            loose_files(disks, &place)
-        } else {
-            // A damaged ZIP is remembered as empty until it changes.
-            Some(
-                zip_members(&place)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(name, size, crc)| (name, size, Some(crc)))
-                    .collect(),
-            )
-        };
-        let Some(files) = files else { continue };
-        listed.push(Listed {
-            path: bytes,
-            stamp,
-            files,
-        });
-        if listed.len() >= 500 {
-            store(connection, root_bytes, &listed, &[])?;
-            listed.clear();
+        store(connection, root_bytes, &listed, &[])?;
+        if stop.load(Ordering::Relaxed) {
+            return None;
         }
     }
     let gone: Vec<i64> = known
@@ -293,7 +410,7 @@ fn refresh_root(
         .filter(|(path, _)| whole && !present.contains(*path))
         .map(|(_, (id, _))| *id)
         .collect();
-    store(connection, root_bytes, &listed, &gone)?;
+    store(connection, root_bytes, &[], &gone)?;
     note_unsearched(connection, root_bytes, unsearched.iter().map(Vec::as_slice))
 }
 
@@ -362,12 +479,18 @@ fn note_unsearched<'a>(
     transaction.commit().ok()
 }
 
-/// The files of a set's folder on a local disk. Those a link or mount takes
-/// elsewhere are left out.
-fn loose_files(disks: &LocalDisks<'_>, folder: &Path) -> Option<Files> {
+/// The files of a set's folder on a local disk, and when the last of them
+/// changed. Those a link or mount takes elsewhere are left out.
+fn loose_files(disks: &LocalDisks<'_>, folder: &Path) -> Option<(Files, (i64, i64))> {
+    use std::os::unix::fs::MetadataExt;
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(folder).ok()? {
-        let entry = entry.ok()?;
+    let mut newest = (0, 0);
+    let mut entries = std::fs::read_dir(folder)
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    in_disk_order(&mut entries);
+    for entry in entries {
         let name = entry.file_name();
         let Some(place) = disks.entry(folder, &name, || entry.file_type()) else {
             continue;
@@ -379,9 +502,10 @@ fn loose_files(disks: &LocalDisks<'_>, folder: &Path) -> Option<Files> {
             && meta.is_file()
         {
             files.push((name, meta.len(), None));
+            newest = newest.max((meta.ctime(), meta.ctime_nsec()));
         }
     }
-    Some(files)
+    Some((files, newest))
 }
 
 #[cfg(test)]

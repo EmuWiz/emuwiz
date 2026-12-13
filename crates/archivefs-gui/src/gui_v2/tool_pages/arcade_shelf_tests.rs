@@ -502,3 +502,15 @@ fn a_library_reload_rebuilds_the_cover_index_once() {
     wait(&mut app);
     assert_eq!(app.artwork.generation, 2);
 }
+
+#[test]
+fn the_list_of_playable_arcade_games_is_found_by_the_word_arcade() {
+    let route = Route::Tool(ToolPage::ArcadeGames);
+    let tool = all_tools::groups()
+        .into_iter()
+        .flat_map(|group| group.tools)
+        .find(|tool| tool.route == route)
+        .unwrap();
+    assert!(tool.title.contains("Arcade") && tool.purpose.contains("MAME"));
+    assert!(library_failure::needs_library(&route));
+}
