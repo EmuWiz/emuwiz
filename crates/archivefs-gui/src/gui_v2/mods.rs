@@ -979,6 +979,11 @@ fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
 }
 
 fn selected_game_strip(ui: &mut egui::Ui, game: Option<&crate::gui_v2::library::Game>) {
+    // Blue shows the game, with its cover, at the top of the page.
+    if game.is_some() && theme::blue_profile(ui) {
+        ui.label("Changes are scoped to this game and its supported emulator locations.");
+        return;
+    }
     widgets::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             // A painted diamond: the "◈" glyph is missing from egui's default fonts.

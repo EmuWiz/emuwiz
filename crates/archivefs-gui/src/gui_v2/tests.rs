@@ -857,7 +857,7 @@ fn gui_v2_guidance_precedes_large_problem_body_and_stays_visible_when_scrolling(
         app.problem_summary = Some(Arc::new(summary));
         frame(&context, &mut app, [1280.0, height]);
         let output = frame(&context, &mut app, [1280.0, height]);
-        let guidance = text_bounds(&output, "Mr Wiz · Explain");
+        let guidance = text_bounds(&output, "Mr Wizzy · Explain");
         assert_eq!(guidance.len(), 1);
         let controls = text_bounds(&output, "Inbox view")[0];
         let header = text_bounds(&output, "Problems & Repair")
@@ -886,12 +886,12 @@ fn gui_v2_guidance_precedes_large_problem_body_and_stays_visible_when_scrolling(
             },
             |context| app.show(context),
         );
-        assert_eq!(text_bounds(&scrolled, "Mr Wiz · Explain"), guidance);
+        assert_eq!(text_bounds(&scrolled, "Mr Wizzy · Explain"), guidance);
         app.beginner_hints_enabled = false;
         assert!(
             text_bounds(
                 &frame(&context, &mut app, [1280.0, height]),
-                "Mr Wiz · Explain"
+                "Mr Wizzy · Explain"
             )
             .is_empty()
         );
@@ -12354,7 +12354,8 @@ mod duckstation_profile_resolution {
             view: Box::new(nothing_found()),
         };
         // Tall viewport: the panel sits below the candidate grid.
-        let strings = text(&frame(&context, &mut app, [1280.0, 6000.0]));
+        // FreeJ2ME-Plus and PumpkinOS added a row of cards, past the old 6000.
+        let strings = text(&frame(&context, &mut app, [1280.0, 8000.0]));
         // Existing Setup page is unchanged...
         assert!(strings.iter().any(|text| text == "Emulators"));
         assert!(

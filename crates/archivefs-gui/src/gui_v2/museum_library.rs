@@ -1,0 +1,276 @@
+//! The Museum's "In your library": which of the player's games have known
+//! discoveries, worked out from what is already saved about each game.
+//!
+//! It runs by itself on a worker when the Museum opens, and again when the
+//! library or the list changes, so a game added by a scan or identified later
+//! finds its discoveries without another import. Nothing is read or hashed.
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use archivefs_core::game_identity_view::{GameIdentityView, RELEASE_SERIAL_KINDS};
+use archivefs_core::patch_manager::{KnownDiscoveries, KnownGame, discovery_serial};
+use eframe::egui;
+
+use super::App;
+use super::library::{Game, Library};
+use crate::ui::page_kit::{self as kit, Chip};
+use crate::ui::theme::blue;
+
+/// The most games listed at once.
+const MAX_GAMES: usize = 12;
+
+/// Files whose own checksum is not the checksum of the game inside them.
+const CONTAINERS: [&str; 12] = [
+    "zip", "7z", "rar", "gz", "tar", "lha", "chd", "rvz", "wbfs", "cso", "pbp", "cue",
+];
+
+/// What the library has saved about `game`, for matching discoveries only.
+pub(super) fn known_game(game: &Game) -> KnownGame {
+    let sha1 = |hashes: &Option<
+        archivefs_core::dat::library_identity_summary::LibraryItemHashes,
+    >| { hashes.as_ref().and_then(|hashes| hashes.sha1.clone()) };
+    let content = game.verified_content.as_deref();
+    let verified = content.and_then(|content| content.sha1.clone());
+    let file = [&game.dat_exact_hashes, &game.saved_hashes]
+        .into_iter()
+        .find_map(sha1);
+    let contained = game
+        .archive
+        .absolute_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| CONTAINERS.contains(&extension.to_ascii_lowercase().as_str()));
+    // Finished-scan report only: the same rule as Save Manager.
+    let serials = GameIdentityView::build(
+        game.archive.identity_report.as_ref(),
+        !game.inspection_incomplete,
+        &[],
+        &[],
+    )
+    .verified_values(RELEASE_SERIAL_KINDS);
+    KnownGame {
+        platform: game.platform.clone(),
+        file_name: game.title.clone(),
+        catalogue_names: content.map(|c| c.names.clone()).unwrap_or_default(),
+        content_hashed: verified.is_some() || (file.is_some() && !contained),
+        sha1s: verified.into_iter().chain(file).collect(),
+        serials: serials.iter().filter_map(|s| discovery_serial(s)).collect(),
+    }
+}
+
+/// One library game with discoveries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Found {
+    id: i64,
+    title: String,
+    platform: String,
+    /// Entries made for this exact version.
+    verified: usize,
+    /// Entries that share its title or serial, not confirmed.
+    possible: usize,
+    /// Of those, the ones known to be for another version.
+    other: usize,
+}
+
+#[derive(Debug, Default)]
+struct Answer {
+    games: Vec<Found>,
+    verified: usize,
+    /// How many games the library had.
+    looked_at: usize,
+}
+
+fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
+    let started = Instant::now();
+    let mut games: Vec<Found> = Vec::new();
+    for game in &library.games {
+        let found = list.for_game(&known_game(game));
+        if found.is_empty() {
+            continue;
+        }
+        let verified = found.iter().filter(|found| found.verified()).count();
+        games.push(Found {
+            id: game.archive.id,
+            title: game.title.clone(),
+            platform: game.platform.clone(),
+            verified,
+            possible: found.len() - verified,
+            other: found
+                .iter()
+                .filter(|found| found.gap.as_ref().is_some_and(|gap| gap.other_version()))
+                .count(),
+        });
+    }
+    games.sort_by_cached_key(|game| {
+        (
+            game.verified == 0,
+            game.possible == game.other,
+            game.title.to_lowercase(),
+        )
+    });
+    let verified = games.iter().filter(|game| game.verified > 0).count();
+    log::debug!(
+        "museum: {} of {} games have discoveries, {} ms",
+        games.len(),
+        library.games.len(),
+        started.elapsed().as_millis()
+    );
+    Answer {
+        games,
+        verified,
+        looked_at: library.games.len(),
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct InLibrary {
+    /// What the answer, or the running look, is about. Weak: neither the
+    /// library nor the list is kept alive by it.
+    about: Option<(Weak<Library>, Weak<KnownDiscoveries>)>,
+    running: Option<Receiver<Answer>>,
+    answer: Option<Answer>,
+    words: String,
+}
+
+impl InLibrary {
+    /// Starts a look when the library or the list is another one than last
+    /// time, and takes in a finished one.
+    fn follow(
+        &mut self,
+        context: &egui::Context,
+        library: &Arc<Library>,
+        list: &Arc<KnownDiscoveries>,
+    ) {
+        let now = (Arc::downgrade(library), Arc::downgrade(list));
+        let same = self
+            .about
+            .as_ref()
+            .is_some_and(|about| about.0.ptr_eq(&now.0) && about.1.ptr_eq(&now.1));
+        if !same {
+            let (sender, receiver) = channel();
+            let (library, list, repaint) = (library.clone(), list.clone(), context.clone());
+            super::backend::spawn_worker(move || {
+                let _ = sender.send(look(&library, &list));
+                repaint.request_repaint();
+            });
+            self.about = Some(now);
+            // The last answer stays on screen; an older look is not taken in.
+            self.running = Some(receiver);
+        }
+        let Some(running) = &self.running else {
+            return;
+        };
+        match running.try_recv() {
+            Ok(answer) => {
+                self.answer = Some(answer);
+                self.running = None;
+            }
+            Err(TryRecvError::Empty) => context.request_repaint_after(Duration::from_millis(100)),
+            Err(TryRecvError::Disconnected) => self.running = None,
+        }
+    }
+
+    /// Draws the section; returns the game to open.
+    fn show(&mut self, ui: &mut egui::Ui) -> Option<i64> {
+        kit::section_title(ui, "In your library");
+        let small = |ui: &mut egui::Ui, text: String| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        };
+        let Some(answer) = &self.answer else {
+            small(ui, "Looking for discoveries for your games…".into());
+            return None;
+        };
+        if answer.looked_at == 0 {
+            small(
+                ui,
+                "Your games are still being read, or none have been added yet.".into(),
+            );
+            return None;
+        }
+        if answer.games.is_empty() {
+            small(
+                ui,
+                "None of your games match this list yet. New games are matched by themselves."
+                    .into(),
+            );
+            return None;
+        }
+        small(
+            ui,
+            format!(
+                "{} of your games have discoveries: {} with at least one verified for your exact \
+                 version, {} with possible matches only. New games are matched by themselves.",
+                answer.games.len(),
+                answer.verified,
+                answer.games.len() - answer.verified
+            ),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut self.words)
+                .id_salt("museum_library_words")
+                .hint_text("Find one of your games…")
+                .font(egui::FontId::proportional(kit::BODY))
+                .desired_width(f32::INFINITY),
+        );
+        let wanted = self.words.to_lowercase();
+        let mut open = None;
+        let mut matching = answer.games.iter().filter(|game| {
+            let text = format!("{} {}", game.title, game.platform).to_lowercase();
+            wanted.split_whitespace().all(|word| text.contains(word))
+        });
+        for game in matching.by_ref().take(MAX_GAMES) {
+            ui.horizontal_wrapped(|ui| {
+                if kit::secondary_button(ui, "Show").clicked() {
+                    open = Some(game.id);
+                }
+                ui.label(egui::RichText::new(&game.title).size(kit::BODY).strong());
+                ui.label(egui::RichText::new(&game.platform).size(kit::SMALL));
+                if game.verified > 0 {
+                    kit::status_chip(ui, &format!("{} verified", game.verified), Chip::Good);
+                }
+                let near = game.possible - game.other;
+                if near > 0 {
+                    kit::status_chip(ui, &format!("{near} possible"), Chip::Attention);
+                }
+                if game.other > 0 {
+                    kit::status_chip(
+                        ui,
+                        &format!("{} for another version", game.other),
+                        Chip::Neutral,
+                    );
+                }
+            });
+        }
+        let more = matching.count();
+        if more > 0 {
+            small(ui, format!("{more} more. Type a name to find one."));
+        }
+        ui.add_space(kit::GAP);
+        open
+    }
+}
+
+impl App {
+    pub(super) fn museum_library(&mut self, ui: &mut egui::Ui) {
+        let Some(list) = self.cheats_centre.known.list().cloned() else {
+            return;
+        };
+        let known = &mut self.cheats_centre.known;
+        known.in_library.follow(ui.ctx(), &self.library, &list);
+        // One game's exhibits are open: they come first on the page.
+        if known.museum_game().is_some() {
+            known.update_museum_game(&self.library);
+        } else if let Some(game) = known.in_library.show(ui) {
+            known.set_museum_game(self.library.game(game));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "museum_library_tests.rs"]
+mod tests;

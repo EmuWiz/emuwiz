@@ -41,6 +41,7 @@ mod cheat_consolidation_tests;
 pub(crate) use whdload_trainer_discovery::tests as whdload_trainer_discovery_fixtures;
 #[cfg(unix)]
 pub mod anchored_fs;
+mod cheat_code_form;
 mod cheat_conversion;
 mod cheat_coverage;
 mod cheat_history;
@@ -774,12 +775,13 @@ pub use import_safety::{
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
 };
 pub use known_discoveries::{
-    ExplorationLevel as KnownExploration, Fit as KnownFit, KNOWN_DISCOVERIES_MAX_BYTES,
-    KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery, KnownLaunch, KnownMystery,
-    KnownProvenance, LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading,
-    MAX_SESSION_STATE_BYTES, MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME,
-    RefreshReport as KnownRefreshReport, Tier as KnownTier, load_known_discoveries,
-    parse_known_discoveries, refresh_known_discoveries, session_state_name, undo_refresh,
+    DiscoveryMatch, ExplorationLevel as KnownExploration, Fit as KnownFit,
+    KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
+    KnownGame, KnownLaunch, KnownMystery, KnownProvenance, LaunchRefusal as KnownLaunchRefusal,
+    LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES, MatchGap as KnownGap, MuseumKind,
+    NOT_TESTED_LABEL, PREVIOUS_LIST_NAME, RefreshReport as KnownRefreshReport, Tier as KnownTier,
+    discovery_serial, load_known_discoveries, parse_known_discoveries, refresh_known_discoveries,
+    session_state_name, undo_refresh,
 };
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,

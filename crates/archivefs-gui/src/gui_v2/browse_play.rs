@@ -709,11 +709,11 @@ impl App {
             ui.small(format!("{games} {shown} {scope}"));
             if unavailable > 0 {
                 ui.small(format!(
-                    "· {} on storage not available now, still listed",
+                    "· {} not available now, still listed",
                     thousands(unavailable)
                 ))
                 .on_hover_text(
-                    "The drive or network folder is not connected, is not responding, or cannot be shown to be the one EmuWiz recorded. These games are not counted as missing.",
+                    "The drive or network folder is not connected, is not responding, or cannot be shown to be the one EmuWiz recorded, or the game folder is empty or gone and has not been scanned since. These games are not counted as missing.",
                 );
             }
             if changed {

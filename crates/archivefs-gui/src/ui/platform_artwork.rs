@@ -84,6 +84,7 @@ pub(crate) fn platform_asset_category(platform: &str) -> PlatformAssetCategory {
         | "Game Boy Advance"
         | "Game Boy Color"
         | "GameGear"
+        | "J2ME"
         | "NGage"
         | "Neo Geo Pocket"
         | "Neo Geo Pocket Color"

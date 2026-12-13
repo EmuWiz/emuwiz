@@ -1072,6 +1072,29 @@ fn fresh_verification_is_current_evidence() {
 }
 
 #[test]
+fn a_verified_game_in_an_archive_has_its_own_checksum_not_the_archives() {
+    let f = Fixture::new();
+    f.add(
+        1,
+        "a.tap",
+        Some(b"matching synthetic tape"),
+        Some("ZX Spectrum"),
+    );
+    f.add(2, "b.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip("b.zip", "b.tap", b"matching synthetic tape");
+    f.add(3, "c.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip("c.zip", "c.tap", b"genuine negative");
+    f.run();
+    let e = f.evidence();
+    let game = "3841bbf35b3033e9f06b30c4d6f9d9127a8288b3";
+    assert_eq!(e.content_sha1.get(&1).map(String::as_str), Some(game));
+    assert_eq!(e.content_sha1.get(&2).map(String::as_str), Some(game));
+    assert_ne!(e.exact_hashes[&2].sha1.as_deref(), Some(game));
+    // Nothing verified it, so nothing says what is inside.
+    assert!(!e.content_sha1.contains_key(&3));
+}
+
+#[test]
 fn current_hashes_cover_no_match_rows_but_never_mark_them_exact() {
     let f = Fixture::new();
     f.add(

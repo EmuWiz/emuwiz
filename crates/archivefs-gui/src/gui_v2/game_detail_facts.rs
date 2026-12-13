@@ -464,11 +464,20 @@ fn emulator(sources: Sources<'_>) -> Fact {
     if summary.freshness == ReadinessFreshness::Stale {
         return plain("Emulator", "Needs a recheck".into(), None);
     }
-    if let Some(emulator) = &summary.emulator {
+    // With nothing installed the launch check names a placeholder, "none".
+    if let Some(emulator) = summary
+        .emulator
+        .as_ref()
+        .filter(|emulator| !emulator.name.eq_ignore_ascii_case("none"))
+    {
         return plain(
             "Emulator",
             emulator.name.clone(),
-            Some(format!("{} · chosen by the launch check", emulator.profile)),
+            Some(if emulator.profile.trim().is_empty() {
+                "Chosen by the launch check".into()
+            } else {
+                format!("{} · chosen by the launch check", emulator.profile)
+            }),
         );
     }
     if summary.status == ReadinessPresentationState::Checking {
@@ -495,6 +504,12 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
     egui::Grid::new(("v2_detail_facts", game.archive.id))
         .num_columns(2)
         .spacing(egui::vec2(16.0, 8.0))
+        // A row is as tall as its words in Blue, not as tall as a button.
+        .min_row_height(if theme::blue_profile(ui) {
+            0.0
+        } else {
+            ui.spacing().interact_size.y
+        })
         .min_col_width(88.0)
         .max_col_width((width - 104.0).max(88.0))
         .show(ui, |ui| {

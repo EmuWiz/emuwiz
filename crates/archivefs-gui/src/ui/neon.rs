@@ -179,6 +179,34 @@ pub(crate) fn primary_button(
     button(ui, icon, label, true)
 }
 
+/// The same main action at a set size, for a label that may wrap.
+pub(crate) fn primary_fill(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    label: egui::RichText,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.add(page_kit::glow(blue::VIOLET).as_shape(rect, CONTROL_RADIUS));
+        paint_pill(
+            painter,
+            rect,
+            blue::PRIMARY_ACTION,
+            Color32::from_rgb(0x6f, 0x3f, 0xd8),
+        );
+    }
+    ui.put(
+        rect,
+        egui::Button::new(label.color(blue::PRIMARY_TEXT))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, blue::CYAN))
+            .corner_radius(CONTROL_RADIUS)
+            .min_size(size)
+            .wrap(),
+    )
+}
+
 pub(crate) fn outline_button(
     ui: &mut egui::Ui,
     icon: Option<IconPainter<'_>>,

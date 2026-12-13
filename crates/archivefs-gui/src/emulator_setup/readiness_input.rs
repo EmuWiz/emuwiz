@@ -503,6 +503,26 @@ impl ReadinessSources<'_> {
             );
         }
 
+        // A phone game or Palm program names its system in its own content,
+        // which the snapshot reads again; a ZIP needs the recorded system.
+        if let Some(path) = focused {
+            let hint = (self.platform_hint)(path);
+            let recorded = focused_record
+                .and_then(|record| record.mount_plan.archive.identity.platform.as_deref())
+                .or(hint.as_deref());
+            if let Some(system) =
+                archivefs_core::launch::pocket::PocketSystem::for_library_file(path, recorded)
+            {
+                return LaunchReadinessInput::Pocket(
+                    crate::emulator_setup::pocket::Controller::snapshot(
+                        &self.readiness.pocket,
+                        system,
+                        path.into(),
+                    ),
+                );
+            }
+        }
+
         let flycast_context = self.readiness.flycast_gdi.context(focused);
         let flycast_inputs = flycast_context
             .as_ref()
