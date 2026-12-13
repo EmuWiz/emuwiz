@@ -345,7 +345,9 @@ pub(crate) fn say(candidate: &mut LaunchCandidate, notes: &[String]) {
     }
     let kind = LaunchWarningKind::FirmwarePresentUnverified;
     candidate.warnings.retain(|warning| warning.kind != kind);
-    candidate.warnings.extend(
+    // First: the game card has room for one line only.
+    candidate.warnings.splice(
+        0..0,
         notes
             .iter()
             .map(|note| LaunchWarning::new(kind, note.clone())),
