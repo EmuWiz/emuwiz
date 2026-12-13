@@ -1320,7 +1320,7 @@ impl App {
         {
             return;
         }
-        // Save Centre and Rename Games paint their own header (page kit), so
+        // Save Centre, Rename Games and the Museum paint their own header, so
         // the generic title and tip would only repeat it.
         if self.simple.simple_navigation()
             && matches!(
@@ -1329,6 +1329,7 @@ impl App {
                     | Route::Tool(super::routes::ToolPage::MemoryCards)
                     | Route::Tool(super::routes::ToolPage::SaveEditor)
                     | Route::RenameGames
+                    | Route::Tool(super::routes::ToolPage::RosettaMuseum)
             )
         {
             return;

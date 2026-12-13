@@ -17,6 +17,8 @@ use eframe::egui;
 
 use super::library::Game;
 use super::museum_explore::Explore;
+
+mod gallery;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
 
@@ -54,6 +56,7 @@ pub(super) struct KnownView {
     list_folder: Option<PathBuf>,
     thumbs: Thumbs,
     explore: Explore,
+    gallery: gallery::Gallery,
 }
 
 impl Default for KnownView {
@@ -72,6 +75,7 @@ impl Default for KnownView {
             list_folder: None,
             thumbs: Thumbs::default(),
             explore: Explore::default(),
+            gallery: gallery::Gallery::default(),
         }
     }
 }
@@ -274,6 +278,7 @@ impl KnownView {
                 self.featured = None;
                 self.system = None;
                 self.for_game_key = None;
+                self.gallery = gallery::Gallery::default();
             }
             Ok(Some((_, Err(message)))) => self.load = Load::Failed(message),
             Ok(None) => self.load = Load::Absent,
@@ -292,8 +297,12 @@ impl KnownView {
 
     /// The Museum page: its own header already names the page, so the
     /// repeated heading and blurb are left out and the list starts higher.
-    pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
-        self.show_with(ui, None, false);
+    /// Its rooms come first; the whole list is one tab away.
+    pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui, games: &[Game]) {
+        self.poll(ui.ctx());
+        if !self.show_gallery(ui, games) {
+            self.show_with(ui, None, false);
+        }
     }
 
     fn show_with(&mut self, ui: &mut egui::Ui, game: Option<&Game>, heading: bool) {

@@ -600,16 +600,17 @@ impl App {
     /// ROSETTA Museum: CALIBURN's Known discoveries list (documented, verified and unresolved), whole.
     /// No second database: this only shows the list the Cheats Centre already loads.
     pub(super) fn rosetta_museum(&mut self, ui: &mut egui::Ui) {
-        kit::page_header(
-            ui,
-            "ROSETTA Museum",
-            "Hidden menus, debug features and unused content: documented, independently verified and still unresolved.",
-            None,
-        );
+        let library = self.library.clone();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.cheats_centre.known.show_in_museum(ui);
+                kit::hero_banner(
+                    ui,
+                    "ROSETTA Museum",
+                    "Hidden menus, debug features and unused content.",
+                    None,
+                );
+                self.cheats_centre.known.show_in_museum(ui, &library.games);
             });
     }
 }
