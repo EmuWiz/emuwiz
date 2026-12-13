@@ -3096,3 +3096,167 @@ fn one_missing_file_does_not_hold_back_the_rest_of_its_batch() {
     super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel()).unwrap();
     assert_eq!(snapshot(&dir), before);
 }
+
+/// Three games in one folder, previewed for a plain rename.
+fn three_games() -> (Lib, Vec<(PathBuf, PathBuf, i64)>, Vec<GameRenamePreview>) {
+    let mut lib = Lib::new("A.nes", Some("nes"));
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    let mut games = vec![(lib.game.clone(), lib.root.join("nes/A new.nes"), lib.id)];
+    for name in ["B", "C"] {
+        let path = lib.root.join(format!("nes/{name}.nes"));
+        std::fs::write(&path, format!("NES\x1a game {name}")).unwrap();
+        let archive = crate::Archive::from_path_in_root(&path, &lib.root).unwrap();
+        let id = lib
+            .db
+            .upsert_archive(folder, &lib.root, &archive)
+            .unwrap()
+            .archive_id;
+        lib.db.set_manual_platform(id, "nes").unwrap();
+        games.push((path, lib.root.join(format!("nes/{name} new.nes")), id));
+    }
+    let previews = games
+        .iter()
+        .map(|(old, new, _)| {
+            let stem = new.file_stem().unwrap().to_str().unwrap();
+            preview_game_rename(&lib.db, old, stem, 1, &none()).unwrap()
+        })
+        .collect();
+    (lib, games, previews)
+}
+
+/// After a stop: recovery settles the journal from the disk, then Undo puts
+/// every file and its library entry back.
+fn recover_and_undo(lib: &Lib, games: &[(PathBuf, PathBuf, i64)], at: &str) {
+    let journal = lib.journal();
+    let root = lib.root.clone();
+    let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&journal);
+    assert!(problems.is_empty(), "{at}: {problems:?}");
+    let moved = games.iter().any(|(old, _, _)| !old.exists());
+    if let Some(mut found) = journals.into_iter().next() {
+        crate::dat::rename_apply::reconcile::reconcile_recovery(&mut found, &journal).unwrap();
+        // The journal now agrees with the disk for every entry.
+        for (entry, (old, new, _)) in found.entries.iter().zip(games) {
+            let applied = entry.state == crate::dat::rename_apply::EntryState::Applied;
+            assert_eq!(applied, new.exists(), "{at}: {entry:?}");
+            assert_eq!(!applied, old.exists(), "{at}: {entry:?}");
+        }
+        if moved {
+            let mut open = super::open_history_transaction_for_undo(&journal, &found).unwrap();
+            let undo = rollback_organisation_transaction(&mut open, &journal, &no_cancel(), &root)
+                .unwrap();
+            assert_eq!(
+                undo.rollback.result,
+                RollbackResult::FullyRolledBack,
+                "{at}"
+            );
+        }
+    } else {
+        assert!(!moved, "{at}: a file moved with no journal");
+    }
+    let db = crate::Database::open_existing(lib.temp.path().join("library.sqlite3")).unwrap();
+    for (old, new, id) in games {
+        assert!(old.exists() && !new.exists(), "{at}: {}", old.display());
+        assert_eq!(
+            db.find_archive_id_by_absolute_path(old).unwrap(),
+            Some(*id),
+            "{at}"
+        );
+    }
+}
+
+/// EmuWiz stops dead before each journal write of a plain batch rename, and of
+/// its Undo. Because one write now covers two entries, each stop must still be
+/// recoverable from the disk.
+#[test]
+fn a_batch_stopped_before_any_journal_write_recovers_and_undoes() {
+    use crate::dat::rename_apply::seal::{no_stop_at_journal_write, stop_dead_at_journal_write};
+    let apply = |lib: &Lib, previews: &[GameRenamePreview]| {
+        let refs: Vec<_> = previews.iter().collect();
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        apply_game_rename_batch(
+            &refs,
+            &approval,
+            &lib.db,
+            &lib.journal(),
+            &no_cancel(),
+            &none(),
+        )
+    };
+    for undoing in [false, true] {
+        let mut stops = 0;
+        for write in 1..=20 {
+            let at = format!("undoing={undoing} write={write}");
+            let (lib, games, previews) = three_games();
+            let stopped = if undoing {
+                let mut tx = apply(&lib, &previews).unwrap().transaction;
+                stop_dead_at_journal_write(write);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = rollback_organisation_transaction(
+                        &mut tx,
+                        &lib.journal(),
+                        &no_cancel(),
+                        &lib.root,
+                    );
+                }))
+                .is_err()
+            } else {
+                stop_dead_at_journal_write(write);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = apply(&lib, &previews);
+                }))
+                .is_err()
+            };
+            no_stop_at_journal_write();
+            if !stopped {
+                break;
+            }
+            stops += 1;
+            recover_and_undo(&lib, &games, &at);
+        }
+        eprintln!("undoing={undoing}: {stops} journal writes for three files");
+        // Two writes per file plus the ends would be 10 (Apply) and 8 (Undo);
+        // two of each are shared with the next file's.
+        assert_eq!(stops, if undoing { 6 } else { 8 }, "undoing={undoing}");
+    }
+}
+
+/// A big next file is hashed before the shared write could happen, so the file
+/// just moved is recorded on its own: one more write than with three small ones.
+#[test]
+fn a_big_next_file_does_not_delay_the_record_of_the_one_before() {
+    use crate::dat::rename_apply::seal::{no_stop_at_journal_write, stop_dead_at_journal_write};
+    let mut writes = 0;
+    for write in 1..=20 {
+        let (lib, games, _) = three_games();
+        let mut big = b"NES\x1a".to_vec();
+        big.resize(5 * 1024 * 1024, 7);
+        std::fs::write(&games[1].0, big).unwrap();
+        let mut db =
+            crate::Database::open_existing(lib.temp.path().join("library.sqlite3")).unwrap();
+        let folder = db.list_source_folders().unwrap()[0].id;
+        let archive = crate::Archive::from_path_in_root(&games[1].0, &lib.root).unwrap();
+        db.upsert_archive(folder, &lib.root, &archive).unwrap();
+        let previews: Vec<_> = games
+            .iter()
+            .map(|(old, new, _)| {
+                let stem = new.file_stem().unwrap().to_str().unwrap();
+                preview_game_rename(&db, old, stem, 1, &none()).unwrap()
+            })
+            .collect();
+        let refs: Vec<_> = previews.iter().collect();
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        stop_dead_at_journal_write(write);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            apply_game_rename_batch(&refs, &approval, &db, &lib.journal(), &no_cancel(), &none())
+                .unwrap();
+        }))
+        .is_err();
+        no_stop_at_journal_write();
+        if !stopped {
+            break;
+        }
+        writes += 1;
+        recover_and_undo(&lib, &games, &format!("big write={write}"));
+    }
+    assert_eq!(writes, 9);
+}
