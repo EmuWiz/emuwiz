@@ -255,7 +255,7 @@ fn games_with_cheats(root: &Path, library: &Library) -> Vec<SavedGame> {
         ) else {
             continue;
         };
-        let key = (name.to_string_lossy().into_owned(), size as u64);
+        let key = (name.to_string_lossy().into_owned(), size);
         if let Some((cheats, last_saved)) = wanted.remove(&key) {
             saved.push(SavedGame {
                 id: game.archive.id,

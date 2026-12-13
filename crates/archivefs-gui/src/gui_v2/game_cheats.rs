@@ -350,7 +350,7 @@ impl GameCheats {
                         let accent = crate::ui::theme::accent(ui);
                         let widgets = &mut ui.visuals_mut().widgets;
                         for w in [&mut widgets.inactive, &mut widgets.hovered] {
-                            w.bg_stroke = egui::Stroke::new(1.5, accent);
+                            w.bg_stroke = egui::Stroke::new(1.5_f32, accent);
                         }
                         ui.add_enabled(usable || on, egui::Checkbox::new(&mut on, name))
                     })
