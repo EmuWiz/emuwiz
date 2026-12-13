@@ -492,7 +492,7 @@ impl Database {
         let unconfirmed =
             super::storage_away::unconfirmed_losses(&self.connection, &self.path, None)?;
         let mut linked = super::storage_away::LinkedFolders::new(&self.path);
-        let roots: HashMap<i64, (&Path, Option<(u64, u64)>)> = report
+        let roots: HashMap<i64, _> = report
             .sources
             .iter()
             .map(|s| {

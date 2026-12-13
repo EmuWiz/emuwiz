@@ -254,6 +254,7 @@ impl App {
         if self.missing.confirm_gone {
             egui::Window::new("Are these games really gone?")
                 .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .default_width(420.0)
                 .show(ui.ctx(), |ui| {
                     ui.label("Only say yes when the storage is connected and you deleted or moved these games yourself. Nothing is removed yet: they are then listed as confirmed missing, for you to review.");
