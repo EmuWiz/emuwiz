@@ -610,6 +610,7 @@ impl App {
                     "Hidden menus, debug features and unused content.",
                     None,
                 );
+                self.museum_library(ui);
                 self.cheats_centre.known.show_in_museum(ui, &library.games);
             });
     }

@@ -3317,6 +3317,22 @@ mod inspection_completeness {
 /// Mega Drive header keep reading as Mega Drive. The Pico header is
 /// deliberately not a registry magic rule.
 #[test]
+fn phone_and_palm_folders_are_known_and_their_extensions_prove_nothing() {
+    for (folder, platform) in [
+        ("j2me", "J2ME"),
+        ("Java ME", "J2ME"),
+        ("palm", "Palm OS"),
+        ("palm-os", "Palm OS"),
+    ] {
+        assert_eq!(platform_for_folder(folder), Some(platform), "{folder}");
+    }
+    for extension in ["jar", "prc", "pdb"] {
+        let found = detect(&format!("{ROOT}/misc/Game.{extension}"));
+        assert!(found.requires_confirmation, ".{extension}: {found:?}");
+    }
+}
+
+#[test]
 fn a_sega_pico_folder_is_sega_pico_and_mega_drive_folders_are_unchanged() {
     for folder in [
         "sega-pico",

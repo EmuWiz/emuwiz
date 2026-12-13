@@ -5138,6 +5138,7 @@ impl NativeWorkflows {
             }
             launch_readiness_page::LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
             launch_readiness_page::LaunchReadinessInput::Bbc(_) => "Bbc".into(),
+            launch_readiness_page::LaunchReadinessInput::Pocket(_) => "Pocket".into(),
             launch_readiness_page::LaunchReadinessInput::Switch(_) => "Switch".into(),
             launch_readiness_page::LaunchReadinessInput::DosBoxReview => "DosBoxReview".into(),
         }

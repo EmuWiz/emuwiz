@@ -414,6 +414,16 @@ pub const ES_DE_SYSTEM_MAP: &[EsDeSystemMapping] = &[
         es_de_fullname: "Fujitsu FM Towns",
     },
     EsDeSystemMapping {
+        platform_id: "J2ME",
+        es_de_system: "j2me",
+        es_de_fullname: "Java 2 Micro Edition (J2ME)",
+    },
+    EsDeSystemMapping {
+        platform_id: "Palm OS",
+        es_de_system: "palm",
+        es_de_fullname: "Palm OS",
+    },
+    EsDeSystemMapping {
         platform_id: "Macintosh",
         es_de_system: "macintosh",
         es_de_fullname: "Apple Macintosh",
@@ -800,6 +810,8 @@ mod tests {
             "Apple II",
             "BBC Micro",
             "FM Towns",
+            "J2ME",
+            "Palm OS",
             "Macintosh",
             "NEC PC-8801",
             "NGage",

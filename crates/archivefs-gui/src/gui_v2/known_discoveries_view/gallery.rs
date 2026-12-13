@@ -10,6 +10,7 @@ use archivefs_core::patch_manager::{
 use eframe::egui;
 
 use super::{Game, KnownView, Load, RowEnv, game_sha1, row};
+use crate::gui_v2::museum_library::known_game;
 use crate::ui::neon;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
@@ -71,33 +72,46 @@ fn can_explore(entry: &KnownDiscovery) -> bool {
     entry.section != MYSTERIES
         && entry.launch.is_some()
         && entry.compat_limit().is_none()
-        && entry.tier() == Some(KnownTier::Verified)
+        // The same check Explore itself makes: never offer what it would refuse.
+        && entry.playable_gap().is_none()
 }
 
 /// The library game each playable exhibit was verified on: its exact file, or
 /// for a PlayStation disc (rarely hashed) its name; Explore hashes it first.
-fn owned_games(exhibits: &[KnownDiscovery], games: &[Game]) -> HashMap<String, usize> {
-    let hashes: Vec<Option<String>> = games.iter().map(game_sha1).collect();
-    exhibits
+fn owned_games(
+    list: &KnownDiscoveries,
+    exhibits: &[KnownDiscovery],
+    games: &[Game],
+) -> HashMap<String, usize> {
+    let wanted: HashMap<&str, &KnownDiscovery> = exhibits
         .iter()
         .filter(|entry| can_explore(entry))
-        .filter_map(|entry| {
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let mut exact = HashMap::new();
+    let mut by_name = HashMap::new();
+    for (index, game) in games.iter().enumerate() {
+        let known = known_game(game);
+        for found in list.for_game(&known) {
+            let Some(entry) = wanted.get(found.entry.id.as_str()) else {
+                continue;
+            };
             let disc = entry
                 .launch
                 .as_ref()
                 .is_some_and(|l| l.core == "pcsx_rearmed_libretro");
-            let exact = hashes
-                .iter()
-                .position(|sha1| sha1.is_some() && entry.fit(sha1.as_deref()) == KnownFit::Exact);
-            let index = exact.or_else(|| {
-                (0..games.len()).find(|&i| {
-                    disc && hashes[i].is_none()
-                        && entry.is_named_by(&games[i].platform, &games[i].title)
-                })
-            })?;
-            Some((entry.id.clone(), index))
-        })
-        .collect()
+            let other = found.gap.as_ref().is_some_and(|gap| gap.other_version());
+            if found.verified() {
+                exact.entry(entry.id.clone()).or_insert(index);
+            } else if disc && known.sha1s.is_empty() && !other {
+                by_name.entry(entry.id.clone()).or_insert(index);
+            }
+        }
+    }
+    for (id, index) in by_name {
+        exact.entry(id).or_insert(index);
+    }
+    exact
 }
 
 fn blurb(entry: &KnownDiscovery) -> String {
@@ -182,7 +196,10 @@ impl KnownView {
     fn rooms(&mut self, ui: &mut egui::Ui, exhibits: &[KnownDiscovery], games: &[Game]) {
         let library = (games.as_ptr() as usize, games.len());
         if self.gallery.owned_for != Some(library) {
-            self.gallery.owned = owned_games(exhibits, games);
+            self.gallery.owned = match self.list() {
+                Some(list) => owned_games(list, exhibits, games),
+                None => HashMap::new(),
+            };
             self.gallery.owned_for = Some(library);
         }
         let mut rooms: Vec<(&str, usize)> = Vec::new();
@@ -400,6 +417,20 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_explore_would_refuse_is_never_offered() {
+        let sha1 = "a".repeat(40);
+        let list = parse_known_discoveries(
+            format!(
+                r#"{{"version":2,"entries":[{{"id":"h","system":"Sega - Mega Drive - Genesis","game":"A","tier":"verified","verification":"emulator_verified","kind":"note","title":"Room","section":"Lost Levels","sha1":"{sha1}","launch":{{"core":"genesis_plus_gx_libretro"}}}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(list.search("", 1)[0].playable_gap().is_some());
+        assert!(!can_explore(&exhibits(&list)[0]));
+    }
+
+    #[test]
     fn play_is_offered_only_for_the_exact_file_it_was_verified_on() {
         use crate::gui_v2::library::Library;
         use crate::gui_v2::tests::archive;
@@ -415,7 +446,7 @@ mod tests {
         let found = exhibits(&list);
         let mut library = Library::new(vec![archive(1, "A", Some("MegaDrive"))]);
         assert!(
-            owned_games(&found, &library.games).is_empty(),
+            owned_games(&list, &found, &library.games).is_empty(),
             "a name is not enough"
         );
         library.games[0].saved_hashes = Some(
@@ -424,6 +455,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(owned_games(&found, &library.games).get("l"), Some(&0));
+        assert_eq!(
+            owned_games(&list, &found, &library.games).get("l"),
+            Some(&0)
+        );
     }
 }
