@@ -7,13 +7,15 @@
 //! for that exact build, so the check is not repeated. Nothing here stops
 //! an update, and ordinary play never asks.
 //!
-//! [`CheckedBuild`] is the fuller answer (owner 2026-12-13): what was found
-//! for one exact combination of programs, operation by operation, by one
-//! version of the check. An update changes a program's hash, so its answer is
-//! simply not here and the check runs again; nothing has to be approved or
-//! added by a developer. Only answers are kept: a check that could not be
-//! carried out is not one, and is tried again next time.
+//! [`VerifiedBuilds::answer`] is the fuller record (owner 2026-12-13), for
+//! every part of EmuWiz that needs to know what a build can do: for one exact
+//! combination of programs, one [`Verdict`] per [`Ability`]. An update changes
+//! a program's hash, so its answers are simply not here and the check runs
+//! again; nothing has to be approved or added by a developer. Each ability is
+//! answered on its own: a check of patches neither replaces nor vouches for a
+//! check of memory. No answer means "not checked", never "works".
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -39,7 +41,8 @@ pub enum Verdict {
     Works,
     /// Tried, and it does not work. Why, for people.
     Fails(String),
-    /// Not tried. Why, for people. Never shown as working.
+    /// Not known. Why, for people. Never shown as working, and never kept:
+    /// it is asked again next time.
     NotChecked(String),
 }
 
@@ -49,26 +52,66 @@ impl Verdict {
     }
 }
 
-/// What one check found for one exact combination of programs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckedBuild {
-    /// The Cheat Finder profile, e.g. `mega-drive-genesis-plus-gx`.
-    pub backend: String,
+/// Something a build can or cannot do, for any use: cheats, Museum Explore,
+/// restorations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ability<'a> {
+    /// The game's memory can be read and searched.
+    ReadMemory,
+    /// A change arrives, and stays inside the game's memory.
+    WriteMemory,
+    /// Every address means the same as on the builds EmuWiz was tested with,
+    /// so an address saved there can be used here.
+    SameAddresses,
+    /// A value can be held while the game runs.
+    HoldValue,
+    /// A held value is let go when it is turned off, without a restart.
+    LetGo,
+    /// A patch of this format (`ips`, `bps`, ...) is applied as the game is
+    /// loaded, without changing its file.
+    LoadPatch(&'a str),
+    /// A save state made by this other build (its part's SHA-256 or commit)
+    /// loads here. Every maker is its own question: one answer says nothing
+    /// about states of a third build.
+    LoadStateFrom(&'a str),
+}
+
+impl Ability<'_> {
+    fn id(self) -> String {
+        match self {
+            Self::ReadMemory => "read_memory".into(),
+            Self::WriteMemory => "write_memory".into(),
+            Self::SameAddresses => "same_addresses".into(),
+            Self::HoldValue => "hold_value".into(),
+            Self::LetGo => "let_go".into(),
+            Self::LoadPatch(format) => format!("load_patch:{}", format.to_ascii_lowercase()),
+            Self::LoadStateFrom(build) => {
+                format!("load_state_from:{}", build.to_ascii_lowercase())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Answer {
+    verdict: Verdict,
+    /// The version of the check that found it. A newer check asks again.
+    check: u32,
+    at_unix: u64,
+}
+
+/// What was found for one exact combination of programs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CheckedBuild {
+    /// The machine and emulator, e.g. the Cheat Finder profile
+    /// `mega-drive-genesis-plus-gx`.
+    backend: String,
     /// What was running: the SHA-256 of each program file, or a Flatpak
     /// commit, always in the same order for one backend.
-    pub parts: Vec<String>,
-    /// The version of the check. A newer check asks again.
-    pub check: u32,
-    /// The game's memory can be read and searched.
-    pub search: Verdict,
-    /// A change arrives, and stays inside the game's memory.
-    pub write: Verdict,
-    /// Every address means the same as on the builds EmuWiz was tested with,
-    /// so a cheat saved there can be used here.
-    pub layout: Verdict,
-    /// A held value is let go when its cheat is turned off.
-    pub release: Verdict,
-    pub checked_at_unix: u64,
+    parts: Vec<String>,
+    /// By [`Ability::id`]; text, so an older EmuWiz can read a record that
+    /// has an ability it does not know.
+    answers: BTreeMap<String, Answer>,
 }
 
 /// Answers kept; the oldest go first.
@@ -161,44 +204,92 @@ impl VerifiedBuilds {
         self.save(&stored)
     }
 
-    /// What check `check` found for exactly these programs. `None`: it has
-    /// not been answered (or the record cannot be read), so ask again.
-    pub fn checked(&self, backend: &str, parts: &[&str], check: u32) -> Option<CheckedBuild> {
+    /// What check `check` found for `ability` with exactly these programs.
+    /// `None`: not answered (or the record cannot be read), so ask again.
+    pub fn answer(
+        &self,
+        backend: &str,
+        parts: &[&str],
+        ability: Ability<'_>,
+        check: u32,
+    ) -> Option<Verdict> {
+        let id = ability.id();
         self.load()
             .ok()?
             .checked
             .into_iter()
-            .find(|c| c.backend == backend && c.parts == parts && c.check == check)
+            .find(|c| c.backend == backend && c.parts == parts)?
+            .answers
+            .remove(&id)
+            .filter(|a| a.check == check)
+            .map(|a| a.verdict)
     }
 
-    /// Whether check `check` proved the addresses of `part` (a program's
-    /// SHA-256) with any of the programs it was tried with.
-    pub fn layout_works(&self, backend: &str, part: &str, check: u32) -> bool {
+    /// Whether check `check` proved `ability` for `part` (a program's
+    /// SHA-256) with any of the programs it was tried with. For what depends
+    /// on one part alone, e.g. a core's addresses.
+    pub fn part_can(&self, backend: &str, part: &str, ability: Ability<'_>, check: u32) -> bool {
+        let id = ability.id();
         self.load().is_ok_and(|stored| {
             stored.checked.iter().any(|c| {
                 c.backend == backend
-                    && c.check == check
-                    && c.layout.works()
                     && c.parts.iter().any(|p| p.eq_ignore_ascii_case(part))
+                    && c.answers
+                        .get(&id)
+                        .is_some_and(|a| a.check == check && a.verdict.works())
             })
         })
     }
 
-    /// Remembers what a check found, in place of any older answer for the
-    /// same programs. The time is set here.
-    pub fn record_check(&self, mut found: CheckedBuild) -> Result<(), String> {
-        if found.parts.is_empty()
-            || !plain_build(&found.backend)
-            || !found.parts.iter().all(|p| plain_build(p))
+    /// Remembers what check `check` found, in place of older answers for the
+    /// same programs and abilities; other abilities keep theirs.
+    /// [`Verdict::NotChecked`] is not an answer and is not kept.
+    pub fn record_answers(
+        &self,
+        backend: &str,
+        parts: &[&str],
+        check: u32,
+        found: &[(Ability<'_>, Verdict)],
+    ) -> Result<(), String> {
+        let ids: Vec<String> = found.iter().map(|(ability, _)| ability.id()).collect();
+        if parts.is_empty()
+            || !plain_build(backend)
+            || !parts.iter().all(|p| plain_build(p))
+            || !ids
+                .iter()
+                .all(|id| id.split_once(':').is_none_or(|(_, of)| plain_build(of)))
         {
             return Err("this build has no plain id to remember".into());
         }
         let mut stored = self.load()?;
-        stored
+        let old = stored
             .checked
-            .retain(|c| !(c.backend == found.backend && c.parts == found.parts));
-        found.checked_at_unix = now_unix();
-        stored.checked.push(found);
+            .iter()
+            .position(|c| c.backend == backend && c.parts == parts);
+        let mut build = old.map_or_else(
+            || CheckedBuild {
+                backend: backend.into(),
+                parts: parts.iter().map(|p| (*p).to_string()).collect(),
+                answers: BTreeMap::new(),
+            },
+            |i| stored.checked.remove(i),
+        );
+        for (id, (_, verdict)) in ids.into_iter().zip(found) {
+            if !matches!(verdict, Verdict::NotChecked(_)) {
+                build.answers.insert(
+                    id,
+                    Answer {
+                        verdict: verdict.clone(),
+                        check,
+                        at_unix: now_unix(),
+                    },
+                );
+            }
+        }
+        if build.answers.is_empty() {
+            return Ok(());
+        }
+        stored.checked.push(build);
         let extra = stored.checked.len().saturating_sub(MAX_CHECKED);
         stored.checked.drain(..extra);
         self.save(&stored)
@@ -322,41 +413,78 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let builds = VerifiedBuilds::at(tmp.path());
         let (front, core, updated) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let parts = [front.as_str(), core.as_str()];
+        let write = Ability::WriteMemory;
         builds.record("ps2", &front).unwrap();
-        let answer = |write: Verdict| CheckedBuild {
-            backend: "mega".into(),
-            parts: vec![front.clone(), core.clone()],
-            check: 1,
-            search: Verdict::Works,
-            write,
-            layout: Verdict::NotChecked("no test program".into()),
-            release: Verdict::NotChecked("not tried".into()),
-            checked_at_unix: 0,
+        let record = |of: Ability<'_>, verdict: Verdict| {
+            builds
+                .record_answers("mega", &parts, 1, &[(of, verdict)])
+                .unwrap();
         };
-        assert!(builds.checked("mega", &[&front, &core], 1).is_none());
-        builds
-            .record_check(answer(Verdict::Fails("it did not arrive".into())))
-            .unwrap();
-        builds.record_check(answer(Verdict::Works)).unwrap();
-        let found = builds.checked("mega", &[&front, &core], 1).unwrap();
-        assert!(found.write.works() && !found.layout.works());
-        assert!(!builds.layout_works("mega", &core, 1));
-        assert!(found.checked_at_unix > 0);
+        assert_eq!(builds.answer("mega", &parts, write, 1), None);
+        // What was not found out is asked again, not remembered.
+        record(write, Verdict::NotChecked("no room".into()));
+        assert_eq!(builds.answer("mega", &parts, write, 1), None);
+        record(write, Verdict::Fails("it did not arrive".into()));
+        record(write, Verdict::Works);
+        assert_eq!(
+            builds.answer("mega", &parts, write, 1),
+            Some(Verdict::Works)
+        );
         // An updated program, another machine or a newer check: asked again.
-        assert!(builds.checked("mega", &[&front, &updated], 1).is_none());
-        assert!(builds.checked("mega", &[&updated, &core], 1).is_none());
-        assert!(builds.checked("snes", &[&front, &core], 1).is_none());
-        assert!(builds.checked("mega", &[&front, &core], 2).is_none());
+        assert_eq!(builds.answer("mega", &[&front, &updated], write, 1), None);
+        assert_eq!(builds.answer("mega", &[&updated, &core], write, 1), None);
+        assert_eq!(builds.answer("snes", &parts, write, 1), None);
+        assert_eq!(builds.answer("mega", &parts, write, 2), None);
         // Neither kind of record loses the other.
         assert!(builds.is_verified("ps2", &front, &[]));
         builds.record("ps2", &updated).unwrap();
-        assert!(builds.checked("mega", &[&front, &core], 1).is_some());
+        assert!(builds.answer("mega", &parts, write, 1).is_some());
         // A record of the older form, without answers, still reads.
         let old = tempfile::tempdir().unwrap();
         std::fs::write(old.path().join(FILE_NAME), r#"{"builds":[]}"#).unwrap();
         let old = VerifiedBuilds::at(old.path());
-        old.record_check(answer(Verdict::Works)).unwrap();
-        assert!(old.checked("mega", &[&front, &core], 1).is_some());
+        let works = [(write, Verdict::Works)];
+        old.record_answers("mega", &parts, 1, &works).unwrap();
+        assert!(old.answer("mega", &parts, write, 1).is_some());
+    }
+
+    #[test]
+    fn every_ability_is_answered_on_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builds = VerifiedBuilds::at(tmp.path());
+        let (front, core, other) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let parts = [front.as_str(), core.as_str()];
+        let record = |check, found: &[(Ability<'_>, Verdict)]| {
+            builds.record_answers("mega", &parts, check, found).unwrap();
+        };
+        record(1, &[(Ability::SameAddresses, Verdict::Works)]);
+        // Another check, of another version, adds to it.
+        let no = Verdict::Fails("the state is refused".into());
+        record(
+            7,
+            &[
+                (Ability::LoadPatch("IPS"), Verdict::Works),
+                (Ability::LoadStateFrom(&other), no.clone()),
+            ],
+        );
+        let answer = |ability, check| builds.answer("mega", &parts, ability, check);
+        assert_eq!(answer(Ability::SameAddresses, 1), Some(Verdict::Works));
+        assert_eq!(answer(Ability::LoadPatch("ips"), 7), Some(Verdict::Works));
+        assert_eq!(answer(Ability::LoadPatch("bps"), 7), None);
+        assert_eq!(answer(Ability::LoadStateFrom(&other), 7), Some(no));
+        assert_eq!(answer(Ability::LoadStateFrom(&front), 7), None);
+        assert_eq!(answer(Ability::WriteMemory, 1), None);
+        assert!(builds.part_can("mega", &core, Ability::SameAddresses, 1));
+        assert!(!builds.part_can("mega", &other, Ability::SameAddresses, 1));
+        assert!(!builds.part_can("mega", &core, Ability::WriteMemory, 1));
+        // An ability this EmuWiz does not know does not spoil the record.
+        let file = tmp.path().join(FILE_NAME);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("load_patch:ips", "make_tea")).unwrap();
+        assert_eq!(answer(Ability::SameAddresses, 1), Some(Verdict::Works));
+        record(1, &[(Ability::WriteMemory, Verdict::Works)]);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("make_tea"));
     }
 
     #[test]

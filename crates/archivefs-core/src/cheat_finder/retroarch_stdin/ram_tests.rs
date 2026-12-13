@@ -177,7 +177,7 @@ fn the_memory_report_of_retroarch_1_22_is_read() {
         log_instead: Some(vec![newer]),
         ..snes()
     };
-    let (b, _h) = connect("snes-snes9x", ram).unwrap();
+    let (b, _h, _seen) = connect("snes-snes9x", ram).unwrap();
     assert!(b.ram_map().is_some());
 }
 

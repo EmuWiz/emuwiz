@@ -34,7 +34,7 @@ use crate::cheat_finder::core_ram::{self, Binding};
 use crate::cheat_finder::finder;
 use crate::cheat_finder::profiles::{self, Profile};
 use crate::cheat_finder::scratch_cleanup::ScratchFolder;
-use crate::cheat_finder::verified_builds::{CheckedBuild, Verdict, VerifiedBuilds};
+use crate::cheat_finder::verified_builds::{Ability, Verdict, VerifiedBuilds};
 use crate::cheat_finder::write::{Order, SessionState, WriteKind, WriteRequest};
 use crate::cheat_finder::write_op::WriteOutcome;
 
@@ -87,17 +87,51 @@ fn measured(binding: &Binding, exe: &str, core: &str) -> bool {
     exe == binding.exe_sha256 && core == binding.core_sha256
 }
 
-fn answer(binding: &Binding, parts: [&str; 2], write: Verdict, layout: Verdict) -> CheckedBuild {
-    CheckedBuild {
-        backend: binding.profile_id.into(),
-        parts: parts.map(str::to_owned).to_vec(),
-        check: CHECK,
-        search: Verdict::Works,
-        write,
-        layout,
-        release: Verdict::NotChecked("not part of this check yet".into()),
-        checked_at_unix: 0,
+/// Reading was proved by the session that got this far.
+fn remember(
+    builds: &VerifiedBuilds,
+    binding: &Binding,
+    parts: [&str; 2],
+    write: Verdict,
+    addresses: Verdict,
+) {
+    let found = [
+        (Ability::ReadMemory, Verdict::Works),
+        (Ability::WriteMemory, write),
+        (Ability::SameAddresses, addresses),
+    ];
+    if let Err(why) = builds.record_answers(binding.profile_id, &parts, CHECK, &found) {
+        log::warn!("cheat finder: the build check could not be remembered: {why}");
     }
+}
+
+/// What is known of `ability` for this RetroArch and core (SHA-256s), for
+/// anyone who asks; starts nothing. Only what was measured or checked here
+/// is called working.
+pub fn can(
+    profile_id: &str,
+    exe: &str,
+    core: &str,
+    ability: Ability<'_>,
+    builds: &VerifiedBuilds,
+) -> Verdict {
+    let Some(binding) = core_ram::binding(profile_id) else {
+        return Verdict::NotChecked("EmuWiz has no check for this machine yet".into());
+    };
+    let memory = matches!(
+        ability,
+        Ability::ReadMemory | Ability::WriteMemory | Ability::SameAddresses
+    );
+    if memory && measured(binding, exe, core) {
+        return Verdict::Works;
+    }
+    builds
+        .answer(profile_id, &[exe, core], ability, CHECK)
+        .unwrap_or_else(|| {
+            Verdict::NotChecked(
+                "this has not been checked with this version of RetroArch and of the core".into(),
+            )
+        })
 }
 
 fn refusal(why: &str) -> String {
@@ -129,11 +163,11 @@ pub(super) fn known(
             );
         }
     };
-    if let Some(found) = builds.checked(binding.profile_id, &[&exe, &core], CHECK) {
-        return match found.write {
-            Verdict::Works => Ok(()),
-            Verdict::Fails(why) | Verdict::NotChecked(why) => Err(refusal(&why)),
-        };
+    let parts = [exe.as_str(), core.as_str()];
+    match builds.answer(binding.profile_id, &parts, Ability::WriteMemory, CHECK) {
+        Some(Verdict::Works) => return Ok(()),
+        Some(Verdict::Fails(why)) => return Err(refusal(&why)),
+        Some(Verdict::NotChecked(_)) | None => {}
     }
     let result = change_and_restore(session, name, binding);
     let (write, reply) = match result {
@@ -148,9 +182,7 @@ pub(super) fn known(
         }
     };
     let layout = Verdict::NotChecked("there is no test program for this machine yet".into());
-    if let Err(why) = builds.record_check(answer(binding, [&exe, &core], write, layout)) {
-        log::warn!("cheat finder: the build check could not be remembered: {why}");
-    }
+    remember(&builds, binding, parts, write, layout);
     reply
 }
 
@@ -237,7 +269,12 @@ pub fn before_start(
     let (exe, core_hash) = (hash(retroarch)?, hash(core)?);
     if measured(binding, &exe, &core_hash)
         || builds
-            .checked(binding.profile_id, &[&exe, &core_hash], CHECK)
+            .answer(
+                binding.profile_id,
+                &[&exe, &core_hash],
+                Ability::SameAddresses,
+                CHECK,
+            )
             .is_some()
     {
         return None;
@@ -260,39 +297,32 @@ pub fn before_start(
         "cheat finder: build check took {:?}: {result:?}",
         started.elapsed()
     );
-    let (found, line) = match result {
+    match result {
         // What ran is what is remembered, never what was expected to run.
-        Ok(parts) => (
-            answer(
-                binding,
-                [&parts.0, &parts.1],
-                Verdict::Works,
-                Verdict::Works,
-            ),
-            "This version of RetroArch or of the core was new here. EmuWiz checked it with a \
-             test program of its own: searching and changing values both work."
-                .to_string(),
-        ),
-        Err((Some(parts), n)) if n.found => {
-            let no = Verdict::Fails(n.why.clone());
-            (
-                answer(binding, [&parts.0, &parts.1], no.clone(), no),
-                refusal(&n.why),
+        Ok((exe, core)) => {
+            let works = Verdict::Works;
+            remember(builds, binding, [&exe, &core], works.clone(), works);
+            Some(
+                "This version of RetroArch or of the core was new here. EmuWiz checked it with a \
+                 test program of its own: searching and changing values both work."
+                    .to_string(),
             )
         }
-        Err(_) => return None,
-    };
-    if let Err(why) = builds.record_check(found) {
-        log::warn!("cheat finder: the build check could not be remembered: {why}");
+        Err((Some((exe, core)), n)) if n.found => {
+            let no = Verdict::Fails(n.why.clone());
+            remember(builds, binding, [&exe, &core], no.clone(), no);
+            Some(refusal(&n.why))
+        }
+        Err(_) => None,
     }
-    Some(line)
 }
 
 /// Whether every address of `core` (a SHA-256) is known to mean what the
 /// profile says: the measured core, or one a test program proved here.
 fn addresses_known(profile_id: &str, core: &str, builds: &VerifiedBuilds) -> bool {
     core_ram::binding(profile_id).is_some_and(|b| {
-        b.core_sha256.eq_ignore_ascii_case(core) || builds.layout_works(profile_id, core, CHECK)
+        b.core_sha256.eq_ignore_ascii_case(core)
+            || builds.part_can(profile_id, core, Ability::SameAddresses, CHECK)
     })
 }
 
