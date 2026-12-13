@@ -255,6 +255,11 @@ fn a_cut_header_name_is_possible_and_a_short_title_is_not_a_cut_one() {
         only(n64, "Ready 2 Rumble", "Ready 2 Rumble Boxing (USA)"),
         Some(MatchGap::ShortName)
     );
+    let baseball = "All-Star Baseball 2001 (USA)";
+    assert_eq!(
+        only(n64, "All Star Baseball 20", baseball),
+        Some(MatchGap::ShortName)
+    );
     let demo = "Aero Fighters Assault (USA) (Demo)";
     assert_eq!(only(n64, "AERO FIGHTERS ASSAUL", demo), None);
     assert_eq!(
@@ -296,4 +301,36 @@ fn the_start_of_a_checksum_finds_an_entry_but_does_not_verify_it() {
     assert_eq!(found[0].fit(), Fit::Partial);
     game.sha1s = vec![format!("{}f", &SHA[..39]).replace("01234567", "01234568")];
     assert!(list.for_game(&game).is_empty());
+}
+
+#[test]
+fn a_shared_serial_never_hides_a_known_other_version() {
+    let psx = "Sony - PlayStation";
+    let list = list(&[
+        ("content", psx, "Zed (USA) [SLUS-12345]", SHA, ""),
+        ("revision", psx, "Zed (USA) (Rev 1) [SLUS-12345]", "", ""),
+    ]);
+    for name in ["Zed (USA)", "Another title (USA)"] {
+        let game = KnownGame {
+            sha1s: vec![OTHER.into()],
+            content_hashed: true,
+            serials: vec!["SLUS-12345".into()],
+            ..file("PSX", name)
+        };
+        let found = list.for_game(&game);
+        assert_eq!(found.len(), 2, "{name}");
+        assert!(
+            found.iter().all(|found| found.fit() == Fit::Other),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn names_outside_ascii_are_read_without_harm() {
+    assert!(only(GBA, "Zed (日本語)", "Zed (日本語)").is_some());
+    assert!(only(GBA, "ゼッド [日本語]", "Zed (日本語)").is_none());
+    assert_eq!(discovery_serial("日本語"), None);
+    let n64 = "Nintendo - Nintendo 64";
+    assert!(only(n64, "AERO FIGHTERS ASSAUL", "Pokémon Pokémon Pokémon").is_none());
 }

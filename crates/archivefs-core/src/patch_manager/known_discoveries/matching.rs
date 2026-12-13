@@ -271,6 +271,7 @@ fn serial(text: &str) -> Option<String> {
         .filter(|c| !matches!(c, '-' | '_' | '.' | ' '))
         .collect();
     (plain.len() == 9
+        && plain.is_ascii()
         && plain[..4].bytes().all(|b| b.is_ascii_uppercase())
         && plain[4..].bytes().all(|b| b.is_ascii_digit()))
     .then(|| format!("{}-{}", &plain[..4], &plain[4..]))
@@ -442,8 +443,8 @@ pub(super) struct MatchIndex {
     sha1_start: HashMap<String, Vec<u32>>,
     title: HashMap<(&'static str, String), Vec<u32>>,
     serial: HashMap<(&'static str, String), Vec<u32>>,
-    /// Cut-off N64 header names.
-    short: HashMap<String, Vec<u32>>,
+    /// Cut-off N64 header names, and whether the name fills the header.
+    short: HashMap<String, Vec<(u32, bool)>>,
 }
 
 const N64: &str = "Nintendo 64";
@@ -550,7 +551,9 @@ impl MatchIndex {
                 && !name.contains('(')
                 && normalise(name).chars().count() >= SHORTEST_CUT_NAME
             {
-                index.short.entry(normalise(name)).or_default().push(at);
+                let full = name.chars().count() + 1 >= HEADER_NAME;
+                let key = normalise(name);
+                index.short.entry(key).or_default().push((at, full));
             }
             index.releases.push(release);
         }
@@ -558,14 +561,20 @@ impl MatchIndex {
     }
 }
 
+/// The game's own checksum is known and is not the entry's.
+fn other_content(entry: &KnownDiscovery, game: &KnownGame) -> bool {
+    let fits = |fit| (game.sha1s.iter()).any(|sha1| entry.fit(Some(sha1)) == fit);
+    game.content_hashed && fits(Fit::Other) && !fits(Fit::Partial)
+}
+
 /// Why `entry`, the same game as `yours`, is not a verified match.
 fn gap(entry: &KnownDiscovery, made_for: &Release, yours: &Release, game: &KnownGame) -> MatchGap {
     let list = |regions: &[String]| regions.join(", ");
+    // A shared serial settles the region, not the revision or the content.
     let shared = made_for.serials.iter().find(|s| game.serials.contains(s));
-    if let Some(serial) = shared {
-        return MatchGap::SerialOnly(serial.clone());
-    }
-    if let ([theirs, ..], [mine, ..]) = (&made_for.serials[..], &game.serials[..]) {
+    if shared.is_none()
+        && let ([theirs, ..], [mine, ..]) = (&made_for.serials[..], &game.serials[..])
+    {
         return MatchGap::OtherSerial {
             made_for: theirs.clone(),
             yours: mine.clone(),
@@ -576,13 +585,19 @@ fn gap(entry: &KnownDiscovery, made_for: &Release, yours: &Release, game: &Known
             || release.issue.is_some()
             || !matches!(release.revision, Revision::NotStated)
     };
-    if !made_for.regions.is_empty() && !yours.regions.is_empty() && !made_for.regions_agree(yours) {
+    if shared.is_none()
+        && !made_for.regions.is_empty()
+        && !yours.regions.is_empty()
+        && !made_for.regions_agree(yours)
+    {
         return MatchGap::OtherRegion {
             made_for: list(&made_for.regions),
             yours: list(&yours.regions),
         };
     }
-    if stated(made_for) && stated(yours) && !made_for.revision.same(yours.revision) {
+    // Lists keyed by serial seldom name a revision; silence there says nothing.
+    let silent = shared.is_some() && made_for.revision == Revision::NotStated;
+    if !silent && stated(made_for) && stated(yours) && !made_for.revision.same(yours.revision) {
         return MatchGap::OtherRevision {
             made_for: made_for.revision.label(),
             yours: yours.revision.label(),
@@ -596,8 +611,11 @@ fn gap(entry: &KnownDiscovery, made_for: &Release, yours: &Release, game: &Known
     if fits.contains(&Fit::Partial) {
         return MatchGap::PartialChecksum;
     }
-    if game.content_hashed && fits.contains(&Fit::Other) {
+    if other_content(entry, game) {
         return MatchGap::OtherChecksum;
+    }
+    if let Some(serial) = shared {
+        return MatchGap::SerialOnly(serial.clone());
     }
     if complete_sha1(&entry.sha1).is_some() {
         return MatchGap::NotIdentified;
@@ -662,16 +680,24 @@ impl KnownDiscoveries {
                 // The header never says demo or hack, so only a plain game.
                 if Some(platform) == n64 && yours.words.is_empty() {
                     for end in SHORTEST_CUT_NAME..=HEADER_NAME {
+                        let cut = title.get(..end).filter(|_| end < title.len());
                         // `Pokemon Stadium` is whole, not a cut `… Stadium 2`.
-                        let sequel = end + 1 < HEADER_NAME
-                            && title.as_bytes().get(end).is_some_and(u8::is_ascii_digit);
-                        let cut = title.get(..end).filter(|_| end < title.len() && !sequel);
-                        for at in cut
+                        let sequel = title.as_bytes().get(end).is_some_and(u8::is_ascii_digit);
+                        for (at, full) in cut
                             .and_then(|cut| index.short.get(cut))
                             .into_iter()
                             .flatten()
                         {
-                            offer(*at, MatchGap::ShortName);
+                            if sequel && !full {
+                                continue;
+                            }
+                            let entry = &self.entries[*at as usize];
+                            let gap = if other_content(entry, game) {
+                                MatchGap::OtherChecksum
+                            } else {
+                                MatchGap::ShortName
+                            };
+                            offer(*at, gap);
                         }
                     }
                 }
@@ -681,9 +707,11 @@ impl KnownDiscoveries {
         for serial in &game.serials {
             let key = (platform, serial.clone());
             for at in index.serial.get(&key).into_iter().flatten() {
-                let words = &index.releases[*at as usize].words;
-                if words.is_empty() || names.iter().any(|name| name.words == *words) {
-                    offer(*at, MatchGap::SerialOnly(serial.clone()));
+                let made_for = &index.releases[*at as usize];
+                for yours in &names {
+                    if made_for.words.is_empty() || made_for.words == yours.words {
+                        offer(*at, gap(&self.entries[*at as usize], made_for, yours, game));
+                    }
                 }
             }
         }

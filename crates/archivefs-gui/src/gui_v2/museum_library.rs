@@ -77,6 +77,8 @@ struct Found {
 struct Answer {
     games: Vec<Found>,
     verified: usize,
+    /// How many games the library had.
+    looked_at: usize,
 }
 
 fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
@@ -114,7 +116,11 @@ fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
         library.games.len(),
         started.elapsed().as_millis()
     );
-    Answer { games, verified }
+    Answer {
+        games,
+        verified,
+        looked_at: library.games.len(),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -179,6 +185,13 @@ impl InLibrary {
             small(ui, "Looking for discoveries for your games…".into());
             return None;
         };
+        if answer.looked_at == 0 {
+            small(
+                ui,
+                "Your games are still being read, or none have been added yet.".into(),
+            );
+            return None;
+        }
         if answer.games.is_empty() {
             small(
                 ui,
