@@ -533,3 +533,31 @@ fn a_linked_disk_keeps_its_saves_and_a_replaced_original_never_overwrites_them()
     assert_eq!(std::fs::read(&third.disk_copy).unwrap(), vec![9u8; 2048]);
     assert_eq!(std::fs::read(&working).unwrap(), vec![6u8; 2048]);
 }
+
+/// A disk that stops at the desktop is started through the command Hatari is
+/// really given, and a game that starts itself is not touched.
+#[test]
+fn a_desktop_disk_is_started_by_its_one_program() {
+    use crate::launch::hatari_autostart::tests::{disk, program};
+    let dir = tempfile::tempdir().unwrap();
+    let tos = dir.path().join("tos104.img");
+    std::fs::write(&tos, [0x60, 0x2e, 1, 4]).unwrap();
+    let arguments = |name: &str, files: &[(&str, &[u8])]| {
+        let mut cmd = command(dir.path(), name, &disk(files));
+        cmd.selection.tos_path = tos.clone();
+        let session = prepare_session(&cmd, &dir.path().join("s")).unwrap();
+        session
+            .arguments
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let prg = program();
+    let one = arguments("one.st", &[("BJ.PRG", &prg)]);
+    let at = one.iter().position(|a| a == "--auto").unwrap();
+    assert_eq!(one[at + 1], "A:\\BJ.PRG");
+    let two = arguments("two.st", &[("A.PRG", &prg), ("B.PRG", &prg)]);
+    assert!(!two.iter().any(|a| a == "--auto"));
+    let auto = arguments("auto.st", &[("AUTO\\G.PRG", &prg)]);
+    assert!(!auto.iter().any(|a| a == "--auto"));
+}
