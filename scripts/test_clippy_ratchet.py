@@ -162,6 +162,9 @@ class RatchetTests(unittest.TestCase):
 
 
 DRAFT_ONLY_IF = "    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}\n"
+# The same, and also skipped where only documentation changed.
+CODE_IF = ("    if: ${{ needs.classify.outputs.tier != 'docs' && (github.event_name != 'pull_request' "
+           "|| !github.event.pull_request.draft) }}\n")
 
 
 class WorkflowConditionTests(unittest.TestCase):
@@ -177,10 +180,10 @@ class WorkflowConditionTests(unittest.TestCase):
 
     def test_clippy_ratchet_is_not_gated_on_tier_or_event(self) -> None:
         clippy = job_block(self.workflow, "clippy")
-        # Only a draft pull request skips it; never the tier or any other event.
+        # Only a draft pull request or a documentation-only one skips it.
         self.assertEqual(len(re.findall(r"(?m)^    if:", clippy)), 1)
-        self.assertIn(DRAFT_ONLY_IF, clippy)
-        self.assertNotIn("tier", clippy)
+        self.assertIn(CODE_IF, clippy)
+        self.assertEqual(clippy.count("tier"), 1)
         self.assertIn("run: scripts/clippy-ratchet.sh", clippy)
         self.assertIn("scripts/test_clippy_ratchet.py", clippy)
         # Without test-support or debug assertions, on every pull request: not
@@ -199,7 +202,7 @@ class WorkflowConditionTests(unittest.TestCase):
         self.assertIn("cargo test --workspace --locked --no-run", job_block(self.workflow, "test-programs"))
         self.assertIn('-- --list "${selection[@]}" > "$lists/$SHARD.selected"', validation)
         self.assertEqual(len(re.findall(r"(?m)^    if:", validation)), 1)
-        self.assertIn(DRAFT_ONLY_IF, validation)
+        self.assertIn(CODE_IF, validation)
         self.assertIn("fail-fast: false", validation)
         self.assertIn('shards=$(python3 -I scripts/ci_test_shards.py shards "$tier")',
                       job_block(self.workflow, "classify"))
@@ -223,9 +226,8 @@ class WorkflowConditionTests(unittest.TestCase):
     def test_shard_coverage_is_checked_from_every_shards_enumeration(self) -> None:
         coverage = job_block(self.workflow, "test-shard-coverage")
         self.assertIn("needs: [classify, validation]", coverage)
-        self.assertIn("if: ${{ (!cancelled() && needs.classify.result == 'success') && "
+        self.assertIn("if: ${{ (!cancelled() && needs.classify.result == 'success' && needs.classify.outputs.tier != 'docs') && "
                       "(github.event_name != 'pull_request' || !github.event.pull_request.draft) }}", coverage)
-        self.assertNotIn("outputs.tier", coverage)
         self.assertIn("python3 -B scripts/test_ci_test_shards.py", coverage)
         self.assertIn('python3 -I scripts/ci_test_shards.py check "$RUNNER_TEMP/test-shard-lists"', coverage)
         self.assertIn("SHARDS: ${{ needs.classify.outputs.shards }}", coverage)

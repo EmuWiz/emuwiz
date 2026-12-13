@@ -35,7 +35,13 @@ FULL_TIER = (
 FAST_TIERS = ("core", "gui")
 # Every code check of the full tier; only the FULL_TIER jobs above may skip.
 CODE_TIER = "code"
-TIERS = (*FAST_TIERS, CODE_TIER, "full")
+# Documentation only: the jobs that compile or test may skip as well.
+DOCS_TIER = "docs"
+DOCS_SKIPPABLE = (
+    "test-programs", "validation", "test-shard-coverage", "clippy", "r2-filesystem-gate",
+    "dosbox-sandbox-enforcement",
+)
+TIERS = (DOCS_TIER, *FAST_TIERS, CODE_TIER, "full")
 # A merge group (GitHub merge queue) is validated like a push: the full tier.
 EVENTS = ("pull_request", "push", "workflow_dispatch", "merge_group")
 
@@ -57,7 +63,7 @@ def problems(needs: dict, event: str, draft: bool = False) -> list[str]:
     if tier not in TIERS:
         found.append(f"unknown CI tier: {tier!r}")
     is_pull_request = event == "pull_request"
-    may_skip_full = is_pull_request and tier in (*FAST_TIERS, CODE_TIER)
+    may_skip_full = is_pull_request and tier in (DOCS_TIER, *FAST_TIERS, CODE_TIER)
 
     def require(names: tuple[str, ...], *allowed: str) -> None:
         for name in names:
@@ -65,7 +71,9 @@ def problems(needs: dict, event: str, draft: bool = False) -> list[str]:
             if result not in allowed:
                 found.append(f"{name}: {result}")
 
-    require(ALWAYS, "success")
+    skippable = DOCS_SKIPPABLE if is_pull_request and tier == DOCS_TIER else ()
+    require(tuple(n for n in ALWAYS if n not in skippable), "success")
+    require(skippable, "success", "skipped")
     require(PULL_REQUEST_ONLY, *(("success",) if is_pull_request else ("skipped",)))
     require(FULL_TIER, *(("success", "skipped") if may_skip_full else ("success",)))
     return found

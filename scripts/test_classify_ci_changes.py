@@ -104,7 +104,13 @@ class NavigationOnlyException(unittest.TestCase):
             "crates/archivefs-core/src/dat/rename_apply/writer_gate/confinement.rs",
         ):
             self.assertEqual(tier(path), "code", path)
-        self.assertEqual(tier("docs/ANYTHING.md"), "full")
+        self.assertEqual(tier("docs/ANYTHING.md"), "docs")
+        self.assertEqual(tier("docs/research/install-notes.md", "AGENTS.md"), "docs")
+        # A document a Rust source includes, and the files the version check reads, are not "docs".
+        for path in ("docs/GAME_RECOVERY_ENGINE.md", "README.md", "CHANGELOG.md", "docs/../install.sh"):
+            self.assertEqual(tier(path), "full", path)
+        self.assertEqual(tier("docs/ANYTHING.md", f"{GUI}/pages.rs"), "code")
+        self.assertEqual(tier("crates/archivefs-gui/assets/hero.jpg"), "code")
         self.assertEqual(tier(f"{GUI}/pages.rs"), "gui")
         self.assertEqual(tier("crates/archivefs-core/src/game_identity.rs"), "core")
 
@@ -159,11 +165,11 @@ class CodeTier(unittest.TestCase):
             "CHANGELOG.md", "config.toml.example", "LICENSE", "unknown", "new-folder/file.rs", "build.rs", "src/lib.rs",
             ".github/workflows/ci.yml", ".github/clippy-warning-baseline", "scripts/ci_gate.py", "scripts/build-release.sh",
             "scripts/release/package_release.py", "tests/test_install.sh", "packaging/x.desktop", "tools/rosetta/rosetta_job.py",
-            "third_party/nod-1.4.4/src/lib.rs", "docs/ANYTHING.md",
+            "third_party/nod-1.4.4/src/lib.rs", "docs/GAME_RECOVERY_ENGINE.md",
             "crates/archivefs-core/Cargo.toml", "crates/archivefs-core/build.rs", "crates/archivefs-core/examples/dat_probe.rs",
             "crates/archivefs-core/benches/x.rs", "crates/archivefs-memscan/src/lib.rs", "crates/archivefs-new/src/lib.rs",
             "crates/archivefs-core/src/migrations/0031_installed_games.sql", "crates/archivefs-core/src/sram_provenance/observer.c",
-            "crates/archivefs-gui/assets/logo.png", "crates/archivefs-gui/src/page.rs.bak", "crates/archivefs-gui/src/rs",
+            "crates/archivefs-gui/assets/logo.svg", "crates/archivefs-gui/src/page.rs.bak", "crates/archivefs-gui/src/rs",
         ):
             for base in ((self.CORE, self.PAGE), (self.RISKY,), (self.PAGE,), (self.CLI,)):
                 with self.subTest(other=other, base=base):

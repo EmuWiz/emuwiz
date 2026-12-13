@@ -70,6 +70,8 @@ LISTED = re.compile(r"^(.*): (test|bench)$")
 
 
 def shards(tier: str) -> list[str]:
+    if tier == "docs":
+        return []  # no test job runs
     if tier not in PACKAGES:
         raise SystemExit(f"unknown CI tier: {tier}")
     return [name for name, _ in (GUI_TIER_SHARDS if tier == "gui" else SHARDS)]
