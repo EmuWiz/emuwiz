@@ -217,12 +217,20 @@ fn keep(
             settings.limit_gb
         ));
     }
-    let dir = private_folder(&kept, KEPT_PREFIX)?;
-    let path = dir.path().join(disc.file_name());
-    unpack(zip, before, disc, &path, cancel, progress)?;
-    crate::disc_keep::finish(&path, KeptSource::read(zip, &disc.member, disc.skip)?)?;
+    // Never a self-deleting folder: whatever goes wrong, only the file named
+    // in the marker is removed, and the folder only if nothing else is in it.
+    let folder = private_folder(&kept, KEPT_PREFIX)?.keep();
+    let path = folder.join(disc.file_name());
+    let made = crate::disc_keep::begin(&path)
+        .and_then(|()| unpack(zip, before, disc, &path, cancel, progress))
+        .and_then(|()| {
+            crate::disc_keep::finish(&path, KeptSource::read(zip, &disc.member, disc.skip)?)
+        });
+    if let Err(error) = made {
+        crate::disc_keep::discard_unfinished(&folder);
+        return Err(error);
+    }
     // Finished: from here only the player removes it.
-    let _ = dir.keep();
     Ok(StagedCartridge::kept(path))
 }
 
@@ -307,7 +315,7 @@ fn sweep(folder: &Path, prefix: &str) {
 fn sweep_unfinished(kept: &Path) {
     for (path, finished) in abandoned(kept, KEPT_PREFIX) {
         if !finished {
-            let _ = std::fs::remove_dir_all(path);
+            crate::disc_keep::discard_unfinished(&path);
         }
     }
 }
@@ -452,6 +460,93 @@ mod tests {
         assert!(other.exists());
         assert!(crate::disc_keep::remove_kept(&kept, temp.path()).is_err());
         assert_eq!(std::fs::read(&zip).unwrap(), original);
+    }
+
+    /// Makes a folder look as if a process that has since exited made it.
+    fn orphaned(folder: &Path) -> PathBuf {
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        let rest = name.strip_prefix(KEPT_PREFIX).unwrap();
+        let tail = rest.split_once('-').unwrap().1;
+        let moved = folder.with_file_name(format!("{KEPT_PREFIX}4194301-{tail}"));
+        std::fs::rename(folder, &moved).unwrap();
+        moved
+    }
+
+    #[test]
+    fn a_players_file_survives_removal_and_the_next_sweep() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip = zip_with(temp.path(), &["Game.iso"], &[5_u8; 4096]);
+        let keep = settings(temp.path(), DiscPlayMode::Keep);
+        drop(stage(&zip, temp.path(), &keep).unwrap());
+        let kept = keep.kept_folder().unwrap();
+        let folder = crate::disc_keep::kept_copies(&kept)[0].folder.clone();
+        let mine = folder.join("mine.sav");
+        std::fs::write(&mine, b"my progress").unwrap();
+        // The removal stops at the folder; the player's file stays.
+        assert!(crate::disc_keep::remove_kept(&kept, &folder).is_err());
+        let folder = orphaned(&folder);
+        // Another Keep launch, with the first process gone, sweeps.
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let other = zip_with(&elsewhere, &["Other.iso"], &[6_u8; 4096]);
+        drop(stage(&other, temp.path(), &keep).unwrap());
+        assert_eq!(
+            std::fs::read(folder.join("mine.sav")).unwrap(),
+            b"my progress"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_copy_is_cleared_but_a_foreign_file_beside_it_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip = zip_with(temp.path(), &["Game.iso"], &[5_u8; 4096]);
+        let keep = settings(temp.path(), DiscPlayMode::Keep);
+        let kept = keep.kept_folder().unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        // A copy interrupted part-way: marker written, disc half there.
+        let broken = kept.join(format!("{KEPT_PREFIX}4194301-aaaa"));
+        std::fs::create_dir(&broken).unwrap();
+        let half = broken.join("Game.iso");
+        crate::disc_keep::begin(&half).unwrap();
+        std::fs::write(&half, [1_u8; 100]).unwrap();
+        std::fs::write(broken.join("mine.sav"), b"my progress").unwrap();
+        // One with nothing foreign in it goes completely.
+        let clean = kept.join(format!("{KEPT_PREFIX}4194301-bbbb"));
+        std::fs::create_dir(&clean).unwrap();
+        crate::disc_keep::begin(&clean.join("Game.iso")).unwrap();
+        std::fs::write(clean.join("Game.iso"), [1_u8; 100]).unwrap();
+        // One with no marker at all: nothing in it can be named, so it stays.
+        let unknown = kept.join(format!("{KEPT_PREFIX}4194301-cccc"));
+        std::fs::create_dir(&unknown).unwrap();
+        std::fs::write(unknown.join("something"), b"x").unwrap();
+        drop(stage(&zip, temp.path(), &keep).unwrap());
+        assert!(!half.exists());
+        assert_eq!(
+            std::fs::read(broken.join("mine.sav")).unwrap(),
+            b"my progress"
+        );
+        assert!(!clean.exists());
+        assert!(unknown.join("something").exists());
+    }
+
+    #[test]
+    fn a_cancelled_keep_leaves_no_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip = zip_with(temp.path(), &["Game.iso"], &[5_u8; 4096]);
+        let keep = settings(temp.path(), DiscPlayMode::Keep);
+        let refused = stage_disc_for_play(
+            &zip,
+            "Xbox360",
+            temp.path(),
+            &keep,
+            &AtomicBool::new(true),
+            &mut |_, _| {},
+        );
+        assert_eq!(refused.unwrap_err(), "cancelled");
+        let left = std::fs::read_dir(keep.kept_folder().unwrap())
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(left, 0);
     }
 
     #[test]

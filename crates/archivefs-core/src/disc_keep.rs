@@ -14,6 +14,9 @@ const SETTINGS_FILE: &str = "disc-play.json";
 /// `emuwiz-kept-<pid>-<random>`.
 pub(crate) const KEPT_PREFIX: &str = "emuwiz-kept-";
 const NOTE_FILE: &str = "emuwiz-kept.json";
+/// Written before a copy is unpacked: names the one file EmuWiz is writing,
+/// so an interrupted copy can be cleaned up without touching anything else.
+const UNFINISHED_FILE: &str = "emuwiz-kept-unfinished.json";
 pub const DEFAULT_LIMIT_GB: u64 = 50;
 
 /// How to make a zipped disc openable.
@@ -141,7 +144,6 @@ fn now() -> u64 {
 /// The note in `folder`, only when `folder` is one EmuWiz made and finished.
 fn read_note(folder: &Path) -> Option<Note> {
     let name = folder.file_name()?.to_str()?;
-    let real = |path: &Path| std::fs::symlink_metadata(path).ok();
     if !name.starts_with(KEPT_PREFIX) || !real(folder)?.is_dir() {
         return None;
     }
@@ -197,6 +199,62 @@ fn write_note(folder: &Path, note: &Note) -> Result<(), String> {
     crate::atomic_write_text(&folder.join(NOTE_FILE), &text).map_err(|error| error.to_string())
 }
 
+fn real(path: &Path) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(path).ok()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Unfinished {
+    file: String,
+}
+
+/// Records, before any byte is written, which file EmuWiz is about to create
+/// in this folder.
+pub(crate) fn begin(disc: &Path) -> Result<(), String> {
+    let folder = disc.parent().ok_or("the copy has no folder")?;
+    let file = disc
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("the copy has no usable name")?
+        .to_string();
+    let text = serde_json::to_string(&Unfinished { file }).map_err(|error| error.to_string())?;
+    crate::atomic_write_text(&folder.join(UNFINISHED_FILE), &text)
+        .map_err(|error| error.to_string())
+}
+
+/// Clears away an interrupted copy: only the file EmuWiz recorded writing and
+/// its own marker, then the folder if it is empty. Anything else in the
+/// folder (a save file the emulator made, a file the player put there) is
+/// left exactly as it is, and so is the folder. A finished copy (it has its
+/// note) is never touched here.
+pub(crate) fn discard_unfinished(folder: &Path) {
+    if real(&folder.join(NOTE_FILE)).is_some() {
+        return;
+    }
+    let marker = folder.join(UNFINISHED_FILE);
+    if let Some(file) = real(&marker)
+        .filter(|meta| meta.is_file())
+        .and_then(|_| std::fs::read_to_string(&marker).ok())
+        .and_then(|text| serde_json::from_str::<Unfinished>(&text).ok())
+        .map(|unfinished| unfinished.file)
+        .filter(|file| {
+            Path::new(file).file_name().and_then(|name| name.to_str()) == Some(file.as_str())
+                && file != NOTE_FILE
+                && file != UNFINISHED_FILE
+        })
+    {
+        let disc = folder.join(file);
+        if real(&disc).is_some_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(disc);
+        }
+    }
+    if real(&marker).is_some_and(|meta| meta.is_file()) {
+        let _ = std::fs::remove_file(&marker);
+    }
+    // Fails, and leaves the folder, if anything else is inside.
+    let _ = std::fs::remove_dir(folder);
+}
+
 /// Marks the finished copy at `disc` as kept. Written last, so an interrupted
 /// copy is never taken for a whole one.
 pub(crate) fn finish(disc: &Path, source: KeptSource) -> Result<(), String> {
@@ -217,7 +275,10 @@ pub(crate) fn finish(disc: &Path, source: KeptSource) -> Result<(), String> {
             bytes,
             used_unix: now(),
         },
-    )
+    )?;
+    // The copy is whole now; the marker has done its job.
+    let _ = std::fs::remove_file(folder.join(UNFINISHED_FILE));
+    Ok(())
 }
 
 /// Removes one kept copy the player asked to remove. Refused while something
@@ -232,6 +293,7 @@ pub fn remove_kept(kept: &Path, folder: &Path) -> Result<(), String> {
     }
     std::fs::remove_file(folder.join(NOTE_FILE)).map_err(|error| error.to_string())?;
     std::fs::remove_file(folder.join(note.file)).map_err(|error| error.to_string())?;
+    let _ = std::fs::remove_file(folder.join(UNFINISHED_FILE));
     // Fails, and leaves it, if anything else has been put inside.
     std::fs::remove_dir(folder).map_err(|error| format!("the folder was left: {error}"))
 }
