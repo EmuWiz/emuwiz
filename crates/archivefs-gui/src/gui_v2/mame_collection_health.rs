@@ -14,11 +14,11 @@ mod repair;
 mod view;
 mod worker;
 pub(super) use page::HealthPage;
-pub(super) use playable::Setup as PlayableSetup;
 #[cfg(test)]
 pub(super) use page::tests::{Fixture as HealthFixture, GOOD as HEALTH_GOOD_FIXTURE};
 #[cfg(test)]
 pub(super) use page::{Job as HealthJob, Message as HealthMessage};
+pub(super) use playable::Setup as PlayableSetup;
 #[cfg(test)]
 pub(super) use worker::run as run_worker_for_test;
 
