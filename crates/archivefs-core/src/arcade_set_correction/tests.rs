@@ -531,3 +531,35 @@ fn names_that_could_leave_the_folder_are_never_linked() {
     }
     assert!(plain_name("l1_mortal_kombat_3_u2_music_spch.u2"));
 }
+
+/// The owner's Mortal Kombat II takes files from the folder of revision 3.0.
+#[test]
+fn a_file_is_found_in_a_sibling_clone_under_its_older_name() {
+    let bench = Bench::new(
+        &(machine(
+            "name=\"par\"",
+            &format!("{}{GOOD}", rom("par.bin", b"parent", "")),
+        ) + &machine(
+            "name=\"gam\" cloneof=\"par\" romof=\"par\"",
+            &format!(
+                "{}{}{GOOD}",
+                rom("own.bin", b"own data", ""),
+                rom("video.ug14", b"video data", "")
+            ),
+        ) + &machine(
+            "name=\"sib\" cloneof=\"par\" romof=\"par\"",
+            &format!("{}{GOOD}", rom("video.ug14", b"video data", "")),
+        )),
+    );
+    bench.put("arcade/gam/own.bin", b"own data");
+    bench.put("arcade/sib/ug14-vid", b"video data");
+    let before = bench.listing("arcade");
+    let judged = bench.judge("gam", &bench.path("arcade/gam"), &[]);
+    assert_eq!(judged.condition, ArcadeSetCondition::Corrected);
+    let link = judged.rompaths[0].join("gam/video.ug14");
+    assert_eq!(
+        std::fs::read_link(link).unwrap(),
+        bench.path("arcade/sib/ug14-vid")
+    );
+    assert_eq!(before, bench.listing("arcade"));
+}
