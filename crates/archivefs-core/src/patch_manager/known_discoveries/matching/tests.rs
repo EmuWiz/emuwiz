@@ -192,6 +192,9 @@ fn alternative_names_and_cheat_list_spellings_are_the_same_title() {
     assert!(only(GBA, "Zed (USA)", "Zed [aka Yak] (USA)").is_some());
     assert!(only(GBA, "Yak (USA)", "Zed (USA)[aka Yak]").is_some());
     assert!(only(GBA, "Zed (USA)", "Zed II (USA)").is_none());
+    assert!(only(GBA, "Zed (USA)", "2403 - Zed (USA)").is_some());
+    assert!(only(GBA, "Zed (USA, Australia)", "Zed (USA Australia)").is_some());
+    assert!(only(GBA, "Zed (USA)", "Zed (USA Special)").is_none());
 }
 
 #[test]
@@ -248,6 +251,12 @@ fn a_cut_header_name_is_possible_and_a_short_title_is_not_a_cut_one() {
         only(n64, "AERO FIGHTERS ASSAUL", "Aero Fighters Assault (USA)"),
         Some(MatchGap::ShortName)
     );
+    assert_eq!(
+        only(n64, "Ready 2 Rumble", "Ready 2 Rumble Boxing (USA)"),
+        Some(MatchGap::ShortName)
+    );
+    let demo = "Aero Fighters Assault (USA) (Demo)";
+    assert_eq!(only(n64, "AERO FIGHTERS ASSAUL", demo), None);
     assert_eq!(
         only(n64, "Pokemon Stadium", "Pokemon Stadium 2 (USA)"),
         None

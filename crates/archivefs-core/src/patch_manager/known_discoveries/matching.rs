@@ -54,7 +54,7 @@ pub enum MatchGap {
     NoChecksum,
     /// The entry or the game does not say which edition it is.
     EditionNotStated,
-    /// The list has only a 20-character cartridge header name.
+    /// The list has only the shortened name in an N64 cartridge's header.
     ShortName,
     /// The same edition by name with a different checksum.
     OtherChecksum,
@@ -243,6 +243,9 @@ const NOT_EDITION_WORDS: &[&str] = &[
     "playstation store",
 ];
 
+/// Systems whose lists are also published with release numbers.
+const NUMBERED: &[&str] = &["Nintendo DS", "PSP", "Game Boy Advance"];
+
 /// What one name says about a release.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Release {
@@ -294,6 +297,17 @@ impl Release {
             release.revision = Revision::read(&slave.version).unwrap_or_default();
             push(&mut release.words, slave.rest);
             return release;
+        }
+        // `2921 - Game (USA)`: some lists put the release number in front.
+        if let Some((number, rest)) = name.split_once(" - ")
+            && NUMBERED.contains(&platform)
+            && number.len() == 4
+            && number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Self {
+                whole: release.whole,
+                ..Self::read(rest, platform)
+            };
         }
         let found = groups(name);
         let title_end = found.first().map_or(name.len(), |group| group.0);
@@ -358,7 +372,19 @@ impl Release {
             self.revision = revision;
             return;
         }
-        let read = edition_tokens(&format!("x ({word})"));
+        let mut read = edition_tokens(&format!("x ({word})"));
+        // `(USA Australia)`, when every word is a region.
+        if read.regions.is_empty() && word.contains(' ') {
+            read.regions = word
+                .split(' ')
+                .map(|part| edition_tokens(&format!("x ({part})")).regions)
+                .take_while(|regions| !regions.is_empty())
+                .flatten()
+                .collect();
+            if read.regions.len() < word.split(' ').count() {
+                read.regions.clear();
+            }
+        }
         if let Some(disc) = &read.disc {
             self.disc = Some(disc.number);
         }
@@ -422,7 +448,7 @@ pub(super) struct MatchIndex {
 
 const N64: &str = "Nintendo 64";
 /// An N64 header holds 20 characters; a name cut at a space has one fewer.
-const HEADER_NAME: std::ops::RangeInclusive<usize> = 19..=20;
+const HEADER_NAME: usize = 20;
 const SHORTEST_CUT_NAME: usize = 12;
 const SHA1_START: usize = 8;
 
@@ -520,7 +546,7 @@ impl MatchIndex {
             }
             let name = entry.game.trim();
             if Some(platform) == n64
-                && HEADER_NAME.contains(&name.chars().count())
+                && name.chars().count() <= HEADER_NAME
                 && !name.contains('(')
                 && normalise(name).chars().count() >= SHORTEST_CUT_NAME
             {
@@ -591,6 +617,7 @@ impl KnownDiscoveries {
             return Vec::new();
         };
         let index = &self.index;
+        let n64 = system(N64);
         let mut found: BTreeMap<u32, Option<MatchGap>> = BTreeMap::new();
         for sha1 in game.sha1s.iter().filter_map(|sha1| complete_sha1(sha1)) {
             for at in index.sha1.get(&sha1).into_iter().flatten() {
@@ -632,9 +659,13 @@ impl KnownDiscoveries {
                         offer(*at, gap(&self.entries[*at as usize], made_for, yours, game));
                     }
                 }
-                if Some(platform) == system(N64) {
-                    for end in SHORTEST_CUT_NAME..=*HEADER_NAME.end() {
-                        let cut = title.get(..end).filter(|_| end < title.len());
+                // The header never says demo or hack, so only a plain game.
+                if Some(platform) == n64 && yours.words.is_empty() {
+                    for end in SHORTEST_CUT_NAME..=HEADER_NAME {
+                        // `Pokemon Stadium` is whole, not a cut `… Stadium 2`.
+                        let sequel = end + 1 < HEADER_NAME
+                            && title.as_bytes().get(end).is_some_and(u8::is_ascii_digit);
+                        let cut = title.get(..end).filter(|_| end < title.len() && !sequel);
                         for at in cut
                             .and_then(|cut| index.short.get(cut))
                             .into_iter()
