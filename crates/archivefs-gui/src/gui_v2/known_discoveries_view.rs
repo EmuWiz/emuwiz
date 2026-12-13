@@ -20,6 +20,8 @@ use super::museum_explore::Explore;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
 
+mod restoration;
+
 /// The most rows listed for one game or one search.
 const MAX_ROWS: usize = 30;
 
@@ -742,6 +744,7 @@ fn explore_section(
     if entry.launch.is_none()
         || entry.compat_limit().is_some()
         || entry.tier() != Some(KnownTier::Verified)
+        || entry.restoration_blocked().is_some()
     {
         return;
     }
@@ -858,6 +861,9 @@ fn row(
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
+            if let Some(it) = &entry.restoration {
+                restoration::origin_chip(ui, it);
+            }
             match fit {
                 Some(KnownFit::Exact) => {
                     wrap_chip(ui, "Verified for your version", Chip::Good);
@@ -977,6 +983,7 @@ fn row(
                 };
             });
         }
+        restoration::facts(ui, entry);
         if !entry.tested.is_empty() {
             long_text(
                 ui,

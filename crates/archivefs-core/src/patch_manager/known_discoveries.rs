@@ -19,8 +19,10 @@ use std::path::Path;
 use serde::{Deserialize, Deserializer};
 
 mod matching;
+mod restoration;
 
 pub use matching::{DiscoveryMatch, KnownGame, MatchGap, discovery_serial};
+pub use restoration::{KnownRestoration, RestorationOrigin, RestorationVersion, TrySaves};
 
 /// The most bytes read from a discoveries file.
 pub const KNOWN_DISCOVERIES_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -202,6 +204,9 @@ pub struct KnownDiscovery {
     /// `cheat_code`, `manual_steps` or `none`.
     #[serde(default, deserialize_with = "lenient_text")]
     pub activation_kind: String,
+    /// Present on Restoration Vault entries only.
+    #[serde(default, deserialize_with = "restoration::optional")]
+    pub restoration: Option<KnownRestoration>,
 }
 
 /// Structured, data-only launch instructions. Never a script: every field is

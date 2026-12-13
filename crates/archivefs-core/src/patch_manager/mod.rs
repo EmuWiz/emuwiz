@@ -777,11 +777,12 @@ pub use import_safety::{
 pub use known_discoveries::{
     DiscoveryMatch, ExplorationLevel as KnownExploration, Fit as KnownFit,
     KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
-    KnownGame, KnownLaunch, KnownMystery, KnownProvenance, LaunchRefusal as KnownLaunchRefusal,
-    LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES, MatchGap as KnownGap, MuseumKind,
-    NOT_TESTED_LABEL, PREVIOUS_LIST_NAME, RefreshReport as KnownRefreshReport, Tier as KnownTier,
-    discovery_serial, load_known_discoveries, parse_known_discoveries, refresh_known_discoveries,
-    session_state_name, undo_refresh,
+    KnownGame, KnownLaunch, KnownMystery, KnownProvenance, KnownRestoration,
+    LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES,
+    MatchGap as KnownGap, MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME,
+    RefreshReport as KnownRefreshReport, RestorationOrigin, RestorationVersion, Tier as KnownTier,
+    TrySaves, discovery_serial, load_known_discoveries, parse_known_discoveries,
+    refresh_known_discoveries, session_state_name, undo_refresh,
 };
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,
