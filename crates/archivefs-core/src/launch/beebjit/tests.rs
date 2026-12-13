@@ -259,7 +259,49 @@ fn no_history(_: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn keep(root: &Path, game: &Path) -> Result<KeptDisk, String> {
-    keep_disc(root, game, &read_disc(game)?, &no_history)
+    keep_seeing(root, game, EmulatorQuiescence::Unknown)
+}
+
+struct Sees(EmulatorQuiescence);
+impl QuiescenceProvider for Sees {
+    fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        assert_eq!(binding.emulator, "beebjit");
+        self.0
+    }
+}
+
+/// `sees`: what looking through the running programs would find. It is only
+/// asked where the kernel cannot say.
+fn keep_seeing(root: &Path, game: &Path, sees: EmulatorQuiescence) -> Result<KeptDisk, String> {
+    keep_disc(root, game, &read_disc(game)?, &no_history, &Sees(sees))
+}
+
+#[test]
+fn a_saved_disc_that_may_be_open_elsewhere_is_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("game-working");
+    let game = dir.path().join("Game.ssd");
+    std::fs::write(&game, standard()).unwrap();
+    let kept = keep(&root, &game).unwrap();
+    let open = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&kept.disk)
+        .unwrap();
+    assert!(keep(&root, &game).unwrap_err().contains("open in another"));
+    drop(open);
+    // A second hard link is one of the cases the kernel gives no answer for,
+    // as on FUSE or a network folder.
+    std::fs::hard_link(&kept.disk, dir.path().join("link")).unwrap();
+    for (sees, says) in [
+        (EmulatorQuiescence::Unknown, "cannot check"),
+        (EmulatorQuiescence::Running, "already running"),
+        (EmulatorQuiescence::CardInUse, "open in another"),
+    ] {
+        let refused = keep_seeing(&root, &game, sees).unwrap_err();
+        assert!(refused.contains(says), "{refused}");
+    }
+    keep_seeing(&root, &game, EmulatorQuiescence::Closed).unwrap();
+    assert_eq!(std::fs::read(&kept.disk).unwrap(), standard());
 }
 
 /// The rule the player relies on: what a game saves is there next time, and

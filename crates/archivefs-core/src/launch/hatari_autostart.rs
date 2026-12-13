@@ -12,7 +12,9 @@ use std::path::Path;
 
 const SECTOR: usize = 512;
 const MAX_DEPTH: usize = 4;
-const MAX_FILES: usize = 2048;
+/// Directory entries read in all, files and folders: far more than a real
+/// disk has.
+const MAX_ENTRIES: usize = 4096;
 const MAX_IMAGE: usize = 4 * 1024 * 1024;
 
 /// How a disk starts.
@@ -147,6 +149,13 @@ struct Volume<'a> {
     cluster: usize,
 }
 
+/// One look through a disk's folders.
+struct Walk {
+    found: Vec<Found>,
+    folders: std::collections::HashSet<usize>,
+    entries: usize,
+}
+
 struct Found {
     path: String,
     first_cluster: usize,
@@ -183,10 +192,17 @@ impl Volume<'_> {
         bytes
     }
 
-    fn list(&self, entries: &[u8], inside: &str, depth: usize, found: &mut Vec<Found>) {
+    /// `None` when the folders cannot all be read: one leads back to itself
+    /// or is named twice, they go too deep, or there are too many entries.
+    /// What was not seen might be a second program.
+    fn list(&self, entries: &[u8], inside: &str, depth: usize, walk: &mut Walk) -> Option<()> {
         for entry in entries.chunks_exact(32) {
-            if entry[0] == 0 || found.len() >= MAX_FILES {
+            if entry[0] == 0 {
                 break;
+            }
+            walk.entries += 1;
+            if walk.entries > MAX_ENTRIES {
+                return None;
             }
             // Deleted, a volume label, or `.` and `..`.
             if entry[0] == 0xe5 || entry[11] & 8 != 0 || entry[0] == b'.' {
@@ -202,18 +218,20 @@ impl Volume<'_> {
             let path = format!("{inside}{name}");
             let first_cluster = usize::from(u16::from_le_bytes([entry[26], entry[27]]));
             if entry[11] & 16 != 0 {
-                if depth < MAX_DEPTH {
-                    let folder = self.chain(first_cluster, 64 * 1024);
-                    self.list(&folder, &format!("{path}\\"), depth + 1, found);
+                if depth >= MAX_DEPTH || !walk.folders.insert(first_cluster) {
+                    return None;
                 }
+                let folder = self.chain(first_cluster, 64 * 1024);
+                self.list(&folder, &format!("{path}\\"), depth + 1, walk)?;
             } else {
-                found.push(Found {
+                walk.found.push(Found {
                     path,
                     first_cluster,
                     size: u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]) as usize,
                 });
             }
         }
+        Some(())
     }
 }
 
@@ -249,13 +267,13 @@ fn look(image: &[u8]) -> Option<DiskStart> {
         data,
         cluster: per_cluster * SECTOR,
     };
-    let mut files = Vec::new();
-    volume.list(
-        image.get(root..root + root_entries * 32)?,
-        "",
-        0,
-        &mut files,
-    );
+    let mut walk = Walk {
+        found: Vec::new(),
+        folders: std::collections::HashSet::new(),
+        entries: 0,
+    };
+    volume.list(image.get(root..root + root_entries * 32)?, "", 0, &mut walk)?;
+    let files = walk.found;
 
     let kind = |file: &Found| {
         file.path

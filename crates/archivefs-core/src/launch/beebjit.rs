@@ -36,6 +36,11 @@ use super::game_working_copy::{History, KeptDisk, keep_disk_for_row_as, names_in
 use super::process_spawn::{PreparedProcessCommand, WatchedProcess, spawn_watched_process};
 use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
 use crate::safe_read::{TrustedRoots, open_bounded_read};
+use crate::save_snapshots::SaveArtifactType;
+use crate::save_snapshots::history::default_closure_observer;
+use crate::save_snapshots::tree_restore::safety::{
+    DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider, ResolvedSaveGame,
+};
 
 pub const ADAPTER_ID: &str = "beebjit";
 pub const PLATFORM_ID: &str = "BBC Micro";
@@ -606,7 +611,13 @@ pub fn launch(content: &Path, expected_sha256: &str) -> Result<WatchedProcess, S
     let installation = discover().map_err(|e| e.explanation())?;
     let disc = launch_disc(content, expected_sha256)?;
     let root = super::game_working_copy::root()?;
-    let kept = keep_disc(&root, content, &disc, &names_in_history)?;
+    let kept = keep_disc(
+        &root,
+        content,
+        &disc,
+        &names_in_history,
+        &default_closure_observer(),
+    )?;
     if let Some(sessions) = root.parent().map(|data| data.join("bbc-sessions"))
         && sessions.is_dir()
         && let Ok(old) = session_dir(&sessions)
@@ -625,6 +636,7 @@ fn keep_disc(
     content: &Path,
     disc: &Disc,
     history: History,
+    observer: &dyn QuiescenceProvider,
 ) -> Result<KeptDisk, String> {
     let real = match super::linked_content::linked_real_file(content) {
         Some(real) => real?,
@@ -660,16 +672,34 @@ fn keep_disc(
             kept.disk.display()
         ));
     }
-    if matches!(
-        CardWriteLease::acquire(&kept.disk, None),
-        CardLeaseAttempt::Writers
-    ) {
-        return Err(
+    let use_now = match CardWriteLease::acquire(&kept.disk, None) {
+        CardLeaseAttempt::Held(_) => EmulatorQuiescence::Closed,
+        CardLeaseAttempt::Writers => EmulatorQuiescence::CardInUse,
+        CardLeaseAttempt::Changed => EmulatorQuiescence::Unknown,
+        // No lease on this kind of storage (FUSE, a network folder): the
+        // running programs are looked through instead.
+        CardLeaseAttempt::Unavailable => observer.observe(&DirectorySaveBinding {
+            game: ResolvedSaveGame::Unique(format!("emuwiz-bbc-{}", disc.sha256)),
+            emulator: ADAPTER_ID.into(),
+            profile: kept.disk.to_string_lossy().into_owned(),
+            artifact_type: SaveArtifactType::SaveDirectory,
+        }),
+    };
+    match use_now {
+        EmulatorQuiescence::Closed => Ok(kept),
+        EmulatorQuiescence::CardInUse => Err(
             "this game's saved disc is open in another program. Close it first, so that neither overwrites the other's saves"
                 .into(),
-        );
+        ),
+        EmulatorQuiescence::Running => Err(
+            "beebjit is already running, and on this storage EmuWiz cannot tell which disc it has open. Close it first, so that neither overwrites the other's saves"
+                .into(),
+        ),
+        EmulatorQuiescence::Unknown => Err(format!(
+            "EmuWiz cannot check whether another program has this game's saved disc open, so it was not started: two at once could overwrite each other's saves. The disc is {}",
+            kept.disk.display()
+        )),
     }
-    Ok(kept)
 }
 
 /// The disc read now, refused when its content is not what was checked.

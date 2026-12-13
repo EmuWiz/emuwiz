@@ -146,16 +146,76 @@ fn a_disk_that_starts_itself_is_left_alone() {
 }
 
 #[test]
-fn a_damaged_directory_neither_loops_nor_panics() {
+fn a_damaged_directory_that_leads_back_to_itself_is_given_up_at_once() {
     let prg = program();
     let mut image = disk(&[("SUB\\G.PRG", &prg)]);
-    // The folder lists itself.
+    let one = DiskStart::Program("SUB\\G.PRG".into());
+    assert_eq!(disk_start(Path::new("g.st"), &image), one);
+    // Every other entry of the folder is the folder itself, and its cluster
+    // chain leads back to itself: each visit would start thousands more.
     let folder = (11 + 7) * SECTOR;
-    entry(&mut image[folder + 32..folder + 64], "SUB", 16, 2, 0);
-    // And its cluster chain leads back to itself.
+    for slot in image[folder..folder + CLUSTER].chunks_exact_mut(32).skip(1) {
+        entry(slot, "SUB", 16, 2, 0);
+    }
     image[SECTOR + 3] = 2;
     image[SECTOR + 4] &= 0xf0;
+    let started = std::time::Instant::now();
+    assert_eq!(disk_start(Path::new("g.st"), &image), DiskStart::ByItself);
+    // With files only, the chain alone would go round: the entries run out.
+    for slot in image[folder..folder + CLUSTER].chunks_exact_mut(32).skip(1) {
+        entry(slot, "A.TXT", 0, 3, 1);
+    }
     let _ = disk_start(Path::new("g.st"), &image);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn folders_too_deep_or_too_many_entries_are_never_half_read() {
+    let prg = program();
+    let mut image = disk(&[("SUB\\G.PRG", &prg)]);
+    let read = |image: &[u8]| {
+        let volume = Volume {
+            image,
+            fat: &image[SECTOR..6 * SECTOR],
+            data: 18 * SECTOR,
+            cluster: CLUSTER,
+        };
+        let mut walk = Walk {
+            found: Vec::new(),
+            folders: std::collections::HashSet::new(),
+            entries: 0,
+        };
+        let whole = volume.list(&image[11 * SECTOR..18 * SECTOR], "", 0, &mut walk);
+        (whole.is_some(), walk.entries)
+    };
+    assert_eq!(read(&image), (true, 2));
+    // A chain of folders, each in the next cluster, deeper than is followed.
+    for cluster in 2..12 {
+        let at = (18 + (cluster - 2) * 2) * SECTOR;
+        entry(&mut image[at..at + 32], "SUB", 16, cluster + 1, 0);
+    }
+    let (whole, entries) = read(&image);
+    assert!(!whole && entries <= MAX_DEPTH + 1, "{entries}");
+    // Entries without end.
+    let many: Vec<u8> = std::iter::repeat_n(*b"A       TXT", MAX_ENTRIES + 1)
+        .flat_map(|name| {
+            let mut slot = [0u8; 32];
+            slot[..11].copy_from_slice(&name);
+            slot
+        })
+        .collect();
+    let volume = Volume {
+        image: &image,
+        fat: &image[SECTOR..6 * SECTOR],
+        data: 18 * SECTOR,
+        cluster: CLUSTER,
+    };
+    let mut walk = Walk {
+        found: Vec::new(),
+        folders: std::collections::HashSet::new(),
+        entries: 0,
+    };
+    assert!(volume.list(&many, "", 0, &mut walk).is_none());
 }
 
 #[test]
