@@ -204,9 +204,12 @@ fn picture_styles_need_no_save_folders_but_save_protection_still_does() {
     // save protection needs are unresolved, but a picture style only needs the
     // settings file, so it must still be found (review thread on #783).
     let world = World::new("display-only", false);
-    let command =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     assert!(real_retroarch_folders(&command, &HostReadOnlyFilesystem, &world.environment).is_err());
     let (config, _shaders) =
         real_retroarch_display_folders(&command, &HostReadOnlyFilesystem, &world.environment)
@@ -245,9 +248,12 @@ fn selected_installation_drives_plain_and_cheat_launches_and_protected_save_path
         crate::launch::execution::RetroArchExecutableBinding::capture(second.clone()).unwrap(),
     );
     let config_before = fs::read(world.real_config()).unwrap();
-    let command =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     assert_eq!(command.executable, second);
     let facts = retroarch_facts(
         &command,
@@ -292,9 +298,12 @@ fn selected_shared_settings_appimage_uses_one_temporary_config_for_cheats() {
     world.request.profile.profile_kind = ProfileKind::AppImage;
     world.request.expected_appimage_executable = Some(appimage.clone());
     let config_before = fs::read(world.real_config()).unwrap();
-    let plain =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let plain = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     assert_eq!(plain.executable, appimage);
     assert_eq!(
         &plain.arguments[..2],
@@ -330,9 +339,13 @@ fn selected_shared_settings_appimage_uses_one_temporary_config_for_cheats() {
     );
     world.request.expected_configuration_file = Some(world.real_config());
     assert_eq!(
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap_err()
-            .kind,
+        preflight_retroarch_cheat_launch(
+            &world.request,
+            &HostReadOnlyFilesystem,
+            &world.environment
+        )
+        .unwrap_err()
+        .kind,
         crate::launch::LaunchPreflightErrorKind::ExecutableSelectionStale
     );
     fs::write(desktop, desktop_before).unwrap();
@@ -603,9 +616,12 @@ impl FlatpakWorld {
     fn new(label: &str, sandbox_line: &str) -> Self {
         let world = World::new(label, true);
         let script = world.root.join("bin/retroarch");
-        let prepared =
-            preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-                .unwrap();
+        let prepared = preflight_retroarch_cheat_launch(
+            &world.request,
+            &HostReadOnlyFilesystem,
+            &world.environment,
+        )
+        .unwrap();
         let body = fs::read_to_string(world.root.join("fixture-retroarch-body.sh")).unwrap();
         let body = body.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n# {sandbox_line}\n"), 1);
         fs::write(&script, body).unwrap();
@@ -787,7 +803,7 @@ fn a_flatpak_launch_without_cheats_is_unchanged_and_needs_no_proof() {
     let f = FlatpakWorld::new("fp-plain", FLATPAK_RUN);
     // No Flatpak metadata at all: a plain launch never consults it.
     assert!(
-        preflight_retroarch_launch(
+        preflight_retroarch_cheat_launch(
             &f.world.request,
             &HostReadOnlyFilesystem,
             &f.world.environment
@@ -1162,9 +1178,12 @@ fn snapshot_trainer_mode_refuses_a_script_frontend_before_materialising() {
     let world = World::new("snapshot-wrapper", true);
     let mut cheats = selection();
     cheats.start_from_snapshot = true;
-    let command =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     // Current preflight rejects scripts itself. Replace the native fixture
     // after preflight to retain coverage of the trainer's final wrapper gate.
     fs::write(&command.executable, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1194,9 +1213,12 @@ fn snapshot_trainer_mode_overrides_auto_state_loading_only_in_scratch() {
     fs::write(world.real_config(), &original).unwrap();
     let mut cheats = selection();
     cheats.start_from_snapshot = true;
-    let mut command =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let mut command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     // A harmless real ELF process replaces the fake shell emulator, so the
     // native-frontend gate and full planner/seeding/runtime path are exercised.
     command.executable = fs::canonicalize("/usr/bin/true").unwrap();
