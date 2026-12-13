@@ -429,7 +429,7 @@ pub(crate) fn flatpak_arguments_with_launch_folder(
 fn with_writable_folders(
     planned: &[OsString],
     folders: &[PathBuf],
-    what: &str,
+    what: &'static str,
 ) -> Result<Vec<OsString>, String> {
     let application = planned
         .iter()
