@@ -97,8 +97,8 @@ pub(in crate::gui_v2) fn show_rule_card(
         ..Default::default()
     };
     let folded = !state.rows.is_empty() && !setup_open(ui);
-    // A short window puts the folded setup on the filter line.
-    let short = ui.ctx().screen_rect().height() < 900.0;
+    // Unless the window is tall, the folded setup joins the filter line.
+    let short = ui.ctx().screen_rect().height() < 1200.0;
     if folded && !short {
         slim_line(ui, state, busy, &mut actions);
     } else if !folded {
