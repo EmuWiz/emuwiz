@@ -4,7 +4,7 @@
 //! The installed MAME's own `-listxml` says what every game needs; the file
 //! index says what the folders hold. A loose file's content is known where the
 //! library's arcade check already read it; beyond that only a few files are
-//! read, those that may be a file which alone holds games back.
+//! read, those that may be a missing one under another name.
 //! So this is a forecast. MAME decides for each game when it is opened.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -181,10 +181,10 @@ impl Overview {
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct Rom {
-    name: String,
-    size: u64,
-    crc32: String,
+pub(super) struct Rom {
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) crc32: String,
     merged: bool,
 }
 
@@ -194,7 +194,7 @@ pub(super) struct Machine {
     clone_of: Option<String>,
     rom_of: Option<String>,
     pub(super) devices: Vec<String>,
-    roms: Vec<Rom>,
+    pub(super) roms: Vec<Rom>,
     disks: Vec<String>,
     bios: bool,
     game: bool,
