@@ -173,6 +173,14 @@ impl App {
             }
             ToolPage::LibraryViews => self.library_views_page(ui),
             ToolPage::ArcadeShelf => self.arcade_shelf_page(ui),
+            ToolPage::ArcadeGames => {
+                let library = &self.library;
+                super::mame_collection_health::show_playable(
+                    ui,
+                    &mut self.organisation.mame_health,
+                    || super::one_per_game::arcade_folders(library),
+                );
+            }
             ToolPage::Vita3kTitles => self.vita3k_titles_page(ui),
             ToolPage::Rpcs3Installed => self.rpcs3_installed_page(ui),
             ToolPage::FolderCheck => self.folder_check_page(ui),

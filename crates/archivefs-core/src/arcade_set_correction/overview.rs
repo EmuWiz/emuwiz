@@ -267,7 +267,13 @@ pub fn overview(
     let mut roots = request.collections.to_vec();
     roots.extend(request.extra_rompaths.iter().cloned());
     progress("Listing your arcade folders");
-    if !rom_index::refresh(request.folder, &roots, request.cancel) {
+    let storage = crate::repair::duplicate_storage::StorageMap::load();
+    let mut tell = |done: usize, sets: usize| {
+        progress(&format!(
+            "Listing your arcade folders: {done} of {sets} sets"
+        ));
+    };
+    if !rom_index::refresh_on(&storage, request.folder, &roots, request.cancel, &mut tell) {
         return Err(stopped(request).unwrap_or("Your arcade folders could not be listed.".into()));
     }
     progress("Reading what your MAME needs for each game");

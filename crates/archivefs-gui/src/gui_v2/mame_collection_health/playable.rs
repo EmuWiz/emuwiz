@@ -21,7 +21,7 @@ use archivefs_core::arcade_set_correction::overview::{
 use archivefs_core::save_continuity::play_history::{PlayHistory, PlayOutcome};
 use eframe::egui;
 
-use crate::ui::{components as widgets, theme};
+use crate::ui::theme;
 
 const PAGE_SIZE: usize = 50;
 const KEPT: &str = "overview.json";
@@ -371,13 +371,6 @@ impl Playable {
             self.asked_for_kept = true;
             self.start(setup(), false, ui.ctx());
         }
-        widgets::section_header(
-            ui,
-            "Which arcade games can I play?",
-            Some(
-                "Compares your arcade folders with what your own MAME needs. Games are never changed.",
-            ),
-        );
         ui.horizontal_wrapped(|ui| {
             let label = if self.result.is_some() {
                 "Look at my arcade folders again"

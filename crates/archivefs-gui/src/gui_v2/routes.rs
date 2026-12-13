@@ -786,6 +786,7 @@ pub(super) enum ToolPage {
     OpticalCompare,
     SourceImpact,
     ArcadeShelf,
+    ArcadeGames,
     Vita3kTitles,
     Rpcs3Installed,
     OpenRct2,
@@ -805,7 +806,7 @@ pub(super) enum ToolPage {
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -826,6 +827,7 @@ impl ToolPage {
         Self::OpticalCompare,
         Self::SourceImpact,
         Self::ArcadeShelf,
+        Self::ArcadeGames,
         Self::Vita3kTitles,
         Self::Rpcs3Installed,
         Self::OpenRct2,
@@ -866,6 +868,7 @@ impl ToolPage {
             Self::HostDiagnostics => "Host capability diagnostics",
             Self::CheatExtras => "Providers and code previews",
             Self::ArcadeShelf => "Virtual Arcade Shelf",
+            Self::ArcadeGames => "Playable Arcade Games",
             Self::Vita3kTitles => "PlayStation Vita (Vita3K) titles",
             Self::Rpcs3Installed => "PlayStation 3 games installed in RPCS3",
             Self::OpenRct2 => "RollerCoaster Tycoon 2 via OpenRCT2 (alternative)",
@@ -932,6 +935,9 @@ impl ToolPage {
             }
             Self::ArcadeShelf => {
                 "Browse your covers on one shelf per system, then open Game Details for any game."
+            }
+            Self::ArcadeGames => {
+                "See which of your arcade games your MAME can play, which EmuWiz can repair for it, and what the others miss. Your files are never changed."
             }
             Self::Vita3kTitles => {
                 "Start a title that is already installed in Vita3K; EmuWiz installs and changes nothing."
@@ -1004,7 +1010,7 @@ impl ToolPage {
             Self::NetplayPreview => Section::Launch,
             Self::HostDiagnostics => Section::Setup,
             Self::CheatExtras => Section::Mods,
-            Self::ArcadeShelf => Section::Games,
+            Self::ArcadeShelf | Self::ArcadeGames => Section::Games,
             Self::Vita3kTitles => Section::Games,
             Self::Rpcs3Installed => Section::Games,
             Self::OpenRct2 => Section::Games,
@@ -1038,7 +1044,7 @@ impl ToolPage {
             Self::NetplayPreview => "Games & collection",
             Self::HostDiagnostics => "Tools",
             Self::CheatExtras => "Enhance",
-            Self::ArcadeShelf => "Games & collection",
+            Self::ArcadeShelf | Self::ArcadeGames => "Games & collection",
             Self::Vita3kTitles => "Games & collection",
             Self::Rpcs3Installed => "Games & collection",
             Self::OpenRct2 => "Games & collection",
