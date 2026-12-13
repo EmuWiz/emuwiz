@@ -259,6 +259,8 @@ fn prepare_pcsx2(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         // A game session needs neither the accessibility bus nor file portals.
         "--no-a11y-bus".into(),
         "--no-documents-portal".into(),
+        // If EmuWiz is killed, the game closes with it.
+        "--die-with-parent".into(),
         format!("--env=HOME={}", home.display()),
     ]
     .into_iter()
@@ -1138,6 +1140,8 @@ mod tests {
             .collect();
         assert!(args.contains(&"--nofilesystem=host:reset".to_string()));
         assert!(args.contains(&"--unshare=network".to_string()));
+        // Killing EmuWiz must not leave the emulator running.
+        assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(
             args.iter()
                 .any(|a| a == &format!("--filesystem={}", prepared.scratch.display()))
