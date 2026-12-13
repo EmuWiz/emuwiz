@@ -193,8 +193,10 @@ class WorkflowConditionTests(unittest.TestCase):
         # The tier picks the packages (only full runs the whole workspace) and the
         # shard picks the tests; scripts/test_ci_test_shards.py proves the partition.
         self.assertEqual(validation.count("source scripts/ci-test-shard-args.sh"), 2)
-        self.assertEqual(validation.count("cargo test "), 4)
-        self.assertIn('cargo test "${packages[@]}" --no-fail-fast -- "${selection[@]}"', validation)
+        # The shards compile nothing: they run the programs built once from this commit.
+        self.assertEqual(validation.count("cargo test "), 0)
+        self.assertIn('"${programs[@]}" "${packages[@]}" -- "${selection[@]}"', validation)
+        self.assertIn("cargo test --workspace --locked --no-run", job_block(self.workflow, "test-programs"))
         self.assertIn('-- --list "${selection[@]}" > "$lists/$SHARD.selected"', validation)
         self.assertEqual(len(re.findall(r"(?m)^    if:", validation)), 1)
         self.assertIn(DRAFT_ONLY_IF, validation)

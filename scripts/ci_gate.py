@@ -19,7 +19,7 @@ import sys
 
 # Must succeed on every event and tier.
 ALWAYS = (
-    "classify", "formatting", "validation", "test-shard-coverage", "clippy", "r2-filesystem-gate",
+    "classify", "formatting", "test-programs", "validation", "test-shard-coverage", "clippy", "r2-filesystem-gate",
     "dosbox-sandbox-enforcement", "security",
 )
 # Must succeed on pull requests; the job only runs there.

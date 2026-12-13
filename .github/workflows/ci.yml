@@ -87,9 +87,8 @@ jobs:
       - name: Check main.rs boundary against PR base
         run: scripts/check-main-rs-boundary.sh --base "${{ github.event.pull_request.base.sha }}"
 
-  # Fast feedback only: the same check still runs (and is enforced) in every
-  # validation shard, so this adds a gate condition and removes none. A
-  # formatting slip fails CI in about a minute instead of after the shards.
+  # The one formatting check, required by CI gate on every tier and event. The
+  # test shards no longer repeat it.
   formatting:
     name: Formatting
     runs-on: ubuntu-latest
@@ -102,18 +101,19 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
-  # The core, code and full tiers run their one `cargo test` command in parallel
-  # shards defined by scripts/ci_test_shards.py: each shard runs its own libtest
-  # name filters and --skips every earlier shard's, the last skips them all, so
-  # every test (unit, integration and doc) runs in exactly one shard. Every shard
-  # keeps the tier's package selection and therefore its unified feature set.
-  # test-shard-coverage proves the partition from each shard's real --list.
-  validation:
-    name: Formatting and relevant tests (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+  # Compiles the workspace's test programs once for the whole run. The test
+  # shards, the R2 gate and the DOSBox sandbox jobs used to compile the same
+  # crates again, seven times per run; they now run these exact files, and
+  # scripts/ci_test_programs.py refuses any file that this job did not build
+  # from this commit. Every tier builds the whole workspace, with the feature
+  # set that the full tier always tested; the tier picks which programs run.
+  # Built on Ubuntu 24.04, the oldest supported baseline, because its programs
+  # also start on newer runner images and not the other way round.
+  test-programs:
+    name: Build test programs
+    runs-on: ubuntu-24.04
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-    timeout-minutes: 60
-    needs: [classify]
+    timeout-minutes: 45
     env:
       # A whole-workspace test build with line tables took 22 GiB, more than
       # the 16 GiB free on the smallest runners ("No space left on device",
@@ -122,17 +122,67 @@ jobs:
       # messages keep their file and line. Scoped to this job: release and
       # packaging builds are separate and their profiles are untouched.
       CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+      - name: Ensure runner disk headroom
+        run: scripts/ci-disk.sh ensure 16
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Only main saves a cache; every branch and pull request restores main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Test the runner of shared test programs
+        run: python3 -B scripts/test_ci_test_programs.py
+      - name: Build every test program of the workspace
+        run: cargo test --workspace --locked --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/messages.json"
+      - name: Pack the programs with their commit and SHA-256
+        run: python3 -I scripts/ci_test_programs.py pack "$RUNNER_TEMP/messages.json" "$RUNNER_TEMP/test-programs" "$GITHUB_SHA"
+      - name: The packed programs hold exactly the tests cargo lists
+        run: |
+          cargo test --workspace --locked --no-fail-fast -- --list > "$RUNNER_TEMP/cargo-list.txt" 2>&1
+          python3 -I scripts/ci_test_programs.py compare "$RUNNER_TEMP/cargo-list.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-programs
+          path: ${{ runner.temp }}/test-programs/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      # Doc tests are compiled when they run, so they run here, beside the
+      # libraries they need, on every tier.
+      - name: Run the documentation tests
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast --doc 2>&1 | tee "$RUNNER_TEMP/doc-run.log"
+          python3 -I scripts/ci_test_run_complete.py "$RUNNER_TEMP/doc-run.log"
+      - name: Disk space after building
+        if: always()
+        run: scripts/ci-disk.sh report
+
+  # Every tier runs its tests in parallel shards defined by
+  # scripts/ci_test_shards.py: each shard runs its own libtest name filters and
+  # --skips every earlier shard's, the last skips them all, so every unit and
+  # integration test runs in exactly one shard. test-shard-coverage proves the
+  # partition from each shard's real --list.
+  validation:
+    name: Formatting and relevant tests (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    timeout-minutes: 60
+    needs: [classify, test-programs]
     strategy:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.classify.outputs.shards) }}
     steps:
       - uses: actions/checkout@v5
-      # First, before anything is written: the build needs about 7 GiB, the
-      # ext4 image up to 4 GiB and the toolchain, tools and cache about 3 GiB,
-      # with margin for growth. Roomy runners skip this at no cost.
+      # First, before anything is written: the ext4 image takes up to 4 GiB, the
+      # test programs, tools and toolchain the rest. Roomy runners skip this.
       - name: Ensure runner disk headroom
-        run: scripts/ci-disk.sh ensure 20
+        run: scripts/ci-disk.sh ensure 14
       - name: Install tools for real patch and optical-conversion tests
         run: |
           # Some ubuntu-latest runner images have come up with only the Microsoft package
@@ -148,15 +198,10 @@ jobs:
             exit 1
           fi
           sudo apt-get install -y --no-install-recommends xdelta3 mame-tools
+      # Compiles nothing: some tests ask cargo about the workspace.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.1"
-          components: rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Only main saves a cache; every branch and pull request restores main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
       - name: Verify Xdelta3 is available
         run: |
           test -x /usr/bin/xdelta3
@@ -169,10 +214,6 @@ jobs:
           chdman_help=$(/usr/bin/chdman help 2>&1) || test "$?" -eq 1
           printf '%s\n' "$chdman_help"
           grep -Fq 'MAME Compressed Hunks of Data' <<< "$chdman_help"
-      - id: fmt
-        name: Check Rust formatting
-        continue-on-error: true
-        run: cargo fmt --all --check
       # The R2 eligibility contract is unchanged; the independent gate below
       # still proves both refusal and success on every event. Every tier gets
       # the disposable ext4: ubuntu-26.04 runners have a tmpfs /tmp, where the
@@ -192,10 +233,14 @@ jobs:
           findmnt -no FSTYPE "$mnt" | grep -qx ext4
           echo "TMPDIR=$mnt" >> "$GITHUB_ENV"
           echo "EMUWIZ_R2_REQUIRE_QUALIFIED=1" >> "$GITHUB_ENV"
-      - name: Disk space before building tests
-        run: df -h / "$RUNNER_TEMP" /tmp/r2e
+      - uses: actions/download-artifact@v5
+        with:
+          name: test-programs
+          path: ${{ runner.temp }}/test-programs
+      - name: Put back the test programs built from this commit
+        run: python3 -I scripts/ci_test_programs.py unpack "$RUNNER_TEMP/test-programs" "$GITHUB_SHA"
       - id: enumerate
-        name: Build and enumerate this shard's tests
+        name: Enumerate this shard's tests
         env:
           CI_TIER: ${{ needs.classify.outputs.tier }}
           SHARD: ${{ matrix.shard }}
@@ -203,9 +248,8 @@ jobs:
           source scripts/ci-test-shard-args.sh
           lists="$RUNNER_TEMP/test-shard-lists"
           mkdir -p "$lists"
-          cargo test "${packages[@]}" --no-run
-          cargo test "${packages[@]}" --no-fail-fast -- --list > "$lists/$SHARD.all" 2>&1
-          cargo test "${packages[@]}" --no-fail-fast -- --list "${selection[@]}" > "$lists/$SHARD.selected" 2>&1
+          "${programs[@]}" "${packages[@]}" -- --list > "$lists/$SHARD.all" 2>&1
+          "${programs[@]}" "${packages[@]}" -- --list "${selection[@]}" > "$lists/$SHARD.selected" 2>&1
           printf '%s: %s of %s listed entries\n' "$SHARD" \
             "$(grep -cE ': (test|bench)$' "$lists/$SHARD.selected")" "$(grep -cE ': (test|bench)$' "$lists/$SHARD.all")"
       - name: Upload this shard's test enumeration
@@ -224,12 +268,9 @@ jobs:
           source scripts/ci-test-shard-args.sh
           set -o pipefail
           log="$RUNNER_TEMP/test-run.log"
-          cargo test "${packages[@]}" --no-fail-fast -- "${selection[@]}" 2>&1 | tee "$log"
+          "${programs[@]}" "${packages[@]}" -- "${selection[@]}" 2>&1 | tee "$log"
           # A test program that ended early exits 0 and would look like a pass.
           python3 -I scripts/ci_test_run_complete.py "$log"
-          if [[ "$CI_TIER" == core && "$SHARD" == rest ]]; then
-            cargo check -p archivefs-cli -p archivefs-gui --locked
-          fi
       # What the packaging jobs check first on the release binaries, so a change
       # to a program's identity fails here even where those jobs do not run.
       - name: The built programs report the version and identity packaging expects
@@ -240,16 +281,6 @@ jobs:
         run: |
           df -h "$RUNNER_TEMP" /tmp/r2e || true
           scripts/ci-disk.sh report
-      - name: Report and enforce formatting outcome
-        if: always()
-        env:
-          FMT_OUTCOME: ${{ steps.fmt.outcome }}
-        run: |
-          {
-            echo '### Formatting'
-            echo "- Formatting: $FMT_OUTCOME"
-          } >> "$GITHUB_STEP_SUMMARY"
-          [[ "$FMT_OUTCOME" != failure ]] || exit 1
 
   # Fails unless the shards' own enumerations show every test in exactly one
   # shard. A shard that failed before enumerating leaves its list missing, which
@@ -322,28 +353,22 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 45
-    env:
-      # Same as the validation and DOSBox jobs: the archivefs-core test build
-      # with debuginfo outgrew the runner (batch #602, 2026-12-02: runner shutdown
-      # signal, exit 143, mid-build before any test ran). Tests unchanged.
-      CARGO_PROFILE_DEV_DEBUG: 0
+    needs: [test-programs]
     steps:
       - uses: actions/checkout@v5
       - name: Ensure runner disk headroom
         run: scripts/ci-disk.sh ensure 10
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/download-artifact@v5
         with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Only main saves a cache; every branch and pull request restores main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          name: test-programs
+          path: ${{ runner.temp }}/test-programs
+      - name: Put back the test programs built from this commit
+        run: python3 -I scripts/ci_test_programs.py unpack "$RUNNER_TEMP/test-programs" "$GITHUB_SHA"
       - name: Unsupported filesystem (tmpfs) must be refused
         env:
           TMPDIR: /dev/shm
           EMUWIZ_R2_REQUIRE_REFUSAL: "1"
-        run: cargo test -p archivefs-cli --test r2_blue
+        run: python3 -I scripts/ci_test_programs.py run -p archivefs-cli --test r2_blue
       - name: Qualified loop ext4 must succeed
         run: |
           img="$RUNNER_TEMP/r2-ext4.img"
@@ -355,7 +380,7 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$mnt"
           findmnt -no FSTYPE "$mnt" | grep -qx ext4
           TMPDIR="$mnt" EMUWIZ_R2_REQUIRE_QUALIFIED=1 \
-            cargo test -p archivefs-cli --test r2_blue
+            python3 -I scripts/ci_test_programs.py run -p archivefs-cli --test r2_blue
       # Moves, recovery and permanent removal across two real ext4 filesystems
       # mounted errors=continue, then with real ext4 errors and a failing
       # device. Every filesystem is an image made for this job.
@@ -369,10 +394,10 @@ jobs:
           # engine (correctly) refuses it.
           export TMPDIR="$dir/a"
           EMUWIZ_OUROBOROS_SECOND_FS="$dir/b" \
-            cargo test -p archivefs-core --lib -- transform::
+            python3 -I scripts/ci_test_programs.py run -p archivefs-core --lib -- transform::
           EMUWIZ_OUROBOROS_ERROR_FS="$dir/a:$dir/b" \
           EMUWIZ_OUROBOROS_ERROR_CTL="sudo env GITHUB_ACTIONS=$GITHUB_ACTIONS RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT $fixture $dir" \
-            cargo test -p archivefs-core --lib -- --nocapture \
+            python3 -I scripts/ci_test_programs.py run -p archivefs-core --lib -- --nocapture \
               real_ext4_errors_stop_moves_and_permanent_removals | tee "$RUNNER_TEMP/ouroboros.log"
           grep -q '1 passed' "$RUNNER_TEMP/ouroboros.log"
           if grep -q SKIPPED "$RUNNER_TEMP/ouroboros.log"; then exit 1; fi
@@ -394,27 +419,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 30
-    env:
-      # Same reason as the validation job: the archivefs-core test build with
-      # debuginfo outgrew the runner (from 2026-12-01 this job was cancelled at
-      # the job limit 5 times in 40 runs, mid-build, runner unresponsive, no
-      # log kept). Without debuginfo the build is far smaller. Tests unchanged.
-      CARGO_PROFILE_DEV_DEBUG: 0
+    needs: [test-programs]
     steps:
       - uses: actions/checkout@v5
       - name: Ensure runner disk headroom
         run: scripts/ci-disk.sh ensure 10
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/download-artifact@v5
         with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Only main saves a cache; every branch and pull request restores main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          # One cache per image: build scripts compiled against 26.04's glibc
-          # must not be restored onto 24.04.
-          key: ${{ matrix.os }}
-          cache-on-failure: true
+          name: test-programs
+          path: ${{ runner.temp }}/test-programs
+      - name: Put back the test programs built from this commit
+        run: python3 -I scripts/ci_test_programs.py unpack "$RUNNER_TEMP/test-programs" "$GITHUB_SHA"
       - name: Record disk and memory every 20 s (kept as an artifact)
         run: |
           nohup bash -c 'while :; do date -u +%T; free -m | sed -n 2,3p; df -m / "$RUNNER_TEMP" | tail -n +2; sleep 20; done' \
@@ -460,9 +475,9 @@ jobs:
             echo "::notice::stock AppArmor lets bwrap through here; the aa-exec denial below still runs"
             exit 0
           fi
-          cargo test -p archivefs-core --lib \
+          python3 -I scripts/ci_test_programs.py run -p archivefs-core --lib -- \
             launch::dosbox_sandbox::tests::stock_apparmor_denial_fails_closed_with_the_hint \
-            -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/stock-denial.log"
+            --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/stock-denial.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/stock-denial.log"
       - name: Under an AppArmor denial (unprivileged_userns) EmuWiz fails closed
         timeout-minutes: 15
@@ -479,10 +494,9 @@ jobs:
             echo "::error::bwrap was not denied under unprivileged_userns; the denial path is untested"
             exit 1
           fi
-          cargo test -p archivefs-core --lib --no-run
-          aa-exec -p unprivileged_userns -- cargo test --offline -p archivefs-core --lib \
+          aa-exec -p unprivileged_userns -- python3 -I scripts/ci_test_programs.py run -p archivefs-core --lib -- \
             launch::dosbox_sandbox::tests::stock_apparmor_denial_fails_closed_with_the_hint \
-            -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/denial.log"
+            --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/denial.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/denial.log"
       - name: Sandbox tests with this runner's stock AppArmor, where it allows bwrap
         timeout-minutes: 12
@@ -496,8 +510,8 @@ jobs:
             exit 0
           fi
           log="$RUNNER_TEMP/dosbox-sandbox-unconfined.log"
-          xvfb-run -a cargo test -p archivefs-core --lib launch::dosbox_ \
-            -- --nocapture --test-threads=1 \
+          xvfb-run -a python3 -I scripts/ci_test_programs.py run -p archivefs-core --lib -- launch::dosbox_ \
+            --nocapture --test-threads=1 \
             --skip dosbox_execution::tests::linked:: 2>&1 | tee "$log"
           if grep -n 'SKIPPED' "$log"; then
             echo "::error::a DOSBox sandbox enforcement test was skipped"
@@ -524,8 +538,8 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/dosbox-sandbox.log"
-          xvfb-run -a cargo test -p archivefs-core --lib launch::dosbox_ \
-            -- --nocapture --test-threads=1 \
+          xvfb-run -a python3 -I scripts/ci_test_programs.py run -p archivefs-core --lib -- launch::dosbox_ \
+            --nocapture --test-threads=1 \
             --skip dosbox_execution::tests::linked:: 2>&1 | tee "$log"
           if grep -n 'SKIPPED' "$log"; then
             echo "::error::a DOSBox sandbox enforcement test was skipped"
@@ -543,8 +557,8 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/dosbox-folder-copy.log"
           for filter in launch::dosbox_folder_copy:: launch::dosbox_execution::tests::folder_copy::; do
-            xvfb-run -a cargo test -p archivefs-core --lib "$filter" \
-              -- --nocapture --test-threads=1 2>&1 | tee "$log"
+            xvfb-run -a python3 -I scripts/ci_test_programs.py run -p archivefs-core --lib -- "$filter" \
+              --nocapture --test-threads=1 2>&1 | tee "$log"
             if grep -n 'SKIPPED' "$log"; then
               echo "::error::a kept-copy DOS game test was skipped"
               exit 1
@@ -579,8 +593,8 @@ jobs:
             exit 0
           fi
           log="$RUNNER_TEMP/dosbox-linked.log"
-          xvfb-run -a cargo test -p archivefs-core --lib launch::dosbox_execution::tests::linked:: \
-            -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          xvfb-run -a python3 -I scripts/ci_test_programs.py run -p archivefs-core --lib -- launch::dosbox_execution::tests::linked:: \
+            --nocapture --test-threads=1 2>&1 | tee "$log"
           if grep -n 'SKIPPED' "$log"; then
             echo "::error::a linked DOS game test was skipped although this runner can layer changes"
             exit 1
@@ -921,6 +935,7 @@ jobs:
       - classify
       - repository-guardrails
       - formatting
+      - test-programs
       - validation
       - test-shard-coverage
       - clippy
