@@ -752,6 +752,46 @@ pub(crate) fn checking_blocker() -> LaunchBlocker {
     )
 }
 
+/// Why MAME cannot be asked about a set the catalogue knows by another name:
+/// it finds a set by its file name, so the file's name would be answering for
+/// a different game.
+pub(crate) fn renamed_set(path: &Path, catalogued: Option<&str>) -> Option<LaunchBlocker> {
+    let catalogued = catalogued?;
+    let file = plain_set(path)?;
+    (!file.eq_ignore_ascii_case(catalogued)).then(|| {
+        LaunchBlocker::new(
+            LaunchBlockerKind::MameSetVerdictUnavailable,
+            format!(
+                "this set is named {file}, but your DAT catalogue identifies it as {catalogued}. MAME finds a set by its file name, so it cannot start it as {catalogued} until it has that name"
+            ),
+        )
+    })
+}
+
+/// Refuses MAME for a set [`renamed_set`] explains.
+pub(crate) fn refuse(plan: &mut LaunchPlan, blocker: LaunchBlocker) {
+    for candidate in &mut plan.candidates {
+        if matches!(
+            candidate.target,
+            LaunchTarget::Standalone {
+                adapter_id: "mame",
+                ..
+            }
+        ) {
+            candidate.blockers.insert(0, blocker.clone());
+            candidate.readiness = LaunchReadiness::Blocked;
+        }
+    }
+    recount(plan);
+}
+
+fn recount(plan: &mut LaunchPlan) {
+    let count = |r: LaunchReadiness| plan.candidates.iter().filter(|c| c.readiness == r).count();
+    plan.summary.ready = count(LaunchReadiness::Ready);
+    plan.summary.ready_with_warnings = count(LaunchReadiness::ReadyWithWarnings);
+    plan.summary.blocked = count(LaunchReadiness::Blocked);
+}
+
 /// Puts the installed MAME's answer on the MAME candidate: its own words
 /// replace the set blockers of a refused set, and its warnings are added to a
 /// startable one. Where it disagrees with what the catalogue said
@@ -814,10 +854,7 @@ pub(crate) fn apply_verdict(
             candidate.readiness = LaunchReadiness::ReadyWithWarnings;
         }
     }
-    let count = |r: LaunchReadiness| plan.candidates.iter().filter(|c| c.readiness == r).count();
-    plan.summary.ready = count(LaunchReadiness::Ready);
-    plan.summary.ready_with_warnings = count(LaunchReadiness::ReadyWithWarnings);
-    plan.summary.blocked = count(LaunchReadiness::Blocked);
+    recount(plan);
 }
 
 #[cfg(test)]

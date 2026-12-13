@@ -251,6 +251,16 @@ impl ReadinessSources<'_> {
         };
         let arcade_target = arcade_probe_target(focused, &is_arcade_set, mame_executable);
         let catalogue_state = mame_set_resolutions.first().map(|r| r.state.clone());
+        // A file name is a hint: it never replaces what the catalogue verified.
+        let renamed = arcade_target.and_then(|(path, _)| {
+            crate::arcade_mame_probe::renamed_set(
+                path,
+                mame_set_resolutions
+                    .first()
+                    .map(|r| r.identity.game_name.as_str()),
+            )
+        });
+        let arcade_target = arcade_target.filter(|_| renamed.is_none());
         // Selection moved on: stop foreground probes for any other folder.
         crate::arcade_mame_probe::cancel_foreground_except(arcade_target.map(|(path, _)| path));
         let mut arcade_probe = None;
@@ -2155,6 +2165,9 @@ impl ReadinessSources<'_> {
         );
         if let Some(probe) = &arcade_probe {
             crate::arcade_mame_probe::apply_verdict(&mut plan, probe, catalogue_state);
+        }
+        if let Some(blocker) = renamed {
+            crate::arcade_mame_probe::refuse(&mut plan, blocker);
         }
         refine_arcade_set_blocker(
             &mut plan,

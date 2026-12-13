@@ -649,3 +649,15 @@ fn a_bios_rewritten_in_an_extra_rom_path_discards_the_answer() {
         assert!(before != take(), "{dependency}");
     }
 }
+
+#[test]
+fn a_file_name_never_answers_for_a_differently_catalogued_set() {
+    let root = tempfile::tempdir().unwrap();
+    let renamed = root.path().join("pacman.zip");
+    std::fs::write(&renamed, b"galaga").unwrap();
+    let blocker = renamed_set(&renamed, Some("galaga")).expect("refused");
+    assert!(blocker.detail.contains("pacman") && blocker.detail.contains("galaga"));
+    assert_eq!(renamed_set(&renamed, Some("pacman")), None);
+    // Nothing catalogued: MAME's own content check is the only answer.
+    assert_eq!(renamed_set(&renamed, None), None);
+}
