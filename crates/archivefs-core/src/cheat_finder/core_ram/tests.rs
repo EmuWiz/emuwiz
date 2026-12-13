@@ -396,9 +396,12 @@ fn log_lines_are_read_only_in_retroarchs_form() {
     ] {
         assert_eq!(line(other), LogLine::Other, "{other}");
     }
+    // RetroArch 1.22 writes no colon after the tag.
+    assert_eq!(
+        line("[INFO] [RCHEEVOS] Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)"),
+        line("[INFO] [RCHEEVOS]: Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)")
+    );
     for unreadable in [
-        // 1.22's form (Flatpak): not bound here.
-        "[INFO] [RCHEEVOS] Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)",
         // Split, prefixed or extended lines.
         "[RCHEEVOS]: Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)",
         "[INFO] [INFO] [RCHEEVOS]: Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)",
