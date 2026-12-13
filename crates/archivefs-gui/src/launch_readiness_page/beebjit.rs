@@ -3,7 +3,7 @@
 use super::*;
 use archivefs_core::launch::process_spawn::WatchedProcess;
 
-pub(crate) const LIMITATION: &str = "Runs as a BBC Model B with 16K sideways RAM. The disc is write-protected, so a game cannot save to it; your game file is never written.";
+pub(crate) const LIMITATION: &str = "Runs as a BBC Model B with 16K sideways RAM. Saves go onto a private copy of the disc that EmuWiz keeps for this game; your game file is never written.";
 
 #[derive(Clone)]
 pub(crate) struct Request {
@@ -42,7 +42,7 @@ impl Request {
 
 pub(super) fn show_running(ui: &mut egui::Ui, process: &WatchedProcess) {
     ui.small(format!("beebjit running · PID {}", process.pid));
-    ui.small("Shift+F12 restarts the disc. Your game file is never written.");
+    ui.small("Shift+F12 restarts the disc. What the game saves to its disc is written at once to the copy EmuWiz keeps; your game file is never written.");
 }
 
 pub(super) fn show_exited(ui: &mut egui::Ui, process: &mut WatchedProcess) {

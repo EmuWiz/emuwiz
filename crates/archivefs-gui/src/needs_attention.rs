@@ -336,6 +336,22 @@ fn launch_attention(
                 Some("BBC Micro".into()),
             )
         }
+        LaunchReadinessInput::Pocket(game) => {
+            if game.is_checking() || game.launch_request().is_some() {
+                return snapshot;
+            }
+            let platform = game.system().platform_id();
+            (
+                format!(
+                    "{} launch needs attention",
+                    archivefs_core::platform::display_name_for(platform)
+                ),
+                game.reason(),
+                AttentionCategory::Launch,
+                AttentionDestination::LaunchReadiness,
+                Some(platform.into()),
+            )
+        }
         LaunchReadinessInput::Switch(switch) => {
             if switch.is_checking() || switch.launch_request().is_some() {
                 return snapshot;

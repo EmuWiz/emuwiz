@@ -47,6 +47,7 @@ fn setup() -> (
             &std::fs::symlink_metadata(&config).unwrap(),
         )),
         tos_references: Vec::new(),
+        emutos: None,
     };
     (dir, request, roots)
 }
@@ -116,4 +117,29 @@ fn a_library_link_to_the_disk_launches_and_a_retargeted_or_broken_one_is_refused
     let error = preflight_hatari_launch(&request, &roots, &identity()).unwrap_err();
     assert_eq!(error.kind, HatariLaunchPreflightErrorKind::ContentIsSymlink);
     assert!(error.detail.contains("not there"), "{}", error.detail);
+}
+
+/// The player's own TOS always comes first; EmuTOS stands in only when it
+/// was offered, the own TOS is gone and the file still is EmuTOS.
+#[test]
+fn emutos_stands_in_only_for_a_missing_tos_and_only_when_offered() {
+    let (dir, mut request, roots) = setup();
+    let own = dir.path().join("config/hatari/tos.img");
+    let emutos = dir.path().join("config/hatari/etos192uk.img");
+    let image = crate::launch::hatari_emutos::tests::image("1.3", 192, "uk");
+    std::fs::write(&emutos, &image).unwrap();
+    let emutos = std::fs::canonicalize(emutos).unwrap();
+    request.emutos = Some(emutos.clone());
+    let tos = |request: &HatariLaunchRequest| {
+        preflight_hatari_launch(request, &roots, &identity())
+            .map(|command| command.selection.tos_path)
+    };
+    assert_eq!(tos(&request).unwrap(), own);
+    std::fs::remove_file(&own).unwrap();
+    assert_eq!(tos(&request).unwrap(), emutos);
+    let mut not_offered = request.clone();
+    not_offered.emutos = None;
+    assert!(tos(&not_offered).is_err());
+    std::fs::write(&emutos, &image[1..]).unwrap();
+    assert!(tos(&request).is_err());
 }

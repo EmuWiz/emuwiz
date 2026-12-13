@@ -81,6 +81,7 @@ pub(crate) mod kept_disk;
 pub(crate) mod launch_choice;
 pub(crate) mod mesen;
 pub(crate) mod openrct2;
+pub(crate) mod pocket;
 pub(crate) mod ps3_package;
 mod rmg;
 pub(crate) mod row_link;
@@ -202,6 +203,13 @@ pub(crate) enum IdentityUnknownReason {
     /// The file could not be read to check it (why). Nothing is known about
     /// it, so nothing is started; a recheck tries again.
     FileNotChecked(&'static str),
+}
+
+/// For a system one emulator can try these games for, what is missing for it.
+fn what_would_try(system: &str) -> Option<String> {
+    (system == archivefs_core::launch::beebjit::PLATFORM_ID)
+        .then(crate::emulator_setup::beebjit::what_is_missing)
+        .flatten()
 }
 
 impl IdentityUnknownReason {
@@ -335,7 +343,7 @@ impl IdentityUnknownReason {
                  choice is listed below and starts it once with a \"game not identified\" \
                  warning; when nothing is listed, no installed emulator can try it. Your choice \
                  does not identify the game or count as catalogue (DAT) verification.", a_system = archivefs_core::platform::with_article(system)),
-            Self::FolderOnlyNoRoute(system) => format!(
+            Self::FolderOnlyNoRoute(system) => what_would_try(system).unwrap_or_else(|| format!(
                 "EmuWiz only knows this is {a_system} game from the folder it is in: no \
                  catalogue confirms this file, and files of this type are also used by other \
                  systems. The emulators installed here start only {system} games a catalogue \
@@ -343,7 +351,7 @@ impl IdentityUnknownReason {
                  that are not confirmed. If the file is damaged or is not {a_system} game, no \
                  emulator will start it. If you know which game this is, use Review identity.",
                 a_system = archivefs_core::platform::with_article(system)
-            ),
+            )),
             Self::ChangedSinceVerified(system) => format!(
                 "EmuWiz verified this file as {a_system} game, and the file has been changed \
                  since then. It is no longer that verified file, and it may not be a valid \
@@ -392,6 +400,8 @@ const AMIGA_IPF_NOTE: &str = archivefs_core::amiga_game_readiness::IPF_NOTE;
 pub(crate) enum LaunchReadinessInput {
     AtariSt(crate::emulator_setup::hatari::Snapshot),
     Bbc(crate::emulator_setup::beebjit::Snapshot),
+    /// A Java phone game or a Palm OS program, named by its own content.
+    Pocket(crate::emulator_setup::pocket::Snapshot),
     /// A Nintendo Switch game file for Ryujinx. Its content is never read, so
     /// no planner identity exists; the snapshot carries the whole answer.
     Switch(crate::emulator_setup::ryujinx::Snapshot),
@@ -490,6 +500,12 @@ pub(crate) fn ready_to_play_result(
             if !snapshot.is_verified() {
                 evidence.identity = IdentityEvidenceState::Unknown;
             }
+            return project_ready_to_play(&evidence);
+        }
+        LaunchReadinessInput::Pocket(snapshot) => {
+            let plan = snapshot.plan();
+            let mut evidence = ReadyToPlayEvidence::from_launch_plan(item_identity, &plan);
+            evidence.identity = IdentityEvidenceState::Unknown;
             return project_ready_to_play(&evidence);
         }
         LaunchReadinessInput::Switch(snapshot) => {
@@ -758,10 +774,9 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Mgba(_)) => vec![mgba::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Rmg(_)) => vec![rmg::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
-            Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => {
-                vec![request.limitation()]
-            }
+            Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => request.caveats(),
             Self::Standalone(StandaloneLaunchRequest::Beebjit(_)) => vec![beebjit::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Pocket(request)) => request.limitations(),
             Self::Standalone(StandaloneLaunchRequest::Ryujinx(_)) => vec![ryujinx::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Snes9x(_)) => vec![snes9x::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Mesen(_)) => vec![mesen::LIMITATION],
@@ -798,6 +813,7 @@ impl TypedLaunchRequest {
                 StandaloneLaunchRequest::Desmume(_) | StandaloneLaunchRequest::SameBoy(_),
             ) => "Ready, identity not DAT-verified",
             Self::Standalone(StandaloneLaunchRequest::Beebjit(request)) => request.status_label(),
+            Self::Standalone(StandaloneLaunchRequest::Pocket(_)) => "Ready",
             Self::Standalone(StandaloneLaunchRequest::Ryujinx(request)) => request.status_label(),
             Self::Standalone(
                 StandaloneLaunchRequest::Mgba(_)
@@ -1139,6 +1155,13 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             StandaloneLaunchRequest::Beebjit(request),
         )));
     }
+    if let LaunchReadinessInput::Pocket(snapshot) = input
+        && let Some(request) = snapshot.launch_request()
+    {
+        return GamerPlayAction::Launch(Box::new(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Pocket(request),
+        )));
+    }
     if let LaunchReadinessInput::Switch(snapshot) = input
         && let Some(request) = snapshot.launch_request()
     {
@@ -1188,6 +1211,17 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             LaunchReadinessInput::AtariSt(snapshot) => {
                 GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, snapshot.reason())
             }
+            LaunchReadinessInput::Pocket(snapshot) => GamerBlocker {
+                kind: if snapshot.is_checking() {
+                    GamerBlockerKind::CheckingGame
+                } else if snapshot.emulator_missing() {
+                    GamerBlockerKind::EmulatorSetupIncomplete
+                } else {
+                    GamerBlockerKind::NoSafeEmulator
+                },
+                emulator: Some(snapshot.system().emulator().into()),
+                detail: snapshot.reason(),
+            },
             LaunchReadinessInput::Bbc(snapshot) => GamerBlocker::new(
                 if snapshot.is_checking() {
                     GamerBlockerKind::CheckingGame
@@ -1774,6 +1808,10 @@ pub(crate) enum StandaloneProcess {
     Caprice32(Box<archivefs_core::launch::caprice32_setup::LaunchedCaprice32>),
     Hatari(archivefs_core::launch::process_spawn::WatchedProcess),
     Beebjit(archivefs_core::launch::process_spawn::WatchedProcess),
+    Pocket(
+        archivefs_core::launch::pocket::PocketSystem,
+        archivefs_core::launch::process_spawn::WatchedProcess,
+    ),
     Ryujinx(archivefs_core::launch::process_spawn::WatchedProcess),
     Snes9x(archivefs_core::launch::process_spawn::WatchedProcess),
     /// Mesen, with a zipped NES game's private extracted copy, if any.
@@ -2106,6 +2144,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::Caprice32(p) => p.process.process.poll().is_some(),
                     StandaloneProcess::Hatari(p) => p.poll().is_some(),
                     StandaloneProcess::Beebjit(p) => p.poll().is_some(),
+                    StandaloneProcess::Pocket(_, p) => p.poll().is_some(),
                     StandaloneProcess::Ryujinx(p) => p.poll().is_some(),
                     StandaloneProcess::Snes9x(p) => p.poll().is_some(),
                     StandaloneProcess::Mesen(p) => p.poll().is_some(),
@@ -2192,6 +2231,9 @@ impl StandaloneLaunchState {
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Beebjit(process)))) => {
                 process.exit_report().and_then(beebjit::exit_failure)
             }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Pocket(system, p)))) => p
+                .exit_report()
+                .and_then(|report| pocket::exit_failure(*system, report)),
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Ryujinx(process)))) => {
                 process.exit_report().and_then(ryujinx::exit_failure)
             }
@@ -2402,6 +2444,7 @@ pub(crate) enum StandaloneLaunchRequest {
     Caprice32(caprice32::Request),
     Hatari(hatari::Request),
     Beebjit(beebjit::Request),
+    Pocket(pocket::Request),
     Ryujinx(ryujinx::Request),
     Snes9x(snes9x::Request),
     Mesen(mesen::Request),
@@ -2472,6 +2515,7 @@ impl StandaloneLaunchRequest {
             Self::Caprice32(_) => "Caprice32",
             Self::Hatari(_) => "Hatari",
             Self::Beebjit(_) => "beebjit",
+            Self::Pocket(r) => r.label(),
             Self::Ryujinx(_) => "Ryujinx",
             Self::Snes9x(_) => "Snes9x",
             Self::Mesen(_) => "Mesen",
@@ -2519,6 +2563,7 @@ impl StandaloneLaunchRequest {
             Self::Caprice32(r) => r.key(),
             Self::Hatari(r) => r.key(),
             Self::Beebjit(r) => r.key(),
+            Self::Pocket(r) => r.key(),
             Self::Ryujinx(r) => r.key(),
             Self::Snes9x(r) => r.key(),
             Self::Mesen(r) => r.key(),
@@ -2578,6 +2623,9 @@ impl StandaloneLaunchRequest {
             Self::Caprice32(r) => r.execute().map(StandaloneProcess::Caprice32),
             Self::Hatari(r) => r.execute().map(StandaloneProcess::Hatari),
             Self::Beebjit(r) => r.execute().map(StandaloneProcess::Beebjit),
+            Self::Pocket(r) => r
+                .execute()
+                .map(|(system, process)| StandaloneProcess::Pocket(system, process)),
             Self::Ryujinx(r) => r.execute().map(StandaloneProcess::Ryujinx),
             Self::Snes9x(r) => r.execute().map(StandaloneProcess::Snes9x),
             Self::Mesen(r) => r.execute().map(StandaloneProcess::Mesen),
@@ -4994,7 +5042,21 @@ pub(crate) fn show_launch_readiness_panel(
                 show_standalone_launch_action(
                     ui,
                     standalone_launch_state,
-                    StandaloneLaunchRequest::Beebjit(request),
+                    StandaloneLaunchRequest::Beebjit(request.clone()),
+                );
+                kept_disk::show(ui, standalone_launch_state, &request.key().0, None);
+            }
+        }
+        LaunchReadinessInput::Pocket(snapshot) => {
+            snapshot.show(ui);
+            if let Some(request) = snapshot.launch_request() {
+                for limitation in request.limitations() {
+                    ui.small(limitation);
+                }
+                show_standalone_launch_action(
+                    ui,
+                    standalone_launch_state,
+                    StandaloneLaunchRequest::Pocket(request),
                 );
             }
         }
@@ -7504,6 +7566,16 @@ pub(crate) fn show_standalone_launch_action(
                     "Exited"
                 }
             }
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Pocket(system, p))) => {
+                if p.exit_report()
+                    .and_then(|report| pocket::exit_failure(*system, report))
+                    .is_some()
+                {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Ryujinx(p))) => {
                 if p.exit_report().and_then(ryujinx::exit_failure).is_some() {
                     "Failed"
@@ -7606,6 +7678,9 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Beebjit(p)))) => {
                 beebjit::show_running(ui, p);
             }
+            Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Pocket(system, p)))) => {
+                pocket::show_running(ui, *system, p);
+            }
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Ryujinx(p)))) => {
                 ryujinx::show_running(ui, p);
             }
@@ -7683,6 +7758,9 @@ pub(crate) fn show_standalone_launch_action(
                 }
                 if let StandaloneProcess::Beebjit(p) = process {
                     beebjit::show_exited(ui, p);
+                }
+                if let StandaloneProcess::Pocket(system, p) = process {
+                    pocket::show_exited(ui, *system, p);
                 }
                 if let StandaloneProcess::Ryujinx(p) = process {
                     ryujinx::show_exited(ui, p);

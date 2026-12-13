@@ -278,6 +278,8 @@ fn short_label(id: &str) -> Option<&'static str> {
         "Wii" => "Wii",
         "WiiU" => "Wii U",
         "NGage" => "N-Gage",
+        "J2ME" => "Java ME",
+        "Palm OS" => "Palm",
         "PC Engine" => "PCE",
         "PC Engine CD" => "PCE-CD",
         "Philips CD-i" => "CD-i",

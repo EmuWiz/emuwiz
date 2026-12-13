@@ -20,6 +20,7 @@ pub(crate) struct EmulatorReadinessState {
     pub(crate) hatari: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::hatari::Controller>>,
     pub(crate) beebjit:
         std::sync::Arc<std::sync::Mutex<crate::emulator_setup::beebjit::Controller>>,
+    pub(crate) pocket: std::sync::Arc<std::sync::Mutex<crate::emulator_setup::pocket::Controller>>,
     pub(crate) ryujinx:
         std::sync::Arc<std::sync::Mutex<crate::emulator_setup::ryujinx::Controller>>,
     pub(crate) flycast_gdi: crate::emulator_setup::flycast_gdi::Controller,
@@ -95,6 +96,7 @@ impl Default for EmulatorReadinessState {
             cemu: Default::default(),
             hatari: Default::default(),
             beebjit: Default::default(),
+            pocket: Default::default(),
             ryujinx: Default::default(),
             flycast_gdi: Default::default(),
             xroar_cassette: Default::default(),

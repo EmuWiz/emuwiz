@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write as _;
 
 /// A trimmed single-sided 80-track disc: `!BOOT` plus one BASIC program.
 pub(crate) fn disc(files: &[(&str, char, u16)], option: u8) -> Vec<u8> {
@@ -192,7 +193,7 @@ fn a_program_linked_into_path_uses_the_roms_beside_the_real_one() {
 }
 
 #[test]
-fn the_command_never_makes_the_disc_writable() {
+fn the_command_lets_the_game_write_its_kept_disc() {
     let installation = Installation {
         executable: "/x/beebjit".into(),
         working_directory: "/x".into(),
@@ -201,7 +202,16 @@ fn the_command_never_makes_the_disc_writable() {
     assert_eq!(plain.executable, Path::new("/x/beebjit"));
     assert_eq!(
         plain.arguments,
-        ["-0", "/s/d.ssd", "-autoboot", "-swram", "4"].map(OsString::from)
+        [
+            "-0",
+            "/s/d.ssd",
+            "-autoboot",
+            "-swram",
+            "4",
+            "-writeable",
+            "-mutable"
+        ]
+        .map(OsString::from)
     );
     assert_eq!(plain.working_directory.as_deref(), Some(Path::new("/x")));
     let fixed = command_with(&installation, Path::new("/s/d.ssd"), Path::new("/bin/sh"));
@@ -213,24 +223,22 @@ fn the_command_never_makes_the_disc_writable() {
     assert_eq!(fixed.arguments[2..], plain.arguments[..]);
 }
 
+/// Read-only copies an earlier EmuWiz made for each start.
+fn old_copy(root: &Path) -> PathBuf {
+    let copy = root.join("bbc-0123456789abcdef-1-1.ssd");
+    std::fs::write(&copy, b"disc").unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o400)).unwrap();
+    copy
+}
+
 #[test]
-fn the_private_copy_is_read_only_and_old_ones_go() {
+fn only_the_old_read_only_copies_are_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("bbc-sessions");
-    let source = zip(&[("a.ssd", &standard())]);
-    let before = std::fs::read(source.path()).unwrap();
-    let disc = read_disc(source.path()).unwrap();
-    let copy = private_copy(&root, &disc).unwrap();
-    assert_eq!(std::fs::read(&copy).unwrap(), disc.bytes);
-    assert_eq!(
-        std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
-        0o400
-    );
-    assert_eq!(
-        std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-    assert_eq!(std::fs::read(source.path()).unwrap(), before);
+    let sessions = session_dir(&root).unwrap();
+    let copy = old_copy(&root);
+    prune(&sessions, SESSION_AGE);
+    assert!(copy.exists(), "not old yet");
     // Not ours: another name, or a copy's name on a file that is not a
     // read-only copy.
     let other = root.join("keep.ssd");
@@ -240,10 +248,180 @@ fn the_private_copy_is_read_only_and_old_ones_go() {
     for path in [&copy, &other, &lookalike] {
         make_old(path);
     }
-    prune(&session_dir(&root).unwrap(), SESSION_AGE);
+    prune(&sessions, SESSION_AGE);
     assert!(!copy.exists());
     assert!(other.exists());
     assert!(lookalike.exists());
+}
+
+fn no_history(_: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(Vec::new())
+}
+
+fn keep(root: &Path, game: &Path) -> Result<KeptDisk, String> {
+    keep_seeing(root, game, EmulatorQuiescence::Unknown)
+}
+
+struct Sees(EmulatorQuiescence);
+impl QuiescenceProvider for Sees {
+    fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        assert_eq!(binding.emulator, "beebjit");
+        self.0
+    }
+}
+
+/// `sees`: what looking through the running programs would find. It is only
+/// asked where the kernel cannot say.
+fn keep_seeing(root: &Path, game: &Path, sees: EmulatorQuiescence) -> Result<KeptDisk, String> {
+    keep_disc(root, game, &read_disc(game)?, &no_history, &Sees(sees))
+}
+
+#[test]
+fn a_saved_disc_that_may_be_open_elsewhere_is_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("game-working");
+    let game = dir.path().join("Game.ssd");
+    std::fs::write(&game, standard()).unwrap();
+    let kept = keep(&root, &game).unwrap();
+    let open = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&kept.disk)
+        .unwrap();
+    assert!(keep(&root, &game).unwrap_err().contains("open in another"));
+    drop(open);
+    // A second hard link is one of the cases the kernel gives no answer for,
+    // as on FUSE or a network folder.
+    std::fs::hard_link(&kept.disk, dir.path().join("link")).unwrap();
+    for (sees, says) in [
+        (EmulatorQuiescence::Unknown, "cannot check"),
+        (EmulatorQuiescence::Running, "already running"),
+        (EmulatorQuiescence::CardInUse, "open in another"),
+    ] {
+        let refused = keep_seeing(&root, &game, sees).unwrap_err();
+        assert!(refused.contains(says), "{refused}");
+    }
+    keep_seeing(&root, &game, EmulatorQuiescence::Closed).unwrap();
+    assert_eq!(std::fs::read(&kept.disk).unwrap(), standard());
+}
+
+/// The rule the player relies on: what a game saves is there next time, and
+/// the game file is the same to the byte, also when it cannot be written.
+#[test]
+fn a_save_is_there_at_the_next_start_and_the_game_file_is_unchanged() {
+    for zipped in [false, true] {
+        for kind in ["ssd", "dsd"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("game-working");
+            let library = dir.path().join("library");
+            std::fs::create_dir(&library).unwrap();
+            let mut bytes = standard();
+            if kind == "dsd" {
+                bytes.resize(21 * SECTOR, 0);
+            }
+            let game = if zipped {
+                let game = library.join("Game.zip");
+                let made = zip(&[(&format!("Inside.{kind}"), &bytes), ("a.txt", b"hi")]);
+                std::fs::copy(made.path(), &game).unwrap();
+                game
+            } else {
+                let game = library.join(format!("Game.{kind}"));
+                std::fs::write(&game, &bytes).unwrap();
+                game
+            };
+            let before = std::fs::read(&game).unwrap();
+            std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o400)).unwrap();
+            std::fs::set_permissions(&library, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let first = keep(&root, &game).unwrap();
+            assert_eq!(std::fs::read(&first.handed).unwrap(), bytes);
+            assert_eq!(first.handed.extension().unwrap(), kind);
+            let mut saved = bytes.clone();
+            saved[2 * SECTOR] = 0x55;
+            saved.resize(saved.len() + SECTOR, 1);
+            std::fs::write(&first.handed, &saved).unwrap();
+
+            let second = keep(&root, &game).unwrap();
+            assert_eq!(second.disk, first.disk);
+            assert_eq!(std::fs::read(&second.handed).unwrap(), saved);
+            assert_eq!(std::fs::read(&game).unwrap(), before);
+            std::fs::set_permissions(&library, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn starting_again_from_the_game_file_keeps_the_saved_disc() {
+    use crate::launch::game_working_copy::{RowKeptStatus, kept_status_for_row};
+    use crate::launch::game_working_earlier::{Reason, earlier_of_row, reset};
+    struct Closed;
+    impl crate::save_snapshots::tree_restore::safety::QuiescenceProvider for Closed {
+        fn observe(
+            &self,
+            _: &crate::save_snapshots::tree_restore::safety::DirectorySaveBinding,
+        ) -> crate::save_snapshots::tree_restore::safety::EmulatorQuiescence {
+            crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Closed
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("game-working");
+    let game = dir.path().join("Game.zip");
+    std::fs::copy(zip(&[("a.ssd", &standard())]).path(), &game).unwrap();
+    let kept = keep(&root, &game).unwrap();
+    let mut saved = standard();
+    saved[2 * SECTOR] = 0x55;
+    std::fs::write(&kept.disk, &saved).unwrap();
+    assert_eq!(
+        kept_status_for_row(&root, &game, &game, &no_history),
+        RowKeptStatus::Kept {
+            folder: kept.folder.clone(),
+            disk: kept.disk.clone()
+        }
+    );
+
+    reset(&root, &kept.folder, Reason::Reset, &Closed).unwrap();
+    let earlier = earlier_of_row(&root, &game);
+    assert_eq!(earlier.len(), 1);
+    let aside = earlier[0].copy.join(kept.disk.file_name().unwrap());
+    assert_eq!(std::fs::read(aside).unwrap(), saved);
+    let again = keep(&root, &game).unwrap();
+    assert_eq!(std::fs::read(&again.handed).unwrap(), standard());
+}
+
+#[test]
+fn a_saved_disc_that_cannot_hold_a_save_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("game-working");
+    let game = dir.path().join("Game.ssd");
+    std::fs::write(&game, standard()).unwrap();
+    let kept = keep(&root, &game).unwrap();
+    std::fs::write(&kept.disk, [1u8; 300]).unwrap();
+    assert!(keep(&root, &game).unwrap_err().contains("not a whole disc"));
+    assert_eq!(std::fs::read(&kept.disk).unwrap(), [1u8; 300]);
+    // SAFETY: geteuid has no preconditions. Root may write anything.
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::write(&kept.disk, standard()).unwrap();
+        std::fs::set_permissions(&kept.disk, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(
+            keep(&root, &game)
+                .unwrap_err()
+                .contains("cannot be written")
+        );
+    }
+}
+
+#[test]
+fn a_missing_emulator_or_rom_folder_names_the_official_place_and_the_folder() {
+    for error in [
+        InstallationError::NotInstalled,
+        InstallationError::RomsNotFound {
+            executable: "/x/beebjit".into(),
+        },
+    ] {
+        let words = error.explanation();
+        assert!(words.contains(OFFICIAL_SOURCE), "{words}");
+        assert!(words.contains(INSTALL_FOLDER), "{words}");
+        assert!(words.contains("does not supply"), "{words}");
+    }
 }
 
 /// Sets a file's modification time three days back.
@@ -295,8 +473,7 @@ fn a_linked_or_shared_session_folder_is_never_used_or_cleaned() {
     make_old(&copy_named);
     let root = dir.path().join("bbc-sessions");
     std::os::unix::fs::symlink(&games, &root).unwrap();
-    let disc = read_disc(zip(&[("a.ssd", &standard())]).path()).unwrap();
-    let error = private_copy(&root, &disc).unwrap_err();
+    let error = session_dir(&root).err().unwrap();
     assert!(error.contains("session folder"), "{error}");
     assert!(personal.exists() && copy_named.exists(), "nothing removed");
     assert_eq!(
@@ -309,7 +486,7 @@ fn a_linked_or_shared_session_folder_is_never_used_or_cleaned() {
     let shared = dir.path().join("shared");
     std::fs::create_dir(&shared).unwrap();
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(private_copy(&shared, &disc).is_err());
+    assert!(session_dir(&shared).is_err());
     assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
 }
 

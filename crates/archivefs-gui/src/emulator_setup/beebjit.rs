@@ -184,7 +184,7 @@ impl Snapshot {
                 details.push(format!("Disc title: {}", disc.title));
             }
             details.push("Machine: BBC Model B with 16K sideways RAM.".into());
-            details.push("The disc is write-protected in the game, so saving a game to disc is not possible yet.".into());
+            details.push("Saving to disc works: it goes onto a private copy of this disc that EmuWiz keeps between plays.".into());
         }
         details
     }
@@ -208,20 +208,25 @@ impl Snapshot {
 /// Whether a try as `system` could start `path` here: an installed beebjit and
 /// a disc it reads. Asked while drawing, so the installation is kept briefly.
 pub(crate) fn has_route(path: &std::path::Path, system: &str) -> bool {
-    static INSTALLED: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    if system != beebjit::PLATFORM_ID || !beebjit::is_candidate_path(path) {
-        return false;
-    }
-    let Ok(mut known) = INSTALLED.lock() else {
-        return false;
-    };
-    if let Some((at, answer)) = *known
+    system == beebjit::PLATFORM_ID
+        && beebjit::is_candidate_path(path)
+        && what_is_missing().is_none()
+}
+
+/// What has to be installed before any BBC Micro disc can start, with where
+/// it comes from and where it goes. `None` when beebjit is ready.
+pub(crate) fn what_is_missing() -> Option<String> {
+    static MISSING: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut known = MISSING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, answer)) = known.as_ref()
         && at.elapsed() < Duration::from_secs(5)
     {
-        return answer;
+        return answer.clone();
     }
-    let answer = beebjit::discover().is_ok();
-    *known = Some((Instant::now(), answer));
+    let answer = beebjit::discover().err().map(|error| error.explanation());
+    *known = Some((Instant::now(), answer.clone()));
     answer
 }
 
