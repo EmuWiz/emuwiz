@@ -4,7 +4,7 @@ use super::*;
 /// it, a process another test starts at that moment would hold a copy of the
 /// writable descriptor until it execs, and running the script meanwhile fails
 /// with "Text file busy" (ETXTBSY, issue #479).
-fn write_script(path: &Path, body: &str) {
+pub(super) fn write_script(path: &Path, body: &str) {
     let mut writer = std::process::Command::new("/bin/sh")
         .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
         .arg(path)
@@ -17,7 +17,13 @@ fn write_script(path: &Path, body: &str) {
 
 /// A stand-in for MAME (never the real program): answers `-listxml` with the
 /// given machine body and `-verifyroms` with the given text.
-fn fake(dir: &Path, name: &str, machine_inner: &str, mach_attrs: &str, verify: &str) -> PathBuf {
+pub(super) fn fake(
+    dir: &Path,
+    name: &str,
+    machine_inner: &str,
+    mach_attrs: &str,
+    verify: &str,
+) -> PathBuf {
     let path = dir.join(name);
     write_script(
         &path,
@@ -35,7 +41,7 @@ fn set_dir(root: &Path) -> PathBuf {
 }
 
 /// Waits (bounded) for the background probe to finish.
-fn settle(executable: &Path, dir: &Path, extras: &[PathBuf]) -> Arc<ArcadeSetProbe> {
+pub(super) fn settle(executable: &Path, dir: &Path, extras: &[PathBuf]) -> Arc<ArcadeSetProbe> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(Lookup::Done(probe)) = lookup_with(executable, dir, extras, &[]) {
@@ -370,6 +376,7 @@ fn invalid_extra_rompath_lines_become_visible_diagnostics() {
             &archivefs_core::arcade_mame_routing::parse_verify_output("", "gam"),
             false,
         ),
+        condition: ArcadeSetCondition::NeedsOtherMame,
         extra_rompaths: Vec::new(),
         extra_diagnostics: diagnostics,
         bios_evidence: None,
@@ -553,7 +560,7 @@ fn a_new_mame_or_a_removed_bios_set_discards_a_successful_answer() {
 }
 
 /// What a restart does to the in-memory answers.
-fn forget_session(set_path: &Path) {
+pub(super) fn forget_session(set_path: &Path) {
     let mut state = manager().state.lock().unwrap();
     state.done.retain(|id, _| id.1 != set_path);
     state.failed.retain(|id, _| id.1 != set_path);

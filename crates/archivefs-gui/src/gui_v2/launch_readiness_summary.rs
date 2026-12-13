@@ -620,7 +620,19 @@ fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameR
     {
         return None;
     }
-    let (status, headline, explanation, identity, action) = if has(K::MameSetIncomplete) {
+    let (status, headline, explanation, identity, action) = if plan.candidates.iter().any(|c| {
+        c.blockers
+            .iter()
+            .any(|b| diagnosis::arcade_needs_other_mame(b.kind, &b.detail))
+    }) {
+        (
+            ReadinessPresentationState::Blocked,
+            "Your MAME cannot play this game",
+            "The installed MAME does not know this game, or marks it as not working yet. A newer MAME may play it. Your files are unchanged.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::SetUpEmulator,
+        )
+    } else if has(K::MameSetIncomplete) {
         (
             ReadinessPresentationState::Blocked,
             "This arcade set is incomplete",

@@ -364,7 +364,8 @@ pub fn parse_verify_output(output: &str, set: &str) -> VerifyReport {
         {
             let kind = if let Some(after) = status.strip_prefix("NOT FOUND") {
                 let after = after.trim();
-                if after.contains("NO GOOD DUMP KNOWN") {
+                // Neither stops MAME: it says so itself.
+                if after.contains("NO GOOD DUMP KNOWN") || after.contains("BUT OPTIONAL") {
                     VerifyProblemKind::NotFoundNoGoodDump
                 } else {
                     let dependency = after
@@ -1452,10 +1453,18 @@ pub fn read_extra_rompath_file(file: &Path) -> Vec<PathBuf> {
 }
 
 /// The MAME `-rompath` value: the set's own folder first, then each already
-/// validated extra path, `;`-separated.
+/// validated extra path, `;`-separated. A folder EmuWiz prepared for a set
+/// comes before both: MAME takes the first file of a name it meets, and the
+/// collection may hold another file under that name.
 pub fn rompath_argument(set_parent: &Path, extra: &[PathBuf]) -> OsString {
-    let mut value = set_parent.as_os_str().to_os_string();
-    for path in extra {
+    let prepared = |path: &&PathBuf| crate::arcade_set_correction::prepared::is_prepared(path);
+    let mut value = OsString::new();
+    for path in extra.iter().filter(prepared) {
+        value.push(path.as_os_str());
+        value.push(";");
+    }
+    value.push(set_parent.as_os_str());
+    for path in extra.iter().filter(|path| !prepared(path)) {
         value.push(";");
         value.push(path.as_os_str());
     }
@@ -1682,6 +1691,16 @@ pub fn machine_rom_of(
     let args = ["-noreadconfig", "-nowriteconfig", "-listxml", name].map(OsString::from);
     let output = run_bounded(executable, &args, timeout, cancel).ok()?;
     parse_machine_facts(&output.text, name).ok()??.rom_of
+}
+
+/// One metadata query's output, for [`crate::arcade_set_correction`].
+pub(crate) fn mame_query(
+    executable: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    Some(run_bounded(executable, args, timeout, cancel).ok()?.text)
 }
 
 /// [`probe_arcade_set`] plus what each MAME run did. The probe it returns is

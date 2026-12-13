@@ -30,6 +30,7 @@ use archivefs_core::arcade_mame_routing::{
     ArcadeBlockReason, ArcadeMameVerdict, ArcadeReadiness, is_probe_safe_set_name, machine_rom_of,
     probe_arcade_set, read_extra_rompath_file, validate_extra_rompath,
 };
+use archivefs_core::arcade_set_correction::ArcadeSetCondition;
 use archivefs_core::dat::dependency::{DependencyState, SetDependencyReport};
 use archivefs_core::dat::set::{SetIdentity, SetResolution, SetState};
 use archivefs_core::launch::{
@@ -52,6 +53,9 @@ pub(crate) struct ArcadeSetProbe {
     pub(crate) set: String,
     pub(crate) resolution: SetResolution,
     pub(crate) verdict: ArcadeMameVerdict,
+    /// Playable, or which kind of problem it is.
+    pub(crate) condition: ArcadeSetCondition,
+    /// The configured folders, and the one EmuWiz prepared for this set.
     pub(crate) extra_rompaths: Vec<PathBuf>,
     /// Lines of the extra-rompath list that were ignored, with the reason.
     pub(crate) extra_diagnostics: Vec<String>,
@@ -69,6 +73,7 @@ pub(crate) enum Lookup {
 
 type Id = (PathBuf, PathBuf, Vec<PathBuf>);
 
+mod correction;
 mod saved;
 
 /// Size, modification and status-change time: a replacement that keeps the
@@ -306,11 +311,20 @@ fn dependency_stamps(
     dep_names: &[String],
 ) -> Vec<(PathBuf, Stamp)> {
     let mut stamps = Vec::new();
+    // The links of a prepared folder are named by their whole path: each is
+    // stamped as the file it leads to.
+    let (links, dep_names): (Vec<&String>, Vec<&String>) =
+        dep_names.iter().partition(|name| name.starts_with('/'));
+    stamps.extend(
+        links
+            .into_iter()
+            .map(|link| (PathBuf::from(link), stamp(Path::new(link)))),
+    );
     for root in parent
         .into_iter()
         .chain(extras.iter().map(PathBuf::as_path))
     {
-        for name in dep_names {
+        for name in &dep_names {
             for suffix in ["", ".zip", ".7z"] {
                 let path = root.join(format!("{name}{suffix}"));
                 if suffix.is_empty()
@@ -450,6 +464,7 @@ fn lookup_inner(
             executable: executable.to_path_buf(),
             diagnostics: diagnostics.to_vec(),
             saved: saved::file(),
+            places: correction::places(),
         };
         match blocking {
             None => {
@@ -489,6 +504,7 @@ struct Job {
     executable: PathBuf,
     diagnostics: Vec<String>,
     saved: Option<PathBuf>,
+    places: correction::Places,
 }
 
 fn answer(job: &Job, verdict: ArcadeMameVerdict) -> ArcadeSetProbe {
@@ -521,6 +537,7 @@ fn answer(job: &Job, verdict: ArcadeMameVerdict) -> ArcadeSetProbe {
         },
         set: job.set.clone(),
         verdict,
+        condition: ArcadeSetCondition::Ready,
         extra_rompaths: extras.clone(),
         extra_diagnostics: job.diagnostics.clone(),
         bios_evidence: None,
@@ -546,7 +563,10 @@ fn remembered(job: &Job) -> Option<(Fingerprint, Vec<String>, Arc<ArcadeSetProbe
         warnings: saved.warnings,
         notes: saved.notes,
     };
-    Some((now, saved.dep_names, Arc::new(answer(job, verdict))))
+    let mut probe = answer(job, verdict);
+    probe.condition = saved.condition;
+    probe.extra_rompaths.extend(saved.prepared);
+    Some((now, saved.dep_names, Arc::new(probe)))
 }
 
 fn acquire_slot(cancel: &AtomicBool) -> bool {
@@ -611,6 +631,9 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         PROBE_TIMEOUT,
         cancel,
     );
+    let listings = correction::listings();
+    let corrected = correction::correct(job, probe, cancel);
+    let probe = corrected.probe;
     let failed = probe.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed);
     let blocked = probe.verdict.readiness == ArcadeReadiness::Blocked;
     let dep_names = {
@@ -642,6 +665,12 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         }
         // The set's own other forms: a folder beside a ZIP, or the reverse.
         names.push(job.set.clone());
+        names.extend(
+            corrected
+                .relied_on
+                .iter()
+                .filter_map(|link| link.to_str().map(str::to_owned)),
+        );
         names.sort();
         names.dedup();
         names
@@ -658,6 +687,10 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
     fp.deps = fingerprint(&job.executable, set_dir, extras, &dep_names).deps;
     let mut built = answer(job, probe.verdict);
     built.bios_evidence = probe.bios_evidence;
+    built.condition = corrected.condition;
+    built
+        .extra_rompaths
+        .extend(corrected.rompaths.iter().cloned());
     let result = Arc::new(built);
     if let Some(file) = &job.saved {
         let (executable, set_dir, extras) = &job.id;
@@ -668,6 +701,8 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
             build: saved::build(),
             fingerprint: fp.clone(),
             dep_names: dep_names.clone(),
+            condition: corrected.condition,
+            prepared: corrected.rompaths.clone(),
             warnings: result.verdict.warnings.clone(),
             notes: result.verdict.notes.clone(),
         });
@@ -685,6 +720,9 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
                     probe: result.clone(),
                 },
             );
+        } else if correction::outdated(listings, result.condition) {
+            // The collection's listing ended meanwhile: ask again with it.
+            state.done.remove(&job.id);
         } else {
             state.failed.remove(&job.id);
             if state.done.len() > 512 {
@@ -732,9 +770,12 @@ pub(crate) fn cancel_foreground_except(keep: Option<&Path>) {
 pub(crate) fn blocker_for(probe: &ArcadeSetProbe) -> LaunchBlocker {
     let verdict = &probe.verdict;
     let kind = match verdict.block_reason {
-        Some(ArcadeBlockReason::RomsIncomplete | ArcadeBlockReason::RomsWrongVersion) => {
-            LaunchBlockerKind::MameSetIncomplete
-        }
+        Some(
+            ArcadeBlockReason::RomsIncomplete
+            | ArcadeBlockReason::RomsWrongVersion
+            | ArcadeBlockReason::UnknownSet
+            | ArcadeBlockReason::NotWorking,
+        ) => LaunchBlockerKind::MameSetIncomplete,
         Some(ArcadeBlockReason::BiosOrDeviceMissing) => LaunchBlockerKind::MameDependencyBlocked,
         _ => LaunchBlockerKind::MameSetVerdictUnavailable,
     };

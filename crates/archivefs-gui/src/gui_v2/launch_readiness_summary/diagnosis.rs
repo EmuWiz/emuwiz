@@ -233,6 +233,19 @@ const ARCADE_NEEDS_OTHER_FILES: Wording = Wording {
     fix: Some(ReadinessAction::AddArcadeFolder),
 };
 
+const ARCADE_NEEDS_OTHER_MAME: Wording = Wording {
+    cause: Cause::ArcadeSetIncomplete,
+    title: "Your MAME cannot play this game",
+    why: "The installed MAME does not know this game, or marks it as not working yet. A newer MAME may play it. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+/// Whether MAME itself, not the files, is why a set cannot be played.
+pub(super) fn arcade_needs_other_mame(kind: LaunchBlockerKind, detail: &str) -> bool {
+    kind == LaunchBlockerKind::MameSetIncomplete
+        && (detail.starts_with("Your MAME has no game") || detail.contains("as not working ("))
+}
+
 const XEMU_NEEDS_DISC_IMAGE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "xemu can only start an Xbox disc image (.iso)",
@@ -442,6 +455,10 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             .map(|(wording, _)| wording)
             .or_else(|| {
                 arcade_needs_review(blocker.kind, &blocker.detail).then_some(ARCADE_NEEDS_REVIEW)
+            })
+            .or_else(|| {
+                arcade_needs_other_mame(blocker.kind, &blocker.detail)
+                    .then_some(ARCADE_NEEDS_OTHER_MAME)
             })
             .or_else(|| specific(blocker.kind, adapter));
         push(
