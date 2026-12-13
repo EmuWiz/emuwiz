@@ -491,25 +491,33 @@ impl KnownView {
         } else {
             ("Exhibit", (screen.x * 0.6).min(760.0))
         };
-        egui::Window::new(title)
+        let mut window = egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .default_width(width)
             .max_height(screen.y * 0.8)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                let mut env = RowEnv {
-                    thumbs: &mut self.thumbs,
-                    folder: self.list_folder.as_deref(),
-                    explore: &mut self.explore,
-                    copies,
-                    want: &mut want,
-                };
-                match &entry.restoration {
-                    Some(it) => super::restoration::page(ui, entry, it, None, &mut env),
-                    None => row(ui, entry, None, None, &mut env),
-                }
-            });
+            .vscroll(true);
+        if entry.restoration.is_some() {
+            // A whole page of facts: opened tall and in the middle.
+            let middle = ctx.screen_rect().center();
+            window = window
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(middle)
+                .default_height(screen.y * 0.8);
+        }
+        window.show(ctx, |ui| {
+            let mut env = RowEnv {
+                thumbs: &mut self.thumbs,
+                folder: self.list_folder.as_deref(),
+                explore: &mut self.explore,
+                copies,
+                want: &mut want,
+            };
+            match &entry.restoration {
+                Some(it) => super::restoration::page(ui, entry, it, None, &mut env),
+                None => row(ui, entry, None, None, &mut env),
+            }
+        });
         self.start_wanted(ctx, want);
         if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.gallery.open = None;

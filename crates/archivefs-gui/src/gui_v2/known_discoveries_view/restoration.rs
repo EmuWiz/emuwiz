@@ -35,6 +35,18 @@ pub(super) fn origin_chip(ui: &mut egui::Ui, restoration: &KnownRestoration) {
         });
 }
 
+/// A section's name. Size, colour and space set it apart from the facts: the
+/// app has no bold typeface to do it with.
+fn heading(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(title)
+            .size(kit::H3)
+            .strong()
+            .color(blue::CYAN),
+    );
+}
+
 fn part(ui: &mut egui::Ui, title: &str, lines: &[String], missing: Option<&str>) {
     let mut lines = lines
         .iter()
@@ -44,12 +56,7 @@ fn part(ui: &mut egui::Ui, title: &str, lines: &[String], missing: Option<&str>)
     if lines.peek().is_none() && missing.is_none() {
         return;
     }
-    ui.label(
-        egui::RichText::new(title)
-            .size(kit::SMALL)
-            .strong()
-            .color(blue::SECONDARY_TEXT),
-    );
+    heading(ui, title);
     if lines.peek().is_none() {
         ui.label(egui::RichText::new(missing.unwrap_or_default()).size(kit::BODY));
     }
@@ -154,8 +161,10 @@ pub(super) fn page(
 ) {
     if ui.available_width() >= 640.0 {
         ui.columns(2, |sides| {
-            story_side(&mut sides[0], entry, it, fit, env);
-            facts_side(&mut sides[1], entry, it, fit, env);
+            // Columns stretch words to fill the line; keep the text ragged.
+            let plain = egui::Layout::top_down(egui::Align::Min);
+            sides[0].with_layout(plain, |ui| story_side(ui, entry, it, fit, env));
+            sides[1].with_layout(plain, |ui| facts_side(ui, entry, it, fit, env));
         });
     } else {
         story_side(ui, entry, it, fit, env);
@@ -259,12 +268,7 @@ fn story_side(
         .into_iter()
         .find(|text| !text.trim().is_empty());
     if let Some(words) = words {
-        ui.label(
-            egui::RichText::new("What it is")
-                .size(kit::SMALL)
-                .strong()
-                .color(blue::SECONDARY_TEXT),
-        );
+        heading(ui, "What it is");
         long_text(ui, &entry.id, "what", "What it is", words, kit::BODY, false);
     }
     told(ui, it);
