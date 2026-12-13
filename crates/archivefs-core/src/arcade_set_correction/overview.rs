@@ -323,12 +323,13 @@ fn one(
     );
     for (owner, needs) in owners {
         let device = owner != set;
-        let places: Vec<&&Held> = chain
+        let places: Vec<&Held> = chain
             .iter()
             .copied()
             .chain(device.then_some(owner))
             .filter_map(|name| sets.get(name))
             .flatten()
+            .copied()
             .collect();
         for rom in &needs.roms {
             let right = |file: &&&Held| {
