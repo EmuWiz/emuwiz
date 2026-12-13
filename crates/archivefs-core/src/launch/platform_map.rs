@@ -361,6 +361,18 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         confidence: MappingConfidence::Exact,
     },
     LaunchCompatibility {
+        platform_id: "J2ME",
+        standalone_adapters: &["freej2me"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
+        platform_id: "Palm OS",
+        standalone_adapters: &["pumpkinos"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
         platform_id: "ZX Spectrum",
         standalone_adapters: &["fuse"],
         retroarch_core_hints: &["fuse"],

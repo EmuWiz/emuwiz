@@ -94,6 +94,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         active_game: None,
         review: Default::default(),
         game_dat_check: Default::default(),
+        disc_play: Default::default(),
         session_checks: (None, None),
         saved_recheck: Default::default(),
         scan_pause: Default::default(),
@@ -12354,7 +12355,8 @@ mod duckstation_profile_resolution {
             view: Box::new(nothing_found()),
         };
         // Tall viewport: the panel sits below the candidate grid.
-        let strings = text(&frame(&context, &mut app, [1280.0, 6000.0]));
+        // FreeJ2ME-Plus and PumpkinOS added a row of cards, past the old 6000.
+        let strings = text(&frame(&context, &mut app, [1280.0, 8000.0]));
         // Existing Setup page is unchanged...
         assert!(strings.iter().any(|text| text == "Emulators"));
         assert!(

@@ -11322,6 +11322,15 @@ pub(crate) fn scan_and_persist_folders_controlled(
             {
                 eprintln!("emuwiz: confirmed system folders not applied: {error}");
             }
+            // What the scan learned about broken links, for Doctor. Best
+            // effort: without it Doctor only waits for the next look.
+            let store = crate::repair::link_check::store_path(database.path());
+            let scanned = std::mem::take(&mut control.broken_links);
+            if let Err(error) =
+                crate::repair::link_check::save_scan(&store, &scanned, control.cancel)
+            {
+                eprintln!("emuwiz: what the scan found about links was not kept: {error}");
+            }
             Ok(summary)
         }
         Err(error) => {
@@ -11572,6 +11581,15 @@ fn scan_and_persist_folders_transaction(
         } else {
             ScanCoverageState::Partial
         };
+        if discovery.is_complete() {
+            let broken = |link: &&crate::scan_links::LinkDiagnostic| {
+                matches!(link.outcome, crate::scan_links::LinkOutcome::Broken { .. })
+            };
+            control.broken_links.push((
+                folder.path.clone(),
+                discovery.links.iter().filter(broken).cloned().collect(),
+            ));
+        }
         if !arcade_complete {
             counts.errors_count += 1;
             folder_errors.push((

@@ -114,10 +114,13 @@ pub(crate) fn format_scan_completion(summary: &ScanPersistSummary) -> String {
         summary.counts.archives_unchanged,
         skipped_lines(&summary.counts),
         summary.counts.errors_count,
-    ) + &scummvm_scan_lines(&summary.scummvm)
-        .into_iter()
+    ) + &archivefs_core::library_actions::palm_data_line(summary)
         .map(|line| format!("\n{line}"))
-        .collect::<String>()
+        .unwrap_or_default()
+        + &scummvm_scan_lines(&summary.scummvm)
+            .into_iter()
+            .map(|line| format!("\n{line}"))
+            .collect::<String>()
 }
 
 /// Skipped-file lines of the scan report, one per reason, from the totals the

@@ -31,6 +31,7 @@ mod database_recovery;
 mod database_status_page;
 mod detail_identity;
 mod doctor_launch_check;
+mod doctor_links;
 mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
@@ -94,6 +95,7 @@ mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
 mod museum_explore;
+mod museum_library;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
@@ -158,6 +160,7 @@ mod rosetta_hub;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
+mod disc_play_settings;
 #[cfg(test)]
 mod installed_game_guard_tests;
 mod keep_progress_view;
@@ -598,6 +601,8 @@ pub(super) struct App {
     recently_played: recently_played::State,
     /// Settings: the play-history switch and "Clear play history".
     play_history: play_history_settings::State,
+    /// Settings: how zipped discs are played, and their kept copies.
+    disc_play: disc_play_settings::State,
     canonical_organisation_generation: u64,
     canonical_organisation_history:
         Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -778,6 +783,7 @@ impl App {
             link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
+            disc_play: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
             mods: ModsPageState::default(),

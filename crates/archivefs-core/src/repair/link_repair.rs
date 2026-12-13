@@ -3,17 +3,23 @@
 //! deletes a link's target: only link objects are renamed or created.
 //!
 //! - **Remove link**: the link object is renamed, in its own folder, to a
-//!   hidden held name (`.emuwiz-held-link.<id>.<name>`), never deleted. The
-//!   scanner ignores held names. Undo renames it back.
+//!   hidden held name (`.emuwiz-held-link.<id>.<name>.emuwiz-kept`), never
+//!   deleted. The scanner ignores held names. Undo renames it back.
 //! - **Retarget**: two transactions under one receipt. First the old link is
 //!   held as above; then a new link pointing at the new target is made under
-//!   a hidden name (`.emuwiz-held-link.<id>+<name>`) and renamed to the
-//!   original path. If the second step does not complete, both are rolled
+//!   a hidden name (`.emuwiz-held-link.<id>+<name>.emuwiz-kept`) and renamed
+//!   to the original path. If the second step does not complete, both are rolled
 //!   back before the error is reported, so the original link is back where it
 //!   was. Undo moves the new link out and removes it, then undoes the hold.
 //! - A large plan is applied in parts under one receipt. The receipt names a
 //!   part before it starts, so a run that is killed part-way is undone
 //!   completely from its receipt.
+//!
+//! The names end in `.emuwiz-kept` because some front ends list hidden files
+//! (ES-DE does so by default) and pick games by the end of the name alone: a
+//! kept link that still ended in `.st` was listed there as a second, dead
+//! game. Earlier versions kept links without that ending. Those names are
+//! still recognised everywhere, and their receipts still undo.
 //!
 //! The held name is in the link's own folder, so the hold is a rename on the
 //! link's own filesystem, never a copy.
@@ -39,6 +45,14 @@ use crate::safe_read::TrustedRoots;
 
 /// The prefix of every held link's file name. The scanner skips these.
 pub const HELD_LINK_PREFIX: &str = ".emuwiz-held-link.";
+
+/// The ending of every held link's file name: no front end takes it for a
+/// game. Names from earlier versions do not have it; they are recognised by
+/// the prefix alone.
+pub const HELD_LINK_SUFFIX: &str = ".emuwiz-kept";
+
+/// The longest file name Linux filesystems accept, in bytes.
+const MAX_NAME_BYTES: usize = 255;
 
 /// Whether a file name is a link held by a remove or retarget.
 ///
@@ -196,7 +210,14 @@ fn validate(root: &Path, change: &LinkChange, id: &str) -> Result<PlannedLinkCha
     if is_held_link_name(name) {
         return Err("this is a held link from an earlier change".into());
     }
-    let held_as = link.with_file_name(format!("{HELD_LINK_PREFIX}{id}.{name}"));
+    let held_name = format!("{HELD_LINK_PREFIX}{id}.{name}{HELD_LINK_SUFFIX}");
+    if held_name.len() > MAX_NAME_BYTES {
+        return Err(
+            "its name is too long: there is no room to keep the original link beside it for Undo"
+                .into(),
+        );
+    }
+    let held_as = link.with_file_name(held_name);
     if std::fs::symlink_metadata(&held_as).is_ok() {
         return Err(format!("{} already exists", held_as.display()));
     }
@@ -772,16 +793,26 @@ fn apply_part(
 
 /// The hidden name a new link has before it is moved into place: the held
 /// name with `+` after this plan's id where the held name has `.`, so the
-/// two never collide and the scanner skips both.
+/// two never collide and the scanner skips both. A held name from an earlier
+/// version (no [`HELD_LINK_SUFFIX`]) gives the staged name that version used,
+/// so an interrupted repair of that version is still cleaned up.
 fn staged_new_link(link: &Path, held_as: &Path) -> Option<PathBuf> {
     let name = link.file_name()?.to_str()?;
-    let id = held_as
+    let held = held_as
         .file_name()?
         .to_str()?
-        .strip_prefix(HELD_LINK_PREFIX)?
-        .strip_suffix(name)?
-        .strip_suffix('.')?;
-    (!id.is_empty()).then(|| link.with_file_name(format!("{HELD_LINK_PREFIX}{id}+{name}")))
+        .strip_prefix(HELD_LINK_PREFIX)?;
+    // The id never holds a dot, which keeps the two forms apart even for a
+    // link whose own name ends in the suffix.
+    let id_before = |ending: &str| {
+        held.strip_suffix(ending)
+            .filter(|id| !id.is_empty() && !id.contains('.'))
+    };
+    let (id, suffix) = match id_before(&format!(".{name}{HELD_LINK_SUFFIX}")) {
+        Some(id) => (id, HELD_LINK_SUFFIX),
+        None => (id_before(&format!(".{name}"))?, ""),
+    };
+    Some(link.with_file_name(format!("{HELD_LINK_PREFIX}{id}+{name}{suffix}")))
 }
 
 /// Removes the new links of a part that are not in place (never moved, or
@@ -2051,5 +2082,137 @@ mod tests {
         );
         assert!(plan.changes.is_empty(), "{:?}", plan.changes);
         assert_eq!(plan.refused.len(), 3);
+    }
+
+    /// A plan whose links are kept under the names earlier versions used.
+    fn as_planned_by_an_earlier_version(mut plan: LinkRepairPlan) -> LinkRepairPlan {
+        for change in &mut plan.changes {
+            let held = change.held_as.to_str().unwrap();
+            change.held_as = held.strip_suffix(HELD_LINK_SUFFIX).unwrap().into();
+        }
+        plan
+    }
+
+    #[test]
+    fn a_repair_by_an_earlier_version_still_undoes_and_finalises_by_its_old_names() {
+        let fx = fixture();
+        let before = listing(&fx.games);
+        let root = fx.root.join("usbdrive/games");
+        let repair = || {
+            let plan = as_planned_by_an_earlier_version(plan_link_changes(&root, &retargets(&fx)));
+            repair_links(&plan, &fx.journals, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+            let kept = retained_links(&fx.games);
+            assert_eq!(kept.len(), 2, "the old names are recognised as kept links");
+            assert!(
+                kept.iter()
+                    .all(|link| link.extension().is_some_and(|end| end == "st")),
+                "these are the names earlier versions wrote: {kept:?}"
+            );
+            latest_link_repair(&fx.journals).unwrap().0
+        };
+        undo_link_repair(&repair(), &mut |_, _| {}).unwrap();
+        assert_eq!(listing(&fx.games), before, "every link exactly as it was");
+
+        let outcome = finalise_link_repair(&repair()).unwrap();
+        assert_eq!((outcome.removed, outcome.kept.len()), (2, 0));
+        assert!(retained_links(&fx.games).is_empty());
+        for name in ["Alpha.st", "Beta.st"] {
+            assert!(fx.games.join(name).exists(), "{name} stays repaired");
+        }
+    }
+
+    #[test]
+    fn an_earlier_versions_interrupted_repair_is_cleaned_up_by_its_old_names() {
+        let fx = fixture();
+        let before = listing(&fx.games);
+        let plan = as_planned_by_an_earlier_version(plan_link_changes(
+            &fx.root.join("usbdrive/games"),
+            &retargets(&fx),
+        ));
+        let receipt = apply_link_changes(&plan, &fx.journals, &AtomicBool::new(false)).unwrap();
+        // A new link that version had made and not yet moved into place.
+        let change = &plan.changes[0];
+        let staged = staged_new_link(&change.link, &change.held_as).unwrap();
+        assert_eq!(
+            staged.file_name().unwrap().to_str().unwrap(),
+            change
+                .held_as
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(".Alpha.st", "+Alpha.st"),
+            "the staged name that version used"
+        );
+        undo_link_changes(&receipt, &fx.journals).unwrap();
+        symlink(fx.moved.join("Alpha.st"), &staged).unwrap();
+        remove_staged_new_links(&load(&fx.journals, &receipt.hold_transaction).unwrap());
+        assert_eq!(listing(&fx.games), before);
+    }
+
+    #[test]
+    fn a_kept_link_never_ends_like_a_game_and_both_name_forms_are_told_apart() {
+        let fx = fixture();
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &retargets(&fx));
+        apply_link_changes(&plan, &fx.journals, &AtomicBool::new(false)).unwrap();
+        let kept = retained_links(&fx.games);
+        assert_eq!(kept.len(), 2);
+        for link in &kept {
+            let name = link.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(HELD_LINK_PREFIX));
+            assert_eq!(link.extension().unwrap(), "emuwiz-kept", "{name}");
+        }
+        for (link, held, staged) in [
+            ("A.st", "1f.A.st.emuwiz-kept", "1f+A.st.emuwiz-kept"),
+            ("A.st", "1f.A.st", "1f+A.st"),
+            // A link that itself ends in the suffix, kept by either version.
+            (
+                "A.emuwiz-kept",
+                "1f.A.emuwiz-kept.emuwiz-kept",
+                "1f+A.emuwiz-kept.emuwiz-kept",
+            ),
+            ("A.emuwiz-kept", "1f.A.emuwiz-kept", "1f+A.emuwiz-kept"),
+        ] {
+            let name = |rest: &str| PathBuf::from(format!("/g/{HELD_LINK_PREFIX}{rest}"));
+            assert_eq!(
+                staged_new_link(&Path::new("/g").join(link), &name(held)),
+                Some(name(staged)),
+                "{held}"
+            );
+        }
+        for wrong in ["B.st.emuwiz-kept", ".A.st.emuwiz-kept", "1f.B.st"] {
+            let held = PathBuf::from(format!("/g/{HELD_LINK_PREFIX}{wrong}"));
+            assert_eq!(staged_new_link(Path::new("/g/A.st"), &held), None);
+        }
+    }
+
+    #[test]
+    fn a_link_whose_name_leaves_no_room_for_the_kept_name_is_refused_with_why() {
+        let fx = fixture();
+        let old = fx.root.join("downloads/jdownloader2/output/Atari ST");
+        // 203 bytes is the longest name in the owner's broken links.
+        let changes: Vec<LinkChange> = [203, 240]
+            .iter()
+            .map(|length| {
+                let name = format!("{}.st", "n".repeat(length - 3));
+                std::fs::write(fx.moved.join(&name), "disk").unwrap();
+                symlink(old.join(&name), fx.games.join(&name)).unwrap();
+                LinkChange {
+                    link: fx.games.join(&name),
+                    new_target: Some(fx.moved.join(&name)),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let before = listing(&fx.games);
+        let plan = plan_link_changes(&fx.root.join("usbdrive/games"), &changes);
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.refused.len(), 1);
+        assert_eq!(plan.refused[0].0, changes[1].link);
+        assert!(plan.refused[0].1.contains("too long"));
+        let receipt = apply_link_changes(&plan, &fx.journals, &AtomicBool::new(false)).unwrap();
+        assert!(changes[0].link.exists());
+        undo_link_changes(&receipt, &fx.journals).unwrap();
+        assert_eq!(listing(&fx.games), before);
     }
 }

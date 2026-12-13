@@ -252,7 +252,7 @@ pub fn isolated_arguments(
     tos_path: &Path,
     disk: &Path,
 ) -> Result<Vec<OsString>, String> {
-    session_arguments(machine, tos_path, disk, &[], true)
+    session_arguments(machine, tos_path, disk, &[], true, None)
 }
 
 fn session_arguments(
@@ -261,6 +261,7 @@ fn session_arguments(
     disk: &Path,
     hardware: &[OsString],
     protect_floppy: bool,
+    auto_start: Option<&str>,
 ) -> Result<Vec<OsString>, String> {
     let machine = machine_argument(machine).ok_or("Hatari machine model is unknown")?;
     let mut args: Vec<OsString> = vec!["--machine".into(), machine.into()];
@@ -277,9 +278,11 @@ fn session_arguments(
         if protect_floppy { "on" } else { "off" }.into(),
         "--confirm-quit".into(),
         "false".into(),
-        "--disk-a".into(),
-        disk.as_os_str().to_os_string(),
     ]);
+    if let Some(program) = auto_start {
+        args.extend(["--auto".into(), program.into()]);
+    }
+    args.extend(["--disk-a".into(), disk.as_os_str().to_os_string()]);
     Ok(args)
 }
 
@@ -489,12 +492,17 @@ fn build_session(
         }
     }
 
+    // A disk that stops at the desktop with exactly one program on it is
+    // started the rest of the way.
+    let auto_start =
+        crate::launch::hatari_autostart::auto_argument(source, bytes, &command.selection.tos_path);
     let arguments = session_arguments(
         command.selection.machine_model,
         &command.selection.tos_path,
         &disk_copy,
         &options.hardware,
         protect_floppy,
+        auto_start.as_deref(),
     )?;
     Ok(HatariSession {
         root,

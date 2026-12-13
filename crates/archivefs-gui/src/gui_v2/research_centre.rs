@@ -609,6 +609,7 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.museum_library(ui);
                 self.cheats_centre.known.show_in_museum(ui);
             });
     }
