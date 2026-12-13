@@ -331,17 +331,27 @@ pub(super) fn run(
             "This discovery has no launch recipe yet. Read its steps and try it yourself.".into(),
         );
     };
-    if rom
+    let extension = rom
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| ARCHIVE_SUFFIXES.contains(&e.to_ascii_lowercase().as_str()))
-    {
-        return fail(
-            "Explore needs the plain game file, and this copy is inside an archive. Extract the \
-             game next to it (or use the unpacked copy), then try again."
-                .into(),
-        );
-    }
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    // A game in a ZIP is taken out into a private temporary folder, only until
+    // the session has its own copy.
+    let mut staged = None;
+    let rom: &Path = if extension == "zip" {
+        match archivefs_core::research_launch::stage_zipped_game(&entry.system, rom) {
+            Ok(copy) => staged.insert(copy).path(),
+            Err(message) => return fail(message),
+        }
+    } else if ARCHIVE_SUFFIXES.contains(&extension.as_str()) {
+        return fail(format!(
+            "Explore needs the plain game file, and this copy is inside a .{extension} archive. \
+             Extract the game next to it (or use the unpacked copy), then try again."
+        ));
+    } else {
+        rom
+    };
     let home = std::env::var_os("HOME").map(PathBuf::from);
     // For PlayStation 2 the "core" is the player's BIOS, and the exact
     // emulator build is checked instead of a core file.
@@ -358,12 +368,7 @@ pub(super) fn run(
         Err(message) => return fail(message),
     };
     let parent = match archivefs_core::cheat_finder::finder::scratch_parent(None, || {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| home.as_ref().map(|h| h.join(".cache")))
-            .ok_or("no cache folder")?;
-        Ok(base.join("emuwiz").join("research"))
+        research_cache(home.as_deref()).ok_or_else(|| "no cache folder".to_string())
     }) {
         Ok(parent) => parent,
         Err(why) => {
@@ -405,6 +410,9 @@ pub(super) fn run(
         Ok(prepared) => prepared,
         Err(refusal) => return fail(describe(&refusal)),
     };
+    // The session now holds its own copy. Removing this one before the emulator
+    // starts means a killed EmuWiz cannot leave it behind.
+    drop(staged);
     use std::os::unix::process::CommandExt;
     let log = std::fs::File::create(prepared.scratch.join("retroarch.log")).ok();
     let mut command = std::process::Command::new(&prepared.program);
@@ -464,6 +472,23 @@ fn remove_session(parent: &Path, scratch: &Path) {
     let real = std::fs::symlink_metadata(scratch).is_ok_and(|m| m.is_dir());
     if named && direct && real {
         let _ = std::fs::remove_dir_all(scratch);
+    }
+}
+
+/// Where disposable session folders are kept.
+fn research_cache(home: Option<&Path>) -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| h.join(".cache")))
+        .map(|base| base.join("emuwiz").join("research"))
+}
+
+/// Run when EmuWiz opens: clears sessions a killed EmuWiz could not remove.
+pub(super) fn retire_left_over_sessions() {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(parent) = research_cache(home.as_deref()) {
+        std::thread::spawn(move || retire_stale_sessions(&parent));
     }
 }
 
@@ -569,11 +594,11 @@ mod tests {
         )
         .unwrap();
         let (sender, receiver) = channel();
-        run(&entry, Path::new("/games/pm.zip"), None, |u| {
+        run(&entry, Path::new("/games/pm.7z"), None, |u| {
             let _ = sender.send(u);
         });
         match receiver.try_recv() {
-            Ok(Update::Failed(text)) => assert!(text.contains("inside an archive"), "{text}"),
+            Ok(Update::Failed(text)) => assert!(text.contains("inside a .7z archive"), "{text}"),
             _ => panic!("expected an explanation"),
         }
     }
