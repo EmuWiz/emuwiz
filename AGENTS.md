@@ -552,6 +552,8 @@ rules; efficiency never overrides those guarantees.
       required CodeQL checks need separate owner approval.
     - When CI fails, report the actual failure (failing job and log excerpt) instead
       of checking again.
+    - Before a release or an installation, run `scripts/require-validated-commit.sh <full commit>`;
+      a refusal is final until those checks have run and passed on that commit.
     Never claim green CI early or merge without approval; all security, preservation,
     reproducibility and exact-head merge protections remain mandatory.
 
