@@ -38,37 +38,70 @@ struct System {
     cheat_folder: &'static str,
     /// Accepted game file types, lowercase.
     extensions: &'static [&'static str],
+    /// A disc image is too big to copy: it is read where it is, read only.
+    disc: bool,
 }
 
 const N64_CORE: &str = "parallel_n64_libretro";
 
-const SYSTEMS: [System; 5] = [
+const SYSTEMS: [System; 6] = [
     System {
         core: N64_CORE,
         cheat_folder: "ParaLLEl N64",
         extensions: &["z64", "n64", "v64"],
+        disc: false,
     },
     System {
         core: "genesis_plus_gx_libretro",
         cheat_folder: "Genesis Plus GX",
         extensions: &["md", "gen", "bin", "sms", "gg"],
+        disc: false,
     },
     System {
         core: "gambatte_libretro",
         cheat_folder: "Gambatte",
         extensions: &["gb", "gbc"],
+        disc: false,
     },
     System {
         core: "mgba_libretro",
         cheat_folder: "mGBA",
         extensions: &["gba"],
+        disc: false,
     },
     System {
         core: "snes9x_libretro",
         cheat_folder: "Snes9x",
         extensions: &["sfc", "smc"],
+        disc: false,
+    },
+    System {
+        core: "pcsx_rearmed_libretro",
+        cheat_folder: "PCSX-ReARMed",
+        extensions: &["chd"],
+        disc: true,
     },
 ];
+
+/// The largest disc image hashed (a dual-layer DVD).
+const MAX_DISC_BYTES: u64 = 9 * 1024 * 1024 * 1024;
+
+/// The complete SHA-1 of a disc image, read a piece at a time.
+fn disc_sha1(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > MAX_DISC_BYTES {
+        return Err("not a plain file of a sensible size".into());
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha1::new();
+    let mut piece = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut piece).map_err(|e| e.to_string())? {
+            0 => return Ok(hex(&hasher.finalize())),
+            n => hasher.update(&piece[..n]),
+        }
+    }
+}
 
 fn system_of(launch: &KnownLaunch) -> Result<&'static System, Refusal> {
     SYSTEMS
@@ -103,6 +136,8 @@ pub struct ResearchRequest<'a> {
     pub rom: &'a Path,
     /// The core file; only read.
     pub core: &'a Path,
+    /// The saved starting point, if the list has one beside it; only read.
+    pub state: Option<&'a Path>,
     pub runner: Runner,
     /// A folder owned by the user, where the session folder is created.
     pub scratch_parent: &'a Path,
@@ -159,7 +194,8 @@ impl Refusal {
             ),
             Self::CoreMismatch { found } => format!(
                 "The installed emulator core is not the tested one (its SHA-256 is {found}). \
-                 Install the tested core version named on the entry, then try again."
+                 Install the tested core version named on the entry, then try again. The steps \
+                 on this entry still work in your own RetroArch."
             ),
             Self::BadCheat => "The cheat in this entry is not in a form Explore accepts.".into(),
             Self::UnsupportedCore(core) => format!(
@@ -235,7 +271,7 @@ fn safe_stem(rom: &Path) -> String {
 
 /// N64 codes are hexadecimal; other systems also have lettered codes with
 /// dashes (Game Genie).
-fn cheat_text(cheat: &ResearchCheat<'_>, lettered: bool) -> Result<String, Refusal> {
+fn cheat_text(cheat: &ResearchCheat<'_>, lettered: bool, enabled: bool) -> Result<String, Refusal> {
     let code_ok = !cheat.code.is_empty()
         && cheat.code.len() <= 400
         && cheat.code.chars().all(|c| {
@@ -254,7 +290,7 @@ fn cheat_text(cheat: &ResearchCheat<'_>, lettered: bool) -> Result<String, Refus
         return Err(Refusal::BadCheat);
     }
     Ok(format!(
-        "cheats = 1\n\ncheat0_desc = \"{}\"\ncheat0_code = \"{}\"\ncheat0_enable = true\n",
+        "cheats = 1\n\ncheat0_desc = \"{}\"\ncheat0_code = \"{}\"\ncheat0_enable = {enabled}\n",
         cheat.description, cheat.code
     ))
 }
@@ -344,7 +380,7 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     let cheat_text = request
         .cheat
         .as_ref()
-        .map(|cheat| cheat_text(cheat, !n64))
+        .map(|cheat| cheat_text(cheat, !n64, !request.launch.cheat_after_boot))
         .transpose()?;
     // Core settings only from the finder's fixed list; bindings from ours.
     let options = request
@@ -371,15 +407,21 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
             expected: format!(".{}", system.extensions.join(", .")),
         });
     }
-    let raw = read_capped(request.rom, MAX_ROM_BYTES).map_err(Refusal::RomUnreadable)?;
-    let (rom, extension) = if n64 {
-        let rom =
-            to_z64(raw).ok_or_else(|| Refusal::RomUnreadable("not an N64 game file".into()))?;
-        (rom, "z64".to_string())
+    let (rom, extension, found) = if system.disc {
+        let found = disc_sha1(request.rom).map_err(Refusal::RomUnreadable)?;
+        (None, extension, found)
     } else {
-        (raw, extension)
+        let raw = read_capped(request.rom, MAX_ROM_BYTES).map_err(Refusal::RomUnreadable)?;
+        let (rom, extension) = if n64 {
+            let rom =
+                to_z64(raw).ok_or_else(|| Refusal::RomUnreadable("not an N64 game file".into()))?;
+            (rom, "z64".to_string())
+        } else {
+            (raw, extension)
+        };
+        let found = hex(&Sha1::digest(&rom));
+        (Some(rom), extension, found)
     };
-    let found = hex(&Sha1::digest(&rom));
     if found != request.launch.rom_sha1.trim().to_ascii_lowercase() {
         return Err(Refusal::RomMismatch { found });
     }
@@ -389,6 +431,15 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     if core_found != want_core {
         return Err(Refusal::CoreMismatch { found: core_found });
     }
+
+    // A saved starting point is only loaded if it is exactly the named one;
+    // otherwise the game starts from the beginning and the steps say how.
+    let want_state = request.launch.state_sha256.trim().to_ascii_lowercase();
+    let state = request
+        .state
+        .filter(|_| !want_state.is_empty())
+        .and_then(|path| read_capped(path, crate::patch_manager::MAX_SESSION_STATE_BYTES).ok())
+        .filter(|bytes| sha256_hex(bytes) == want_state);
 
     // One new private folder; every write below is inside it.
     let scratch = request.scratch_parent.join(format!(
@@ -423,9 +474,26 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         std::fs::write(&path, bytes)
             .map_err(|e| Refusal::Scratch(format!("{}: {e}", path.display())))
     };
-    let stem = safe_stem(request.rom);
-    let rom_copy = scratch.join("content").join(format!("{stem}.{extension}"));
-    write(rom_copy.clone(), &rom)?;
+    // RetroArch names cheats and states after the game file it is given.
+    let (stem, game) = match &rom {
+        Some(rom) => {
+            let stem = safe_stem(request.rom);
+            let copy = scratch.join("content").join(format!("{stem}.{extension}"));
+            write(copy.clone(), rom)?;
+            (stem, copy)
+        }
+        None => {
+            let original = std::fs::canonicalize(request.rom)
+                .map_err(|e| Refusal::RomUnreadable(e.to_string()))?;
+            // A colon would change what the sandbox rule below grants.
+            let stem = original
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|_| !original.to_string_lossy().contains(':'))
+                .ok_or_else(|| Refusal::RomUnreadable("its name cannot be used".into()))?;
+            (stem.to_string(), original)
+        }
+    };
     let core_name = request
         .core
         .file_name()
@@ -448,15 +516,34 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         make(&folder)?;
         write(folder.join(format!("{stem}.cht")), text.as_bytes())?;
     }
+    if let Some(bytes) = &state {
+        write(
+            scratch.join("states").join(format!("{stem}.state.auto")),
+            bytes,
+        )?;
+    }
     // The player's controllers, filtered to game buttons (the finder's copy).
     let autoconfig = profile_source(None, request.real_home).and_then(|source| {
         copy_filtered_profiles(&source, &scratch.join("autoconfig"))
             .ok()
             .map(|_| scratch.join("autoconfig"))
     });
+    let after_boot = cheat_text.is_some() && request.launch.cheat_after_boot;
+    let toggle = if after_boot {
+        "input_cheat_toggle = \"u\"\n"
+    } else {
+        ""
+    };
+    // The starting point sits directly in the session's state folder.
+    let auto_load = if state.is_some() {
+        "savestate_auto_load = \"true\"\nsort_savestates_enable = \"false\"\n\
+         sort_savestates_by_content_enable = \"false\"\n"
+    } else {
+        ""
+    };
     write(
         scratch.join("cfg/retroarch.cfg"),
-        (config_text(&scratch, autoconfig.as_deref()) + &bindings).as_bytes(),
+        (config_text(&scratch, autoconfig.as_deref()) + &bindings + toggle + auto_load).as_bytes(),
     )?;
 
     let config = scratch.join("cfg/retroarch.cfg");
@@ -499,6 +586,11 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
             ] {
                 args.push(a.into());
             }
+            if system.disc {
+                // Only this one file, and only for reading.
+                let at = args.len() - 1;
+                args.insert(at, format!("--filesystem={}:ro", game.display()).into());
+            }
             // Controllers are shared unless the caller asks for a session
             // with no input devices (a test run beside a live controller).
             if !no_input {
@@ -513,15 +605,33 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         config.into_os_string(),
         "-L".into(),
         core_copy.into_os_string(),
-        rom_copy.into_os_string(),
+        game.clone().into_os_string(),
     ] {
         args.push(a);
     }
     let mut instructions = request.launch.steps.clone();
     if cheat_text.is_some() {
+        let note = if after_boot {
+            "The cheat starts switched off so the game can boot. Press U on the keyboard to switch \
+             it on when the steps say."
+        } else {
+            "The cheat for this discovery is already switched on in this disposable session."
+        };
+        instructions.insert(0, note.into());
+    }
+    if state.is_none() && !want_state.is_empty() {
         instructions.insert(
             0,
-            "The cheat for this discovery is already switched on in this disposable session."
+            "The saved starting point is missing or does not match, so the game starts from the \
+             beginning. Follow the steps below."
+                .into(),
+        );
+    }
+    if state.is_some() {
+        instructions.insert(
+            0,
+            "This opens straight inside the discovery; the steps below are how to get there \
+             yourself."
                 .into(),
         );
     }
@@ -569,6 +679,8 @@ mod tests {
             input_bindings: vec![],
             rom_sha1: hex(&Sha1::digest(&z64)),
             core_sha256: sha256_hex(b"a pretend core"),
+            cheat_after_boot: false,
+            state_sha256: String::new(),
             verified_with: "RetroArch 1.22.2".into(),
             steps: vec!["Hold L+R".into()],
             needs: vec![],
@@ -589,6 +701,7 @@ mod tests {
             cheat,
             rom: &w.rom,
             core: &w.core,
+            state: None,
             runner: Runner::Native {
                 program: "/usr/bin/retroarch".into(),
             },
@@ -923,5 +1036,65 @@ mod tests {
             prepare(&request(&w, Some(cheat))).unwrap_err(),
             Refusal::BadCheat
         );
+    }
+
+    #[test]
+    fn a_cheat_that_would_stop_the_boot_starts_off_with_a_key_to_switch_it_on() {
+        let mut w = world_for("genesis_plus_gx_libretro", "Circus.md");
+        w.launch.cheat_after_boot = true;
+        let cheat = ResearchCheat {
+            description: "Test mode",
+            code: "00BDA2:0000",
+        };
+        let prepared = prepare(&request(&w, Some(cheat))).unwrap();
+        let cht = prepared.scratch.join("cheats/Genesis Plus GX/Circus.cht");
+        assert!(
+            std::fs::read_to_string(cht)
+                .unwrap()
+                .contains("cheat0_enable = false")
+        );
+        let config = std::fs::read_to_string(prepared.scratch.join("cfg/retroarch.cfg")).unwrap();
+        assert!(config.contains("input_cheat_toggle = \"u\""));
+        assert!(prepared.instructions[0].contains("Press U"));
+    }
+
+    #[test]
+    fn a_saved_starting_point_loads_only_when_it_is_exactly_the_named_one() {
+        let mut w = world_for("genesis_plus_gx_libretro", "Zone.md");
+        let file = w.rom.with_file_name("session.state");
+        std::fs::write(&file, b"a starting point").unwrap();
+        w.launch.state_sha256 = sha256_hex(b"a starting point");
+        let mut wanted = request(&w, None);
+        wanted.state = Some(&file);
+        let prepared = prepare(&wanted).unwrap();
+        let loaded = prepared.scratch.join("states/Zone.state.auto");
+        assert_eq!(std::fs::read(loaded).unwrap(), b"a starting point");
+        let config = std::fs::read_to_string(prepared.scratch.join("cfg/retroarch.cfg")).unwrap();
+        assert!(config.contains("savestate_auto_load = \"true\""));
+        std::fs::write(&file, b"something else").unwrap();
+        let fallback = prepare(&wanted).unwrap();
+        assert!(!fallback.scratch.join("states/Zone.state.auto").exists());
+        assert!(fallback.instructions[0].contains("Follow the steps"));
+    }
+
+    #[test]
+    fn a_disc_is_read_where_it_is_and_granted_read_only() {
+        let w = world_for("pcsx_rearmed_libretro", "Winks.chd");
+        let mut wanted = request(&w, None);
+        wanted.runner = Runner::Flatpak {
+            program: "/usr/bin/flatpak".into(),
+            user_dir: "/home/x/.local/share/flatpak".into(),
+        };
+        let before = std::fs::read(&w.rom).unwrap();
+        let prepared = prepare(&wanted).unwrap();
+        let original = std::fs::canonicalize(&w.rom).unwrap();
+        assert!(prepared.args.contains(&original.clone().into_os_string()));
+        let grant = OsString::from(format!("--filesystem={}:ro", original.display()));
+        assert!(prepared.args.contains(&grant));
+        assert_eq!(
+            prepared.scratch.join("content").read_dir().unwrap().count(),
+            0
+        );
+        assert_eq!(std::fs::read(&w.rom).unwrap(), before);
     }
 }
