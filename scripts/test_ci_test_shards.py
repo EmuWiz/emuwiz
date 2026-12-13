@@ -239,7 +239,7 @@ class SelectionTests(unittest.TestCase):
 
 
 class ConcurrencyTests(unittest.TestCase):
-    """Pull requests cancel superseded runs; every other commit gets its own group and so its own run."""
+    """Main pushes coalesce; PRs stay per-PR; merge-group and manual runs stay per-commit."""
 
     def block(self) -> str:
         match = re.search(r"(?m)^concurrency:\n((?:  .*\n)+)", WORKFLOW.read_text(encoding="utf-8"))
@@ -249,10 +249,16 @@ class ConcurrencyTests(unittest.TestCase):
     def test_only_pull_requests_cancel_in_progress_runs(self) -> None:
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.block())
 
-    def test_group_is_per_pull_request_else_per_commit(self) -> None:
+    def test_main_pushes_coalesce_and_other_events_remain_isolated(self) -> None:
         block = self.block()
-        self.assertIn("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}", block)
-        self.assertNotIn("github.ref", block)
+        self.assertIn(
+            "group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || "
+            "(github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.sha }}",
+            block,
+        )
+        self.assertIn("github.event.pull_request.number ||", block)
+        self.assertIn("(github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main')", block)
+        self.assertIn("|| github.sha", block)
         self.assertNotIn("queue:", block)
 
 
