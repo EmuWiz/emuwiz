@@ -164,16 +164,23 @@ pub(super) fn page(
     rooms(ui, entry, it, env);
 }
 
-/// The rooms whose title or way in contains the words typed.
+/// The rooms whose title or note contains the words typed.
 fn matching<'a>(all: &'a [RestorationRoom], words: &str) -> Vec<&'a RestorationRoom> {
     let words = words.trim().to_lowercase();
     all.iter()
         .filter(|room| {
             words.is_empty()
                 || room.title.to_lowercase().contains(&words)
-                || room.how.to_lowercase().contains(&words)
+                || room.note.to_lowercase().contains(&words)
         })
         .collect()
+}
+
+/// The way in, when every room has the same one: said once, not on each card.
+fn shared_way(rooms: &[RestorationRoom]) -> Option<&str> {
+    let first = rooms.first()?.how.trim();
+    (rooms.len() > 1 && !first.is_empty() && rooms.iter().all(|room| room.how.trim() == first))
+        .then_some(first)
 }
 
 /// The catalogue of places in one restoration, each with its own picture.
@@ -191,6 +198,11 @@ fn rooms(ui: &mut egui::Ui, entry: &KnownDiscovery, it: &KnownRestoration, env: 
             .strong()
             .color(blue::PRIMARY_TEXT),
     );
+    let shared = shared_way(&it.rooms);
+    if let Some(way) = shared {
+        let text = format!("How to get to any of them: {way}");
+        ui.label(egui::RichText::new(text).size(kit::BODY));
+    }
     // What was typed and how many are shown, for as long as EmuWiz is open.
     let key = egui::Id::new(("restoration_rooms", &entry.id));
     let (mut words, mut shown) = ui
@@ -218,7 +230,8 @@ fn rooms(ui: &mut egui::Ui, entry: &KnownDiscovery, it: &KnownRestoration, env: 
                 .strong()
                 .color(blue::PRIMARY_TEXT),
         );
-        for line in [&room.how, &room.note] {
+        let way = if shared.is_some() { "" } else { &room.how };
+        for line in [way, &room.note] {
             if !line.trim().is_empty() {
                 ui.label(egui::RichText::new(line).size(kit::SMALL));
             }
@@ -357,7 +370,7 @@ mod tests {
     #[test]
     fn a_long_room_catalogue_is_shown_in_parts_and_never_shows_a_code() {
         let rooms: Vec<serde_json::Value> = (0..81)
-            .map(|i| serde_json::json!({"id": format!("r{i}"), "title": format!("Room {i:02}"), "code": "4053D32B"}))
+            .map(|i| serde_json::json!({"id": format!("r{i}"), "title": format!("Room {i:02}"), "how": "Enter Grass Land.", "code": "4053D32B"}))
             .collect();
         let list = vault(serde_json::json!({"origin": "original", "rooms": rooms}));
         let entry = list.search("", 1)[0].clone();
@@ -384,6 +397,8 @@ mod tests {
         }
         assert!(says(&texts, "Rooms (81)"), "{texts:?}");
         assert!(says(&texts, "69 left"), "{texts:?}");
+        let ways = texts.iter().filter(|t| t.contains("Enter Grass Land."));
+        assert_eq!(ways.count(), 1, "said once: {texts:?}");
         assert!(!says(&texts, "4053D32B"), "{texts:?}");
     }
 
