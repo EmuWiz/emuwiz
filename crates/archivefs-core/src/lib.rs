@@ -89,6 +89,8 @@ pub mod emulator_inventory;
 pub mod emulator_lifecycle;
 pub mod emulator_profile_resolver;
 pub mod emulator_update;
+/// Emulator-neutral list of the enhancements one game can have.
+pub mod enhancements;
 /// Deterministic, read-only reconciliation of existing identity, topology and
 /// readiness evidence. This derived layer never mutates the catalogue.
 pub mod evidence_resolution;
