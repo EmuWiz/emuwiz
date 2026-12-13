@@ -549,6 +549,16 @@ impl Playable {
             result.mame
         ));
         ui.label("A complete set is not always a working game: the first line is about your files, the second about the game. File states come from names, sizes and checksums until MAME has checked the set.");
+        if let Some(first) = result.not_searched.first() {
+            let more = match result.not_searched.len() - 1 {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            ui.label(format!(
+                "Not searched, because it is on network or mounted storage: {}{more}",
+                first.display()
+            ));
+        }
         self.filters(ui, result.rows.len());
         self.most_wanted(ui, &result.wanted);
         let search = ui.add(

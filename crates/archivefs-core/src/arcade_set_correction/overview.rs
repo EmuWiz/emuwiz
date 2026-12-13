@@ -137,6 +137,9 @@ pub struct Overview {
     /// that holds back most games first.
     #[serde(default)]
     pub wanted: Vec<WantedFile>,
+    /// Folders left alone because they are on network or mounted storage.
+    #[serde(default)]
+    pub not_searched: Vec<PathBuf>,
 }
 
 /// One missing file and the sets that lack nothing else. Games whose emulation
@@ -283,7 +286,12 @@ pub fn overview(
         }
     }
     let (rows, wanted) = judge(&machines, &held, request.collections);
-    Ok(Overview { mame, rows, wanted })
+    Ok(Overview {
+        mame,
+        rows,
+        wanted,
+        not_searched: rom_index::not_searched(&rom_index::file(request.folder)),
+    })
 }
 
 fn stopped(request: &OverviewRequest<'_>) -> Option<String> {

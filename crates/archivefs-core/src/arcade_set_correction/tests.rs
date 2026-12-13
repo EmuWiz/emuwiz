@@ -832,3 +832,21 @@ fn a_disk_image_in_an_unrelated_set_is_found_by_its_header_and_never_by_its_name
     let link = judged.rompaths[0].join("gam/gamdisk.chd");
     assert_eq!(std::fs::read_link(link).unwrap(), right);
 }
+
+#[test]
+fn a_windows_drive_mounted_through_fuse_is_a_local_drive() {
+    use crate::repair::duplicate_storage::StorageMap;
+    let bench = Bench::new("");
+    bench.put("usb/arcade/gam/a.bin", b"aaaa");
+    let table = format!(
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:17 / {} rw - fuseblk /dev/sdb1 rw\n",
+        bench.path("usb").display()
+    );
+    let (play, roots) = (bench.path("play"), [bench.path("usb/arcade")]);
+    let storage = StorageMap::from_mountinfo(&table);
+    let never = AtomicBool::new(false);
+    assert!(rom_index::refresh_on(&storage, &play, &roots, &never));
+    let index = rom_index::file(&play);
+    assert!(rom_index::not_searched(&index).is_empty());
+    assert_eq!(rom_index::candidates(&index, "a.bin", 4, None).len(), 1);
+}
