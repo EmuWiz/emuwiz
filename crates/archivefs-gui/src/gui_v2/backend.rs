@@ -482,6 +482,7 @@ pub(super) enum Payload {
         /// worker, and each listed state's file-name match.
         state_names: archivefs_core::save_library::state_names::Associations,
         name_matches: super::saves_states::NameMatches,
+        content_hints: super::save_content_hints::ContentHints,
         /// When each listed save last changed (seconds since the epoch), read
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
@@ -1375,10 +1376,12 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             let name_matches =
                 super::saves_states::name_matches(&inventory.records, &state_names, &games);
+            let content_hints = super::save_content_hints::content_hints(&inventory.records);
             let modified = super::save_centre_rows::modified_times(&inventory.records);
             Ok(Payload::PersistentStateInventory {
                 state_names,
                 name_matches,
+                content_hints,
                 modified,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
