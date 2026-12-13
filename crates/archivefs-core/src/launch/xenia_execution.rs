@@ -653,6 +653,20 @@ pub struct LaunchedXeniaProcess {
     pub pid: u32,
     pub command_facts: XeniaLaunchCommandFacts,
     watched: WatchedProcess,
+    /// A disc taken out of a ZIP, kept for as long as the emulator runs.
+    staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
+}
+
+impl Drop for LaunchedXeniaProcess {
+    fn drop(&mut self) {
+        // Never pull the disc from under a game that is still running; the
+        // next unpack or mount clears up after it.
+        if self.watched.poll().is_none()
+            && let Some(staged) = self.staged.take()
+        {
+            staged.keep();
+        }
+    }
 }
 
 impl LaunchedXeniaProcess {
@@ -660,6 +674,9 @@ impl LaunchedXeniaProcess {
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.staged = None;
+        }
         self.watched.poll()
     }
 
@@ -698,6 +715,7 @@ pub fn spawn_xenia_with_data_home(
         pid: watched.pid,
         command_facts: facts,
         watched,
+        staged: None,
     })
 }
 
@@ -725,6 +743,52 @@ pub fn preflight_and_launch_xenia(
             .and_then(crate::patch_manager::xenia_profile_data_home)
     });
     Ok(spawn_xenia_with_data_home(command, data_home.as_deref())?)
+}
+
+/// The Xenia that Play from ZIP would start. Asked before a disc is unpacked,
+/// so a missing emulator costs no time or disk space.
+pub fn xenia_for_disc(roots: &XeniaProfileDiscoveryRoots) -> Result<(String, PathBuf), String> {
+    discover_xenia_profiles(roots)
+        .profiles
+        .iter()
+        .find_map(|profile| {
+            let binding =
+                resolve_xenia_launch_binding_with(profile, roots.chosen_executable.as_deref())
+                    .ok()?;
+            Some((profile.profile_id.clone(), binding.executable))
+        })
+        .ok_or_else(|| "no Xenia that can be started was found; set it up in Emulator Setup".into())
+}
+
+/// Starts Xenia on a disc image staged from a ZIP (see
+/// [`crate::disc_zip_stage`]). The staged file goes through the same checks as
+/// any `.iso`; its identity is read from it here, because a ZIP's cannot be.
+pub fn launch_xenia_from_zip(
+    staged: crate::zip_cartridge_stage::StagedCartridge,
+    roots: &XeniaProfileDiscoveryRoots,
+) -> Result<LaunchedXeniaProcess, String> {
+    let path = staged.path().to_path_buf();
+    let report = inspect_catalogued_game_identity(&path, Some(XENIA_SUPPORTED_PLATFORM_ID));
+    let (CanonicalIdentityStatus::Resolved(identity), _) =
+        canonical_identity_from_game_report(&report)
+    else {
+        return Err("the disc in this ZIP could not be identified as an Xbox 360 game".into());
+    };
+    let (profile_id, expected_executable) = xenia_for_disc(roots)?;
+    let request = XeniaLaunchRequest {
+        selected_content_path: path,
+        expected_platform_id: identity.platform_id.clone(),
+        expected_game_key: identity.game_key.clone(),
+        expected_xex_title_id: report.verified_xex_title_id().map(str::to_string),
+        expected_xex_media_id: report.verified_xex_media_id().map(str::to_string),
+        profile_id,
+        expected_executable,
+        offered_content: None,
+    };
+    let mut process =
+        preflight_and_launch_xenia(&request, roots).map_err(|error| format!("{error:?}"))?;
+    process.staged = Some(staged);
+    Ok(process)
 }
 
 #[cfg(test)]

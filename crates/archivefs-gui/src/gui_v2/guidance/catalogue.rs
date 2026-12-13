@@ -1506,7 +1506,7 @@ pub(crate) static CATALOGUE: &[GuidanceScript] = &[
         category: C::Explain,
         pages: &[P::Saves],
         mascot: M::Neutral,
-        quick: "Saves, save states and memory cards are kept separate. This page only lists them and never changes them.",
+        quick: "Saves, save states and memory cards are kept separate. Nothing here changes without your confirmation.",
         ..BASE
     },
     GuidanceScript {

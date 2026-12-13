@@ -1345,7 +1345,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         } => {
             roots.extend(super::saves_states::configured_roots());
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
-            let card_roots = super::saves_states::memory_card_roots(&roots);
+            let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
             roots.extend(card_roots);
             let state_names = archivefs_core::save_library::state_names::default_path()
                 .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
@@ -1354,6 +1354,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let mut inventory =
                 archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
             inventory.keep_cards_as_cards();
+            inventory.warnings.extend(cards_unread);
             // States EmuWiz saw written while it ran a game are tied to it.
             #[cfg(not(test))]
             if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {

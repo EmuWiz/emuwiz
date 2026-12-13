@@ -43,6 +43,18 @@ enum Dat<'a> {
     FilenameOnly(&'a str, &'a str, usize),
     /// One game with several ROMs, as an arcade machine has.
     Set(&'a str, Vec<(&'a str, &'a [u8])>),
+    /// A MAME-style `<machine>` row as the real MAME DATs write it: crc and
+    /// sha1 on every ROM, and a clone whose shared chips carry `merge=`.
+    /// `(machine, cloneof, [(rom, bytes, merge)])`.
+    Machine(
+        &'a str,
+        Option<&'a str>,
+        Vec<&'a str>,
+        Vec<(&'a str, &'a [u8], Option<&'a str>)>,
+    ),
+    /// A MAME device node as MAME 0.174 writes it: `isdevice="yes"` and a
+    /// stray `sampleof` copied from an unrelated machine, with no samples.
+    Device(&'a str),
 }
 
 fn crc32_hex(bytes: &[u8]) -> String {
@@ -75,6 +87,31 @@ fn dat_xml(entries: &[Dat<'_>]) -> String {
                     })
                     .collect();
                 format!(r#"<game name="{game}">{roms}</game>"#)
+            }
+            Dat::Machine(machine, cloneof, devices, roms) => {
+                let devices: String = devices
+                    .iter()
+                    .map(|device| format!(r#"<device_ref name="{device}"/>"#))
+                    .collect();
+                let roms: String = roms
+                    .iter()
+                    .map(|(rom, bytes, merge)| {
+                        let merge = merge.map_or(String::new(), |m| format!(r#" merge="{m}""#));
+                        format!(
+                            r#"<rom name="{rom}"{merge} size="{}" crc="{}" sha1="{}"/>"#,
+                            bytes.len(),
+                            crc32_hex(bytes),
+                            sha1_hex(bytes)
+                        )
+                    })
+                    .collect();
+                let clone = cloneof.map_or(String::new(), |c| format!(r#" cloneof="{c}" romof="{c}""#));
+                format!(r#"<machine name="{machine}"{clone}><description>{machine}</description>{roms}{devices}</machine>"#)
+            }
+            Dat::Device(name) => {
+                format!(
+                    r#"<machine name="{name}" isdevice="yes" sampleof="005" runnable="no"><description>{name}</description></machine>"#
+                )
             }
             Dat::FilenameOnly(game, rom, size) => {
                 format!(r#"<game name="{game}"><rom name="{rom}" size="{size}"/></game>"#)
@@ -1811,4 +1848,74 @@ fn two_machines_with_identical_manifests_are_never_told_apart_by_the_file_name()
         "{:?}",
         outcome.sets
     );
+}
+
+// ---- a real-shaped MAME clone: <machine>, cloneof, merge= on shared chips ----
+
+const PUCK_5E: &[u8] = b"puckman program 5e";
+const PAC_5E: &[u8] = b"pacman program 5e";
+const PROM_7F: &[u8] = b"shared colour prom 7f";
+const PROM_4A: &[u8] = b"shared timing prom 4a";
+
+fn puckman_and_pacman_clone() -> Vec<Dat<'static>> {
+    vec![
+        Dat::Machine(
+            "puckman",
+            None,
+            vec![],
+            vec![
+                ("puckman.5e", PUCK_5E, None),
+                ("pm1-1.7f", PROM_7F, None),
+                ("pm1-4.4a", PROM_4A, None),
+            ],
+        ),
+        Dat::Machine(
+            "pacman",
+            Some("puckman"),
+            vec!["z80"],
+            vec![
+                ("pacman.5e", PAC_5E, None),
+                ("82s123.7f", PROM_7F, Some("pm1-1.7f")),
+                ("82s126.4a", PROM_4A, Some("pm1-4.4a")),
+            ],
+        ),
+        Dat::Device("z80"),
+    ]
+}
+
+/// The shape of a real pacman.zip against a real MAME DAT: every ROM of the
+/// clone, shared chips included, is in the archive, and the archive is named
+/// for the clone. Before the fix this stayed "not recognised".
+#[test]
+fn a_complete_mame_clone_set_with_merge_rows_verifies_the_clone() {
+    let mut fx = Fixture::new(
+        Format::NamedZip,
+        &[
+            ("pacman.5e", PAC_5E),
+            ("82s123.7f", PROM_7F),
+            ("82s126.4a", PROM_4A),
+        ],
+        &puckman_and_pacman_clone(),
+    );
+    let (outcome, row) = fx.run();
+    let seen = format!(
+        "sets={:?} members={:?}",
+        outcome
+            .sets
+            .iter()
+            .map(|set| (&set.identity.game_name, &set.state))
+            .collect::<Vec<_>>(),
+        outcome.archives[0]
+            .members
+            .iter()
+            .map(|m| (&m.verdict, m.matched_refs.len()))
+            .collect::<Vec<_>>()
+    );
+    let row = row.unwrap_or_else(|| panic!("the clone set has no identity: {seen}"));
+    assert_eq!(
+        row.canonical.canonical_dat_name.as_deref(),
+        Some("pacman"),
+        "{seen}"
+    );
+    assert!(is_verified(&Some(row)), "{seen}");
 }
