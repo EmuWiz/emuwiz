@@ -25,6 +25,8 @@ mod gallery;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
 
+mod restoration;
+
 /// The most rows listed for one game or one search.
 const MAX_ROWS: usize = 30;
 
@@ -848,7 +850,12 @@ fn explore_section(
         );
         format!("Check my {thing}, then explore")
     } else {
-        "Explore this in a disposable session".to_string()
+        if entry.restoration.is_some() {
+            "Try it"
+        } else {
+            "Explore this in a disposable session"
+        }
+        .to_string()
     };
     if let [first, _, ..] = copies.as_slice() {
         let first = first.title.clone();
@@ -929,6 +936,9 @@ fn row(
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
+            if let Some(it) = &entry.restoration {
+                restoration::origin_chip(ui, it);
+            }
             match fit {
                 Some(KnownFit::Exact) => {
                     wrap_chip(ui, "Verified for your version", Chip::Good);
@@ -1053,6 +1063,7 @@ fn row(
                 };
             });
         }
+        restoration::facts(ui, entry);
         if !entry.tested.is_empty() {
             long_text(
                 ui,
@@ -1346,7 +1357,7 @@ mod tests {
         assert_eq!(list.search("", 10).len(), 4);
     }
 
-    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    pub(super) const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
     /// A verified, ready-to-play discovery for a cartridge or a disc.
     fn playable(system: &str, core: &str) -> Arc<KnownDiscoveries> {
@@ -1359,11 +1370,11 @@ mod tests {
         Arc::new(parse_known_discoveries(text.to_string().as_bytes()).unwrap())
     }
 
-    fn game(title: &str, platform: &str) -> Game {
+    pub(super) fn game(title: &str, platform: &str) -> Game {
         Game::from_archive(super::super::tests::archive(1, title, Some(platform)))
     }
 
-    fn drawn(list: &Arc<KnownDiscoveries>, game: &Game) -> Vec<String> {
+    pub(super) fn drawn(list: &Arc<KnownDiscoveries>, game: &Game) -> Vec<String> {
         let mut view = KnownView {
             load: Load::Ready(list.clone()),
             ..KnownView::default()
@@ -1387,7 +1398,7 @@ mod tests {
         super::super::tests::text(&output)
     }
 
-    fn says(texts: &[String], words: &str) -> bool {
+    pub(super) fn says(texts: &[String], words: &str) -> bool {
         texts.iter().any(|text| text.contains(words))
     }
 

@@ -110,6 +110,14 @@ impl Explore {
         if self.busy() {
             return;
         }
+        // Every Explore button ends here, so no page can start it by mistake.
+        if let Some(reason) = entry.restoration_blocked() {
+            *self = Self::Failed {
+                entry: entry.id.clone(),
+                message: reason.to_string(),
+            };
+            return;
+        }
         let (sender, updates) = channel();
         let (entry_copy, repaint) = (entry.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -744,6 +752,18 @@ mod tests {
         assert_eq!(heard.borrow()[0], "running 1");
         assert_eq!(heard.borrow().len(), 2);
         assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn uncredited_community_work_is_refused_whichever_button_asked() {
+        let entry: KnownDiscovery = serde_json::from_str(
+            r#"{"id":"c","system":"s","game":"g","restoration":{"origin":"community"}}"#,
+        )
+        .unwrap();
+        let mut explore = Explore::default();
+        let rom = PathBuf::from("/nonexistent/game.sfc");
+        explore.start(&egui::Context::default(), &entry, rom, None);
+        assert!(matches!(&explore, Explore::Failed { entry, .. } if entry == "c"));
     }
 
     #[test]

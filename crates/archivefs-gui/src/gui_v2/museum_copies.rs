@@ -45,6 +45,7 @@ pub(super) fn reach(entry: &KnownDiscovery, fit: KnownFit) -> Reach {
 pub(super) fn explorable(entry: &KnownDiscovery) -> bool {
     entry.tier() == Some(KnownTier::Verified)
         && entry.compat_limit().is_none()
+        && entry.restoration_blocked().is_none()
         && entry.launch.as_ref().is_some_and(|launch| {
             (launch.methods.is_empty() && launch.core != EXPLORE_MAME)
                 || entry.access() == KnownAccess::OpensByItself
