@@ -92,6 +92,7 @@ mod mame_collection_health;
 mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
+mod museum_copies;
 mod museum_explore;
 mod museum_library;
 #[cfg(test)]

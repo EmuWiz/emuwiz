@@ -42,7 +42,7 @@ fn blue_preview_explains_read_only_boundary_and_mr_wiz_guidance() {
     let output = rendered(&game, &Panel::default());
     for expected in [
         "Preview-only",
-        "Mr Wiz",
+        "Mr Wizzy",
         "Elkulator Launch unavailable",
         "No media inspected yet",
         "not proof",

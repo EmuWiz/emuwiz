@@ -162,7 +162,7 @@ fn render(ui: &mut egui::Ui, game: &Game, panel: &Panel) -> bool {
             ui.strong("Acorn Electron / BBC media inspection");
             status_badge(ui, "Preview-only", StatusTone::Warning);
         });
-        ui.label("Mr Wiz · I can check the media structure, but a recognised file is not proof of the right machine or a playable game.");
+        ui.label("Mr Wizzy · I can check the media structure, but a recognised file is not proof of the right machine or a playable game.");
         ui.label(platform_message(game));
         ui.label("Elkulator Launch unavailable: writable-media behaviour, configuration containment and firmware provisioning are unverified. This preview never starts an emulator or prepares writable copies.");
         if ui
