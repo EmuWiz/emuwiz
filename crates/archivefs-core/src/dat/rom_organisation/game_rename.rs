@@ -1234,6 +1234,8 @@ pub fn files_left_renamed_message(transaction: &RenameTransaction) -> String {
             "it was moved or deleted"
         } else if std::fs::symlink_metadata(&entry.source_path).is_ok() {
             "something else now has its old name"
+        } else if entry.state == EntryState::Applied && entry.failure_reason.is_none() {
+            "not reached yet"
         } else {
             "it has changed since the rename, or could not be checked"
         };

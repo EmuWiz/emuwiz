@@ -229,6 +229,13 @@ pub fn undo_overlap_refusal(journal_dir: &Path, transaction_id: &str) -> Option<
     for other in &journals {
         let unfinished = match other.state {
             TransactionState::RollbackFailed => true,
+            // Interrupted or failed part way. One that changed nothing does
+            // not block.
+            TransactionState::Applying
+            | TransactionState::RollingBack
+            | TransactionState::ApplyFailed => {
+                !crate::dat::rom_organisation::game_rename::never_changed(other)
+            }
             TransactionState::Applied => other
                 .entries
                 .iter()
@@ -244,7 +251,10 @@ pub fn undo_overlap_refusal(journal_dir: &Path, transaction_id: &str) -> Option<
             .filter(|entry| {
                 matches!(
                     entry.state,
-                    EntryState::Applied | EntryState::RollbackFailed
+                    EntryState::Applied
+                        | EntryState::Applying
+                        | EntryState::RollingBack
+                        | EntryState::RollbackFailed
                 )
             })
             .find(|entry| {
@@ -253,7 +263,7 @@ pub fn undo_overlap_refusal(journal_dir: &Path, transaction_id: &str) -> Option<
             });
         if let Some(entry) = shared {
             return Some(format!(
-                "A later rename is still partly undone and needs the same file or name ({}). Finish that Undo first, then undo this one. Nothing was changed.",
+                "A later rename did not finish and needs the same file or name ({}). Finish its Undo first, then undo this one. Nothing was changed.",
                 entry.original_basename
             ));
         }
@@ -1512,6 +1522,56 @@ mod unfinished_undo_tests {
         transaction.entries[2].state = EntryState::Applied;
         std::fs::remove_file(dir.join("a.new")).unwrap();
         transaction
+    }
+
+    #[test]
+    fn an_interrupted_later_rename_holds_only_the_undo_it_overlaps() {
+        use super::undo_overlap_refusal;
+        use crate::dat::rename_apply::journal::journal_path;
+        let temp = tempfile::tempdir().unwrap();
+        let journals = temp.path().join("journal");
+        std::fs::create_dir(&journals).unwrap();
+        let mut older = partly_undone(temp.path());
+        older.transaction_id = "older".into();
+        older.state = TransactionState::Applied;
+        for entry in &mut older.entries {
+            entry.state = EntryState::Applied;
+            entry
+                .unknown
+                .insert("organisation_catalogue_v1".into(), true.into());
+        }
+        let write = |journal: &RenameTransaction| {
+            let path = journal_path(&journals, &journal.transaction_id).unwrap();
+            std::fs::write(path, serde_json::to_vec(journal).unwrap()).unwrap();
+        };
+        write(&older);
+        let mut later = older.clone();
+        later.transaction_id = "later".into();
+        later.created_at_unix += 1;
+        later.entries.truncate(1);
+        let refused = |later: &RenameTransaction| {
+            write(later);
+            undo_overlap_refusal(&journals, "older").is_some()
+        };
+        for (state, entry) in [
+            (TransactionState::Applying, EntryState::Applying),
+            (TransactionState::RollingBack, EntryState::RollingBack),
+            (TransactionState::ApplyFailed, EntryState::Applied),
+        ] {
+            later.state = state;
+            later.entries[0].state = entry;
+            assert!(refused(&later), "{state:?}");
+        }
+        // Failed with nothing changed.
+        later.state = TransactionState::ApplyFailed;
+        later.entries[0].state = EntryState::Planned;
+        assert!(!refused(&later));
+        // Interrupted, but sharing no file or name.
+        later.state = TransactionState::Applying;
+        later.entries[0].state = EntryState::Applying;
+        later.entries[0].source_path = temp.path().join("other.old");
+        later.entries[0].destination_path = temp.path().join("other.new");
+        assert!(!refused(&later));
     }
 
     #[test]

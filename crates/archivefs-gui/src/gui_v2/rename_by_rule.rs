@@ -2313,7 +2313,7 @@ mod tests {
         let half = games[0].path.with_file_name("a_M.nes");
         assert!(half.exists());
         let why = undo(&mut app, &older);
-        assert!(why.contains("still partly undone"), "{why}");
+        assert!(why.contains("did not finish and needs"), "{why}");
         assert!(half.exists(), "nothing changed");
         std::fs::rename(&elsewhere, &moved).unwrap();
         undo(&mut app, &newer);
