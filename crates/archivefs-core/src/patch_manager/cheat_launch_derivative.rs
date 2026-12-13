@@ -368,11 +368,12 @@ mod tests {
     #[test]
     fn a_multi_part_game_boy_code_reaches_gambatte_with_semicolons_and_genesis_never_cut() {
         let text = "cheats = 1\n\ncheat0_desc = \"Menu\"\ncheat0_code = \"030-4EB-E6A+C53-D8F-2AC+043-D9F-E6B\"\ncheat0_enable = false\n";
-        let entries = parse_cht_text(text).entries;
+        let entries = parse_cht_text(text).unwrap().entries;
+        let src_a = source("a");
         let inputs = [CheatDerivativeInput {
             logical_id: "menu",
             variant_id: "v",
-            source: source("a"),
+            source: &src_a,
             entry: &entries[0],
         }];
         let gb = render_retroarch_selected_derivative("Gambatte", "Mega Man V", &inputs).unwrap();
@@ -393,11 +394,12 @@ mod tests {
         let text = format!(
             "cheats = 1\n\ncheat0_desc = \"Long\"\ncheat0_code = \"{long}\"\ncheat0_enable = false\n"
         );
-        let entries = parse_cht_text(&text).entries;
+        let entries = parse_cht_text(&text).unwrap().entries;
+        let src_b = source("b");
         let inputs = [CheatDerivativeInput {
             logical_id: "long",
             variant_id: "v",
-            source: source("b"),
+            source: &src_b,
             entry: &entries[0],
         }];
         let md =
