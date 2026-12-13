@@ -66,9 +66,12 @@ pub(crate) enum ReadinessAction {
     /// An arcade game needs its MAME catalogue set up (choose, check, assign
     /// Arcade, verify): opens the Identify Games flow for Arcade.
     SetUpArcadeVerification,
+    AddArcadeFolder,
     OpenActivity,
     /// A cheat launch was refused: start the same game with no cheats.
     PlayWithoutCheats,
+    /// A disc inside a ZIP: mount or unpack it for this play, then start it.
+    PlayFromZip,
     /// Game Details only: bring "Look up online" into view. Never reads a
     /// file or contacts Hasheous by itself.
     LookUpOnline,
@@ -1410,8 +1413,10 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::RecheckReadiness => "Check again",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
         ReadinessAction::SetUpArcadeVerification => "Set up arcade verification",
+        ReadinessAction::AddArcadeFolder => "Add a ROM or BIOS folder",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
+        ReadinessAction::PlayFromZip => "Play from ZIP",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
     }
 }
@@ -1623,6 +1628,14 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             attempt
                 .why()
                 .replacen(" was not started", " could not be started", 1)
+        }
+        // MAME's list of missing files is the whole message: a title and a
+        // general explanation around it would push it off the card.
+        (_, Some(finding))
+            if finding.cause == diagnosis::Cause::ArcadeSetIncomplete
+                && finding.missing.is_some() =>
+        {
+            finding.missing.clone().unwrap_or_default()
         }
         (_, Some(finding)) => match &finding.missing {
             Some(missing) => format!("{}. {missing}. {}", finding.title, finding.why),

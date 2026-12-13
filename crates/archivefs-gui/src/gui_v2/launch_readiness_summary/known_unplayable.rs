@@ -182,7 +182,7 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         KnownUnplayable::XboxDiscInZip => (
             Cause::FormatUnsupported,
             "xemu needs this disc image taken out of its ZIP",
-            "This ZIP holds an original Xbox disc image (.iso). xemu starts a game only from the .iso itself, never from inside an archive. Extract the .iso into your games folder and EmuWiz will list it after that folder's next scan. Checking or rescanning the ZIP will not make it playable. Your file is fine and nothing was changed.",
+            "This ZIP holds an original Xbox disc image (.iso). xemu cannot open a ZIP, so EmuWiz unpacks the disc to a temporary copy (about 7 GB, about two minutes from a local drive), plays it, and removes it when you close xemu. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::Xbox360DiscInZip => (
             Cause::PlatformUnsupported,
@@ -191,8 +191,8 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         ),
         KnownUnplayable::Xbox360DiscInZipFiled => (
             Cause::FormatUnsupported,
-            "Xenia needs this disc image taken out of its ZIP",
-            "This ZIP holds an Xbox 360 disc image (.iso). EmuWiz starts Xenia only with the .iso itself, never from inside an archive. Extract the .iso into your games folder and EmuWiz will list it after that folder's next scan. Checking or rescanning the ZIP will not make it playable. Your file is fine and nothing was changed.",
+            "Play this disc from its ZIP",
+            "Xenia cannot open a ZIP, so EmuWiz makes the disc inside it openable first. A compressed disc is unpacked to a temporary copy (about 8 GB, about two minutes from a local drive), played, and removed when you close Xenia. An uncompressed one is played in place and can take several minutes to appear. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::Ps3Package => (
             Cause::FormatUnsupported,
@@ -219,8 +219,13 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
     summary.explanation = why.to_string();
     // A 360 disc filed as something else can be put right from here: the same
     // Review identity page that holds "Change system permanently".
-    summary.primary_action =
-        (kind == KnownUnplayable::Xbox360DiscInZip).then_some(super::ReadinessAction::ChooseSystem);
+    summary.primary_action = match kind {
+        KnownUnplayable::Xbox360DiscInZip => Some(super::ReadinessAction::ChooseSystem),
+        KnownUnplayable::XboxDiscInZip | KnownUnplayable::Xbox360DiscInZipFiled => {
+            Some(super::ReadinessAction::PlayFromZip)
+        }
+        _ => None,
+    };
     summary.warnings.clear();
     summary.findings = vec![Finding {
         cause,
@@ -452,12 +457,11 @@ mod tests {
         // Once filed as Xbox 360 it neither blames xemu nor asks again.
         let mut filed = super::super::not_started_summary();
         note_known_unplayable(&mut filed, &x360, Some("Xbox360"));
-        assert!(
-            filed.headline.starts_with("Xenia needs"),
-            "{}",
-            filed.headline
+        assert_eq!(filed.headline, "Play this disc from its ZIP");
+        assert_eq!(
+            filed.primary_action,
+            Some(super::super::ReadinessAction::PlayFromZip)
         );
-        assert_eq!(filed.primary_action, None);
         // Damaged or cut-off archives prove nothing and are never read further.
         std::fs::write(dir.path().join("cut.zip"), b"PK\x05\x06 short").unwrap();
         assert_eq!(inspect(&dir.path().join("cut.zip")), None);
@@ -476,8 +480,13 @@ mod tests {
             summary.primary_action = Some(super::super::ReadinessAction::CheckGamesFolder);
             apply(&mut summary, kind);
             assert_eq!(summary.status, State::Blocked);
-            let fix = (kind == KnownUnplayable::Xbox360DiscInZip)
-                .then_some(super::super::ReadinessAction::ChooseSystem);
+            let fix = match kind {
+                KnownUnplayable::XboxDiscInZip => Some(super::super::ReadinessAction::PlayFromZip),
+                KnownUnplayable::Xbox360DiscInZip => {
+                    Some(super::super::ReadinessAction::ChooseSystem)
+                }
+                _ => None,
+            };
             assert_eq!(summary.primary_action, fix, "{kind:?}");
             assert_eq!(summary.findings.len(), 1);
             assert_eq!(summary.findings[0].fix, None);
@@ -494,7 +503,7 @@ mod tests {
         assert!(title.contains("Xbox 360"));
         assert!(why.contains("extracting, converting or rescanning it will not help"));
         let (_, _, why) = words(KnownUnplayable::XboxDiscInZip);
-        assert!(why.contains("rescanning the ZIP will not make it playable"));
+        assert!(why.contains("temporary copy"));
     }
 
     #[test]

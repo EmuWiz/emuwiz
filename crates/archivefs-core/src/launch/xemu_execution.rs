@@ -589,6 +589,20 @@ pub struct LaunchedXemuProcess {
     pub pid: u32,
     pub command_facts: XemuLaunchCommandFacts,
     watched: WatchedProcess,
+    /// A disc taken out of a ZIP, kept for as long as the emulator runs.
+    staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
+}
+
+impl Drop for LaunchedXemuProcess {
+    fn drop(&mut self) {
+        // Never pull the disc from under a game that is still running; the
+        // next unpack or mount clears up after it.
+        if self.watched.poll().is_none()
+            && let Some(staged) = self.staged.take()
+        {
+            staged.keep();
+        }
+    }
 }
 
 impl LaunchedXemuProcess {
@@ -596,6 +610,9 @@ impl LaunchedXemuProcess {
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.staged = None;
+        }
         self.watched.poll()
     }
 
@@ -623,6 +640,7 @@ pub fn spawn_xemu(command: XemuCommand) -> Result<LaunchedXemuProcess, XemuLaunc
         pid: watched.pid,
         command_facts: facts,
         watched,
+        staged: None,
     })
 }
 
@@ -640,6 +658,133 @@ pub fn preflight_and_launch_xemu(
 ) -> Result<LaunchedXemuProcess, XemuLaunchExecutionError> {
     let command = preflight_xemu_launch(request, roots)?;
     Ok(spawn_xemu(command)?)
+}
+
+/// The xemu that Play from ZIP would start. It has to be the one ordinary
+/// Play uses: each xemu setup has its own virtual hard drive, and Xbox saves
+/// are inside it. Asked before a disc is unpacked, so a missing or unclear
+/// choice costs no time or disk space.
+pub fn xemu_for_disc(
+    roots: &XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+) -> Result<(String, PathBuf), String> {
+    let found = discover_xemu_profiles(roots)
+        .profiles
+        .iter()
+        .filter_map(|profile| {
+            let binding = crate::patch_manager::resolve_xemu_native_launch_binding(profile).ok()?;
+            Some(Startable {
+                profile_id: profile.profile_id.clone(),
+                executable: binding.executable,
+                flatpak: profile.installation_type
+                    == crate::patch_manager::XemuInstallationType::FlatpakUser,
+            })
+        })
+        .collect();
+    pick_xemu(found, remembered, &roots.explicit_executables)
+}
+
+struct Startable {
+    profile_id: String,
+    executable: PathBuf,
+    flatpak: bool,
+}
+
+/// The saved choice, else the chosen program, else the Flatpak (the default
+/// ordinary Play uses), else the only one there is. Never a guess between two.
+fn pick_xemu(
+    mut found: Vec<Startable>,
+    remembered: Option<&str>,
+    chosen: &[PathBuf],
+) -> Result<(String, PathBuf), String> {
+    if found.is_empty() {
+        return Err("no xemu that can be started was found; set it up in Emulator Setup".into());
+    }
+    let index = match remembered {
+        Some(id) => found
+            .iter()
+            .position(|one| one.profile_id == id)
+            .ok_or("the xemu you chose to use cannot be started; choose again in Emulator Setup")?,
+        None => found
+            .iter()
+            .position(|one| chosen.contains(&one.executable))
+            .or_else(|| found.iter().position(|one| one.flatpak))
+            .or_else(|| (found.len() == 1).then_some(0))
+            .ok_or(
+                "there is more than one xemu here, each with its own virtual hard drive and \
+                 saves; choose one in Emulator Setup",
+            )?,
+    };
+    let one = found.swap_remove(index);
+    Ok((one.profile_id, one.executable))
+}
+
+#[cfg(test)]
+mod disc_choice_tests {
+    use super::*;
+
+    fn two() -> Vec<Startable> {
+        [
+            ("native", "/a/xemu-kvm", false),
+            ("flatpak", "/usr/bin/flatpak", true),
+        ]
+        .map(|(id, executable, flatpak)| Startable {
+            profile_id: id.into(),
+            executable: executable.into(),
+            flatpak,
+        })
+        .into()
+    }
+
+    #[test]
+    fn a_zip_uses_the_same_xemu_and_hard_drive_as_ordinary_play() {
+        // The first one found is not taken just for being first.
+        assert_eq!(pick_xemu(two(), None, &[]).unwrap().0, "flatpak");
+        assert_eq!(pick_xemu(two(), Some("native"), &[]).unwrap().0, "native");
+        let chosen = [PathBuf::from("/a/xemu-kvm")];
+        assert_eq!(pick_xemu(two(), None, &chosen).unwrap().0, "native");
+        // A saved choice that cannot start never falls through to another drive.
+        assert!(pick_xemu(two(), Some("gone"), &[]).is_err());
+        let mut natives = two();
+        natives[1].flatpak = false;
+        assert!(pick_xemu(natives, None, &[]).is_err());
+    }
+}
+
+/// Starts xemu on a disc image staged from a ZIP (see
+/// [`crate::disc_zip_stage`]). The staged file goes through the same checks as
+/// any `.iso`; its identity is read from it here, because a ZIP's cannot be.
+pub fn launch_xemu_from_zip(
+    staged: crate::zip_cartridge_stage::StagedCartridge,
+    roots: &XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+) -> Result<LaunchedXemuProcess, String> {
+    let path = staged.path().to_path_buf();
+    let report = crate::launch::linked_content::inspect_row_identity(
+        &path,
+        Some(XEMU_SUPPORTED_PLATFORM_ID),
+    );
+    let (CanonicalIdentityStatus::Resolved(identity), _) =
+        canonical_identity_from_game_report(&report)
+    else {
+        return Err("the disc in this ZIP could not be identified as an Xbox game".into());
+    };
+    let title_id = report
+        .verified_xbox_title_id()
+        .ok_or("the disc in this ZIP has no readable Xbox title ID")?;
+    let (profile_id, expected_executable) = xemu_for_disc(roots, remembered)?;
+    let request = XemuLaunchRequest {
+        selected_content_path: path,
+        expected_platform_id: identity.platform_id.clone(),
+        expected_game_key: identity.game_key.clone(),
+        expected_xbox_title_id: title_id.to_string(),
+        profile_id,
+        expected_executable,
+    };
+    let mut process =
+        preflight_and_launch_xemu(&request, roots).map_err(|error| format!("{error:?}"))?;
+    process.staged = Some(staged);
+    Ok(process)
 }
 
 #[cfg(test)]

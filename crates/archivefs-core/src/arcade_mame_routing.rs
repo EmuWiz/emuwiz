@@ -1233,6 +1233,7 @@ fn bad_verdict(
 ) -> Result<String, ArcadeMameVerdict> {
     let mut deps: Vec<String> = Vec::new();
     let mut own_missing: Vec<String> = Vec::new();
+    let mut dep_files: Vec<String> = Vec::new();
     let mut wrong: Vec<String> = Vec::new();
     let mut wrong_files: Vec<&str> = Vec::new();
     let mut optional_bios_missing: Vec<&str> = Vec::new();
@@ -1264,6 +1265,7 @@ fn bad_verdict(
                 if !deps.contains(dep) {
                     deps.push(dep.clone());
                 }
+                dep_files.push(format!("{dep}/{label}"));
             }
             VerifyProblemKind::NotFound { dependency: None } => own_missing.push(label),
             VerifyProblemKind::IncorrectLength | VerifyProblemKind::IncorrectChecksum => {
@@ -1286,8 +1288,9 @@ fn bad_verdict(
     }
     if !deps.is_empty() {
         parts.push(format!(
-            "needs BIOS/device set {} which MAME could not find",
-            list(&deps)
+            "needs BIOS/device set {} which MAME could not find (missing: {})",
+            list(&deps),
+            list(&dep_files)
         ));
     }
     if !wrong.is_empty() {
@@ -1663,6 +1666,22 @@ pub fn probe_arcade_set(
     cancel: &AtomicBool,
 ) -> ArcadeProbe {
     probe_arcade_set_traced(executable, set, set_dir, extra_rompaths, timeout, cancel).0
+}
+
+/// The set `name` takes its shared ROMs from (`romof`), by MAME's own data.
+/// Used to follow a clone's parent to the BIOS set behind it.
+pub fn machine_rom_of(
+    executable: &Path,
+    name: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    if !is_probe_safe_set_name(name) {
+        return None;
+    }
+    let args = ["-noreadconfig", "-nowriteconfig", "-listxml", name].map(OsString::from);
+    let output = run_bounded(executable, &args, timeout, cancel).ok()?;
+    parse_machine_facts(&output.text, name).ok()??.rom_of
 }
 
 /// [`probe_arcade_set`] plus what each MAME run did. The probe it returns is

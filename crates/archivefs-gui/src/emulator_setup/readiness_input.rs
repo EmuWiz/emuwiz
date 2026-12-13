@@ -65,6 +65,110 @@ pub(crate) struct ReadinessSources<'a> {
     pub(crate) firmware_use: super::firmware_answers::FirmwareUse,
 }
 
+/// Where to look for the emulator that plays a zipped disc, for `system`
+/// ("Xbox" or "Xbox360"). The same places the Launch page looks.
+pub(crate) fn disc_zip_roots(
+    readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
+    system: &str,
+) -> Option<launch_readiness_page::disc_zip::DiscZipRoots> {
+    use launch_readiness_page::disc_zip::DiscZipRoots;
+    if system.eq_ignore_ascii_case("Xbox360") {
+        let (roots, _) = xenia_launch_discovery(
+            &readiness.xenia_profiles,
+            readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
+            archivefs_core::patch_manager::xenia_data_home_from_environment().as_deref(),
+        );
+        return Some(DiscZipRoots::Xbox360(roots));
+    }
+    if system.eq_ignore_ascii_case("Xbox") {
+        return xemu_launch_roots(
+            readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu),
+            managed_appimage_explicit_executables(
+                &discover_managed_appimage_installations(),
+                "xemu",
+            ),
+        )
+        .map(|roots| {
+            let remembered = readiness
+                .remembered_emulator_profiles
+                .iter()
+                .find(|profile| profile.adapter == "xemu")
+                .map(|profile| profile.profile_id.clone());
+            DiscZipRoots::Xbox(roots, remembered)
+        });
+    }
+    None
+}
+
+/// The xemu setups Play may use, and which one it takes when the player has
+/// saved none: the chosen program's, or else the Flatpak's.
+fn xemu_profile_inputs(
+    roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    chosen: Option<&std::path::Path>,
+) -> (
+    Vec<archivefs_core::launch::StandaloneProfileInput>,
+    Option<String>,
+) {
+    let discovery = archivefs_core::patch_manager::discover_xemu_profiles(roots);
+    let default_profile = match chosen {
+        Some(chosen) => discovery
+            .profiles
+            .iter()
+            .find(|profile| {
+                archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
+                    .is_ok_and(|binding| binding.executable == chosen)
+            })
+            .map(|profile| profile.profile_id.clone()),
+        None => discovery
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile.installation_type
+                    == archivefs_core::patch_manager::XemuInstallationType::FlatpakUser
+                    && profile.eligible
+                    && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
+                        .is_ok()
+            })
+            .map(|profile| profile.profile_id.clone()),
+    };
+    let inputs = discovery
+        .profiles
+        .iter()
+        .map(|profile| archivefs_core::launch::StandaloneProfileInput {
+            adapter_id: "xemu",
+            profile_id: profile.profile_id.clone(),
+            profile_path: Some(profile.configuration_path.clone()),
+            eligible: profile.eligible,
+            // xemu's command planner performs its own MCPX/BIOS/EEPROM/HDD
+            // health validation during preflight.
+            firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
+        })
+        .collect();
+    (inputs, default_profile)
+}
+
+/// Where Play looks for xemu. A program chosen in Emulator Setup is the only
+/// executable considered, so a PATH or managed copy cannot make it ambiguous.
+fn xemu_launch_roots(
+    chosen: Option<&std::path::Path>,
+    managed: Vec<std::path::PathBuf>,
+) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+    let mut roots =
+        archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment().ok()?;
+    if let Some(chosen) = chosen {
+        roots.explicit_executables = vec![chosen.to_path_buf()];
+        roots.path_override = Some(Vec::new());
+        roots.appimage_directory = None;
+    } else {
+        roots.explicit_executables.extend(managed);
+    }
+    Some(roots)
+}
+
 /// Shown on a GameCube or Wii route while the disc's header has not been
 /// read yet, or its storage is not answering.
 const NKIT_NOT_CHECKED_YET: &str = "EmuWiz has not been able to check this disc's format yet. Launch is offered once its storage has answered.";
@@ -244,8 +348,23 @@ impl ReadinessSources<'_> {
         // Only a catalogued Arcade set folder is ever handed to MAME here; any
         // other game (ScummVM, DOS, PS3 ...) never reaches the probe and its
         // identity is left exactly as the other routes resolved it.
-        let arcade_target =
-            arcade_probe_target(focused, self.is_arcade_set_directory, mame_executable);
+        // ZIP sets of the Arcade system are judged by the installed MAME too:
+        // the catalogue says which game a set is, not whether this MAME runs it.
+        let is_arcade_set = |path: &Path| {
+            is_arcade_set_path(path, self.is_arcade_set_directory, self.platform_hint)
+        };
+        let arcade_target = arcade_probe_target(focused, &is_arcade_set, mame_executable);
+        let catalogue_state = mame_set_resolutions.first().map(|r| r.state.clone());
+        // A file name is a hint: it never replaces what the catalogue verified.
+        let renamed = arcade_target.and_then(|(path, _)| {
+            crate::arcade_mame_probe::renamed_set(
+                path,
+                mame_set_resolutions
+                    .first()
+                    .map(|r| r.identity.game_name.as_str()),
+            )
+        });
+        let arcade_target = arcade_target.filter(|_| renamed.is_none());
         // Selection moved on: stop foreground probes for any other folder.
         crate::arcade_mame_probe::cancel_foreground_except(arcade_target.map(|(path, _)| path));
         let mut arcade_probe = None;
@@ -1567,39 +1686,18 @@ impl ReadinessSources<'_> {
                 }
             }));
         }
-        // Owner-approved default (2026-11-08): the configured xemu Flatpak is
-        // the preferred original-Xbox emulator. Used only when the user has
-        // saved no xemu choice, and only when its launch binding is proven;
-        // nothing is written to any configuration.
+        // The program chosen in Emulator Setup decides which xemu Play uses.
+        // With no choice, the owner-approved default (2026-11-08) is the
+        // configured Flatpak. Nothing is written to any configuration.
         let mut xemu_default_profile: Option<String> = None;
-        if let Ok(roots) =
-            archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment()
-        {
-            let discovery = archivefs_core::patch_manager::discover_xemu_profiles(&roots);
-            xemu_default_profile = discovery
-                .profiles
-                .iter()
-                .find(|profile| {
-                    profile.installation_type
-                        == archivefs_core::patch_manager::XemuInstallationType::FlatpakUser
-                        && profile.eligible
-                        && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(
-                            profile,
-                        )
-                        .is_ok()
-                })
-                .map(|profile| profile.profile_id.clone());
-            standalone_profiles.extend(discovery.profiles.iter().map(|profile| {
-                archivefs_core::launch::StandaloneProfileInput {
-                    adapter_id: "xemu",
-                    profile_id: profile.profile_id.clone(),
-                    profile_path: Some(profile.configuration_path.clone()),
-                    eligible: profile.eligible,
-                    // xemu's command planner performs its own MCPX/BIOS/
-                    // EEPROM/HDD health validation during preflight.
-                    firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
-                }
-            }));
+        let chosen_xemu = self
+            .readiness
+            .emulator_setup_overrides
+            .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu);
+        if let Some(roots) = xemu_launch_roots(chosen_xemu, managed_xemu_appimages.clone()) {
+            let (inputs, default_profile) = xemu_profile_inputs(&roots, chosen_xemu);
+            xemu_default_profile = default_profile;
+            standalone_profiles.extend(inputs);
         }
         if let Some(inspection) = self.readiness.cemu.inspection_for(focused) {
             standalone_profiles.extend(inspection.profiles.iter().map(|profile| {
@@ -1874,29 +1972,23 @@ impl ReadinessSources<'_> {
                         }),
                     }
                 });
-        let xemu_context =
-            archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment()
-                .ok()
-                .map(|mut roots| {
-                    // Already-validated EmuWiz-managed xemu AppImage (if any)
-                    // as a caller-confirmed explicit executable. The Xbox
-                    // BIOS/MCPX/EEPROM/HDD readiness stays independent - it
-                    // is validated by the xemu command planner at preflight,
-                    // not here. Empty -> no-op, behaviour unchanged.
-                    roots
-                        .explicit_executables
-                        .extend(managed_xemu_appimages.iter().cloned());
-                    launch_readiness_page::XemuLaunchContext {
-                        discovery: archivefs_core::patch_manager::discover_xemu_profiles(&roots),
-                        roots,
-                        verified_xbox_title_id: verified_facts.iter().find_map(|fact| match fact {
-                            archivefs_core::launch::VerifiedIdentityFact::XboxTitleId(id) => {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        }),
-                    }
-                });
+        // The chosen program, else an already-validated EmuWiz-managed
+        // AppImage. MCPX/BIOS/EEPROM/HDD readiness stays separate: the xemu
+        // command planner checks it at preflight.
+        let xemu_context = xemu_launch_roots(
+            self.readiness
+                .emulator_setup_overrides
+                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu),
+            managed_xemu_appimages.clone(),
+        )
+        .map(|roots| launch_readiness_page::XemuLaunchContext {
+            discovery: archivefs_core::patch_manager::discover_xemu_profiles(&roots),
+            roots,
+            verified_xbox_title_id: verified_facts.iter().find_map(|fact| match fact {
+                archivefs_core::launch::VerifiedIdentityFact::XboxTitleId(id) => Some(id.clone()),
+                _ => None,
+            }),
+        });
         let melonds_context =
             archivefs_core::patch_manager::MelonDsProfileDiscoveryRoots::from_environment()
                 .ok()
@@ -2149,7 +2241,10 @@ impl ReadinessSources<'_> {
             &amiberry_refusals,
         );
         if let Some(probe) = &arcade_probe {
-            crate::arcade_mame_probe::apply_warnings(&mut plan, probe);
+            crate::arcade_mame_probe::apply_verdict(&mut plan, probe, catalogue_state);
+        }
+        if let Some(blocker) = renamed {
+            crate::arcade_mame_probe::refuse(&mut plan, blocker);
         }
         refine_arcade_set_blocker(
             &mut plan,
@@ -2425,6 +2520,20 @@ fn arcade_probe_target<'a>(
 ) -> Option<(&'a Path, &'a Path)> {
     let path = focused.filter(|path| is_arcade_set_directory(path))?;
     Some((path, executable?))
+}
+
+/// A catalogued arcade set folder, or a ZIP the library files under Arcade.
+/// Any other ZIP is never handed to MAME.
+fn is_arcade_set_path(
+    path: &Path,
+    is_set_directory: &dyn Fn(&Path) -> bool,
+    platform_hint: &dyn Fn(&Path) -> Option<String>,
+) -> bool {
+    is_set_directory(path)
+        || (path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            && platform_hint(path).as_deref() == Some("Arcade"))
 }
 
 /// Says precisely what is missing for the MAME route when RetroArch refused an
@@ -3121,6 +3230,19 @@ mod arcade_set_shape_tests {
     }
 
     #[test]
+    fn only_arcade_zips_and_set_folders_reach_mame() {
+        let not_a_folder = |_: &Path| false;
+        let hint = |platform: &'static str| move |_: &Path| Some(platform.to_string());
+        let zip = Path::new("/lib/arcade/galaga.ZIP");
+        assert!(is_arcade_set_path(zip, &not_a_folder, &hint("Arcade")));
+        assert!(!is_arcade_set_path(zip, &not_a_folder, &hint("NES")));
+        assert!(!is_arcade_set_path(zip, &not_a_folder, &|_| None));
+        let chd = Path::new("/lib/arcade/game.chd");
+        assert!(!is_arcade_set_path(chd, &not_a_folder, &hint("Arcade")));
+        assert!(is_arcade_set_path(chd, &|_| true, &hint("NES")));
+    }
+
+    #[test]
     fn arcade_blocker_names_exactly_what_is_missing_for_mame() {
         let detail = |plan: &archivefs_core::launch::LaunchPlan| {
             plan.candidates[0].blockers[0].detail.clone()
@@ -3215,6 +3337,42 @@ mod bbc_route_tests {
         assert_eq!(
             bbc_route_basis(None, &resolved(bbc), Path::new("/games/Chuckie Egg.uef")),
             None
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod xemu_profile_input_tests {
+    use super::xemu_profile_inputs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_chosen_xemu_is_offered_to_ordinary_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = home.join(".local/share/xemu/xemu");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("xemu.toml"), "").unwrap();
+        let program = home.join("xemu-kvm");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let roots = archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            home,
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: vec![program.clone()],
+            known_version_outputs: Default::default(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        };
+        let (inputs, default_profile) = xemu_profile_inputs(&roots, Some(&program));
+        let default_profile = default_profile.expect("the chosen program's setup is the default");
+        assert!(
+            inputs
+                .iter()
+                .any(|input| input.profile_id == default_profile && input.eligible)
         );
     }
 }
