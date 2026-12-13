@@ -176,6 +176,9 @@ pub(super) struct Game {
     /// The audited hashes behind that exact match, from the same current
     /// evidence. Only set alongside `dat_exact`.
     pub dat_exact_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
+    /// The catalogue entries and the game's own checksum behind that exact
+    /// match, also for a game inside an archive. Display and matching only.
+    pub verified_content: Option<Box<VerifiedContent>>,
     /// Hashes from this game's current saved catalogue checks, whatever they
     /// found. Used only for optional online lookups; never proof.
     pub saved_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
@@ -199,6 +202,13 @@ pub(super) struct Game {
     /// last look: it stays listed, and is not offered for play until it can.
     pub installed_unchecked: bool,
     pub(super) search: String,
+}
+
+/// What a game's current exact catalogue match says it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct VerifiedContent {
+    pub names: Vec<String>,
+    pub sha1: Option<String>,
 }
 
 pub(super) const VERIFIED_THIS_SESSION: &str = "Verified this session";
@@ -279,6 +289,7 @@ impl Game {
             dat_exact: None,
             verified_system: None,
             dat_exact_hashes: None,
+            verified_content: None,
             saved_hashes: None,
             dat_state: None,
             dat_proof_invalidated: false,
