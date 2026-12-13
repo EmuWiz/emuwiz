@@ -114,33 +114,13 @@ pub(crate) fn format_scan_completion(summary: &ScanPersistSummary) -> String {
         summary.counts.archives_unchanged,
         skipped_lines(&summary.counts),
         summary.counts.errors_count,
-    ) + &palm_data_line(summary)
+    ) + &archivefs_core::library_actions::palm_data_line(summary)
+        .map(|line| format!("\n{line}"))
+        .unwrap_or_default()
         + &scummvm_scan_lines(&summary.scummvm)
             .into_iter()
             .map(|line| format!("\n{line}"))
             .collect::<String>()
-}
-
-/// Says what a folder of Palm data files without any program is, instead of
-/// leaving a person to wonder where its games are.
-fn palm_data_line(summary: &ScanPersistSummary) -> String {
-    let count = summary
-        .skipped_files
-        .iter()
-        .filter(|file| file.is_palm_data())
-        .count();
-    if count == 0 {
-        return String::new();
-    }
-    // The retained list is bounded, so a huge folder is a minimum.
-    let least = if summary.skipped_files_truncated() {
-        "at least "
-    } else {
-        ""
-    };
-    format!(
-        "\nPalm OS: {least}{count} data files, no game found in them (a Palm game is a .prc program)"
-    )
 }
 
 /// Skipped-file lines of the scan report, one per reason, from the totals the
