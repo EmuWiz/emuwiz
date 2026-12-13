@@ -24,7 +24,7 @@ use crate::metadata_engine::evidence::title_key;
 use crate::playing_library::{RevisionNumber, format_revision};
 
 /// What EmuWiz has already saved about one library game.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnownGame {
     pub platform: String,
     /// The library's name for it. Only a hint, and not used once a catalogue
