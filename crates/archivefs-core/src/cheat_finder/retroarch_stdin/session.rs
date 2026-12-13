@@ -2038,8 +2038,9 @@ impl FinderSession {
             .and_then(|b| b.ram.as_ref())
             .ok_or("the running programs were not recorded")?;
         let core = self.core_identity.as_ref().map_err(String::clone)?;
-        let hex = core.core_sha256().iter().map(|b| format!("{b:02x}"));
-        Ok((live.live.exe_sha256().to_string(), hex.collect()))
+        let core = core.core_sha256();
+        let hex = core.iter().map(|b| format!("{b:02x}")).collect();
+        Ok((live.live.exe_sha256().to_string(), hex))
     }
 
     /// Stage A: binds a CORE_RAM session (read only). The memory was verified

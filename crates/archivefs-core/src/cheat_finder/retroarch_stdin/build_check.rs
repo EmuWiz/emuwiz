@@ -27,7 +27,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use archivefs_memscan::{MemoryBackend, Value};
+use archivefs_memscan::MemoryBackend;
 
 use super::session::{FinderEnvironment, FinderLaunch, FinderSession, seed_fingerprint};
 use crate::cheat_finder::core_ram::{self, Binding};
@@ -186,7 +186,7 @@ fn put(
     let request = WriteRequest {
         session: name.to_string(),
         address,
-        value: Value::U8(byte),
+        value: crate::cheat_finder::write::Value::U8(byte),
         kind,
     };
     match session.write_once(
