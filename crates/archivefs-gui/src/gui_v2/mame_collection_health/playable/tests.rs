@@ -10,10 +10,7 @@ fn row(set: &str, title: &str, files: SetFiles, missing: &[&str]) -> OverviewRow
 }
 
 fn page(rows: Vec<OverviewRow>) -> Playable {
-    let mut page = Playable {
-        asked_for_kept: true,
-        ..Default::default()
-    };
+    let mut page = Playable::default();
     page.set_result(Shown {
         list: Overview {
             mame: "0.264".into(),
@@ -22,6 +19,7 @@ fn page(rows: Vec<OverviewRow>) -> Playable {
         },
         played: HashSet::new(),
     });
+    page.asked_for_kept = true;
     page
 }
 
