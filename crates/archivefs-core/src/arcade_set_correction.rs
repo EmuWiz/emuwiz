@@ -494,7 +494,6 @@ fn explain(
         }
     }
     let nothing_found = probe.verify.state == VerifyState::NoOwnFiles;
-    let not_working = probe.verdict.block_reason == Some(ArcadeBlockReason::NotWorking);
     let mut condition = None;
     let mut said = Vec::new();
     let mut say = |found: ArcadeSetCondition, text: String| {
@@ -551,7 +550,7 @@ fn explain(
     let Some(condition) = condition else {
         return plain_condition(probe);
     };
-    if not_working {
+    if facts.is_preliminary() {
         let version = catalogue
             .source
             .version
@@ -560,7 +559,7 @@ fn explain(
             .map(|version| format!(" ({version})"))
             .unwrap_or_default();
         said.push(format!(
-            "Your MAME{version} also marks this game as not working yet; a newer one may play it"
+            "Your MAME{version} also marks this game as not fully working"
         ));
     }
     probe.verdict = ArcadeMameVerdict {

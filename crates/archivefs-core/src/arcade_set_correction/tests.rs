@@ -342,7 +342,7 @@ fn a_missing_shared_bios_is_named_and_found_in_an_extra_folder_under_any_archive
         "{said}"
     );
     assert!(
-        said.contains("MAME (0.264) also marks this game as not working yet"),
+        said.contains("MAME (0.264) also marks this game as not fully working"),
         "{said}"
     );
 
@@ -418,7 +418,7 @@ fn a_clone_uses_its_renamed_parent_and_device_files_wherever_the_layout_put_them
 }
 
 #[test]
-fn a_missing_disk_image_a_game_mame_does_not_know_and_one_it_cannot_run() {
+fn a_missing_disk_image_a_game_mame_does_not_know_and_unfinished_emulation() {
     let bench = Bench::new(
         &(machine(
             "name=\"gam\"",
@@ -442,7 +442,10 @@ fn a_missing_disk_image_a_game_mame_does_not_know_and_one_it_cannot_run() {
     assert_eq!(judged.condition, ArcadeSetCondition::ChdMissing);
     assert!(judged.probe.verdict.blockers[0].contains("gamdisk"));
     let judged = bench.judge("early", &bench.path("arcade/early"), &[]);
-    assert_eq!(judged.condition, ArcadeSetCondition::NotWorking);
+    assert_eq!(judged.condition, ArcadeSetCondition::Ready);
+    let verdict = &judged.probe.verdict;
+    assert_eq!(verdict.readiness, ArcadeReadiness::ReadyWithWarning);
+    assert!(verdict.warnings[0].contains("not fully working"));
     let judged = bench.judge("future", &bench.path("arcade/future"), &[]);
     assert_eq!(judged.condition, ArcadeSetCondition::NeedsOtherMame);
     assert!(judged.probe.verdict.blockers[0].starts_with("Your MAME has no game called future"));

@@ -234,17 +234,11 @@ const ARCADE_NEEDS_OTHER_FILES: Wording = Wording {
 };
 
 const ARCADE_NEEDS_OTHER_MAME: Wording = Wording {
-    cause: Cause::ArcadeSetIncomplete,
-    title: "Your MAME cannot play this game",
-    why: "The installed MAME does not know this game, or marks it as not working yet. A newer MAME may play it. Your files are unchanged.",
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Your MAME does not know this game",
+    why: "The installed MAME has no game of this name. A newer MAME may have it, or yours has it under another name. Your files are unchanged.",
     fix: Some(ReadinessAction::SetUpEmulator),
 };
-
-/// Whether MAME itself, not the files, is why a set cannot be played.
-pub(super) fn arcade_needs_other_mame(kind: LaunchBlockerKind, detail: &str) -> bool {
-    kind == LaunchBlockerKind::MameSetIncomplete
-        && (detail.starts_with("Your MAME has no game") || detail.contains("as not working ("))
-}
 
 const XEMU_NEEDS_DISC_IMAGE: Wording = Wording {
     cause: Cause::FormatUnsupported,
@@ -322,6 +316,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,
+        MameSetUnknown => ARCADE_NEEDS_OTHER_MAME,
         MameDependencyBlocked if adapter == Some("mame") => ARCADE_NEEDS_OTHER_FILES,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
@@ -455,10 +450,6 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             .map(|(wording, _)| wording)
             .or_else(|| {
                 arcade_needs_review(blocker.kind, &blocker.detail).then_some(ARCADE_NEEDS_REVIEW)
-            })
-            .or_else(|| {
-                arcade_needs_other_mame(blocker.kind, &blocker.detail)
-                    .then_some(ARCADE_NEEDS_OTHER_MAME)
             })
             .or_else(|| specific(blocker.kind, adapter));
         push(
