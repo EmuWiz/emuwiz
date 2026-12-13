@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Partition one CI tier's `cargo test` run into parallel shards.
+"""Partition one CI tier's tests into parallel shards.
 
 Each shard owns an ordered group of libtest name filters (substring matches).
 Shard k runs the tests matching any of its own filters and `--skip`s every
 filter of the shards before it; the last shard skips every filter. A test
 therefore runs in exactly one shard: the first whose group it matches, or
-the last. Every shard keeps the tier's package selection, so the unified
-feature set (and the rust-cache key) is the same as an unsharded run.
+the last. Every shard runs the same test programs, built once for the whole
+run (scripts/ci_test_programs.py).
 
   ci_test_shards.py shards TIER        JSON list of shard names
-  ci_test_shards.py packages TIER      cargo package arguments, one per line
+  ci_test_shards.py packages TIER      package arguments, one per line
   ci_test_shards.py selection SHARD    libtest arguments, one per line
   ci_test_shards.py check DIR          verify DIR/<shard>.all and DIR/<shard>.selected
 
-`check` reads `cargo test ... -- --list` output that every shard captured
-from its own build: the complete enumeration (`.all`) must be identical in
+`check` reads the `--list` output that every shard captured from its programs: the complete enumeration (`.all`) must be identical in
 every shard, and the shards' selected enumerations must be pairwise disjoint
 and together equal it. Ignored tests are listed too, so they are covered.
+Doc tests are not sharded: the build job runs all of them.
 """
 from __future__ import annotations
 
@@ -28,25 +28,23 @@ import sys
 
 # Groups balance wall time only: moving a module can shift the balance but
 # never drops or duplicates a test (the coverage job proves the partition).
-# FORGE measured-cost balance (2026-11-27): every test timed with libtest
-# --report-time, scaled per group to hosted runners (median tests-step times of
-# 29 CI runs, 2026-11-24..26), and the libtest schedule (name order, 4 threads)
-# simulated. Predicted hosted test time per shard, median runner:
-# recovery 442 s, gui-v2 441 s, rest 439 s, dat 330 s (was rest 548 s,
-# gui-v2 541 s, dat 330 s, recovery 268 s). A shard's name says what it was
-# built around; moved groups are listed after its own.
+# Measured 2026-12-13 from CI logs: each test's time recovered from the
+# completion times of libtest's schedule (name order, 4 threads), scaled to the
+# median of 24 runs per shard. Simulating that schedule reproduces the measured
+# medians of the former groups (minutes: recovery 12.6, dat 5.5, gui-v2 8.9,
+# rest 15.6) and predicts 11.8, 10.7, 10.2 and 10.5 for these. A shard's name
+# says what it was built around; moved groups are listed after its own.
 SHARDS: list[tuple[str, list[str]]] = [
-    # The longest single test (~265 s hosted) is an interrupted-apply
+    # The longest single test (about 390 s) is an interrupted-apply
     # crash-injection test; it sets this shard's floor, so the shard also
     # takes the core database group and one GUI group beside it.
-    ("recovery", ["interrupted_apply_tests::", "memory_card_inventory::",
-                  "database::", "gui_v2::tests::simple_shell_ui::"]),
-    ("dat", ["dat::"]),
-    ("gui-v2", ["gui_v2::"]),
+    ("recovery", ["interrupted_apply_tests::", "database::", "gui_v2::tests::simple_shell_ui::"]),
+    ("dat", ["dat::", "cheat_finder::", "memory_card_inventory::"]),
+    ("gui-v2", ["gui_v2::", "memory_card_manager::"]),
     ("rest", []),
 ]
 
-# The gui tier tests one crate, so it needs less compilation and has no
+# The gui tier tests one crate, so it has no
 # recovery or dat group to balance: its own partition splits that crate's
 # measured cost in two (FORGE 2026-11-27: predicted 325 / 351 s, was 541 / 131 s).
 # gui-tier-v2 takes three large gui_v2 groups; gui-tier-other takes the rest
@@ -72,6 +70,8 @@ LISTED = re.compile(r"^(.*): (test|bench)$")
 
 
 def shards(tier: str) -> list[str]:
+    if tier == "docs":
+        return []  # no test job runs
     if tier not in PACKAGES:
         raise SystemExit(f"unknown CI tier: {tier}")
     return [name for name, _ in (GUI_TIER_SHARDS if tier == "gui" else SHARDS)]

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Classify paths for CI. Prints one tier:
+#   docs       only documentation that no Rust source includes: no code checks
 #   gui, core  one crate's ordinary Rust; that crate's tests
 #   code       any other change made only of Rust source or tests of the core,
 #              gui and cli crates: every code check of the full tier, without
@@ -53,9 +54,26 @@ PACKAGING_SOURCES=(
 # The code tier needs every path to be a plain .rs file below src/ or tests/ of
 # a crate listed here and none of them a packaging source. Each path is matched
 # whole: dots are allowed only in the extension, so no ".." or hidden file.
+# Documentation that nothing builds, tests or packages: every path is docs/*.md
+# or an agent rule file, and no Rust source includes it (the CodeQL relevance
+# script decides that). README.md and CHANGELOG.md are not here: the version
+# check reads them.
+docs_only() {
+  local path
+  for path in "$@"; do
+    [[ "$path" =~ ^(docs/[A-Za-z0-9_./-]+\.md|AGENTS\.md|CLAUDE\.md)$ && "$path" != *..* ]] || return 1
+  done
+  [[ $(bash "$(dirname "${BASH_SOURCE[0]}")/codeql-rust-relevant.sh" "$@") == false ]]
+}
+
 code_or_full() {
   local path source
   for path in "$@"; do
+    # Pictures a crate embeds need the code checks, not the packaging jobs.
+    [[ "$path" =~ ^crates/archivefs-(core|gui|cli)/assets/[A-Za-z0-9_/-]+\.(png|jpg|jpeg)$ && "$path" != *//* ]] &&
+      continue
+    # Nor does documentation beside the code, unless something builds it in.
+    docs_only "$path" && continue
     [[ "$path" =~ ^crates/archivefs-(core|gui|cli)/(src|tests)/[A-Za-z0-9_/-]+\.rs$ && "$path" != *//* ]] ||
       { echo full; return; }
     for source in "${PACKAGING_SOURCES[@]}"; do
@@ -64,6 +82,11 @@ code_or_full() {
   done
   echo code
 }
+
+if docs_only "$@"; then
+  echo docs
+  exit 0
+fi
 
 saw_gui=false
 saw_core=false

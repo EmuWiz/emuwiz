@@ -52,7 +52,7 @@ class CompleteTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         step = workflow.split("- name: Run tests selected for the change", 1)[1].split("- name:", 1)[0]
         self.assertIn("set -o pipefail", step)
-        self.assertIn('--no-fail-fast -- "${selection[@]}" 2>&1 | tee "$log"', step)
+        self.assertIn('"${packages[@]}" -- "${selection[@]}" 2>&1 | tee "$log"', step)
         self.assertIn('python3 -I scripts/ci_test_run_complete.py "$log"', step)
 
 
