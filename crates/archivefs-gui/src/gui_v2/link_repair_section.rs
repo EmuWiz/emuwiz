@@ -19,8 +19,7 @@ use super::activity::{CancelPolicy, Job, Phase};
 use super::job_card;
 use super::routes::Route;
 use crate::ui::components::{
-    ActionStyle, StatusTone, action_button, banner, card, detail_row, status_badge,
-    technical_details,
+    ActionStyle, StatusTone, action_button, banner, card, detail_row, technical_details,
 };
 use archivefs_core::collection_intelligence::{LinkFinding, LinkGrade, ReconciliationReport};
 use archivefs_core::job_progress::JobProgress;
@@ -41,6 +40,8 @@ use std::time::Instant;
 pub(super) const WHAT_CHANGES: &str = "Only the links change: each repaired link is pointed at the file the check found. No game file is moved, copied, renamed or deleted. Every link's original text is recorded first, and one Undo puts every link back exactly as it was.";
 const LEFT_ALONE: &str = "Links whose file was not found for certain are left exactly as they are. A file that only shares the name is never chosen for you.";
 const ROW_HEIGHT: f32 = 22.0;
+/// The lists keep this height inside the page's own scrolling.
+const LIST_HEIGHT: f32 = 220.0;
 
 /// Where repair records are kept. Live uses EmuWiz's data folder; tests name
 /// a folder.
@@ -93,6 +94,17 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    /// `link` as the person knows it: inside its library folder.
+    fn in_library(&self, link: &Path) -> String {
+        self.library_folders
+            .iter()
+            .filter_map(|folder| link.strip_prefix(folder).ok())
+            .min_by_key(|inside| inside.components().count())
+            .unwrap_or(link)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     pub(super) fn from_report(report: &ReconciliationReport) -> Self {
         let mut preview = Self {
             library_folders: report.library_folders.clone(),
@@ -821,7 +833,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
                 ),
             );
         }
-        ui.label("A link is repaired only when the check found its file at the same place inside the folder it was moved to, and that file is older than the link.");
+        ui.label("A link is chosen for you only when the check found its file at the same place inside the folder it was moved to, and that file is older than the link.");
         ui.label(WHAT_CHANGES);
         ui.label(LEFT_ALONE);
         ui.label("The repair runs in the background, shows its progress and can be stopped; links already repaired stay repaired until you choose Undo.");
@@ -849,18 +861,19 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
     });
     if !preview.proposed.is_empty() {
         ui.label("Found where the folder was moved to (these are repaired):");
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .id_salt("link_repair_preview")
-            .max_height(220.0)
+            .max_height(LIST_HEIGHT)
+            .min_scrolled_height(LIST_HEIGHT)
             .auto_shrink([false, true])
             .show_rows(ui, ROW_HEIGHT, preview.proposed.len(), |ui, rows| {
                 for row in rows {
                     let proposed = &preview.proposed[row];
                     ui.horizontal(|ui| {
-                        ui.monospace(proposed.link.to_string_lossy());
+                        evidence(ui, state.confirmed.get(&proposed.link), "Folder moved");
+                        ui.monospace(preview.in_library(&proposed.link));
                         ui.label("->");
                         ui.monospace(proposed.new_target.to_string_lossy());
-                        evidence(ui, state.confirmed.get(&proposed.link), "same file, moved");
                     });
                 }
             });
@@ -892,20 +905,30 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
     }
 }
 
-/// How sure the found file is, for one row.
+/// How sure the found file is, first in its row so that no long path hides
+/// it. The whole answer is in the hover text.
 fn evidence(ui: &mut egui::Ui, confirmed: Option<&Confirmation>, otherwise: &str) {
-    match confirmed {
-        Some(confirmation) if confirmation.is_confirmed() => {
-            ui.scope(|ui| status_badge(ui, "Confirmed by checksum", StatusTone::Success))
-                .response
-                .on_hover_text(confirmation.describe());
+    let (said, tone) = match confirmed {
+        Some(Confirmation::SameName { .. }) => (
+            format!("{otherwise}, checksum confirmed"),
+            StatusTone::Success,
+        ),
+        Some(Confirmation::OtherName { .. }) => (
+            format!("{otherwise}, checksum is another game"),
+            StatusTone::Warning,
+        ),
+        Some(Confirmation::NotListed) => (
+            format!("{otherwise}, not in your catalogues"),
+            StatusTone::Pending,
+        ),
+        Some(Confirmation::NotRead(_)) => {
+            (format!("{otherwise}, not checked"), StatusTone::Pending)
         }
-        Some(confirmation) => {
-            ui.label(format!("{otherwise}; {}", confirmation.describe()));
-        }
-        None => {
-            ui.label(otherwise);
-        }
+        None => (otherwise.to_string(), StatusTone::Pending),
+    };
+    let shown = ui.label(egui::RichText::new(said).color(tone.color(ui)).strong());
+    if let Some(confirmation) = confirmed {
+        shown.on_hover_text(confirmation.describe());
     }
 }
 
@@ -932,10 +955,22 @@ fn name_only(ui: &mut egui::Ui, state: &mut State, preview: &Preview) {
         ui.strong("Only a file of the same name was found");
         ui.label("The same name does not prove it is the same game, so none of these is chosen for you. Tick the ones you want to point at the file shown. A file whose checksum your catalogues confirm under the same name is ticked after the checksum check, unless the link is not needed.");
         ui.horizontal_wrapped(|ui| {
-            if action_button(ui, "Tick all of these", ActionStyle::Secondary, true).clicked() {
-                state
-                    .chosen
-                    .extend(preview.by_name.iter().map(|named| named.link.clone()));
+            if action_button(
+                ui,
+                "Tick all except those not needed",
+                ActionStyle::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                state.chosen.extend(
+                    preview
+                        .by_name
+                        .iter()
+                        .map(|named| &named.link)
+                        .filter(|link| !preview.beside.contains(*link))
+                        .cloned(),
+                );
             }
             if action_button(
                 ui,
@@ -950,31 +985,32 @@ fn name_only(ui: &mut egui::Ui, state: &mut State, preview: &Preview) {
         });
         egui::ScrollArea::both()
             .id_salt("link_repair_by_name")
-            .max_height(220.0)
+            .max_height(LIST_HEIGHT)
+            .min_scrolled_height(LIST_HEIGHT)
             .auto_shrink([false, true])
             .show_rows(ui, ROW_HEIGHT, preview.by_name.len(), |ui, rows| {
                 for row in rows {
                     let named = &preview.by_name[row];
                     ui.horizontal(|ui| {
                         let mut ticked = state.chosen.contains(&named.link);
-                        if ui
-                            .checkbox(&mut ticked, named.link.to_string_lossy())
-                            .changed()
-                        {
+                        let name = egui::RichText::new(preview.in_library(&named.link)).monospace();
+                        let ticked_now = ui.checkbox(&mut ticked, "").changed();
+                        let otherwise = if preview.beside.contains(&named.link) {
+                            "Not needed"
+                        } else {
+                            "Name only"
+                        };
+                        evidence(ui, state.confirmed.get(&named.link), otherwise);
+                        if ticked_now {
                             if ticked {
                                 state.chosen.insert(named.link.clone());
                             } else {
                                 state.chosen.remove(&named.link);
                             }
                         }
+                        ui.label(name);
                         ui.label("->");
                         ui.monospace(named.new_target.to_string_lossy());
-                        let otherwise = if preview.beside.contains(&named.link) {
-                            "not needed: already in the same folder"
-                        } else {
-                            "name only"
-                        };
-                        evidence(ui, state.confirmed.get(&named.link), otherwise);
                     });
                 }
             });
@@ -1491,7 +1527,7 @@ mod tests {
         state.start_repair(&ctx, &s.preview);
         finish(&mut state);
         let results = state.results().unwrap().clone();
-        let mut draw = |state: &mut State, events: Vec<egui::Event>| {
+        let draw = |state: &mut State, events: Vec<egui::Event>| {
             let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -1519,7 +1555,7 @@ mod tests {
         );
         assert!(shown.contains(&*s.library.to_string_lossy()), "{shown}");
         let button = button.expect("the scan is offered");
-        let mut click = |state: &mut State| {
+        let click = |state: &mut State| {
             for pressed in [true, false] {
                 draw(
                     state,
@@ -1539,6 +1575,8 @@ mod tests {
         click(&mut state);
         assert_eq!(state.take_scan_request(), None, "one scan at a time");
         state.scan_running = false;
+        // A button answers only once it has been drawn enabled.
+        draw(&mut state, Vec::new());
         click(&mut state);
         assert_eq!(state.take_scan_request(), Some(vec![s.library.clone()]));
         assert_eq!(state.take_scan_request(), None, "asked for once");
@@ -1649,7 +1687,7 @@ mod tests {
             "Only a file of the same name was found",
             "none of these is chosen for you",
             "/elsewhere/Lost.st",
-            "name only",
+            "Name only",
         ] {
             assert!(shown.contains(wanted), "{wanted}: {shown}");
         }
