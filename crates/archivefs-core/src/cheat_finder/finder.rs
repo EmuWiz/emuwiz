@@ -414,6 +414,33 @@ pub fn apply_profile(
     Ok(regions)
 }
 
+/// Adds banks without a window to the regions searched, numbered after the
+/// others, and records which bank the 0xC000 window is.
+fn add_banks(regions: &mut Vec<Region>, high: u8, hidden: Vec<Region>) {
+    for r in regions.iter_mut().filter(|r| r.start == 0xC000) {
+        r.bank = Attr::new(
+            BankIdentity::Banked {
+                selector_known: true,
+                bank: Some(high.into()),
+            },
+            Provenance::VerifiedProfile,
+        );
+    }
+    for mut r in hidden {
+        r.id = RegionId(regions.len() as u32);
+        regions.push(r);
+    }
+}
+
+/// For people: what the memory at `address` is.
+fn place_name(profile: &Profile, address: u64) -> &'static str {
+    profile
+        .area_at(address)
+        .map(|a| a.name)
+        .or_else(|| super::banked::hidden_name(address))
+        .unwrap_or("memory")
+}
+
 fn region_for(id: RegionId, area: &Area, byte_order: Attr<ByteOrder>, host: &Region) -> Region {
     let p = provenance(area.labels);
     Region {
@@ -1042,11 +1069,7 @@ impl Search {
             let Some(region) = regions.iter().find(|r| r.id == c.region) else {
                 continue;
             };
-            let area = self
-                .profile
-                .area_at(c.address)
-                .map(|a| a.name)
-                .unwrap_or("memory");
+            let area = place_name(self.profile, c.address);
             let known = bank_known(region);
             all_banks_known &= known;
             let now = Self::value_in(self.last.as_deref(), region, c.address, &spec);
@@ -1181,7 +1204,7 @@ pub fn describe(
     let mut searched_ranges = Vec::new();
     let mut skipped = Vec::new();
     for r in regions {
-        let name = profile.area_at(r.start).map(|a| a.name).unwrap_or("memory");
+        let name = place_name(profile, r.start);
         let range = format!("{:#06x}-{:#06x}", r.start, r.start + r.len - 1);
         if searched(r) {
             searched_bytes += r.len;
@@ -1549,7 +1572,7 @@ impl FinderRun {
         };
         let blind = args.blind;
         let applied = apply_profile(args.profile, session.backend());
-        let regions = match applied {
+        let mut regions = match applied {
             Ok(r) => r,
             Err(reason) => {
                 let reason = kept_log::redact_credentials(&reason);
@@ -1567,12 +1590,36 @@ impl FinderRun {
                 });
             }
         };
+        // The Spectrum 128K's other RAM banks (searched from states). Without
+        // them the search still covers the memory RetroArch shows.
+        let banks_note = (args.profile.id == super::write::SPECTRUM_128K
+            && args.mode == Mode::Find)
+            .then(|| match session.enable_banks() {
+                Ok((high, hidden)) => {
+                    add_banks(&mut regions, high, hidden);
+                    format!(
+                        "All eight RAM banks are searched. 0x4000 is bank 5, 0x8000 bank 2 and \
+                         0xC000 bank {high}; the other five are listed as 0x10000 and up, and \
+                         can be searched but not changed yet."
+                    )
+                }
+                Err(why) => format!(
+                    "Only the three RAM banks RetroArch shows are searched: {}.",
+                    kept_log::redact_credentials(&why)
+                ),
+            });
         let backend = session.backend();
         let report = backend.report().clone();
         let witness = backend.witness();
         let count = MemoryBackend::frame_count(backend).ok().flatten();
         let frames = frames_reply(count, Some(witness), blind);
         let mut started = describe(args.profile, &regions, &report, frames);
+        if let Some(note) = banks_note {
+            let _ = write!(started.text, "\nNote: {note}");
+            if let Some(map) = started.json.as_object_mut() {
+                map.insert("banks".into(), json!(note));
+            }
+        }
         let search = Search::new(args.profile, report.identity.clone(), blind);
         // W2: bind writing (Fuse 48K find sessions only; reads only).
         let session_id = scratch

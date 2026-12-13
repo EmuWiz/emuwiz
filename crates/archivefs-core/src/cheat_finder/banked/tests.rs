@@ -233,3 +233,36 @@ fn the_128k_roms_and_content_rules() {
     assert!(!content_fixes_128k(Path::new("g.sna"), &vec![0; 49_179]));
     assert!(!content_fixes_128k(Path::new("g.tap"), &z80(23, 3)));
 }
+
+#[test]
+fn the_game_file_says_which_bank_it_starts_with() {
+    use std::path::Path;
+    let mut sna = vec![0u8; 131_103];
+    sna[49_181] = 0x16; // ROM 1, bank 6
+    assert_eq!(loaded_bank(Path::new("g.SNA"), &sna), Some(6));
+    let mut z80 = vec![0u8; 200];
+    z80[30] = 54;
+    z80[34] = 4;
+    z80[35] = 0x13;
+    assert_eq!(loaded_bank(Path::new("g.z80"), &z80), Some(3));
+    z80[34] = 0; // a 48K snapshot has no paging
+    assert_eq!(loaded_bank(Path::new("g.z80"), &z80), None);
+    assert_eq!(loaded_bank(Path::new("g.tap"), &[]), Some(0));
+    assert_eq!(loaded_bank(Path::new("g.trd"), &sna), None);
+}
+
+#[test]
+fn hidden_banks_have_their_own_addresses_outside_every_writable_place() {
+    for bank in 0..BANKS as u8 {
+        let at = hidden_address(bank, 0x3FFF);
+        assert_eq!(hidden_bank(at), Some(bank));
+        assert_eq!(hidden_name(at), Some(format!("RAM bank {bank}").as_str()));
+        assert!(
+            super::super::write::write_allowlist("spectrum-128k-fuse")
+                .iter()
+                .all(|s| at >= s.end)
+        );
+    }
+    assert_eq!(hidden_bank(0xFFFF), None);
+    assert_eq!(hidden_bank(hidden_address(7, 0x3FFF) + 1), None);
+}

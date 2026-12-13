@@ -429,7 +429,7 @@ pub const PROFILES: &[Profile] = &[
             Area {
                 start: 0xC000,
                 len: 0x4000,
-                name: "RAM, switchable bank (not known which)",
+                name: "RAM bank paged in when the game loaded",
                 domain: MemoryDomain::SystemRam,
                 kind: MemoryKind::Ram,
                 bank: BANK_UNKNOWN,
@@ -447,9 +447,8 @@ pub const PROFILES: &[Profile] = &[
             paused_stable: Measured::SPIKE,
         },
         notes: &[
-            "The map is the 64 KiB CPU window only; RetroArch does not say which banks are mapped.",
-            "Results at 0xC000-0xFFFF are labelled bank unknown.",
-            "No byte check: the 128K ROM start has not been measured, so the map is matched by its ranges only.",
+            "RetroArch shows three of the eight RAM banks: 5, 2, and at 0xC000 the one that was paged in when the game loaded. They stay the same for the whole session.",
+            "The machine is proved by its whole ROM before any value is changed.",
         ],
     },
     Profile {

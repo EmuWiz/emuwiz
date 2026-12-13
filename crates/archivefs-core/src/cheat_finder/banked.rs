@@ -50,6 +50,36 @@ pub const ROM_128K: [&str; 2] = [
 /// The machine addresses of the three RAM windows, in order.
 pub const WINDOWS: [u16; 3] = [0x4000, 0x8000, 0xC000];
 
+/// Where banks without a window are numbered for a search: above the
+/// machine's own 64 KiB, bank by bank. Not a machine address.
+pub const HIDDEN_BASE: u64 = 0x1_0000;
+
+/// The search address of a byte in a bank that has no window.
+pub const fn hidden_address(bank: u8, offset: u16) -> u64 {
+    HIDDEN_BASE + bank as u64 * BANK_LEN as u64 + offset as u64
+}
+
+/// The bank a search address above the machine's own belongs to.
+pub fn hidden_bank(address: u64) -> Option<u8> {
+    let bank = address.checked_sub(HIDDEN_BASE)? / BANK_LEN as u64;
+    (bank < BANKS as u64).then_some(bank as u8)
+}
+
+/// For people: the bank behind such an address.
+pub fn hidden_name(address: u64) -> Option<&'static str> {
+    const NAMES: [&str; BANKS] = [
+        "RAM bank 0",
+        "RAM bank 1",
+        "RAM bank 2",
+        "RAM bank 3",
+        "RAM bank 4",
+        "RAM bank 5",
+        "RAM bank 6",
+        "RAM bank 7",
+    ];
+    hidden_bank(address).map(|b| NAMES[usize::from(b)])
+}
+
 /// Why something was refused. Every refusal changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
@@ -362,6 +392,21 @@ pub fn is_128k_rom(rom: &[u8]) -> bool {
     let hash = Sha256::digest(rom);
     let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
     rom.len() == BANK_LEN && ROM_128K.contains(&hex.as_str())
+}
+
+/// The RAM bank paged in at 0xC000 when this game file starts: the paging
+/// byte a 128K snapshot carries, or bank 0 after the reset a tape starts
+/// from. `None`: the file does not say.
+pub fn loaded_bank(name: &std::path::Path, bytes: &[u8]) -> Option<u8> {
+    let ext = name.extension()?.to_str()?.to_ascii_lowercase();
+    let paging = match ext.as_str() {
+        "tap" | "tzx" => 0,
+        "z80" if content_fixes_128k(name, bytes) => *bytes.get(35)?,
+        // 27 bytes of header, 48 KiB, PC, then the paging byte.
+        "sna" if content_fixes_128k(name, bytes) => *bytes.get(49_181)?,
+        _ => return None,
+    };
+    Some(paging & 7)
 }
 
 /// Whether the content file itself fixes a Spectrum 128K (as

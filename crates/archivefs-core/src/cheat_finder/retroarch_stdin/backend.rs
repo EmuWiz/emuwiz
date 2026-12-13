@@ -277,6 +277,8 @@ pub struct RetroArchStdinBackend {
     witness: WitnessState,
     last_step: Option<StepVerdict>,
     ram: Option<Ram>,
+    /// Spectrum 128K: every RAM bank, from states ([`super::banks`]).
+    banks: Option<super::banks::Banks>,
 }
 
 fn identity_of(status: &ContentStatus) -> ContentIdentity {
@@ -293,6 +295,9 @@ impl RetroArchStdinBackend {
     /// only. A write changes memory behind this backend's search state; the
     /// search that follows must be told (Phase 2 W2+).
     pub(crate) fn link_mut(&mut self) -> &mut Link {
+        if let Some(banks) = self.banks.as_mut() {
+            banks.forget();
+        }
         &mut self.link
     }
 
@@ -369,6 +374,7 @@ impl RetroArchStdinBackend {
             witness: WitnessState::None,
             last_step: None,
             ram: None,
+            banks: None,
         };
         match backend.options.core_ram {
             Some(binding) => backend.verify_ram(binding, log)?,
@@ -576,7 +582,28 @@ impl RetroArchStdinBackend {
         self.status()
     }
 
-    fn raw_read(&mut self, address: u64, len: u32) -> Result<MemoryReply, BackendError> {
+    /// The paused moment the adapter is counting from; `None` while the game
+    /// may be running.
+    pub(super) fn paused_moment(&self) -> Option<(u32, u64)> {
+        self.frames
+            .live
+            .then_some((self.frames.epoch, self.frames.value))
+    }
+
+    pub(super) fn banks_mut(&mut self) -> Option<&mut super::banks::Banks> {
+        self.banks.as_mut()
+    }
+
+    pub(super) fn set_banks(&mut self, banks: super::banks::Banks) {
+        self.banks = Some(banks);
+    }
+
+    /// The link, for this adapter's own reads (what was read stays valid).
+    pub(super) fn link(&mut self) -> &mut Link {
+        &mut self.link
+    }
+
+    pub(super) fn raw_read(&mut self, address: u64, len: u32) -> Result<MemoryReply, BackendError> {
         if self.ram.is_some() {
             return self.ram_read(address, len);
         }
@@ -1068,6 +1095,12 @@ impl MemoryBackend for RetroArchStdinBackend {
                 "a read of {max_len} bytes is above the request cap ({})",
                 self.options.request_cap
             )));
+        }
+        if let Some(bytes) = self.banked_read(addr, max_len)? {
+            return Ok(ReadReply {
+                echoed_addr: addr,
+                bytes,
+            });
         }
         let segment_end = self.segment_end(addr);
         // Never ask past the segment: a segment discovery cut out of a larger

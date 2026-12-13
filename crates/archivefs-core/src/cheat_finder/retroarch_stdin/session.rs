@@ -2036,6 +2036,9 @@ impl FinderSession {
         profile_id: &str,
     ) -> Result<(SessionIdentity, Canary, MachineFact), String> {
         use super::protocol::{MemoryReply, Request};
+        if profile_id == crate::cheat_finder::write::SPECTRUM_128K {
+            return self.read_binding_128k(finder_session);
+        }
         let Some((span, expected)) = profile_canary(profile_id) else {
             return Err("writing is not available for this machine and core".into());
         };
@@ -2157,6 +2160,83 @@ impl FinderSession {
         ))
     }
 
+    /// The Spectrum 128K: the whole ROM page is read and hashed once, which
+    /// proves the machine ([`rom_128k`]); the bytes of that ROM are then read
+    /// again before every write. The game's own memory is no proof here: 128K
+    /// games overwrite P-RAMT (measured).
+    fn read_binding_128k(
+        &mut self,
+        finder_session: &str,
+    ) -> Result<(SessionIdentity, Canary, MachineFact), String> {
+        use super::protocol::{MemoryReply, Request};
+        use crate::cheat_finder::{banked, write};
+        /// Fuse publishes its memory in 2 KiB pieces; a read stops at each.
+        const PIECE: u32 = 0x800;
+        let copy = self
+            .content_copy
+            .clone()
+            .ok_or("the session's game copy could not be read, so nothing is written")?;
+        let content = fs::read(&copy)
+            .map_err(|e| format!("the session's game copy could not be read: {e}"))?;
+        let status = self
+            .backend
+            .content_status()
+            .map_err(|e| format!("the game's status could not be read: {e}"))?;
+        if profile_system(write::SPECTRUM_128K) != Some(status.system.as_str()) {
+            return Err(format!(
+                "RetroArch reports system {:?}, not this profile's",
+                status.system
+            ));
+        }
+        if status.crc32 == 0 {
+            return Err("RetroArch reports no CRC for the game, so nothing is written".into());
+        }
+        let link = self.backend.link_mut();
+        let mut rom = Vec::with_capacity(banked::BANK_LEN);
+        while rom.len() < banked::BANK_LEN {
+            let address = rom.len() as u32;
+            link.send(&[Request::ReadCoreMemory {
+                address,
+                len: PIECE,
+            }])
+            .map_err(|e| e.to_string())?;
+            match link
+                .expect_memory(super::link::BATCH_TIMEOUT, address)
+                .map_err(|e| e.to_string())?
+            {
+                MemoryReply::Bytes { bytes, .. } if bytes.len() == PIECE as usize => {
+                    rom.extend(bytes);
+                }
+                MemoryReply::Bytes { .. } => {
+                    return Err("the machine's ROM could not be read whole".into());
+                }
+                MemoryReply::Refused { message, .. } => {
+                    return Err(format!("the machine check could not be read: {message}"));
+                }
+            }
+        }
+        let found = write::rom_128k(&rom, &copy, &content)
+            .map_err(|why| format!("{why}, so nothing is written"))?;
+        Ok((
+            SessionIdentity {
+                session: finder_session.to_string(),
+                system: status.system,
+                basename: status.basename,
+                crc32: status.crc32,
+            },
+            Canary {
+                address: write::ROM_128K_CANARY.start,
+                bytes: found.canary.to_vec(),
+            },
+            MachineFact {
+                address: 0,
+                bytes: found.start.to_vec(),
+                may_differ: false,
+                what: "ROM",
+            },
+        ))
+    }
+
     /// Phase 2 W1c: one write through the crate's one protected write
     /// operation, with everything that binds it taken from the session
     /// itself: its binding (identity, canary, profile, session id), its own
@@ -2195,6 +2275,28 @@ impl FinderSession {
     /// W4: close writing for the rest of the session (after a state load).
     pub fn close_writes(&mut self, reason: &str) {
         self.write_lock.close(reason);
+    }
+
+    /// Spectrum 128K: adds the RAM banks RetroArch does not show to the
+    /// search. Returns the bank behind 0xC000 and the extra regions, or why
+    /// the search stays on the memory RetroArch shows.
+    pub fn enable_banks(&mut self) -> Result<(u8, Vec<archivefs_memscan::Region>), String> {
+        let copy = self
+            .content_copy
+            .clone()
+            .ok_or("the session's game copy could not be read")?;
+        let content = fs::read(&copy)
+            .map_err(|e| format!("the session's game copy could not be read: {e}"))?;
+        let high = crate::cheat_finder::banked::loaded_bank(&copy, &content)
+            .ok_or("this game file does not say which RAM bank it starts with")?;
+        let path = self
+            .state_slot_path()
+            .ok_or("this session has no slot path")?;
+        let regions = self
+            .backend
+            .enable_banks(path, high)
+            .map_err(|e| e.to_string())?;
+        Ok((high, regions))
     }
 
     /// W4: this session's slot file path (slot 0 in its scratch folder).

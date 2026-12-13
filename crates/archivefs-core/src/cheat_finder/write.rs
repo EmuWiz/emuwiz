@@ -275,7 +275,10 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
     match profile_id {
         "playstation-2-pcsx2" => &PS2_GAME,
         "xbox-xemu" => &XBOX_GAME,
-        "spectrum-48k-fuse" => &FUSE_48K,
+        // 128K: the same three pages. Each is ONE physical bank for the whole
+        // session (5, 2 and the bank paged in when the game file loaded), not
+        // whatever the game has paged now (measured: [`super::banked`]).
+        "spectrum-48k-fuse" | SPECTRUM_128K => &FUSE_48K,
         "game-boy-gambatte" => &GAMBATTE_WRAM,
         #[cfg(test)]
         TEST_PROFILE => &FUSE_48K,
@@ -341,7 +344,11 @@ pub fn profile_may_write(profile_id: &str) -> bool {
     }
     matches!(
         profile_id,
-        "spectrum-48k-fuse" | "game-boy-gambatte" | "playstation-2-pcsx2" | "xbox-xemu"
+        "spectrum-48k-fuse"
+            | SPECTRUM_128K
+            | "game-boy-gambatte"
+            | "playstation-2-pcsx2"
+            | "xbox-xemu"
     ) || super::core_ram::binding(profile_id).is_some()
 }
 
@@ -512,7 +519,7 @@ pub struct MachineFact {
 /// The system name RetroArch's GET_STATUS must report for the profile.
 pub fn profile_system(profile_id: &str) -> Option<&'static str> {
     match profile_id {
-        "spectrum-48k-fuse" => Some("zx_spectrum"),
+        "spectrum-48k-fuse" | SPECTRUM_128K => Some("zx_spectrum"),
         "game-boy-gambatte" => Some("game_boy"),
         #[cfg(test)]
         TEST_PROFILE => Some("zx_spectrum"),
@@ -544,6 +551,122 @@ pub fn profile_canary(profile_id: &str) -> Option<(Span, &'static [u8])> {
             &crate::cheat_finder::profiles::GAME_BOY_HEADER_LOGO,
         )),
         _ => None,
+    }
+}
+
+/// The ZX Spectrum 128K on Fuse.
+pub const SPECTRUM_128K: &str = "spectrum-128k-fuse";
+
+/// One of the 128K's two ROMs, as the bytes read again before every write.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rom128 {
+    /// SHA-256 of the whole 16 KiB ROM ([`super::banked::ROM_128K`]).
+    pub sha256: &'static str,
+    /// The 16 bytes at [`ROM_128K_CANARY`] (the canary).
+    pub canary: [u8; 16],
+    /// The 16 bytes at 0x0000 (the machine fact).
+    pub start: [u8; 16],
+}
+
+/// Where a 128K session's canary is read.
+pub const ROM_128K_CANARY: Span = Span {
+    start: 0x3868,
+    end: 0x3878,
+};
+
+/// The 128K's ROM 0 and ROM 1. Measured 2026-12-13 on four games: the page at
+/// 0x0000 is the ROM that was paged in when the game file loaded and stays
+/// that one while the game pages the other, so one ROM serves a whole
+/// session. These 32 bytes do NOT tell 128K ROM 1 from the +2's (identical
+/// there): the whole ROM is hashed once when writing is bound
+/// ([`rom_128k`]), and these then show that nothing moved.
+pub const FUSE_128K_ROMS: [Rom128; 2] = [
+    Rom128 {
+        sha256: super::banked::ROM_128K[0],
+        canary: [
+            0xFC, 0x21, 0xEC, 0x37, 0xCD, 0x33, 0x37, 0x01, 0x00, 0x15, 0xCD, 0x2B, 0x37, 0xD1,
+            0xCD, 0x7D,
+        ],
+        start: [
+            0xF3, 0x01, 0x2B, 0x69, 0x0B, 0x78, 0xB1, 0x20, 0xFB, 0xC3, 0xC7, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+    },
+    Rom128 {
+        sha256: super::banked::ROM_128K[1],
+        canary: [
+            0x01, 0x05, 0x02, 0xA1, 0x38, 0xC9, 0xDD, 0xE5, 0xFD, 0xCB, 0x01, 0x66, 0x28, 0x03,
+            0xCD, 0x42,
+        ],
+        start: [
+            0xF3, 0xAF, 0x11, 0xFF, 0xFF, 0xC3, 0xCB, 0x11, 0x2A, 0x5D, 0x5C, 0x22, 0x5F, 0x5C,
+            0x18, 0x43,
+        ],
+    },
+];
+
+/// The ROM a 128K session is bound to, from the whole ROM read live and the
+/// session's own game copy. A snapshot must itself fix a 128K machine. A
+/// tape starts the machine the core option names, and only a 128K that has
+/// just been reset shows ROM 0. Anything else (+2, +3, 48K, another clone's
+/// snapshot) is refused.
+pub fn rom_128k(
+    rom: &[u8],
+    name: &std::path::Path,
+    content: &[u8],
+) -> Result<&'static Rom128, &'static str> {
+    use sha2::{Digest, Sha256};
+    let hash: String = Sha256::digest(rom)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let found = FUSE_128K_ROMS
+        .iter()
+        .position(|r| r.sha256 == hash)
+        .ok_or("this is not a Spectrum 128K (its ROM is another machine's)")?;
+    let tape = name
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tap") || e.eq_ignore_ascii_case("tzx"));
+    if !super::banked::content_fixes_128k(name, content) && !(tape && found == 0) {
+        return Err("this game file does not start a Spectrum 128K");
+    }
+    Ok(&FUSE_128K_ROMS[found])
+}
+
+/// Whether `canary` is exactly one the profile was measured with.
+fn canary_is_profiles(profile_id: &str, canary: &Canary) -> Option<bool> {
+    let at = Span::of(canary.address, canary.bytes.len() as u32);
+    if profile_id == SPECTRUM_128K {
+        return Some(
+            at == ROM_128K_CANARY && FUSE_128K_ROMS.iter().any(|r| r.canary[..] == canary.bytes),
+        );
+    }
+    profile_canary(profile_id).map(|(span, bytes)| at == span && canary.bytes == bytes)
+}
+
+/// Whether `fact` is the profile's own kind of machine fact, for a session
+/// bound to `canary`.
+pub(crate) fn fact_is_profiles(profile_id: &str, canary: &Canary, fact: &MachineFact) -> bool {
+    if fact.bytes.is_empty() {
+        return false;
+    }
+    if profile_id == SPECTRUM_128K {
+        // Both reads must be of the SAME ROM, and neither may ever differ.
+        return fact.address == 0
+            && !fact.may_differ
+            && FUSE_128K_ROMS
+                .iter()
+                .any(|r| r.canary[..] == canary.bytes && r.start[..] == fact.bytes);
+    }
+    match profile_content_header(profile_id) {
+        Some(span) => {
+            span.start == fact.address
+                && u64::from(span.start) + fact.bytes.len() as u64 == span.end
+                && !fact.may_differ
+        }
+        None => profile_ram_fact(profile_id)
+            .is_some_and(|(at, bytes)| at == fact.address && bytes == fact.bytes.as_slice()),
     }
 }
 
@@ -1000,13 +1123,23 @@ impl Batch {
         identity: SessionIdentity,
         canary: Canary,
     ) -> Result<Self, Refusal> {
-        let Some((span, bytes)) = profile_canary(&gate.profile_id) else {
-            return Err(Refusal(
-                "the machine check for this machine is not measured yet, so nothing is written"
-                    .into(),
-            ));
-        };
-        Self::build_with_canary(gate, identity, canary, span, bytes)
+        match canary_is_profiles(&gate.profile_id, &canary) {
+            None => {
+                return Err(Refusal(
+                    "the machine check for this machine is not measured yet, so nothing is written"
+                        .into(),
+                ));
+            }
+            Some(false) => {
+                return Err(Refusal(
+                    "the machine check bytes are not this machine's".into(),
+                ));
+            }
+            Some(true) => {}
+        }
+        let span = Span::of(canary.address, canary.bytes.len() as u32);
+        let bytes = canary.bytes.clone();
+        Self::build_with_canary(gate, identity, canary, span, &bytes)
     }
 
     fn build_with_canary(

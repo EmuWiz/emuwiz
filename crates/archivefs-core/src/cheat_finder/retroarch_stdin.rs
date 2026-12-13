@@ -16,6 +16,7 @@
 //! saved or loaded.
 
 pub mod backend;
+mod banks;
 pub mod bus;
 pub mod child;
 pub mod link;

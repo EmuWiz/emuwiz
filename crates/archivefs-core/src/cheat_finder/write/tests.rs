@@ -233,18 +233,18 @@ fn spans_are_half_open() {
 #[test]
 fn only_measured_profiles_write_and_only_into_their_ram() {
     assert!(profile_may_write(PROFILE));
-    for id in [
-        "spectrum-128k-fuse",
-        "game-boy-mgba",
-        "amiga-puae",
-        "atari-st-hatari",
-        "unknown",
-    ] {
+    for id in ["game-boy-mgba", "amiga-puae", "atari-st-hatari", "unknown"] {
         assert!(!profile_may_write(id), "{id}");
         assert!(profile_canary(id).is_none(), "{id}");
         assert!(profile_ram_fact(id).is_none(), "{id}");
     }
-    assert!(write_allowlist("spectrum-128k-fuse").is_empty());
+    // 128K: the three fixed pages, never the ROM; its check is one of two
+    // whole ROMs, so it has no single canary and no RAM fact.
+    assert!(profile_may_write(SPECTRUM_128K));
+    assert!(!profile_may_savestate(SPECTRUM_128K));
+    assert_eq!(write_allowlist(SPECTRUM_128K), write_allowlist(PROFILE));
+    assert!(profile_canary(SPECTRUM_128K).is_none());
+    assert!(profile_ram_fact(SPECTRUM_128K).is_none());
     // Work RAM bank 0 and (original Game Boy, measured map only) bank 1.
     assert_eq!(
         write_allowlist("game-boy-gambatte"),
@@ -596,7 +596,7 @@ fn a_batch_needs_the_profiles_measured_canary_and_a_known_crc() {
     assert_eq!(profile_ram_fact(PROFILE), Some((0x5cb4, &[0xff, 0xff][..])));
     // Any other profile has no canary at all.
     let e = Batch::build(
-        GateOk::for_test(req(), "spectrum-128k-fuse"),
+        GateOk::for_test(req(), "atari-st-hatari"),
         identity(),
         measured,
     )
@@ -830,4 +830,60 @@ fn only_a_content_file_that_fixes_48k_skips_the_per_write_memory_size() {
     assert!(!content_fixes_48k(Path::new("g.tap"), &v1));
     assert!(!content_fixes_48k(Path::new("g.tzx"), &v1));
     assert!(!content_fixes_48k(Path::new("g.z80"), &[0; 10]));
+}
+
+/// A 128K batch carries one of the two measured ROMs' bytes, and the fact
+/// must be of the same ROM.
+#[test]
+fn a_spectrum_128k_write_needs_the_bytes_of_one_measured_rom() {
+    for rom in &FUSE_128K_ROMS {
+        let canary = Canary {
+            address: ROM_128K_CANARY.start,
+            bytes: rom.canary.to_vec(),
+        };
+        let b = Batch::build(
+            GateOk::for_test(req(), SPECTRUM_128K),
+            identity(),
+            canary.clone(),
+        )
+        .unwrap();
+        assert!(b.text.contains("READ_CORE_MEMORY 3868 16\n"), "{}", b.text);
+        for other in &FUSE_128K_ROMS {
+            let fact = |address: u32, may_differ: bool| MachineFact {
+                address,
+                bytes: other.start.to_vec(),
+                may_differ,
+                what: "ROM",
+            };
+            let same = std::ptr::eq(rom, other);
+            assert_eq!(
+                fact_is_profiles(SPECTRUM_128K, &canary, &fact(0, false)),
+                same
+            );
+            assert!(!fact_is_profiles(SPECTRUM_128K, &canary, &fact(0, true)));
+            assert!(!fact_is_profiles(SPECTRUM_128K, &canary, &fact(16, false)));
+        }
+    }
+    // The 48K ROM's bytes are another machine's.
+    let e = Batch::build(
+        GateOk::for_test(req(), SPECTRUM_128K),
+        identity(),
+        Canary {
+            address: 0x3868,
+            bytes: FUSE_48K_CANARY.to_vec(),
+        },
+    )
+    .unwrap_err();
+    assert!(e.0.contains("not this machine's"), "{e:?}");
+}
+
+#[test]
+fn only_a_whole_128k_rom_binds_a_128k_session() {
+    // A +2 ROM 1 has the same short check bytes; the whole ROM decides.
+    let mut like_plus2 = vec![0u8; 0x4000];
+    like_plus2[..16].copy_from_slice(&FUSE_128K_ROMS[1].start);
+    like_plus2[0x3868..0x3878].copy_from_slice(&FUSE_128K_ROMS[1].canary);
+    let e = rom_128k(&like_plus2, Path::new("g.sna"), &vec![0; 131_103]).unwrap_err();
+    assert!(e.contains("another machine's"), "{e}");
+    assert!(rom_128k(&[], Path::new("g.sna"), &vec![0; 131_103]).is_err());
 }
