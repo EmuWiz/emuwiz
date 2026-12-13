@@ -17,6 +17,7 @@ on:
 permissions:
   contents: write
   checks: read
+  security-events: read
 
 env:
   TARGET_TRIPLE: x86_64-linux
@@ -94,8 +95,11 @@ jobs:
         run: |
           set -euo pipefail
           git fetch -q --depth 1 origin "$WORKFLOW_SHA"
-          git show "$WORKFLOW_SHA:scripts/require-validated-commit.sh" > "$RUNNER_TEMP/require-validated-commit.sh"
-          bash "$RUNNER_TEMP/require-validated-commit.sh" "$(git rev-parse HEAD)"
+          mkdir "$RUNNER_TEMP/validate"
+          for f in require-validated-commit.sh codeql_release_gate.py codeql_release_baseline.json; do
+            git show "$WORKFLOW_SHA:scripts/$f" > "$RUNNER_TEMP/validate/$f"
+          done
+          bash "$RUNNER_TEMP/validate/require-validated-commit.sh" "$(git rev-parse HEAD)"
 
       # Pinned to the exact version .github/workflows/ci.yml and
       # rust-toolchain.toml use, so a release build is built with the same

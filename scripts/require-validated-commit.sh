@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Refuse to release or install a commit that GitHub has not fully validated:
 # `CI gate` and `Analyze (rust)` must each have succeeded on exactly this commit.
-# A skipped, cancelled, missing or running check is a refusal.
+# A skipped, cancelled, missing or running check is a refusal. So is a serious
+# CodeQL result that is not in the baseline (scripts/codeql_release_gate.py).
 #
 # usage: scripts/require-validated-commit.sh <40-character commit id>
 set -euo pipefail
@@ -19,6 +20,9 @@ for name in 'CI gate' 'Analyze (rust)'; do
     failed=1
   fi
 done
+if ((!failed)); then
+  python3 -I "$(dirname "$0")/codeql_release_gate.py" check "$1" || exit 1
+fi
 if ((failed)); then
   echo "Run it on this commit: push a branch or tag there, then 'gh workflow run ci.yml' and 'gh workflow run codeql.yml' with --ref <that ref>." >&2
   exit 1
