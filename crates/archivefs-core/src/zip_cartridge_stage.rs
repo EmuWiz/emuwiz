@@ -247,6 +247,15 @@ enum Backing {
 }
 
 impl StagedCartridge {
+    /// An unpacked file that is removed with its folder.
+    pub(crate) fn copied(dir: tempfile::TempDir, path: PathBuf) -> Self {
+        Self {
+            _backing: Backing::Copy(dir),
+            path,
+            playlist: None,
+        }
+    }
+
     pub(crate) fn mounted(mount: crate::archive_mount_stage::PrivateMount, path: PathBuf) -> Self {
         Self {
             _backing: Backing::Mount(mount),

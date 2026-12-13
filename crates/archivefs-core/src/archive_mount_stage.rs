@@ -295,7 +295,7 @@ pub(crate) fn mount_base() -> PathBuf {
 
 /// Whether some process of this user was started with a file inside `root`:
 /// an emulator that loaded its game and closed the file still counts.
-fn named_by_a_process(root: &Path) -> bool {
+pub(crate) fn named_by_a_process(root: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let mut inside = root.as_os_str().as_bytes().to_vec();
     inside.push(b'/');

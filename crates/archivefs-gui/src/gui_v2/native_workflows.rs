@@ -808,6 +808,7 @@ impl NativeWorkflows {
             .emulator_inventory_page
             .sync_blue(emulator_running);
 
+        self.app.launch_standalone.show_disc_progress(context);
         let changed = self.app.launch_retroarch.poll()
             | self.app.launch_dolphin.poll()
             | self.app.launch_pcsx2.poll()
@@ -1720,6 +1721,10 @@ impl NativeWorkflows {
         if action == ReadinessAction::PlayWithoutCheats {
             return self.play_without_cheats(context, game_id);
         }
+        if action == ReadinessAction::PlayFromZip {
+            self.play_from_zip(game_id);
+            return None;
+        }
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
@@ -1777,6 +1782,27 @@ impl NativeWorkflows {
             self.app.sources_ui.arcade_setup_requested = true;
         }
         route_for_action(action, game_id)
+    }
+
+    /// Mounts or unpacks the disc in the selected game's ZIP and starts it.
+    fn play_from_zip(&mut self, game_id: i64) {
+        if self.selected_game != Some(game_id) || self.launch_active() {
+            return;
+        }
+        let Some(zip) = self.selected.clone() else {
+            return;
+        };
+        let Some(roots) = self.filed_system(&zip).and_then(|system| {
+            crate::emulator_setup::readiness_input::disc_zip_roots(
+                &self.app.emulator_readiness,
+                system,
+            )
+        }) else {
+            return;
+        };
+        self.app.launch_standalone.start_disc_zip(
+            launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
+        );
     }
 
     /// Stage B: Play once without the cheats turned on in Game Details
@@ -6748,7 +6774,9 @@ pub(super) enum PlayOutcome {
 /// Review Identity screen.
 pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<Route> {
     match action {
-        ReadinessAction::RecheckReadiness | ReadinessAction::LookUpOnline => None,
+        ReadinessAction::RecheckReadiness
+        | ReadinessAction::LookUpOnline
+        | ReadinessAction::PlayFromZip => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
         ReadinessAction::Play
