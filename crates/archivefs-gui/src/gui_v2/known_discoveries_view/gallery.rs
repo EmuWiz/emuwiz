@@ -385,6 +385,20 @@ mod tests {
     ]}"#;
 
     #[test]
+    fn a_recipe_explore_would_refuse_is_never_offered() {
+        let sha1 = "a".repeat(40);
+        let list = parse_known_discoveries(
+            format!(
+                r#"{{"version":2,"entries":[{{"id":"h","system":"Sega - Mega Drive - Genesis","game":"A","tier":"verified","verification":"emulator_verified","kind":"note","title":"Room","section":"Lost Levels","sha1":"{sha1}","launch":{{"core":"genesis_plus_gx_libretro"}}}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(list.search("", 1)[0].playable_gap().is_some());
+        assert!(!can_explore(&exhibits(&list)[0]));
+    }
+
+    #[test]
     fn only_entries_with_a_room_are_exhibits_and_open_questions_cannot_be_played() {
         let list = parse_known_discoveries(LIST.as_bytes()).unwrap();
         let found = exhibits(&list);
