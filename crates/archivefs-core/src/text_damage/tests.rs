@@ -48,7 +48,10 @@ row GameID Description; row ------ -----------; row agi:agi-fanmade 'Fanmade AGI
     }
 
     fn repaired(&self) -> Option<PathBuf> {
-        repaired_folder_in(&self.place, &self.game, &self.scummvm).unwrap()
+        let start = folder_to_start_in(&self.place, &self.game, &self.scummvm).unwrap();
+        assert_eq!(start.repaired.is_none(), start.folder == self.game);
+        assert_eq!(start.repaired.is_none(), start.line().is_none());
+        start.repaired.map(|_| start.folder)
     }
 
     fn bytes(&self) -> Vec<(std::ffi::OsString, Vec<u8>)> {

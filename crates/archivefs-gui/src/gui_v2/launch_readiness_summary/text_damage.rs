@@ -159,7 +159,12 @@ fn apply(summary: &mut GameReadinessSummary, found: &Assessment, healthy: Option
     summary.details.extend(technical.iter().cloned());
     if found.plays_repaired() {
         if matches!(summary.status, State::Ready | State::ReadyWithWarnings) {
-            summary.warnings.insert(0, PLAYS_REPAIRED.into());
+            let line = if found.allowed {
+                text_damage::PLAYS_GUESS
+            } else {
+                text_damage::PLAYS_REPAIRED
+            };
+            summary.warnings.insert(0, line.into());
         }
         return;
     }
@@ -203,8 +208,6 @@ fn apply(summary: &mut GameReadinessSummary, found: &Assessment, healthy: Option
         technical,
     }];
 }
-
-const PLAYS_REPAIRED: &str = "Some of this game's files were damaged by an old copy that treated them as text. Play uses a copy EmuWiz repaired; your own files are not changed, and your saves stay where ScummVM keeps them.";
 
 /// Under the card: the healthy copy, and the choice about an uncertain one.
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
@@ -317,7 +320,7 @@ mod tests {
     fn a_repaired_game_keeps_play_and_says_so_once() {
         let summary = card(State::Ready, &found(Outcome::Repaired), false);
         assert!(summary.primary_action.is_some());
-        assert_eq!(summary.warnings, [PLAYS_REPAIRED]);
+        assert_eq!(summary.warnings, [text_damage::PLAYS_REPAIRED]);
         let mut tried = found(Outcome::CanTry);
         tried.allowed = true;
         assert!(card(State::Ready, &tried, false).primary_action.is_some());

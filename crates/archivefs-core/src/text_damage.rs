@@ -197,10 +197,17 @@ fn remember(place: &Path, folder: &Path, stamp: &str, assessment: &Assessment) {
     }
 }
 
+/// A game reached through a link is the same game, with the same answer.
+fn real(folder: &Path) -> Result<PathBuf, String> {
+    folder
+        .canonicalize()
+        .map_err(|error| format!("the game's folder could not be opened: {error}"))
+}
+
 /// Looks at one game folder (or recalls the answer). Reads files and runs
 /// ScummVM's detector: never call it on the drawing thread.
 pub fn assess(folder: &Path, executable: &Path) -> Result<Assessment, String> {
-    assess_in(&prepared::play_folder()?, folder, executable)
+    assess_in(&prepared::play_folder()?, &real(folder)?, executable)
 }
 
 fn assess_in(place: &Path, folder: &Path, executable: &Path) -> Result<Assessment, String> {
@@ -312,7 +319,12 @@ fn examine(place: &Path, folder: &Path, executable: &Path) -> std::io::Result<As
 /// Remembers that the player wants to try (or no longer try) a repaired copy
 /// that is partly a guess. It counts until a file of the game changes.
 pub fn allow_uncertain(folder: &Path, executable: &Path, allowed: bool) -> Result<(), String> {
-    allow_uncertain_in(&prepared::play_folder()?, folder, executable, allowed)
+    allow_uncertain_in(
+        &prepared::play_folder()?,
+        &real(folder)?,
+        executable,
+        allowed,
+    )
 }
 
 fn allow_uncertain_in(
@@ -331,35 +343,72 @@ fn allow_uncertain_in(
         .ok_or_else(|| "your choice could not be saved in the cache folder".into())
 }
 
-/// The folder Play hands to ScummVM: the repaired copy of a damaged game, made
-/// again from the game's files as they are now, or `None` for the game's own.
-pub fn repaired_folder(folder: &Path, executable: &Path) -> Result<Option<PathBuf>, String> {
-    repaired_folder_in(&prepared::play_folder()?, folder, executable)
+/// The folder ScummVM is started on for a game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFolder {
+    /// The game's own folder, or EmuWiz's repaired copy of it.
+    pub folder: PathBuf,
+    /// How sure the repaired copy is, by its least sure file. `None`: this is
+    /// the game's own folder.
+    pub repaired: Option<Grade>,
 }
 
-fn repaired_folder_in(
+impl StartFolder {
+    /// What to tell the player, when this is a repaired copy.
+    pub fn line(&self) -> Option<&'static str> {
+        self.repaired.map(|grade| match grade {
+            Grade::Exact | Grade::Consistent => PLAYS_REPAIRED,
+            Grade::Uncertain => PLAYS_GUESS,
+        })
+    }
+}
+
+pub const PLAYS_REPAIRED: &str = "Some of this game's files were damaged by an old copy that treated them as text. EmuWiz starts a copy it repaired; your own files are not changed, and your saves stay where ScummVM keeps them.";
+pub const PLAYS_GUESS: &str = "Some of this game's files were damaged by an old copy that treated them as text. EmuWiz starts the repaired copy you chose to try, part of which is a guess; your own files are not changed, and your saves stay where ScummVM keeps them.";
+
+/// Where ScummVM starts the game in `folder` (already resolved, see
+/// [`crate::launch::linked_content::resolve_launch_content`]): the folder
+/// itself, or the repaired copy of a damaged game, made again from the files
+/// as they are now. Reads files and may run ScummVM's detector: never call it
+/// on the drawing thread.
+pub fn folder_to_start(folder: &Path, executable: &Path) -> Result<StartFolder, String> {
+    let mut start = folder_to_start_in(&prepared::play_folder()?, &real(folder)?, executable)?;
+    if start.repaired.is_none() {
+        start.folder = folder.to_path_buf();
+    }
+    Ok(start)
+}
+
+fn folder_to_start_in(
     place: &Path,
     folder: &Path,
     executable: &Path,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<StartFolder, String> {
     let _one = WORK.lock().unwrap_or_else(|held| held.into_inner());
+    let own = StartFolder {
+        folder: folder.to_path_buf(),
+        repaired: None,
+    };
     let assessment = match assess_locked(place, folder, executable) {
         Ok((assessment, _)) => assessment,
         Err(error) => {
             // Nothing is known to be wrong: the game starts as it always did.
             log::warn!("{}: {error}", folder.display());
-            return Ok(None);
+            return Ok(own);
         }
     };
     if !assessment.plays_repaired() {
-        return Ok(None);
+        return Ok(own);
     }
     let rebuilt = agi::rebuild(folder);
     if rebuilt.len() != assessment.rebuilt.len() {
         return Err("the game's files changed while EmuWiz was reading them; try again".into());
     }
     prepared::prepare(place, folder, &rebuilt)
-        .map(Some)
+        .map(|made| StartFolder {
+            folder: made,
+            repaired: assessment.rebuilt.iter().map(|(_, grade)| *grade).max(),
+        })
         .map_err(|error| format!("the repaired copy could not be made: {error}"))
 }
 
@@ -383,10 +432,11 @@ pub fn detect_game(
     if !assessment.is_damaged() {
         return answer;
     }
-    let Some(repaired) = repaired_folder(folder, executable).ok().flatten() else {
-        return Err(ScummVmDetectionError::DamagedFiles);
+    let start = match folder_to_start(folder, executable) {
+        Ok(start) if start.repaired.is_some() => start.folder,
+        _ => return Err(ScummVmDetectionError::DamagedFiles),
     };
-    match detect_links_folder(&repaired, executable)?.games {
+    match detect_links_folder(&start, executable)?.games {
         mut games if games.len() == 1 && !games[0].unknown_variant => Ok(games.remove(0)),
         _ => Err(ScummVmDetectionError::DamagedFiles),
     }

@@ -117,7 +117,7 @@ pub(in super::super) fn separate() -> Made {
     put(&mut volume, 0x0a0d, b"room one", false);
     put(&mut volume, 0x0d20, b"room two", false);
     put(&mut volume, 0x210a, b"picture", false);
-    put(&mut volume, 0x0d0a, b"view", false);
+    put(&mut volume, 0x1d0a, b"view", false);
     put(&mut volume, 0x300d, b"view two", false);
     let mut pictures = index(&[Some(0x210a), None]);
     pictures.extend([0xff; 30]);
@@ -130,7 +130,7 @@ pub(in super::super) fn separate() -> Made {
             ("PICDIR".into(), pictures),
             (
                 "VIEWDIR".into(),
-                index(&[Some(0x0d0a), Some(0x300d), None, Some(0x210a)]),
+                index(&[Some(0x1d0a), Some(0x300d), None, Some(0x210a)]),
             ),
             ("SNDDIR".into(), index(&[None, None])),
             ("OBJECT".into(), objects(&NAMES)),
@@ -222,6 +222,25 @@ fn an_entry_that_leads_somewhere_either_way_is_not_certain() {
     let rebuilt = rebuild(folder.path());
     let pictures = rebuilt.iter().find(|file| file.name == "PICDIR").unwrap();
     assert!(!pictures.unique && !pictures.certain);
+}
+
+#[test]
+fn an_item_is_named_with_words_the_game_uses() {
+    // `d` and `c` swap when a line ending is read as its other half.
+    let names: Vec<(String, u8)> = ["One Keycard", "Two Keycards", "Three Keycards"]
+        .iter()
+        .chain(&["Four Keycards", "Five Keycards", "Six Keycards"])
+        .chain(&["Seven Keycards", "Eight Keycards", "Nine Keycards"])
+        .map(|name| ((*name).to_owned(), 0))
+        .collect();
+    let names: Vec<(&str, u8)> = names.iter().map(|(n, room)| (n.as_str(), *room)).collect();
+    let healthy = objects(&names);
+    let found = symbols(&copied_as_text(&healthy)).unwrap();
+    assert!(pairs(&found) > 0);
+    let nothing = BTreeSet::new;
+    let read = agi_objects::rebuild(&found, &BTreeSet::new(), &nothing).unwrap();
+    assert_eq!(read.bytes, healthy);
+    assert!(read.certain);
 }
 
 #[test]

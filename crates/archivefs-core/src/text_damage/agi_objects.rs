@@ -164,6 +164,15 @@ fn names_after(symbols: &[Symbol], table: &[u8], next: usize) -> Vec<Names> {
             return Vec::new();
         }
     }
+    // The last name may lack its zero, but only where no reading gives it one.
+    let closed = |row: &Names| {
+        row.names
+            .last()
+            .is_some_and(|name| name.iter().all(|reading| reading.last() == Some(&0)))
+    };
+    if complete.iter().any(closed) {
+        complete.retain(closed);
+    }
     complete
 }
 
@@ -173,15 +182,25 @@ fn words_of(name: &[u8]) -> impl Iterator<Item = String> + '_ {
         .map(|word| String::from_utf8_lossy(word).to_ascii_lowercase())
 }
 
-fn all_known(name: &[u8], known: &BTreeSet<String>) -> bool {
-    let mut any = false;
-    words_of(name).all(|word| {
-        any = true;
-        known.contains(&word)
-            || word
-                .strip_suffix('s')
-                .is_some_and(|single| known.contains(single))
-    }) && any
+/// How many of its words the game never uses elsewhere.
+fn unknown_words(name: &[u8], known: &BTreeSet<String>) -> usize {
+    words_of(name)
+        .filter(|word| {
+            !known.contains(word)
+                && !word
+                    .strip_suffix('s')
+                    .is_some_and(|single| known.contains(single))
+        })
+        .count()
+}
+
+/// Whether a name is written the way names are: no `~` and the like, and no
+/// star between two letters.
+fn usual(name: &[u8]) -> bool {
+    !name.iter().any(|byte| b"~`|{}[]\\^_".contains(byte))
+        && !name.windows(3).any(|near| {
+            near[1] == b'*' && near[0].is_ascii_alphabetic() && near[2].is_ascii_alphabetic()
+        })
 }
 
 /// The sign a name ends with, if it is not a letter or digit.
@@ -202,14 +221,11 @@ fn choose(
 ) -> (Vec<u8>, bool) {
     let mut left: Vec<&Vec<u8>> = readings.iter().collect();
     if left.len() > 1 {
-        // `~` and the like are printable, but no name is written with them.
-        let usual = |name: &Vec<u8>| !name.iter().any(|byte| b"~`|{}[]\\^_".contains(byte));
         if left.iter().any(|name| usual(name)) {
             left.retain(|name| usual(name));
         }
-        if left.iter().any(|name| all_known(name, known)) {
-            left.retain(|name| all_known(name, known));
-        }
+        let fewest = left.iter().map(|name| unknown_words(name, known)).min();
+        left.retain(|name| Some(unknown_words(name, known)) == fewest);
     }
     if left.len() > 1 {
         // Many games mark a kind of item by the sign after its name.
