@@ -176,6 +176,10 @@ impl App {
                 }
             },
         );
+        if installed.iter().any(|t| t.name == display_name("mame")) {
+            ui.add_space(page_kit::GAP);
+            crate::mame_folders::show(ui);
+        }
         if !rest.is_empty() {
             collapsible_section(
                 ui,
