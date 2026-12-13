@@ -15,6 +15,8 @@ use archivefs_memscan::BackendError;
 
 /// How many times a packet is sent again after the stub answers `-`.
 const RESENDS: usize = 3;
+/// The most bytes taken from the stream at once.
+const RECEIVE: usize = 64 * 1024;
 /// The most bytes read while waiting for one reply, however it is framed.
 const MAX_REPLY: usize = 4 * 1024 * 1024;
 /// Packet size assumed until the stub states its own.
@@ -27,6 +29,13 @@ pub struct GdbRemote<S> {
     stream: S,
     packet_size: usize,
     acks: bool,
+    /// The machine was resumed and has not reported a stop yet: nothing but
+    /// an interrupt may be sent (RPCS3 throws anything else away).
+    running: bool,
+    /// Bytes received and not yet used: a reply is read in blocks, not one
+    /// system call per byte.
+    received: Vec<u8>,
+    used: usize,
 }
 
 impl<S: Read + Write> GdbRemote<S> {
@@ -37,6 +46,9 @@ impl<S: Read + Write> GdbRemote<S> {
             stream,
             packet_size: DEFAULT_PACKET,
             acks: true,
+            running: false,
+            received: Vec::new(),
+            used: 0,
         };
         gdb.stream.write_all(b"+").map_err(transport)?;
         let reply = gdb.exchange(b"qSupported")?;
@@ -51,6 +63,12 @@ impl<S: Read + Write> GdbRemote<S> {
     /// The packet size in use (the stub's own, within limits).
     pub fn packet_size(&self) -> usize {
         self.packet_size
+    }
+
+    /// Asks for `bytes` of memory per packet from now on, for a stub
+    /// measured to answer more than it states (RPCS3).
+    pub fn set_read_size(&mut self, bytes: usize) {
+        self.packet_size = bytes.saturating_mul(2).saturating_add(16).min(MAX_PACKET);
     }
 
     /// Why the machine is stopped (`?`). Connecting stops it; this is the
@@ -72,6 +90,48 @@ impl<S: Read + Write> GdbRemote<S> {
                 "the address mode did not change".into(),
             ));
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream(&self) -> &S {
+        &self.stream
+    }
+
+    /// Whether the machine was resumed through this connection.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Lets the machine run (`vCont;c`). The stub answers only when it next
+    /// stops, so this waits for no reply. Measured on RPCS3, which does not
+    /// implement the older `c`. Never close the connection while running:
+    /// RPCS3 then accepts no usable connection again.
+    pub fn resume(&mut self) -> Result<(), BackendError> {
+        if self.running {
+            return Ok(());
+        }
+        self.send(b"vCont;c")?;
+        self.running = true;
+        Ok(())
+    }
+
+    /// Stops a running machine (the single byte `0x03`) and waits for the
+    /// stop reply.
+    pub fn interrupt(&mut self) -> Result<(), BackendError> {
+        if !self.running {
+            return Ok(());
+        }
+        self.stream.write_all(&[0x03]).map_err(transport)?;
+        self.stream.flush().map_err(transport)?;
+        let reply = self.reply()?;
+        if !matches!(reply.first(), Some(b'S' | b'T')) {
+            return Err(BackendError::Protocol(format!(
+                "the machine did not report a stop: {:?}",
+                String::from_utf8_lossy(&reply[..reply.len().min(32)])
+            )));
+        }
+        self.running = false;
         Ok(())
     }
 
@@ -132,6 +192,17 @@ impl<S: Read + Write> GdbRemote<S> {
 
     /// Sends one packet and returns the body of its reply.
     fn exchange(&mut self, body: &[u8]) -> Result<Vec<u8>, BackendError> {
+        if self.running {
+            return Err(BackendError::Refused(
+                "the machine is running; it must be stopped first".into(),
+            ));
+        }
+        self.send(body)?;
+        self.reply()
+    }
+
+    /// Sends one packet until the stub acknowledges it.
+    fn send(&mut self, body: &[u8]) -> Result<(), BackendError> {
         let mut packet = Vec::with_capacity(body.len() + 4);
         packet.push(b'$');
         packet.extend_from_slice(body);
@@ -146,7 +217,7 @@ impl<S: Read + Write> GdbRemote<S> {
                     _ => continue,
                 }
             }
-            return self.reply();
+            return Ok(());
         }
         Err(BackendError::Protocol(
             "the stub kept refusing the packet".into(),
@@ -202,15 +273,22 @@ impl<S: Read + Write> GdbRemote<S> {
     }
 
     fn byte(&mut self) -> Result<u8, BackendError> {
-        let mut one = [0u8; 1];
-        match self.stream.read(&mut one) {
-            Ok(0) => Err(BackendError::NotRunning),
-            Ok(_) => Ok(one[0]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                Err(BackendError::Timeout)
-            }
-            Err(e) => Err(transport(e)),
+        if self.used >= self.received.len() {
+            self.received.resize(RECEIVE, 0);
+            self.used = 0;
+            let got = match self.stream.read(&mut self.received) {
+                Ok(0) => Err(BackendError::NotRunning),
+                Ok(n) => Ok(n),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    Err(BackendError::Timeout)
+                }
+                Err(e) => Err(transport(e)),
+            };
+            self.received.truncate(*got.as_ref().unwrap_or(&0));
+            got?;
         }
+        self.used += 1;
+        Ok(self.received[self.used - 1])
     }
 }
 
