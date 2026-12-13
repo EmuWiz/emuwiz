@@ -31,7 +31,7 @@ fn contains(output: &egui::FullOutput, needle: &str) -> bool {
 }
 
 #[test]
-fn only_atari800_and_caprice32_cards_get_the_program_choice() {
+fn only_emulators_with_their_own_program_field_get_the_program_choice() {
     assert_eq!(
         NativeProgram::for_adapter("atari800"),
         Some(NativeProgram::Atari800)
@@ -40,6 +40,12 @@ fn only_atari800_and_caprice32_cards_get_the_program_choice() {
         NativeProgram::for_adapter("caprice32"),
         Some(NativeProgram::Caprice32)
     );
+    for system in PocketSystem::ALL {
+        assert_eq!(
+            NativeProgram::for_adapter(system.adapter_id()),
+            Some(NativeProgram::Pocket(system))
+        );
+    }
     for other in ["hatari", "mesen", "pcsx2", "retroarch", ""] {
         assert_eq!(NativeProgram::for_adapter(other), None, "{other}");
     }
@@ -56,6 +62,21 @@ fn the_card_offers_a_program_picker_and_says_where_the_rest_of_setup_is() {
         assert!(contains(&output, button), "{button}");
         assert!(contains(&output, "None selected"), "{button}");
         assert!(contains(&output, "Launch page"), "{button}");
+    }
+}
+
+#[test]
+fn phone_and_palm_cards_name_the_official_download_and_the_file_to_choose() {
+    for (system, file) in [
+        (PocketSystem::Phone, "freej2me_plus.jar"),
+        (PocketSystem::Palm, "\"pumpkin\""),
+    ] {
+        let output = render(
+            NativeProgram::Pocket(system),
+            &mut NativeProgramState::default(),
+        );
+        assert!(contains(&output, "Official download page"), "{system:?}");
+        assert!(contains(&output, file), "{system:?}");
     }
 }
 

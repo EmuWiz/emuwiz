@@ -236,7 +236,7 @@ fn clean_absolute(path: &Path, what: &str) -> Result<(), DosBoxSandboxError> {
 }
 
 /// Arguments shared by the real launch and the availability probe.
-fn base_arguments() -> Vec<OsString> {
+pub(crate) fn base_arguments() -> Vec<OsString> {
     fn add(args: &mut Vec<OsString>, items: &[&str]) {
         args.extend(items.iter().map(OsString::from));
     }

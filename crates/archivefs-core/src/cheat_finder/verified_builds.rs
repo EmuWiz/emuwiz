@@ -127,6 +127,32 @@ struct Stored {
     checked: Vec<CheckedBuild>,
 }
 
+/// The record as text of at most [`MAX_BYTES`], so it can always be read
+/// back. The oldest answers go first: what is gone is only checked again.
+fn text_that_fits(stored: &mut Stored) -> Result<String, String> {
+    loop {
+        let text = serde_json::to_string_pretty(stored).map_err(|e| e.to_string())?;
+        if text.len() as u64 <= MAX_BYTES {
+            return Ok(text);
+        }
+        if stored.checked.len() > 1 {
+            stored.checked.remove(0);
+            continue;
+        }
+        let oldest = stored.checked.first_mut().and_then(|build| {
+            let oldest = build.answers.iter().min_by_key(|(_, a)| a.at_unix)?;
+            let id = oldest.0.clone();
+            build.answers.remove(&id)
+        });
+        if oldest.is_none() {
+            if stored.builds.is_empty() {
+                return Err("the record of checked builds is too large to keep".into());
+            }
+            stored.builds.remove(0);
+        }
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -204,7 +230,7 @@ impl VerifiedBuilds {
             build: build.into(),
             checked_at_unix: now_unix(),
         });
-        self.save(&stored)
+        self.save(&mut stored)
     }
 
     /// What check `check` found for `ability` with exactly these programs.
@@ -295,16 +321,16 @@ impl VerifiedBuilds {
         stored.checked.push(build);
         let extra = stored.checked.len().saturating_sub(MAX_CHECKED);
         stored.checked.drain(..extra);
-        self.save(&stored)
+        self.save(&mut stored)
     }
 
-    fn save(&self, stored: &Stored) -> Result<(), String> {
+    fn save(&self, stored: &mut Stored) -> Result<(), String> {
+        let text = text_that_fits(stored)?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.folder)
             .map_err(|e| format!("{}: {e}", self.folder.display()))?;
-        let text = serde_json::to_string_pretty(stored).map_err(|e| e.to_string())?;
         // Written whole beside the record, then renamed over it.
         let staged = self
             .folder
@@ -409,6 +435,37 @@ mod tests {
             "not json"
         );
         assert!(builds.record("ps2", "../x").is_err());
+    }
+
+    #[test]
+    fn a_record_that_grows_too_large_drops_its_oldest_answers_and_stays_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builds = VerifiedBuilds::at(tmp.path());
+        builds.record("ps2", &"b".repeat(64)).unwrap();
+        let long = Verdict::Fails("why ".repeat(60_000));
+        for core in ["one", "two", "three", "four", "five", "six"] {
+            builds
+                .record_answers("gb", &[core], 1, &[(Ability::WriteMemory, long.clone())])
+                .unwrap();
+        }
+        let file = std::fs::metadata(tmp.path().join(FILE_NAME)).unwrap();
+        assert!(file.len() <= MAX_BYTES);
+        let answer = |core| builds.answer("gb", &[core], Ability::WriteMemory, 1);
+        assert_eq!(answer("one"), None, "the oldest made room");
+        assert_eq!(answer("six"), Some(long.clone()));
+        assert!(builds.is_verified("ps2", &"b".repeat(64), &[]));
+        // One build with too many answers keeps as many as fit.
+        let formats: Vec<String> = (0..6).map(|i| format!("f{i}")).collect();
+        let found: Vec<_> = formats
+            .iter()
+            .map(|f| (Ability::LoadPatch(f), long.clone()))
+            .collect();
+        builds.record_answers("gb", &["seven"], 1, &found).unwrap();
+        assert!(std::fs::metadata(tmp.path().join(FILE_NAME)).unwrap().len() <= MAX_BYTES);
+        assert_eq!(
+            builds.answer("gb", &["seven"], Ability::LoadPatch("f5"), 1),
+            Some(long)
+        );
     }
 
     #[test]

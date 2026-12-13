@@ -648,12 +648,22 @@ pub(crate) fn spawn_watched_process_captured(
 pub(crate) fn spawn_watched_process_closing_fds(
     command: &PreparedProcessCommand,
 ) -> std::io::Result<WatchedProcess> {
+    spawn_watched_process_closing_fds_until_exit(command, |_| {})
+}
+
+/// [`spawn_watched_process_closing_fds`] with a callback the watcher runs when
+/// the child has ended. What the callback owns (a lease) lives exactly as long
+/// as the child; it is dropped at once when the child cannot start.
+pub(crate) fn spawn_watched_process_closing_fds_until_exit(
+    command: &PreparedProcessCommand,
+    on_exit: impl FnOnce(&ProcessExitReport) + Send + 'static,
+) -> std::io::Result<WatchedProcess> {
     spawn_watched_process_inner(
         command,
         &[],
         &[],
         None,
-        None,
+        Some(Box::new(on_exit)),
         true,
         None,
         OutputCapture::StderrStart,

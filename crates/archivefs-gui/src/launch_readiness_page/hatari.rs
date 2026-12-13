@@ -16,6 +16,7 @@
 
 use super::*;
 use archivefs_core::dat::tosec_disk_identity::TosecDiskPlatform;
+use archivefs_core::launch::hatari_emutos;
 use archivefs_core::launch::process_spawn::{CapturedFileIdentity, WatchedProcess};
 use archivefs_core::launch::{HatariLaunchRequest, preflight_and_launch_hatari};
 use archivefs_core::patch_manager::{
@@ -42,6 +43,8 @@ enum Route {
         config_path: PathBuf,
         game_key: String,
         content_identity: CapturedFileIdentity,
+        /// The player was told EmuTOS stands in; without that it never does.
+        emutos: bool,
     },
 }
 
@@ -77,10 +80,14 @@ impl Request {
         };
         let warnings_ok = match candidate.readiness {
             LaunchReadiness::Ready => candidate.warnings.is_empty(),
-            // Only unverified-but-present TOS may warn, as on the local route.
+            // Only the TOS may warn (present but unverified, EmuTOS standing
+            // in, or what to do at the desktop), as on the local route.
             LaunchReadiness::ReadyWithWarnings => {
-                candidate.firmware == archivefs_core::launch::FirmwareReadiness::PresentUnverified
-                    && !candidate.warnings.is_empty()
+                matches!(
+                    candidate.firmware,
+                    archivefs_core::launch::FirmwareReadiness::PresentUnverified
+                        | archivefs_core::launch::FirmwareReadiness::Verified
+                ) && !candidate.warnings.is_empty()
                     && candidate.warnings.iter().all(|warning| {
                         warning.kind
                             == archivefs_core::launch::LaunchWarningKind::FirmwarePresentUnverified
@@ -122,6 +129,10 @@ impl Request {
                 config_path: config_path.clone(),
                 game_key,
                 content_identity,
+                emutos: candidate
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.detail.starts_with(hatari_emutos::NOTICE)),
             },
         })
     }
@@ -147,6 +158,20 @@ impl Request {
         }
     }
 
+    /// Every caveat of this request: the limitation, after the line that
+    /// says EmuTOS stands in when it does.
+    pub(crate) fn caveats(&self) -> Vec<&'static str> {
+        let emutos = match &self.route {
+            Route::Local { request, .. } => request.emutos.is_some(),
+            Route::Catalogue { emutos, .. } => *emutos,
+        };
+        emutos
+            .then_some(hatari_emutos::NOTICE)
+            .into_iter()
+            .chain([self.limitation()])
+            .collect()
+    }
+
     pub(crate) fn status_label(&self) -> &'static str {
         if self.is_catalogue_verified() {
             "Ready, DAT-verified disk, compatibility unverified"
@@ -156,7 +181,7 @@ impl Request {
     }
 
     pub(crate) fn execute(self) -> Result<WatchedProcess, String> {
-        let roots = HatariProfileDiscoveryRoots::from_environment()
+        let roots = hatari_emutos::launch_roots()
             .map_err(|error| format!("Hatari setup could not be located: {error}"))?;
         let (request, identity) = match self.route {
             Route::Local { request, identity } => (request, identity),
@@ -166,10 +191,11 @@ impl Request {
                 config_path,
                 game_key,
                 content_identity,
+                emutos,
             } => {
                 let (database, config) = archivefs_core::launch::default_tosec_identity_paths()
                     .ok_or("The library catalogue location is unknown.")?;
-                catalogue_request(
+                let (mut request, identity) = catalogue_request(
                     &roots,
                     &database,
                     &config,
@@ -179,7 +205,12 @@ impl Request {
                     &game_key,
                     content_identity,
                     &crate::emulator_setup::hatari_dat::tos_references,
-                )?
+                )?;
+                if emutos {
+                    request.emutos = hatari_emutos::find(request.expected_machine_model, &roots)
+                        .map(|image| image.path);
+                }
+                (request, identity)
             }
         };
         preflight_and_launch_hatari(&request, &roots, &identity).map_err(|error| match error {
@@ -279,6 +310,7 @@ pub(crate) fn request_for_identity(
             .ok()
             .map(|metadata| CapturedFileIdentity::capture(&metadata)),
         tos_references,
+        emutos: None,
     };
     Ok((launch, status))
 }

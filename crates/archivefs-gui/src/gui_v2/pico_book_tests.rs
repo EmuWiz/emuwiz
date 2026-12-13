@@ -164,3 +164,28 @@ fn a_pico_game_s_details_offer_the_book_and_other_games_do_not() {
         assert_eq!(has("Choose a folder of pages"), offered, "{platform}");
     }
 }
+
+/// Blue: the book comes before the game's facts in a narrow or enlarged
+/// window, and is drawn once at every size.
+#[test]
+fn blue_shows_the_book_once_and_above_the_facts_when_narrow() {
+    for (size, narrow) in [([1900.0, 5200.0], false), ([900.0, 5200.0], true)] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        app.library = Arc::new(super::super::library::Library::new(vec![archive(
+            51,
+            "Made Up Game",
+            Some("Sega Pico"),
+        )]));
+        app.router.current = super::super::routes::Route::Game(51);
+        frame(&context, &mut app, size);
+        let strings = text(&frame(&context, &mut app, size));
+        let at = |wanted: &str| strings.iter().position(|value| value == wanted);
+        let books = strings.iter().filter(|value| *value == "Picture book");
+        assert_eq!(books.count(), 1, "{size:?}: {strings:?}");
+        if narrow {
+            assert!(at("Picture book") < at("At a glance"), "{strings:?}");
+        }
+    }
+}

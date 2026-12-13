@@ -16,17 +16,25 @@
 //! it is worked out off it, in place on this computer's own disks); it is
 //! never launch authority: Play re-derives the identity at click time.
 use archivefs_core::dat::tosec_disk_identity::{TosecDiskLaunchIdentity, TosecDiskPlatform};
+use archivefs_core::launch::hatari_autostart::{self, DiskStart};
+use archivefs_core::launch::hatari_emutos;
 use archivefs_core::launch::input_projection::VerifiedIdentityFact;
-use archivefs_core::launch::{CanonicalIdentityStatus, StandaloneProfileInput};
+use archivefs_core::launch::{
+    CanonicalIdentityStatus, LaunchBlockerKind, LaunchCandidate, LaunchPlan, LaunchReadiness,
+    LaunchTarget, LaunchWarning, LaunchWarningKind, StandaloneProfileInput,
+};
 use archivefs_core::patch_manager::{
-    HatariIdentityState, HatariProfileDiscoveryRoots, HatariSelectedGameRequest,
-    HatariTosReference, discover_hatari_profiles, inspect_hatari_game,
+    HatariIdentityState, HatariMachineModel, HatariProfileDiscoveryRoots,
+    HatariSelectedGameRequest, HatariTosReference, HatariTosRom, discover_hatari_profiles,
+    inspect_hatari_game,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const VERDICT_REUSE: Duration = Duration::from_secs(10);
+/// Enough for any floppy image.
+const MAX_START_BYTES: u64 = 4 * 1024 * 1024;
 const TOS_REUSE: Duration = Duration::from_secs(300);
 
 /// What the catalogue says about one Atari ST disk.
@@ -237,17 +245,31 @@ pub(crate) fn tos_references(tos_path: Option<&Path>) -> Vec<HatariTosReference>
 /// itself needs only the identity and the profiles.
 #[derive(Clone, Debug)]
 pub(crate) struct HatariDatInputs {
+    verified: TosecDiskLaunchIdentity,
     pub(crate) identity: CanonicalIdentityStatus,
     pub(crate) profiles: Vec<StandaloneProfileInput>,
 }
 
 /// One planner profile per discovered Hatari profile, with firmware
 /// readiness from the configured TOS (Verified only via a trusted reference).
+///
+/// A TOS that is missing is said to be missing: EmuTOS is only brought in by
+/// [`let_emutos_stand_in`], once nothing else can play the disk.
 pub(crate) fn inputs_for(
     path: &Path,
     identity: &TosecDiskLaunchIdentity,
     roots: &HatariProfileDiscoveryRoots,
     tos_refs: &dyn Fn(Option<&Path>) -> Vec<HatariTosReference>,
+) -> Option<HatariDatInputs> {
+    inputs_with(path, identity, roots, tos_refs, false)
+}
+
+fn inputs_with(
+    path: &Path,
+    identity: &TosecDiskLaunchIdentity,
+    roots: &HatariProfileDiscoveryRoots,
+    tos_refs: &dyn Fn(Option<&Path>) -> Vec<HatariTosReference>,
+    emutos: bool,
 ) -> Option<HatariDatInputs> {
     let (status, facts) = archivefs_core::launch::tosec_disk_canonical_identity(path, identity);
     let verified_title = facts.iter().find_map(|fact| match fact {
@@ -269,7 +291,7 @@ pub(crate) fn inputs_for(
                 &[],
             );
             let references = tos_refs(config.health.tos.path.as_deref());
-            let inspection = inspect_hatari_game(
+            let mut inspection = inspect_hatari_game(
                 &profile,
                 &HatariSelectedGameRequest {
                     canonical_platform: Some("AtariST".into()),
@@ -278,6 +300,10 @@ pub(crate) fn inputs_for(
                 },
                 &references,
             );
+            if emutos && !hatari_emutos::own_tos_is_usable(&inspection.health.tos) {
+                let image = hatari_emutos::find(inspection.config.machine.model, roots);
+                hatari_emutos::stand_in(&mut inspection, image.as_ref());
+            }
             StandaloneProfileInput {
                 adapter_id: "hatari",
                 profile_id: profile.profile_id.clone(),
@@ -290,9 +316,170 @@ pub(crate) fn inputs_for(
         })
         .collect();
     Some(HatariDatInputs {
+        verified: identity.clone(),
         identity: status,
         profiles,
     })
+}
+
+/// What the player is told about a disk that plays with `tos`: EmuTOS
+/// standing in, and what to do when the disk stops at the desktop.
+pub(crate) fn notes(tos: &HatariTosRom, start: &DiskStart) -> Vec<String> {
+    let emutos = tos.sha256.as_deref().is_some_and(hatari_emutos::is_emutos);
+    let starts_one = tos
+        .path
+        .as_deref()
+        .is_some_and(hatari_autostart::tos_file_can_start);
+    emutos
+        .then(|| hatari_emutos::NOTICE.to_owned())
+        .into_iter()
+        .chain(start.at_the_desktop(starts_one))
+        .collect()
+}
+
+/// Puts `notes` on a Hatari candidate that can play, in the place of the
+/// general "TOS is present but was not verified" line.
+pub(crate) fn say(candidate: &mut LaunchCandidate, notes: &[String]) {
+    if notes.is_empty() || candidate.readiness == LaunchReadiness::Blocked {
+        return;
+    }
+    let kind = LaunchWarningKind::FirmwarePresentUnverified;
+    candidate.warnings.retain(|warning| warning.kind != kind);
+    // First: the game card has room for one line only.
+    candidate.warnings.splice(
+        0..0,
+        notes
+            .iter()
+            .map(|note| LaunchWarning::new(kind, note.clone())),
+    );
+    candidate.readiness = LaunchReadiness::ReadyWithWarnings;
+}
+
+fn is_hatari(candidate: &LaunchCandidate) -> bool {
+    matches!(
+        candidate.target,
+        LaunchTarget::Standalone {
+            adapter_id: "hatari",
+            ..
+        }
+    )
+}
+
+/// For a verified disk nothing on this machine can play because Hatari has
+/// no TOS: offers it with EmuTOS when there is one, and otherwise says what
+/// to get. A plan with anything in it that can play is never changed, so a
+/// game that already starts some way keeps starting that way.
+///
+/// `rebuild` makes the same plan again with other Hatari profiles.
+pub(crate) fn let_emutos_stand_in(
+    path: &Path,
+    inputs: &HatariDatInputs,
+    plan: &mut LaunchPlan,
+    rebuild: impl FnOnce(Vec<StandaloneProfileInput>) -> LaunchPlan,
+) {
+    if plan
+        .candidates
+        .iter()
+        .any(|candidate| candidate.readiness != LaunchReadiness::Blocked)
+    {
+        return;
+    }
+    let Ok(roots) = hatari_emutos::launch_roots() else {
+        return;
+    };
+    let_emutos_stand_in_at(path, inputs, plan, &roots, rebuild);
+}
+
+pub(crate) fn let_emutos_stand_in_at(
+    path: &Path,
+    inputs: &HatariDatInputs,
+    plan: &mut LaunchPlan,
+    roots: &HatariProfileDiscoveryRoots,
+    rebuild: impl FnOnce(Vec<StandaloneProfileInput>) -> LaunchPlan,
+) {
+    let Some(with) = inputs_with(path, &inputs.verified, roots, &|_| Vec::new(), true) else {
+        return;
+    };
+    if with.profiles.is_empty() {
+        return;
+    }
+    let mut again = rebuild(with.profiles);
+    let playable = again
+        .candidates
+        .iter()
+        .any(|c| is_hatari(c) && c.readiness != LaunchReadiness::Blocked);
+    for candidate in again.candidates.iter_mut().filter(|c| is_hatari(c)) {
+        if playable {
+            say(candidate, &[hatari_emutos::NOTICE.to_owned()]);
+        } else if let Some(blocker) = candidate
+            .blockers
+            .iter_mut()
+            .find(|blocker| blocker.kind == LaunchBlockerKind::RequiredFirmwareMissing)
+        {
+            let machine = discover_hatari_profiles(roots)
+                .profiles
+                .first()
+                .map_or(HatariMachineModel::St, |profile| {
+                    archivefs_core::launch::hatari_emutos::machine_of(profile)
+                });
+            blocker.detail = hatari_emutos::missing_message(machine, roots);
+        }
+    }
+    *plan = again;
+}
+
+/// Adds what to do at the desktop to a verified disk's Hatari candidates.
+/// The disk is read off the interface thread, once while it is unchanged.
+pub(crate) fn say_how_it_starts(path: &Path, plan: &mut LaunchPlan) {
+    if !plan.candidates.iter().any(is_hatari) {
+        return;
+    }
+    let Some(start) = crate::storage_gate::found("hatari-start", path, 0, |path| {
+        std::fs::File::open(path)
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(
+                    &mut std::io::Read::take(file, MAX_START_BYTES),
+                    &mut bytes,
+                )?;
+                Ok(hatari_autostart::disk_start(path, &bytes))
+            })
+            .unwrap_or(DiskStart::ByItself)
+    }) else {
+        return;
+    };
+    if *start == DiskStart::ByItself {
+        return;
+    }
+    let Ok(roots) = HatariProfileDiscoveryRoots::from_environment() else {
+        return;
+    };
+    let profiles = discover_hatari_profiles(&roots).profiles;
+    for candidate in plan.candidates.iter_mut().filter(|c| is_hatari(c)) {
+        // EmuTOS always starts the one program. An own TOS may be too old.
+        let emutos = candidate
+            .warnings
+            .iter()
+            .any(|warning| warning.detail.starts_with(hatari_emutos::NOTICE));
+        let own = profiles
+            .iter()
+            .find(|profile| {
+                matches!(&candidate.target, LaunchTarget::Standalone { profile_id, .. }
+                    if *profile_id == profile.profile_id)
+            })
+            .and_then(hatari_emutos::tos_path_of);
+        let starts_one =
+            emutos || own.is_some_and(|tos| hatari_autostart::tos_file_can_start(&tos));
+        let Some(hint) = start.at_the_desktop(starts_one) else {
+            continue;
+        };
+        let mut lines = Vec::new();
+        if emutos {
+            lines.push(hatari_emutos::NOTICE.to_owned());
+        }
+        lines.push(hint);
+        say(candidate, &lines);
+    }
 }
 
 /// `.st`/`.stx`: the disks main's local Hatari lane handled.

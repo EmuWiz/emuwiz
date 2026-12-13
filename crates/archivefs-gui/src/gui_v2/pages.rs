@@ -2895,6 +2895,8 @@ impl App {
                                 None
                             });
                             self.collection_dialogs(ui.ctx());
+                            // Here rather than beside Play: its pages need the width.
+                            super::pico_book::show(ui, game);
                             self.detail_body(ui, game, &key);
                         },
                     )
@@ -2910,6 +2912,7 @@ impl App {
                             super::game_detail_blue::side_card(ui, "Can I play it?", |ui| {
                                 self.detail_readiness(ui, game);
                             });
+                            super::satellaview_card::show(ui, game);
                             self.detail_museum(ui, game);
                             super::game_detail_blue::side_card(ui, "", |ui| {
                                 self.detail_readiness_notes(ui, game, latest_verification.as_deref());
@@ -2996,6 +2999,7 @@ impl App {
                 app.show_arcade_input_details(ui, game);
             };
             if blue {
+                Self::detail_play_help(ui, game);
                 self.detail_museum(ui, game);
                 rest(self, ui);
             } else {
@@ -3538,12 +3542,21 @@ impl App {
         self.game_rename_card(ui, game);
     }
 
+    /// What playing this game needs at hand: a PICO game's picture book, a
+    /// Satellaview broadcast's steps. Nothing for any other game.
+    fn detail_play_help(ui: &mut egui::Ui, game: &Game) {
+        super::pico_book::show(ui, game);
+        super::satellaview_card::show(ui, game);
+    }
+
     /// Picture retry, description, screenshots, saves, documents and the
     /// collapsed disc and ROM evidence.
     fn detail_body(&mut self, ui: &mut egui::Ui, game: &Game, key: &super::artwork::Key) {
         super::hdf_contents::show(ui, game);
-        super::pico_book::show(ui, game);
-        super::satellaview_card::show(ui, game);
+        // Blue shows these close to Play instead.
+        if !self.simple.simple_navigation() {
+            Self::detail_play_help(ui, game);
+        }
         if super::psp_iso_analyser::show(ui, game) {
             self.go(Route::Section(Section::Converter));
         }
