@@ -727,3 +727,103 @@ fn mames_place_in_the_queue_is_free_while_files_are_searched() {
         );
     }
 }
+
+#[test]
+fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
+    use crate::repair::duplicate_storage::StorageMap;
+    let bench = Bench::new("");
+    bench.put("arcade/cloud/old.bin", b"old1");
+    bench.put("arcade/near/n.bin", b"near--1");
+    let (play, roots) = (bench.path("play"), [bench.path("arcade")]);
+    let never = AtomicBool::new(false);
+    let index = rom_index::file(&play);
+    let found = |name: &str, size| rom_index::candidates(&index, name, size, None);
+    let root = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n";
+    let table = format!(
+        "{root}2 1 0:50 / {} rw - fuse.rclone remote rw\n3 1 0:51 / /emuwiz-no-such-nas rw - nfs4 nas:/ rw\n",
+        bench.path("arcade/cloud").display()
+    );
+    let local = StorageMap::from_mountinfo(root);
+    assert!(rom_index::refresh_on(&local, &play, &roots, &never));
+    assert_eq!(found("old.bin", 4).len(), 1);
+    assert!(rom_index::not_searched(&index).is_empty());
+
+    // Now "cloud" is a mount that may not answer, and one link leads to
+    // another. That one does not exist here: had it been looked at, it would
+    // have been dropped as a dead link instead of being noted.
+    bench.put("arcade/cloud/new.bin", b"new-22");
+    bench.put("arcade/near/second.bin", b"second-333");
+    for link in ["arcade/linked", "arcade/near/away.bin"] {
+        std::os::unix::fs::symlink("/emuwiz-no-such-nas/sets", bench.path(link)).unwrap();
+    }
+    std::os::unix::fs::symlink(bench.path("nothing"), bench.path("arcade/dead")).unwrap();
+    rom_index::forget_fresh(&index);
+    let mounted = StorageMap::from_mountinfo(&table);
+    assert!(rom_index::refresh_on(&mounted, &play, &roots, &never));
+    assert_eq!(found("old.bin", 4).len(), 1, "what was known is kept");
+    assert!(found("new.bin", 6).is_empty(), "not read");
+    assert_eq!(found("second.bin", 10).len(), 1, "neighbours are listed");
+    assert_eq!(
+        rom_index::not_searched(&index),
+        [bench.path("arcade/cloud"), bench.path("arcade/linked")]
+    );
+
+    // A link is followed as long as it stays on this computer's disks.
+    bench.put("elsewhere/e.bin", b"elsewhere-4444");
+    std::os::unix::fs::symlink("../elsewhere", bench.path("arcade/here")).unwrap();
+    rom_index::forget_fresh(&index);
+    assert!(rom_index::refresh_on(&mounted, &play, &roots, &never));
+    assert_eq!(found("e.bin", 14), [bench.path("arcade/here/e.bin")]);
+
+    // The whole folder on such storage: noted, and nothing is forgotten.
+    let table = format!(
+        "{root}2 1 0:50 / {} rw - nfs4 nas:/ rw\n",
+        bench.path("arcade").display()
+    );
+    rom_index::forget_fresh(&index);
+    let mounted = StorageMap::from_mountinfo(&table);
+    assert!(rom_index::refresh_on(&mounted, &play, &roots, &never));
+    assert_eq!(rom_index::not_searched(&index), roots);
+    assert_eq!(found("second.bin", 10).len(), 1);
+}
+
+#[test]
+fn a_disk_image_in_an_unrelated_set_is_found_by_its_header_and_never_by_its_name() {
+    let chd = |sha1: u8| {
+        let mut bytes = vec![0u8; 124];
+        bytes[..8].copy_from_slice(b"MComprHD");
+        bytes[8..12].copy_from_slice(&124u32.to_be_bytes());
+        bytes[12..16].copy_from_slice(&5u32.to_be_bytes());
+        bytes[32..40].copy_from_slice(&0x2_0000u64.to_be_bytes());
+        bytes[56..60].copy_from_slice(&0x2_0000u32.to_be_bytes());
+        bytes[60..64].copy_from_slice(&0x800u32.to_be_bytes());
+        bytes[64..84].fill(0x77);
+        bytes[84..104].fill(sha1);
+        bytes
+    };
+    let bench = Bench::new(&machine(
+        "name=\"gam\"",
+        &format!(
+            "{}<disk name=\"gamdisk\" sha1=\"{}\"/>{GOOD}",
+            rom("a.bin", b"aaaa", ""),
+            "11".repeat(20)
+        ),
+    ));
+    bench.put("arcade/gam/a.bin", b"aaaa");
+    bench.put("arcade/unrelated/gamdisk.chd", &chd(0x22));
+    let set = bench.path("arcade/gam");
+    let (play, roots) = (bench.path("play"), [bench.path("arcade")]);
+    let never = AtomicBool::new(false);
+    assert!(rom_index::refresh(&play, &roots, &never));
+    let judged = bench.judge("gam", &set, &[]);
+    assert_eq!(judged.condition, ArcadeSetCondition::ChdMissing);
+    assert!(judged.rompaths.is_empty(), "another disk of that name");
+
+    let right = bench.put("arcade/third/older name.chd", &chd(0x11));
+    rom_index::forget_fresh(&rom_index::file(&play));
+    assert!(rom_index::refresh(&play, &roots, &never));
+    let judged = bench.judge("gam", &set, &[]);
+    assert_eq!(judged.condition, ArcadeSetCondition::Corrected);
+    let link = judged.rompaths[0].join("gam/gamdisk.chd");
+    assert_eq!(std::fs::read_link(link).unwrap(), right);
+}

@@ -26,6 +26,7 @@ use crate::arcade_mame_routing::{
 use crate::dat::limits::DatLimits;
 use crate::dat::model::{DatGameEntry, ParsedDat};
 
+mod places;
 pub mod prepared;
 pub mod rom_index;
 mod search;
@@ -243,7 +244,14 @@ pub fn correct_arcade_set(request: &CorrectionRequest<'_>, first: ArcadeProbe) -
     let condition = if !rompaths.is_empty() {
         ArcadeSetCondition::Corrected
     } else {
-        explain(request, &facts, &catalogue, &mut probe, &found.own_sizes)
+        let condition = explain(request, &facts, &catalogue, &mut probe, &found.own_sizes);
+        if let (Some(note), Some(said)) = (
+            not_searched(&found.not_searched),
+            probe.verdict.blockers.first_mut(),
+        ) {
+            said.push_str(&note);
+        }
+        condition
     };
     Corrected {
         probe,
@@ -512,6 +520,19 @@ fn names(files: &[&str]) -> String {
         0 => shown,
         more => format!("{shown} and {more} more"),
     }
+}
+
+/// Says which arcade folders nobody looked in.
+fn not_searched(folders: &[PathBuf]) -> Option<String> {
+    let more = match folders.len() {
+        0 => return None,
+        1 => String::new(),
+        all => format!(" and {} more", all - 1),
+    };
+    Some(format!(
+        ". Not searched, because it is on network or mounted storage: {}{more}",
+        folders[0].display()
+    ))
 }
 
 /// Names what is still missing after the search, and replaces MAME's lines

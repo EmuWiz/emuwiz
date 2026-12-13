@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::places::real_place;
 use super::{Wanted, rom_index};
 use crate::dat::arcade_member_hashes::{FileFingerprint, MemberHashCache};
 use crate::dat::mame_arcade_join::PhysicalReader;
@@ -39,9 +40,33 @@ impl Reachable {
         !may_hang(&self.storage, path)
             || self.home.is_some() && self.storage.mount_point_of(path) == self.home.as_deref()
     }
+
+    /// A step on the way to the set's own mount is as good as allowed.
+    fn passes(&self, step: &Path) -> bool {
+        self.allows(step)
+            || self
+                .home
+                .as_ref()
+                .is_some_and(|home| home.starts_with(step))
+    }
+
+    /// Like [`Self::allows`], for where the path really leads.
+    fn reaches(&self, path: &Path) -> bool {
+        real_place(path, |step| self.passes(step)).is_some()
+    }
+
+    /// Whether there is something at `path` that may not be looked at.
+    fn refuses(&self, path: &Path) -> bool {
+        let refused = std::cell::Cell::new(false);
+        let place = real_place(path, |step| {
+            refused.set(!self.passes(step));
+            !refused.get()
+        });
+        place.is_none() && refused.get()
+    }
 }
 
-pub(super) fn may_hang(storage: &StorageMap, path: &Path) -> bool {
+fn may_hang(storage: &StorageMap, path: &Path) -> bool {
     matches!(
         storage.class_of(path),
         StorageClass::Network | StorageClass::Virtual
@@ -74,6 +99,8 @@ pub(super) struct Found {
     pub(super) look_further: bool,
     /// Given up before the end.
     pub(super) unfinished: bool,
+    /// Arcade folders left alone because their storage may not answer.
+    pub(super) not_searched: Vec<PathBuf>,
 }
 
 pub(super) struct Search {
@@ -128,7 +155,7 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
     // The set's own files first, and which of them are something else.
     if search.own.is_dir() {
         let mut unknown = Vec::new();
-        for (path, size) in files_in(&search.own) {
+        for (path, size) in files_in(&search.own, None) {
             if done(found) {
                 break;
             }
@@ -143,18 +170,18 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
         try_zip(search, found, &search.own);
     }
     for name in &search.near {
-        for root in search.roots.iter().filter(|root| reachable.allows(root)) {
+        for root in search.roots.iter().filter(|root| reachable.reaches(root)) {
             if done(found) {
                 return;
             }
             let folder = root.join(name);
-            if folder != search.own {
-                for (path, size) in files_in(&folder) {
+            if folder != search.own && reachable.reaches(&folder) {
+                for (path, size) in files_in(&folder, Some(&reachable)) {
                     try_file(search, reader, found, &path, size, false);
                 }
             }
             let zip = root.join(format!("{name}.zip"));
-            if zip != search.own {
+            if zip != search.own && reachable.reaches(&zip) {
                 try_zip(search, found, &zip);
             }
         }
@@ -165,9 +192,9 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
         .roots
         .iter()
         .skip(1)
-        .filter(|root| reachable.allows(root))
+        .filter(|root| reachable.reaches(root))
     {
-        for (path, size) in files_in(root) {
+        for (path, size) in files_in(root, Some(&reachable)) {
             if done(found) {
                 return;
             }
@@ -182,7 +209,7 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
         let known: Vec<(usize, PathBuf)> = missing(search, found)
             .filter_map(|(at, item)| {
                 let path = cache.holding(item.crc32.as_deref()?, item.sha1.as_deref()?)?;
-                reachable.allows(&path).then_some((at, path))
+                reachable.reaches(&path).then_some((at, path))
             })
             .collect();
         for (_, path) in known {
@@ -199,11 +226,16 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
         .map(|(at, item)| (at, item.clone()))
         .collect();
     for (at, item) in wanted {
-        for place in rom_index::candidates(index, &item.name, item.size, item.crc32.as_deref()) {
+        let places = if item.disk {
+            rom_index::disk_candidates(index, &item.name)
+        } else {
+            rom_index::candidates(index, &item.name, item.size, item.crc32.as_deref())
+        };
+        for place in places {
             if search.stop.load(Ordering::Relaxed) || found.places.contains_key(&at) {
                 break;
             }
-            if !reachable.allows(&place) {
+            if !reachable.reaches(&place) {
                 continue;
             }
             if is_zip(&place) {
@@ -215,6 +247,14 @@ fn look(search: &Search, reader: &mut Reader, found: &mut Found) {
     }
     found.look_further =
         found.places.len() < search.wanted.len() && !rom_index::is_fresh(index, &search.roots);
+    if found.places.len() < search.wanted.len() {
+        found.not_searched = rom_index::not_searched(index);
+        for root in &search.roots {
+            if !found.not_searched.contains(root) && reachable.refuses(root) {
+                found.not_searched.push(root.clone());
+            }
+        }
+    }
 }
 
 fn missing<'a>(
@@ -229,8 +269,9 @@ fn missing<'a>(
         .filter(move |(at, _)| !have.contains(at))
 }
 
-/// The files directly in `folder`, by name.
-fn files_in(folder: &Path) -> Vec<(PathBuf, u64)> {
+/// The files directly in `folder`, by name; those a link or mount takes to
+/// storage `reachable` refuses are left out.
+fn files_in(folder: &Path, reachable: Option<&Reachable>) -> Vec<(PathBuf, u64)> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -238,6 +279,9 @@ fn files_in(folder: &Path) -> Vec<(PathBuf, u64)> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
+            if reachable.is_some_and(|reachable| !reachable.reaches(&path)) {
+                return None;
+            }
             let meta = std::fs::metadata(&path).ok()?;
             meta.is_file().then_some((path, meta.len()))
         })
