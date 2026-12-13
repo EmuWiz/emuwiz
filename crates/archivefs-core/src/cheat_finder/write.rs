@@ -394,7 +394,8 @@ pub const FUSE_48K_CANARY: [u8; 16] = [
 /// measured 0xFFFF on a 48K machine (two games) and 0x7FFF on a 16K one.
 /// A game that overwrites it with 0xFFFF on a 16K machine would pass: low
 /// likelihood (the ROM and BASIC rely on it), recorded as a known limit.
-/// A game that has overwritten it before binding gets no writes (safe).
+/// A tape's game that has overwritten it before binding gets no writes
+/// (safe); a file that fixes the 48K machine needs no such proof.
 /// Before each one-off write the fact is read again; once the game has used
 /// that memory for itself (Jet Set Willy does, live W2), it may differ only
 /// when the content fixed the machine at binding ([`content_fixes_48k`]):
@@ -514,6 +515,16 @@ pub struct MachineFact {
     pub may_differ: bool,
     /// For people: what this fact checks.
     pub what: &'static str,
+}
+
+impl MachineFact {
+    /// Whether what the machine holds now is accepted: the fact itself, or
+    /// anything when the game file already fixes the machine (a 48K snapshot
+    /// whose game used that memory before it was saved: Manic Miner, live
+    /// 2026-12-13).
+    pub fn holds(&self, now: &[u8]) -> bool {
+        now == self.bytes || (self.may_differ && now.len() == self.bytes.len())
+    }
 }
 
 /// The system name RetroArch's GET_STATUS must report for the profile.

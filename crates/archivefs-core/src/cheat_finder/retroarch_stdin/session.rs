@@ -2133,7 +2133,7 @@ impl FinderSession {
             .expect_memory(super::link::BATCH_TIMEOUT, fact_at)
             .map_err(|e| e.to_string())?
         {
-            MemoryReply::Bytes { bytes, .. } if bytes == fact_bytes => {}
+            MemoryReply::Bytes { bytes, .. } if fact.holds(&bytes) => {}
             MemoryReply::Bytes { bytes, .. } => {
                 return Err(format!(
                     "this machine's {} is not the expected one ({fact_at:#x} holds \

@@ -893,3 +893,19 @@ fn only_a_whole_128k_rom_binds_a_128k_session() {
     assert!(e.contains("another machine's"), "{e}");
     assert!(rom_128k(&[], std::path::Path::new("g.sna"), &vec![0; 131_103]).is_err());
 }
+
+/// Manic Miner's snapshot already holds other bytes at P-RAMT when it is
+/// loaded; its format allows only a 48K. A tape proves nothing by itself.
+#[test]
+fn a_48k_snapshot_may_have_used_the_memory_size_variable() {
+    let fact = |may_differ| MachineFact {
+        address: 0x5CB4,
+        bytes: vec![0xFF, 0xFF],
+        may_differ,
+        what: "memory size",
+    };
+    assert!(fact(true).holds(&[0xFF, 0xFF]) && fact(false).holds(&[0xFF, 0xFF]));
+    assert!(fact(true).holds(&[0x02, 0x02]));
+    assert!(!fact(false).holds(&[0x02, 0x02]) && !fact(false).holds(&[0xFF, 0x7F]));
+    assert!(!fact(true).holds(&[]), "an answer is still needed");
+}
