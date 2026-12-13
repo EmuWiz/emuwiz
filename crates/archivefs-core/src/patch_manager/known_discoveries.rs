@@ -285,7 +285,8 @@ impl KnownLaunch {
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
         };
-        if !(self.core.ends_with("_libretro") && plain(&self.core, "_")) {
+        // `pcsx2` is the one standalone emulator a recipe may name.
+        if !((self.core == "pcsx2" || self.core.ends_with("_libretro")) && plain(&self.core, "_")) {
             return Err(LaunchRefusal::CoreName);
         }
         if self.core_options.len() > MAX_LAUNCH_OPTIONS {

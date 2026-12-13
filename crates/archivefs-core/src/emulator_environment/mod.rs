@@ -32,6 +32,7 @@
 
 pub mod es_de;
 pub mod es_de_metadata;
+pub mod es_de_title_match;
 pub mod fbneo;
 pub mod mame;
 pub mod retroarch;
