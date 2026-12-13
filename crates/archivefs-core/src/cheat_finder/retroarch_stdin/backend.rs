@@ -612,11 +612,6 @@ impl RetroArchStdinBackend {
         self.banks = Some(banks);
     }
 
-    /// The link, for this adapter's own reads (what was read stays valid).
-    pub(super) fn link(&mut self) -> &mut Link {
-        &mut self.link
-    }
-
     pub(super) fn raw_read(&mut self, address: u64, len: u32) -> Result<MemoryReply, BackendError> {
         if self.ram.is_some() {
             return self.ram_read(address, len);
