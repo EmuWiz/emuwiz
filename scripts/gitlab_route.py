@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GitHub <-> GitLab route for EmuWiz: GitHub controls, GitLab only adds compute.
 
-  gitlab_route.py tick            on the coordinating machine (cron): start, watch and report GitLab jobs
+  gitlab_route.py tick            on the coordinating machine (timer): start, watch and report GitLab jobs
   gitlab_route.py await           in GitHub's `Analyze (rust)` job: take a verified GitLab analysis, or say scan here
 
 A pull request asks for GitLab jobs with labels (gitlab-codeql, gitlab-test, gitlab-build, gitlab-lint); only branches
@@ -184,6 +184,8 @@ class Coordinator:
                                              str(ledger / "2026-12-10-gitlab-dev/baseline-failures-main-4461ca98.txt")))
         self.dir = pathlib.Path(env.get("GITLAB_ROUTE_STATE", str(home / ".local/state/emuwiz-gitlab-route")))
         self.cap = int(env.get("GITLAB_ROUTE_CAP", "48500"))
+        # "off": verify and keep the CodeQL result but send nothing to code scanning (while main does not adopt it)
+        self.upload = env.get("GITLAB_ROUTE_UPLOAD", "on") != "off"
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state: dict = {}
 
@@ -409,6 +411,9 @@ class Coordinator:
         self.keep(entry, {"codeql-rust.sarif": raw, "codeql-manifest.json": manifest_raw})
         if new:
             self.finish(entry, "failure", f"{len(new)} result(s) not on main; not uploaded, GitHub runs its own scan")
+            return
+        if not self.upload:
+            self.finish(entry, "success", f"GitLab CodeQL of {sha[:12]} verified, 0 new; not uploaded (upload is off)")
             return
         sarif["runs"][0]["automationDetails"] = {"id": CATEGORY + "/"}
         body = {"commit_sha": sha, "ref": f"refs/pull/{int(entry['pr'])}/merge", "tool_name": "CodeQL",

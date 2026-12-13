@@ -295,6 +295,27 @@ class Tick(unittest.TestCase):
         self.c.tick()
         self.assertEqual((len(self.c.pipelines), self.states()), (1, ["pending", "success"]))
 
+    def test_upload_off_keeps_the_result_and_sends_nothing(self):
+        def refuse(*a, **k):
+            raise AssertionError("nothing may be sent to GitHub with upload off")
+
+        self.c.upload = False
+        self.c.artifact = lambda job, path: b'{"runs": [{"results": []}]}' if path.endswith("sarif") else b"{}"
+        names = ("main_native_analysis", "verify_analysis", "gh_sarif", "gh_json")
+        old = {n: getattr(g, n) for n in names}
+        g.main_native_analysis = lambda: {"id": 1, "tool": {"version": "1"}, "rules_count": 1}
+        g.verify_analysis = lambda *a: None
+        g.gh_sarif = lambda i: {"runs": [{"results": []}]}
+        g.gh_json = refuse
+        try:
+            entry = {"pr": 7, "mode": "codeql", "head": HEAD, "sha": HEAD, "pipeline": 1}
+            self.c.collect_codeql(entry, {"status": "success"}, "success")
+        finally:
+            for n in names:
+                setattr(g, n, old[n])
+        self.assertEqual((entry["result"], self.states()), ("success", ["success"]))
+        self.assertIn("not uploaded", entry["description"])
+
     def test_allowance_refuses_and_says_so(self):
         for used in (48499, None):
             with self.subTest(used=used):

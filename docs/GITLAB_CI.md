@@ -21,7 +21,7 @@ replace a required check.
 
 ## How it works
 
-1. Every 2 minutes cron runs `gitlab_route.py tick` on Saltbox. For each labelled open pull
+1. Every 2 minutes a timer runs `gitlab_route.py tick` on Saltbox. For each labelled open pull
    request it pushes the exact commit to a disposable GitLab ref (`ci/gh-pr-N` or
    `ci-dev/gh-pr-N--MODE`) and starts one pipeline. CodeQL runs GitHub's merge commit; the
    other jobs run the head commit. An identical running or successful pipeline is reused.
@@ -73,14 +73,23 @@ definition on `gitlab-ci-config`), and the code of the pull request itself, whic
 inside the job as it does on GitHub. Any of them could in principle produce a clean-looking
 analysis. `main` is always scanned natively, which catches that after merge, not before.
 
-The `ci/*` and `ci-dev/*` refs on GitLab are not protected refs and are not deleted
-automatically.
+The `ci/*` and `ci-dev/*` refs on GitLab are protected (maintainers only; force pushes allowed,
+which the coordinator needs). They are not deleted automatically. The project has no CI
+variables; keep it that way, because pipelines on protected refs receive protected ones.
 
 ## Operating it
 
-- Installed copy: `~/emuwiz-audit-ledger/2026-12-13-gitlab-dispatch/gitlab_route.py`, log
-  `tick.log` beside it. Update it by hand after a merge; keep the old file under a new name.
-- Stop: remove the `gitlab_route.py` line with `crontab -e`.
+The coordinator is a user systemd timer on Saltbox (lingering is on), every 2 minutes, running a
+copy outside the checkout. While `main` does not yet contain the adoption step, the unit sets
+`GITLAB_ROUTE_UPLOAD=off`, so nothing is sent to code scanning.
+
+- Installed copy: `~/emuwiz-audit-ledger/2026-12-13-gitlab-dispatch/gitlab_route.py`. Update it by
+  hand; keep the old file under a new name.
+- Units: `~/.config/systemd/user/emuwiz-gitlab-route.{service,timer}`.
+- Log: `journalctl --user -u emuwiz-gitlab-route`.
+- After merge: delete the `GITLAB_ROUTE_UPLOAD=off` line, then `systemctl --user daemon-reload`.
+- Stop and remove: `systemctl --user disable --now emuwiz-gitlab-route.timer`, delete the two unit
+  files, `systemctl --user daemon-reload`.
 - Tests: `python3 -B scripts/test_gitlab_route.py` (no network).
 - GitLab CI definition: branch `gitlab-ci-config` on GitLab. Token and its renewal:
   `~/.config/emuwiz-gitlab-token`, `gl-rotate`; never print it.
