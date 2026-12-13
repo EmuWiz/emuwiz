@@ -196,13 +196,12 @@ pub fn not_exact(verify: &VerifyReport) -> Option<String> {
     let differing: Vec<&str> = verify
         .problems
         .iter()
-        .filter(|p| {
-            matches!(
-                p.kind,
-                VerifyProblemKind::IncorrectLength
-                    | VerifyProblemKind::IncorrectChecksum
-                    | VerifyProblemKind::Other(_)
-            )
+        .filter(|p| match &p.kind {
+            VerifyProblemKind::IncorrectLength | VerifyProblemKind::IncorrectChecksum => true,
+            // "Needs redump" is the very file MAME expects, marked as an
+            // imperfect dump of the chip: the tested copy has it too.
+            VerifyProblemKind::Other(status) => !status.starts_with("NEEDS REDUMP"),
+            VerifyProblemKind::NotFound { .. } | VerifyProblemKind::NotFoundNoGoodDump => false,
         })
         .map(|p| p.file.as_str())
         .collect();
@@ -315,6 +314,10 @@ mod tests {
             assert!(not_exact(&report(wrong)).unwrap().contains("bm05.4k"));
         }
         assert!(not_exact(&report(VerifyProblemKind::NotFoundNoGoodDump)).is_none());
+        let redump = VerifyProblemKind::Other("NEEDS REDUMP".into());
+        assert!(not_exact(&report(redump)).is_none());
+        let unknown = VerifyProblemKind::Other("SOMETHING NEW".into());
+        assert!(not_exact(&report(unknown)).is_some());
     }
 
     #[test]
