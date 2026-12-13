@@ -839,6 +839,8 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
                 "--device=dri".into(),
                 "--unshare=network".into(),
                 "--nosocket=session-bus".into(),
+                // Closing or killing EmuWiz must not leave the emulator running.
+                "--die-with-parent".into(),
                 format!("--env=HOME={}", home.display()),
                 "org.libretro.RetroArch".into(),
             ] {
@@ -1250,6 +1252,7 @@ mod tests {
             .collect();
         assert!(args.contains(&"--nofilesystem=host:reset".to_string()));
         assert!(args.contains(&"--unshare=network".to_string()));
+        assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(
             args.iter()
                 .any(|a| a == &format!("--filesystem={}", prepared.scratch.display()))
