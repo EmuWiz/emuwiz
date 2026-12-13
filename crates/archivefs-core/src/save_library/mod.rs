@@ -958,6 +958,9 @@ pub struct GameSaves {
     pub platform: CardPlatform,
     /// `None`: saves that carry no disc code (console settings, for example).
     pub product_code: Option<String>,
+    /// Dreamcast saves have no disc code: they are grouped by the file name
+    /// the game gives its save, held here.
+    pub vmu_file: Option<String>,
     /// The best name the saves themselves give; the library's is better.
     pub title: String,
     /// Indexes into [`SaveLibrary::entries`], newest first.
@@ -973,8 +976,19 @@ impl GameSaves {
             self.product_code
                 .as_deref()
                 .map(plain_code)
+                .or_else(|| self.vmu_file.clone())
                 .unwrap_or_default()
         )
+    }
+}
+
+/// The name of a Dreamcast save's file on its card.
+fn vmu_file(entry: &SaveEntry) -> Option<String> {
+    match &entry.kind {
+        EntryKind::CardSave { name, .. } if entry.platform == CardPlatform::Dreamcast => {
+            Some(name.clone())
+        }
+        _ => None,
     }
 }
 
@@ -986,6 +1000,7 @@ pub fn by_game(library: &SaveLibrary) -> Vec<GameSaves> {
             .product_code
             .as_deref()
             .map(plain_code)
+            .or_else(|| vmu_file(entry))
             .unwrap_or_default();
         groups
             .entry((entry.platform.label(), code))
@@ -1009,7 +1024,11 @@ pub fn by_game(library: &SaveLibrary) -> Vec<GameSaves> {
                         .flatten()
                 })
             };
+            let vmu_file = vmu_file(first);
             let title = match &code {
+                None if vmu_file.is_some() => named(false)
+                    .or_else(|| vmu_file.clone())
+                    .unwrap_or_default(),
                 None => "Saves without a game code".to_string(),
                 Some(code) => library
                     .index_names
@@ -1022,11 +1041,17 @@ pub fn by_game(library: &SaveLibrary) -> Vec<GameSaves> {
             GameSaves {
                 platform: first.platform,
                 product_code: code,
+                vmu_file,
                 title,
                 entries,
             }
         })
         .collect();
-    games.sort_by_key(|game| (game.product_code.is_none(), game.title.to_lowercase()));
+    games.sort_by_key(|game| {
+        (
+            game.product_code.is_none() && game.vmu_file.is_none(),
+            game.title.to_lowercase(),
+        )
+    });
     games
 }

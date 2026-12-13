@@ -48,6 +48,7 @@ pub fn look_up(
         let system = match platform {
             CardPlatform::PlayStation => "Sony - PlayStation",
             CardPlatform::PlayStation2 => "Sony - PlayStation 2",
+            CardPlatform::Dreamcast => continue,
         };
         for config in retroarch_configs {
             let settings = read(&config.join("retroarch.cfg"), MAX_SETTINGS, guard)

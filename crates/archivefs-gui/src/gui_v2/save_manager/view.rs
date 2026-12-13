@@ -275,9 +275,10 @@ fn games(ui: &mut egui::Ui, state: &mut State, idle: bool) -> Option<Request> {
                 .desired_width(240.0),
         );
         for (value, label) in [
-            (PlatformFilter::All, "PS1 and PS2"),
+            (PlatformFilter::All, "All consoles"),
             (PlatformFilter::Ps1, "PS1"),
             (PlatformFilter::Ps2, "PS2"),
+            (PlatformFilter::Dreamcast, "Dreamcast"),
         ] {
             ui.selectable_value(&mut state.platform, value, label);
         }
@@ -368,7 +369,10 @@ fn list(ui: &mut egui::Ui, state: &State, visible: &[usize], height: f32) -> Opt
                                     egui::Label::new(
                                         egui::RichText::new(format!(
                                             "{}  ·  {}",
-                                            game.product_code.as_deref().unwrap_or("no game code"),
+                                            game.product_code
+                                                .as_deref()
+                                                .or(game.vmu_file.as_deref())
+                                                .unwrap_or("no game code"),
                                             counts(&state.library, game)
                                         ))
                                         .small(),
@@ -382,6 +386,7 @@ fn list(ui: &mut egui::Ui, state: &State, visible: &[usize], height: f32) -> Opt
                                         match game.platform {
                                             CardPlatform::PlayStation => "PS1",
                                             CardPlatform::PlayStation2 => "PS2",
+                                            CardPlatform::Dreamcast => "Dreamcast",
                                         },
                                         StatusTone::Pending,
                                     );
@@ -444,7 +449,10 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
         ui.label(format!(
             "{}  ·  {}  ·  {}",
             game.platform.label(),
-            game.product_code.as_deref().unwrap_or("no game code"),
+            game.product_code
+                .as_deref()
+                .or(game.vmu_file.as_deref())
+                .unwrap_or("no game code"),
             counts(&state.library, &game)
         ));
         if game.product_code.is_some() {

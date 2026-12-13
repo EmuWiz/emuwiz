@@ -2053,3 +2053,24 @@ fn found_cards_are_exactly_the_cards_load_reads() {
         "one search feeds both the list and the reading"
     );
 }
+
+#[test]
+fn dreamcast_saves_are_listed_and_grouped_by_their_file() {
+    use crate::memory_card_manager::vmu::tests::test_card;
+    let folder = tempfile::tempdir().unwrap();
+    let card = folder.path().join("vmu_save_A1.bin");
+    std::fs::write(&card, test_card()).unwrap();
+    let mut library = SaveLibrary::default();
+    let found = discovery::find_cards_in(folder.path(), Some("Flycast"));
+    assert_eq!(found.len(), 1);
+    read_card(&found[0], &mut library);
+    assert_eq!(
+        library.cards[0].free_space.as_deref(),
+        Some("196 of 200 blocks free")
+    );
+    let games = by_game(&library);
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].platform, CardPlatform::Dreamcast);
+    assert_eq!(games[0].vmu_file.as_deref(), Some("EMUWIZ__DEMO"));
+    assert_eq!(games[0].title, "Animated test sv");
+}

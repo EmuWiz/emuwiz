@@ -92,6 +92,7 @@ enum PlatformFilter {
     All,
     Ps1,
     Ps2,
+    Dreamcast,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1292,6 +1293,7 @@ impl State {
                     PlatformFilter::All => true,
                     PlatformFilter::Ps1 => game.platform == CardPlatform::PlayStation,
                     PlatformFilter::Ps2 => game.platform == CardPlatform::PlayStation2,
+                    PlatformFilter::Dreamcast => game.platform == CardPlatform::Dreamcast,
                 };
                 let linked = self.strength(*at).is_link();
                 let link = match self.link {

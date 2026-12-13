@@ -193,7 +193,7 @@ fn a_file_that_is_not_a_card_is_reported_plainly() {
     fs::write(&gba, vec![0xFFu8; 131_072]).unwrap();
     let listing = ok(&world, &["list", text(&gba)]);
     assert!(
-        listing.contains("Not a PlayStation memory card"),
+        listing.contains("Not a memory card EmuWiz reads"),
         "{listing}"
     );
     let backup = run(&world, &["backup", text(&gba)]);
