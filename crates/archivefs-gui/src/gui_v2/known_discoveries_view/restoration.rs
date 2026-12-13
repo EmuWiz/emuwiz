@@ -47,6 +47,38 @@ fn heading(ui: &mut egui::Ui, title: &str) {
     );
 }
 
+/// A capability name as words: `cheat_codes` reads "Cheat codes".
+fn sentence(name: &str) -> String {
+    let words = name.replace('_', " ");
+    let mut letters = words.chars();
+    letters.next().map_or(String::new(), |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
+/// The first few test results; the rest open on request.
+fn tested(ui: &mut egui::Ui, entry: &KnownDiscovery, lines: &[String]) {
+    const SHOWN: usize = 3;
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("\u{2022} {line}"))
+        .collect();
+    let (first, rest) = lines.split_at(lines.len().min(SHOWN));
+    part(ui, "Tested", first, Some("Not stated."));
+    if !rest.is_empty() {
+        let more = format!("All test details ({} more)", rest.len());
+        egui::CollapsingHeader::new(egui::RichText::new(more).size(kit::BODY))
+            .id_salt((&entry.id, "tested"))
+            .show(ui, |ui| {
+                for line in rest {
+                    ui.label(egui::RichText::new(line).size(kit::BODY));
+                }
+            });
+    }
+}
+
 fn part(ui: &mut egui::Ui, title: &str, lines: &[String], missing: Option<&str>) {
     let mut lines = lines
         .iter()
@@ -108,20 +140,29 @@ fn checked(ui: &mut egui::Ui, entry: &KnownDiscovery, it: &KnownRestoration) {
         })
         .collect();
     part(ui, "Fits exactly", &versions, Some("Not stated."));
-    let needs: Vec<String> = it.needs.iter().map(|n| n.replace('_', " ")).collect();
+    let needs: Vec<String> = it.needs.iter().map(|n| sentence(n)).collect();
     part(ui, "The emulator must support", &needs, None);
-    part(
-        ui,
-        "Why it needs one exact emulator",
-        &it.pinned_build,
-        None,
-    );
-    part(ui, "Tested", &it.tested, Some("Not stated."));
+    // While it cannot be started, this is said with the reason below.
+    if entry.launch.is_some() {
+        part(
+            ui,
+            "Why it needs one exact emulator",
+            &it.pinned_build,
+            None,
+        );
+    }
+    tested(ui, entry, &it.tested);
     part(ui, "Not tested", &it.not_tested, Some("Not stated."));
     let issues = &it.known_issues;
     part(ui, "Known issues", issues, Some("None recorded."));
+    let can_start = entry.launch.is_some() && it.blocked().is_none();
     let saves = match it.try_saves() {
-        TrySaves::Separate => "Trying it uses its own save folder. Your saves are left alone.",
+        TrySaves::Separate if can_start => {
+            "Trying it uses its own save folder. Your saves are left alone."
+        }
+        TrySaves::Separate => {
+            "When it can be tried, it will use its own save folder and leave your saves alone."
+        }
         TrySaves::None => "This game has no saves. Nothing of yours is changed.",
         TrySaves::NotStated => "What happens to saves is not recorded.",
     };
@@ -141,11 +182,19 @@ fn checked(ui: &mut egui::Ui, entry: &KnownDiscovery, it: &KnownRestoration) {
     if let Some(reason) = reason {
         ui.add_space(kit::GAP);
         neon::panel(ui, Some(blue::MAGENTA), |ui| {
-            ui.label(
-                egui::RichText::new(reason)
-                    .size(kit::BODY)
-                    .color(blue::PRIMARY_TEXT),
-            );
+            let line = |ui: &mut egui::Ui, words: &str| {
+                let text = egui::RichText::new(words).size(kit::BODY);
+                ui.label(text.color(blue::PRIMARY_TEXT));
+            };
+            line(ui, reason);
+            if entry.launch.is_none() {
+                for why in &it.pinned_build {
+                    line(
+                        ui,
+                        &format!("It will also need a particular emulator. {why}"),
+                    );
+                }
+            }
         });
     }
 }
@@ -209,7 +258,11 @@ fn rooms(ui: &mut egui::Ui, entry: &KnownDiscovery, it: &KnownRestoration, env: 
     );
     let shared = shared_way(&it.rooms);
     if let Some(way) = shared {
-        let text = format!("How to get to any of them: {way}");
+        // No room has a button yet, so this is not a thing to do now.
+        let text = format!(
+            "These rooms can't be opened from here yet. When they can, you will first need to: \
+             {way}"
+        );
         ui.label(egui::RichText::new(text).size(kit::BODY));
     }
     // What was typed and how many are shown, for as long as EmuWiz is open.
@@ -401,9 +454,34 @@ mod tests {
         }
         assert!(says(&texts, "Rooms (81)"), "{texts:?}");
         assert!(says(&texts, "69 left"), "{texts:?}");
+        assert!(says(&texts, "can't be opened from here yet"), "{texts:?}");
         let ways = texts.iter().filter(|t| t.contains("Enter Grass Land."));
         assert_eq!(ways.count(), 1, "said once: {texts:?}");
         assert!(!says(&texts, "4053D32B"), "{texts:?}");
+    }
+
+    #[test]
+    fn what_cannot_be_started_is_not_worded_as_if_it_could() {
+        let text = serde_json::json!({"version": 2, "entries": [{
+            "id": "lost", "system": SYSTEM, "game": "Zed (USA)", "title": "Lost scenes",
+            "tier": "verified", "restoration": {
+                "origin": "original", "saves": {"try": "separate"},
+                "needs": ["cheat_codes"], "pinned_build": "The core must supply the memory.",
+                "tested": ["One.", "Two.", "Three.", "Four."],
+            },
+        }]});
+        let list = Arc::new(parse_known_discoveries(text.to_string().as_bytes()).unwrap());
+        let texts = drawn(&list, &game("Zed (USA)", "SNES"));
+        for words in [
+            "When it can be tried",
+            "Cheat codes",
+            "The core must supply the memory.",
+            "All test details (1 more)",
+        ] {
+            assert!(says(&texts, words), "{words}: {texts:?}");
+        }
+        assert!(!says(&texts, "Trying it uses"), "{texts:?}");
+        assert!(!says(&texts, "Four."), "folded away: {texts:?}");
     }
 
     #[test]
