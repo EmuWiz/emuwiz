@@ -2091,4 +2091,312 @@ mod tests {
         assert!(!job.active());
         assert_eq!(job.status_label(), "Finished", "{}", job.summary);
     }
+
+    /// One moved file leaves an Undo unfinished: after a restart the row is
+    /// still under "Undo available" with plain words, and a second Undo (again
+    /// after a restart) restores the rest. `chunk` 2 over four games is a bulk
+    /// rename in two batches; `chunk` 250 is one transaction.
+    fn retry_an_unfinished_undo(chunk: usize) {
+        use super::super::history_view::{Outcome, UndoStatus};
+        let (f, games) = fixture(&[
+            ("", "a_X.nes"),
+            ("", "b_X.nes"),
+            ("", "c_X.nes"),
+            ("", "d_X.nes"),
+        ]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.apply_chunk = chunk;
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        let journal = f.temp.path().join("journal");
+        let restarted = || {
+            let context = egui::Context::default();
+            let mut app = super::super::tests::fixture(&context);
+            app.canonical_organisation
+                .configure_for_test(f.root.join("nes"), journal.clone());
+            match super::super::backend::load_repair_history(&journal, &[]) {
+                super::super::backend::Payload::RepairHistory { organisations, .. } => {
+                    app.canonical_organisation_history = organisations;
+                }
+                _ => unreachable!("load_repair_history returns the history payload"),
+            }
+            app.refresh_history_model();
+            (context, app)
+        };
+        let undo = || {
+            let (context, mut app) = restarted();
+            assert_eq!(app.history_view.entries.len(), 1);
+            let row = &app.history_view.entries[0];
+            assert_eq!(row.undo, UndoStatus::Available, "{}", row.summary);
+            let preview = super::super::history_view::check_undo_safety(row);
+            assert!(preview.safe(), "{:?}", preview.unavailable_because());
+            let id = row.transaction_id.clone();
+            app.undo_organisation_from_history(&id);
+            assert_eq!(app.history_view.notice, None);
+            let started = std::time::Instant::now();
+            while app.canonical_organisation_job.is_some() {
+                assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
+                app.poll(&context);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // Also after an Undo that could not finish: files did go back.
+            assert!(app.game_rename.reload_pending, "the library is read again");
+            let page = &app.canonical_organisation;
+            format!(
+                "{} {}",
+                page.error().unwrap_or_default(),
+                page.result_message().unwrap_or_default()
+            )
+        };
+
+        let moved = games[3].path.with_file_name("d.nes");
+        let elsewhere = f.temp.path().join("moved-away.nes");
+        std::fs::rename(&moved, &elsewhere).unwrap();
+        // A later batch that was journalled but never renamed anything.
+        if chunk == 2 {
+            add_a_step_that_never_ran(&journal);
+        }
+        let said = undo();
+        assert!(games[..3].iter().all(|g| g.path.exists()));
+        assert!(said.contains("d.nes: it was moved or deleted"), "{said}");
+        assert!(!said.contains("RolledBack {"), "{said}");
+        std::fs::rename(&elsewhere, &moved).unwrap();
+        undo();
+        assert!(games.iter().all(|g| g.path.exists()), "everything restored");
+        let (_, app) = restarted();
+        assert_eq!(app.history_view.entries[0].outcome, Outcome::Undone);
+    }
+
+    fn add_a_step_that_never_ran(journal: &std::path::Path) {
+        use archivefs_core::dat::rename_apply::journal::{journal_path, list_journals};
+        use archivefs_core::dat::rename_apply::model::{EntryState, TransactionState};
+        use archivefs_core::dat::rom_organisation::game_rename::{
+            RENAME_GROUP_KEY, rename_group_of,
+        };
+        let mut step = list_journals(journal)
+            .0
+            .into_iter()
+            .find(|step| rename_group_of(step).is_some_and(|group| group.step == 2))
+            .unwrap();
+        step.transaction_id = format!("{}-3", step.transaction_id);
+        step.state = TransactionState::ApplyFailed;
+        for entry in &mut step.entries {
+            entry.state = EntryState::Planned;
+            entry.unknown.get_mut(RENAME_GROUP_KEY).unwrap()["step"] = 3.into();
+        }
+        let path = journal_path(journal, &step.transaction_id).unwrap();
+        std::fs::write(path, serde_json::to_vec(&step).unwrap()).unwrap();
+        assert_eq!(list_journals(journal).0.len(), 3);
+    }
+
+    /// A rename left partly undone does not stop Undo of a later one.
+    #[test]
+    fn an_unfinished_undo_does_not_hold_up_a_later_rename() {
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes"), ("", "c_X.nes")]);
+        let rename = |games: Vec<_>| {
+            let mut state = state_for(&f);
+            state.kind = RuleKind::FindReplace;
+            state.find = "_X".into();
+            state.start_preview(games);
+            wait(&mut state);
+            state.start_apply();
+            wait(&mut state);
+        };
+        rename(games[..2].to_vec());
+        rename(games[2..].to_vec());
+        std::fs::rename(
+            games[1].path.with_file_name("b.nes"),
+            f.temp.path().join("moved-away.nes"),
+        )
+        .unwrap();
+        let journal = f.temp.path().join("journal");
+        let context = egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.canonical_organisation
+            .configure_for_test(f.root.join("nes"), journal.clone());
+        // Oldest first: the two-file rename, then the later one.
+        for files in [2, 1] {
+            match super::super::backend::load_repair_history(&journal, &[]) {
+                super::super::backend::Payload::RepairHistory { organisations, .. } => {
+                    app.canonical_organisation_history = organisations;
+                }
+                _ => unreachable!("load_repair_history returns the history payload"),
+            }
+            app.refresh_history_model();
+            let id = app
+                .history_view
+                .entries
+                .iter()
+                .find(|row| row.transaction.entries.len() == files)
+                .unwrap()
+                .transaction_id
+                .clone();
+            app.undo_organisation_from_history(&id);
+            assert_eq!(app.history_view.notice, None);
+            let started = std::time::Instant::now();
+            while app.canonical_organisation_job.is_some() {
+                assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
+                app.poll(&context);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(
+            games[0].path.exists(),
+            "the rest of the first rename is back"
+        );
+        assert!(games[2].path.exists(), "the later rename is undone too");
+    }
+
+    /// An older rename that shares a name with a later unfinished Undo is
+    /// refused with nothing changed, and goes through once that one is done.
+    #[test]
+    fn an_overlapping_older_rename_waits_for_the_unfinished_undo() {
+        use archivefs_core::dat::rename_apply::journal::list_journals;
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes")]);
+        let rename = |games: Vec<RuleGame>, find: &str, replace: &str| {
+            let mut state = state_for(&f);
+            state.kind = RuleKind::FindReplace;
+            state.find = find.into();
+            state.replace = replace.into();
+            state.start_preview(games);
+            wait(&mut state);
+            state.start_apply();
+            wait(&mut state);
+        };
+        let journal = f.temp.path().join("journal");
+        rename(games.clone(), "_X", "_M");
+        let older = list_journals(&journal).0[0].transaction_id.clone();
+        let mut renamed = games.clone();
+        for game in &mut renamed {
+            let name = game.path.file_name().unwrap().to_string_lossy();
+            let name = name.replace("_X", "_M");
+            game.path = game.path.with_file_name(name);
+        }
+        // Journals are ordered by the second they were written.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        rename(renamed, "_M", "");
+        let newer = list_journals(&journal)
+            .0
+            .into_iter()
+            .map(|journal| journal.transaction_id)
+            .find(|id| *id != older)
+            .unwrap();
+        let moved = games[1].path.with_file_name("b.nes");
+        let elsewhere = f.temp.path().join("moved-away.nes");
+        std::fs::rename(&moved, &elsewhere).unwrap();
+        let context = egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.canonical_organisation
+            .configure_for_test(f.root.join("nes"), journal.clone());
+        let undo = |app: &mut App, id: &str| {
+            match super::super::backend::load_repair_history(&journal, &[]) {
+                super::super::backend::Payload::RepairHistory { organisations, .. } => {
+                    app.canonical_organisation_history = organisations;
+                }
+                _ => unreachable!("load_repair_history returns the history payload"),
+            }
+            app.refresh_history_model();
+            app.undo_organisation_from_history(id);
+            let started = std::time::Instant::now();
+            while app.canonical_organisation_job.is_some() {
+                assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
+                app.poll(&context);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            app.history_view.notice.clone().unwrap_or_default()
+        };
+        undo(&mut app, &newer);
+        let half = games[0].path.with_file_name("a_M.nes");
+        assert!(half.exists());
+        let why = undo(&mut app, &older);
+        assert!(why.contains("still partly undone"), "{why}");
+        assert!(half.exists(), "nothing changed");
+        std::fs::rename(&elsewhere, &moved).unwrap();
+        undo(&mut app, &newer);
+        assert_eq!(undo(&mut app, &older), "");
+        assert!(games.iter().all(|g| g.path.exists()), "everything restored");
+    }
+
+    /// A later rename may not take a name the unfinished Undo still needs: it
+    /// is refused with nothing changed, and the retry then restores the rest.
+    #[test]
+    fn a_later_rename_cannot_take_a_name_the_unfinished_undo_needs() {
+        use archivefs_core::dat::rename_apply::journal::list_journals;
+        let (f, games) = fixture(&[
+            ("", "a_X.nes"),
+            ("", "b_X.nes"),
+            ("", "d_X.nes"),
+            ("", "c.nes"),
+        ]);
+        let rename = |games: Vec<RuleGame>, find: &str, replace: &str| {
+            let mut state = state_for(&f);
+            state.kind = RuleKind::FindReplace;
+            state.find = find.into();
+            state.replace = replace.into();
+            state.start_preview(games);
+            wait(&mut state);
+            state.start_apply();
+            wait(&mut state);
+        };
+        let journal = f.temp.path().join("journal");
+        rename(games[..3].to_vec(), "_X", "");
+        let older = list_journals(&journal).0[0].transaction_id.clone();
+        let context = egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.canonical_organisation
+            .configure_for_test(f.root.join("nes"), journal.clone());
+        let undo = |app: &mut App, id: &str| {
+            match super::super::backend::load_repair_history(&journal, &[]) {
+                super::super::backend::Payload::RepairHistory { organisations, .. } => {
+                    app.canonical_organisation_history = organisations;
+                }
+                _ => unreachable!("load_repair_history returns the history payload"),
+            }
+            app.refresh_history_model();
+            app.undo_organisation_from_history(id);
+            let started = std::time::Instant::now();
+            while app.canonical_organisation_job.is_some() {
+                assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
+                app.poll(&context);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let page = &app.canonical_organisation;
+            format!(
+                "{} {}",
+                page.error().unwrap_or_default(),
+                page.result_message().unwrap_or_default()
+            )
+        };
+        let away = |name: &str| f.temp.path().join(format!("away-{name}"));
+        let renamed = |name: &str| games[0].path.with_file_name(name);
+        for name in ["b.nes", "d.nes"] {
+            std::fs::rename(renamed(name), away(name)).unwrap();
+        }
+        undo(&mut app, &older);
+        assert!(games[0].path.exists());
+        // Journals are ordered by the second they were written.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        rename(games[3..].to_vec(), "c", "b_X");
+        assert!(games[3].path.exists(), "refused: c.nes is as it was");
+        assert!(!games[1].path.exists(), "b's old name is still free");
+        for name in ["b.nes", "d.nes"] {
+            std::fs::rename(away(name), renamed(name)).unwrap();
+        }
+        undo(&mut app, &older);
+        assert!(games.iter().all(|g| g.path.exists()), "everything restored");
+    }
+
+    #[test]
+    fn blue_history_retries_an_unfinished_bulk_undo() {
+        retry_an_unfinished_undo(2);
+    }
+
+    #[test]
+    fn blue_history_retries_an_unfinished_single_undo() {
+        retry_an_unfinished_undo(250);
+    }
 }

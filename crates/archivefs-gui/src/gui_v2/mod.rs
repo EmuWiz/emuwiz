@@ -1905,16 +1905,26 @@ impl App {
             // Files may have moved, also when it stopped part way.
             self.forget_zip_loose_results();
         }
-        if kind == CanonicalOrganisationJobKind::Rollback {
+        if kind == CanonicalOrganisationJobKind::Rollback
+            && state
+                .applied()
+                .or(state.last_rollback())
+                .and_then(archivefs_core::dat::rom_organisation::game_rename::rename_group_of)
+                .is_some()
+        {
             // A bulk rename's Undo changes several journals, also when it
             // stops part way: read them all again.
             self.send(0, Command::LoadRepairHistory);
         }
-        if kind == CanonicalOrganisationJobKind::Apply {
-            // The library rows were re-pointed at the new file names: read
-            // them again, so the Library and Game Details show the new names
-            // and paths (not "file not found" until a restart). A refused or
-            // empty Apply costs one harmless re-read.
+        if matches!(
+            kind,
+            CanonicalOrganisationJobKind::Apply | CanonicalOrganisationJobKind::Rollback
+        ) {
+            // The library rows were re-pointed, also by an Apply or Undo that
+            // stopped part way: read them again, so the Library and Game
+            // Details show the names and paths on disk (not "file not found"
+            // until a restart). A refused or empty run costs one harmless
+            // re-read.
             self.game_rename.reload_pending = true;
         }
         let previous_transaction_id = self
@@ -2049,11 +2059,6 @@ impl App {
                 self.start_rename_recheck(game_rename::RecheckTarget::Path(restored));
                 // The RomM title, if EmuWiz changed it for this rename.
                 self.start_romm_title(romm_title::RommTitleAction::AfterUndo { transaction_id });
-            }
-            if kind == CanonicalOrganisationJobKind::Rollback {
-                // The games are back at their earlier paths: read them again,
-                // wherever the Undo was started (this page or History).
-                self.game_rename.reload_pending = true;
             }
             self.activity.finish(
                 job.id,

@@ -1209,11 +1209,43 @@ pub fn undo_rename_by_id(
         }
         .into())
     } else {
-        Err(format!(
-            "Undo did not finish ({:?}). Open History and try Undo there.",
-            done.rollback.result
-        ))
+        Err(files_left_renamed_message(&opened))
     }
+}
+
+/// Which files an unfinished Undo left under their new names, why, and what to
+/// do: the first few by name, then a count. Read-only; never a dump of the
+/// record.
+pub fn files_left_renamed_message(transaction: &RenameTransaction) -> String {
+    use crate::dat::rename_apply::model::EntryState;
+    let left: Vec<_> = transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed
+            )
+        })
+        .collect();
+    let mut message = format!("{} file(s) could not be put back.", left.len());
+    for entry in left.iter().take(3) {
+        let why = if std::fs::symlink_metadata(&entry.destination_path).is_err() {
+            "it was moved or deleted"
+        } else if std::fs::symlink_metadata(&entry.source_path).is_ok() {
+            "something else now has its old name"
+        } else {
+            "it has changed since the rename, or could not be checked"
+        };
+        message.push_str(&format!(" {}: {why}.", entry.proposed_basename));
+    }
+    if left.len() > 3 {
+        message.push_str(&format!(" And {} more.", left.len() - 3));
+    }
+    message.push_str(
+        " Put that right, then press Undo again. If a file is gone for good, leave it: the others are already back and nothing else needs doing.",
+    );
+    message
 }
 
 /// One Undo for a whole bulk rename: when `transaction_id` is a step of a
@@ -1285,7 +1317,8 @@ pub fn undo_rename_group(
     ))
 }
 
-fn never_changed(journal: &RenameTransaction) -> bool {
+/// A journalled step that never renamed anything: there is nothing to undo.
+pub fn never_changed(journal: &RenameTransaction) -> bool {
     use crate::dat::rename_apply::model::{EntryState, TransactionState};
     matches!(
         journal.state,

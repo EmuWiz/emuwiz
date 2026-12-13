@@ -119,7 +119,10 @@ impl Outcome {
                 format!("Partly undone ({removed} removed, {kept} kept)")
             }
             Self::PartlyPutBack { back, still } => {
-                format!("Partly undone ({back} put back, {still} still renamed)")
+                format!(
+                    "Partly undone ({still} of {} still to put back)",
+                    back + still
+                )
             }
             Self::NeedsAttention => "Needs attention".into(),
         }
@@ -259,6 +262,20 @@ fn partly_undone(transaction: &RenameTransaction) -> Option<Outcome> {
 fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
     match transaction.state {
         TransactionState::Applied => partly_undone(transaction).unwrap_or(Outcome::Completed),
+        // A rename whose Undo left files behind says how many, and is retried.
+        TransactionState::RollbackFailed if source == Source::CanonicalOrganisation => {
+            let count = |wanted: &[EntryState]| {
+                transaction
+                    .entries
+                    .iter()
+                    .filter(|entry| wanted.contains(&entry.state))
+                    .count()
+            };
+            Outcome::PartlyPutBack {
+                back: count(&[EntryState::RolledBack]),
+                still: count(&[EntryState::Applied, EntryState::RollbackFailed]),
+            }
+        }
         TransactionState::Finalised => Outcome::Completed,
         TransactionState::RolledBack
             if source == Source::DuplicateQuarantine && !transaction.is_fully_rolled_back() =>
@@ -344,6 +361,20 @@ fn undo_status_of(transaction: &RenameTransaction, source: Source) -> UndoStatus
                     .entries
                     .iter()
                     .any(super::duplicate_undo::needs_restore) =>
+        {
+            UndoStatus::Available
+        }
+        // A rename whose Undo left files behind can be tried again: the Undo
+        // checks each one afresh and never overwrites.
+        TransactionState::RollbackFailed
+            if source == Source::CanonicalOrganisation
+                && archivefs_core::dat::rom_organisation::is_organisation_transaction(
+                    transaction,
+                )
+                && transaction
+                    .entries
+                    .iter()
+                    .all(|entry| entry.operation == TransactionOperation::RenameMove) =>
         {
             UndoStatus::Available
         }
@@ -1053,18 +1084,12 @@ impl<'a> BulkRenames<'a> {
         let mut entries = Vec::new();
         for (id, steps) in &self.groups {
             // The step Undo is opened on: the newest one still renamed, else
-            // one whose Undo did not finish, else the newest.
-            let representative = steps
-                .iter()
-                .rev()
-                .find(|(_, step)| {
-                    step.state == TransactionState::Applied && applied_count(step) > 0
-                })
-                .or_else(|| {
-                    steps
-                        .iter()
-                        .find(|(_, step)| step.state == TransactionState::RollbackFailed)
-                })
+            // the newest whose Undo did not finish, else the newest.
+            let newest = |wanted: TransactionState| {
+                steps.iter().rev().find(|(_, step)| step.state == wanted)
+            };
+            let representative = newest(TransactionState::Applied)
+                .or_else(|| newest(TransactionState::RollbackFailed))
                 .or_else(|| steps.last());
             let Some((_, representative)) = representative else {
                 continue;
@@ -1509,6 +1534,7 @@ const STAY_RENAMED: &str = "cannot be put back now and will stay renamed";
 /// changes nothing. The backend repeats the full verification when undo runs,
 /// and its refusal reason is shown if it declines.
 pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
+    use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
     let transaction = &entry.transaction;
     let mut blockers = Vec::new();
     let known_owned = transaction
@@ -1556,17 +1582,36 @@ pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
             .iter()
             .filter(|item| super::duplicate_undo::needs_restore(item))
             .count()
+    } else if rename_group_of(transaction).is_some()
+        || transaction.state == TransactionState::RollbackFailed
+    {
+        // A file whose Undo did not finish is still renamed and tried again.
+        transaction
+            .entries
+            .iter()
+            .filter(|item| matches!(item.state, EntryState::Applied | EntryState::RollbackFailed))
+            .count()
     } else {
         applied_count(transaction)
     };
     let not_checked = applied.saturating_sub(checked);
     let mut warnings = Vec::new();
-    let bulk =
-        archivefs_core::dat::rom_organisation::game_rename::rename_group_of(transaction).is_some();
+    // Renames are separate files: one that cannot go back does not stop Undo
+    // for the rest, in a bulk rename or in a single one.
+    let separate = rename_group_of(transaction).is_some()
+        || (entry.source == Source::CanonicalOrganisation
+            && archivefs_core::dat::rom_organisation::is_organisation_transaction(transaction)
+            && transaction
+                .entries
+                .iter()
+                .all(|item| item.operation == TransactionOperation::RenameMove));
     let owned = blockers
         .iter()
         .any(|blocker| matches!(blocker, Blocker::WorkflowOwned(_)));
-    if bulk && !owned && !blockers.is_empty() && blockers.len() < checked {
+    // A retry is always offered: it re-checks each file, changes nothing it
+    // cannot, and says why.
+    let retry = transaction.state == TransactionState::RollbackFailed;
+    if separate && !owned && !blockers.is_empty() && (retry || blockers.len() < checked) {
         // Only the first items are looked at, so there may be more.
         warnings.push(format!(
             "{}{} {STAY_RENAMED}; the others are put back.",

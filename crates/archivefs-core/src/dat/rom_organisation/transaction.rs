@@ -110,6 +110,157 @@ pub fn open_history_transaction_for_undo(
     Ok(journal)
 }
 
+/// Whether an unfinished Undo of `transaction_id` can safely be left to
+/// History, so the page may move on to another one. Only for plain renames
+/// whose journal verifies, where nothing was interrupted and each file is
+/// where the record allows. Anything else keeps the page held.
+pub fn undo_can_wait_in_history(journal_dir: &Path, transaction_id: &str) -> bool {
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    journals
+        .iter()
+        .find(|journal| journal.transaction_id == transaction_id)
+        .and_then(|found| open_history_transaction_for_undo(journal_dir, found).ok())
+        .is_some_and(|journal| plain_renames_all_settled(&journal))
+}
+
+/// The record-and-files half of [`undo_can_wait_in_history`]. Looks at file
+/// metadata only and changes nothing.
+fn plain_renames_all_settled(transaction: &RenameTransaction) -> bool {
+    use crate::dat::rename_apply::model::{EntryState, TransactionOperation, TransactionState};
+    // Sheets, saves, moved folders and adopted links need their companions.
+    let companions = [
+        crate::database::organisation_paths::SAVE_KEY,
+        crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY,
+        crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY,
+        crate::dat::rename_apply::dirsync::HARDLINK_QUARANTINE_KEY,
+        crate::dat::rename_apply::executor::LINK_ADOPTED_KEY,
+    ];
+    matches!(
+        transaction.state,
+        TransactionState::Applied | TransactionState::RollbackFailed
+    ) && crate::dat::rename_apply::rollback::undo_groups(transaction)
+        .iter()
+        .all(Option::is_none)
+        && transaction.entries.iter().all(|entry| {
+            entry.operation == TransactionOperation::RenameMove
+                && matches!(
+                    entry.state,
+                    EntryState::Applied
+                        | EntryState::RollbackFailed
+                        | EntryState::RolledBack
+                        | EntryState::Skipped
+                        | EntryState::Planned
+                )
+                && !companions
+                    .iter()
+                    .any(|key| entry.unknown.contains_key(*key))
+                && at_one_name_or_neither(entry)
+        })
+}
+
+/// The recorded file is at exactly one of the entry's two names, or neither
+/// name holds anything. Another file under the other name is allowed: the
+/// Undo never overwrites it.
+fn at_one_name_or_neither(entry: &crate::dat::rename_apply::model::TransactionEntry) -> bool {
+    let mut present = 0;
+    let mut recorded = 0;
+    for path in [&entry.source_path, &entry.destination_path] {
+        let found = match std::fs::symlink_metadata(path) {
+            Ok(found) => found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // Unreadable is not the same as absent.
+            Err(_) => return false,
+        };
+        present += 1;
+        let modified = found
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_secs() as i64);
+        #[cfg(unix)]
+        let same_object = {
+            use std::os::unix::fs::MetadataExt;
+            found.ino() == entry.identity.ino && found.dev() == entry.identity.dev
+        };
+        #[cfg(not(unix))]
+        let same_object = true;
+        if same_object
+            && found.len() == entry.identity.size_bytes
+            && modified == Some(entry.identity.modified_unix)
+        {
+            recorded += 1;
+        }
+    }
+    recorded == 1 || present == 0
+}
+
+/// Why `transaction_id` must not be undone yet: a later rename whose Undo is
+/// unfinished still needs one of the same files or names. `None` when nothing
+/// overlaps. Only later renames count, so there is always one to finish first.
+pub fn undo_overlap_refusal(journal_dir: &Path, transaction_id: &str) -> Option<String> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionState};
+    use crate::dat::rom_organisation::game_rename::rename_group_of;
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let target = journals
+        .iter()
+        .find(|journal| journal.transaction_id == transaction_id)?;
+    let group = |journal: &RenameTransaction| rename_group_of(journal).map(|g| g.id);
+    let order =
+        |journal: &RenameTransaction| (journal.created_at_unix, journal.transaction_id.clone());
+    let steps: Vec<&RenameTransaction> = journals
+        .iter()
+        .filter(|journal| {
+            journal.transaction_id == transaction_id
+                || (group(target).is_some() && group(journal) == group(target))
+        })
+        .collect();
+    let newest_step = steps.iter().map(|step| order(step)).max()?;
+    let touched: BTreeSet<&Path> = steps
+        .iter()
+        .flat_map(|step| &step.entries)
+        .filter(|entry| entry.state != EntryState::RolledBack)
+        .flat_map(|entry| {
+            [
+                entry.source_path.as_path(),
+                entry.destination_path.as_path(),
+            ]
+        })
+        .collect();
+    for other in &journals {
+        let unfinished = match other.state {
+            TransactionState::RollbackFailed => true,
+            TransactionState::Applied => other
+                .entries
+                .iter()
+                .any(|entry| entry.state == EntryState::RolledBack),
+            _ => false,
+        };
+        if !unfinished || order(other) <= newest_step || !is_organisation_transaction(other) {
+            continue;
+        }
+        let shared = other
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.state,
+                    EntryState::Applied | EntryState::RollbackFailed
+                )
+            })
+            .find(|entry| {
+                touched.contains(entry.source_path.as_path())
+                    || touched.contains(entry.destination_path.as_path())
+            });
+        if let Some(entry) = shared {
+            return Some(format!(
+                "A later rename is still partly undone and needs the same file or name ({}). Finish that Undo first, then undo this one. Nothing was changed.",
+                entry.original_basename
+            ));
+        }
+    }
+    None
+}
+
 /// Why Undo would be misleading for `transaction`, or `None` when it still
 /// has something to reverse or reconcile.
 pub fn undo_blocker(transaction: &RenameTransaction) -> Option<String> {
@@ -1313,4 +1464,77 @@ fn refuse_to_separate_a_game_from_its_saves(transaction: &RenameTransaction) -> 
 /// is empty): one or two safe components beneath the master ROM root.
 fn is_owned_platform_directory(directory: &Path, master_root: &Path) -> bool {
     owned_depth(directory, master_root).is_some()
+}
+
+#[cfg(test)]
+mod unfinished_undo_tests {
+    use super::plain_renames_all_settled;
+    use crate::dat::rename_apply::model::{EntryState, RenameTransaction, TransactionState};
+
+    /// One renamed file still to put back, one already back and one moved away.
+    fn partly_undone(dir: &std::path::Path) -> RenameTransaction {
+        let entry = |name: &str, state: &str| {
+            let source = dir.join(format!("{name}.old"));
+            let destination = dir.join(format!("{name}.new"));
+            let at = if state == "rolled_back" {
+                &source
+            } else {
+                &destination
+            };
+            std::fs::write(at, name).unwrap();
+            let identity = crate::dat::rename_apply::identity::capture_identity(at).unwrap();
+            serde_json::json!({
+                "source_path": source,
+                "destination_path": destination,
+                "original_basename": format!("{name}.old"),
+                "proposed_basename": format!("{name}.new"),
+                "identity": identity,
+            })
+        };
+        let entries = vec![
+            entry("a", "applied"),
+            entry("b", "rolled_back"),
+            entry("c", "applied"),
+        ];
+        let mut transaction: RenameTransaction = serde_json::from_value(serde_json::json!({
+            "transaction_id": "t",
+            "plan_generation": 0,
+            "created_at_unix": 0,
+            "source_scan_root": dir,
+            "state": "planned",
+            "entries": [],
+        }))
+        .unwrap_or_else(|error| panic!("fixture: {error}"));
+        transaction.entries = serde_json::from_value(serde_json::Value::Array(entries)).unwrap();
+        transaction.state = TransactionState::RollbackFailed;
+        transaction.entries[0].state = EntryState::RollbackFailed;
+        transaction.entries[1].state = EntryState::RolledBack;
+        transaction.entries[2].state = EntryState::Applied;
+        std::fs::remove_file(dir.join("a.new")).unwrap();
+        transaction
+    }
+
+    #[test]
+    fn a_moved_file_releases_the_page_and_anything_unsettled_keeps_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let settled = partly_undone(temp.path());
+        assert!(plain_renames_all_settled(&settled));
+        let held = |change: &dyn Fn(&mut RenameTransaction)| {
+            let mut transaction = settled.clone();
+            change(&mut transaction);
+            assert!(!plain_renames_all_settled(&transaction));
+        };
+        held(&|t| t.state = TransactionState::RollingBack);
+        held(&|t| t.entries[2].state = EntryState::RollingBack);
+        held(&|t| t.entries[2].state = EntryState::Applying);
+        held(&|t| {
+            t.entries[2].unknown.insert(
+                crate::database::organisation_paths::SAVE_KEY.into(),
+                true.into(),
+            );
+        });
+        // A different file under one name, the recorded one under neither.
+        std::fs::write(temp.path().join("a.old"), "someone else's").unwrap();
+        assert!(!plain_renames_all_settled(&settled));
+    }
 }
