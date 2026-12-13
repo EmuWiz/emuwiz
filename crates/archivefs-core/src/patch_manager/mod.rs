@@ -776,13 +776,13 @@ pub use import_safety::{
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
 };
 pub use known_discoveries::{
-    Access as KnownAccess, ExplorationLevel as KnownExploration, Fit as KnownFit,
+    Access as KnownAccess, DiscoveryMatch, ExplorationLevel as KnownExploration, Fit as KnownFit,
     KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
-    KnownLaunch, KnownMystery, KnownProvenance, LaunchRefusal as KnownLaunchRefusal,
-    LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES, MuseumKind, NOT_TESTED_LABEL,
-    PREVIOUS_LIST_NAME, RefreshReport as KnownRefreshReport, Tier as KnownTier,
-    load_known_discoveries, parse_known_discoveries, refresh_known_discoveries, session_state_name,
-    undo_refresh,
+    KnownGame, KnownLaunch, KnownMystery, KnownProvenance, LaunchRefusal as KnownLaunchRefusal,
+    LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES, MatchGap as KnownGap, MuseumKind,
+    NOT_TESTED_LABEL, PREVIOUS_LIST_NAME, RefreshReport as KnownRefreshReport, Tier as KnownTier,
+    discovery_serial, load_known_discoveries, parse_known_discoveries, refresh_known_discoveries,
+    session_state_name, undo_refresh,
 };
 pub use launch_activation::{
     ActivationMethod, ActivationStep, LaunchMethod, MAME as EXPLORE_MAME, MAX_FRAME, runner_can,

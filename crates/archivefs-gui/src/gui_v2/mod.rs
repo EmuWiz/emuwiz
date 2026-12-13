@@ -93,6 +93,7 @@ mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
 mod museum_explore;
+mod museum_library;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,

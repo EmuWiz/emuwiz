@@ -68,6 +68,7 @@ fn input_name(input: &LaunchReadinessInput) -> String {
     match input {
         LaunchReadinessInput::AtariSt(_) => "AtariSt".into(),
         LaunchReadinessInput::Bbc(_) => "Bbc".into(),
+        LaunchReadinessInput::Pocket(_) => "Pocket".into(),
         LaunchReadinessInput::Switch(_) => "Switch".into(),
         LaunchReadinessInput::EvidenceNotLoaded => "EvidenceNotLoaded".into(),
         LaunchReadinessInput::RetroArchNotScanned => "RetroArchNotScanned".into(),

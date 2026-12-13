@@ -116,7 +116,7 @@ impl EditionTokens {
 }
 
 /// Top-level `(…)` and `[…]` groups as (start, end, inner text, bracketed).
-pub(super) fn groups(name: &str) -> Vec<(usize, usize, &str, bool)> {
+pub(crate) fn groups(name: &str) -> Vec<(usize, usize, &str, bool)> {
     let mut found = Vec::new();
     let mut open: Option<(usize, u8, u8, usize)> = None;
     for (at, byte) in name.bytes().enumerate() {
@@ -228,7 +228,7 @@ fn is_flag(inner: &str, flag: &str) -> bool {
 }
 
 /// A dump flag that is still the same release: `[!]`, `[a]`, `[b2]`, `[o1]`.
-pub(super) fn is_dump_flag(inner: &str) -> bool {
+pub(crate) fn is_dump_flag(inner: &str) -> bool {
     inner == "!"
         || ["a", "b", "f", "o", "u", "v"]
             .iter()

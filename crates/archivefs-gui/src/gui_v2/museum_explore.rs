@@ -265,6 +265,14 @@ fn find_pcsx2(
     Ok((bios, Runner::Flatpak { program, user_dir }))
 }
 
+/// The ScummVM that Play uses. The launcher checks its version and that it
+/// recognises the game.
+fn find_scummvm() -> Result<(PathBuf, Runner), String> {
+    let program = archivefs_core::scummvm_detection::resolve_scummvm_executable()
+        .ok_or("ScummVM was not found. Install it (version 2.8.0 or newer), then try again.")?;
+    Ok((program.clone(), Runner::Native { program }))
+}
+
 fn find_runner(home: Option<&Path>) -> Result<Runner, String> {
     let user_dir = home.map(|h| h.join(".local/share/flatpak"));
     let flatpak = Path::new("/usr/bin/flatpak");
@@ -357,6 +365,8 @@ pub(super) fn run(
     // emulator build is checked instead of a core file.
     let found = if launch.core == "pcsx2" {
         find_pcsx2(launch, home.as_deref())
+    } else if launch.core == "scummvm" {
+        find_scummvm()
     } else {
         find_core(&launch.core, &launch.core_sha256, home.as_deref())
             .and_then(|core| Ok((core, find_runner(home.as_deref())?)))

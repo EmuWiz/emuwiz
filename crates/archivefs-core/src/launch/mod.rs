@@ -175,6 +175,8 @@ pub mod pcsx2_command;
 pub mod pcsx2_execution;
 pub mod planning;
 pub mod platform_map;
+/// Java phone games (FreeJ2ME-Plus) and Palm OS programs (PumpkinOS).
+pub mod pocket;
 pub mod ppsspp_command;
 pub mod ppsspp_execution;
 pub mod process_log;

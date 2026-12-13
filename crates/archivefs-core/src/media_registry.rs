@@ -715,16 +715,23 @@ pub fn requires_spectrum_structure(extension: &str) -> bool {
     )
 }
 
+/// Phone and Palm files: stored only when the JAR manifest has `MIDlet-` lines
+/// (`crate::midlet`) or the Palm header says program (`crate::palm_database`).
+pub fn is_pocket_program(extension: &str) -> bool {
+    matches!(extension, "jar" | "prc" | "pdb")
+}
+
 /// The one list of extensions the Library scan stores only after a bounded
 /// structural check of the bytes (`crate::archive_kind_in_root`): a Wii U
 /// `.rpx` inside an extracted title, an Amiga `.hdf`/`.hdfx` RDB image, a
-/// disc `.cue` or `.gdi` whose sheet and tracks validate, and the Sinclair
-/// formats above. The scanner reaches its structural branches only through
+/// disc `.cue` or `.gdi` whose sheet and tracks validate, a phone game's
+/// `.jar`, a Palm OS program's `.prc`/`.pdb`, and the Sinclair formats above. The scanner reaches its structural branches only through
 /// this predicate, the fingerprint cache refuses to reuse a verdict for these
 /// extensions through it, and `crate::format_coverage_matrix` reads it, so a
 /// new gate cannot be added in one place and forgotten in the others.
 pub fn requires_structural_gate(extension: &str) -> bool {
     matches!(extension, "rpx" | "hdf" | "hdfx" | "cue" | "gdi")
+        || is_pocket_program(extension)
         || requires_spectrum_structure(extension)
 }
 
@@ -760,6 +767,7 @@ pub fn is_watch_relevant_extension(extension: &str) -> bool {
     is_recognized_extension(extension)
         || is_corroboration_candidate(extension)
         || matches!(extension, "cue" | "gdi")
+        || is_pocket_program(extension)
 }
 
 #[cfg(test)]
@@ -803,7 +811,8 @@ mod tests {
     #[test]
     fn structural_gates_are_the_documented_set_and_never_stored_on_extension_alone() {
         for extension in [
-            "rpx", "hdf", "hdfx", "cue", "gdi", "z80", "sna", "szx", "trd", "scl",
+            "rpx", "hdf", "hdfx", "cue", "gdi", "jar", "prc", "pdb", "z80", "sna", "szx", "trd",
+            "scl",
         ] {
             assert!(requires_structural_gate(extension), ".{extension}");
         }
@@ -812,7 +821,7 @@ mod tests {
         }
         // Sinclair formats are also media rows (dispatch candidates); the other
         // gates are deliberately not, so a junk file is never stored by name.
-        for extension in ["rpx", "hdf", "hdfx", "cue", "gdi"] {
+        for extension in ["rpx", "hdf", "hdfx", "cue", "gdi", "jar", "prc", "pdb"] {
             assert_eq!(kind_for_extension(extension), None, ".{extension}");
         }
     }
@@ -821,7 +830,7 @@ mod tests {
     fn an_unrecognised_extension_is_neither_a_kind_nor_watch_relevant() {
         assert_eq!(kind_for_extension("nfo"), None);
         assert!(!is_watch_relevant_extension("nfo"));
-        for sheet in ["cue", "gdi"] {
+        for sheet in ["cue", "gdi", "jar", "prc", "pdb"] {
             assert!(is_watch_relevant_extension(sheet));
         }
     }
