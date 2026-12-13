@@ -496,6 +496,14 @@ fn play(parent: &Path, prepared: &Prepared, say: impl Fn(Update)) {
         Some(file) => command.stderr(file),
         None => command.stderr(Stdio::null()),
     };
+    // The game never outlives EmuWiz: this thread waits for it below.
+    // SAFETY: prctl is a single async-signal-safe system call.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {

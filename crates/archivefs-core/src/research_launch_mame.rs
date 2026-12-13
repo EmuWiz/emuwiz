@@ -63,7 +63,7 @@ fn line(step: &ActivationStep) -> String {
     }
 }
 
-/// Checks the recipe, the game copy's name and the MAME version, then builds
+/// Checks the recipe and the game copy's name, then builds
 /// the session and the command that starts it. Starts nothing. Whether the
 /// copy is complete and exact is MAME's own verdict, asked by the caller.
 pub fn prepare(request: &MameExplore<'_>) -> Result<Prepared, Refusal> {
@@ -84,12 +84,6 @@ pub fn prepare(request: &MameExplore<'_>) -> Result<Prepared, Refusal> {
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
-        )));
-    }
-    if request.version != launch.core_version {
-        return Err(Refusal::Setting(format!(
-            "its timing was checked with MAME {}, and yours is {}.",
-            launch.core_version, request.version
         )));
     }
     let parent = request
@@ -167,6 +161,15 @@ pub fn prepare(request: &MameExplore<'_>) -> Result<Prepared, Refusal> {
          are yours."
             .to_string(),
     ];
+    // Another version may time things differently. Nothing of the player's is
+    // at risk in a disposable session, and program changes are still checked,
+    // so it starts and says so.
+    if request.version != launch.core_version {
+        instructions.push(format!(
+            "This was tested with MAME {}. Yours is {}, so it may not open the same way.",
+            launch.core_version, request.version
+        ));
+    }
     instructions.extend(launch.steps.iter().cloned());
     instructions.push(
         "This session has its own settings and battery memory. Your games and saves are not \
@@ -250,14 +253,17 @@ mod tests {
     }
 
     #[test]
-    fn another_set_or_another_mame_is_refused_before_anything_is_made() {
+    fn another_set_is_refused_before_anything_is_made_and_another_mame_is_only_mentioned() {
         let dir = tempfile::tempdir().unwrap();
         let before = || std::fs::read_dir(dir.path()).unwrap().count();
         let other = explore(&dir.path().join("guardianj"), "0.264", dir.path()).unwrap_err();
         assert!(other.explain().contains("guardianj"), "{other:?}");
-        let old = explore(&dir.path().join("guardian.zip"), "0.174", dir.path()).unwrap_err();
-        assert!(old.explain().contains("0.174"), "{old:?}");
         assert_eq!(before(), 0);
+        let set = dir.path().join("guardian.zip");
+        let newer = explore(&set, "0.270", dir.path()).unwrap();
+        assert!(newer.instructions.iter().any(|l| l.contains("0.270")));
+        let same = explore(&set, "0.264", dir.path()).unwrap();
+        assert!(!same.instructions.iter().any(|l| l.contains("0.264")));
     }
 
     #[test]

@@ -387,8 +387,21 @@ impl KnownView {
         let file_sha1 = game_sha1(game);
         let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
         if self.for_game_key.as_ref() != Some(&key) {
-            let mut kept: Vec<(KnownDiscovery, KnownFit, bool)> = list
-                .for_game(&game.platform, &game.title, file_sha1.as_deref())
+            let mut found = list.for_game(&game.platform, &game.title, file_sha1.as_deref());
+            // Arcade exhibits are named by MAME set, which is the copy's own
+            // folder or archive name whatever title the library shows.
+            if found.is_empty()
+                && archivefs_core::canonical_platform_for_alias(&game.platform)
+                    == archivefs_core::canonical_platform_for_alias("Arcade")
+                && let Some(set) = game
+                    .archive
+                    .absolute_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+            {
+                found = list.for_game(&game.platform, set, file_sha1.as_deref());
+            }
+            let mut kept: Vec<(KnownDiscovery, KnownFit, bool)> = found
                 .into_iter()
                 .map(|entry| {
                     (
@@ -757,7 +770,9 @@ fn explore_section(
             .color(blue::SECONDARY_TEXT),
         );
     }
-    if entry.exploration_level() != KnownExploration::Verified {
+    if entry.exploration_level() != KnownExploration::Verified
+        && entry.verification != "emulator_verified"
+    {
         ui.label(
             egui::RichText::new("Only part of this has been explored, or none of it yet.")
                 .size(kit::SMALL)
