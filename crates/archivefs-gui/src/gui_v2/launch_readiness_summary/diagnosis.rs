@@ -233,6 +233,13 @@ const ARCADE_NEEDS_OTHER_FILES: Wording = Wording {
     fix: Some(ReadinessAction::AddArcadeFolder),
 };
 
+const ARCADE_NEEDS_OTHER_MAME: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Your MAME does not know this game",
+    why: "The installed MAME has no game of this name. A newer MAME may have it, or yours has it under another name. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const XEMU_NEEDS_DISC_IMAGE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "xemu can only start an Xbox disc image (.iso)",
@@ -316,6 +323,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,
+        MameSetUnknown => ARCADE_NEEDS_OTHER_MAME,
         MameDependencyBlocked if adapter == Some("mame") => ARCADE_NEEDS_OTHER_FILES,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
