@@ -1,12 +1,11 @@
 use super::*;
 
 fn row(set: &str, title: &str, files: SetFiles, missing: &[&str]) -> OverviewRow {
-    OverviewRow {
-        path: Path::new("/arcade").join(set),
-        files,
-        missing: missing.iter().map(|name| name.to_string()).collect(),
-        ..OverviewRow::named(set, title)
-    }
+    let mut row = OverviewRow::named(set, title);
+    row.path = Path::new("/arcade").join(set);
+    row.files = files;
+    row.missing = missing.iter().map(|name| name.to_string()).collect();
+    row
 }
 
 fn page(rows: Vec<OverviewRow>) -> Playable {
