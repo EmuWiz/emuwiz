@@ -836,6 +836,7 @@ fn only_a_content_file_that_fixes_48k_skips_the_per_write_memory_size() {
 /// must be of the same ROM.
 #[test]
 fn a_spectrum_128k_write_needs_the_bytes_of_one_measured_rom() {
+    let req = || request(0x5c78, Value::U8(3), WriteKind::SetOnce);
     for rom in &FUSE_128K_ROMS {
         let canary = Canary {
             address: ROM_128K_CANARY.start,
@@ -883,7 +884,12 @@ fn only_a_whole_128k_rom_binds_a_128k_session() {
     let mut like_plus2 = vec![0u8; 0x4000];
     like_plus2[..16].copy_from_slice(&FUSE_128K_ROMS[1].start);
     like_plus2[0x3868..0x3878].copy_from_slice(&FUSE_128K_ROMS[1].canary);
-    let e = rom_128k(&like_plus2, Path::new("g.sna"), &vec![0; 131_103]).unwrap_err();
+    let e = rom_128k(
+        &like_plus2,
+        std::path::Path::new("g.sna"),
+        &vec![0; 131_103],
+    )
+    .unwrap_err();
     assert!(e.contains("another machine's"), "{e}");
-    assert!(rom_128k(&[], Path::new("g.sna"), &vec![0; 131_103]).is_err());
+    assert!(rom_128k(&[], std::path::Path::new("g.sna"), &vec![0; 131_103]).is_err());
 }
