@@ -127,6 +127,12 @@ pub(super) fn facts(ui: &mut egui::Ui, entry: &KnownDiscovery) {
                 .size(kit::BODY)
                 .color(ui.visuals().warn_fg_color),
         );
+    } else if entry.launch.is_none() {
+        ui.label(
+            egui::RichText::new("You can read about this one, but EmuWiz can't start it yet.")
+                .size(kit::BODY)
+                .color(blue::SECONDARY_TEXT),
+        );
     }
 }
 
@@ -175,6 +181,18 @@ mod tests {
             assert!(says(&texts, words), "{words}: {texts:?}");
         }
         assert!(!says(&texts, "Our own change"), "{texts:?}");
+    }
+
+    #[test]
+    fn an_entry_without_a_recipe_says_it_cannot_be_started_yet() {
+        let text = serde_json::json!({"version": 2, "entries": [{
+            "id": "lost", "system": SYSTEM, "game": "Zed (USA)", "title": "Lost scenes",
+            "tier": "verified", "restoration": {"origin": "original"},
+        }]});
+        let list = Arc::new(parse_known_discoveries(text.to_string().as_bytes()).unwrap());
+        let texts = drawn(&list, &game("Zed (USA)", "SNES"));
+        assert!(says(&texts, "can't start it yet"), "{texts:?}");
+        assert!(!says(&texts, "Explore this"), "{texts:?}");
     }
 
     #[test]
