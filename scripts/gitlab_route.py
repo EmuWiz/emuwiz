@@ -427,8 +427,20 @@ class Coordinator:
         names = ("COMMIT.txt", "summary.txt", "failures.txt", "cargo-exit.txt", "abnormal.txt", "SHA256SUMS")
         try:
             files = {n: self.artifact(job, f"results/{n}") for n in names}
+        except Fail:
+            if status != "failed":
+                raise   # a passed job has its files: retry on the next tick
+            try:
+                self.artifact(job, "results/summary.txt")
+            except Fail as e:
+                if "HTTP 404" not in str(e):
+                    raise
+                self.finish(entry, "failure", "GitLab test failed and left no results (build error?)")
+                return
+            raise
+        try:
             verify_results(entry["sha"], files)
-        except Fail as e:
+        except (Fail, ValueError) as e:
             self.finish(entry, "failure" if status == "failed" else "error", f"GitLab test: no verified results ({e})"[:139])
             return
         self.keep(entry, files)
@@ -466,7 +478,7 @@ class Coordinator:
                 (self.poll if entry["phase"] == "running" else self.start)(entry)
                 entry["attempts"] = 0
                 self.save()
-            except (Fail, OSError, ValueError, KeyError) as e:
+            except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
                 errors += 1
                 entry["attempts"] = entry.get("attempts", 0) + 1
                 self.log(f"{key}: attempt {entry['attempts']}: {type(e).__name__}: {e}")

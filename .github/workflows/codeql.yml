@@ -226,5 +226,9 @@ jobs:
           build-mode: none
       - uses: github/codeql-action/analyze@v4
         if: steps.reuse.outcome != 'success'
+        env:
+          # A failed upload above has already marked this category as uploaded,
+          # which would abort this scan's own upload. Clear the marker.
+          CODEQL_UPLOAD_SARIF__LANGUAGE_RUST__CODEQL: ""
         with:
           category: /language:rust

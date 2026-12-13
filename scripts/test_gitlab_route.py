@@ -315,6 +315,23 @@ class Tick(unittest.TestCase):
         self.c.tick()
         self.assertEqual((len(self.c.pipelines), self.states()), (2, ["pending", "failure", "pending"]))
 
+    def test_missing_test_results_retry_unless_really_absent(self):
+        entry = {"pr": 7, "mode": "test", "head": HEAD, "sha": HEAD, "pipeline": 1}
+        for error, status, expected in (("HTTP 503", "failed", []), ("HTTP 503", "success", []),
+                                        ("HTTP 404", "failed", ["failure"])):
+            with self.subTest(error=error, status=status):
+                self.c.posted.clear()
+
+                def artifact(job, path, error=error):
+                    raise g.Fail(error)
+
+                self.c.artifact = artifact
+                try:
+                    self.c.collect_test(dict(entry), {"id": 1, "status": status}, status)
+                except g.Fail:
+                    pass
+                self.assertEqual(self.states(), expected)
+
     def test_unavailable_gitlab_is_reported_as_error(self):
         self.c.down = True
         for _ in range(g.MAX_ATTEMPTS + 2):

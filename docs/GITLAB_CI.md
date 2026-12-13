@@ -13,7 +13,9 @@ optional development tester. One coordinating machine ("Saltbox") moves work bet
 | Extra full build, tests or lint | GitLab, only when labelled `gitlab-build`, `gitlab-test` or `gitlab-lint` |
 | Rust CodeQL of `main`, releases | GitHub only |
 
-Nothing goes to GitLab unless a label asks. Only branches of this repository are dispatched,
+Nothing goes to GitLab unless a label asks. Add `gitlab-codeql` before pushing, or while the pull
+request is still a draft: added after `Analyze (rust)` has started, GitHub scans anyway and the
+GitLab minutes are wasted. Only branches of this repository are dispatched,
 never forks. GitLab results other than CodeQL are advisory commit statuses and cannot
 replace a required check.
 
