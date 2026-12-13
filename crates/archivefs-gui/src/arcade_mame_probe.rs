@@ -770,12 +770,10 @@ pub(crate) fn cancel_foreground_except(keep: Option<&Path>) {
 pub(crate) fn blocker_for(probe: &ArcadeSetProbe) -> LaunchBlocker {
     let verdict = &probe.verdict;
     let kind = match verdict.block_reason {
-        Some(
-            ArcadeBlockReason::RomsIncomplete
-            | ArcadeBlockReason::RomsWrongVersion
-            | ArcadeBlockReason::UnknownSet
-            | ArcadeBlockReason::NotWorking,
-        ) => LaunchBlockerKind::MameSetIncomplete,
+        Some(ArcadeBlockReason::RomsIncomplete | ArcadeBlockReason::RomsWrongVersion) => {
+            LaunchBlockerKind::MameSetIncomplete
+        }
+        Some(ArcadeBlockReason::UnknownSet) => LaunchBlockerKind::MameSetUnknown,
         Some(ArcadeBlockReason::BiosOrDeviceMissing) => LaunchBlockerKind::MameDependencyBlocked,
         _ => LaunchBlockerKind::MameSetVerdictUnavailable,
     };
@@ -879,6 +877,7 @@ pub(crate) fn apply_verdict(
                 !matches!(
                     b.kind,
                     LaunchBlockerKind::MameSetIncomplete
+                        | LaunchBlockerKind::MameSetUnknown
                         | LaunchBlockerKind::MameDependencyBlocked
                         | LaunchBlockerKind::MameSetVerdictUnavailable
                 )

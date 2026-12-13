@@ -403,6 +403,13 @@ pub enum ArcadeReadiness {
     Blocked,
 }
 
+impl MameMachineFacts {
+    /// MAME's own words for a game whose emulation is unfinished.
+    pub fn is_preliminary(&self) -> bool {
+        self.status == "preliminary" || self.emulation == "preliminary"
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArcadeBlockReason {
     UnknownSet,
@@ -624,13 +631,6 @@ pub fn evaluate_arcade_set(
             format!("{set} is a BIOS or device set, not a game MAME can run on its own"),
         );
     }
-    // MAME's own words for a machine that does not run.
-    if facts.status == "preliminary" || facts.emulation == "preliminary" {
-        return block(
-            ArcadeBlockReason::NotWorking,
-            format!("MAME marks {set} as not working (preliminary emulation); it would not play"),
-        );
-    }
     if let Some((_, why)) = KNOWN_FAILED.iter().find(|(name, _)| *name == set) {
         return block(ArcadeBlockReason::NotWorking, format!("{set}: {why}"));
     }
@@ -662,6 +662,11 @@ pub fn evaluate_arcade_set(
         }
     }
     let mut warnings: Vec<String> = wrong_dump_warning.into_iter().collect();
+    // Complete files and working emulation are separate facts: MAME starts
+    // these games after a warning of its own.
+    if facts.is_preliminary() {
+        warnings.push("MAME marks this game as not fully working; it may not play properly".into());
+    }
     if facts.requires_artwork && !artwork_present {
         match evidence_for(ARTWORK_EVIDENCE, set) {
             Some(SetOutcome::Block(why)) => {

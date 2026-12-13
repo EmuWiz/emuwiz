@@ -129,6 +129,45 @@ fn imperfect_set_gets_a_named_warning_on_the_mame_candidate() {
 }
 
 #[test]
+fn a_complete_set_with_unfinished_emulation_can_be_played_with_a_warning() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = root.path().join("early");
+    write_script(
+        &exe,
+        "#!/bin/sh\ncase \"$*\" in *-listxml*) echo '<mame><machine name=\"gam\"><driver status=\"preliminary\" emulation=\"preliminary\"/></machine></mame>';; *) echo 'romset gam is good';; esac\n",
+    );
+    let probe = settle(&exe, &set_dir(root.path()), &[]);
+    let mut plan = plan_with_mame();
+    apply_verdict(&mut plan, &probe, None);
+    assert!(plan.candidates[0].blockers.is_empty());
+    assert_eq!(
+        plan.candidates[0].readiness,
+        LaunchReadiness::ReadyWithWarnings
+    );
+    assert!(
+        plan.candidates[0].warnings[0]
+            .detail
+            .contains("not fully working")
+    );
+}
+
+#[test]
+fn a_game_this_mame_does_not_know_is_refused_as_that_and_not_as_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = root.path().join("older");
+    write_script(
+        &exe,
+        "#!/bin/sh\necho \"No matching systems found for 'gam'\"\nexit 5\n",
+    );
+    let probe = settle(&exe, &set_dir(root.path()), &[]);
+    let mut plan = plan_with_mame();
+    apply_verdict(&mut plan, &probe, None);
+    let blocker = &plan.candidates[0].blockers[0];
+    assert_eq!(blocker.kind, LaunchBlockerKind::MameSetUnknown);
+    assert!(blocker.detail.contains("newer MAME"), "{}", blocker.detail);
+}
+
+#[test]
 fn blocked_set_yields_an_exact_blocker_and_an_incomplete_resolution() {
     let root = tempfile::tempdir().unwrap();
     let exe = fake(
