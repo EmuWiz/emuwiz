@@ -53,6 +53,8 @@ pub(crate) struct EmulatorReadinessState {
     pub(crate) bios_projection_page: bios_projection_page::BiosProjectionPageState,
     pub(crate) ready_to_play_page: ready_to_play_page::ReadyToPlayPageState,
     pub(crate) emulator_setup_overrides: emulator_setup_overrides::EmulatorPathOverrides,
+    /// Which xemu Play uses and where its saves are, in words.
+    pub(crate) xemu_drive: crate::emulator_setup::xemu_drive::XemuDriveNote,
     pub(crate) pcsx2_profiles: Pcsx2ProfilesState,
     pub(crate) dolphin_profiles: DolphinProfilesState,
     pub(crate) dolphin_local_profiles: DolphinLocalProfilesState,
@@ -91,6 +93,7 @@ pub(crate) struct EmulatorReadinessState {
 impl Default for EmulatorReadinessState {
     fn default() -> Self {
         Self {
+            xemu_drive: Default::default(),
             mesen: Default::default(),
             flatpak_save_grants: Default::default(),
             cemu: Default::default(),

@@ -164,6 +164,16 @@ impl App {
         };
         ui.label(egui::RichText::new(subtitle).size(page_kit::BODY));
         ui.add_space(page_kit::GAP);
+        if self
+            .library
+            .games
+            .iter()
+            .any(|game| game.platform == "Xbox")
+            && let Some(workflows) = self.native_workflows.as_mut()
+        {
+            workflows.app.emulator_readiness.show_xemu_drive(ui);
+            ui.add_space(page_kit::GAP);
+        }
         let mut go = None;
         page_kit::card_grid(
             ui,

@@ -48,6 +48,7 @@ mod state;
 pub(crate) mod stella_zip;
 pub(crate) mod unverified_media;
 pub(crate) mod vita3k_library;
+pub(crate) mod xemu_drive;
 pub(crate) mod xroar_cassette;
 pub(crate) mod zx_snapshot;
 
