@@ -121,11 +121,13 @@ mod osk;
 mod pad_mouse;
 mod pad_play;
 mod pad_shell;
+mod pico_book;
 mod picture_style;
 mod ps2_style;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
+mod satellaview_card;
 mod save_editor;
 mod save_editor_creator;
 mod saved_recheck;

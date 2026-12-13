@@ -288,6 +288,9 @@ pub mod scummvm_detection;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
 
+pub mod pico_storyware;
+pub mod satellaview;
+
 mod library_view_history;
 pub use library_view_history::{
     LIBRARY_VIEW_HISTORY_SCHEMA_VERSION, LibraryViewHistoryEntry, LibraryViewHistoryOperation,

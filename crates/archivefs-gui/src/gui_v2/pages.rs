@@ -3483,6 +3483,8 @@ impl App {
     /// collapsed disc and ROM evidence.
     fn detail_body(&mut self, ui: &mut egui::Ui, game: &Game, key: &super::artwork::Key) {
         super::hdf_contents::show(ui, game);
+        super::pico_book::show(ui, game);
+        super::satellaview_card::show(ui, game);
         if super::psp_iso_analyser::show(ui, game) {
             self.go(Route::Section(Section::Converter));
         }

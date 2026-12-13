@@ -285,6 +285,13 @@ const AMIGA_IPF_PLUGIN: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const SATELLAVIEW_BIOS: Wording = Wording {
+    cause: Cause::FirmwareMissing,
+    title: "Your Satellaview BIOS is missing",
+    why: "This is a Satellaview broadcast for the Super Nintendo. It starts from your own copy of the Satellaview BIOS: a 1 MB file named exactly BS-X.bin in RetroArch's system folder. It is not there, or is not the right size. Put your copy there, then check again. The technical details name the folder.",
+    fix: Some(ReadinessAction::CheckFirmware),
+};
+
 const AMIGA_SETTINGS: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The Amiga emulator has no settings EmuWiz can use",
@@ -442,6 +449,10 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             .map(|(wording, _)| wording)
             .or_else(|| {
                 arcade_needs_review(blocker.kind, &blocker.detail).then_some(ARCADE_NEEDS_REVIEW)
+            })
+            .or_else(|| {
+                archivefs_core::satellaview::is_bios_refusal(&blocker.detail)
+                    .then_some(SATELLAVIEW_BIOS)
             })
             .or_else(|| specific(blocker.kind, adapter));
         push(
