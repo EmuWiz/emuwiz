@@ -172,6 +172,24 @@ pub(crate) fn facts_followed(path: &Path) -> Option<FileFacts> {
     stat(path, true)
 }
 
+/// The size of the file `path` leads to: `None` until it is known, and
+/// `Some(None)` when its storage answered that there is no such file.
+pub(crate) fn size_followed(path: &Path) -> Option<Option<u64>> {
+    let answer = if MAY_WAIT.get() {
+        watch().stat_waiting(path, true)
+    } else {
+        watch().stat(path, true).known()?
+    };
+    match answer {
+        Bounded::Answered(facts) => {
+            let file = facts.kind == archivefs_core::source_availability::FileKind::File;
+            Some(file.then_some(facts.size))
+        }
+        Bounded::Absent => Some(None),
+        _ => None,
+    }
+}
+
 /// Size and modification time, links not followed: what the readiness
 /// caches stamp a file with.
 pub(crate) fn stamp(path: &Path) -> Option<(u64, SystemTime)> {

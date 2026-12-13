@@ -1297,7 +1297,10 @@ impl App {
         let id = game.archive.id;
         self.systems_panel(ui, game);
         let Some(work_at) = index.work_index(id) else {
-            if let Some(reason) = index.alone_reason(id) {
+            // Nothing to choose between: Blue leaves the empty answer out.
+            if !crate::ui::theme::blue_profile(ui)
+                && let Some(reason) = index.alone_reason(id)
+            {
                 ui.label(RichText::new("Versions").strong());
                 ui.label(format!("No other versions shown. {}.", reason.label()));
             }

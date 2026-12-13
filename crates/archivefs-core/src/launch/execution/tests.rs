@@ -2769,6 +2769,75 @@ fn a_sega_pico_zip_reaches_picodrive_and_never_runs_as_mega_drive() {
     assert!(format!("{error:?}").contains("Sega Pico"), "{error:?}");
 }
 
+/// A Sega Pico game whose book pages were chosen is started with those pages
+/// beside its private copy, the page turns RetroArch logs are followed, and
+/// the folder is gone afterwards.
+#[test]
+fn a_sega_pico_book_reaches_picodrive_and_its_open_page_is_followed() {
+    let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rom = vec![0u8; 0x400];
+    rom[0x100..0x110].copy_from_slice(b"SEGA PICO       ");
+    rom[0x200..0x209].copy_from_slice(b"book test");
+    let (mut ready, zip, _) = zipped_ready("pico-book", &[("Book (Japan).md", &rom)]);
+    ready
+        .fixture
+        .write("cores/picodrive_libretro.so", b"stub core");
+    ready.fixture.write(
+        "info/picodrive.info",
+        b"systemname = \"Sega 8/16-bit + 32X (Various)\"\ndatabase = \"Sega - Mega Drive - Genesis|Sega - PICO|Sega - 32X\"\n",
+    );
+    ready.request.expected_platform_id = "Sega Pico".into();
+    ready.request.core_stem = "picodrive".into();
+    ready.request.expected_game_key =
+        crate::launch::unverified_media::platform_media_identity_fresh(&zip, "Sega Pico")
+            .unwrap()
+            .game_key;
+    let mut pages = Vec::new();
+    for page in 1..=2u8 {
+        let path = ready.fixture.path(&format!("page_{page}.png"));
+        image::RgbImage::from_pixel(64, 32, image::Rgb([page, 0, 0]))
+            .save(&path)
+            .unwrap();
+        pages.push(path);
+    }
+    let key = crate::pico_storyware::game_key(&zip).unwrap();
+    crate::pico_storyware::Store::open_default()
+        .unwrap()
+        .import(&key, &pages)
+        .unwrap();
+    let listing = ready.fixture.path("listing.txt");
+    let go = ready.fixture.path("go");
+    ready.fixture.write_executable(
+        "bin/retroarch",
+        format!(
+            "#!/bin/sh\nfor a; do last=\"$a\"; done\nls \"$(dirname \"$last\")\" > '{}'\necho '[INFO] [Environ] SET_MESSAGE: Page 2' >&2\nn=0; while [ ! -e '{}' ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done\nexit 0\n",
+            listing.display(),
+            go.display()
+        )
+        .as_bytes(),
+    );
+    let mut process = preflight_and_launch_retroarch_with_playlist(
+        &ready.request,
+        &HostReadOnlyFilesystem,
+        &ready.environment,
+        None,
+    )
+    .expect("a Pico game with a book launches");
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while crate::pico_storyware::live::state(&key).page != Some(2) {
+        assert!(std::time::Instant::now() < deadline, "page never followed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::write(&go, b"").unwrap();
+    wait_for_exit(&mut process);
+    assert_eq!(
+        fs::read_to_string(&listing).unwrap(),
+        "Book (Japan).md\nBook (Japan)_1.png\nBook (Japan)_2.png\n"
+    );
+    let state = crate::pico_storyware::live::state(&key);
+    assert!(!state.playing && state.note.is_none());
+}
+
 /// Writes a `retroarch.cfg` whose save/state keys are given verbatim and points
 /// the discovery home at a folder outside the system temp folder (the staged
 /// route refuses saves under it). Returns the fixture and that home.

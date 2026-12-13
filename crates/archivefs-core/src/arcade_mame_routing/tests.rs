@@ -64,13 +64,13 @@ fn imperfect_is_ready_with_a_warning_naming_the_feature() {
 }
 
 #[test]
-fn not_working_is_blocked_even_with_complete_roms() {
+fn unfinished_emulation_is_a_warning_and_never_stops_a_complete_set() {
     for (status, emulation) in [("preliminary", "good"), ("good", "preliminary")] {
         let f = facts(&machine("bad", status, emulation, "", "", ""), "bad");
         let v = evaluate_arcade_set("bad", Some(&f), &good("bad"), false);
-        assert_eq!(v.readiness, ArcadeReadiness::Blocked);
-        assert_eq!(v.block_reason, Some(ArcadeBlockReason::NotWorking));
-        assert!(v.blockers[0].contains("not working"));
+        assert_eq!(v.readiness, ArcadeReadiness::ReadyWithWarning);
+        assert_eq!(v.block_reason, None);
+        assert!(v.warnings[0].contains("not fully working"), "{v:?}");
     }
 }
 
@@ -184,16 +184,15 @@ fn category_is_never_a_gate() {
                 .any(|w| w.contains("gambling/AWP machine"))
         );
     }
-    // And the same blockers apply to every category alike.
+    // And unfinished emulation is said of every category alike.
     for (name, f) in [("v", &video), ("f", &fruit), ("p", &poker)] {
         let nw = MameMachineFacts {
             status: "preliminary".into(),
             ..f.clone()
         };
-        assert_eq!(
-            evaluate_arcade_set(name, Some(&nw), &good(name), false).block_reason,
-            Some(ArcadeBlockReason::NotWorking)
-        );
+        let v = evaluate_arcade_set(name, Some(&nw), &good(name), false);
+        assert_eq!(v.readiness, ArcadeReadiness::ReadyWithWarning);
+        assert!(v.warnings[0].contains("not fully working"));
     }
 }
 

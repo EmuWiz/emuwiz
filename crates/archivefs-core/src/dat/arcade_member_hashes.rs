@@ -84,6 +84,22 @@ impl MemberHashCache {
         (saved.object.is_some() && &saved == current).then_some((sha1, crc32))
     }
 
+    /// A file read earlier with this content. The caller looks at it again.
+    pub fn holding(&self, crc32: &str, sha1: &str) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt as _;
+        let connection = self.connection.as_ref()?;
+        let mut statement = connection
+            .prepare("SELECT path FROM member_hashes WHERE crc32 = ?1 AND sha1 = ?2")
+            .ok()?;
+        let paths = statement
+            .query_map([crc32, sha1], |row| row.get::<_, Vec<u8>>(0))
+            .ok()?;
+        paths
+            .flatten()
+            .map(|path| PathBuf::from(std::ffi::OsString::from_vec(path)))
+            .find(|path| path.is_file())
+    }
+
     /// Remembers hashes read while the file had fingerprint `read_as`
     /// (saved by [`Self::save`]).
     pub fn record(&mut self, read_as: FileFingerprint, sha1: &str, crc32: &str) {

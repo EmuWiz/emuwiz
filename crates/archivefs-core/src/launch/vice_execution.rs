@@ -39,6 +39,9 @@ pub enum ViceLaunchPreflightErrorKind {
     ProfileIneligible,
     BindingUnavailable,
     BindingDrift,
+    /// A disk game whose launcher script gives VICE no disk drive ROM, and
+    /// none is where it belongs: VICE would wait for ever.
+    DriveRomMissing,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViceLaunchPreflightError {
@@ -177,7 +180,7 @@ pub fn preflight_vice_launch(
             "content changed immediately before spawn",
         ));
     }
-    let arguments = match kind {
+    let mut arguments: Vec<std::ffi::OsString> = match kind {
         ViceContentKind::Autostart => vec![
             VICE_DISABLE_SAVE_RESOURCES.into(),
             VICE_AUTOSTART.into(),
@@ -190,6 +193,14 @@ pub fn preflight_vice_launch(
             request.selected_content_path.clone().into_os_string(),
         ],
     };
+    let drive = super::vice_drive_rom::options(
+        &request.selected_content_path,
+        &binding.executable,
+        &super::vice_drive_rom::ViceFolders::from_environment(),
+    )
+    .map_err(|e| fail(ViceLaunchPreflightErrorKind::DriveRomMissing, e))?;
+    // Options come before the game.
+    arguments.splice(1..1, drive);
     Ok(PreparedProcessCommand {
         executable: binding.executable,
         arguments,
@@ -585,6 +596,48 @@ mod tests {
             ]
         );
         assert!(command.working_directory.is_none());
+    }
+
+    /// The owner's setup: a launcher script that names the computer's ROMs
+    /// only. Without the drive ROM VICE hangs at SEARCHING FOR *.
+    #[test]
+    fn a_disk_game_behind_a_launcher_script_is_given_the_drive_rom() {
+        let mut fx = fixture();
+        let disk = fx.rom.with_extension("d64");
+        fs::write(&disk, b"disk-bytes").unwrap();
+        fx.rom = disk.clone();
+        let roms = fx._dir.path().join("roms");
+        fs::create_dir_all(roms.join("C64")).unwrap();
+        fs::create_dir_all(roms.join("DRIVES")).unwrap();
+        fs::write(
+            &fx.exe,
+            format!(
+                "#!/bin/sh\nexec x64sc -kernal '{}' \"$@\"\n",
+                roms.join("C64/kernal.bin").display()
+            ),
+        )
+        .unwrap();
+        let run = |fx: &Fixture| {
+            preflight_vice_launch(&request(fx), &fx.roots, &identity("Commodore 64", "c64sha"))
+        };
+        assert_eq!(
+            run(&fx).unwrap_err().kind,
+            ViceLaunchPreflightErrorKind::DriveRomMissing
+        );
+        let rom = roms.join("DRIVES/dos1541-325302-01+901229-05.bin");
+        fs::write(&rom, vec![0; 16384]).unwrap();
+        assert_eq!(
+            run(&fx).unwrap().arguments,
+            vec![
+                std::ffi::OsString::from("+saveres"),
+                "-drive8type".into(),
+                "1541".into(),
+                "-dos1541".into(),
+                rom.into_os_string(),
+                "-autostart".into(),
+                disk.into_os_string(),
+            ]
+        );
     }
 
     #[test]

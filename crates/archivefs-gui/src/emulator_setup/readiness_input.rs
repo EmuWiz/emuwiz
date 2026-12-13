@@ -2202,6 +2202,27 @@ impl ReadinessSources<'_> {
                 &discovery.zipped_save_findings,
             );
         }
+        // A Satellaview broadcast needs the player's own BIOS. The file is read
+        // once, off this thread unless it is local.
+        if let Some(broadcast) = focused
+            .filter(|_| plan.platform_id.as_deref() == Some(archivefs_core::satellaview::PLATFORM))
+            .and_then(|path| {
+                crate::storage_gate::found(
+                    "satellaview",
+                    path,
+                    0,
+                    archivefs_core::satellaview::inspect,
+                )
+            })
+            .and_then(|found| *found)
+        {
+            archivefs_core::satellaview::apply(
+                &mut plan,
+                retroarch_environment,
+                broadcast,
+                crate::storage_gate::size_followed,
+            );
+        }
         archivefs_core::launch::cemu_readiness::apply_cemu_readiness(
             &mut plan,
             self.readiness.cemu.inspection_for(focused),
@@ -2399,10 +2420,10 @@ fn is_loose_rom_platform(platform: archivefs_core::game_identity::IdentityPlatfo
     // 1-3 character extensions against `supported_loose_rom_format`, so a
     // platform or extension added there without a probe entry fails loudly.
     const PROBE: &[&str] = &[
-        "md", "gen", "smd", "bin", "sfc", "smc", "nes", "fds", "unf", "gb", "gbc", "gba", "vb",
-        "vboy", "min", "sv", "z64", "v64", "n64", "a26", "a52", "a78", "atr", "atx", "xex", "xfd",
-        "lnx", "lyx", "j64", "jag", "ngp", "ngc", "pce", "sms", "gg", "32x", "col", "cv", "sg",
-        "rom",
+        "md", "gen", "smd", "bin", "sfc", "smc", "bs", "nes", "fds", "unf", "gb", "gbc", "gba",
+        "vb", "vboy", "min", "sv", "z64", "v64", "n64", "a26", "a52", "a78", "atr", "atx", "xex",
+        "xfd", "lnx", "lyx", "j64", "jag", "ngp", "ngc", "pce", "sms", "gg", "32x", "col", "cv",
+        "sg", "rom",
     ];
     PROBE.iter().any(|ext| {
         archivefs_core::game_identity::supported_loose_rom_format(
