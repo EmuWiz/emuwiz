@@ -1999,7 +1999,7 @@ impl FinderSession {
         }
         if !binding.content.allows(copy, &bytes) {
             return Err(
-                "this game file is not a plain cartridge of this machine, so it is searched but \
+                "this game file is not a plain game file of this machine, so it is searched but \
                  nothing is changed"
                     .into(),
             );

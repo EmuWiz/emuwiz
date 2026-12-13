@@ -283,7 +283,7 @@ const fn ram_profile(
         },
         notes: &[
             "Work RAM only, as RetroArch reports it for the running game (RetroArch 1.21.0).",
-            "Values change one byte at a time (also 16-bit values on the N64, and 16- and 32-bit values on the DS with melonDS, each as one change), in plain cartridges only.",
+            "Values change one byte at a time (also 16-bit values on the N64, and 16- and 32-bit values on the DS with melonDS, each as one change), in plain game files only.",
             "If RetroArch restarts the game or sets up its memory again at the very moment of a change, that one change (one byte; up to two on the N64, four on the DS) may land in the restarted game. The session's saves are copies; yours are not touched.",
         ],
     }
@@ -315,6 +315,25 @@ const N64_RANGE: &[(u64, u64)] = &[(0, 0x80_0000)];
 const N64_AREAS: &[Area] = &[work_ram(0, 0x80_0000)];
 const NDS_RANGE: &[(u64, u64)] = &[(0, 0x40_0000)];
 const NDS_AREAS: &[Area] = &[work_ram(0, 0x40_0000)];
+// EXCALIBUR 2026-12-13: a home computer's whole RAM, by RAM address.
+const RAM_64K_RANGE: &[(u64, u64)] = &[(0, 0x1_0000)];
+const RAM_64K_AREAS: &[Area] = &[work_ram(0, 0x1_0000)];
+const CPC_RANGE: &[(u64, u64)] = &[(0, 0x2_0000)];
+const CPC_AREAS: &[Area] = &[
+    Area {
+        name: "main RAM",
+        ..work_ram(0, 0x1_0000)
+    },
+    Area {
+        name: "extra RAM banks",
+        ..work_ram(0x1_0000, 0x1_0000)
+    },
+];
+const MSX_RANGE: &[(u64, u64)] = &[(0, 0x4_0000)];
+const MSX_AREAS: &[Area] = &[Area {
+    name: "RAM (by place in the memory mapper)",
+    ..work_ram(0, 0x4_0000)
+}];
 const PS2_RANGE: &[(u64, u64)] = &[(0, 0x200_0000)];
 const PS2_AREAS: &[Area] = &[work_ram(0, 0x200_0000)];
 /// The profile of a standalone PCSX2 session ([`super::pine`]). It has no
@@ -722,6 +741,38 @@ pub const PROFILES: &[Profile] = &[
         NDS_AREAS,
         ByteOrder::Little,
     ),
+    ram_profile(
+        "commodore-64-vice-x64sc",
+        "Commodore 64 (VICE x64sc core)",
+        "vice_x64sc_libretro",
+        RAM_64K_RANGE,
+        RAM_64K_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "amstrad-cpc-cap32",
+        "Amstrad CPC (Caprice32 core)",
+        "cap32_libretro",
+        CPC_RANGE,
+        CPC_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "msx-fmsx",
+        "MSX (fMSX core)",
+        "fmsx_libretro",
+        MSX_RANGE,
+        MSX_AREAS,
+        ByteOrder::Little,
+    ),
+    ram_profile(
+        "atari-8bit-atari800",
+        "Atari 8-bit (Atari800 core)",
+        "atari800_libretro",
+        RAM_64K_RANGE,
+        RAM_64K_AREAS,
+        ByteOrder::Little,
+    ),
     Profile {
         notes: &[
             "Main memory (32 MiB) of the running game, through standalone PCSX2's own memory interface (PCSX2 v2.8.2).",
@@ -1063,6 +1114,10 @@ mod tests {
                 ("nintendo-ds-melonds", "partly usable"),
                 ("nintendo-ds-noods", "partly usable"),
                 ("nintendo-ds-desmume2015", "partly usable"),
+                ("commodore-64-vice-x64sc", "partly usable"),
+                ("amstrad-cpc-cap32", "partly usable"),
+                ("msx-fmsx", "partly usable"),
+                ("atari-8bit-atari800", "partly usable"),
                 ("playstation-2-pcsx2", "partly usable"),
                 ("xbox-xemu", "partly usable"),
             ]

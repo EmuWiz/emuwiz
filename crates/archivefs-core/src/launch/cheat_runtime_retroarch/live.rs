@@ -170,9 +170,10 @@ impl Switches {
         let taken = link.switched(Instant::now() + ACK_WAIT)?;
         if let Some((index, _)) = &taken {
             self.at = *index;
-            for _ in 0..2 {
-                ask(link, "GET_STATUS", parse_status)?;
-            }
+        }
+        // Two frames before the next command, also after a lost one.
+        for _ in 0..2 {
+            ask(link, "GET_STATUS", parse_status)?;
         }
         Ok(taken)
     }
