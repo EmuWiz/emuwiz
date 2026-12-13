@@ -56,9 +56,9 @@ pub(super) fn show_rename_games(
     input: &PageInput<'_>,
 ) -> Option<RenameAction> {
     let mut action = None;
-    // On a short window a preview needs the banner's room; the breadcrumb
+    // Unless the window is tall, a preview needs the banner's room; the breadcrumb
     // still names the page.
-    if !(input.folded && ui.ctx().screen_rect().height() < 900.0) {
+    if !(input.folded && ui.ctx().screen_rect().height() < 1200.0) {
         page_kit::hero_banner(
             ui,
             "Rename Games",

@@ -63,6 +63,18 @@ fn lenient_text<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     })
 }
 
+/// Longer prose, cut to a readable length; anything else becomes empty.
+fn lenient_words<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => s
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(600)
+            .collect(),
+        _ => String::new(),
+    })
+}
+
 fn lenient_rank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(value
@@ -202,6 +214,18 @@ pub struct KnownDiscovery {
     /// `cheat_code`, `manual_steps` or `none`.
     #[serde(default, deserialize_with = "lenient_text")]
     pub activation_kind: String,
+    /// The Museum room this is an exhibit in; empty for an ordinary entry.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub section: String,
+    /// What visiting it shows, in a sentence or two.
+    #[serde(default, deserialize_with = "lenient_words")]
+    pub unlocks: String,
+    /// The story behind it, when one is written.
+    #[serde(default, deserialize_with = "lenient_words")]
+    pub story: String,
+    /// `play` or `straight_in`: how Explore gets there.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub explore: String,
 }
 
 /// Structured, data-only launch instructions. Never a script: every field is
