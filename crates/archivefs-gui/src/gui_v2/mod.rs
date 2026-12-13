@@ -375,6 +375,7 @@ pub fn run() -> eframe::Result<()> {
                     path,
                 )))
             } else {
+                museum_explore::retire_left_over_sessions();
                 let mut app = App::new(context.egui_ctx.clone());
                 app.setup_portability.set_dialog_parent(context);
                 if big_picture {
