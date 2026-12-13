@@ -6,7 +6,9 @@
 use super::game_detail_blue::side_card;
 use super::library::Game;
 use archivefs_core::launch::unverified_media::SEGA_PICO_PLATFORM;
-use archivefs_core::pico_storyware::{Book, LAST_PAGE, Slot, Store, live, pictures_in_folder};
+use archivefs_core::pico_storyware::{
+    Book, Fit, LAST_PAGE, PageSet, Slot, Store, live, page_sets, titles_of,
+};
 use eframe::egui;
 use std::{
     collections::HashMap,
@@ -46,6 +48,8 @@ struct Done {
     key: String,
     book: Book,
     left_out: Vec<String>,
+    /// The chosen folder holds several games' pages: the player picks one.
+    offers: Vec<PageSet>,
     pictures: Vec<(String, egui::ColorImage)>,
 }
 
@@ -68,6 +72,7 @@ fn run(
         }
     };
     let mut left_out = Vec::new();
+    let mut offers = Vec::new();
     let mut import = |files: &[PathBuf]| {
         store.import(&key, files).map(|imported| {
             left_out = imported.left_out;
@@ -76,7 +81,15 @@ fn run(
     };
     let book = match action {
         Action::Load => store.load(&key)?,
-        Action::Folder(folder) => import(&pictures_in_folder(&folder)?)?,
+        Action::Folder(folder) => {
+            let mut sets = page_sets(&folder, &titles_of(game))?;
+            if sets.len() == 1 {
+                import(&sets.remove(0).files)?
+            } else {
+                offers = sets;
+                store.load(&key)?
+            }
+        }
         Action::Files(files) => import(&files)?,
         Action::Set(slot, file) => store.set_picture(&key, slot, &file)?,
         Action::Swap(from, to) => store.swap(&key, from, to)?,
@@ -108,6 +121,7 @@ fn run(
         key,
         book,
         left_out,
+        offers,
         pictures,
     })
 }
@@ -121,6 +135,7 @@ struct Panel {
     book: Option<Book>,
     textures: HashMap<String, egui::TextureHandle>,
     left_out: Vec<String>,
+    offers: Vec<PageSet>,
     error: Option<String>,
     shown: Slot,
     /// The page the game last reported, to notice a turn.
@@ -137,6 +152,7 @@ impl Default for Panel {
             book: None,
             textures: HashMap::new(),
             left_out: Vec::new(),
+            offers: Vec::new(),
             error: None,
             shown: Slot::Cover,
             heard: None,
@@ -221,6 +237,7 @@ impl Panel {
         self.key = Some(done.key);
         self.book = Some(done.book);
         self.left_out = done.left_out;
+        self.offers = done.offers;
     }
 
     /// Opens the page the game just turned to. Looking at another page here
@@ -316,6 +333,9 @@ fn draw(ui: &mut egui::Ui, panel: &mut Panel, playing: &live::State, action: &mu
     }
     for file in &panel.left_out {
         ui.colored_label(warn, format!("Not used: {file}."));
+    }
+    if !panel.offers.is_empty() {
+        offer_sets(ui, &mut panel.offers, busy, action);
     }
     if empty {
         ui.small(PLACES);
@@ -440,6 +460,60 @@ fn draw(ui: &mut egui::Ui, panel: &mut Panel, playing: &live::State, action: &mu
         ui.small(FOLLOW_LIMIT);
     }
     ui.small(PLACES);
+}
+
+/// Which of a collection's sets belongs to this game. Names only suggest, so
+/// nothing is taken until the player says so.
+fn offer_sets(
+    ui: &mut egui::Ui,
+    offers: &mut Vec<PageSet>,
+    busy: bool,
+    action: &mut Option<Action>,
+) {
+    ui.label(format!(
+        "This folder has pages for {} games. Choose the ones for this game:",
+        offers.len()
+    ));
+    let row = |ui: &mut egui::Ui, set: &PageSet, action: &mut Option<Action>| {
+        let pictures = match set.files.len() {
+            1 => "1 picture".to_string(),
+            count => format!("{count} pictures"),
+        };
+        let hint = match set.fit {
+            Fit::Same => " · same name as this game",
+            Fit::Similar => " · similar name, please check",
+            Fit::Other => "",
+        };
+        let text = format!("{} ({pictures}){hint}", set.name);
+        if ui.add_enabled(!busy, egui::Button::new(text)).clicked() {
+            *action = Some(Action::Files(set.files.clone()));
+        }
+    };
+    let likely = offers.iter().filter(|set| set.fit != Fit::Other).count();
+    for set in &offers[..likely] {
+        row(ui, set, action);
+    }
+    if likely == 0 {
+        ui.label("None of them is named like this game.");
+    }
+    if likely < offers.len() {
+        egui::CollapsingHeader::new("All other games in the folder")
+            .id_salt("pico_book_other_sets")
+            .default_open(likely == 0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("pico_book_other_sets_list")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for set in &offers[likely..] {
+                            row(ui, set, action);
+                        }
+                    });
+            });
+    }
+    if ui.button("Cancel").clicked() {
+        offers.clear();
+    }
 }
 
 #[cfg(test)]

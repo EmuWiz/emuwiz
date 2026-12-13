@@ -74,6 +74,35 @@ fn a_player_chooses_reorders_and_finds_the_book_again() {
 }
 
 #[test]
+fn a_collection_folder_changes_nothing_until_the_player_picks_a_game() {
+    archivefs_core::test_environment::isolate_test_data();
+    let ctx = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("Farm Day (USA).md");
+    std::fs::write(&game, vec![9u8; 0x4000]).unwrap();
+    let scans = dir.path().join("collection");
+    std::fs::create_dir(&scans).unwrap();
+    for name in ["Aaa_0.png", "Aaa_1.png", "Farm Day_0.png", "Farm Day_1.png"] {
+        page(&scans, name, (320, 160), name.len() as u8);
+    }
+    let mut panel = Panel::default();
+    panel.select(&ctx, (1, game));
+    settle(&mut panel, &ctx);
+    panel.start(&ctx, Action::Folder(scans));
+    settle(&mut panel, &ctx);
+    assert_eq!(panel.error, None);
+    assert!(panel.book.as_ref().unwrap().pictures.is_empty());
+    assert_eq!(panel.offers.len(), 2);
+    assert_eq!(panel.offers[0].fit, Fit::Same);
+
+    let files = panel.offers[0].files.clone();
+    panel.start(&ctx, Action::Files(files));
+    settle(&mut panel, &ctx);
+    assert!(panel.offers.is_empty());
+    assert_eq!(names(&panel)[0], (Slot::Cover, "Farm Day_0.png".into()));
+}
+
+#[test]
 fn the_view_opens_the_page_the_game_turned_to_and_lets_the_player_look_elsewhere() {
     let mut panel = Panel::default();
     panel.follow(Some(0));

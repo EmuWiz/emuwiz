@@ -54,6 +54,62 @@ fn picodrive_names_are_obeyed_and_other_names_follow_reading_order() {
 }
 
 #[test]
+fn a_collection_offers_each_games_pages_with_the_likely_one_first() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "MOON TALES S_0.png",
+        "MOON TALES S_1.PNG",
+        "Farm Day_0.png",
+        "Farm Day_1.png",
+        "pad.png",
+    ] {
+        fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    let own_folder = dir.path().join("River Trip");
+    fs::create_dir(&own_folder).unwrap();
+    fs::write(own_folder.join("a.png"), b"x").unwrap();
+    let sets = |title: &str| page_sets(dir.path(), &[title.to_string()]).unwrap();
+
+    let found = sets("Pretty Moon Tales S - Adventure (Japan)");
+    assert_eq!(found.len(), 3);
+    assert_eq!(
+        (found[0].name.as_str(), found[0].fit),
+        ("MOON TALES S", Fit::Similar)
+    );
+    let (placed, left) = suggest_places(&found[0].files);
+    let slots: Vec<Slot> = placed.iter().map(|(slot, _)| *slot).collect();
+    assert_eq!(slots, [Slot::Cover, Slot::Page(1), Slot::Pad]);
+    assert!(left.is_empty());
+
+    assert_eq!(sets("Farm Day (USA) (Beta)")[0].fit, Fit::Same);
+    assert_eq!(sets("River Trip (Europe)")[0].name, "River Trip");
+    assert!(
+        sets("Nothing Like It")
+            .iter()
+            .all(|set| set.fit == Fit::Other)
+    );
+
+    // One game's folder is taken as it is, whatever its files are called.
+    let one = page_sets(&own_folder, &["Nothing Like It".into()]).unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].files.len(), 1);
+    let empty = tempfile::tempdir().unwrap();
+    assert!(page_sets(empty.path(), &[]).is_err());
+}
+
+#[test]
+fn the_name_inside_the_cartridge_helps_to_find_its_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("Long Name (Japan).md");
+    let mut rom = vec![b' '; 0x400];
+    rom[0x150..0x15a].copy_from_slice(b"MOON  TALE");
+    fs::write(&game, &rom).unwrap();
+    let titles = titles_of(&game);
+    assert_eq!(titles[0], "Long Name (Japan)");
+    assert!(titles.contains(&"MOON  TALE".to_string()));
+}
+
+#[test]
 fn a_chosen_book_is_kept_reordered_and_forgotten_without_touching_the_players_files() {
     let (dir, store) = store();
     let first = picture(dir.path(), "one.png", 400, 200, [200, 0, 0]);

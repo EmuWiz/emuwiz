@@ -173,6 +173,174 @@ pub fn pictures_in_folder(folder: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// Pictures in one folder that go together: one game's pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSet {
+    /// What the file or folder names call the game.
+    pub name: String,
+    pub files: Vec<PathBuf>,
+    pub fit: Fit,
+}
+
+/// How a set's name compares with a game's. Only ever a suggestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    Same,
+    Similar,
+    Other,
+}
+
+/// The sets of pages in `folder`, the ones named like `titles` first. One set
+/// is simply this folder's pictures. A collection holds several games: files
+/// named `<game>_0` to `<game>_6`, or one folder for each game. The player
+/// chooses from those, because names in collections are often shortened.
+pub fn page_sets(folder: &Path, titles: &[String]) -> Result<Vec<PageSet>, String> {
+    let set = |name: String, files: Vec<PathBuf>| PageSet {
+        fit: fit(&name, titles),
+        name,
+        files,
+    };
+    let here = pictures_in_folder(folder);
+    let mut sets = Vec::new();
+    match &here {
+        Ok(files) => {
+            let (named, pad) = by_game(files);
+            if named.values().filter(|files| files.len() > 1).count() < 2 {
+                return Ok(vec![set(name_of(folder), files.clone())]);
+            }
+            for (name, mut files) in named {
+                if !files.iter().any(|file| stem_of(file).ends_with("_pad")) {
+                    files.extend(pad.clone());
+                }
+                sets.push(set(name, files));
+            }
+        }
+        Err(error) if !has_folder(folder) => return Err(error.clone()),
+        Err(_) => {}
+    }
+    for (seen, entry) in fs::read_dir(folder)
+        .map_err(|error| format!("The folder could not be read: {error}"))?
+        .enumerate()
+    {
+        if seen >= MAX_FOLDER_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if let Ok(files) = pictures_in_folder(&entry.path()) {
+            sets.push(set(name, files));
+        }
+    }
+    if sets.is_empty() {
+        return here.map(|_| Vec::new());
+    }
+    sets.sort_by(|a, b| (a.fit, &a.name).cmp(&(b.fit, &b.name)));
+    Ok(sets)
+}
+
+fn has_folder(folder: &Path) -> bool {
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries
+            .take(MAX_FOLDER_ENTRIES)
+            .flatten()
+            .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+    })
+}
+
+/// Files named `<game>_<page>` by their game, and the one drawing pad picture
+/// such a collection shares.
+fn by_game(files: &[PathBuf]) -> (BTreeMap<String, Vec<PathBuf>>, Option<PathBuf>) {
+    let mut games: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut pad = None;
+    for file in files {
+        let stem = file
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if stem.eq_ignore_ascii_case("pad") {
+            pad = Some(file.clone());
+        } else if let Some((game, page)) = stem.rsplit_once('_')
+            && !game.is_empty()
+            && (page.eq_ignore_ascii_case("pad")
+                || (page.len() == 1 && page.parse().ok().and_then(Slot::for_page).is_some()))
+        {
+            games.entry(game.into()).or_default().push(file.clone());
+        }
+    }
+    (games, pad)
+}
+
+/// What a game may be called in a collection of pages: its file name without
+/// the notes in brackets, and the names inside the cartridge, which older
+/// collections use. Reads the start of the game, so never on the interface
+/// thread.
+pub fn titles_of(game: &Path) -> Vec<String> {
+    let mut titles = vec![
+        game.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    ];
+    let zipped = game
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    let head = if zipped {
+        crate::zip_cartridge_stage::zip_cartridge_member_head(game, SEGA_PICO_PLATFORM, 0x180)
+            .map(|(_, head)| head)
+    } else {
+        crate::safe_read::open_regular_file_nonblocking(game, true)
+            .ok()
+            .and_then(|file| {
+                let mut head = Vec::new();
+                file.take(0x180).read_to_end(&mut head).ok()?;
+                Some(head)
+            })
+    };
+    for at in [0x120, 0x150] {
+        if let Some(name) = head.as_deref().and_then(|head| head.get(at..at + 0x30))
+            && name.is_ascii()
+        {
+            titles.push(String::from_utf8_lossy(name).trim().to_string());
+        }
+    }
+    titles
+}
+
+/// Letters and digits only, without notes in brackets.
+fn plain_name(name: &str) -> String {
+    let name = name.split(['(', '[']).next().unwrap_or(name);
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn fit(name: &str, titles: &[String]) -> Fit {
+    let name = plain_name(name);
+    titles
+        .iter()
+        .map(|title| plain_name(title))
+        .filter(|title| !title.is_empty() && !name.is_empty())
+        .map(|title| {
+            let (short, long) = if title.len() < name.len() {
+                (&title, &name)
+            } else {
+                (&name, &title)
+            };
+            if short == long {
+                Fit::Same
+            } else if short.chars().count() >= 5 && long.contains(short.as_str()) {
+                Fit::Similar
+            } else {
+                Fit::Other
+            }
+        })
+        .min()
+        .unwrap_or(Fit::Other)
+}
+
 fn is_picture_name(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     !name.starts_with('.')

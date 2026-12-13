@@ -127,6 +127,7 @@ mod ps2_style;
 #[cfg(target_os = "linux")]
 mod relocation_page;
 mod romm_title;
+mod satellaview_card;
 mod save_editor;
 mod save_editor_creator;
 mod saved_recheck;
