@@ -688,6 +688,9 @@ pub(super) struct CandidateRow {
     pub history: Vec<String>,
     pub down_by_one_each_time: bool,
     pub bank_known: bool,
+    /// Whether this session can change it, or only read it. `None`: not
+    /// known.
+    pub can_change: Option<bool>,
 }
 
 /// The page for one game.
@@ -1882,6 +1885,7 @@ fn candidates(json: &Json) -> Vec<CandidateRow> {
                         .unwrap_or_default(),
                     down_by_one_each_time: c["down_by_one_each_time"] == true,
                     bank_known: c["bank_known"] != false,
+                    can_change: c["can_change"].as_bool(),
                 })
                 .collect()
         })

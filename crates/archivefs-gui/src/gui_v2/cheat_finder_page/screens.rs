@@ -15,6 +15,7 @@ use super::{
 use crate::gui_v2::App;
 use crate::gui_v2::pages::primary;
 use crate::gui_v2::routes::Route;
+use crate::ui::page_kit::{self, Chip};
 use archivefs_core::cheat_finder::finder::{StartFailure, default_scratch_parent, scratch_parent};
 use archivefs_core::cheat_finder::lane::FinderLane;
 use archivefs_core::cheat_finder::profiles;
@@ -960,6 +961,12 @@ fn rounds(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
     }
 }
 
+/// Beside each place found.
+pub(super) const CAN_CHANGE: &str = "Can be changed";
+pub(super) const READ_ONLY: &str = "Can only be read";
+const READ_ONLY_WHY: &str =
+    "EmuWiz can find and follow this value, but the emulator gives no way to change it here.";
+
 /// The candidates, at or below [`CANDIDATES_AT`] places.
 fn candidates(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     let Some(places) = page.places else {
@@ -985,6 +992,11 @@ fn candidates(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Actio
             }
             if !c.bank_known {
                 ui.weak("memory bank not known");
+            }
+            match c.can_change {
+                Some(true) => drop(page_kit::status_chip(ui, CAN_CHANGE, Chip::Good)),
+                Some(false) => drop(page_kit::status_chip(ui, READ_ONLY, Chip::Attention)),
+                None => {}
             }
         });
     }
@@ -1131,6 +1143,10 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
         for c in &page.candidates {
             ui.horizontal(|ui| {
                 ui.monospace(&c.address);
+                if c.can_change == Some(false) {
+                    ui.weak(READ_ONLY_WHY);
+                    return;
+                }
                 if ui
                     .add_enabled(idle && paused, egui::Button::new("Set value"))
                     .clicked()
