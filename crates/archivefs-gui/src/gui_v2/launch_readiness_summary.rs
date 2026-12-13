@@ -1516,8 +1516,15 @@ pub(crate) fn show(
             }
         });
         // A finding's own reason replaces the generic sentence, not repeats it.
+        // Blue keeps the reason and what the button does here; how to settle
+        // the system for good waits under Readiness details.
+        let (said, later) = if brief && summary.status == ReadinessPresentationState::NeedsSystem {
+            after_two_sentences(&summary.explanation)
+        } else {
+            (summary.explanation.as_str(), "")
+        };
         if summary.findings.is_empty() {
-            ui.label(&summary.explanation);
+            ui.label(said);
         }
         if let Some(attempt) = &summary.attempt {
             if let Some(fix) = show_attempt(ui, attempt) {
@@ -1560,7 +1567,13 @@ pub(crate) fn show(
                 ui.label(format!("Firmware: {}", firmware_label(summary.firmware)));
             }
             if !brief || summary.source != SourceSummary::Available {
-                ui.label(format!("Game file: {}", source_label(summary.source)));
+                let words = format!("Game file: {}", source_label(summary.source));
+                if brief {
+                    // Whole on the next row rather than split beside the button.
+                    ui.add(egui::Label::new(words).extend());
+                } else {
+                    ui.label(words);
+                }
             }
         });
         for warning in summary.warnings.iter().take(2) {
@@ -1573,6 +1586,9 @@ pub(crate) fn show(
             action = Some(ReadinessAction::RecheckReadiness);
         }
         ui.collapsing("Readiness details", |ui| {
+            if summary.findings.is_empty() && !later.is_empty() {
+                ui.label(later);
+            }
             if explained {
                 ui.label(NOT_CHANGED);
                 if summary.status == ReadinessPresentationState::NeedsEmulator {
@@ -1599,6 +1615,14 @@ pub(crate) fn show(
         });
     });
     action
+}
+
+/// The first two sentences of `text`, then the rest (empty when there is none).
+fn after_two_sentences(text: &str) -> (&str, &str) {
+    match text.match_indices(". ").nth(1) {
+        Some((at, _)) => (&text[..=at], text[at + 2..].trim_start()),
+        None => (text, ""),
+    }
 }
 
 /// Shown while the checks have not reached a current answer.
@@ -2161,6 +2185,20 @@ pub(crate) mod tests {
             #[cfg(target_os = "linux")]
             shadps4: None,
         }
+    }
+
+    #[test]
+    fn a_folder_guess_keeps_its_reason_and_button_in_view_and_loses_no_words() {
+        let summary = identity_unknown_summary(IdentityUnknownReason::FolderOnly("BBC Micro"));
+        let (said, later) = after_two_sentences(&summary.explanation);
+        assert!(said.contains("Play is not offered on that guess alone."));
+        assert!(
+            said.ends_with("with a warning and saves nothing."),
+            "{said}"
+        );
+        assert!(later.starts_with("To make it lasting"), "{later}");
+        assert_eq!(format!("{said} {later}"), summary.explanation);
+        assert_eq!(after_two_sentences("One. Two."), ("One. Two.", ""));
     }
 
     #[test]
