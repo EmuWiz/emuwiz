@@ -1020,7 +1020,8 @@ fn name_only(ui: &mut egui::Ui, state: &mut State, preview: &Preview) {
 fn reasons(ui: &mut egui::Ui, id: &str, rows: &[(PathBuf, String)]) {
     egui::ScrollArea::vertical()
         .id_salt(id)
-        .max_height(180.0)
+        .max_height(LIST_HEIGHT)
+        .min_scrolled_height(LIST_HEIGHT)
         .auto_shrink([false, true])
         .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
             for row in range {
@@ -1109,7 +1110,8 @@ fn show_results(ui: &mut egui::Ui, state: &mut State, results: &Results) {
         technical_details(ui, "Repaired links", |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("link_repair_repaired")
-                .max_height(160.0)
+                .max_height(LIST_HEIGHT)
+                .min_scrolled_height(LIST_HEIGHT)
                 .show_rows(ui, ROW_HEIGHT, results.repaired.len(), |ui, range| {
                     for row in range {
                         ui.monospace(results.repaired[row].to_string_lossy());
