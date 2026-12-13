@@ -1230,11 +1230,10 @@ mod tests {
             chosen.join(",")
         ))
         .unwrap();
-        if std::env::var("EMUWIZ_BENCH_INDEX").is_ok() {
-            raw.execute_batch(
-                "CREATE INDEX IF NOT EXISTS bench_abs ON archives(absolute_path_cached)",
-            )
-            .unwrap();
+        // The "before" measurement: a library without schema 32's index.
+        if std::env::var("EMUWIZ_BENCH_NO_INDEX").is_ok() {
+            raw.execute_batch("DROP INDEX archives_absolute_path")
+                .unwrap();
         }
         drop(raw);
         eprintln!("BENCH setup {:.1}s", t.elapsed().as_secs_f64());

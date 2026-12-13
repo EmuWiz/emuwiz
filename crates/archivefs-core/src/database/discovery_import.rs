@@ -38,7 +38,11 @@ use std::sync::OnceLock;
 // Undo stops, so the cascade can never remove it. installed_game_hidden is keyed by the
 // game's own identity and names no row id. New installed rows take their id
 // from the same allocator as `upsert_archive`.
-const REVIEWED_SCHEMA: i64 = 31;
+// Schema 32 reviewed: it adds one plain index on `archives(absolute_path_cached)`
+// and nothing else. An index holds no data of its own and no trigger, column or
+// relationship changes, so an import's record, its Undo and every check above
+// are exactly as they were.
+const REVIEWED_SCHEMA: i64 = 32;
 const MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH: usize = crate::ingestion::saved_discovery::MAX_SELECTED;
 
