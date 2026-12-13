@@ -581,6 +581,7 @@ fn a_cancelled_check_makes_nothing() {
             folder: Some(&folder),
             timeout,
             cancel: &cancelled,
+            slot: &NoSlot,
         },
         first,
     );
