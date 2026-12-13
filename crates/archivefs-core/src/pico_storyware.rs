@@ -37,6 +37,8 @@ const KEPT_SIDE: u32 = 2_400;
 /// A folder with more files than this is not a folder of book pages.
 const MAX_FOLDER_ENTRIES: usize = 4_096;
 const BOOK_FILE: &str = "book.json";
+/// Start of the names unreadable books are set aside under.
+const ASIDE: &str = "book-aside-";
 
 /// Where a picture belongs. The order is the order of the book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -204,9 +206,12 @@ pub fn page_sets(folder: &Path, titles: &[String]) -> Result<Vec<PageSet>, Strin
     let mut sets = Vec::new();
     match &here {
         Ok(files) => {
-            let (named, pad) = by_game(files);
-            if named.values().filter(|files| files.len() > 1).count() < 2 {
+            let (named, pad, rest) = by_game(files);
+            if named.len() < 2 {
                 return Ok(vec![set(name_of(folder), files.clone())]);
+            }
+            if !rest.is_empty() {
+                sets.push(set(name_of(folder), rest));
             }
             for (name, mut files) in named {
                 if !files.iter().any(|file| stem_of(file).ends_with("_pad")) {
@@ -250,11 +255,14 @@ fn has_folder(folder: &Path) -> bool {
     })
 }
 
-/// Files named `<game>_<page>` by their game, and the one drawing pad picture
-/// such a collection shares.
-fn by_game(files: &[PathBuf]) -> (BTreeMap<String, Vec<PathBuf>>, Option<PathBuf>) {
-    let mut games: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+/// Files named `<game>_<page>` by their game, the one drawing pad picture such
+/// a collection shares, and the files named otherwise.
+#[allow(clippy::type_complexity)]
+fn by_game(files: &[PathBuf]) -> (Vec<(String, Vec<PathBuf>)>, Option<PathBuf>, Vec<PathBuf>) {
+    // Names that differ only in capitals are one game.
+    let mut games: BTreeMap<String, (String, Vec<PathBuf>)> = BTreeMap::new();
     let mut pad = None;
+    let mut rest = Vec::new();
     for file in files {
         let stem = file
             .file_stem()
@@ -267,10 +275,16 @@ fn by_game(files: &[PathBuf]) -> (BTreeMap<String, Vec<PathBuf>>, Option<PathBuf
             && (page.eq_ignore_ascii_case("pad")
                 || (page.len() == 1 && page.parse().ok().and_then(Slot::for_page).is_some()))
         {
-            games.entry(game.into()).or_default().push(file.clone());
+            games
+                .entry(game.to_lowercase())
+                .or_insert_with(|| (game.into(), Vec::new()))
+                .1
+                .push(file.clone());
+        } else {
+            rest.push(file.clone());
         }
     }
-    (games, pad)
+    (games.into_values().collect(), pad, rest)
 }
 
 /// What a game may be called in a collection of pages: its file name without
@@ -505,7 +519,10 @@ impl Store {
             }
         }
         if book.pictures.is_empty() {
-            self.tidy(key, &self.load(key).unwrap_or_default());
+            // With an unreadable book nothing is known to be unused.
+            if let Ok(kept) = self.load(key) {
+                self.tidy(key, &kept);
+            }
             return Err(format!("No picture could be used. {}", left_out.join(" ")));
         }
         self.save(key, &book)?;
@@ -554,13 +571,29 @@ impl Store {
                 .collect(),
         };
         let text = serde_json::to_string_pretty(&saved).map_err(|error| error.to_string())?;
+        if self.load(key).is_err() {
+            self.set_aside(key)?;
+        }
         crate::atomic_text::write(&self.folder(key)?.join(BOOK_FILE), &text)
             .map_err(|error| format!("The book could not be saved: {error}"))?;
         self.tidy(key, book);
         Ok(())
     }
 
-    /// Removes this store's own copies that `book` no longer uses.
+    /// Keeps a book that cannot be read under another name, so that a new one
+    /// can be saved without losing it.
+    fn set_aside(&self, key: &str) -> Result<(), String> {
+        let folder = self.folder(key)?;
+        let free = (1..1000)
+            .map(|n| folder.join(format!("{ASIDE}{n}.json")))
+            .find(|path| fs::symlink_metadata(path).is_err())
+            .ok_or("The damaged book could not be set aside.")?;
+        fs::rename(folder.join(BOOK_FILE), free)
+            .map_err(|error| format!("The damaged book could not be set aside: {error}"))
+    }
+
+    /// Removes this store's own copies that neither `book` nor a book set
+    /// aside uses.
     fn tidy(&self, key: &str, book: &Book) {
         let Ok(entries) = self
             .folder(key)
@@ -568,7 +601,14 @@ impl Store {
         else {
             return;
         };
-        for entry in entries.flatten() {
+        let entries: Vec<_> = entries.flatten().collect();
+        let aside: Vec<u8> = entries
+            .iter()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(ASIDE))
+            .flat_map(|entry| fs::read(entry.path()).unwrap_or_default())
+            .collect();
+        let aside = String::from_utf8_lossy(&aside);
+        for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             let ours = name
                 .strip_suffix(".png")
@@ -577,6 +617,7 @@ impl Store {
             if let Some(id) = ours
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
                 && !book.pictures.values().any(|picture| picture.id == id)
+                && !aside.contains(id)
             {
                 let _ = fs::remove_file(entry.path());
             }

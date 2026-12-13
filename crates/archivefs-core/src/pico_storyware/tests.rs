@@ -98,6 +98,45 @@ fn a_collection_offers_each_games_pages_with_the_likely_one_first() {
 }
 
 #[test]
+fn games_with_one_picture_each_stay_separate_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["GameA_0.png", "gamea_1.png", "GameB_0.png", "loose.png"] {
+        fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    let sets = page_sets(dir.path(), &["GameB (Japan)".into()]).unwrap();
+    assert_eq!((sets[0].name.as_str(), sets[0].files.len()), ("GameB", 1));
+    let others: usize = sets[1..].iter().map(|set| set.files.len()).sum();
+    // GameA has its two pictures, and the one named otherwise is not lost.
+    assert_eq!((sets.len(), others), (3, 3));
+}
+
+#[test]
+fn a_damaged_book_is_set_aside_with_its_pictures_when_new_ones_are_chosen() {
+    let (dir, store) = store();
+    let old = picture(dir.path(), "old.png", 400, 200, [200, 0, 0]);
+    let book = store.import(KEY, &[old]).unwrap().book;
+    let kept = store
+        .picture_path(KEY, &book.pictures[&Slot::Page(1)])
+        .unwrap();
+    let file = kept.with_file_name("book.json");
+    let damaged = format!("{}!", fs::read_to_string(&file).unwrap());
+    fs::write(&file, &damaged).unwrap();
+    assert!(store.load(KEY).is_err());
+
+    let bad = dir.path().join("bad.png");
+    fs::write(&bad, b"not a picture").unwrap();
+    assert!(store.import(KEY, &[bad]).is_err());
+    assert!(kept.is_file());
+
+    let new = picture(dir.path(), "new.png", 400, 200, [0, 0, 200]);
+    let book = store.import(KEY, &[new]).unwrap().book;
+    assert_eq!(store.load(KEY).unwrap(), book);
+    let aside = file.with_file_name("book-aside-1.json");
+    assert_eq!(fs::read_to_string(aside).unwrap(), damaged);
+    assert!(kept.is_file());
+}
+
+#[test]
 fn the_name_inside_the_cartridge_helps_to_find_its_pages() {
     let dir = tempfile::tempdir().unwrap();
     let game = dir.path().join("Long Name (Japan).md");

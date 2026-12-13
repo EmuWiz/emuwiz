@@ -103,6 +103,36 @@ fn a_collection_folder_changes_nothing_until_the_player_picks_a_game() {
 }
 
 #[test]
+fn a_damaged_book_leaves_the_player_able_to_choose_its_pictures_again() {
+    archivefs_core::test_environment::isolate_test_data();
+    let ctx = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("Made Up.md");
+    std::fs::write(&game, vec![5u8; 0x4000]).unwrap();
+    let key = archivefs_core::pico_storyware::game_key(&game).unwrap();
+    let store = Store::open_default().unwrap();
+    let first = page(dir.path(), "first.png", (320, 160), 10);
+    let book = store.import(&key, &[first]).unwrap().book;
+    let kept = store
+        .picture_path(&key, book.pictures.values().next().unwrap())
+        .unwrap();
+    std::fs::write(kept.with_file_name("book.json"), "damaged").unwrap();
+
+    let mut panel = Panel::default();
+    panel.select(&ctx, (1, game));
+    settle(&mut panel, &ctx);
+    assert!(panel.error.is_some());
+    // The choose buttons are on once the game is known.
+    assert_eq!(panel.key, Some(key));
+
+    let again = page(dir.path(), "again.png", (320, 160), 20);
+    panel.start(&ctx, Action::Files(vec![again]));
+    settle(&mut panel, &ctx);
+    assert_eq!(panel.error, None);
+    assert_eq!(names(&panel), [(Slot::Page(1), "again.png".to_string())]);
+}
+
+#[test]
 fn the_view_opens_the_page_the_game_turned_to_and_lets_the_player_look_elsewhere() {
     let mut panel = Panel::default();
     panel.follow(Some(0));

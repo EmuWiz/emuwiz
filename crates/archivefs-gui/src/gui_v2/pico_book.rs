@@ -44,8 +44,11 @@ enum Action {
     Remove(Slot),
 }
 
+/// The game's identity, as soon as it is known, and what the action did. A
+/// book that cannot be read must not keep the player from choosing a new one.
+type Answer = (Option<String>, Result<Done, String>);
+
 struct Done {
-    key: String,
     book: Book,
     left_out: Vec<String>,
     /// The chosen folder holds several games' pages: the player picks one.
@@ -53,47 +56,47 @@ struct Done {
     pictures: Vec<(String, egui::ColorImage)>,
 }
 
+/// The game's identity. Runs on a worker.
+fn identify(game: &Path) -> Result<String, String> {
+    let _permit = crate::storage_gate::permit_waiting(game, 0)
+        .map_err(|_| "The disk holding this game is not answering.".to_string())?;
+    archivefs_core::pico_storyware::game_key(game).ok_or_else(|| {
+        "EmuWiz could not read this game's file, so it cannot remember a book for it.".into()
+    })
+}
+
 /// Runs on a worker. `have` names the pictures the panel already shows.
 fn run(
     store: &Store,
     game: &Path,
-    key: Option<String>,
+    key: &str,
     have: &[String],
     action: Action,
 ) -> Result<Done, String> {
-    let key = match key {
-        Some(key) => key,
-        None => {
-            let _permit = crate::storage_gate::permit_waiting(game, 0)
-                .map_err(|_| "The disk holding this game is not answering.".to_string())?;
-            archivefs_core::pico_storyware::game_key(game).ok_or(
-                "EmuWiz could not read this game's file, so it cannot remember a book for it.",
-            )?
-        }
-    };
     let mut left_out = Vec::new();
     let mut offers = Vec::new();
     let mut import = |files: &[PathBuf]| {
-        store.import(&key, files).map(|imported| {
+        store.import(key, files).map(|imported| {
             left_out = imported.left_out;
             imported.book
         })
     };
     let book = match action {
-        Action::Load => store.load(&key)?,
+        Action::Load => store.load(key)?,
         Action::Folder(folder) => {
             let mut sets = page_sets(&folder, &titles_of(game))?;
             if sets.len() == 1 {
                 import(&sets.remove(0).files)?
             } else {
                 offers = sets;
-                store.load(&key)?
+                // A damaged book is replaced by the set the player picks.
+                store.load(key).unwrap_or_default()
             }
         }
         Action::Files(files) => import(&files)?,
-        Action::Set(slot, file) => store.set_picture(&key, slot, &file)?,
-        Action::Swap(from, to) => store.swap(&key, from, to)?,
-        Action::Remove(slot) => store.remove(&key, slot)?,
+        Action::Set(slot, file) => store.set_picture(key, slot, &file)?,
+        Action::Swap(from, to) => store.swap(key, from, to)?,
+        Action::Remove(slot) => store.remove(key, slot)?,
     };
     let mut pictures = Vec::new();
     for picture in book.pictures.values() {
@@ -102,7 +105,7 @@ fn run(
         {
             continue;
         }
-        match image::open(store.picture_path(&key, picture)?) {
+        match image::open(store.picture_path(key, picture)?) {
             Ok(decoded) => {
                 let shown = decoded.thumbnail(1280, 1280).to_rgba8();
                 let size = [shown.width() as usize, shown.height() as usize];
@@ -118,7 +121,6 @@ fn run(
         }
     }
     Ok(Done {
-        key,
         book,
         left_out,
         offers,
@@ -129,7 +131,7 @@ fn run(
 struct Panel {
     game: Option<(i64, PathBuf)>,
     generation: u64,
-    job: Option<(u64, Receiver<Result<Done, String>>)>,
+    job: Option<(u64, Receiver<Answer>)>,
     /// The game's identity, once its file was read.
     key: Option<String>,
     book: Option<Book>,
@@ -185,9 +187,15 @@ impl Panel {
         let ctx = ctx.clone();
         crate::gui_v2::backend::spawn_worker(move || {
             let have: Vec<String> = have;
-            let done =
-                Store::open_default().and_then(|store| run(&store, &path, key, &have, action));
-            let _ = tx.send(done);
+            let answer = match key.map_or_else(|| identify(&path), Ok) {
+                Ok(key) => {
+                    let done = Store::open_default()
+                        .and_then(|store| run(&store, &path, &key, &have, action));
+                    (Some(key), done)
+                }
+                Err(error) => (None, Err(error)),
+            };
+            let _ = tx.send(answer);
             ctx.request_repaint();
         });
     }
@@ -196,11 +204,12 @@ impl Panel {
         let Some((generation, receiver)) = &self.job else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
+        let (key, result) = match receiver.try_recv() {
+            Ok(answer) => answer,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
-                Err("The pictures could not be read. Try again.".into())
+                let error = "The pictures could not be read. Try again.".into();
+                (None, Err(error))
             }
         };
         let current = *generation == self.generation;
@@ -208,6 +217,7 @@ impl Panel {
         if !current {
             return;
         }
+        self.key = key.or(self.key.take());
         match result {
             Ok(done) => self.take(ctx, done),
             Err(error) => self.error = Some(error),
@@ -234,7 +244,6 @@ impl Panel {
                 .copied()
                 .unwrap_or(self.shown);
         }
-        self.key = Some(done.key);
         self.book = Some(done.book);
         self.left_out = done.left_out;
         self.offers = done.offers;
@@ -324,7 +333,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut Panel, playing: &live::State, action: &mu
     let warn = ui.visuals().warn_fg_color;
     if let Some(error) = &panel.error {
         ui.colored_label(warn, error);
-        if panel.key.is_none() && !busy && ui.button("Try again").clicked() {
+        if panel.book.is_none() && !busy && ui.button("Try again").clicked() {
             *action = Some(Action::Load);
         }
     }
@@ -511,6 +520,7 @@ fn offer_sets(
                     });
             });
     }
+    ui.small("All of one game? Choose its picture files instead, and select them together.");
     if ui.button("Cancel").clicked() {
         offers.clear();
     }
