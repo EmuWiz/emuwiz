@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  checks: read
 
 env:
   TARGET_TRIPLE: x86_64-linux
@@ -82,6 +83,19 @@ jobs:
           # what makes workflow_dispatch build the tagged commit (e.g.
           # v0.2.0-alpha -> 379eeea) even if main has since moved on.
           ref: refs/tags/${{ steps.vars.outputs.tag }}
+
+      # Nothing is built or published from a commit that CI or the Rust CodeQL
+      # scan has not passed. The script comes from the workflow's own commit, so
+      # an older tag cannot skip it.
+      - name: Require CI and Rust CodeQL on the tagged commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          git fetch -q --depth 1 origin "$WORKFLOW_SHA"
+          git show "$WORKFLOW_SHA:scripts/require-validated-commit.sh" > "$RUNNER_TEMP/require-validated-commit.sh"
+          bash "$RUNNER_TEMP/require-validated-commit.sh" "$(git rev-parse HEAD)"
 
       # Pinned to the exact version .github/workflows/ci.yml and
       # rust-toolchain.toml use, so a release build is built with the same
