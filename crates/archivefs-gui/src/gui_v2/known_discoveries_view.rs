@@ -481,7 +481,8 @@ impl KnownView {
                 ui.label(
                     egui::RichText::new(
                         "Only an entry whose complete SHA-1 equals your file's is confirmed. \
-                         Nothing here is applied for you: read it and try it yourself.",
+                         Nothing is changed in your games or saves. An exhibit with an Explore \
+                         button opens in a disposable session; try the others yourself.",
                     )
                     .size(kit::SMALL)
                     .color(blue::SECONDARY_TEXT),
@@ -933,7 +934,10 @@ fn row(
         if entry.has_kind(MuseumKind::Playable) {
             // A complete recipe is not proof that activation worked in EmuWiz.
             ui.label(
-                egui::RichText::new(if entry.recipe_verified_in_retroarch() {
+                egui::RichText::new(if entry.launch.as_ref().is_some_and(|l| l.core == EXPLORE_MAME) {
+                    "Checked with the emulator version named below. Your copy is checked when \
+                     you press Explore."
+                } else if entry.recipe_verified_in_retroarch() {
                     "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
                 } else {
                     "Recipe checked in the test host only. Not yet shown working through EmuWiz."
@@ -998,10 +1002,14 @@ fn row(
         }
         if let Some(launch) = entry.launch.as_ref().filter(|l| !l.steps.is_empty()) {
             ui.label(
-                egui::RichText::new("Do it yourself, step by step")
-                    .size(kit::SMALL)
-                    .strong()
-                    .color(blue::SECONDARY_TEXT),
+                egui::RichText::new(if launch.activation().is_some() {
+                    "Once Explore has opened it"
+                } else {
+                    "Do it yourself, step by step"
+                })
+                .size(kit::SMALL)
+                .strong()
+                .color(blue::SECONDARY_TEXT),
             );
             for step in &launch.steps {
                 ui.label(egui::RichText::new(format!("• {step}")).size(kit::BODY));

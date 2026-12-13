@@ -349,7 +349,7 @@ pub(super) fn run(
     };
     if arcade {
         return match prepare_mame(launch, rom, &parent) {
-            Ok(prepared) => play(&parent, &prepared, say),
+            Ok(prepared) => play(&parent, &prepared, &["-sound", "none"], say),
             Err(message) => fail(message),
         };
     }
@@ -394,7 +394,7 @@ pub(super) fn run(
         passthrough_env: passthrough_env(),
     };
     match prepare(&request) {
-        Ok(prepared) => play(&parent, &prepared, say),
+        Ok(prepared) => play(&parent, &prepared, &[], say),
         Err(refusal) => fail(describe(&refusal)),
     }
 }
@@ -478,25 +478,24 @@ fn mame_version(executable: &Path, empty_home: &Path) -> Option<String> {
     word.starts_with("0.").then(|| word.to_string())
 }
 
-/// Runs a prepared session until the person closes it, then removes it.
-fn play(parent: &Path, prepared: &Prepared, say: impl Fn(Update)) {
-    let fail = |text: String| say(Update::Failed(text));
+/// Starts the emulator of a prepared session.
+fn start(prepared: &Prepared, more: &[&str]) -> std::io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
-    let log = std::fs::File::create(prepared.scratch.join("retroarch.log")).ok();
     let mut command = std::process::Command::new(&prepared.program);
     command
         .args(&prepared.args)
+        .args(more)
         .env_clear()
         .envs(prepared.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&prepared.scratch)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .process_group(0);
-    match log {
-        Some(file) => command.stderr(file),
-        None => command.stderr(Stdio::null()),
+    match std::fs::File::create(prepared.scratch.join("retroarch.log")) {
+        Ok(file) => command.stderr(file),
+        Err(_) => command.stderr(Stdio::null()),
     };
-    // The game never outlives EmuWiz: this thread waits for it below.
+    // The game never outlives EmuWiz: the calling thread waits for it.
     // SAFETY: prctl is a single async-signal-safe system call.
     unsafe {
         command.pre_exec(|| {
@@ -504,18 +503,51 @@ fn play(parent: &Path, prepared: &Prepared, say: impl Fn(Update)) {
             Ok(())
         });
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            remove_session(parent, &prepared.scratch);
-            return fail(format!("The emulator could not be started: {error}"));
+    command.spawn()
+}
+
+/// Whether the emulator crashed by itself (not closed or stopped).
+fn crashed(status: &std::io::Result<std::process::ExitStatus>) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .as_ref()
+        .is_ok_and(|s| matches!(s.signal(), Some(libc::SIGSEGV | libc::SIGABRT)))
+}
+
+/// Runs a prepared session until the person closes it, then removes it.
+/// `silent` are the options that start the emulator without sound: some
+/// builds crash at once on a computer with no sound device, so such a crash
+/// is followed by one start without sound.
+fn play(parent: &Path, prepared: &Prepared, silent: &[&str], say: impl Fn(Update)) {
+    let fail = |text: String| say(Update::Failed(text));
+    let mut instructions = prepared.instructions.clone();
+    let begun = std::time::Instant::now();
+    let mut more: &[&str] = &[];
+    let status = loop {
+        let mut child = match start(prepared, more) {
+            Ok(child) => child,
+            Err(error) => {
+                remove_session(parent, &prepared.scratch);
+                return fail(format!("The emulator could not be started: {error}"));
+            }
+        };
+        say(Update::Running {
+            instructions: instructions.clone(),
+            pid: child.id(),
+        });
+        let status = child.wait();
+        let at_once = begun.elapsed() < std::time::Duration::from_secs(10);
+        if !silent.is_empty() && more.is_empty() && at_once && crashed(&status) {
+            more = silent;
+            instructions.push(
+                "It stopped at the first start, so it is now running without sound. This \
+                 happens on a computer with no sound device."
+                    .into(),
+            );
+            continue;
         }
+        break status;
     };
-    say(Update::Running {
-        instructions: prepared.instructions.clone(),
-        pid: child.id(),
-    });
-    let status = child.wait();
     let early = status.as_ref().is_ok_and(|s| !s.success());
     let tail = early
         .then(|| std::fs::read_to_string(prepared.scratch.join("retroarch.log")).ok())
@@ -579,6 +611,41 @@ fn retire_stale_sessions(parent: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_at_the_first_start_is_followed_by_one_start_without_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("research-1-1");
+        std::fs::create_dir(&scratch).unwrap();
+        // Crashes unless it is told to keep quiet.
+        let prepared = Prepared {
+            scratch: scratch.clone(),
+            program: "/bin/sh".into(),
+            args: ["-c", r#"[ "$1" = -sound ] || kill -SEGV $$"#, "sh"]
+                .map(Into::into)
+                .to_vec(),
+            env: vec![],
+            instructions: vec!["one".into()],
+        };
+        let heard = std::cell::RefCell::new(Vec::new());
+        let hear = |update| {
+            heard.borrow_mut().push(match update {
+                Update::Running { instructions, .. } => format!("running {}", instructions.len()),
+                Update::Failed(_) => "failed".into(),
+                Update::Ended => "ended".into(),
+            });
+        };
+        play(dir.path(), &prepared, &["-sound", "none"], hear);
+        assert_eq!(*heard.borrow(), ["running 1", "running 2", "ended"]);
+        assert!(!scratch.exists());
+        // Without a quiet option, a crash is reported once.
+        std::fs::create_dir(&scratch).unwrap();
+        heard.borrow_mut().clear();
+        play(dir.path(), &prepared, &[], hear);
+        assert_eq!(heard.borrow()[0], "running 1");
+        assert_eq!(heard.borrow().len(), 2);
+        assert!(!scratch.exists());
+    }
 
     #[test]
     fn a_core_is_found_only_by_its_complete_hash_and_a_wrong_one_is_explained() {
