@@ -491,12 +491,18 @@ fn every_location_highlights_its_approved_row_and_activity_none() {
             .iter()
             .filter(|entry| {
                 let row = row_rect(context, entry);
+                // The pill is one shaded mesh from primary blue to violet.
                 output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Rect(rect)
-                        if rect.fill == palette::PRIMARY_ACTION
-                            && (rect.rect.min - row.min).length() < 1.0
-                            && (rect.rect.max.y - row.max.y).abs() < 1.0
-                            && rect.rect.max.x >= row.max.x - 1.0)
+                    let egui::Shape::Mesh(pill) = &shape.shape else {
+                        return false;
+                    };
+                    let bounds = pill.calc_bounds();
+                    pill.vertices
+                        .iter()
+                        .any(|vertex| vertex.color == palette::PRIMARY_ACTION)
+                        && (bounds.min - row.min).length() < 1.0
+                        && (bounds.max.y - row.max.y).abs() < 1.0
+                        && bounds.max.x >= row.max.x - 1.0
                 })
             })
             .map(|entry| entry.label().to_owned())

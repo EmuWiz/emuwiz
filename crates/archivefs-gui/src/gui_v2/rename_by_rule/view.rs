@@ -8,8 +8,8 @@ use archivefs_core::dat::rom_organisation::name_sources::{
 use eframe::egui;
 
 use super::{
-    APPLY_CHUNK, CardActions, CoverPainter, LIST_MIN_HEIGHT, PAGE_ROWS, RowFilter, RuleKind,
-    RuleState, from_catalogue, list_height, needs_review, preview_details, unchanged,
+    APPLY_CHUNK, CardActions, CoverPainter, LIST_MIN_HEIGHT, RowFilter, RuleKind, RuleState,
+    from_catalogue, list_height, needs_review, preview_details, unchanged,
 };
 use crate::ui::neon;
 use crate::ui::page_kit::{self, Chip};
@@ -704,7 +704,7 @@ const SPACE: f32 = 10.0;
 fn columns(width: f32) -> Option<Columns> {
     let fixed = CHECK + COVER_WIDE + 28.0 + SYSTEM + STATUS + MORE + 7.0 * SPACE + SLACK;
     let free = width - fixed;
-    (free >= 320.0).then(|| Columns {
+    (free >= 320.0).then_some(Columns {
         current: free * 0.44,
         new: free * 0.56,
     })
