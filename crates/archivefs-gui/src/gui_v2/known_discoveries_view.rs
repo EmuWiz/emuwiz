@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownLoading, KnownRefreshReport,
-    KnownTier, MuseumKind, PREVIOUS_LIST_NAME, load_known_discoveries, refresh_known_discoveries,
-    undo_refresh,
+    EXPLORE_MAME, KnownAccess, KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit,
+    KnownLoading, KnownRefreshReport, KnownTier, MuseumKind, PREVIOUS_LIST_NAME,
+    load_known_discoveries, refresh_known_discoveries, undo_refresh,
 };
 use eframe::egui;
 
@@ -702,11 +702,23 @@ fn explore_section(
     env: &mut RowEnv<'_>,
 ) {
     // Only a verified discovery with a recipe is offered; notes and leads
-    // that merely carry launch data stay cards to read.
-    if entry.launch.is_none()
-        || entry.compat_limit().is_some()
-        || entry.tier() != Some(KnownTier::Verified)
-    {
+    // that merely carry launch data stay cards to read. A recipe with its own
+    // steps is offered only when this build can carry all of them out.
+    let verified = entry.tier() == Some(KnownTier::Verified);
+    let offered = verified
+        && entry.compat_limit().is_none()
+        && entry.launch.as_ref().is_some_and(|l| {
+            (l.methods.is_empty() && l.core != EXPLORE_MAME)
+                || entry.access() == KnownAccess::OpensByItself
+        });
+    if !offered {
+        if verified {
+            ui.label(
+                egui::RichText::new(entry.access().label())
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
         return;
     }
     match fit {
@@ -722,11 +734,9 @@ fn explore_section(
         // A disc is rarely hashed in the library; Explore hashes it itself
         // before anything starts.
         Some(KnownFit::Unchecked)
-            if entry
-                .launch
-                .as_ref()
-                .is_some_and(|l| ["pcsx_rearmed_libretro", "pcsx2"].contains(&l.core.as_str())) => {
-        }
+            if entry.launch.as_ref().is_some_and(|l| {
+                ["pcsx_rearmed_libretro", "pcsx2", "mame"].contains(&l.core.as_str())
+            }) => {}
         Some(_) => {
             ui.label(
                 egui::RichText::new(
@@ -769,7 +779,7 @@ fn explore_section(
         match &*env.explore {
             Explore::Preparing { .. } => {
                 ui.label(
-                    egui::RichText::new("Checking your game and core, then starting RetroArch…")
+                    egui::RichText::new("Checking your game and emulator, then starting it…")
                         .size(kit::BODY),
                 );
             }

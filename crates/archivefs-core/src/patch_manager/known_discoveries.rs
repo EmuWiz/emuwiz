@@ -12,6 +12,7 @@
 //! matched; the revision it was made for is always shown with it. Executable
 //! cheats are installed only through the cheat-file import, which requires the
 //! exact game file (see `user_cheat_import` and `local_cheat_install`).
+use super::launch_activation::{ActivationMethod, LaunchMethod, MAME, methods_problem, usable};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -233,6 +234,14 @@ pub struct KnownLaunch {
     /// Ids of other entries (cheats) the exploration needs.
     #[serde(default)]
     pub needs: Vec<String>,
+    /// The MAME machine (set) name, when `core` is `mame`. MAME itself checks
+    /// every file of that exact set, so it takes the place of `rom_sha1`.
+    #[serde(default)]
+    pub machine: String,
+    /// How the hidden feature is switched on, best first. Empty: the older
+    /// behaviour, the fixed cheat file and the written steps.
+    #[serde(default)]
+    pub methods: Vec<LaunchMethod>,
 }
 
 /// Why a launch block was refused.
@@ -244,6 +253,10 @@ pub enum LaunchRefusal {
     TooManyOptions,
     RomHash,
     TooMuchText,
+    /// The machine name of an arcade recipe is missing or not plain.
+    Machine,
+    /// The way it is switched on is malformed; says why.
+    Method(String),
 }
 
 const MAX_LAUNCH_OPTIONS: usize = 16;
@@ -261,8 +274,11 @@ impl KnownLaunch {
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
         };
-        // `pcsx2` is the one standalone emulator a recipe may name.
-        if !((self.core == "pcsx2" || self.core.ends_with("_libretro")) && plain(&self.core, "_")) {
+        // The standalone emulators a recipe may name; the rest are cores.
+        let arcade = self.core == MAME;
+        if !((self.core == "pcsx2" || arcade || self.core.ends_with("_libretro"))
+            && plain(&self.core, "_"))
+        {
             return Err(LaunchRefusal::CoreName);
         }
         if self.core_options.len() > MAX_LAUNCH_OPTIONS {
@@ -277,7 +293,13 @@ impl KnownLaunch {
             }
         }
         let sha = self.rom_sha1.trim();
-        if !(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())) {
+        if arcade {
+            if !crate::arcade_mame_routing::is_probe_safe_set_name(&self.machine)
+                || !plain(&self.core_version, ".")
+            {
+                return Err(LaunchRefusal::Machine);
+            }
+        } else if !(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())) {
             return Err(LaunchRefusal::RomHash);
         }
         if self
@@ -290,7 +312,13 @@ impl KnownLaunch {
         {
             return Err(LaunchRefusal::TooMuchText);
         }
-        Ok(())
+        methods_problem(&self.methods).map_or(Ok(()), |why| Err(LaunchRefusal::Method(why)))
+    }
+
+    /// The way this build can switch the feature on by itself, if any.
+    #[must_use]
+    pub fn activation(&self) -> Option<&ActivationMethod> {
+        usable(&self.core, &self.methods)
     }
 
     /// Whether the verification ran in real RetroArch, from the stated tool.
@@ -331,6 +359,28 @@ pub enum Fit {
     Unchecked,
     /// The hashes differ: another revision of the game, incompatible.
     Other,
+}
+
+/// How a discovery can be experienced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Explore opens it in a disposable session.
+    OpensByItself,
+    /// Written steps a person follows in their own emulator.
+    Guided,
+    /// Described only; launch support is still to come.
+    Documented,
+}
+
+impl Access {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpensByItself => "Explore opens this for you",
+            Self::Guided => "Guided: follow the steps in your own emulator",
+            Self::Documented => "Documented: waiting for launch support",
+        }
+    }
 }
 
 /// How far an entry is established, best first.
@@ -466,8 +516,19 @@ impl KnownDiscovery {
         if self.tier() != Some(Tier::Verified) {
             return Some("Not verified yet");
         }
+        let by_itself = self
+            .launch
+            .as_ref()
+            .is_some_and(|l| l.validate().is_ok() && l.activation().is_some());
+        // A recipe that needs steps this build cannot carry out.
+        if !by_itself
+            && let Some(launch) = &self.launch
+            && (launch.core == MAME || !launch.methods.is_empty())
+        {
+            return Some("EmuWiz cannot open this one by itself yet");
+        }
         // Checked in the test host only: shown as verified, never as openable.
-        if self.verification == "emulator_verified" {
+        if self.verification == "emulator_verified" && !by_itself {
             return Some("Verified in the test host, not launchable yet");
         }
         match &self.launch {
@@ -476,6 +537,20 @@ impl KnownDiscovery {
                 Some("The launch recipe is incomplete (no game-file hash yet)")
             }
             Some(_) => None,
+        }
+    }
+
+    /// How this discovery can be experienced today.
+    #[must_use]
+    pub fn access(&self) -> Access {
+        if self.has_kind(MuseumKind::Playable) {
+            Access::OpensByItself
+        } else if self.launch.as_ref().is_some_and(|l| !l.steps.is_empty())
+            || (!self.text.trim().is_empty() && self.tier() == Some(Tier::Verified))
+        {
+            Access::Guided
+        } else {
+            Access::Documented
         }
     }
 
@@ -1277,6 +1352,8 @@ mod tests {
                 verified_with: "RetroArch 1.22.2".into(),
                 steps: vec!["Hold L+R".into()],
                 needs: vec!["abc".into()],
+                machine: String::new(),
+                methods: vec![],
             };
             f(&mut launch);
             launch.validate()
