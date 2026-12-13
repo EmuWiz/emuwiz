@@ -2767,6 +2767,8 @@ enum RetroArchLaunchStage {
         saves: SaveCheck,
         /// Why Daedalus says the launch failed, when it does. Read-only.
         failure: Option<failure_notice::FailureNotice>,
+        /// Whether a cheat was on at any time.
+        used: bool,
     },
     FailedCheats {
         message: String,
@@ -3254,12 +3256,13 @@ impl RetroArchLaunchState {
             } => {
                 session.poll();
                 if session.is_finished() {
+                    // Ready but never switched on is a run without cheats.
+                    let used = live.as_ref().is_none_or(|live| live.used());
                     let report = session.process_mut().and_then(|p| p.poll());
                     let saves = SaveCheck::of_exit(report);
                     let failure = failure_notice::FailureNotice::of_exit(report);
                     if let Some(facts) = session.process_mut().map(|p| p.command_facts.clone()) {
-                        // Only a launch that started with cheats gets here.
-                        self.record_run(&facts, true);
+                        self.record_run(&facts, used);
                     }
                     self.tracked = Some((
                         key,
@@ -3268,6 +3271,7 @@ impl RetroArchLaunchState {
                             stop,
                             saves,
                             failure,
+                            used,
                         },
                     ));
                     self.finish_restart();
@@ -3384,8 +3388,8 @@ impl RetroArchLaunchState {
         }
     }
 
-    /// Stage B: Play with the cheats turned on for this game in EmuWiz's
-    /// cheat library, through the canonical cheat launch (the person's own
+    /// Stage B: Play with the cheats saved for this game in EmuWiz's cheat
+    /// library, those turned on already on and the others ready, through the canonical cheat launch (the person's own
     /// RetroArch settings, saves backed up first). Every refusal happens in
     /// the worker before RetroArch starts.
     pub(crate) fn start_library_cheats(&mut self, request: RetroArchLaunchRequest) {
@@ -3479,8 +3483,8 @@ impl RetroArchLaunchState {
                 .and_then(|()| {
                     library_cheats::launch(&request, probe.as_ref(), &environment, restart.as_ref())
                 })
-                .map(|(launched, play)| {
-                    if let Some(note) = play.as_ref().and_then(library_cheats::left_out_note) {
+                .map(|(launched, note)| {
+                    if let Some(note) = note {
                         let _ = note_sender.send(note);
                     }
                     launched
@@ -3591,8 +3595,17 @@ impl RetroArchLaunchState {
     pub(crate) fn tracked_cheat_tracking_warning(&self) -> Option<CheatTrackingNote> {
         let (_, stage) = self.tracked.as_ref()?;
         let (session, running) = match stage {
-            RetroArchLaunchStage::RunningCheats { session, .. } => (session, true),
-            RetroArchLaunchStage::ExitedCheats { session, .. } => (session, false),
+            // Nothing to say about cheats nobody has used.
+            RetroArchLaunchStage::RunningCheats { session, live, .. }
+                if live.as_ref().is_none_or(|live| live.used()) =>
+            {
+                (session, true)
+            }
+            RetroArchLaunchStage::ExitedCheats {
+                session,
+                used: true,
+                ..
+            } => (session, false),
             _ => return None,
         };
         cheat_tracking_warning(session.process()?.cheat_tracking.as_ref()?, running)
@@ -3770,6 +3783,7 @@ impl RetroArchLaunchState {
                     stop,
                     saves,
                     failure,
+                    ..
                 } => {
                     // `poll` on an exited process returns its cached report, so
                     // calling it every frame is cheap and idempotent.

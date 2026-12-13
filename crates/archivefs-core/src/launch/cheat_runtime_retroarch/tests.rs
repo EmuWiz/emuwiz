@@ -1315,7 +1315,9 @@ fn a_cheat_run_attests_its_own_config_folder_game_and_pre_cheat_snapshots() {
             config.as_os_str().into(),
         ]
     };
-    let attested = cheat_run_attestation(&argv(&config), &root, content, &ids).unwrap();
+    let attested =
+        cheat_run_attestation(&argv(&config), &root, content, &ids, &CheatsUsed::new(true))
+            .unwrap();
     assert_eq!(attested.composed_config, config);
     assert_eq!(attested.launch_root, root);
     assert_eq!(attested.pre_cheat_snapshots, ids);
@@ -1325,14 +1327,36 @@ fn a_cheat_run_attests_its_own_config_folder_game_and_pre_cheat_snapshots() {
     );
     // A config outside the launch folder, or none at all, is not attested.
     let outside = world.root.join("elsewhere/retroarch.cfg");
-    assert!(cheat_run_attestation(&argv(&outside), &root, content, &ids).is_err());
-    assert!(cheat_run_attestation(&argv(&root), &root, content, &ids).is_err());
+    assert!(
+        cheat_run_attestation(
+            &argv(&outside),
+            &root,
+            content,
+            &ids,
+            &CheatsUsed::new(true)
+        )
+        .is_err()
+    );
+    assert!(
+        cheat_run_attestation(&argv(&root), &root, content, &ids, &CheatsUsed::new(true)).is_err()
+    );
     let mut no_config = argv(&config);
     no_config.truncate(4);
-    assert!(cheat_run_attestation(&no_config, &root, content, &ids).is_err());
+    assert!(
+        cheat_run_attestation(&no_config, &root, content, &ids, &CheatsUsed::new(true)).is_err()
+    );
     // A game file that cannot be read is not attested either.
     let missing = world.root.join("content/missing.md");
-    assert!(cheat_run_attestation(&argv(&config), &root, &missing, &ids).is_err());
+    assert!(
+        cheat_run_attestation(
+            &argv(&config),
+            &root,
+            &missing,
+            &ids,
+            &CheatsUsed::new(true)
+        )
+        .is_err()
+    );
 }
 
 /// Owner 2026-12-03: a cheat launch that cannot be witnessed still plays,
@@ -1343,13 +1367,15 @@ fn an_unwitnessed_cheat_launch_says_which_detail_was_missing() {
     let missing = root.path().join("gone.gb");
     let config = root.path().join("cheats-1").join("retroarch.cfg");
     let ids = vec!["pre-cheat-1".to_string()];
-    let why = cheat_run_attestation(&[], root.path(), &missing, &ids).unwrap_err();
+    let why = cheat_run_attestation(&[], root.path(), &missing, &ids, &CheatsUsed::new(true))
+        .unwrap_err();
     assert_eq!(why, "the launch has no settings file of its own");
     let args = vec![
         std::ffi::OsString::from("--config"),
         config.into_os_string(),
     ];
-    let why = cheat_run_attestation(&args, root.path(), &missing, &ids).unwrap_err();
+    let why = cheat_run_attestation(&args, root.path(), &missing, &ids, &CheatsUsed::new(true))
+        .unwrap_err();
     assert_eq!(why, "the game file's fingerprint could not be read");
     let crate::sram_provenance::CheatTracking::Failed(shown) =
         crate::sram_provenance::not_observed(true, &format!("{why}."))

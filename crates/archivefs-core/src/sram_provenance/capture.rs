@@ -424,6 +424,8 @@ impl Prepared {
         })
     }
     fn finish(self, report: &ProcessExitReport, transcript: Result<protocol::Transcript, String>) {
+        // The run is over, so this can no longer change.
+        let cheats_used = self.cheats.as_ref().is_some_and(|c| c.used.get());
         let mut reason = None;
         let mut origins = Vec::new();
         let mut candidates = Vec::new();
@@ -527,7 +529,7 @@ impl Prepared {
                             .into(),
                     );
                 }
-                let explanation = match (self.cheats.is_some(), continues.is_some()) {
+                let explanation = match (cheats_used, continues.is_some()) {
                     (true, _) => {
                         "Blue observed this confirmed game file's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."
                     }
@@ -543,7 +545,7 @@ impl Prepared {
                     session: self.session.clone(),
                     context: self.ctx.clone(),
                     explanation: explanation.into(),
-                    made_with_cheats: self.cheats.is_some(),
+                    made_with_cheats: cheats_used,
                     adopted: None,
                     continues_adopted: continues,
                     artifact,
@@ -560,7 +562,7 @@ impl Prepared {
         if let Err(e) = result {
             // A Play with cheats session says so: its saves are not recorded
             // as made with cheats, and nothing implies they were.
-            reason = Some(session_failure(self.cheats.is_some(), e));
+            reason = Some(session_failure(cheats_used, e));
             origins.clear();
         }
         let receipt = Receipt {

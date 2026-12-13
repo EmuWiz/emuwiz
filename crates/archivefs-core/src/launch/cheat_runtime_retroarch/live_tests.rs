@@ -302,3 +302,31 @@ fn the_launch_settings_open_the_connection_and_clear_the_cheat_hotkeys() {
         assert!(out.lines().any(|l| l == line), "{line}");
     }
 }
+
+#[test]
+fn a_run_counts_as_one_with_cheats_only_once_one_is_asked_for() {
+    let controls = |used| {
+        let (requests, incoming) = mpsc::channel();
+        let shared = Shared {
+            cheats: vec![LiveState::default()],
+            ended: false,
+        };
+        let controls = LiveControls {
+            shared: Arc::new(Mutex::new(shared)),
+            requests,
+            used: CheatsUsed::new(used),
+        };
+        (controls, incoming)
+    };
+    let (ready, _keep) = controls(false);
+    assert!(!ready.used());
+    ready.request(LiveRequest::On(0));
+    assert!(ready.used());
+    let (once, _keep) = controls(false);
+    once.request(LiveRequest::Once(0));
+    assert!(once.used());
+    // On from the start: switching it off does not undo that.
+    let (on, _keep) = controls(true);
+    on.request(LiveRequest::Off(0));
+    assert!(on.used());
+}

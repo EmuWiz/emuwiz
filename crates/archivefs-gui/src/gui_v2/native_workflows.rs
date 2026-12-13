@@ -1889,13 +1889,14 @@ impl NativeWorkflows {
                     return PlayOutcome::Waiting;
                 }
                 self.play_asked = None;
-                // Stage B: cheats turned on for this game in Game Details:
+                // Stage B: cheats saved for this game in Game Details (those
+                // turned on start on, the others can be switched on later):
                 // the canonical cheat launch with the person's own RetroArch
                 // settings; never after "Play without cheats".
                 let plain = std::mem::take(&mut self.plain_next);
                 if !plain
                     && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
-                    && launch_readiness_page::library_cheats::has_cheats_on(r)
+                    && launch_readiness_page::library_cheats::has_cheats(r)
                 {
                     self.app.launch_retroarch.start_library_cheats(r.clone());
                     self.app.launch_system_trial = None;

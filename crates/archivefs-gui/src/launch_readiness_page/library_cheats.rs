@@ -13,7 +13,7 @@
 use super::retroarch_cheats::{self, Choice, Row};
 use archivefs_core::cheat_finder::cheat_store::{CheatStore, GameKey};
 use archivefs_core::cheat_finder::native_export;
-use archivefs_core::cheat_finder::play_cheats::{self, PlayCheats};
+use archivefs_core::cheat_finder::play_cheats::{self, PlayCheats, WhenNoneOn};
 use archivefs_core::cheat_finder::retroarch_stdin::{build_check, flatpak::own_program};
 use archivefs_core::cheat_finder::verified_builds::VerifiedBuilds;
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
@@ -41,13 +41,15 @@ const MAX_GAME_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Whether this launch should go through the cheat launch: the core has an
 /// EmuWiz cheat rule, the file is a plain cartridge-sized file outside any
-/// archive, and at least one cheat is on for exactly this file. Reads the
-/// file only when the first checks pass. Any doubt is `false` (plain Play).
-pub(crate) fn has_cheats_on(request: &RetroArchLaunchRequest) -> bool {
+/// archive, and a cheat is saved for exactly this file. With none turned on
+/// they start off and can be switched on while the game runs (owner
+/// 2026-12-13). Reads the file only when the first checks pass. Any doubt is
+/// `false` (plain Play).
+pub(crate) fn has_cheats(request: &RetroArchLaunchRequest) -> bool {
     // The cheat launch drives RetroArch's own program; a Flatpak RetroArch is
     // started through `flatpak` and plays without cheats instead of having
     // its Play refused. That is never silent: see [`flatpak_cheats_note`].
-    !is_flatpak(request) && cheats_turned_on(request)
+    !is_flatpak(request) && saved_cheats(request).is_some()
 }
 
 /// Said at Play when a game with cheats turned on is started with the
@@ -58,7 +60,8 @@ pub(crate) const FLATPAK_CHEATS_NOT_APPLIED: &str = "This game's cheats were not
 /// it uses the Flatpak RetroArch. `None` when there is nothing to say: any
 /// other RetroArch, or no cheat turned on for exactly this file.
 pub(crate) fn flatpak_cheats_note(request: &RetroArchLaunchRequest) -> Option<&'static str> {
-    (is_flatpak(request) && cheats_turned_on(request)).then_some(FLATPAK_CHEATS_NOT_APPLIED)
+    (is_flatpak(request) && saved_cheats(request) == Some(true))
+        .then_some(FLATPAK_CHEATS_NOT_APPLIED)
 }
 
 fn is_flatpak(request: &RetroArchLaunchRequest) -> bool {
@@ -66,9 +69,9 @@ fn is_flatpak(request: &RetroArchLaunchRequest) -> bool {
         == archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak
 }
 
-/// Whether a cheat is turned on for exactly this game file, whichever
-/// RetroArch would play it.
-fn cheats_turned_on(request: &RetroArchLaunchRequest) -> bool {
+/// Whether a cheat saved for exactly this game file is turned on, whichever
+/// RetroArch would play it. `None`: it has none.
+fn saved_cheats(request: &RetroArchLaunchRequest) -> Option<bool> {
     let content = &request.selected_content_path;
     if !native_export::has_rule_for_core(&request.core_stem)
         || archivefs_core::archive_mount_stage::is_staged_request(
@@ -76,34 +79,28 @@ fn cheats_turned_on(request: &RetroArchLaunchRequest) -> bool {
             &request.expected_platform_id,
         )
     {
-        return false;
+        return None;
     }
-    let Some(size) = std::fs::symlink_metadata(content)
+    let size = std::fs::symlink_metadata(content)
         .ok()
         .filter(|m| m.file_type().is_file() && m.len() <= MAX_GAME_BYTES)
-        .map(|m| m.len())
-    else {
-        return false;
-    };
-    let Ok(root) = CheatStore::default_root() else {
-        return false;
-    };
+        .map(|m| m.len())?;
+    let root = CheatStore::default_root().ok()?;
     // Opening runs the store's recovery; a store that cannot be opened has
     // no usable cheats.
-    let Ok(store) = CheatStore::open(&root) else {
-        return false;
-    };
+    let store = CheatStore::open(&root).ok()?;
     // Only a file the size of a game with cheats is read at all.
     if !store.game_sizes().is_ok_and(|sizes| sizes.contains(&size)) {
-        return false;
+        return None;
     }
-    let Ok(key) = GameKey::of_file(content) else {
-        return false;
-    };
-    store
-        .list(&key)
-        .is_ok_and(|cheats| cheats.iter().any(|c| c.enabled))
+    let cheats = store.list(&GameKey::of_file(content).ok()?).ok()?;
+    (!cheats.is_empty()).then(|| cheats.iter().any(|c| c.enabled))
 }
+
+/// Said when a game whose cheats are all off could not be started with them
+/// ready, and was started as usual.
+pub(super) const NOT_READY: &str =
+    "This game's cheats cannot be switched on while it runs this time: ";
 
 /// Whether a PCSX2 Play should use the cheats turned on for this PlayStation
 /// 2 disc in Game Details. Reads the disc's identity only when a game with
@@ -134,13 +131,15 @@ pub(crate) struct RestartWithout {
 
 /// The worker's half: decides the cheats against the exact core RetroArch
 /// will load, then starts the canonical cheat launch (or a plain one when
-/// none can be used, after saying why on the page).
+/// none can be used, after saying why on the page). With no cheat turned on
+/// nothing about the cheats ever stops the game: it then starts as usual.
+/// The second value is what the page says about cheats left out.
 pub(super) fn launch(
     request: &RetroArchLaunchRequest,
     probe: &dyn ProbeLauncher,
     environment: &DiscoveryEnvironment,
     restart: Option<&RestartWithout>,
-) -> Result<(RetroArchCheatLaunch, Option<PlayCheats>), String> {
+) -> Result<(RetroArchCheatLaunch, Option<String>), String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
     let command = preflight_retroarch_launch(request, &HostReadOnlyFilesystem, environment)
         .map_err(|e| refuse(format!("{e:?}")))?;
@@ -172,39 +171,39 @@ pub(super) fn launch(
         &request.core_stem,
         &command.selection.core_library,
         restart.map(|r| r.keep.as_slice()),
+        WhenNoneOn::Ready,
     )
     .map_err(refuse)?;
+    let plain = || {
+        retroarch_cheats::launch_selection(
+            request,
+            retroarch_cheats::empty_selection(),
+            probe,
+            environment,
+        )
+    };
+    // The cheats were deleted just now.
     let Some(play) = play else {
-        if restart.is_none() {
-            return Err(refuse(
-                "the cheats were turned off just now; press Play again".into(),
-            ));
+        return Ok((plain()?, None));
+    };
+    let none_on = play.included.is_empty() && play.left_out.is_empty();
+    let Some(source) = &play.source else {
+        // None usable with this core: plain Play, and the page shows which
+        // turned-on ones and why (never silently).
+        return Ok((plain()?, left_out_note(&play)));
+    };
+    let with_cheats = from_library(request, source, &play)
+        .and_then(|choice| retroarch_cheats::launch(request, &choice, probe, environment));
+    match with_cheats {
+        Ok(launched) => Ok((launched, left_out_note(&play))),
+        Err(why) if none_on => {
+            let why = why
+                .strip_prefix("RetroArch was not started: ")
+                .unwrap_or(&why);
+            Ok((plain()?, Some(format!("{NOT_READY}{why}"))))
         }
-        // That was the only cheat: the game starts as it does without any.
-        let launched = retroarch_cheats::launch_selection(
-            request,
-            retroarch_cheats::empty_selection(),
-            probe,
-            environment,
-        )?;
-        return Ok((launched, None));
-    };
-    let choice = match &play.source {
-        Some(source) => Some(from_library(request, source, &play)?),
-        None => None,
-    };
-    let launched = match choice {
-        Some(choice) => retroarch_cheats::launch(request, &choice, probe, environment)?,
-        // On, but none usable with this core: plain Play, and the page
-        // shows which and why (never silently).
-        None => retroarch_cheats::launch_selection(
-            request,
-            retroarch_cheats::empty_selection(),
-            probe,
-            environment,
-        )?,
-    };
-    Ok((launched, Some(play)))
+        Err(why) => Err(why),
+    }
 }
 
 /// What Game Details says when Play left out some turned-on cheats: the

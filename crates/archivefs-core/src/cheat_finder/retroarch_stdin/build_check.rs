@@ -383,8 +383,8 @@ pub fn carries_over(profile_id: &str, saved: &str, running: &str, builds: &Verif
     addresses_known(profile_id, saved, builds) && addresses_known(profile_id, running, builds)
 }
 
-/// For normal Play, before the game starts: checks `core` when a cheat that
-/// is on was saved with another one and nobody has checked this one. It runs
+/// For normal Play, before the game starts: checks `core` when a cheat it
+/// starts with was saved with another one and nobody has checked this one. It runs
 /// in a session of its own; the game, its saves and settings are not used.
 /// Nothing to do, or no answer: the cheat is left out, and Play says why.
 pub fn before_play(
@@ -399,7 +399,9 @@ pub fn before_play(
     };
     let running: String = running.iter().map(|b| format!("{b:02x}")).collect();
     let mut done: Vec<&str> = Vec::new();
-    for c in cheats.iter().filter(|c| c.enabled) {
+    // With none on, all of them start ready to be switched on.
+    let any_on = cheats.iter().any(|c| c.enabled);
+    for c in cheats.iter().filter(|c| c.enabled || !any_on) {
         if done.contains(&c.profile.as_str())
             || c.verified_for(Some(&running))
             || addresses_known(&c.profile, &running, builds)

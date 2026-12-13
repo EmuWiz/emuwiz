@@ -852,6 +852,7 @@ fn cheat_launch(t: &Path, real: &str, generated_saves: &Path) -> (Scope, CheatRu
         launch_root,
         game_sha256: "abc".into(),
         pre_cheat_snapshots: Vec::new(),
+        used: CheatsUsed::new(true),
     };
     (scope, attestation)
 }
@@ -979,6 +980,7 @@ fn a_cheat_run_is_recorded_only_while_its_named_backups_verify() {
         launch_root: PathBuf::new(),
         game_sha256: "ABC".into(),
         pre_cheat_snapshots: ids.iter().map(|s| s.to_string()).collect(),
+        used: CheatsUsed::new(true),
     };
     capture::pre_cheat_backups_hold(&root, &attest(&[]), t.path()).unwrap();
     capture::pre_cheat_backups_hold(&root, &attest(&["pre-cheat-1-0"]), t.path()).unwrap();

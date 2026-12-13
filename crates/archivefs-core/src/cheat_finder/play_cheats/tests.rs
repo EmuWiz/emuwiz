@@ -79,6 +79,42 @@ fn nothing_on_is_a_plain_play_and_writes_nothing() {
 }
 
 #[test]
+fn with_nothing_on_the_cheats_that_fit_are_ready_and_start_off() {
+    let f = fixture();
+    let ready = |stem: &str| {
+        prepare_with(
+            &f.store,
+            &f.root,
+            &f.game,
+            stem,
+            &f.core,
+            None,
+            WhenNoneOn::Ready,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let key = GameKey::of_file(&f.game).unwrap();
+    let mut other = clock(&f, "Another build's", KIND_FREEZE);
+    other.core_sha256 = "0".repeat(64);
+    f.store.add(&key, other).unwrap();
+    // Nothing fits: no cheat file, and no words about a cheat nobody asked for.
+    let play = ready("genesis_plus_gx");
+    assert_eq!((play.source, play.live.len()), (None, 0));
+    assert!(play.left_out.is_empty());
+    f.store
+        .add(&key, clock(&f, "Clock hold", KIND_FREEZE))
+        .unwrap();
+    f.store
+        .add(&key, clock(&f, "Clock once", KIND_SET_ONCE))
+        .unwrap();
+    let play = ready("genesis_plus_gx");
+    assert!(play.source.is_some() && play.included.is_empty() && play.left_out.is_empty());
+    assert_eq!(play.live.len(), 2);
+    assert!(play.live.iter().all(|c| !c.start_on));
+}
+
+#[test]
 fn a_turned_on_freeze_starts_held_and_the_games_other_cheats_are_ready() {
     let f = fixture();
     let hold = clock(&f, "Clock hold", KIND_FREEZE);

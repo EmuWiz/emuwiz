@@ -1877,7 +1877,7 @@ fn flatpak_candidate_gets_a_plain_play_request_bound_to_the_flatpak_program() {
     );
     // Cheats turned on in the library never turn this Play into a cheat
     // launch, which a Flatpak RetroArch cannot run.
-    assert!(!library_cheats::has_cheats_on(&request));
+    assert!(!library_cheats::has_cheats(&request));
     // With no cheat turned on there is nothing to say either.
     assert_eq!(library_cheats::flatpak_cheats_note(&request), None);
     // When there is, Play says so for the launch it started, and only that.

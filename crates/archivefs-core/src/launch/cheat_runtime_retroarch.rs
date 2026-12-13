@@ -63,6 +63,7 @@ use crate::emulator_environment::retroarch::{
     DiscoveryEnvironment, DiscoveryError, PathPurpose, discover_retroarch_environment,
 };
 use crate::emulator_environment::{EncodedPath, ReadOnlyHostFilesystem};
+use crate::sram_provenance::CheatsUsed;
 
 /// The adapter id the planner and the runtime use for RetroArch.
 pub const RETROARCH_ADAPTER_ID: &str = "retroarch";
@@ -780,6 +781,7 @@ fn cheat_run_attestation(
     launch_root: &Path,
     content: &Path,
     pre_cheat_snapshots: &[String],
+    used: &CheatsUsed,
 ) -> Result<crate::sram_provenance::CheatRunAttestation, &'static str> {
     let mut arguments = arguments.iter();
     let config = arguments
@@ -798,6 +800,7 @@ fn cheat_run_attestation(
         launch_root: launch_root.to_path_buf(),
         game_sha256,
         pre_cheat_snapshots: pre_cheat_snapshots.to_vec(),
+        used: used.clone(),
     })
 }
 
@@ -972,6 +975,11 @@ pub fn launch_prepared_command(
             &launch_root,
         ));
     }
+    // Cheats that are only ready do not make this a run with cheats until
+    // one is switched on.
+    let used = CheatsUsed::new(
+        cheats.live.is_empty() || cheats.live.iter().any(|c| c.start_on && !c.once),
+    );
     let mut live = None;
     if !cheats.live.is_empty() {
         // Refused before anything starts: entries whose cheat is unknown
@@ -1069,6 +1077,7 @@ pub fn launch_prepared_command(
                 &launch_root,
                 &request.selected_content_path,
                 &cheats.pre_cheat_snapshots,
+                &used,
             ) {
                 Ok(attestation) => super::execution::spawn_retroarch_attested(
                     command,
@@ -1095,7 +1104,7 @@ pub fn launch_prepared_command(
     if let Some(w) = writeback {
         session.after_exit(move || settings_writeback::write_back(&w).words());
     }
-    let live = finish_connection(&mut session, bank1, live);
+    let live = finish_connection(&mut session, bank1, live, used);
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".
     match session.receipt().handoff.clone() {
@@ -1301,6 +1310,7 @@ fn finish_connection(
     session: &mut CheatRuntimeSession<LaunchedRetroArchProcess>,
     bank1: Option<Result<GbBank1, String>>,
     live: Option<Live>,
+    used: CheatsUsed,
 ) -> Option<live::LiveControls> {
     if bank1.is_none() && live.is_none() {
         return None;
@@ -1338,7 +1348,9 @@ fn finish_connection(
             }
         }
     }
-    let conn = conn?;
+    let Some(conn) = conn else {
+        return live.map(|live| live::LiveControls::lost(&live.cheats, used));
+    };
     let Some(live) = live else {
         conn.close();
         return None;
@@ -1350,7 +1362,7 @@ fn finish_connection(
         &live.bank1,
         left_off.as_deref(),
     );
-    Some(worker.start(conn))
+    Some(worker.start(conn, used))
 }
 
 /// Convenience for callers that only want the receipt.

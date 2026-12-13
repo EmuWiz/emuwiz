@@ -34,6 +34,7 @@ use crate::cheat_finder::retroarch_stdin::protocol::{
     ContentStatus, MemoryReply, Status, parse_memory, parse_status,
 };
 use crate::patch_manager::parse_cht_bytes;
+use crate::sram_provenance::CheatsUsed;
 
 /// How long RetroArch may take to log a switch.
 const ACK_WAIT: Duration = Duration::from_millis(800);
@@ -107,6 +108,7 @@ struct Shared {
 pub struct LiveControls {
     shared: Arc<Mutex<Shared>>,
     requests: Sender<LiveRequest>,
+    used: CheatsUsed,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -131,12 +133,42 @@ impl LiveControls {
         cheats
     }
 
+    /// The launch's cheats when the connection could not be opened: none of
+    /// them can be switched, and their state is not known.
+    pub(crate) fn lost(cheats: &[LiveCheat], used: CheatsUsed) -> Self {
+        let cheats = cheats
+            .iter()
+            .map(|c| LiveState {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                once: c.once,
+                ..LiveState::default()
+            })
+            .collect();
+        Self {
+            shared: Arc::new(Mutex::new(Shared {
+                cheats,
+                ended: true,
+            })),
+            requests: mpsc::channel().0,
+            used,
+        }
+    }
+
+    /// Whether a cheat was on, or asked for, at any time in this run.
+    pub fn used(&self) -> bool {
+        self.used.get()
+    }
+
     pub fn request(&self, request: LiveRequest) {
         let (LiveRequest::On(i) | LiveRequest::Off(i) | LiveRequest::Once(i)) = request;
         let mut shared = lock(&self.shared);
         let Some(cheat) = shared.cheats.get_mut(i).filter(|c| !c.changing) else {
             return;
         };
+        if !matches!(request, LiveRequest::Off(_)) {
+            self.used.set();
+        }
         if self.requests.send(request).is_ok() {
             cheat.changing = true;
             cheat.problem = None;
@@ -627,7 +659,7 @@ impl Worker {
 
     /// Keeps the connection on its own thread until RetroArch closes or the
     /// returned controls are dropped.
-    pub(crate) fn start(mut self, mut conn: Conn) -> LiveControls {
+    pub(crate) fn start(mut self, mut conn: Conn, used: CheatsUsed) -> LiveControls {
         let (requests, incoming) = mpsc::channel();
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
@@ -637,7 +669,11 @@ impl Worker {
             lock(&self.shared).ended = true;
             conn.close();
         });
-        LiveControls { shared, requests }
+        LiveControls {
+            shared,
+            requests,
+            used,
+        }
     }
 
     #[cfg(test)]

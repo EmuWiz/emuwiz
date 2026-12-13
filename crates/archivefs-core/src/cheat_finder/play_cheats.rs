@@ -157,7 +157,25 @@ pub fn prepare(
     core_stem: &str,
     core_file: &Path,
 ) -> Result<Option<PlayCheats>, String> {
-    prepare_with(store, store_root, content, core_stem, core_file, None)
+    prepare_with(
+        store,
+        store_root,
+        content,
+        core_stem,
+        core_file,
+        None,
+        WhenNoneOn::Nothing,
+    )
+}
+
+/// What to do for a game with saved cheats of which none is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenNoneOn {
+    /// There is nothing to prepare.
+    Nothing,
+    /// Prepare the ones that fit, all off, so they can be switched on while
+    /// the game runs (owner 2026-12-13).
+    Ready,
 }
 
 /// [`prepare`] with exactly the cheats `on` (library ids) turned on, for a
@@ -170,6 +188,7 @@ pub fn prepare_with(
     core_stem: &str,
     core_file: &Path,
     on: Option<&[String]>,
+    none_on: WhenNoneOn,
 ) -> Result<Option<PlayCheats>, String> {
     let key = GameKey::of_file(content)?;
     let mut all = store.list(&key)?;
@@ -178,7 +197,8 @@ pub fn prepare_with(
             c.enabled = on.contains(&c.id);
         }
     }
-    if !all.iter().any(|c| c.enabled) {
+    let any_on = all.iter().any(|c| c.enabled);
+    if !any_on && none_on == WhenNoneOn::Nothing {
         return Ok(None);
     }
     let core_sha256 = file_sha256(core_file)?;
@@ -225,6 +245,14 @@ pub fn prepare_with(
             }
             Some(why) => play.left_out.push((c, why)),
         }
+    }
+    if !any_on {
+        rule_used = off.iter().find_map(|c| {
+            let rule = native_export::rule_for(&c.profile)?;
+            reason_left_out(c, core_stem, &core_sha256, content, Some(rule))
+                .is_none()
+                .then_some(rule)
+        });
     }
     if let Some(rule) = rule_used {
         // The game's other cheats, off until asked for. One that cannot be
