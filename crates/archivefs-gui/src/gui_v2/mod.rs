@@ -31,6 +31,7 @@ mod database_recovery;
 mod database_status_page;
 mod detail_identity;
 mod doctor_launch_check;
+mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;

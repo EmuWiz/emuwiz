@@ -154,7 +154,10 @@ pub use platform_corrections::{
     WhenSomeChanged,
 };
 mod missing_cleanup;
+mod storage_away;
 pub use missing_cleanup::MissingCleanupTarget;
+pub(crate) use storage_away::LinkedFolderState;
+pub use storage_away::SuddenLoss;
 #[cfg(test)]
 #[path = "database/dat_evidence_history_tests.rs"]
 mod dat_evidence_history_tests;
@@ -8080,6 +8083,7 @@ impl Database {
         drop(stmt);
 
         let seen: HashSet<i64> = seen_archive_ids.iter().copied().collect();
+        let mut linked = storage_away::LinkedFolders::new(&self.path);
         let mut unsafe_probe = false;
         let mut unseen_headers = Vec::new();
         let missing: Vec<i64> = candidates
@@ -8126,7 +8130,11 @@ impl Database {
                 {
                     unseen_headers.push((id, path, kind));
                 }
-                (probe == crate::emulator_environment::FsProbe::Missing).then_some(id)
+                // Behind a folder link whose disk is not connected, not
+                // finding the game says nothing about it.
+                (probe == crate::emulator_environment::FsProbe::Missing
+                    && !linked.storage_is_away(&coverage.root, &path))
+                .then_some(id)
             })
             .collect();
         if unsafe_probe {
@@ -12170,6 +12178,10 @@ fn scan_and_persist_folders_transaction(
                     )?;
                 }
                 database.commit_folder_refresh()?;
+                database.remember_linked_storage(
+                    &folder.path,
+                    archives.iter().map(|archive| archive.path.as_path()),
+                );
                 let non_archive_writes = database
                     .persist_non_archive_fingerprints(folder.id, &non_archive_fingerprints)?;
                 info!(

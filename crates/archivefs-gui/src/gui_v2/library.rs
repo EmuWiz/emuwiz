@@ -527,6 +527,8 @@ pub(super) struct Library {
     pub(super) known_missing: BTreeMap<String, usize>,
     /// Games that are not there now but not known to be gone, by system.
     pub(super) unavailable: BTreeMap<String, usize>,
+    /// The storage behind `unavailable`, for Doctor.
+    pub(super) storage_away: Vec<(FolderFinding, usize)>,
     pub(super) title_twins: std::collections::HashSet<i64>,
     pub platforms: BTreeMap<String, usize>,
     pub platform_sources: BTreeMap<String, BTreeMap<(i64, std::path::PathBuf), usize>>,
@@ -723,6 +725,18 @@ impl Library {
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
         self.unavailable.clear();
+        self.storage_away = findings
+            .iter()
+            .filter(|finding| finding.folder != std::path::Path::new("/"))
+            .map(|finding| {
+                let games = self
+                    .games
+                    .iter()
+                    .filter(|game| game.archive.absolute_path.starts_with(&finding.folder))
+                    .count();
+                (finding.clone(), games)
+            })
+            .collect();
         for game in &mut self.games {
             let path = &game.archive.absolute_path;
             // Away wins over not confirmed.

@@ -7,6 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 mod nested_area;
 mod path_probe;
+pub use crate::database::SuddenLoss;
 pub use crate::database::forget_missing::{
     DuplicateProof, FORGET_PLAN_STALE, ForgetEvidence, ForgetMissingCounts, ForgetMissingEntry,
     ForgetMissingPlan, ForgetMissingReceiptSummary, ForgetMissingResult, MissingClassification,
@@ -237,6 +238,9 @@ fn is_empty_folder(path: &Path) -> bool {
 /// Sources, and remembered mounts inside them, whose storage is away or cannot
 /// be shown to be the recorded one now. A saved Missing mark beneath one is not
 /// confirmed now. Read-only; storage that does not answer is not waited for.
+///
+/// A followed folder link that leads to an empty or another place, and a folder
+/// that lost most of its games at once, are such storage too.
 pub fn storage_findings(
     database: &Database,
     gate: &crate::bounded_paths::PathGate,
@@ -272,6 +276,16 @@ pub fn storage_findings(
             found.push(FolderFinding { folder, state });
         }
         let Some(root) = root else { continue };
+        for (folder, state) in database.linked_folder_states(&source.root, gate) {
+            use crate::database::LinkedFolderState;
+            let state = match state {
+                Some(LinkedFolderState::Same) => continue,
+                Some(LinkedFolderState::Away) => FolderState::Away,
+                Some(LinkedFolderState::OtherStorage) => FolderState::NotConfirmed,
+                None => FolderState::NotResponding,
+            };
+            found.push(FolderFinding { folder, state });
+        }
         for (folder, expected) in database.remembered_nested_mounts(source.source_id, &root)? {
             let (root, path) = (root.clone(), folder.clone());
             let state = gate.ask(&folder, move || match root.nested_state(&path) {
@@ -284,6 +298,14 @@ pub fn storage_findings(
             if let Some(state) = state.unwrap_or(Some(FolderState::NotResponding)) {
                 found.push(FolderFinding { folder, state });
             }
+        }
+    }
+    for loss in database.sudden_losses()? {
+        if !found.iter().any(|known| known.folder == loss.folder) {
+            found.push(FolderFinding {
+                folder: loss.folder,
+                state: FolderState::NotConfirmed,
+            });
         }
     }
     Ok(found)

@@ -1,0 +1,576 @@
+//! Storage that is only away must never look like games that were deleted.
+//!
+//! The catalogue already binds each library folder, and each disk mounted
+//! inside one, to the storage a scan saw ([`SourceRootBinding`]). Two ways
+//! remain in which a disk that is not connected reads as absent files:
+//!
+//! * a followed folder link that leads to the place where a disk is mounted.
+//!   Without the disk that place is an ordinary empty folder. The storage each
+//!   followed folder link led to is therefore remembered when it is scanned,
+//!   and games under a link that leads to an empty folder or to other storage
+//!   are not marked missing;
+//! * a folder that loses most of its games at once although its own storage is
+//!   there (a pooled folder without one of its disks, a share that lists
+//!   nothing). Those games are marked missing, which a later scan takes back,
+//!   but no cleanup is offered for them until the person says they are gone.
+//!
+//! Both are kept in one small file beside the library database. Without it
+//! nothing is confirmed, so more is held back, never less.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use super::{ArchiveFsError, Database, Result, db_error};
+use crate::catalogue_health::SourceRootBinding;
+
+const FILE_NAME: &str = "storage-seen.json";
+/// Fewer games than this vanishing together is ordinary tidying.
+const MANY: usize = 5;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Remembered {
+    /// Followed folder links and the storage each led to when scanned.
+    #[serde(default)]
+    linked: Vec<LinkedStorage>,
+    /// Losses a person said are real.
+    #[serde(default)]
+    gone: Vec<ConfirmedGone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LinkedStorage {
+    link: PathBuf,
+    storage: SourceRootBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ConfirmedGone {
+    folder: PathBuf,
+    missing_since: String,
+}
+
+impl Remembered {
+    fn load(database: &Path) -> Self {
+        std::fs::read_to_string(database.with_file_name(FILE_NAME))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, database: &Path) -> Result<()> {
+        let text = serde_json::to_string(self)
+            .map_err(|error| ArchiveFsError::Database(error.to_string()))?;
+        crate::atomic_write_text(&database.with_file_name(FILE_NAME), &text)
+            .map_err(|error| ArchiveFsError::Database(error.to_string()))
+    }
+
+    fn storage_of(&self, link: &Path) -> Option<&SourceRootBinding> {
+        self.linked
+            .iter()
+            .find(|seen| seen.link == link)
+            .map(|seen| &seen.storage)
+    }
+}
+
+/// What a followed folder link leads to now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkedFolderState {
+    /// The storage it led to when it was scanned, or the first look at it.
+    Same,
+    /// Nothing, or an empty folder.
+    Away,
+    /// A folder with something in it, on other storage than was scanned.
+    OtherStorage,
+}
+
+fn linked_folder_state(link: &Path, seen: Option<&SourceRootBinding>) -> LinkedFolderState {
+    let Ok(target) = std::fs::canonicalize(link) else {
+        return LinkedFolderState::Away;
+    };
+    let Ok(mut names) = std::fs::read_dir(&target) else {
+        return LinkedFolderState::Away;
+    };
+    if names.next().is_none() {
+        return LinkedFolderState::Away;
+    }
+    match (seen, SourceRootBinding::inspect(&target)) {
+        (Some(seen), Some(now)) if !now.same_storage(seen) => LinkedFolderState::OtherStorage,
+        (_, Some(_)) => LinkedFolderState::Same,
+        (_, None) => LinkedFolderState::Away,
+    }
+}
+
+/// The folder links between `root` and `path`, outermost first.
+fn links_above<'a>(root: &'a Path, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+    let mut above: Vec<&Path> = path
+        .ancestors()
+        .skip(1)
+        .take_while(move |folder| *folder != root && folder.starts_with(root))
+        .collect();
+    above.reverse();
+    above.into_iter().filter(|folder| {
+        std::fs::symlink_metadata(folder).is_ok_and(|found| found.file_type().is_symlink())
+    })
+}
+
+/// Answers, for one scan, whether a game that was not found lies behind a
+/// folder link whose storage is away. Each link is looked at once.
+pub(super) struct LinkedFolders {
+    remembered: Remembered,
+    links: HashMap<PathBuf, Vec<PathBuf>>,
+    away: HashMap<PathBuf, bool>,
+}
+
+impl LinkedFolders {
+    pub(super) fn new(database: &Path) -> Self {
+        Self {
+            remembered: Remembered::load(database),
+            links: HashMap::new(),
+            away: HashMap::new(),
+        }
+    }
+
+    pub(super) fn storage_is_away(&mut self, root: &Path, game: &Path) -> bool {
+        let Some(folder) = game.parent() else {
+            return false;
+        };
+        let links = self
+            .links
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| links_above(root, game).map(Path::to_path_buf).collect());
+        links.iter().any(|link| {
+            *self.away.entry(link.clone()).or_insert_with(|| {
+                linked_folder_state(link, self.remembered.storage_of(link))
+                    != LinkedFolderState::Same
+            })
+        })
+    }
+}
+
+/// Games of one folder that went missing in one scan and were most of what it
+/// held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuddenLoss {
+    pub folder: PathBuf,
+    pub missing: usize,
+    /// How many games the folder held before.
+    pub before: usize,
+    /// The catalogue time all of them were marked with.
+    pub missing_since: String,
+}
+
+impl SuddenLoss {
+    pub fn describe(&self) -> String {
+        format!(
+            "{} of {} games in {} disappeared at once. That is what storage that is not connected looks like",
+            self.missing,
+            self.before,
+            self.folder.display()
+        )
+    }
+}
+
+/// The losses of `source` nobody has confirmed, and the archive ids in them.
+pub(super) struct Unconfirmed {
+    pub(super) losses: Vec<SuddenLoss>,
+    by_id: HashMap<i64, usize>,
+}
+
+impl Unconfirmed {
+    pub(super) fn of(&self, archive: i64) -> Option<&SuddenLoss> {
+        self.by_id.get(&archive).map(|index| &self.losses[*index])
+    }
+}
+
+pub(super) fn unconfirmed_losses(
+    connection: &Connection,
+    database: &Path,
+    source: Option<i64>,
+) -> Result<Unconfirmed> {
+    let mut statement = connection
+        .prepare(
+            "SELECT s.path, a.id, CAST(a.relative_path AS BLOB), a.last_verified_missing_at \
+             FROM archives a JOIN source_folders s ON s.id=a.source_folder_id \
+             WHERE s.removed_from_config_at IS NULL AND (?1 IS NULL OR s.id=?1)",
+        )
+        .map_err(|e| db_error("prepare sudden loss check", e))?;
+    let rows = statement
+        .query_map([source], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|e| db_error("read sudden loss check", e))?;
+
+    #[derive(Default)]
+    struct Folder {
+        present: usize,
+        missing: BTreeMap<String, Vec<i64>>,
+    }
+    impl Folder {
+        /// Batches that were most of what was there when they went missing.
+        fn losses(&self) -> impl Iterator<Item = (&String, &Vec<i64>, usize)> {
+            self.missing.iter().filter_map(|(since, ids)| {
+                // Marked later: still there at the time.
+                let later: usize = self
+                    .missing
+                    .range::<str, _>((
+                        std::ops::Bound::Excluded(since.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .map(|(_, ids)| ids.len())
+                    .sum();
+                let before = self.present + later + ids.len();
+                (ids.len() >= MANY && ids.len() * 2 >= before).then_some((since, ids, before))
+            })
+        }
+    }
+    // The whole library folder, and each folder directly in it.
+    let mut folders: BTreeMap<PathBuf, Folder> = BTreeMap::new();
+    for (root, id, relative, missing) in rows {
+        let root = PathBuf::from(std::ffi::OsString::from_vec(root));
+        let relative = PathBuf::from(std::ffi::OsString::from_vec(relative));
+        let mut parts = relative.components();
+        let first = parts.next().filter(|_| parts.next().is_some());
+        let inner = first.map(|first| root.join(first));
+        for folder in std::iter::once(root).chain(inner) {
+            let folder = folders.entry(folder).or_default();
+            match &missing {
+                None => folder.present += 1,
+                Some(since) => folder.missing.entry(since.clone()).or_default().push(id),
+            }
+        }
+    }
+    let confirmed: HashSet<(PathBuf, String)> = Remembered::load(database)
+        .gone
+        .into_iter()
+        .map(|gone| (gone.folder, gone.missing_since))
+        .collect();
+    let mut answer = Unconfirmed {
+        losses: Vec::new(),
+        by_id: HashMap::new(),
+    };
+    // A library folder comes before the folders in it, so a loss of the whole
+    // is said once; what was confirmed for the whole holds for its parts.
+    let mut settled: HashSet<i64> = HashSet::new();
+    for (folder, games) in &folders {
+        for (since, ids, before) in games.losses() {
+            let new: Vec<i64> = ids
+                .iter()
+                .copied()
+                .filter(|id| settled.insert(*id))
+                .collect();
+            if new.is_empty() || confirmed.contains(&(folder.clone(), since.clone())) {
+                continue;
+            }
+            for id in new {
+                answer.by_id.insert(id, answer.losses.len());
+            }
+            answer.losses.push(SuddenLoss {
+                folder: folder.clone(),
+                missing: ids.len(),
+                before,
+                missing_since: since.clone(),
+            });
+        }
+    }
+    Ok(answer)
+}
+
+impl Database {
+    /// Folders that lost most of their games in one scan, for which nobody
+    /// has said yet that the games are really gone. Read-only.
+    pub fn sudden_losses(&self) -> Result<Vec<SuddenLoss>> {
+        Ok(unconfirmed_losses(&self.connection, &self.path, None)?.losses)
+    }
+
+    /// The person's word that the storage is connected and these games are
+    /// gone. Changes no game entry: it only lets a cleanup be offered for
+    /// them. A later loss in the same folder asks again.
+    pub fn confirm_games_gone(&self, loss: &SuddenLoss) -> Result<()> {
+        let mut remembered = Remembered::load(&self.path);
+        let gone = ConfirmedGone {
+            folder: loss.folder.clone(),
+            missing_since: loss.missing_since.clone(),
+        };
+        if !remembered.gone.contains(&gone) {
+            remembered.gone.push(gone);
+            remembered.save(&self.path)?;
+        }
+        Ok(())
+    }
+
+    /// Remembers which storage the folder links led to under which a scan
+    /// found `games`. Best effort: without it an empty place is still
+    /// recognised, only another disk in its place is not.
+    pub(super) fn remember_linked_storage<'a>(
+        &self,
+        root: &Path,
+        games: impl Iterator<Item = &'a Path>,
+    ) {
+        let mut folders = HashSet::new();
+        let mut links = HashSet::new();
+        for game in games {
+            if let Some(folder) = game.parent()
+                && folders.insert(folder)
+            {
+                links.extend(links_above(root, game).map(Path::to_path_buf));
+            }
+        }
+        let mut remembered = Remembered::load(&self.path);
+        let before = remembered.linked.clone();
+        // A link that is gone, or is a folder now, has nothing to remember.
+        remembered
+            .linked
+            .retain(|seen| !seen.link.starts_with(root) || crate::scan_links::is_link(&seen.link));
+        for link in links {
+            let Some(storage) = std::fs::canonicalize(&link)
+                .ok()
+                .and_then(|target| SourceRootBinding::inspect(&target))
+            else {
+                continue;
+            };
+            remembered.linked.retain(|seen| seen.link != link);
+            remembered.linked.push(LinkedStorage { link, storage });
+        }
+        remembered.linked.sort_by(|a, b| a.link.cmp(&b.link));
+        if remembered.linked != before
+            && let Err(error) = remembered.save(&self.path)
+        {
+            log::debug!("linked storage not remembered: {error}");
+        }
+    }
+
+    /// The remembered folder links under `root` whose storage is not the one
+    /// that was scanned, each looked at through `gate`.
+    pub(crate) fn linked_folder_states(
+        &self,
+        root: &Path,
+        gate: &crate::bounded_paths::PathGate,
+    ) -> Vec<(PathBuf, Option<LinkedFolderState>)> {
+        Remembered::load(&self.path)
+            .linked
+            .into_iter()
+            .filter(|seen| seen.link.starts_with(root) && crate::scan_links::is_link(&seen.link))
+            .map(|seen| {
+                let link = seen.link.clone();
+                let state = gate.ask(&seen.link, move || {
+                    linked_folder_state(&link, Some(&seen.storage))
+                });
+                (seen.link, state)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalogue_health::{FolderState, MissingClassification, storage_findings};
+    use crate::{Config, MissingCleanupTarget, scan_and_persist};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    struct Library {
+        dir: tempfile::TempDir,
+        db: Database,
+    }
+
+    impl Library {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open_or_create(dir.path().join("library.sqlite3")).unwrap();
+            fs::create_dir(dir.path().join("games")).unwrap();
+            Self { dir, db }
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().canonicalize().unwrap().join(name)
+        }
+        fn games(&self) -> PathBuf {
+            self.path("games")
+        }
+        /// `count` games in `folder`.
+        fn fill(&self, folder: &Path, count: usize) {
+            fs::create_dir_all(folder).unwrap();
+            for number in 0..count {
+                fs::write(
+                    folder.join(format!("Game {number}.zip")),
+                    format!("game {number}"),
+                )
+                .unwrap();
+            }
+        }
+        fn scan(&mut self) -> i64 {
+            let config = Config {
+                configured_source_roots: None,
+                source_folders: vec![self.games()],
+                mount_root: self.path("mounts"),
+                ratarmount_bin: "ratarmount".into(),
+                master_rom_root: None,
+            };
+            scan_and_persist(&mut self.db, &config, "test")
+                .unwrap()
+                .counts
+                .archives_missing
+        }
+        fn removable(&self) -> usize {
+            self.db
+                .preview_forget_confirmed_missing(&[self.games()])
+                .unwrap()
+                .confirmed()
+                .count()
+        }
+        fn remove(&mut self, game: &Path) -> Result<()> {
+            self.db
+                .remove_missing_archive_targets(&[MissingCleanupTarget::by_path(game)])
+                .map(|_| ())
+        }
+    }
+
+    #[test]
+    fn a_folder_that_loses_most_games_at_once_offers_no_cleanup_until_confirmed() {
+        let mut library = Library::new();
+        let atari = library.games().join("atari2600");
+        library.fill(&atari, 20);
+        library.fill(&library.games().join("nes"), 60);
+        library.scan();
+        assert!(library.db.sudden_losses().unwrap().is_empty());
+
+        // The disk behind the folder is gone; the place itself is there.
+        let kept = library.path("disk");
+        fs::rename(&atari, &kept).unwrap();
+        fs::create_dir(&atari).unwrap();
+        assert_eq!(library.scan(), 20);
+        let losses = library.db.sudden_losses().unwrap();
+        assert_eq!(losses.len(), 1);
+        assert_eq!(
+            (
+                losses[0].folder.as_path(),
+                losses[0].missing,
+                losses[0].before
+            ),
+            (atari.as_path(), 20, 20)
+        );
+        let plan = library
+            .db
+            .preview_forget_confirmed_missing(&[library.games()])
+            .unwrap();
+        assert_eq!(plan.confirmed().count(), 0);
+        assert_eq!(plan.counts.source_unavailable, 20);
+        let entry = &plan.entries[0];
+        assert_eq!(
+            entry.classification,
+            MissingClassification::SourceUnavailable
+        );
+        assert!(entry.reason.contains("20 of 20 games"), "{}", entry.reason);
+        let refused = library.remove(&atari.join("Game 1.zip")).unwrap_err();
+        assert!(
+            refused.to_string().contains("disappeared at once"),
+            "{refused}"
+        );
+
+        // The disk is back: nothing is missing and nothing was lost.
+        fs::remove_dir(&atari).unwrap();
+        fs::rename(&kept, &atari).unwrap();
+        library.scan();
+        assert!(library.db.sudden_losses().unwrap().is_empty());
+        assert_eq!(library.db.load_archives().unwrap().len(), 80);
+
+        // Really deleted: the person says so, and only then is it offered.
+        fs::remove_dir_all(&atari).unwrap();
+        fs::create_dir(&atari).unwrap();
+        library.scan();
+        assert_eq!(library.removable(), 0);
+        let loss = library.db.sudden_losses().unwrap().remove(0);
+        library.db.confirm_games_gone(&loss).unwrap();
+        assert!(library.db.sudden_losses().unwrap().is_empty());
+        assert_eq!(library.removable(), 20);
+        library.remove(&atari.join("Game 1.zip")).unwrap();
+    }
+
+    #[test]
+    fn a_few_deleted_games_are_offered_for_cleanup_as_before() {
+        let mut library = Library::new();
+        let atari = library.games().join("atari2600");
+        library.fill(&atari, 20);
+        library.scan();
+        for number in 0..6 {
+            fs::remove_file(atari.join(format!("Game {number}.zip"))).unwrap();
+        }
+        assert_eq!(library.scan(), 6);
+        assert!(library.db.sudden_losses().unwrap().is_empty());
+        assert_eq!(library.removable(), 6);
+    }
+
+    #[test]
+    fn a_loss_of_the_whole_library_folder_is_said_once() {
+        let mut library = Library::new();
+        for system in ["atari2600", "nes", "snes"] {
+            library.fill(&library.games().join(system), 10);
+        }
+        library.scan();
+        for system in ["atari2600", "nes", "snes"] {
+            fs::remove_dir_all(library.games().join(system)).unwrap();
+        }
+        assert_eq!(library.scan(), 30);
+        let losses = library.db.sudden_losses().unwrap();
+        assert_eq!(losses.len(), 1, "{losses:?}");
+        assert_eq!(losses[0].folder, library.games());
+        library.db.confirm_games_gone(&losses[0]).unwrap();
+        assert!(library.db.sudden_losses().unwrap().is_empty());
+    }
+
+    /// The links between the library folder and a game, and what they lead to.
+    #[test]
+    fn a_linked_folder_is_away_when_empty_gone_or_on_other_storage() {
+        let library = Library::new();
+        let disk = library.path("disk");
+        library.fill(&disk.join("set"), 1);
+        library.fill(&library.games().join("nes"), 1);
+        let mut library = library;
+        library.scan();
+        let link = library.games().join("atari2600");
+        symlink(&disk, &link).unwrap();
+        let game = link.join("set/Game 0.zip");
+        assert_eq!(
+            links_above(&library.games(), &game).collect::<Vec<_>>(),
+            [link.as_path()]
+        );
+        let away = || LinkedFolders::new(&library.db.path).storage_is_away(&library.games(), &game);
+        assert!(!away(), "the first look has nothing to compare with");
+        library
+            .db
+            .remember_linked_storage(&library.games(), std::iter::once(game.as_path()));
+        assert!(!away());
+        let states = |library: &Library| {
+            storage_findings(&library.db, &crate::bounded_paths::PathGate::new())
+                .unwrap()
+                .into_iter()
+                .filter(|finding| finding.folder == link)
+                .map(|finding| finding.state)
+                .collect::<Vec<_>>()
+        };
+        let kept = library.path("kept");
+        fs::rename(&disk, &kept).unwrap();
+        assert!(away(), "the place is gone");
+        assert_eq!(states(&library), [FolderState::Away]);
+        fs::create_dir(&disk).unwrap();
+        assert!(away(), "only the empty place is there");
+        assert_eq!(states(&library), [FolderState::Away]);
+        fs::write(disk.join("other.zip"), "other").unwrap();
+        assert!(away(), "another disk is there");
+        assert_eq!(states(&library), [FolderState::NotConfirmed]);
+        fs::remove_dir_all(&disk).unwrap();
+        fs::rename(&kept, &disk).unwrap();
+        assert!(!away());
+        assert!(states(&library).is_empty());
+    }
+}

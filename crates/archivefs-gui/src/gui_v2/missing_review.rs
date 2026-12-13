@@ -6,7 +6,7 @@ use crate::ui::theme;
 use archivefs_core::Database;
 use archivefs_core::catalogue_health::{
     ForgetMissingEntry, ForgetMissingPlan, ForgetMissingReceiptSummary, ForgetMissingResult,
-    MissingClassification, SourceHealthState, list_undoable_forget_missing_receipts,
+    MissingClassification, SourceHealthState, SuddenLoss, list_undoable_forget_missing_receipts,
 };
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,8 @@ pub(super) struct MissingReviewState {
     pub plan: Option<Box<ForgetMissingPlan>>,
     pub job: Option<u64>,
     pub confirm: bool,
+    /// The person was asked whether the games of a sudden loss are really gone.
+    pub confirm_gone: bool,
     pub result: Option<String>,
     pub error: Option<String>,
     /// The receipt of the latest forget this session, kept as a fallback
@@ -50,7 +52,7 @@ pub(super) fn group_copy(class: MissingClassification) -> (&'static str, &'stati
         ),
         MissingClassification::SourceUnavailable => (
             "Source unavailable for verification",
-            "At preview time, this source was unavailable for verification: disconnected, disabled, or no longer configured. Each entry explains why. Historical missing flags were not reverified; review the source and check again.",
+            "At preview time, this source was unavailable for verification: disconnected, disabled, no longer configured, or most of its games disappeared at once. Each entry explains why. Historical missing flags were not reverified; review the source and check again.",
         ),
         MissingClassification::ScanIncomplete => (
             "Scan coverage incomplete",
@@ -111,6 +113,28 @@ fn db_path() -> Result<PathBuf, String> {
 
 pub(super) fn preview() -> Result<ForgetMissingPlan, String> {
     preview_at(&db_path()?, &roots())
+}
+
+/// Keeps the person's word that these games are gone, then checks again. The
+/// losses are the ones shown; one that changed since is asked about again.
+pub(super) fn confirm_gone(losses: &[SuddenLoss]) -> Result<ForgetMissingPlan, String> {
+    confirm_gone_at(&db_path()?, &roots(), losses)
+}
+
+fn confirm_gone_at(
+    db: &Path,
+    roots: &[PathBuf],
+    losses: &[SuddenLoss],
+) -> Result<ForgetMissingPlan, String> {
+    {
+        let database = Database::open_catalogue_health_read_only(db).map_err(|e| e.to_string())?;
+        for loss in losses {
+            database
+                .confirm_games_gone(loss)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    preview_at(db, roots)
 }
 
 fn preview_at(db: &Path, roots: &[PathBuf]) -> Result<ForgetMissingPlan, String> {
@@ -179,6 +203,59 @@ impl App {
         self.missing.plan = None;
         self.missing.job = Some(id);
         self.send(id, Command::MissingPreview);
+    }
+
+    fn start_confirm_gone(&mut self, losses: Vec<SuddenLoss>) {
+        if self.missing.job.is_some() {
+            return;
+        }
+        let id = self.activity.queue(
+            "Checking which games are really missing",
+            Route::Section(Section::Problems),
+            false,
+        );
+        self.missing.job = Some(id);
+        self.missing.plan = None;
+        self.send(id, Command::MissingGone { losses });
+    }
+
+    /// Folders that lost most of their games at once: nothing is offered for
+    /// removal until the person has looked.
+    fn sudden_loss_notice(&mut self, ui: &mut egui::Ui, losses: &[SuddenLoss]) {
+        if losses.is_empty() {
+            return;
+        }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong("Is this storage connected?");
+            for loss in losses {
+                ui.label(format!("{}.", loss.describe()));
+            }
+            ui.label("EmuWiz keeps these games in your list and offers no removal for them. Connect the storage and scan the folder again: the games come back by themselves.");
+            if ui
+                .add_enabled(
+                    self.missing.job.is_none(),
+                    egui::Button::new("These games are really gone…"),
+                )
+                .clicked()
+            {
+                self.missing.confirm_gone = true;
+            }
+        });
+        if self.missing.confirm_gone {
+            egui::Window::new("Are these games really gone?")
+                .collapsible(false)
+                .default_width(420.0)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Only say yes when the storage is connected and you deleted or moved these games yourself. Nothing is removed yet: they are then listed as confirmed missing, for you to review.");
+                    if ui.button("Cancel").clicked() {
+                        self.missing.confirm_gone = false;
+                    }
+                    if ui.button("Yes, they are gone").clicked() {
+                        self.missing.confirm_gone = false;
+                        self.start_confirm_gone(losses.to_vec());
+                    }
+                });
+        }
     }
 
     fn start_missing_apply(&mut self, token: String) {
@@ -345,6 +422,7 @@ impl App {
             self.start_missing_preview();
             return;
         }
+        self.sudden_loss_notice(ui, &plan.unconfirmed_losses);
         if !has_findings(&plan) {
             ui.label("No missing-game findings in this preview.");
             return;
@@ -880,6 +958,55 @@ mod tests {
         assert!(
             !app.missing.undoable_loaded,
             "asked again after the next apply"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_lost_most_games_asks_about_its_storage_before_any_removal() {
+        let (mut f, _) = fixture();
+        let folder = f.roots[0].join("atari2600");
+        fs::create_dir(&folder).unwrap();
+        for number in 0..12 {
+            fs::write(
+                folder.join(format!("Game {number}.zip")),
+                format!("{number}"),
+            )
+            .unwrap();
+        }
+        f.scan();
+        let before = preview_at(&f.db_path(), &f.roots).unwrap();
+        use super::super::tests::page_reachability::visible_text;
+        // The disk behind the folder is not connected: only its place is there.
+        fs::rename(&folder, f.temp.path().join("disk")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        f.scan();
+        let plan = preview_at(&f.db_path(), &f.roots).unwrap();
+        assert_eq!(
+            plan.counts.confirmed_missing, before.counts.confirmed_missing,
+            "none of the twelve is offered"
+        );
+        assert_eq!(plan.unconfirmed_losses.len(), 1);
+
+        let context = egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.missing.undoable_loaded = true;
+        app.missing.plan = Some(Box::new(plan.clone()));
+        panel_frame(&context, &mut app, PANEL);
+        let output = panel_frame(&context, &mut app, PANEL);
+        assert!(visible_text(&output, "Is this storage connected?"));
+        assert!(visible_text(&output, "12 of 13 games"));
+        click_text(&context, &mut app, "These games are really gone…");
+        assert!(
+            app.missing.confirm_gone,
+            "asked once more, nothing done yet"
+        );
+        assert!(app.missing.job.is_none());
+
+        let after = confirm_gone_at(&f.db_path(), &f.roots, &plan.unconfirmed_losses).unwrap();
+        assert!(after.unconfirmed_losses.is_empty());
+        assert_eq!(
+            after.counts.confirmed_missing,
+            before.counts.confirmed_missing + 12
         );
     }
 
