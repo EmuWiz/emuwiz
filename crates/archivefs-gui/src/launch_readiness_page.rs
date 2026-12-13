@@ -37,6 +37,7 @@
 //!   launcher only. No forced kill, process-tree stop or automatic relaunch exists.
 
 mod amiberry_cd;
+pub(crate) mod disc_zip;
 mod dolphin_profile_guidance;
 mod dolphin_stop;
 mod failure_notice;
@@ -1859,6 +1860,7 @@ pub(crate) struct StandaloneLaunchState {
         Vec<archivefs_core::identity_source::hashing::FileFingerprint>,
     )>,
     tracked: Option<(PathBuf, String, StandaloneLaunchStage)>,
+    disc_progress: Option<std::sync::Arc<disc_zip::DiscProgress>>,
     /// The user's optional melonDS cheat choice for the game on screen.
     melonds_cheats: Option<melonds_cheats::Choice>,
     melonds_message: Option<String>,
@@ -1879,6 +1881,27 @@ pub(crate) struct StandaloneLaunchState {
 }
 
 impl StandaloneLaunchState {
+    /// Starts a disc from its ZIP, unless something is already running.
+    pub(crate) fn start_disc_zip(&mut self, request: disc_zip::DiscZipRequest) {
+        if self.is_active() {
+            return;
+        }
+        self.disc_progress = Some(request.progress.clone());
+        self.start(StandaloneLaunchRequest::DiscZip(request));
+    }
+
+    /// The box showing the disc being got ready, with its Cancel.
+    pub(crate) fn show_disc_progress(&self, context: &egui::Context) {
+        if let Some(progress) = &self.disc_progress
+            && matches!(
+                self.tracked,
+                Some((_, _, StandaloneLaunchStage::Starting(_)))
+            )
+        {
+            disc_zip::show(context, progress);
+        }
+    }
+
     pub(crate) fn clear_cue_review(&mut self) {
         self.cue_review = None;
     }
@@ -2358,6 +2381,7 @@ fn launch_mame_with_cheats(
 
 #[derive(Clone)]
 pub(crate) enum StandaloneLaunchRequest {
+    DiscZip(disc_zip::DiscZipRequest),
     Cemu(cemu::Request),
     Flycast(flycast::Request),
     XRoar(xroar::Request),
@@ -2462,6 +2486,10 @@ impl StandaloneLaunchRequest {
             Self::Rpcs3(_, _) => "RPCS3",
             Self::Xemu(_, _) => "xemu",
             Self::Xenia(_, _) => "Xenia",
+            Self::DiscZip(request) => match request.adapter() {
+                "xemu" => "xemu",
+                _ => "Xenia",
+            },
             Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
             Self::Cemu(_) => "Cemu",
             Self::Flycast(_) => "Flycast",
@@ -2508,6 +2536,7 @@ impl StandaloneLaunchRequest {
             Self::Rpcs3(r, _) => (r.selected_content_path.clone(), "rpcs3".into()),
             Self::Xemu(r, _) => (r.selected_content_path.clone(), "xemu".into()),
             Self::Xenia(r, _) => (r.selected_content_path.clone(), "xenia".into()),
+            Self::DiscZip(r) => (r.zip.clone(), r.adapter().into()),
             Self::FsUaeAdf(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
             Self::FsUaeIpfZip(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
             Self::Cemu(r) => r.key(),
@@ -2617,6 +2646,7 @@ impl StandaloneLaunchRequest {
                         }
                     })
             }
+            Self::DiscZip(request) => request.execute(),
             Self::Xenia(r, roots) => preflight_and_launch_xenia(&r, &roots)
                 .map(StandaloneProcess::Xenia)
                 .map_err(|e: XeniaLaunchExecutionError| format!("{e:?}")),
