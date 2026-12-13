@@ -949,6 +949,9 @@ fn only_local_save_folders_are_looked_into_and_the_others_are_named() {
         assert_eq!(library.skipped.len(), 1, "{:?}", library.skipped);
         let skipped = &library.skipped[0];
         assert_eq!((&skipped.path, skipped.storage), (&kept, storage));
+        // The other pages' card list is told too.
+        let (_, told) = search_cards(&world.roots);
+        assert!(told.iter().any(|folder| folder.path == kept), "{told:?}");
         assert_eq!(skipped.what, "RetroArch save folder");
         assert!(library.save_folders.contains(&kept));
     }

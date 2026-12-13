@@ -19,6 +19,10 @@ pub struct FoundCard {
     pub size_bytes: u64,
 }
 
+/// Ends each [`CardSearch::unavailable`] line about storage that was left
+/// unread on purpose, so a page can put those in plain sight.
+pub const LOCAL_STORAGE_ONLY: &str = "saves are only read from local storage)";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CardSearch {
     pub cards: Vec<FoundCard>,
@@ -363,9 +367,10 @@ pub fn find_configured_cards() -> CardSearch {
     // pointed at (an AppImage or portable PCSX2 next to a native one, a
     // custom folder). Its search is the most complete, so its cards are
     // listed here too and the two pages agree.
-    cards.extend(crate::save_library::found_cards(
+    let (found, skipped) = crate::save_library::search_cards(
         &crate::save_library::SearchRoots::live(crate::save_library::storage::Guard::default()),
-    ));
+    );
+    cards.extend(found);
     let cards = without_duplicates(cards);
     CardSearch {
         cards,
@@ -382,6 +387,15 @@ pub fn find_configured_cards() -> CardSearch {
                         .unwrap_or_else(|| root.reason.clone())
                 )
             })
+            // Cards behind the storage protections are not listed; say so.
+            .chain(skipped.iter().map(|folder| {
+                format!(
+                    "{}: {} ({}; {LOCAL_STORAGE_ONLY}",
+                    folder.what,
+                    folder.path.display(),
+                    folder.because
+                )
+            }))
             .collect(),
     }
 }

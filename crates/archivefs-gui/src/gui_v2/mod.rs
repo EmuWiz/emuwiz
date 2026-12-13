@@ -1347,6 +1347,11 @@ impl App {
             self.finder_leave = Some(FinderLeave::Go(route));
             return;
         }
+        // The vault is a view inside the Save Centre: asking for the Save
+        // Centre again leaves it.
+        if route == Route::Section(Section::Saves) {
+            self.saves_states.vault_open = false;
+        }
         if route == Route::MameWorkflow {
             self.organisation.view = organisation::OrganisationView::MameNormalizer;
         }

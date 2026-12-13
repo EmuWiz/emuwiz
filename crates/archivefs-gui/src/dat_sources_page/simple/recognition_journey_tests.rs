@@ -666,3 +666,40 @@ fn without_any_mame_catalogue_the_state_says_so() {
         super::super::ArcadeSetupState::NoCatalogue
     );
 }
+
+#[test]
+fn arcade_setup_never_saves_unrelated_unsaved_catalogue_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = mame_setup(dir.path());
+    let mut state = page(dir.path());
+    // An unsaved edit the person has not reviewed.
+    state.draft.get_mut("mame-1").unwrap().display_name = "MAME renamed, unsaved".into();
+    state.apply(DatSourcesPageAction::SetUpArcadeVerification);
+    finish(&mut state);
+    let (saved, _) =
+        DatSourceRegistry::from_config(&load_dat_sources_config_from(&config).unwrap());
+    let entry = saved.get("mame-1").unwrap();
+    assert_eq!(
+        entry.display_name, "MAME 0.174 Arcade",
+        "edit was not saved"
+    );
+    assert_eq!(entry.platform, None, "nothing was assigned");
+    let text = render(&state.view(), &mut DatSourcesPageUi::default()).join("\n");
+    assert!(text.contains("unsaved catalogue changes"), "{text}");
+}
+
+#[test]
+fn arcade_setup_does_not_claim_success_without_a_usable_mame_catalogue() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = mame_setup(dir.path());
+    let (mut registry, _) =
+        DatSourceRegistry::from_config(&load_dat_sources_config_from(&config).unwrap());
+    registry.get_mut("mame-1").unwrap().enabled = false;
+    save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+    let mut state = page(dir.path());
+    state.apply(DatSourcesPageAction::SetUpArcadeVerification);
+    finish(&mut state);
+    let text = render(&state.view(), &mut DatSourcesPageUi::default()).join("\n");
+    assert!(!text.contains("checked and saved"), "{text}");
+    assert!(text.contains("No usable MAME catalogue"), "{text}");
+}

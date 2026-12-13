@@ -356,6 +356,36 @@ fn absent_installation_is_a_blocker() {
 }
 
 #[test]
+fn mame_plays_an_unmounted_arcade_zip_in_place_but_other_emulators_still_need_the_mount() {
+    let mame = build_launch_plan(
+        &resolved("Arcade"),
+        &unresolved_mount_content(),
+        &[eligible_standalone("mame", FirmwareReadiness::NotRequired)],
+        &empty_retroarch_environment(),
+        &[],
+    );
+    let candidate = &mame.candidates[0];
+    assert!(
+        candidate
+            .blockers
+            .iter()
+            .all(|b| b.kind != LaunchBlockerKind::ContentNotResolved),
+        "{:?}",
+        candidate.blockers
+    );
+    assert_ne!(candidate.readiness, LaunchReadiness::Blocked);
+    // The exemption is MAME's alone: the same content still blocks PCSX2.
+    let pcsx2 = build_launch_plan(
+        &resolved("PS2"),
+        &unresolved_mount_content(),
+        &[eligible_standalone("pcsx2", FirmwareReadiness::NotRequired)],
+        &empty_retroarch_environment(),
+        &[],
+    );
+    assert_eq!(pcsx2.candidates[0].readiness, LaunchReadiness::Blocked);
+}
+
+#[test]
 fn unresolved_content_blocks_and_carries_requires_mount() {
     let plan = build_launch_plan(
         &resolved("PS2"),
