@@ -19188,3 +19188,6 @@ mod tests {
 
 /// Read-only optical/floppy/tape release and media topology planning.
 pub mod media_set;
+
+// Deliberately badly formatted: demonstrates that a failing GitLab lint stays failed. Never merge.
+pub fn   gitlab_route_failing_demo( )   {}
