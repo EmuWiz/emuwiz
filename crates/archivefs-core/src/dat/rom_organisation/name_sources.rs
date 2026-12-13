@@ -1154,4 +1154,161 @@ mod tests {
             previews.len() as f64 / undo
         );
     }
+
+    /// Scale benchmark of bulk Apply and Undo on disposable files (ignored;
+    /// set EMUWIZ_BENCH_SCALE to an empty scratch folder). EMUWIZ_BENCH_FILES
+    /// files of EMUWIZ_BENCH_KIB each, in a library that also holds
+    /// EMUWIZ_BENCH_OTHERS unrelated rows, applied in batches of 250 as Blue
+    /// does, then undone with one group Undo.
+    #[test]
+    #[ignore = "benchmark: needs a scratch folder"]
+    fn bench_bulk_rename_and_undo_at_scale() {
+        use super::super::game_rename::{
+            ApprovalSurface, RenameGroup, approve_preview, undo_rename_group,
+        };
+        let root = std::path::PathBuf::from(std::env::var("EMUWIZ_BENCH_SCALE").unwrap());
+        let number = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let files = number("EMUWIZ_BENCH_FILES", 100);
+        let kib = number("EMUWIZ_BENCH_KIB", 64);
+        let others = number("EMUWIZ_BENCH_OTHERS", 96_000);
+        let games_dir = root.join("games").join("nes");
+        std::fs::create_dir_all(&games_dir).unwrap();
+        let journal = root.join("journal");
+        let database = root.join("library.sqlite3");
+        let mut db = crate::Database::open_or_create(&database).unwrap();
+        let source_root = root.join("games");
+        db.register_source_folders(std::slice::from_ref(&source_root))
+            .unwrap();
+        let folder = db.list_source_folders().unwrap()[0].id;
+        let body = vec![7_u8; kib * 1024];
+        let t = std::time::Instant::now();
+        let mut games = Vec::with_capacity(files);
+        for index in 0..files {
+            let path = games_dir.join(format!("game {index:06}_X.nes"));
+            std::fs::write(&path, &body).unwrap();
+            let archive = crate::Archive::from_path_in_root(&path, &source_root).unwrap();
+            let id = db
+                .upsert_archive(folder, &source_root, &archive)
+                .unwrap()
+                .archive_id;
+            db.set_manual_platform(id, "nes").unwrap();
+            games.push(RuleGame {
+                path,
+                title: format!("game {index:06}"),
+                platform: "NES".into(),
+            });
+        }
+        drop(db);
+        // Unrelated rows, copies of the first one under other names.
+        let raw = rusqlite::Connection::open(&database).unwrap();
+        let columns: Vec<String> = raw
+            .prepare("SELECT name FROM pragma_table_info('archives') WHERE name <> 'id'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        let chosen: Vec<String> = columns
+            .iter()
+            .map(|name| match name.as_str() {
+                "relative_path" | "absolute_path_cached" => {
+                    "CAST('/nowhere/other-' || n || '.sfc' AS BLOB)".to_string()
+                }
+                _ => name.clone(),
+            })
+            .collect();
+        raw.execute_batch(&format!(
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<{others}) \
+             INSERT INTO archives ({}) SELECT {} FROM c, \
+             (SELECT * FROM archives ORDER BY id LIMIT 1)",
+            columns.join(","),
+            chosen.join(",")
+        ))
+        .unwrap();
+        // The "before" measurement: a library without schema 32's index.
+        if std::env::var("EMUWIZ_BENCH_NO_INDEX").is_ok() {
+            raw.execute_batch("DROP INDEX archives_absolute_path")
+                .unwrap();
+        }
+        drop(raw);
+        eprintln!("BENCH setup {:.1}s", t.elapsed().as_secs_f64());
+
+        let db = crate::Database::open_existing(&database).unwrap();
+        let t = std::time::Instant::now();
+        let mut rows = Vec::new();
+        preview_by_rule_streaming(
+            &db,
+            &games,
+            &NameSource::FindReplace {
+                find: "_X".into(),
+                replace: "".into(),
+                case_sensitive: true,
+            },
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+            None,
+            &mut |chunk| rows.extend(chunk),
+        );
+        let previews = rule_previews(&rows, false);
+        let why = rows.iter().find_map(|row| row.preview.as_ref().err());
+        assert_eq!(previews.len(), files, "{why:?}");
+        eprintln!("BENCH preview {:.1}s", t.elapsed().as_secs_f64());
+        if std::env::var("EMUWIZ_BENCH_PREVIEW_ONLY").is_ok() {
+            return;
+        }
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let steps = files.div_ceil(250);
+        let t = std::time::Instant::now();
+        let mut first = None;
+        for (step, batch) in previews.chunks(250).enumerate() {
+            let refs: Vec<_> = batch.iter().collect();
+            let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+            let group = (steps > 1).then(|| RenameGroup {
+                id: "bulk-bench".into(),
+                step: step + 1,
+                of: steps,
+                games: files,
+            });
+            let started = std::time::Instant::now();
+            let id = apply_by_rule_in_group(
+                batch,
+                &approval,
+                &db,
+                &journal,
+                &cancel,
+                &Default::default(),
+                group.as_ref(),
+            )
+            .unwrap();
+            eprintln!(
+                "BENCH batch {} {:.1}s",
+                step + 1,
+                started.elapsed().as_secs_f64()
+            );
+            first.get_or_insert(id);
+        }
+        let apply = t.elapsed().as_secs_f64();
+        eprintln!(
+            "BENCH apply {files} files {apply:.1}s = {:.1} files/s",
+            files as f64 / apply
+        );
+        drop(db);
+        let t = std::time::Instant::now();
+        undo_rename_group(&journal, &first.unwrap(), &cancel).unwrap();
+        let undo = t.elapsed().as_secs_f64();
+        eprintln!(
+            "BENCH undo {files} files {undo:.1}s = {:.1} files/s",
+            files as f64 / undo
+        );
+        assert!(games.iter().all(|game| game.path.exists()));
+    }
 }

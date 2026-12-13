@@ -641,11 +641,9 @@ fn row_ids(
         .map_err(|e| e.to_string())
 }
 /// Every archive row's id by its stored absolute path, read once for one
-/// [`bind`] call (the path column has no index, so a query per entry scanned
-/// the whole table each time). Same answers as
+/// grouped Undo. Same answers as
 /// `row_ids(c, "archives", "absolute_path_cached", path)`: only BLOB values
-/// can equal the BLOB parameter, and each path's ids are in id order. Never
-/// kept beyond the call; Apply, Undo and recovery query the table directly.
+/// can equal the BLOB parameter, and each path's ids are in id order.
 struct ArchivePaths {
     ids: std::collections::HashMap<Vec<u8>, Vec<i64>>,
 }
@@ -787,7 +785,6 @@ pub(crate) fn bind(
     let path = fs::canonicalize(database.path()).map_err(|e| e.to_string())?;
     let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
     let c = &database.connection;
-    let paths = ArchivePaths::read(c)?;
     let mut bindings = Vec::new();
     for entry in &transaction.entries {
         if entry.unknown.contains_key(KEY) {
@@ -822,13 +819,15 @@ pub(crate) fn bind(
         }
         let old = association(c, &entry.source_path)?;
         let new = association(c, &entry.destination_path)?;
-        let ids = paths.row_ids(&old.absolute);
+        // Indexed lookups (schema 32). Reading every path here cost a full
+        // table pass for each file a preview bound.
+        let ids = archive_ids(c, None, &old.absolute)?;
         // A set's track or disc file with no library row of its own moves
         // with its set and has no catalogue path to change.
         let companion = entry.unknown.contains_key(COMPANION_KEY)
             || entry.unknown.contains_key(UNCATALOGUED_KEY);
         if companion && ids.is_empty() {
-            if let Some(taken) = paths.row_ids(&new.absolute).first() {
+            if let Some(taken) = archive_ids(c, None, &new.absolute)?.first() {
                 return Err(leftover::occupied(c, *taken, &new));
             }
             bindings.push(None);
@@ -889,7 +888,7 @@ pub(crate) fn bind(
             projections,
             platform,
         };
-        let guard = CatalogueMove::validate(binding.clone(), entry, &paths)?;
+        let guard = CatalogueMove::validate(binding.clone(), entry)?;
         drop(guard);
         bindings.push(Some(
             serde_json::to_value(binding).map_err(|e| e.to_string())?,
@@ -940,15 +939,8 @@ impl CatalogueMove {
     /// The same checks as [`Self::open`], on a read-only connection in a
     /// deferred (read) transaction: preview validation takes no write lock
     /// on the catalogue. The result cannot commit.
-    ///
-    /// `paths` is the calling [`bind`]'s one-pass archive path lookup, used
-    /// for the archive path checks instead of a table scan per entry.
-    fn validate(
-        b: Binding,
-        entry: &TransactionEntry,
-        paths: &ArchivePaths,
-    ) -> std::result::Result<Self, String> {
-        Self::open_with(b, entry, false, false, false, Some(paths), None)
+    fn validate(b: Binding, entry: &TransactionEntry) -> std::result::Result<Self, String> {
+        Self::open_with(b, entry, false, false, false, None, None)
     }
 
     fn open_with(

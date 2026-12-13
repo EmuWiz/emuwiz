@@ -117,6 +117,7 @@ fn without_dat_match(game: &Game) -> Game {
     let mut game = game.clone();
     game.dat_exact = None;
     game.dat_exact_hashes = None;
+    game.verified_content = None;
     game.dat_state = None;
     game
 }
@@ -229,6 +230,7 @@ impl super::App {
         if let Some(game) = library.games.iter_mut().find(|game| game.archive.id == id) {
             game.dat_exact = None;
             game.dat_exact_hashes = None;
+            game.verified_content = None;
             game.saved_hashes = None;
             game.dat_proof_invalidated = true;
         }

@@ -738,9 +738,20 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         // A fresh link entry proves absence before its checkpoint. An existing
         // link is refused even when its target text matches; only an object
         // this transaction creates may later be eligible for Undo.
-        let catalogue =
-            crate::database::organisation_paths::begin(&transaction.entries[index], false, false)
-                .map_err(|error| ApplyError::Journal(error.to_string()))?;
+        let catalogue = match crate::database::organisation_paths::begin(
+            &transaction.entries[index],
+            false,
+            false,
+        ) {
+            Ok(catalogue) => catalogue,
+            Err(error) => {
+                // The entry before this one may be waiting for this
+                // entry's checkpoint: record it before leaving.
+                write_journal(&execution.journal_dir, transaction)
+                    .map_err(|error| ApplyError::Journal(error.to_string()))?;
+                return Err(ApplyError::Journal(error.to_string()));
+            }
+        };
         let prior_state = transaction.entries[index].state;
         if prior_state == EntryState::Planned {
             if let Err(reason) = record_link_adoption(&mut transaction.entries[index]) {
@@ -887,6 +898,14 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                 break;
             }
         }
+        // Between two plain renames, the next entry's `Applying` checkpoint
+        // records this one as `Applied`, so one write serves both. A stop in
+        // the gap leaves this entry `Applying` with its file and library
+        // moved, which recovery already settles from the disk.
+        if finishing.is_none() && next_checkpoint_covers(&execution.journal_dir, transaction, index)
+        {
+            continue;
+        }
         write_journal(&execution.journal_dir, transaction)
             .map_err(|error| ApplyError::Journal(error.to_string()))?;
     }
@@ -919,6 +938,36 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
 /// Rejects plans whose classification provenance is missing or differs from
 /// the current classifier. This check is intentionally performed before any
 /// journal write or filesystem mutation.
+/// The largest next file whose check is quick enough to share a journal write.
+/// Preflight hashes the whole next file before that write, so for a big one
+/// the entry just moved would stay unrecorded for seconds or minutes, and the
+/// journal cost is a small part of the time there anyway.
+const SHARED_CHECKPOINT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether the entry after `index` is certain to write the journal before it
+/// changes anything: both are plain renames, neither in a disc set, and this
+/// is not a compact-recovery transaction (which checkpoints entry by entry).
+fn next_checkpoint_covers(
+    journal_dir: &std::path::Path,
+    transaction: &RenameTransaction,
+    index: usize,
+) -> bool {
+    let plain = |entry: &TransactionEntry| {
+        matches!(entry.operation, TransactionOperation::RenameMove)
+            && crate::database::organisation_paths::disc_set_of(entry).is_none()
+    };
+    let entry = &transaction.entries[index];
+    let Some(next) = transaction.entries.get(index + 1) else {
+        return false;
+    };
+    entry.state == EntryState::Applied
+        && next.state == EntryState::Planned
+        && plain(entry)
+        && plain(next)
+        && next.identity.size_bytes <= SHARED_CHECKPOINT_MAX_BYTES
+        && !super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id)
+}
+
 pub(crate) fn validate_classifier_version(plan_version: Option<&str>) -> Result<(), ApplyError> {
     let current = crate::dat::classification::CLASSIFIER_VERSION;
     if plan_version == Some(current) {

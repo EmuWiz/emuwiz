@@ -41,6 +41,7 @@ mod cheat_consolidation_tests;
 pub(crate) use whdload_trainer_discovery::tests as whdload_trainer_discovery_fixtures;
 #[cfg(unix)]
 pub mod anchored_fs;
+mod cheat_behaviour;
 mod cheat_code_form;
 mod cheat_conversion;
 mod cheat_coverage;
@@ -162,6 +163,7 @@ mod whdload_trainer_discovery;
 mod whdload_trainer_storage;
 // ScummVM’s documented gameplay options stay separate from memory-write cheats.
 mod known_discoveries;
+mod launch_activation;
 mod scummvm_trainer;
 mod shared_preview;
 mod shared_transaction;
@@ -293,6 +295,10 @@ pub use cheat_applicability::{
     CheatApplicabilityReport, CheatApplicabilityState, CheatApplicabilitySupport,
     CheatGameAssociation, CheatIdentityRequirement, CheatParseEvidence, CheatReleaseEvidence,
     CheatSelectedGame, CheatSupportState, assess_cheat_applicability,
+};
+pub use cheat_behaviour::{
+    CheatBehaviour, CheatQuestion, CheatSupport, CodeFormat, CodeKind, OffBehaviour, OffMethod,
+    ProbeAnswer, REVERSAL_NOTE, cheat_behaviour,
 };
 pub use cheat_cache_maintenance::{
     CHEAT_CACHE_MAINTENANCE_SCHEMA_VERSION, CachePruneDisposition, CachePruneEntryKind,
@@ -775,12 +781,17 @@ pub use import_safety::{
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
 };
 pub use known_discoveries::{
-    ExplorationLevel as KnownExploration, Fit as KnownFit, KNOWN_DISCOVERIES_MAX_BYTES,
-    KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery, KnownLaunch, KnownMystery,
-    KnownProvenance, LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading,
-    MAX_SESSION_STATE_BYTES, MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME,
-    RefreshReport as KnownRefreshReport, Tier as KnownTier, load_known_discoveries,
-    parse_known_discoveries, refresh_known_discoveries, session_state_name, undo_refresh,
+    Access as KnownAccess, DiscoveryMatch, ExplorationLevel as KnownExploration, Fit as KnownFit,
+    KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
+    KnownGame, KnownLaunch, KnownMystery, KnownProvenance, KnownRestoration,
+    LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES,
+    MatchGap as KnownGap, MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME,
+    RefreshReport as KnownRefreshReport, RestorationOrigin, RestorationRoom, RestorationVersion,
+    Tier as KnownTier, TrySaves, discovery_serial, load_known_discoveries, parse_known_discoveries,
+    refresh_known_discoveries, session_state_name, undo_refresh,
+};
+pub use launch_activation::{
+    ActivationMethod, ActivationStep, LaunchMethod, MAME as EXPLORE_MAME, MAX_FRAME, runner_can,
 };
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,

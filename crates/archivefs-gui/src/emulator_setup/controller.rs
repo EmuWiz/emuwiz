@@ -335,9 +335,7 @@ impl ArchiveFsApp {
                 emulator,
                 path,
             )) => {
-                self.emulator_readiness
-                    .emulator_setup_overrides
-                    .set_executable(emulator, Some(path));
+                self.emulator_readiness.choose_program(emulator, Some(path));
                 #[cfg(target_os = "linux")]
                 if emulator == crate::emulator_setup_overrides::OverridableEmulator::ShadPs4 {
                     self.emulator_readiness.shadps4.lock().unwrap().invalidate();
@@ -356,9 +354,7 @@ impl ArchiveFsApp {
                 self.start_doctor_scan(context.clone());
             }
             Some(emulator_setup_page::EmulatorSetupAction::ResetExecutableOverride(emulator)) => {
-                self.emulator_readiness
-                    .emulator_setup_overrides
-                    .set_executable(emulator, None);
+                self.emulator_readiness.choose_program(emulator, None);
                 #[cfg(target_os = "linux")]
                 if emulator == crate::emulator_setup_overrides::OverridableEmulator::ShadPs4 {
                     self.emulator_readiness.shadps4.lock().unwrap().invalidate();

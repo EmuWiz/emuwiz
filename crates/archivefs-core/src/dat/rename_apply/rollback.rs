@@ -910,7 +910,8 @@ fn rollback_transaction_inner(
     let mut stopped_sets = std::collections::BTreeSet::<String>::new();
     let mut open = OpenGroup::default();
     // `None` ends the pass: the last group is finished and nothing follows.
-    for index in order.into_iter().map(Some).chain([None]) {
+    let mut unrecorded = false;
+    for (position, index) in order.iter().copied().map(Some).chain([None]).enumerate() {
         // The group before this entry is complete: the library keeps it now.
         if open.lead.is_some() && open.lead != index.and_then(|index| groups[index].clone()) {
             let group = std::mem::take(&mut open);
@@ -1288,6 +1289,32 @@ fn rollback_transaction_inner(
                 }
             }
         }
+        // Between two plain renames the next entry's `RollingBack` checkpoint
+        // records this one as put back, as Apply does.
+        let covered = !coordinated
+            && groups[index].is_none()
+            && transaction.entries[index].state == EntryState::RolledBack
+            && matches!(
+                transaction.entries[index].operation,
+                TransactionOperation::RenameMove
+            )
+            && order.get(position + 1).is_some_and(|&next| {
+                let entry = &transaction.entries[next];
+                groups[next].is_none()
+                    && in_scope(entry)
+                    && entry.is_eligible_for_rollback()
+                    && matches!(entry.operation, TransactionOperation::RenameMove)
+            })
+            && !super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id);
+        if covered {
+            unrecorded = true;
+            continue;
+        }
+        persist(journal_dir, transaction, &mut fence)?;
+        unrecorded = false;
+    }
+    // A cancel between two entries leaves the one before it to record.
+    if unrecorded {
         persist(journal_dir, transaction, &mut fence)?;
     }
 

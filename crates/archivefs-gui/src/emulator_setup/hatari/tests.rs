@@ -554,3 +554,45 @@ fn the_verified_lane_verdict_never_runs_on_the_drawing_thread() {
         "worked out on the drawing thread"
     );
 }
+
+/// No TOS and no EmuTOS: the player is told what to get, from where, and
+/// where it goes, and nothing can be started.
+#[test]
+fn without_any_tos_the_player_is_sent_to_the_official_emutos() {
+    let (temp, selection, roots) = fixture();
+    fs::remove_file(temp.path().join("config/hatari/tos104.img")).unwrap();
+    let snapshot = gather(selection, roots);
+    assert!(snapshot.launch_request().is_none());
+    let reason = snapshot.reason();
+    for words in [
+        launch::hatari_emutos::OFFICIAL_SOURCE,
+        "etos192uk.img",
+        &*temp.path().join("config/hatari").to_string_lossy(),
+    ] {
+        assert!(reason.contains(words), "{reason}");
+    }
+}
+
+#[test]
+fn without_hatari_the_player_is_told_where_to_get_it() {
+    let (_temp, selection, mut roots) = fixture();
+    roots.explicit_executables.clear();
+    let snapshot = gather(selection, roots);
+    assert!(snapshot.launch_request().is_none());
+    assert_eq!(snapshot.reason(), launch::hatari_emutos::HATARI_MISSING);
+}
+
+/// An own TOS is used without a word about EmuTOS.
+#[test]
+fn an_own_tos_says_nothing_about_emutos() {
+    let (_temp, selection, roots) = fixture();
+    let snapshot = gather(selection, roots);
+    assert!(snapshot.launch_request().is_some());
+    assert!(!snapshot.reason().contains("EmuTOS"));
+    assert!(
+        snapshot.plan().candidates[0]
+            .warnings
+            .iter()
+            .all(|w| !w.detail.contains("EmuTOS"))
+    );
+}

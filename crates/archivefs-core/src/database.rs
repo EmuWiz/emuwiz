@@ -154,7 +154,9 @@ pub use platform_corrections::{
     WhenSomeChanged,
 };
 mod missing_cleanup;
+mod storage_away;
 pub use missing_cleanup::MissingCleanupTarget;
+pub use storage_away::SuddenLoss;
 #[cfg(test)]
 #[path = "database/dat_evidence_history_tests.rs"]
 mod dat_evidence_history_tests;
@@ -501,6 +503,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 31,
         description: "installed games as Library entries [min reader schema 31]",
         sql: include_str!("migrations/0031_installed_games.sql"),
+    },
+    Migration {
+        version: 32,
+        description: "index on the stored path of a game [min reader schema 31]",
+        sql: include_str!("migrations/0032_archive_path_index.sql"),
     },
 ];
 
@@ -8080,6 +8087,7 @@ impl Database {
         drop(stmt);
 
         let seen: HashSet<i64> = seen_archive_ids.iter().copied().collect();
+        let mut linked = storage_away::LinkedFolders::new(&self.path);
         let mut unsafe_probe = false;
         let mut unseen_headers = Vec::new();
         let missing: Vec<i64> = candidates
@@ -8113,6 +8121,10 @@ impl Database {
                 ) {
                     unsafe_probe = true;
                 }
+                // Behind a folder link whose disk is not connected, not
+                // finding the game says nothing about it.
+                let gone = probe == crate::emulator_environment::FsProbe::Missing
+                    && !linked.storage_is_away(&coverage.root, &path);
                 // A link row not seen this run (its target unavailable or not
                 // checked) keeps its header platform: the link is not the game.
                 if current_source.as_deref() == Some("header_identity")
@@ -8126,7 +8138,7 @@ impl Database {
                 {
                     unseen_headers.push((id, path, kind));
                 }
-                (probe == crate::emulator_environment::FsProbe::Missing).then_some(id)
+                gone.then_some(id)
             })
             .collect();
         if unsafe_probe {
@@ -11315,6 +11327,15 @@ pub(crate) fn scan_and_persist_folders_controlled(
             {
                 eprintln!("emuwiz: confirmed system folders not applied: {error}");
             }
+            // What the scan learned about broken links, for Doctor. Best
+            // effort: without it Doctor only waits for the next look.
+            let store = crate::repair::link_check::store_path(database.path());
+            let scanned = std::mem::take(&mut control.broken_links);
+            if let Err(error) =
+                crate::repair::link_check::save_scan(&store, &scanned, control.cancel)
+            {
+                eprintln!("emuwiz: what the scan found about links was not kept: {error}");
+            }
             Ok(summary)
         }
         Err(error) => {
@@ -11565,6 +11586,15 @@ fn scan_and_persist_folders_transaction(
         } else {
             ScanCoverageState::Partial
         };
+        if discovery.is_complete() {
+            let broken = |link: &&crate::scan_links::LinkDiagnostic| {
+                matches!(link.outcome, crate::scan_links::LinkOutcome::Broken { .. })
+            };
+            control.broken_links.push((
+                folder.path.clone(),
+                discovery.links.iter().filter(broken).cloned().collect(),
+            ));
+        }
         if !arcade_complete {
             counts.errors_count += 1;
             folder_errors.push((
@@ -12170,6 +12200,10 @@ fn scan_and_persist_folders_transaction(
                     )?;
                 }
                 database.commit_folder_refresh()?;
+                database.remember_linked_storage(
+                    &folder.path,
+                    archives.iter().map(|archive| archive.path.as_path()),
+                );
                 let non_archive_writes = database
                     .persist_non_archive_fingerprints(folder.id, &non_archive_fingerprints)?;
                 info!(
@@ -13267,21 +13301,23 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 16);
-        assert_eq!(report.to_version, 31);
+        assert_eq!(report.to_version, 32);
         assert_eq!(
             report.applied_versions,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+            vec![
+                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+            ]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 31);
+        assert_eq!(upgraded.schema_version().unwrap(), 32);
         let source = upgraded.list_source_folders().unwrap();
         assert_eq!(source.len(), 1);
         assert_eq!(source[0].role, SourceRole::Games);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         assert_eq!(
             pending_schema_migration_versions(19).unwrap(),
-            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
         );
 
         let quick_check: String = upgraded
@@ -13301,14 +13337,14 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 20);
-        assert_eq!(report.to_version, 31);
+        assert_eq!(report.to_version, 32);
         assert_eq!(
             report.applied_versions,
-            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 31);
+        assert_eq!(upgraded.schema_version().unwrap(), 32);
         assert_eq!(upgraded.list_source_folders().unwrap().len(), 1);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         let table_count: i64 = upgraded
@@ -13323,7 +13359,7 @@ mod tests {
         upgraded.close().unwrap();
 
         let reopened = Database::open_read_only(&database_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 31);
+        assert_eq!(reopened.schema_version().unwrap(), 32);
         reopened.close().unwrap();
         let _ = fs::remove_dir_all(root);
     }
@@ -26019,7 +26055,7 @@ echo "$out"
 
         #[test]
         fn migrations_0011_and_0012_are_registered() {
-            assert_eq!(latest_known_version(MIGRATIONS), 31);
+            assert_eq!(latest_known_version(MIGRATIONS), 32);
             assert!(MIGRATIONS.iter().any(|migration| {
                 migration.version == 11
                     && migration.sql.contains("CREATE TABLE dat_expected_entries")

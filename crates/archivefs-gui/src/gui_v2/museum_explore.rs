@@ -7,8 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{Receiver, channel};
 
-use archivefs_core::patch_manager::{KnownDiscovery, session_state_name};
-use archivefs_core::research_launch::{Refusal, ResearchCheat, ResearchRequest, Runner, prepare};
+use archivefs_core::arcade_mame_routing::{ArcadeReadiness, probe_arcade_set};
+use archivefs_core::patch_manager::{
+    EXPLORE_MAME, KnownDiscovery, KnownLaunch, session_state_name,
+};
+use archivefs_core::research_launch::{
+    Prepared, Refusal, ResearchCheat, ResearchRequest, Runner, prepare,
+};
+use archivefs_core::research_launch_mame::{self, MameExplore};
 use eframe::egui;
 use sha2::{Digest as _, Sha256};
 
@@ -102,6 +108,14 @@ impl Explore {
         list_folder: Option<PathBuf>,
     ) {
         if self.busy() {
+            return;
+        }
+        // Every Explore button ends here, so no page can start it by mistake.
+        if let Some(reason) = entry.restoration_blocked() {
+            *self = Self::Failed {
+                entry: entry.id.clone(),
+                message: reason.to_string(),
+            };
             return;
         }
         let (sender, updates) = channel();
@@ -259,6 +273,14 @@ fn find_pcsx2(
     Ok((bios, Runner::Flatpak { program, user_dir }))
 }
 
+/// The ScummVM that Play uses. The launcher checks its version and that it
+/// recognises the game.
+fn find_scummvm() -> Result<(PathBuf, Runner), String> {
+    let program = archivefs_core::scummvm_detection::resolve_scummvm_executable()
+        .ok_or("ScummVM was not found. Install it (version 2.8.0 or newer), then try again.")?;
+    Ok((program.clone(), Runner::Native { program }))
+}
+
 fn find_runner(home: Option<&Path>) -> Result<Runner, String> {
     let user_dir = home.map(|h| h.join(".local/share/flatpak"));
     let flatpak = Path::new("/usr/bin/flatpak");
@@ -309,6 +331,41 @@ fn passthrough_env() -> Vec<(OsString, OsString)> {
     .collect()
 }
 
+/// The disc a discovery was made on, from a playlist that names every disc of
+/// its game. The launcher checks that disc itself, like any other.
+fn disc_in_playlist(playlist: &Path, game: &str) -> Result<PathBuf, String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(playlist)
+        .and_then(|file| file.take(64 * 1024).read_to_string(&mut text))
+        .map_err(|why| format!("Your game's playlist could not be read: {why}"))?;
+    let discs: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let number = game
+        .to_ascii_lowercase()
+        .split_once("disc ")
+        .and_then(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(1_usize);
+    let name = number
+        .checked_sub(1)
+        .and_then(|at| discs.get(at))
+        .ok_or_else(|| format!("This needs disc {number}, and your playlist does not name it."))?;
+    // Only a disc beside the playlist or below it.
+    let plain = |part| matches!(part, std::path::Component::Normal(_));
+    if !Path::new(name).components().all(plain) {
+        return Err("Your game's playlist points outside its own folder.".into());
+    }
+    Ok(playlist.with_file_name(name))
+}
+
 const ARCHIVE_SUFFIXES: [&str; 5] = ["zip", "7z", "rar", "tar", "gz"];
 
 pub(super) fn run(
@@ -323,22 +380,60 @@ pub(super) fn run(
             "This discovery has no launch recipe yet. Read its steps and try it yourself.".into(),
         );
     };
-    if rom
+    let arcade = launch.core == EXPLORE_MAME;
+    // MAME reads its own archives; every other emulator needs the plain file.
+    let disc;
+    let rom = if rom
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
+    {
+        match disc_in_playlist(rom, &entry.game) {
+            Ok(path) => {
+                disc = path;
+                disc.as_path()
+            }
+            Err(why) => return fail(why),
+        }
+    } else {
+        rom
+    };
+    let extension = rom
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| ARCHIVE_SUFFIXES.contains(&e.to_ascii_lowercase().as_str()))
-    {
-        return fail(
-            "Explore needs the plain game file, and this copy is inside an archive. Extract the \
-             game next to it (or use the unpacked copy), then try again."
-                .into(),
-        );
-    }
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    // A game in a ZIP is taken out into a private temporary folder, only until
+    // the session has its own copy.
+    let mut staged = None;
+    let rom: &Path = if !arcade && extension == "zip" {
+        match archivefs_core::research_launch::stage_zipped_game(&entry.system, rom) {
+            Ok(copy) => staged.insert(copy).path(),
+            Err(message) => return fail(message),
+        }
+    } else if !arcade && ARCHIVE_SUFFIXES.contains(&extension.as_str()) {
+        return fail(format!(
+            "Explore needs the plain game file, and this copy is inside a .{extension} archive. \
+             Extract the game next to it (or use the unpacked copy), then try again."
+        ));
+    } else {
+        rom
+    };
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let Some(parent) = session_parent(home.as_deref(), &fail) else {
+        return;
+    };
+    if arcade {
+        return match prepare_mame(launch, rom, &parent) {
+            Ok(prepared) => play(&parent, &prepared, &["-sound", "none"], say),
+            Err(message) => fail(message),
+        };
+    }
     // For PlayStation 2 the "core" is the player's BIOS, and the exact
     // emulator build is checked instead of a core file.
     let found = if launch.core == "pcsx2" {
         find_pcsx2(launch, home.as_deref())
+    } else if launch.core == "scummvm" {
+        find_scummvm()
     } else {
         find_core(&launch.core, &launch.core_sha256, home.as_deref())
             .and_then(|core| Ok((core, find_runner(home.as_deref())?)))
@@ -347,22 +442,6 @@ pub(super) fn run(
         Ok(found) => found,
         Err(message) => return fail(message),
     };
-    let parent = match archivefs_core::cheat_finder::finder::scratch_parent(None, || {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| home.as_ref().map(|h| h.join(".cache")))
-            .ok_or("no cache folder")?;
-        Ok(base.join("emuwiz").join("research"))
-    }) {
-        Ok(parent) => parent,
-        Err(why) => {
-            return fail(format!(
-                "The disposable session folder could not be made: {why}"
-            ));
-        }
-    };
-    retire_stale_sessions(&parent);
     let cheat = entry
         .native
         .as_ref()
@@ -395,33 +474,170 @@ pub(super) fn run(
         Ok(prepared) => prepared,
         Err(refusal) => return fail(describe(&refusal)),
     };
+    // The session now holds its own copy. Removing this one before the emulator
+    // starts means a killed EmuWiz cannot leave it behind.
+    drop(staged);
+    play(&parent, &prepared, &[], say);
+}
+
+/// Where session folders are made. Folders left by an EmuWiz that no longer
+/// runs are removed first.
+fn session_parent(home: Option<&Path>, fail: &impl Fn(String)) -> Option<PathBuf> {
+    let made = archivefs_core::cheat_finder::finder::scratch_parent(None, || {
+        research_cache(home).ok_or_else(|| "no cache folder".to_string())
+    });
+    match made {
+        Ok(parent) => {
+            retire_stale_sessions(&parent);
+            Some(parent)
+        }
+        Err(why) => {
+            fail(format!(
+                "The disposable session folder could not be made: {why}"
+            ));
+            None
+        }
+    }
+}
+
+/// The player's own MAME, its verdict on their copy of the game, and the
+/// session that opens the discovery.
+fn prepare_mame(launch: &KnownLaunch, set: &Path, parent: &Path) -> Result<Prepared, String> {
+    use crate::arcade_mame_probe::{Lookup, configured_extra_rompaths, lookup, with_blocking};
+    let executable = ["/usr/games/mame", "/usr/bin/mame", "/usr/local/bin/mame"]
+        .into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .find(|p| is_elf(p))
+        .ok_or("MAME was not found. Install MAME, then try again.")?;
+    let version = mame_version(&executable, parent).ok_or("Your MAME did not say its version.")?;
+    // MAME checks every file of the set itself: an incomplete or different
+    // copy is explained here, not started.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    // The library's cached check knows where a corrected copy was prepared.
+    let extra_rompaths = match with_blocking(&cancel, || lookup(&executable, set)) {
+        Some(Lookup::Done(probe)) => probe.extra_rompaths.clone(),
+        Some(Lookup::Checking) => {
+            return Err("MAME is still checking your copy. Try again in a moment.".into());
+        }
+        // An archive rather than a set folder.
+        None => configured_extra_rompaths().0,
+    };
+    // Asked afresh, because a recipe needs the file-by-file answer.
+    let probe = probe_arcade_set(
+        &executable,
+        &launch.machine,
+        &set.with_file_name(&launch.machine),
+        &extra_rompaths,
+        std::time::Duration::from_secs(120),
+        &cancel,
+    );
+    if probe.verdict.readiness == ArcadeReadiness::Blocked {
+        return Err(probe
+            .verdict
+            .blockers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "MAME says your copy of this game cannot be played.".to_string()));
+    }
+    if let Some(why) = research_launch_mame::not_exact(&probe.verify) {
+        return Err(why);
+    }
+    research_launch_mame::prepare(&MameExplore {
+        launch,
+        executable: &executable,
+        version: &version,
+        set,
+        extra_rompaths: &extra_rompaths,
+        scratch_parent: parent,
+        passthrough_env: passthrough_env(),
+    })
+    .map_err(|refusal| describe(&refusal))
+}
+
+/// `0.264` from what `mame -version` prints.
+fn mame_version(executable: &Path, empty_home: &Path) -> Option<String> {
+    let output = std::process::Command::new(executable)
+        .arg("-version")
+        .env("HOME", empty_home)
+        .current_dir(empty_home)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let word = text.split_whitespace().next()?;
+    word.starts_with("0.").then(|| word.to_string())
+}
+
+/// Starts the emulator of a prepared session.
+fn start(prepared: &Prepared, more: &[&str]) -> std::io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
-    let log = std::fs::File::create(prepared.scratch.join("retroarch.log")).ok();
     let mut command = std::process::Command::new(&prepared.program);
     command
         .args(&prepared.args)
+        .args(more)
         .env_clear()
         .envs(prepared.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&prepared.scratch)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .process_group(0);
-    match log {
-        Some(file) => command.stderr(file),
-        None => command.stderr(Stdio::null()),
+    match std::fs::File::create(prepared.scratch.join("retroarch.log")) {
+        Ok(file) => command.stderr(file),
+        Err(_) => command.stderr(Stdio::null()),
     };
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            remove_session(&parent, &prepared.scratch);
-            return fail(format!("The emulator could not be started: {error}"));
+    // The game never outlives EmuWiz: the calling thread waits for it.
+    // SAFETY: prctl is a single async-signal-safe system call.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+/// Whether the emulator crashed by itself (not closed or stopped).
+fn crashed(status: &std::io::Result<std::process::ExitStatus>) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .as_ref()
+        .is_ok_and(|s| matches!(s.signal(), Some(libc::SIGSEGV | libc::SIGABRT)))
+}
+
+/// Runs a prepared session until the person closes it, then removes it.
+/// `silent` are the options that start the emulator without sound: some
+/// builds crash at once on a computer with no sound device, so such a crash
+/// is followed by one start without sound.
+fn play(parent: &Path, prepared: &Prepared, silent: &[&str], say: impl Fn(Update)) {
+    let fail = |text: String| say(Update::Failed(text));
+    let mut instructions = prepared.instructions.clone();
+    let begun = std::time::Instant::now();
+    let mut more: &[&str] = &[];
+    let status = loop {
+        let mut child = match start(prepared, more) {
+            Ok(child) => child,
+            Err(error) => {
+                remove_session(parent, &prepared.scratch);
+                return fail(format!("The emulator could not be started: {error}"));
+            }
+        };
+        say(Update::Running {
+            instructions: instructions.clone(),
+            pid: child.id(),
+        });
+        let status = child.wait();
+        let at_once = begun.elapsed() < std::time::Duration::from_secs(10);
+        if !silent.is_empty() && more.is_empty() && at_once && crashed(&status) {
+            more = silent;
+            instructions.push(
+                "It stopped at the first start, so it is now running without sound. This \
+                 happens on a computer with no sound device."
+                    .into(),
+            );
+            continue;
         }
+        break status;
     };
-    say(Update::Running {
-        instructions: prepared.instructions.clone(),
-        pid: child.id(),
-    });
-    let status = child.wait();
     let early = status.as_ref().is_ok_and(|s| !s.success());
     let tail = early
         .then(|| std::fs::read_to_string(prepared.scratch.join("retroarch.log")).ok())
@@ -430,7 +646,11 @@ pub(super) fn run(
             let lines: Vec<&str> = text.lines().collect();
             lines[lines.len().saturating_sub(6)..].join("\n")
         });
-    remove_session(&parent, &prepared.scratch);
+    let stopped = research_launch_mame::stopped_because(&prepared.scratch);
+    remove_session(parent, &prepared.scratch);
+    if let Some(why) = stopped {
+        return fail(why);
+    }
     match tail {
         Some(tail) if !tail.is_empty() => say(Update::Failed(format!(
             "The emulator stopped with an error. Its last messages:\n{tail}"
@@ -454,6 +674,23 @@ fn remove_session(parent: &Path, scratch: &Path) {
     let real = std::fs::symlink_metadata(scratch).is_ok_and(|m| m.is_dir());
     if named && direct && real {
         let _ = std::fs::remove_dir_all(scratch);
+    }
+}
+
+/// Where disposable session folders are kept.
+fn research_cache(home: Option<&Path>) -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| h.join(".cache")))
+        .map(|base| base.join("emuwiz").join("research"))
+}
+
+/// Run when EmuWiz opens: clears sessions a killed EmuWiz could not remove.
+pub(super) fn retire_left_over_sessions() {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(parent) = research_cache(home.as_deref()) {
+        std::thread::spawn(move || retire_stale_sessions(&parent));
     }
 }
 
@@ -481,6 +718,53 @@ fn retire_stale_sessions(parent: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_at_the_first_start_is_followed_by_one_start_without_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("research-1-1");
+        std::fs::create_dir(&scratch).unwrap();
+        // Crashes unless it is told to keep quiet.
+        let prepared = Prepared {
+            scratch: scratch.clone(),
+            program: "/bin/sh".into(),
+            args: ["-c", r#"[ "$1" = -sound ] || kill -SEGV $$"#, "sh"]
+                .map(Into::into)
+                .to_vec(),
+            env: vec![],
+            instructions: vec!["one".into()],
+        };
+        let heard = std::cell::RefCell::new(Vec::new());
+        let hear = |update| {
+            heard.borrow_mut().push(match update {
+                Update::Running { instructions, .. } => format!("running {}", instructions.len()),
+                Update::Failed(_) => "failed".into(),
+                Update::Ended => "ended".into(),
+            });
+        };
+        play(dir.path(), &prepared, &["-sound", "none"], hear);
+        assert_eq!(*heard.borrow(), ["running 1", "running 2", "ended"]);
+        assert!(!scratch.exists());
+        // Without a quiet option, a crash is reported once.
+        std::fs::create_dir(&scratch).unwrap();
+        heard.borrow_mut().clear();
+        play(dir.path(), &prepared, &[], hear);
+        assert_eq!(heard.borrow()[0], "running 1");
+        assert_eq!(heard.borrow().len(), 2);
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn uncredited_community_work_is_refused_whichever_button_asked() {
+        let entry: KnownDiscovery = serde_json::from_str(
+            r#"{"id":"c","system":"s","game":"g","restoration":{"origin":"community"}}"#,
+        )
+        .unwrap();
+        let mut explore = Explore::default();
+        let rom = PathBuf::from("/nonexistent/game.sfc");
+        explore.start(&egui::Context::default(), &entry, rom, None);
+        assert!(matches!(&explore, Explore::Failed { entry, .. } if entry == "c"));
+    }
 
     #[test]
     fn a_core_is_found_only_by_its_complete_hash_and_a_wrong_one_is_explained() {
@@ -553,17 +837,38 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_gives_the_disc_the_discovery_was_made_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("Zed (USA).m3u");
+        std::fs::write(
+            &list,
+            "#EXTM3U\nZed (Disc 1).chd\r\n\ndiscs/Zed (Disc 2).chd\n",
+        )
+        .unwrap();
+        let disc = |game: &str| disc_in_playlist(&list, game);
+        assert_eq!(disc("Zed (USA)"), Ok(dir.path().join("Zed (Disc 1).chd")));
+        let second = dir.path().join("discs/Zed (Disc 2).chd");
+        assert_eq!(disc("Zed (USA) (Disc 2)"), Ok(second.clone()));
+        assert_eq!(disc("Zed (NA - Disc 2)"), Ok(second));
+        assert!(disc("Zed (USA) (Disc 3)").unwrap_err().contains("disc 3"));
+        std::fs::write(&list, "../elsewhere.chd\n").unwrap();
+        assert!(disc("Zed").unwrap_err().contains("outside"));
+        std::fs::write(&list, "/elsewhere.chd\n").unwrap();
+        assert!(disc("Zed").unwrap_err().contains("outside"));
+    }
+
+    #[test]
     fn an_archived_game_is_explained_not_started() {
         let entry: KnownDiscovery = serde_json::from_str(
             r#"{"id":"x","system":"s","game":"g","launch":{"core":"parallel_n64_libretro"}}"#,
         )
         .unwrap();
         let (sender, receiver) = channel();
-        run(&entry, Path::new("/games/pm.zip"), None, |u| {
+        run(&entry, Path::new("/games/pm.7z"), None, |u| {
             let _ = sender.send(u);
         });
         match receiver.try_recv() {
-            Ok(Update::Failed(text)) => assert!(text.contains("inside an archive"), "{text}"),
+            Ok(Update::Failed(text)) => assert!(text.contains("inside a .7z archive"), "{text}"),
             _ => panic!("expected an explanation"),
         }
     }

@@ -18,6 +18,10 @@ pub struct CurrentLibraryDatEvidence {
     /// verdict (the same unchanged-file and current-source rules as above).
     /// Absent when two current rows disagree. Hashes only: never proof.
     pub current_hashes: HashMap<i64, crate::dat::library_identity_summary::LibraryItemHashes>,
+    /// The SHA-1 of the game itself behind each exact match in `exact`: for a
+    /// game inside an archive the matched member's, where `exact_hashes` has
+    /// the archive's. Absent when it is not known or two rows disagree.
+    pub content_sha1: HashMap<i64, String>,
     /// The catalogue entries behind each exact match in `exact`.
     pub exact_entries: HashMap<i64, Vec<crate::editions::VerifiedEntry>>,
     /// The one system a current SHA-1 or SHA-256 match establishes, where it
@@ -272,6 +276,29 @@ fn weak_storage_match(
     })
 }
 
+/// The SHA-1 of the game a verified row is about, from what it already saved.
+/// Not known for a disc container matched by its tracks, or when the
+/// catalogue's checksum leaves out a header the file has.
+fn verified_content_sha1(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+) -> Option<String> {
+    let algorithm = saved.hash_evidence.matched_algorithm.as_deref()?;
+    if algorithm == crate::dat::chd_track_audit::TRACK_SHA1 || algorithm.contains("header") {
+        return None;
+    }
+    let sha1 = if saved.archive_member.is_none() {
+        saved.audited_hashes.sha1.clone()
+    } else if let [entry] = saved.matched_entries.as_slice() {
+        (entry.checksums.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case("SHA-1"))
+            .map(|(_, value)| value.clone())
+    } else {
+        None
+    };
+    sha1.map(|sha1| sha1.trim().to_ascii_lowercase())
+        .filter(|sha1| !sha1.is_empty())
+}
+
 /// The state of the file `saved` is about, and whether its storage could show
 /// a replaced file where that is in doubt.
 fn look_at(
@@ -473,6 +500,7 @@ impl Database {
         let mut result = CurrentLibraryDatEvidence::default();
         let mut conflicting_hashes = std::collections::HashSet::new();
         let mut conflicting_current = std::collections::HashSet::new();
+        let mut conflicting_content = std::collections::HashSet::new();
         let mut system_unsettled = std::collections::HashSet::new();
         let mut unconfirmed: HashMap<i64, (PathBuf, Vec<(String, _)>)> = HashMap::new();
         let mut statement = self.connection.prepare(
@@ -618,6 +646,15 @@ impl Database {
                         .or_default()
                         .push(entry);
                 }
+                if let Some(sha1) = verified_content_sha1(&saved) {
+                    let kept = result
+                        .content_sha1
+                        .entry(archive_id)
+                        .or_insert_with(|| sha1.clone());
+                    if *kept != sha1 {
+                        conflicting_content.insert(archive_id);
+                    }
+                }
                 let hashes = &saved.audited_hashes;
                 match result.exact_hashes.get(&archive_id) {
                     None if !conflicting_hashes.contains(&archive_id) => {
@@ -631,6 +668,9 @@ impl Database {
                 }
             }
         }
+        result
+            .content_sha1
+            .retain(|id, _| !conflicting_content.contains(id));
         result
             .verified_systems
             .retain(|id, _| !system_unsettled.contains(id) && !conflicting_hashes.contains(id));

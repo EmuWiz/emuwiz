@@ -277,6 +277,13 @@ pub(super) enum Command {
         discs: Vec<PathBuf>,
     },
     MissingPreview,
+    /// The person's word that the games of these sudden losses are gone, then
+    /// a fresh preview.
+    MissingGone {
+        losses: Vec<archivefs_core::catalogue_health::SuddenLoss>,
+        /// Folder links whose storage the person replaced.
+        storage: Vec<std::path::PathBuf>,
+    },
     MissingApply {
         token: String,
     },
@@ -475,6 +482,7 @@ pub(super) enum Payload {
         /// worker, and each listed state's file-name match.
         state_names: archivefs_core::save_library::state_names::Associations,
         name_matches: super::saves_states::NameMatches,
+        content_hints: super::save_content_hints::ContentHints,
         /// When each listed save last changed (seconds since the epoch), read
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
@@ -883,6 +891,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         }
         Command::MissingPreview => Ok(Payload::MissingPreview(Box::new(
             super::missing_review::preview()?,
+        ))),
+        Command::MissingGone { losses, storage } => Ok(Payload::MissingPreview(Box::new(
+            super::missing_review::confirm_gone(&losses, &storage)?,
         ))),
         Command::MissingApply { token } => Ok(Payload::MissingApplied(Box::new(
             super::missing_review::apply(&token)?,
@@ -1365,10 +1376,12 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             let name_matches =
                 super::saves_states::name_matches(&inventory.records, &state_names, &games);
+            let content_hints = super::save_content_hints::content_hints(&inventory.records);
             let modified = super::save_centre_rows::modified_times(&inventory.records);
             Ok(Payload::PersistentStateInventory {
                 state_names,
                 name_matches,
+                content_hints,
                 modified,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
@@ -1755,6 +1768,16 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].mark_dat_exact(ecosystem);
             library.games[index].dat_exact_hashes =
                 dat_evidence.exact_hashes.get(&archive_id).cloned();
+            let entries = dat_evidence.exact_entries.get(&archive_id);
+            library.games[index].verified_content =
+                Some(Box::new(super::library::VerifiedContent {
+                    names: entries
+                        .into_iter()
+                        .flatten()
+                        .map(|entry| entry.game_name.clone())
+                        .collect(),
+                    sha1: dat_evidence.content_sha1.get(&archive_id).cloned(),
+                }));
         }
     }
     for (archive_id, system) in dat_evidence.verified_systems {

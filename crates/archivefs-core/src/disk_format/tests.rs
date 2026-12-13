@@ -1984,7 +1984,7 @@ fn a_mega_drive_rom_is_still_confirmed_from_its_header() {
 /// (discovery-import history for guarded Undo), 0026 (DAT inventory digest), and 0027
 /// (kept DAT evidence and re-check notes), 0028 (game collections), 0029
 /// (catalogue-set "listed in none" records), 0030 (per-run skip-reason
-/// totals) and 0031 (installed games as Library entries) are already
+/// totals) 0031 (installed games as Library entries) and 0032 (an index on a game's stored path) are already
 /// accounted for as legitimate unrelated additions.
 #[test]
 fn the_database_schema_and_migrations_are_unchanged() {
@@ -1993,7 +1993,7 @@ fn the_database_schema_and_migrations_are_unchanged() {
         versions,
         vec![
             1_i64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28, 29, 30, 31
+            24, 25, 26, 27, 28, 29, 30, 31, 32
         ],
         "migrations must remain contiguous and registered"
     );

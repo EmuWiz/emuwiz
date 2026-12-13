@@ -304,7 +304,7 @@ fn games_word(games: usize) -> String {
 }
 
 /// "Unavailable storage" only for storage known to be away.
-pub(super) fn storage_title(found: &[(FolderFinding, usize)]) -> String {
+pub(in crate::gui_v2) fn storage_title(found: &[(FolderFinding, usize)]) -> String {
     let away: usize = found
         .iter()
         .filter(|(finding, _)| finding.state.is_away())
@@ -317,7 +317,7 @@ pub(super) fn storage_title(found: &[(FolderFinding, usize)]) -> String {
     }
 }
 
-pub(super) fn storage_line(finding: &FolderFinding, games: usize) -> String {
+pub(in crate::gui_v2) fn storage_line(finding: &FolderFinding, games: usize) -> String {
     let why = match finding.state {
         FolderState::Away => "the drive or mount is not connected",
         FolderState::NotResponding => "the storage is not responding",

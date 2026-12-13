@@ -31,6 +31,8 @@ mod database_recovery;
 mod database_status_page;
 mod detail_identity;
 mod doctor_launch_check;
+mod doctor_links;
+mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
@@ -92,12 +94,15 @@ mod mame_collection_health;
 mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
+mod museum_copies;
 mod museum_explore;
+mod museum_library;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
     remove_as_the_page_does, shown_after_library_load,
 };
+mod enhancements_panel;
 mod media_sets_tool;
 mod media_sources;
 mod memory_cards;
@@ -157,6 +162,7 @@ mod rosetta_hub;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod computer_play;
+mod disc_play_settings;
 #[cfg(test)]
 mod installed_game_guard_tests;
 mod keep_progress_view;
@@ -174,6 +180,7 @@ mod routes;
 mod saturn_manifest;
 mod save_centre_rows;
 mod save_compatibility;
+mod save_content_hints;
 mod save_continuity_page;
 mod save_manager;
 mod save_snapshots;
@@ -374,6 +381,7 @@ pub fn run() -> eframe::Result<()> {
                     path,
                 )))
             } else {
+                museum_explore::retire_left_over_sessions();
                 let mut app = App::new(context.egui_ctx.clone());
                 app.setup_portability.set_dialog_parent(context);
                 if big_picture {
@@ -597,6 +605,8 @@ pub(super) struct App {
     recently_played: recently_played::State,
     /// Settings: the play-history switch and "Clear play history".
     play_history: play_history_settings::State,
+    /// Settings: how zipped discs are played, and their kept copies.
+    disc_play: disc_play_settings::State,
     canonical_organisation_generation: u64,
     canonical_organisation_history:
         Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -630,6 +640,7 @@ pub(super) struct App {
     bezel: bezel::BezelPanelState,
     picture_style: picture_style::PictureStyleState,
     ps2_style: ps2_style::Ps2StyleState,
+    enhancements: enhancements_panel::EnhancementsState,
     hackhash: hackhash::HackHashPageState,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
@@ -777,6 +788,7 @@ impl App {
             link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
+            disc_play: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
             mods: ModsPageState::default(),
@@ -801,6 +813,7 @@ impl App {
             bezel: bezel::BezelPanelState::default(),
             picture_style: picture_style::PictureStyleState::default(),
             ps2_style: ps2_style::Ps2StyleState::default(),
+            enhancements: enhancements_panel::EnhancementsState::default(),
             hackhash: hackhash::HackHashPageState::new(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
@@ -2639,6 +2652,7 @@ impl App {
                                     adopted,
                                     state_names,
                                     name_matches,
+                                    content_hints,
                                     modified,
                                     generation,
                                 } => {
@@ -2650,6 +2664,7 @@ impl App {
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
+                                        self.saves_states.content_hints = content_hints;
                                         self.saves_states.modified = modified;
                                         self.saves_states.row_games = self
                                             .saves_states

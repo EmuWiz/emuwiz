@@ -241,10 +241,7 @@ class SelectionTests(unittest.TestCase):
 
 
 class ConcurrencyTests(unittest.TestCase):
-    """Pull requests cancel superseded runs. Pushes to main share one group whose
-    running run is never cancelled, so a newer merge replaces only a waiting
-    one. Manual and merge group runs have a group per commit, so nothing
-    replaces the run a release candidate needs."""
+    """Main pushes coalesce; PRs stay per-PR; merge-group and manual runs stay per-commit."""
 
     def block(self) -> str:
         match = re.search(r"(?m)^concurrency:\n((?:  .*\n)+)", WORKFLOW.read_text(encoding="utf-8"))
@@ -254,11 +251,16 @@ class ConcurrencyTests(unittest.TestCase):
     def test_only_pull_requests_cancel_in_progress_runs(self) -> None:
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.block())
 
-    def test_group_is_per_pull_request_per_pushed_ref_else_per_commit(self) -> None:
+    def test_main_pushes_coalesce_and_other_events_remain_isolated(self) -> None:
         block = self.block()
-        self.assertIn("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || "
-                      "(github.event_name == 'push' && github.ref) || github.sha }}", block)
-        self.assertEqual(block.count("github.ref"), 1)
+        self.assertIn(
+            "group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || "
+            "(github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.sha }}",
+            block,
+        )
+        self.assertIn("github.event.pull_request.number ||", block)
+        self.assertIn("(github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main')", block)
+        self.assertIn("|| github.sha", block)
         self.assertNotIn("queue:", block)
 
     def test_a_release_candidate_commit_can_still_be_validated_by_hand(self) -> None:

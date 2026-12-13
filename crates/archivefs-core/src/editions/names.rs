@@ -61,7 +61,7 @@ fn is_one_of(platform: &str, names: &[&str]) -> bool {
 }
 
 /// `Name (copy 1)`: a file manager's word for another copy of `Name`.
-pub(super) fn without_copy_number(stem: &str) -> &str {
+pub(crate) fn without_copy_number(stem: &str) -> &str {
     let Some((name, rest)) = stem.rsplit_once(" (copy ") else {
         return stem;
     };
@@ -71,17 +71,17 @@ pub(super) fn without_copy_number(stem: &str) -> &str {
     }
 }
 
-struct WhdLoad<'a> {
-    title: &'a str,
+pub(crate) struct WhdLoad<'a> {
+    pub title: &'a str,
     /// `v1.2`
-    version: String,
+    pub version: String,
     /// Words that are not known to be only a variant of the same game.
-    rest: String,
+    pub rest: String,
 }
 
 /// `Title_v1.2_AGA_0146`: the WHDLoad archive convention. Known words for the
 /// machine, memory, language and install number do not make another game.
-fn whdload(stem: &str) -> Option<WhdLoad<'_>> {
+pub(crate) fn whdload(stem: &str) -> Option<WhdLoad<'_>> {
     const VARIANTS: &[&str] = &[
         "AGA", "ECS", "OCS", "CD32", "CDTV", "NTSC", "PAL", "Fast", "Chip", "LowMem", "Files",
         "Image", "NoIntro", "NoMusic", "NoVoice", "En", "De", "Fr", "It", "Es", "Pl", "Dk", "Nl",

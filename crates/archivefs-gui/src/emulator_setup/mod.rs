@@ -37,6 +37,7 @@ pub(crate) mod hatari_dat;
 pub(crate) mod media_checks;
 pub(crate) mod mesen;
 pub(crate) mod native_program;
+pub(crate) mod pocket;
 pub(crate) mod prepared_media;
 pub(crate) mod profile_resolution;
 pub(crate) mod readiness_input;
@@ -47,6 +48,7 @@ mod state;
 pub(crate) mod stella_zip;
 pub(crate) mod unverified_media;
 pub(crate) mod vita3k_library;
+pub(crate) mod xemu_drive;
 pub(crate) mod xroar_cassette;
 pub(crate) mod zx_snapshot;
 

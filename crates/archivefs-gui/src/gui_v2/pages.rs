@@ -1330,7 +1330,7 @@ impl App {
         {
             return;
         }
-        // Save Centre and Rename Games paint their own header (page kit), so
+        // Save Centre, Rename Games and the Museum paint their own header, so
         // the generic title and tip would only repeat it.
         if self.simple.simple_navigation()
             && matches!(
@@ -1339,6 +1339,7 @@ impl App {
                     | Route::Tool(super::routes::ToolPage::MemoryCards)
                     | Route::Tool(super::routes::ToolPage::SaveEditor)
                     | Route::RenameGames
+                    | Route::Tool(super::routes::ToolPage::RosettaMuseum)
             )
         {
             return;
@@ -1501,6 +1502,8 @@ impl App {
         // First, so its status and next step are visible without scrolling.
         self.doctor_launch_check(ui);
         self.folder_check_cards(ui);
+        self.doctor_storage_card(ui);
+        self.doctor_links_card(ui);
         // A summary that arrived since the last frame goes to the clipboard once.
         if let Some(summary) = self.setup_actions.summary.take() {
             ui.ctx().copy_text(summary);
@@ -2412,7 +2415,7 @@ impl App {
                     ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(58.0, 58.0)));
                 }
                 ui.heading("Nothing has been compared yet");
-                ui.label("Mr Wiz compares verified file evidence, not filenames alone.");
+                ui.label("Mr Wizzy compares verified file evidence, not filenames alone.");
                 ui.label("Finding duplicates never deletes anything; review comes first.");
                 clicked = primary(ui, "Find duplicates");
             });
@@ -4585,6 +4588,7 @@ impl App {
             &mut |ui| {
                 self.amiga_hdf_storage.render(ui);
                 super::kept_copies::settings(self, ui);
+                super::disc_play_settings::show(ui, &mut self.disc_play);
             },
         );
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {

@@ -37,6 +37,7 @@ pub use inventory::{
     DEFAULT_MAX_ENTRIES, Entry, EntryKind, Inventory, InventoryError, InventoryRequest,
     take_inventory,
 };
+pub(crate) use links::audit_broken_links;
 pub use links::audit_links;
 pub use model::*;
 pub use reconcile::{

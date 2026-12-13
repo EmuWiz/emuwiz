@@ -693,8 +693,7 @@ pub(crate) fn detect_collisions(master_root: &Path, entries: &mut [OrganisationP
 /// the call that builds it.
 #[derive(Default)]
 pub(crate) struct FolderNames {
-    folders:
-        std::collections::HashMap<PathBuf, Option<std::collections::HashMap<String, Vec<String>>>>,
+    folders: std::collections::HashMap<PathBuf, super::run_cache::FolderListing>,
 }
 
 /// Plans every candidate on its own, exactly as a one-candidate
@@ -849,20 +848,9 @@ fn detect_collisions_with(
         let names = folders
             .folders
             .entry(parent.to_path_buf())
-            .or_insert_with(|| {
-                std::fs::read_dir(parent).ok().map(|dir_entries| {
-                    let mut names: std::collections::HashMap<String, Vec<String>> =
-                        std::collections::HashMap::new();
-                    for dir_entry in dir_entries.flatten() {
-                        let name = dir_entry.file_name().to_string_lossy().into_owned();
-                        names
-                            .entry(name.to_ascii_lowercase())
-                            .or_default()
-                            .push(name);
-                    }
-                    names
-                })
-            });
+            // Planning one game at a time (a preview) shares the scope's
+            // listing instead of reading the folder once per game.
+            .or_insert_with(|| super::run_cache::folder_names(parent));
         if let Some(names) = names {
             let own = own_name_in(&entries[index], parent);
             let collision = names

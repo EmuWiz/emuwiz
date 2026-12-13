@@ -473,7 +473,8 @@ fn one_of_the_players_own_game_folders_is_never_listed_as_an_installation() {
 /// not be able to plan a change to an installed game.
 const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // Test-only helpers that list a scratch library's scanned games to build rule games.
-    ("dat/rom_organisation/name_sources.rs", 2),
+    // (3 with the ignored scale benchmark, which reads a scratch library.)
+    ("dat/rom_organisation/name_sources.rs", 3),
     // 39th: the MAME ZIP set audit lookup; read-only and `archive_kind = 'zip'`.
     ("database.rs", 39),
     ("database/amiga_adf_identity.rs", 1),
@@ -494,6 +495,8 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/preservation_fingerprint.rs", 4),
     ("database/reconciliation.rs", 1),
     ("database/restore.rs", 2),
+    // Counts games that vanished at once to hold back removals; installed games excluded.
+    ("database/storage_away.rs", 1),
     ("database/tosec_disk_identity.rs", 1),
     ("lib.rs", 1),
 ];
@@ -620,7 +623,10 @@ fn the_migration_adds_both_tables_and_an_older_build_refuses_the_database() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("library.sqlite3");
     let database = open(&path);
-    assert_eq!(database.schema_version().unwrap(), 31);
+    assert_eq!(
+        database.schema_version().unwrap(),
+        crate::latest_schema_version()
+    );
     let tables: i64 = database
         .connection
         .query_row(
@@ -686,7 +692,7 @@ fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_ca
         .unwrap()
         .execute_batch(
             "DROP TABLE installed_games; DROP TABLE installed_game_hidden; \
-             DELETE FROM schema_migrations WHERE version=31; PRAGMA user_version=30;",
+             DELETE FROM schema_migrations WHERE version=32; DROP INDEX archives_absolute_path; DELETE FROM schema_migrations WHERE version=31; PRAGMA user_version=30;",
         )
         .unwrap();
     let before = {
@@ -702,14 +708,14 @@ fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_ca
     assert!(Database::open_or_create(&path).is_err());
 
     let report = super::super::upgrade_library_database(&path).unwrap();
-    assert_eq!((report.from_version, report.to_version), (30, 31));
-    assert_eq!(report.applied_versions, vec![31]);
+    assert_eq!((report.from_version, report.to_version), (30, 32));
+    assert_eq!(report.applied_versions, vec![31, 32]);
     // Where the backup is and what it is called: beside the library, named
     // after it, with its ownership receipt next to it.
     assert_eq!(
         report.backup_path,
         dir.path()
-            .join("library.sqlite3.schema-30-before-31.backup")
+            .join("library.sqlite3.schema-30-before-32.backup")
     );
     assert!(super::super::backup_ownership::receipt_path_for(&report.backup_path).is_file());
     // The backup was made and verified before the migration ran.
@@ -717,7 +723,7 @@ fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_ca
         super::super::inspect_upgrade_backups(&path).unwrap()[0].state,
         crate::UpgradeBackupState::Verified {
             from_version: 30,
-            to_version: 31,
+            to_version: 32,
             ..
         }
     ));
@@ -778,5 +784,70 @@ fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_ca
     );
     drop(upgraded);
     // And this build opens the upgraded library as usual.
-    assert_eq!(open(&path).schema_version().unwrap(), 31);
+    assert_eq!(
+        open(&path).schema_version().unwrap(),
+        crate::latest_schema_version()
+    );
+}
+
+#[test]
+fn the_path_index_is_added_and_the_build_before_it_can_still_read_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    let database = open(&path);
+    let indexed: i64 = database
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_index_list('archives') WHERE name = 'archives_absolute_path'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, 1);
+    // A path lookup uses it instead of reading the table.
+    let plan: String = database
+        .connection
+        .prepare("EXPLAIN QUERY PLAN SELECT id FROM archives WHERE absolute_path_cached = x'2f61'")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join(" ");
+    assert!(plan.contains("archives_absolute_path"), "{plan}");
+    // The build installed before this one knows migrations up to 31 and may
+    // still read (never write) a schema-32 library.
+    let older: Vec<Migration> = MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= 31)
+        .map(|migration| Migration {
+            version: migration.version,
+            description: migration.description,
+            sql: migration.sql,
+        })
+        .collect();
+    super::super::newer_schema::check_readable(&database.connection, 32, &older).unwrap();
+    let write = super::super::newer_schema::write_refusal(&database.connection, 32, &older);
+    assert!(write.contains("can show it"), "{write}");
+}
+
+/// Upgrades a COPY of a library an older EmuWiz really made (not a fixture
+/// taken backwards), and says what happened. `EMUWIZ_UPGRADE_COPY` names a
+/// scratch directory holding `library.sqlite3`; it is never run by default.
+#[test]
+#[ignore = "needs EMUWIZ_UPGRADE_COPY: a scratch dir holding a library made by an older build"]
+fn upgrade_a_library_made_by_an_older_build() {
+    let dir = std::path::PathBuf::from(std::env::var("EMUWIZ_UPGRADE_COPY").unwrap());
+    let path = dir.join("library.sqlite3");
+    let before = std::time::Instant::now();
+    let report = super::super::upgrade_library_database(&path).unwrap();
+    eprintln!(
+        "UPGRADE {} -> {} applied {:?} in {:?}; backup {}",
+        report.from_version,
+        report.to_version,
+        report.applied_versions,
+        before.elapsed(),
+        report.backup_path.display()
+    );
+    assert_eq!(report.to_version, crate::latest_schema_version());
 }

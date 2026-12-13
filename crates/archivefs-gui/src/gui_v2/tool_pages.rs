@@ -21,6 +21,7 @@ pub(super) struct ToolPagesState {
     pub optical_compare: super::optical_compare::State,
     pub source_impact: super::source_impact::State,
     pub needs_attention: super::needs_attention_page::NeedsAttentionState,
+    pub broken_links: super::doctor_links::State,
     pub mounts: super::mounts_page::MountsState,
     pub media_sets: super::media_sets_tool::MediaSetsToolState,
     pub library_views: super::library_views_page::State,
@@ -52,6 +53,7 @@ impl ToolPagesState {
     pub(super) fn live() -> Self {
         Self {
             needs_attention: super::needs_attention_page::NeedsAttentionState::live(),
+            broken_links: super::doctor_links::State::live(),
             mounts: super::mounts_page::MountsState::live(),
             media_sets: Default::default(),
             library_views: Default::default(),
@@ -173,6 +175,14 @@ impl App {
             }
             ToolPage::LibraryViews => self.library_views_page(ui),
             ToolPage::ArcadeShelf => self.arcade_shelf_page(ui),
+            ToolPage::ArcadeGames => {
+                let library = &self.library;
+                super::mame_collection_health::show_playable(
+                    ui,
+                    &mut self.organisation.mame_health,
+                    || super::one_per_game::arcade_folders(library),
+                );
+            }
             ToolPage::Vita3kTitles => self.vita3k_titles_page(ui),
             ToolPage::Rpcs3Installed => self.rpcs3_installed_page(ui),
             ToolPage::FolderCheck => self.folder_check_page(ui),

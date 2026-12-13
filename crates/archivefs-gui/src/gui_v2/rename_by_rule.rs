@@ -1533,6 +1533,26 @@ mod tests {
         assert!(text_rect(&output, "Ready to rename: 1").is_some());
     }
 
+    /// The box beside the headings ticks only the page on show, and the page
+    /// says that the one Rename button covers every page.
+    #[test]
+    fn the_heading_checkbox_selects_one_page_and_rename_covers_all() {
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes"), ("", "c_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.start_preview(games);
+        wait(&mut state);
+        state.page_size = 2;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "every ticked game on all 2 pages").is_some());
+        click_named(&ctx, &mut state, "Select all on this page");
+        assert_eq!(state.excluded.len(), 2, "only the two rows on the page");
+        assert_eq!(state.ready_count(), 1);
+    }
+
     /// A name the rule leaves alone is not something to review.
     #[test]
     fn an_unchanged_name_needs_no_review() {

@@ -611,6 +611,8 @@ fn owner_of(disk: &Path) -> Option<&'static str> {
         Some("fs-uae")
     } else if COMMODORE.contains(&extension.as_str()) {
         Some("VICE")
+    } else if ["ssd", "dsd"].contains(&extension.as_str()) {
+        Some("beebjit")
     } else {
         None
     }

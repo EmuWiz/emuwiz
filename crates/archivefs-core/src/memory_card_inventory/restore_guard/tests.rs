@@ -1173,6 +1173,7 @@ fn the_computer_emulators_are_recognised_by_their_measured_names_and_by_nothing_
             "/home/p/Atari800-7.2.1-x86_64.AppImage",
         ),
         ("Caprice32", "cap32", "/usr/bin/cap32 disk.dsk"),
+        ("beebjit", "beebjit", "/usr/local/bin/beebjit -0 disk.ssd"),
         ("DOSBox", "dosbox", "/usr/bin/dosbox -conf dosbox.conf"),
     ] {
         let running = fake_proc(&[("300", comm, cmdline, None)]);
@@ -1181,7 +1182,7 @@ fn the_computer_emulators_are_recognised_by_their_measured_names_and_by_nothing_
             EmulatorQuiescence::Running,
             "{label} as {comm}"
         );
-        for other in ["Amiberry", "Atari800", "Caprice32", "DOSBox"] {
+        for other in ["Amiberry", "Atari800", "Caprice32", "DOSBox", "beebjit"] {
             if other != label {
                 assert_eq!(
                     ask(running.path(), other),

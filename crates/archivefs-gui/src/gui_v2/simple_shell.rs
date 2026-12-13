@@ -428,7 +428,7 @@ pub(super) fn capability_map() -> Vec<PlannedControl> {
         ),
         control(
             Home,
-            "Mr Wiz tip",
+            "Mr Wizzy tip",
             Existing,
             Some(Route::Home),
             "Deterministic guidance already renders on Home.",

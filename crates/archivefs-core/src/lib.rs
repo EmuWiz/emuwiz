@@ -89,6 +89,8 @@ pub mod emulator_inventory;
 pub mod emulator_lifecycle;
 pub mod emulator_profile_resolver;
 pub mod emulator_update;
+/// Emulator-neutral list of the enhancements one game can have.
+pub mod enhancements;
 /// Deterministic, read-only reconciliation of existing identity, topology and
 /// readiness evidence. This derived layer never mutates the catalogue.
 pub mod evidence_resolution;
@@ -115,6 +117,7 @@ pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
 pub mod research_launch;
+pub mod research_launch_mame;
 pub use http_agent::log_record_may_quote_addresses;
 pub mod identity_attention;
 pub mod job_progress;
@@ -281,6 +284,7 @@ pub mod archive_mount_stage;
 /// Header-only choice of how a game inside an archive is played, and the
 /// readers that fetch each source byte at most once.
 pub mod archive_play_route;
+pub mod disc_keep;
 pub mod disc_zip_stage;
 /// Floppy sets of home-computer games inside archives.
 pub mod floppy_set_stage;
@@ -759,6 +763,10 @@ pub mod repair;
 pub mod safe_read;
 
 pub mod media_registry;
+/// Java mobile phone games (J2ME), recognised by the JAR manifest.
+pub mod midlet;
+/// Palm OS programs and data files, recognised by their database header.
+pub mod palm_database;
 pub mod platform;
 
 /// Explicit, offline management of user-owned platform artwork overrides.
@@ -4249,6 +4257,9 @@ pub struct ScanControl<'a> {
     /// Set when the scan stopped early: where [`resume_scan_controlled`]
     /// carries on from. Nothing is held open while it waits.
     pub stopped_at: Option<ScanStoppedAt>,
+    /// The broken links met in each source scanned completely, for
+    /// [`repair::link_check`] once the scan is saved.
+    pub(crate) broken_links: Vec<(PathBuf, Vec<scan_links::LinkDiagnostic>)>,
 }
 
 /// Where a stopped scan can carry on from.
@@ -4296,6 +4307,7 @@ impl<'a> ScanControl<'a> {
             cancel,
             progress,
             stopped_at: None,
+            broken_links: Vec::new(),
         }
     }
 
@@ -5296,6 +5308,14 @@ impl Archive {
                         Err(problem) => identity.inspection_problems.push(problem.to_string()),
                     }
                 }
+                // The same inspectors accepted these in `archive_kind_in_root`.
+                if let Some((platform, name)) = pocket_program(path) {
+                    identity.platform = Some(platform.into());
+                    identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+                    identity.normalized_name =
+                        safe_mount_name(name.replace('/', " ")).to_lowercase();
+                    identity.display_name = name;
+                }
                 if path
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("rpx"))
@@ -5358,6 +5378,36 @@ pub fn archive_kind(path: impl AsRef<Path>) -> Option<ArchiveKind> {
     media_registry::kind_for_extension(extension)
 }
 
+/// The system and the title inside a phone game's JAR or a Palm OS program.
+fn pocket_program(path: &Path) -> Option<(&'static str, String)> {
+    if midlet::is_jar_name(path) {
+        let info = midlet::inspect_jar(path).ok()?;
+        return Some((midlet::PLATFORM_ID, info.name));
+    }
+    if palm_database::is_palm_name(path) {
+        let database = palm_database::inspect(path).ok()?;
+        return database
+            .is_program()
+            .then_some((palm_database::PLATFORM_ID, database.name));
+    }
+    None
+}
+
+/// Why a `.jar`, `.prc` or `.pdb` was not checked: its storage did not answer.
+/// That is never a verdict about the file.
+fn pocket_program_unavailable(path: &Path) -> Option<String> {
+    if midlet::is_jar_name(path) {
+        if let Err(midlet::JarProblem::Unavailable(why)) = midlet::inspect_jar(path) {
+            return Some(why);
+        }
+    } else if palm_database::is_palm_name(path)
+        && let Err(palm_database::PalmProblem::Unavailable(why)) = palm_database::inspect(path)
+    {
+        return Some(why);
+    }
+    None
+}
+
 pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<ArchiveKind> {
     let extension = path
         .extension()
@@ -5384,6 +5434,12 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
                 .is_some_and(|platform| {
                     ingestion::disc_sheet::inspect_disc_sheet(path, platform).is_ok()
                 })
+                .then_some(ArchiveKind::DirectGameImage),
+            "jar" => midlet::inspect_jar(path)
+                .is_ok()
+                .then_some(ArchiveKind::DirectGameImage),
+            "prc" | "pdb" => palm_database::inspect(path)
+                .is_ok_and(|database| database.is_program())
                 .then_some(ArchiveKind::DirectGameImage),
             _ => ingestion::discovery::inspect_spectrum_media(path, source_root).and_then(|item| {
                 let kind = if item.content == Some(ingestion::ContentKind::GameplayRecording) {
@@ -6891,6 +6947,26 @@ pub struct SkippedFile {
     pub reason: SkipReason,
 }
 
+impl SkippedFile {
+    /// A Palm OS data file: the one `.pdb`/`.prc` the scan skips as a variant.
+    pub fn is_palm_data(&self) -> bool {
+        self.reason == SkipReason::UnsupportedVariant && palm_database::is_palm_name(&self.path)
+    }
+
+    /// The reason in words for this file, more exact than its category where
+    /// the scan knows more.
+    pub fn label(&self) -> &'static str {
+        if self.is_palm_data() {
+            palm_database::DATA_FILE_TEXT
+        } else if self.reason == SkipReason::UnsupportedExtension && midlet::is_jar_name(&self.path)
+        {
+            "Java file, not a mobile phone game"
+        } else {
+            self.reason.label()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveScanDiscovery {
     pub archives: Vec<Archive>,
@@ -7740,7 +7816,13 @@ impl<'a> ArchiveScanner<'a> {
                                 .and_then(|item| item.skip_reason)
                         })
                         .flatten();
-                    let reason = if matches!(
+                    let reason = if palm_database::is_palm_name(&path)
+                        && palm_database::inspect(&path).is_ok()
+                    {
+                        // A real Palm file, but data for a program.
+                        discovery.skipped_unsupported_extension += 1;
+                        SkipReason::UnsupportedVariant
+                    } else if matches!(
                         spectrum_refusal,
                         Some(ingestion::SkipReason::AmbiguousPlatform)
                     ) {
@@ -8290,6 +8372,11 @@ impl<'a> ArchiveScanner<'a> {
                 "Amiga image inspection unavailable for {}: {error}",
                 path.display()
             ));
+        }
+        if archive.is_none()
+            && let Some(error) = pocket_program_unavailable(path)
+        {
+            *metadata_error = Some(format!("{} could not be checked: {error}", path.display()));
         }
         timings.classification_ns += classification_started.elapsed().as_nanos();
         archive
@@ -16082,6 +16169,13 @@ mod tests {
             source.join(".emuwiz-undone-801-2b"),
         )
         .unwrap();
+        // Links a repair keeps for Undo, named by this and earlier versions.
+        for kept in [
+            ".emuwiz-held-link.1f.Game.zip.emuwiz-kept",
+            ".emuwiz-held-link.1f.Game.zip",
+        ] {
+            symlink(originals.join("Game.zip"), source.join(kept)).unwrap();
+        }
 
         let archives = ArchiveScanner::new(&scanner_config(&source))
             .scan_archives()

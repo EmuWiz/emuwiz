@@ -61,7 +61,7 @@ impl App {
             );
             ui.label(
                 egui::RichText::new(
-                    "Styles are chosen per game, in the game's details under \"Picture, performance and audio\". Nothing changes until you press Apply.",
+                    "Styles are chosen per game: in Browse & Play, pick a game and scroll down the right-hand panel to \"Picture, performance and audio\". PlayStation 2 widescreen and frame-rate patches are just above it, under \"Enhancements\". Nothing changes until you press Apply.",
                 )
                 .size(page_kit::BODY),
             );
@@ -70,7 +70,7 @@ impl App {
                 if page_kit::primary_button(ui, "Choose a game").clicked() {
                     go = Some(Route::BrowsePlay);
                 }
-                if page_kit::secondary_button(ui, "Widescreen and patches").clicked() {
+                if page_kit::secondary_button(ui, "Mods and patches").clicked() {
                     go = Some(Route::Section(Section::Mods));
                 }
             });
