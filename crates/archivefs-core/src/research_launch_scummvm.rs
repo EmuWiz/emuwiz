@@ -10,9 +10,9 @@
 //! A recipe names `scummvm` as its core and gives, as options, the `engine`
 //! and `game` ScummVM must recognise and the `identity-file` whose complete
 //! SHA-1 is `rom_sha1`. `start-number` is the number the game's own makers
-//! used to start at a chosen place, where a game has them. `core_version` is the oldest ScummVM that can open
-//! the starting point: newer versions read older saves, so the exact build is
-//! not required.
+//! used to start at a chosen place, where a game has them. `core_version` is
+//! the oldest ScummVM that can open the starting point: newer versions read
+//! older saves, so the exact build is not required.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -351,7 +351,7 @@ mod tests {
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\ncase \"$*\" in\n*--version*) echo 'ScummVM {version} (Jan 1 2024)';;\n\
+                "#!/bin/sh\ncase \"$*\" in\n*--version*) echo 'Creating configuration file: /tmp/new.ini'; echo 'ScummVM {version} (Jan 1 2024)';;\n\
                  *--detect*) echo 'Game: {id} \"Freddi Fish 4\"';;\nesac\n"
             ),
         )

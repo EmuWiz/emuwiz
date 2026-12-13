@@ -838,6 +838,8 @@ fn row(
             ui.label(
                 egui::RichText::new(if entry.recipe_verified_in_retroarch() {
                     "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
+                } else if entry.launch.as_ref().is_some_and(|l| l.core == "scummvm") {
+                    "Recipe checked in ScummVM itself."
                 } else {
                     "Recipe checked in the test host only. Not yet shown working through EmuWiz."
                 })
