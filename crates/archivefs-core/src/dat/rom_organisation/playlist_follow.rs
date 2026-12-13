@@ -828,7 +828,9 @@ pub fn follow_in_home(
         .and_then(|home| follow_home_lists(home, journal_dir, history_ids, kind, moves))
         .into_iter()
         .chain(follow_folder_and_record(
-            crate::es_de_gamelist_relink::es_de_may_be_running(),
+            // Without a home folder (tests) no ES-DE of the person's is in
+            // play, so whatever else runs on this computer is not looked at.
+            home.is_some() && crate::es_de_gamelist_relink::es_de_may_be_running(),
             journal_dir,
             history_ids,
             kind,

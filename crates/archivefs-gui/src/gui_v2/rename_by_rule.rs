@@ -229,6 +229,8 @@ pub(super) struct RuleState {
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
     /// The page of the preview on show (rows are drawn a page at a time).
     pub page: usize,
+    /// The "Rename N files?" question is open.
+    pub confirming: bool,
     /// Rows on a page; 0 means [`PAGE_ROWS`].
     pub page_size: usize,
     /// The one row whose naming choices are open.
@@ -335,6 +337,7 @@ impl RuleState {
         self.control = Some(control.clone());
         self.total = games.len();
         self.page = 0;
+        self.confirming = false;
         let (sender, receiver) = std::sync::mpsc::channel();
         self.last_games = games.clone();
         self.platforms = games
@@ -891,6 +894,18 @@ impl App {
             .collect()
     }
 
+    /// Whether the scope holds a game, without copying the list: this is
+    /// asked every frame.
+    fn has_rule_games(&self) -> bool {
+        match self.canonical_organisation.scope() {
+            Some(OrganisationScope::Games { games, .. })
+            | Some(OrganisationScope::Platforms { games, .. }) => games
+                .iter()
+                .any(|game| self.library.game(game.archive_id).is_some()),
+            _ => false,
+        }
+    }
+
     fn rule_game_ids(&self) -> std::collections::HashMap<std::path::PathBuf, i64> {
         let ids: Vec<i64> = match self.canonical_organisation.scope() {
             Some(OrganisationScope::Games { games, .. })
@@ -972,7 +987,7 @@ impl App {
     }
 
     pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
-        let games = self.rule_games();
+        let has_games = self.has_rule_games();
         let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
         if !self.rename_rule.rows.is_empty() {
             self.ensure_artwork_index();
@@ -985,7 +1000,7 @@ impl App {
         let actions = show_rule_card(
             ui,
             &mut self.rename_rule,
-            !games.is_empty(),
+            has_games,
             busy,
             &mut |ui, path, title, platform| {
                 let id = ids.get(path).copied();
@@ -997,6 +1012,7 @@ impl App {
         self.rename_rule.art_ids = ids;
         if actions.preview || actions.rechoose {
             self.rename_rule.art_ids = self.rule_game_ids();
+            let games = self.rule_games();
             self.rename_rule.start_preview(games);
         }
         if actions.apply {
@@ -1059,6 +1075,8 @@ fn draw_cover(
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CardActions {
     pub preview: bool,
+    /// The Rename button was pressed: ask first.
+    pub confirm: bool,
     pub apply: bool,
     pub undo: bool,
     pub rechoose: bool,
@@ -1512,7 +1530,12 @@ mod tests {
         assert!(text_rect(&output, "beta.nes").is_some());
         assert!(text_rect(&output, "Ready to rename: 2").is_some());
         let asked = click(&ctx, &mut state, "Rename 2 files");
-        assert!(asked.apply, "one Apply button");
+        assert!(!asked.apply && state.confirming, "it asks first");
+        click(&ctx, &mut state, "Cancel");
+        assert!(!state.confirming && f.root.join("nes").join("beta_X.nes").exists());
+        click(&ctx, &mut state, "Rename 2 files");
+        let asked = click(&ctx, &mut state, "Yes, rename 2 files");
+        assert!(asked.apply, "one Apply button, then the answer");
         state.start_apply();
         wait(&mut state);
         assert!(f.root.join("nes").join("Alpha The Verified.nes").exists());
@@ -1659,7 +1682,7 @@ mod tests {
     /// The box beside the headings ticks only the page on show, and the page
     /// says that the one Rename button covers every page.
     #[test]
-    fn the_heading_checkbox_selects_one_page_and_rename_covers_all() {
+    fn the_heading_checkbox_selects_every_listed_game() {
         let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes"), ("", "c_X.nes")]);
         let mut state = state_for(&f);
         state.kind = RuleKind::FindReplace;
@@ -1671,9 +1694,9 @@ mod tests {
         ctx.enable_accesskit();
         let (output, _) = card_frame(&ctx, &mut state, Vec::new());
         assert!(text_rect(&output, "every ticked game on all 2 pages").is_some());
-        click_named(&ctx, &mut state, "Select all on this page");
-        assert_eq!(state.excluded.len(), 2, "only the two rows on the page");
-        assert_eq!(state.ready_count(), 1);
+        click_named(&ctx, &mut state, "Select all listed games");
+        assert_eq!(state.excluded.len(), 3, "every listed row, on every page");
+        assert_eq!(state.ready_count(), 0);
     }
 
     /// A name the rule leaves alone is not something to review.
