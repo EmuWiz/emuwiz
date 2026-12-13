@@ -77,6 +77,9 @@ mod imagery;
 mod installed_look;
 mod job_card;
 mod known_discoveries_view;
+// Placed on the cheats card by that page's own change (agreed with WIZZY).
+#[allow(dead_code)]
+pub(crate) mod live_cheats;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;

@@ -3525,6 +3525,7 @@ impl RetroArchLaunchState {
     /// The cheats that can be switched in this game while it runs, for the
     /// shared switches (`live_cheats`). `None` when it is not running with
     /// cheats, or they cannot be switched.
+    #[allow(dead_code)] // called with the shared switches
     pub(crate) fn live_cheats_for(
         &self,
         request: &RetroArchLaunchRequest,
