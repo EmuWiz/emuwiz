@@ -156,6 +156,7 @@ pub(super) fn launch(
             &on,
             &retroarch,
             &command.selection.core_library,
+            request.expected_configuration_file.as_deref(),
             &VerifiedBuilds::at(&root),
         );
     }

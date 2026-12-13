@@ -138,7 +138,7 @@ pub enum ContentRule {
 /// The RetroArch (1.21.0) the measured cores below ran on. Any other version
 /// is held to the same live proof of the memory; changing values then needs
 /// the automatic check ([`super::retroarch_stdin::build_check`]).
-const EXE: &str = "07ecc7728586b3297c7b9101738a03d6f40fd6b6d87911ba051318eb7fdbd4e8";
+pub(super) const EXE: &str = "07ecc7728586b3297c7b9101738a03d6f40fd6b6d87911ba051318eb7fdbd4e8";
 const GENESIS_PLUS_GX: &str = "6c2d445e98cbc35456980eb20f8051ee7bd904ae5f9bb986b4f620802afa169a";
 const PICODRIVE: &str = "7ae16ad3744f22e81b9bc57cf45e1ec336656aab4897412855ce4a4c93e920ed";
 const SNES9X: &str = "9d3106f176219204e13e354980b6d58913738326827aa0a6f591e0e6abfdd14c";

@@ -9,7 +9,7 @@
 //!
 //! "Off" is said only when RetroArch confirmed it (owner 2026-12-13). When
 //! the switch does not work, or nobody can tell, the way out is a restart
-//! without the cheat, which the person confirms.
+//! without the cheat: by hand for now, see [`RESTART_OFFERED`].
 
 use archivefs_core::launch::cheat_runtime_retroarch::live::{LiveControls, LiveRequest, LiveState};
 use eframe::egui;
@@ -20,6 +20,11 @@ use crate::ui::page_kit::{self, Chip};
 /// Always shown with the switches.
 pub(crate) const NOT_UNDONE: &str =
     "Switching a cheat off stops it. What it already changed in the game stays changed.";
+/// Off until a restart is proved to keep a newer in-game save, the place in
+/// the game and the other cheats (owner 2026-12-13; Gambatte puts an older
+/// battery save back when a state is loaded).
+const RESTART_OFFERED: bool = false;
+const BY_HAND: &str = "To be rid of it, save in the game, close RetroArch as usual and play again without this cheat.";
 const LOST: &str = "EmuWiz lost contact with the game, so it cannot tell whether this is on.";
 const RESTART: &str = "Restart without it";
 const RESTART_WORDS: &str = "The game closes normally and starts again without this cheat. Save in \
@@ -131,7 +136,10 @@ pub(crate) fn show(ui: &mut egui::Ui, states: &[LiveState]) -> Option<Pressed> {
                         }
                     });
                 }
-                if needs_restart(state) && page_kit::secondary_button(ui, RESTART).clicked() {
+                if RESTART_OFFERED
+                    && needs_restart(state)
+                    && page_kit::secondary_button(ui, RESTART).clicked()
+                {
                     ui.data_mut(|d| d.insert_temp(asked, true));
                 }
             });
@@ -146,7 +154,13 @@ pub(crate) fn show(ui: &mut egui::Ui, states: &[LiveState]) -> Option<Pressed> {
             if let Some(note) = note {
                 ui.label(egui::RichText::new(note).size(page_kit::SMALL));
             }
-            if needs_restart(state) && ui.data(|d| d.get_temp(asked)).unwrap_or(false) {
+            if needs_restart(state) && !RESTART_OFFERED {
+                ui.label(egui::RichText::new(BY_HAND).size(page_kit::SMALL));
+            }
+            if RESTART_OFFERED
+                && needs_restart(state)
+                && ui.data(|d| d.get_temp(asked)).unwrap_or(false)
+            {
                 ui.label(egui::RichText::new(RESTART_WORDS).size(page_kit::SMALL));
                 ui.horizontal_wrapped(|ui| {
                     if page_kit::secondary_button(ui, "Close and restart now").clicked() {
@@ -241,7 +255,10 @@ mod tests {
         lost.unknown = true;
         let all = words(&[lost.clone()]);
         assert!(all.iter().any(|w| w == "Not known"), "{all:?}");
-        assert!(all.iter().any(|w| w == RESTART));
+        assert!(
+            all.iter()
+                .any(|w| w == if RESTART_OFFERED { RESTART } else { BY_HAND })
+        );
         for never in ["On", "Off", "Switch on", "Switch off"] {
             assert!(!all.iter().any(|w| w == never), "{never}: {all:?}");
         }

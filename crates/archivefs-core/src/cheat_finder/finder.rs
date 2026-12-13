@@ -1476,7 +1476,7 @@ pub fn started_from_line(from: &[super::retroarch_stdin::session::SeededFile]) -
 /// The machine's system files from the player's own RetroArch, to be copied
 /// into the session (they are only read), without those already `given`. An
 /// error when the machine cannot start without any and none is there.
-fn own_system_files(
+pub(super) fn own_system_files(
     profile: &Profile,
     config: Option<&Path>,
     home: Option<&Path>,
@@ -1564,6 +1564,7 @@ impl FinderRun {
                 args.profile,
                 &args.retroarch,
                 &core,
+                &firmware,
                 &args.scratch_parent,
                 &args.environment,
                 builds,

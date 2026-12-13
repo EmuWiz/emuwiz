@@ -359,6 +359,8 @@ pub enum ParallelN64 {
     GfxAngrylion,
     RspCxd4,
     CpuDynamicRecompiler,
+    /// For EmuWiz's own build check, which has no window.
+    CpuCachedInterpreter,
     Screen320x240,
     AccuracyLow,
     FramerateOriginal,
@@ -368,10 +370,11 @@ pub enum ParallelN64 {
 }
 
 impl ParallelN64 {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::GfxAngrylion,
         Self::RspCxd4,
         Self::CpuDynamicRecompiler,
+        Self::CpuCachedInterpreter,
         Self::Screen320x240,
         Self::AccuracyLow,
         Self::FramerateOriginal,
@@ -384,7 +387,7 @@ impl ParallelN64 {
         match self {
             Self::GfxAngrylion => "parallel-n64-gfxplugin",
             Self::RspCxd4 => "parallel-n64-rspplugin",
-            Self::CpuDynamicRecompiler => "parallel-n64-cpucore",
+            Self::CpuDynamicRecompiler | Self::CpuCachedInterpreter => "parallel-n64-cpucore",
             Self::Screen320x240 => "parallel-n64-screensize",
             Self::AccuracyLow => "parallel-n64-gfxplugin-accuracy",
             Self::FramerateOriginal => "parallel-n64-framerate",
@@ -398,6 +401,7 @@ impl ParallelN64 {
             Self::GfxAngrylion => "angrylion",
             Self::RspCxd4 => "cxd4",
             Self::CpuDynamicRecompiler => "dynamic_recompiler",
+            Self::CpuCachedInterpreter => "cached_interpreter",
             Self::Screen320x240 => "320x240",
             Self::AccuracyLow => "low",
             Self::FramerateOriginal => "original",
@@ -2032,15 +2036,19 @@ impl FinderSession {
     /// The SHA-256 of the running RetroArch and of the core it loaded, as
     /// this bound session recorded them.
     pub(super) fn programs(&self) -> Result<(String, String), String> {
-        let live = self
+        let bound = self
             .write_bound
             .as_ref()
-            .and_then(|b| b.ram.as_ref())
-            .ok_or("the running programs were not recorded")?;
+            .ok_or("this session is not bound to its game")?;
         let core = self.core_identity.as_ref().map_err(String::clone)?;
+        let exe = match &bound.ram {
+            Some(ram) => ram.live.exe_sha256().to_string(),
+            None => LiveProcess::record(self.child.pid(), core.core_dev_ino())?
+                .exe_sha256()
+                .to_string(),
+        };
         let core = core.core_sha256();
-        let hex = core.iter().map(|b| format!("{b:02x}")).collect();
-        Ok((live.live.exe_sha256().to_string(), hex))
+        Ok((exe, core.iter().map(|b| format!("{b:02x}")).collect()))
     }
 
     /// Stage A: binds a CORE_RAM session (read only). The memory was verified
