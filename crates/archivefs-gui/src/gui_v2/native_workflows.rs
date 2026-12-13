@@ -2345,8 +2345,8 @@ impl NativeWorkflows {
             })?;
         // A Flatpak RetroArch gets bezels too: the bezel and the per-game
         // override naming it go into its own data folder, which its sandbox
-        // sees (see `flatpak_overlay_root`). The Cheat Finder, which also
-        // starts from this request, still refuses a Flatpak at its own check.
+        // sees (see `flatpak_overlay_root`). The Cheat Finder starts from
+        // this request as well.
         Ok(request)
     }
 
