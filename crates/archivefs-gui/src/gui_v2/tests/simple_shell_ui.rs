@@ -484,7 +484,7 @@ fn click_at(context: &egui::Context, app: &mut App, size: [f32; 2], point: egui:
 
 #[test]
 fn every_location_highlights_its_approved_row_and_activity_none() {
-    // A selected row is painted as the primary-blue pill over its whole row
+    // A selected row is the blue-to-purple pill over its whole row
     // (the clickable part plus the pin star at its right end).
     let selected_rows = |context: &egui::Context, output: &egui::FullOutput| -> Vec<String> {
         ENTRIES
@@ -492,11 +492,11 @@ fn every_location_highlights_its_approved_row_and_activity_none() {
             .filter(|entry| {
                 let row = row_rect(context, entry);
                 output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Rect(rect)
-                        if rect.fill == palette::PRIMARY_ACTION
-                            && (rect.rect.min - row.min).length() < 1.0
-                            && (rect.rect.max.y - row.max.y).abs() < 1.0
-                            && rect.rect.max.x >= row.max.x - 1.0)
+                    matches!(&shape.shape, egui::Shape::Mesh(pill)
+                        if pill.vertices.iter().any(|v| v.color == palette::PRIMARY_ACTION)
+                            && (pill.calc_bounds().min - row.min).length() < 1.0
+                            && (pill.calc_bounds().max.y - row.max.y).abs() < 1.0
+                            && pill.calc_bounds().max.x >= row.max.x - 1.0)
                 })
             })
             .map(|entry| entry.label().to_owned())

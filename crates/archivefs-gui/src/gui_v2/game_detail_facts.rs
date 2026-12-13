@@ -504,6 +504,12 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
     egui::Grid::new(("v2_detail_facts", game.archive.id))
         .num_columns(2)
         .spacing(egui::vec2(16.0, 8.0))
+        // A row is as tall as its words in Blue, not as tall as a button.
+        .min_row_height(if theme::blue_profile(ui) {
+            0.0
+        } else {
+            ui.spacing().interact_size.y
+        })
         .min_col_width(88.0)
         .max_col_width((width - 104.0).max(88.0))
         .show(ui, |ui| {

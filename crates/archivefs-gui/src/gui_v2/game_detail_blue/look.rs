@@ -326,7 +326,7 @@ impl App {
                 .strong(),
             );
             for name in &names {
-                ui.add(egui::Label::new(format!("\u{2022} {name}")).truncate());
+                ui.add(egui::Label::new(format!("\u{2022} {name}")).wrap());
             }
             if count > names.len() {
                 ui.label(
@@ -449,36 +449,36 @@ impl App {
             );
             self.screenshot_problem(ui, game.archive.id, ordinal);
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if count > 1 {
-                    let back = ui
-                        .add_enabled_ui(ordinal > 0, |ui| {
-                            neon::outline_button(ui, None, "Previous screenshot")
+            ui.vertical_centered(|ui| {
+                ui.label(format!("Screenshot {} of {count}", ordinal + 1));
+            });
+            ui.add_space(4.0);
+            // Previous on the left, Next on the right, Close in the middle.
+            ui.columns(3, |sides| {
+                let left = sides[0].input(|input| input.key_pressed(egui::Key::ArrowLeft));
+                let right = sides[0].input(|input| input.key_pressed(egui::Key::ArrowRight));
+                let back = sides[0]
+                    .add_enabled_ui(ordinal > 0, |ui| neon::outline_button(ui, None, "Previous"))
+                    .inner;
+                let close = sides[1]
+                    .vertical_centered(|ui| neon::primary_button(ui, None, "Close"))
+                    .inner;
+                let forward = sides[2]
+                    .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        ui.add_enabled_ui(ordinal + 1 < count, |ui| {
+                            neon::outline_button(ui, None, "Next")
                         })
-                        .inner;
-                    let forward = ui
-                        .add_enabled_ui(ordinal + 1 < count, |ui| {
-                            neon::outline_button(ui, None, "Next screenshot")
-                        })
-                        .inner;
-                    let (left, right) = ui.input(|input| {
-                        (
-                            input.key_pressed(egui::Key::ArrowLeft),
-                            input.key_pressed(egui::Key::ArrowRight),
-                        )
-                    });
-                    if ordinal > 0 && (back.clicked() || left) {
-                        next = Some(ordinal - 1);
-                    } else if ordinal + 1 < count && (forward.clicked() || right) {
-                        next = Some(ordinal + 1);
-                    }
+                        .inner
+                    })
+                    .inner;
+                if ordinal > 0 && (back.clicked() || left) {
+                    next = Some(ordinal - 1);
+                } else if ordinal + 1 < count && (forward.clicked() || right) {
+                    next = Some(ordinal + 1);
                 }
-                if neon::primary_button(ui, None, "Close").clicked() {
+                if close.clicked() {
                     next = None;
                 }
-                // Kept whole: at a large scale it takes the next row.
-                let place = format!("Screenshot {} of {count}", ordinal + 1);
-                ui.add(egui::Label::new(place).extend());
             });
         });
         // Escape closes the picture and nothing more: without the claim it is

@@ -1441,7 +1441,10 @@ pub(crate) fn show(
                 status_tone(summary.status)
             };
             crate::ui::components::status_badge(ui, status_label(summary.status), tone);
-            ui.strong(&summary.headline);
+            // "Ready to play" is said once, by the badge.
+            if !(brief && summary.headline == status_label(summary.status)) {
+                ui.strong(&summary.headline);
+            }
         });
         // The action sits directly under the state so it stays on screen in a
         // short window; the explanation and evidence chips follow it.
@@ -1458,7 +1461,13 @@ pub(crate) fn show(
         // they stack. `add_sized` does not wrap in a wrapping row, so never
         // rely on that: a narrow card used to push Play past its edge.
         let side_by_side = action_count == 2 && available >= 240.0;
-        let slot = if side_by_side {
+        let slot = if brief
+            && action_count == 1
+            && summary.primary_action == Some(ReadinessAction::Play)
+        {
+            // Playing is what the page is for.
+            available
+        } else if side_by_side {
             ((available - gap) / 2.0).min(260.0)
         } else {
             available.min(260.0)
@@ -1516,22 +1525,25 @@ pub(crate) fn show(
             }
         });
         // A finding's own reason replaces the generic sentence, not repeats it.
-        // Blue keeps the reason and what the button does here; how to settle
-        // the system for good waits under Readiness details.
-        let (said, later) = if brief && summary.status == ReadinessPresentationState::NeedsSystem {
-            after_two_sentences(&summary.explanation)
-        } else {
-            (summary.explanation.as_str(), "")
-        };
-        if summary.findings.is_empty() {
-            ui.label(said);
+        // Blue says what to do; the full reasoning is under Readiness details.
+        let short = brief.then(|| short_words(summary)).flatten();
+        // A game that is ready needs no look-up beside Play.
+        let tucked = brief && summary.status == ReadinessPresentationState::Ready;
+        if let Some(words) = short {
+            if !words.is_empty() {
+                ui.label(words);
+            }
+        } else if summary.findings.is_empty() {
+            ui.label(&summary.explanation);
         }
         if let Some(attempt) = &summary.attempt {
             if let Some(fix) = show_attempt(ui, attempt) {
                 action = Some(fix);
             }
         }
-        if let Some(fix) = show_findings(ui, summary, brief) {
+        if short.is_none()
+            && let Some(fix) = show_findings(ui, summary, brief)
+        {
             action = Some(fix);
         }
         if summary.firmware == FirmwareSummary::Missing && summary.findings.is_empty() {
@@ -1541,7 +1553,10 @@ pub(crate) fn show(
             ui.label("The previous result is out of date. Recheck before trying to play; EmuWiz will not reuse an old approval.");
         }
         let explained = brief && !summary.findings.is_empty();
-        if summary.status == ReadinessPresentationState::NeedsEmulator && !explained {
+        if summary.status == ReadinessPresentationState::NeedsEmulator
+            && !explained
+            && short.is_none()
+        {
             ui.label(ALREADY_INSTALLED);
         }
         ui.horizontal_wrapped(|ui| {
@@ -1551,11 +1566,15 @@ pub(crate) fn show(
             {
                 ui.label(format!("Using: {}", emulator.name));
             }
-            ui.label(format!("Identity: {identity}"));
-            if ui
-                .small_button(action_label(ReadinessAction::LookUpOnline))
-                .on_hover_text(super::hasheous_check::SHORTCUT_HINT)
-                .clicked()
+            // Blue says it once, beside "Review identity".
+            if !brief {
+                ui.label(format!("Identity: {identity}"));
+            }
+            if !tucked
+                && ui
+                    .small_button(action_label(ReadinessAction::LookUpOnline))
+                    .on_hover_text(super::hasheous_check::SHORTCUT_HINT)
+                    .clicked()
             {
                 action = Some(ReadinessAction::LookUpOnline);
             }
@@ -1566,7 +1585,9 @@ pub(crate) fn show(
             if summary.firmware != FirmwareSummary::Unknown && !(brief && fine) {
                 ui.label(format!("Firmware: {}", firmware_label(summary.firmware)));
             }
-            if !brief || summary.source != SourceSummary::Available {
+            let source_said = summary.source == SourceSummary::Available
+                || summary.primary_action == Some(ReadinessAction::TryAnyway);
+            if !brief || !source_said {
                 let words = format!("Game file: {}", source_label(summary.source));
                 if brief {
                     // Whole on the next row rather than split beside the button.
@@ -1586,8 +1607,22 @@ pub(crate) fn show(
             action = Some(ReadinessAction::RecheckReadiness);
         }
         ui.collapsing("Readiness details", |ui| {
-            if summary.findings.is_empty() && !later.is_empty() {
-                ui.label(later);
+            if tucked
+                && ui
+                    .small_button(action_label(ReadinessAction::LookUpOnline))
+                    .on_hover_text(super::hasheous_check::SHORTCUT_HINT)
+                    .clicked()
+            {
+                action = Some(ReadinessAction::LookUpOnline);
+            }
+            if short.is_some() {
+                if summary.findings.is_empty() {
+                    ui.label(&summary.explanation);
+                }
+                for finding in &summary.findings {
+                    ui.strong(finding.title);
+                    ui.label(finding.why);
+                }
             }
             if explained {
                 ui.label(NOT_CHANGED);
@@ -1617,11 +1652,30 @@ pub(crate) fn show(
     action
 }
 
-/// The first two sentences of `text`, then the rest (empty when there is none).
-fn after_two_sentences(text: &str) -> (&str, &str) {
-    match text.match_indices(". ").nth(1) {
-        Some((at, _)) => (&text[..=at], text[at + 2..].trim_start()),
-        None => (text, ""),
+/// Blue's plain words for the everyday answers, which the button already
+/// explains. `None`: the summary's own words are needed in full.
+fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
+    // One thing to do only; several findings are listed as they are.
+    if summary.findings.len() > 1 {
+        return None;
+    }
+    match (summary.status, summary.primary_action) {
+        (ReadinessPresentationState::Ready, Some(ReadinessAction::Play)) => Some(""),
+        (ReadinessPresentationState::NeedsSystem, Some(ReadinessAction::TryAnyway)) => {
+            Some("Try anyway starts it once, with a warning. Nothing is saved as your choice.")
+        }
+        (ReadinessPresentationState::NeedsEmulator, Some(ReadinessAction::SetUpEmulator))
+            if summary
+                .findings
+                .iter()
+                .all(|finding| finding.title == diagnosis::NO_EMULATOR) =>
+        {
+            Some("Already have one? Choose it in Emulator Setup.")
+        }
+        (ReadinessPresentationState::NeedsEmulator, Some(ReadinessAction::ChooseEmulator)) => {
+            Some("More than one emulator can run this. Pick the one you like.")
+        }
+        _ => None,
     }
 }
 
@@ -2188,17 +2242,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_folder_guess_keeps_its_reason_and_button_in_view_and_loses_no_words() {
-        let summary = identity_unknown_summary(IdentityUnknownReason::FolderOnly("BBC Micro"));
-        let (said, later) = after_two_sentences(&summary.explanation);
-        assert!(said.contains("Play is not offered on that guess alone."));
-        assert!(
-            said.ends_with("with a warning and saves nothing."),
-            "{said}"
-        );
-        assert!(later.starts_with("To make it lasting"), "{later}");
-        assert_eq!(format!("{said} {later}"), summary.explanation);
-        assert_eq!(after_two_sentences("One. Two."), ("One. Two.", ""));
+    fn everyday_answers_are_short_and_real_problems_keep_their_words() {
+        let mut summary = identity_unknown_summary(IdentityUnknownReason::FolderOnly("BBC Micro"));
+        assert!(short_words(&summary).is_some_and(|words| words.contains("with a warning")));
+        for (status, action) in [
+            (
+                ReadinessPresentationState::ReadyWithWarnings,
+                ReadinessAction::Play,
+            ),
+            (
+                ReadinessPresentationState::NeedsFirmware,
+                ReadinessAction::CheckFirmware,
+            ),
+            (
+                ReadinessPresentationState::Blocked,
+                ReadinessAction::ReviewProblem,
+            ),
+            (
+                ReadinessPresentationState::Stale,
+                ReadinessAction::RecheckReadiness,
+            ),
+        ] {
+            summary.status = status;
+            summary.primary_action = Some(action);
+            assert_eq!(short_words(&summary), None, "{status:?}");
+        }
     }
 
     #[test]

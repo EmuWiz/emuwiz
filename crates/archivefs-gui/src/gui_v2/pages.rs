@@ -613,7 +613,9 @@ impl App {
             // Blue Home shows its tip in the Mr Wiz card instead.
             let blue_home = self.simple.simple_navigation()
                 && matches!(route, Route::Home | Route::Section(Section::Home));
-            let guidance = (!health_page && !blue_home)
+            // Blue Game Details says the same beside Play and under Identity.
+            let blue_game = self.simple.simple_navigation() && matches!(route, Route::Game(_));
+            let guidance = (!health_page && !blue_home && !blue_game)
                 .then(|| self.guidance_context(&route))
                 .flatten();
             // Keep contextual guidance in the bounded upper interaction area.
