@@ -42,6 +42,7 @@ pub enum ScummVmLaunchPreflightErrorKind {
     ContentNotFound,
     ContentIsSymlink,
     ContentNotDirectory,
+    ContentUnreadable,
     IdentityUnresolved,
     IdentityMismatch,
     ScummVmGameIdUnavailable,
@@ -179,10 +180,21 @@ pub fn preflight_scummvm_launch(
         ));
     }
 
+    // A damaged game starts from EmuWiz's repaired copy. Its saves stay where
+    // they always are, under the game ID.
+    let repaired = crate::text_damage::repaired_folder(folder, &binding.executable)
+        .map_err(|detail| error(ScummVmLaunchPreflightErrorKind::ContentUnreadable, detail))?;
+    if repaired.is_some() && request.trainer.is_some() {
+        // A trainer profile names the game's own folder.
+        return Err(error(
+            ScummVmLaunchPreflightErrorKind::ContentUnreadable,
+            "this game starts from a repaired copy, which a trainer profile cannot use; play it without the profile",
+        ));
+    }
     let command_plan = build_scummvm_command_plan_with_trainer(
         &identity,
         Some(verified_id),
-        folder,
+        repaired.as_deref().unwrap_or(folder),
         &Ok(binding),
         request.trainer.as_ref(),
     );

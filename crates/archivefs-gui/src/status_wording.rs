@@ -63,6 +63,13 @@ pub(crate) fn scummvm_scan_lines(report: &ScummVmScanReport) -> Vec<String> {
             folder_names(&report.unknown_variants)
         ));
     }
+    if !report.damaged_games.is_empty() {
+        lines.push(format!(
+            "Damaged by an old copy that treated their files as text (listed; open one to see \
+             whether it can still be played): {}.",
+            folder_names(&report.damaged_games)
+        ));
+    }
     if !report.identical_copies.is_empty() {
         lines.push(format!(
             "Not added as separate games because each is a byte-for-byte copy of another folder \

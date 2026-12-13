@@ -7917,7 +7917,10 @@ fn add_unavailable(report: &mut GameIdentityReport, status: IdentityStatus, diag
 
 fn inspect_scummvm_directory(report: &mut GameIdentityReport) {
     report.format = IdentityImageFormat::ScummVmDirectory;
-    let detection = crate::scummvm_detection::detect_scummvm_directory(&report.archive_path);
+    let detection = match crate::scummvm_detection::resolve_scummvm_executable() {
+        Some(executable) => crate::text_damage::detect_game(&report.archive_path, &executable),
+        None => Err(crate::scummvm_detection::ScummVmDetectionError::DetectorUnavailable),
+    };
     apply_scummvm_detection(report, detection);
 }
 
@@ -7951,7 +7954,7 @@ pub fn inspect_scummvm_directory_with_executable(
     ));
     apply_scummvm_detection(
         &mut report,
-        crate::scummvm_detection::detect_scummvm_directory_with_executable(path, executable),
+        crate::text_damage::detect_game(path, executable),
     );
     report
 }
