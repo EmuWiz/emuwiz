@@ -10,7 +10,8 @@
 //! game is only ever mentioned, never offered.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -488,6 +489,30 @@ pub struct PatchApplyReport {
     pub backup: Option<PathBuf>,
 }
 
+/// Writes a backup under a name no earlier backup has: a second Apply in the
+/// same second must not replace the first one's original.
+fn new_backup(folder: &Path, stem: &str, text: &str) -> Result<PathBuf, String> {
+    for n in 0..1000 {
+        let path = folder.join(format!("{stem}.{n}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| e.to_string())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("no free backup name".into())
+}
+
 /// Switches the named patches on for this game. Backs the file up first,
 /// journals exactly the lines added, writes atomically, and puts the file
 /// back if the journal cannot be saved.
@@ -516,9 +541,11 @@ pub fn apply(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("bad file name")?;
-            let path = stores.backups.join(format!("{name}.patches.{}", now()));
-            write_atomic(&path, text)?;
-            Some(path)
+            Some(new_backup(
+                &stores.backups,
+                &format!("{name}.patches.{}", now()),
+                text,
+            )?)
         }
         None => None,
     };
@@ -624,7 +651,6 @@ pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<PatchUndoRep
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     const WIDE: &str = "gametitle=Test Game (SLUS-12345) AABBCCDD\n\n[Widescreen 16:9]\ngsaspectratio=16:9\nauthor=someone\ndescription=Widens the view.\npatch=1,EE,00100000,word,3c013f11\n\n[60 FPS]\npatch=1,EE,00100004,word,00000000\n";
 
@@ -783,6 +809,17 @@ mod tests {
         assert!(undone.restored_exactly);
         assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
         assert!(!can_undo(&f.stores, &f.ini));
+    }
+
+    #[test]
+    fn two_applies_in_one_second_undo_back_to_the_true_original() {
+        let original = "[EmuCore/GS]\nfxaa = true\n";
+        let f = fixture(Some(original));
+        apply(&f.stores, &f.ini, None, &labels(&["Widescreen 16:9"])).unwrap();
+        apply(&f.stores, &f.ini, None, &labels(&["60 FPS"])).unwrap();
+        undo(&f.stores, &f.ini).unwrap().unwrap();
+        undo(&f.stores, &f.ini).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
     }
 
     #[test]

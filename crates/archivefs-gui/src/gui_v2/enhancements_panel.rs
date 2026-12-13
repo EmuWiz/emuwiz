@@ -80,7 +80,13 @@ fn load(path: &Path, title: &str) -> Result<View, String> {
         &setup.crc,
     );
     let game_text = std::fs::read_to_string(&setup.game_ini).ok();
-    let global_ini = setup.data_dir.join("inis/PCSX2.ini");
+    // Some PCSX2 profiles keep the global file at the root of the folder.
+    let modern = setup.data_dir.join("inis/PCSX2.ini");
+    let global_ini = if modern.is_file() {
+        modern
+    } else {
+        setup.data_dir.join("PCSX2.ini")
+    };
     let global_text = std::fs::read_to_string(&global_ini).ok();
     let list = patches::enhancement_list(&found, game_text.as_deref(), global_text.as_deref())?;
     let stores = stores()?;
