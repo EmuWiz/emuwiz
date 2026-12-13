@@ -54,14 +54,14 @@ PACKAGING_SOURCES=(
 # The code tier needs every path to be a plain .rs file below src/ or tests/ of
 # a crate listed here and none of them a packaging source. Each path is matched
 # whole: dots are allowed only in the extension, so no ".." or hidden file.
-# Documentation that nothing builds, tests or packages: every path is docs/*.md
-# or an agent rule file, and no Rust source includes it (the CodeQL relevance
+# Documentation that nothing builds, tests or packages: every path is a page or
+# picture under docs/ or an agent rule file, and no Rust source includes it (the CodeQL relevance
 # script decides that). README.md and CHANGELOG.md are not here: the version
 # check reads them.
 docs_only() {
   local path
   for path in "$@"; do
-    [[ "$path" =~ ^(docs/[A-Za-z0-9_./-]+\.md|AGENTS\.md|CLAUDE\.md)$ && "$path" != *..* ]] || return 1
+    [[ "$path" =~ ^(docs/[A-Za-z0-9_./-]+\.(md|png|jpg|jpeg)|AGENTS\.md|CLAUDE\.md)$ && "$path" != *..* ]] || return 1
   done
   [[ $(bash "$(dirname "${BASH_SOURCE[0]}")/codeql-rust-relevant.sh" "$@") == false ]]
 }
