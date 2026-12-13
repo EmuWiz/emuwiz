@@ -749,7 +749,14 @@ fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
         bench.path("arcade/cloud").display()
     );
     let local = StorageMap::from_mountinfo(root);
-    assert!(rom_index::refresh_on(&local, &play, &roots, &never));
+    assert!(rom_index::refresh_on(
+        &local,
+        &play,
+        &roots,
+        &never,
+        rom_index::Look::Once,
+        &mut |_, _| ()
+    ));
     assert_eq!(found("old.bin", 4).len(), 1);
     assert!(rom_index::not_searched(&index).is_empty());
 
@@ -764,7 +771,14 @@ fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
     std::os::unix::fs::symlink(bench.path("nothing"), bench.path("arcade/dead")).unwrap();
     rom_index::forget_fresh(&index);
     let mounted = StorageMap::from_mountinfo(&table);
-    assert!(rom_index::refresh_on(&mounted, &play, &roots, &never));
+    assert!(rom_index::refresh_on(
+        &mounted,
+        &play,
+        &roots,
+        &never,
+        rom_index::Look::Once,
+        &mut |_, _| ()
+    ));
     assert_eq!(found("old.bin", 4).len(), 1, "what was known is kept");
     assert!(found("new.bin", 6).is_empty(), "not read");
     assert_eq!(found("second.bin", 10).len(), 1, "neighbours are listed");
@@ -777,7 +791,14 @@ fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
     bench.put("elsewhere/e.bin", b"elsewhere-4444");
     std::os::unix::fs::symlink("../elsewhere", bench.path("arcade/here")).unwrap();
     rom_index::forget_fresh(&index);
-    assert!(rom_index::refresh_on(&mounted, &play, &roots, &never));
+    assert!(rom_index::refresh_on(
+        &mounted,
+        &play,
+        &roots,
+        &never,
+        rom_index::Look::Once,
+        &mut |_, _| ()
+    ));
     assert_eq!(found("e.bin", 14), [bench.path("arcade/here/e.bin")]);
 
     // The whole folder on such storage: noted, and nothing is forgotten.
@@ -787,7 +808,14 @@ fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
     );
     rom_index::forget_fresh(&index);
     let mounted = StorageMap::from_mountinfo(&table);
-    assert!(rom_index::refresh_on(&mounted, &play, &roots, &never));
+    assert!(rom_index::refresh_on(
+        &mounted,
+        &play,
+        &roots,
+        &never,
+        rom_index::Look::Once,
+        &mut |_, _| ()
+    ));
     assert_eq!(rom_index::not_searched(&index), roots);
     assert_eq!(found("second.bin", 10).len(), 1);
 }
@@ -831,4 +859,29 @@ fn a_disk_image_in_an_unrelated_set_is_found_by_its_header_and_never_by_its_name
     assert_eq!(judged.condition, ArcadeSetCondition::Corrected);
     let link = judged.rompaths[0].join("gam/gamdisk.chd");
     assert_eq!(std::fs::read_link(link).unwrap(), right);
+}
+
+#[test]
+fn a_windows_drive_mounted_through_fuse_is_a_local_drive() {
+    use crate::repair::duplicate_storage::StorageMap;
+    let bench = Bench::new("");
+    bench.put("usb/arcade/gam/a.bin", b"aaaa");
+    let table = format!(
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:17 / {} rw - fuseblk /dev/sdb1 rw\n",
+        bench.path("usb").display()
+    );
+    let (play, roots) = (bench.path("play"), [bench.path("usb/arcade")]);
+    let storage = StorageMap::from_mountinfo(&table);
+    let never = AtomicBool::new(false);
+    assert!(rom_index::refresh_on(
+        &storage,
+        &play,
+        &roots,
+        &never,
+        rom_index::Look::Once,
+        &mut |_, _| ()
+    ));
+    let index = rom_index::file(&play);
+    assert!(rom_index::not_searched(&index).is_empty());
+    assert_eq!(rom_index::candidates(&index, "a.bin", 4, None).len(), 1);
 }

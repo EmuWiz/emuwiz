@@ -1,0 +1,212 @@
+//! Blue Settings: how a zipped Xbox or Xbox 360 disc is played, and the
+//! unpacked copies kept for it. Core does the work
+//! ([`archivefs_core::disc_keep`]). The folder may be on a slow or absent
+//! disk, so it is only listed or changed on a thread of its own.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use archivefs_core::disc_keep::{self, DiscPlayMode, DiscPlaySettings, KeptCopy};
+use eframe::egui;
+
+use crate::ui::theme;
+
+#[derive(Default)]
+pub(super) struct State {
+    settings: Option<DiscPlaySettings>,
+    /// `None` until the folder has been read.
+    copies: Option<Vec<KeptCopy>>,
+    pending: Option<Receiver<(Vec<KeptCopy>, Option<String>)>>,
+    /// The copy the person is being asked about.
+    removing: Option<PathBuf>,
+    message: Option<String>,
+    /// The egui pass this section was last drawn in: a gap means it was left
+    /// and opened again, and the list is read afresh.
+    last_pass: Option<u64>,
+}
+
+impl State {
+    fn read(&mut self, context: &egui::Context, remove: Option<PathBuf>) {
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
+        if cfg!(test) {
+            self.copies = Some(Vec::new());
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let context = context.clone();
+        let started = std::thread::Builder::new()
+            .name("disc-kept".into())
+            .spawn(move || {
+                let reply = match settings.kept_folder() {
+                    Ok(folder) => {
+                        let error =
+                            remove.and_then(|copy| disc_keep::remove_kept(&folder, &copy).err());
+                        (disc_keep::kept_copies(&folder), error)
+                    }
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                drop(sender.send(reply));
+                context.request_repaint();
+            });
+        if started.is_ok() {
+            self.pending = Some(receiver);
+        }
+    }
+
+    fn poll(&mut self, context: &egui::Context) {
+        let Some(receiver) = &self.pending else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok((copies, error)) => {
+                self.copies = Some(copies);
+                self.message = error;
+                self.pending = None;
+            }
+            Err(TryRecvError::Empty) => context.request_repaint_after(Duration::from_millis(250)),
+            Err(TryRecvError::Disconnected) => self.pending = None,
+        }
+    }
+}
+
+const MODES: [(DiscPlayMode, &str, &str); 4] = [
+    (
+        DiscPlayMode::Automatic,
+        "Automatic (recommended)",
+        "Use a kept copy if there is one. Otherwise play in place when the disc allows it, or unpack it for this play.",
+    ),
+    (
+        DiscPlayMode::Mount,
+        "Mount",
+        "Play from the ZIP in place. Only discs stored without compression can do this, and they can take several minutes to appear.",
+    ),
+    (
+        DiscPlayMode::Temporary,
+        "Temporary extraction",
+        "Unpack for this play and remove the copy when the game closes.",
+    ),
+    (
+        DiscPlayMode::Keep,
+        "Keep extracted copy",
+        "Unpack once and start from that copy afterwards, until you remove it.",
+    ),
+];
+
+pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
+    ui.collapsing("Play from ZIP (Xbox and Xbox 360 discs)", |ui| {
+        let pass = ui.ctx().cumulative_pass_nr();
+        let reopened = state
+            .last_pass
+            .replace(pass)
+            .is_none_or(|last| pass > last + 1);
+        state.poll(ui.ctx());
+        let settings = state.settings.get_or_insert_with(|| {
+            if cfg!(test) {
+                DiscPlaySettings::default()
+            } else {
+                DiscPlaySettings::load()
+            }
+        });
+        let before = settings.clone();
+        for (mode, label, explanation) in MODES {
+            ui.radio_value(&mut settings.mode, mode, label);
+            ui.weak(explanation);
+        }
+        ui.add_space(6.0);
+        ui.label(match &settings.keep_folder {
+            Some(folder) => format!("Kept copies go to: {}", folder.display()),
+            None => "Kept copies go to EmuWiz's cache folder.".to_string(),
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Choose folder…").clicked()
+                && let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Folder for unpacked disc copies")
+                    .pick_folder()
+            {
+                settings.keep_folder = Some(folder);
+            }
+            if settings.keep_folder.is_some() && ui.button("Use EmuWiz's cache folder").clicked() {
+                settings.keep_folder = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Most space kept copies may use:");
+            ui.add(
+                egui::DragValue::new(&mut settings.limit_gb)
+                    .range(0..=100_000)
+                    .suffix(" GB"),
+            );
+        });
+        let changed = *settings != before;
+        let moved = settings.keep_folder != before.keep_folder;
+        let limit = settings.limit_bytes();
+        if changed
+            && !cfg!(test)
+            && let Err(error) = settings.save()
+        {
+            *settings = before;
+            state.message = Some(format!("The setting could not be saved: {error}"));
+        }
+        if moved {
+            state.copies = None;
+        }
+        if (reopened || moved) && state.pending.is_none() {
+            state.read(ui.ctx(), None);
+        }
+        ui.add_space(6.0);
+        let busy = state.pending.is_some();
+        let mut remove = None;
+        match &state.copies {
+            None => {
+                ui.label("Looking for kept copies…");
+            }
+            Some(copies) => {
+                let used: u64 = copies.iter().map(|copy| copy.bytes).sum();
+                ui.strong(format!(
+                    "Kept copies use {} of {} ({} kept).",
+                    gigabytes(used),
+                    gigabytes(limit),
+                    copies.len()
+                ));
+                for copy in copies {
+                    let name = copy.zip.file_name().map_or_else(
+                        || copy.zip.display().to_string(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{name}: {}", gigabytes(copy.bytes)));
+                        if state.removing.as_ref() == Some(&copy.folder) {
+                            ui.label("Remove this unpacked copy? The ZIP and your saves stay.");
+                            if ui.button("Remove copy").clicked() {
+                                remove = Some(copy.folder.clone());
+                            }
+                            if ui.button("Keep it").clicked() {
+                                state.removing = None;
+                            }
+                        } else if ui
+                            .add_enabled(!busy, egui::Button::new("Remove…"))
+                            .clicked()
+                        {
+                            state.removing = Some(copy.folder.clone());
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(copy) = remove {
+            state.removing = None;
+            state.read(ui.ctx(), Some(copy));
+        }
+        if let Some(message) = &state.message {
+            ui.colored_label(theme::warning(ui), message);
+        }
+    });
+}
+
+/// Decimal gigabytes, the unit the limit is set in.
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+}

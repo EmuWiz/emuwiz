@@ -602,7 +602,12 @@ fn uses(base: &Path, folder: &Path, place: &Place, our_mounts: &Path) -> std::io
     // Mapped files and the environment: any mention of the folder's path
     // (a prefix match is enough to keep it; it can only over-keep).
     for file in ["maps", "environ"] {
-        match read_whole(&base.join(file), 16 << 20) {
+        let read = if file == "environ" {
+            environment(base)
+        } else {
+            read_whole(&base.join(file), 16 << 20)
+        };
+        match read {
             Ok(bytes) => {
                 if paths.iter().any(|f| {
                     let needle = f.as_os_str().as_bytes();
@@ -617,6 +622,29 @@ fn uses(base: &Path, folder: &Path, place: &Place, our_mounts: &Path) -> std::io
     match problem {
         Some(e) => Err(e),
         None => Ok(false),
+    }
+}
+
+/// A process's environment. While a program is being started Linux reads it
+/// as empty, with its end still at address 0; that is an error here (look
+/// again), because it may name the folder a moment later. An environment
+/// that really is empty has an end.
+fn environment(base: &Path) -> std::io::Result<Vec<u8>> {
+    let read = || read_whole(&base.join("environ"), 16 << 20);
+    let bytes = read()?;
+    if !bytes.is_empty() {
+        return Ok(bytes);
+    }
+    let stat = read_whole(&base.join("stat"), 1 << 16)?;
+    // The fields after the name in brackets start at the third; the end of
+    // the environment is the 51st (proc(5)).
+    let end = String::from_utf8_lossy(&stat)
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(51 - 3).map(str::to_owned));
+    match end.as_deref() {
+        None | Some("0") => Err(std::io::Error::other("the program is only just starting")),
+        // It may have been filled in since the first read.
+        Some(_) => read(),
     }
 }
 

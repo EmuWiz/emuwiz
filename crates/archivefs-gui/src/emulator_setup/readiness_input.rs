@@ -153,7 +153,7 @@ fn xemu_profile_inputs(
 
 /// Where Play looks for xemu. A program chosen in Emulator Setup is the only
 /// executable considered, so a PATH or managed copy cannot make it ambiguous.
-fn xemu_launch_roots(
+pub(crate) fn xemu_launch_roots(
     chosen: Option<&std::path::Path>,
     managed: Vec<std::path::PathBuf>,
 ) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {

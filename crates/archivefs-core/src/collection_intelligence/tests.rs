@@ -525,11 +525,15 @@ fn a_link_kept_aside_by_a_repair_is_never_listed_or_reported_as_broken() {
     // The repaired link, and the original broken link a repair keeps beside it
     // (hidden) so Undo can put it back.
     symlink(&real, games.join("collection/Game.img")).unwrap();
+    // Named by an earlier version, and by this one.
     let held = format!(
         "{}7f3a.Game.img",
         crate::repair::link_repair::HELD_LINK_PREFIX
     );
-    symlink(&old_place, games.join("collection").join(&held)).unwrap();
+    let held_now = format!("{held}{}", crate::repair::link_repair::HELD_LINK_SUFFIX);
+    for name in [&held, &held_now] {
+        symlink(&old_place, games.join("collection").join(name)).unwrap();
+    }
     let inventory = list(&games);
     assert!(
         inventory

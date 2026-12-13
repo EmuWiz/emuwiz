@@ -62,6 +62,7 @@ pub(in crate::gui_v2) struct HealthPage {
     pub(in crate::gui_v2) offset: usize,
     pub(in crate::gui_v2) generation: u64,
     pub(super) repair: super::repair::State,
+    pub(super) playable: super::playable::Playable,
     source_check: Option<SourceCheck>,
     next_source_check: Option<Instant>,
     export: Option<(Arc<Report>, Receiver<Result<String, String>>)>,

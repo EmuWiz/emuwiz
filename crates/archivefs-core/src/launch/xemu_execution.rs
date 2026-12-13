@@ -588,6 +588,9 @@ pub use crate::launch::process_spawn::ProcessExitReport as XemuLaunchExitReport;
 pub struct LaunchedXemuProcess {
     pub pid: u32,
     pub command_facts: XemuLaunchCommandFacts,
+    started: std::time::Instant,
+    /// How long it ran, once it has ended.
+    ran: Option<std::time::Duration>,
     watched: WatchedProcess,
     /// A disc taken out of a ZIP, kept for as long as the emulator runs.
     staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
@@ -612,8 +615,18 @@ impl LaunchedXemuProcess {
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
         if self.watched.poll().is_some() {
             self.staged = None;
+            self.ran.get_or_insert_with(|| self.started.elapsed());
         }
         self.watched.poll()
+    }
+
+    /// Why it closed almost at once, once it has.
+    pub fn stopped_early(&self) -> Option<String> {
+        crate::launch::process_spawn::early_exit_explanation(
+            "xemu",
+            self.ran?,
+            self.watched.exit_report()?,
+        )
     }
 
     pub fn is_running(&self) -> bool {
@@ -634,12 +647,17 @@ pub fn spawn_xemu(command: XemuCommand) -> Result<LaunchedXemuProcess, XemuLaunc
         arguments: command.arguments,
         working_directory: command.working_directory,
     };
-    let watched =
-        process_spawn::spawn_watched_process(&prepared).map_err(XemuLaunchSpawnError::Spawn)?;
+    let watched = process_spawn::spawn_watched_process_captured(
+        &prepared,
+        process_spawn::OutputCapture::Diagnostic,
+    )
+    .map_err(XemuLaunchSpawnError::Spawn)?;
     Ok(LaunchedXemuProcess {
         pid: watched.pid,
         command_facts: facts,
         watched,
+        started: std::time::Instant::now(),
+        ran: None,
         staged: None,
     })
 }
@@ -749,6 +767,43 @@ mod disc_choice_tests {
         natives[1].flatpak = false;
         assert!(pick_xemu(natives, None, &[]).is_err());
     }
+}
+
+/// The xemu that Play would start and the virtual hard drive named in its
+/// settings, which is where its Xbox saves are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XemuChoice {
+    pub profile_id: String,
+    pub program: PathBuf,
+    pub drive: Option<PathBuf>,
+}
+
+/// [`xemu_for_disc`], with the drive. Reads settings files; changes nothing.
+pub fn xemu_choice(
+    roots: &XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+) -> Result<XemuChoice, String> {
+    let (profile_id, program) = xemu_for_disc(roots, remembered)?;
+    let drive = discover_xemu_profiles(roots)
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == profile_id)
+        .and_then(|profile| {
+            crate::patch_manager::inspect_xemu_game(
+                profile,
+                &crate::patch_manager::XemuGameRequest::default(),
+            )
+            .config
+            .system_files
+            .into_iter()
+            .find(|file| file.kind == crate::patch_manager::XemuSystemFileKind::HddImage)
+            .and_then(|file| file.configured_path)
+        });
+    Ok(XemuChoice {
+        profile_id,
+        program,
+        drive,
+    })
 }
 
 /// Starts xemu on a disc image staged from a ZIP (see

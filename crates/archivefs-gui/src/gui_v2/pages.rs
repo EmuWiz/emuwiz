@@ -1502,6 +1502,7 @@ impl App {
         // First, so its status and next step are visible without scrolling.
         self.doctor_launch_check(ui);
         self.folder_check_cards(ui);
+        self.doctor_links_card(ui);
         // A summary that arrived since the last frame goes to the clipboard once.
         if let Some(summary) = self.setup_actions.summary.take() {
             ui.ctx().copy_text(summary);
@@ -4586,6 +4587,7 @@ impl App {
             &mut |ui| {
                 self.amiga_hdf_storage.render(ui);
                 super::kept_copies::settings(self, ui);
+                super::disc_play_settings::show(ui, &mut self.disc_play);
             },
         );
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {

@@ -82,6 +82,19 @@ impl RescanReport {
         }
     }
 
+    /// Adds what another folder's scan found.
+    pub fn add(&mut self, other: Self) {
+        self.found += other.found;
+        self.new += other.new;
+        self.changed += other.changed;
+        self.restored += other.restored;
+        self.missing += other.missing;
+        self.skipped += other.skipped;
+        self.unidentified = self.unidentified.or(other.unidentified);
+        self.folders_not_read.extend(other.folders_not_read);
+        self.palm_data = self.palm_data.take().or(other.palm_data);
+    }
+
     /// One plain sentence for the result card, and what was found instead of
     /// games.
     pub fn headline(&self) -> String {

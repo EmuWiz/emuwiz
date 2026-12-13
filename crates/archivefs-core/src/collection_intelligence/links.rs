@@ -8,7 +8,7 @@
 //! only when it is older than the link; otherwise it is a later copy and stays
 //! a candidate. A name on its own never identifies a target.
 
-use super::inventory::{Entry, EntryKind, Inventory};
+use super::inventory::{Entry, EntryKind, Inventory, link_entry};
 use super::model::{LinkCause, LinkFinding, LinkGrade, LinkGroup, LinkSummary};
 use super::reconcile::looks_like_game_file;
 use std::collections::{BTreeMap, HashMap};
@@ -74,6 +74,14 @@ fn born(metadata: &fs::Metadata) -> Option<i64> {
 
 fn depth(path: &Path) -> usize {
     path.components().count()
+}
+
+/// [`audit_links`] for links a library scan has already found broken, without
+/// listing any folder. A target is judged as the full audit judges it, except
+/// that a file sharing only the target's name is not looked for.
+pub(crate) fn audit_broken_links(links: &[PathBuf], cancel: &AtomicBool) -> Vec<LinkFinding> {
+    let entries = links.iter().filter_map(|link| link_entry(link)).collect();
+    audit_links(&Inventory::from_entries(entries, Vec::new()), cancel).0
 }
 
 /// Audits every link in `inventory`. Findings are in path order.
