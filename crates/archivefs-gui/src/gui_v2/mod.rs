@@ -93,6 +93,7 @@ mod mame_reconstruction;
 mod manual_viewer;
 mod media_sets;
 mod museum_explore;
+mod museum_library;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
@@ -1456,6 +1457,10 @@ impl App {
     fn navigation_changed(&mut self) {
         // Choosing any location closes the All Tools browser.
         self.simple.all_tools = false;
+        // Only the tile on Game Details opens the Museum on one game.
+        if self.router.current != Route::Tool(routes::ToolPage::RosettaMuseum) {
+            self.cheats_centre.known.set_museum_game(None);
+        }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
         // Back and forward land on a game too: that game is the one being

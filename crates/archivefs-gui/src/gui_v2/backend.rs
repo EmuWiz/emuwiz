@@ -1755,6 +1755,16 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].mark_dat_exact(ecosystem);
             library.games[index].dat_exact_hashes =
                 dat_evidence.exact_hashes.get(&archive_id).cloned();
+            let entries = dat_evidence.exact_entries.get(&archive_id);
+            library.games[index].verified_content =
+                Some(Box::new(super::library::VerifiedContent {
+                    names: entries
+                        .into_iter()
+                        .flatten()
+                        .map(|entry| entry.game_name.clone())
+                        .collect(),
+                    sha1: dat_evidence.content_sha1.get(&archive_id).cloned(),
+                }));
         }
     }
     for (archive_id, system) in dat_evidence.verified_systems {

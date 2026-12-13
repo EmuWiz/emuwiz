@@ -96,6 +96,8 @@ fn classify_adapter_blocker(name: &str) -> Cause {
     }
 }
 
+pub(super) const NO_EMULATOR: &str = "No emulator is set up for this system";
+
 fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction>) {
     match cause {
         Cause::InspectionIncomplete => (
@@ -129,7 +131,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             Some(ReadinessAction::ReviewIdentity),
         ),
         Cause::EmulatorMissing => (
-            "No emulator is set up for this system",
+            NO_EMULATOR,
             "EmuWiz found no usable emulator for this game. If you already installed one, choose its program in Emulator Setup; EmuWiz can't tell an uninstalled emulator from one it simply didn't detect.",
             Some(ReadinessAction::SetUpEmulator),
         ),

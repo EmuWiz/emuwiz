@@ -6,10 +6,10 @@
 //! rosetta.py`), read in place and never copied into the repository, a build
 //! or an emulator. Every entry has a [`Tier`] that says how far it is
 //! established, and *nothing* is ever switched on or installed from here: it
-//! is only shown, searched and copied as text. An entry is offered for a
-//! library game only when the system and the whole normalised game name are
-//! the same, so a different region, revision or similar title is never
-//! matched; the revision it was made for is always shown with it. Executable
+//! is only shown, searched and copied as text. Which entries belong to a
+//! library game, and how sure that is, is decided in [`matching`]: only a
+//! complete checksum makes a verified match, anything else is shown as a
+//! possible one with what is missing. Executable
 //! cheats are installed only through the cheat-file import, which requires the
 //! exact game file (see `user_cheat_import` and `local_cheat_install`).
 use std::fs::File;
@@ -17,6 +17,10 @@ use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Deserializer};
+
+mod matching;
+
+pub use matching::{DiscoveryMatch, KnownGame, MatchGap, discovery_serial};
 
 /// The most bytes read from a discoveries file.
 pub const KNOWN_DISCOVERIES_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -510,27 +514,6 @@ impl KnownDiscovery {
         }
     }
 
-    /// An N64 header name is 20 characters, so a name this short that begins
-    /// the wanted title (at least 12 letters) is a possible, unverified
-    /// match for it, never a confirmed one.
-    fn truncated_name_of(&self, wanted: &str) -> bool {
-        let own = normalise(&self.game);
-        own.len() >= 12 && own.len() <= 20 && own != wanted && wanted.starts_with(&own)
-    }
-
-    /// True when this entry's name is only a truncated start of `title`
-    /// (an N64 header name): a possible match, never a confirmed one.
-    pub fn is_truncated_name_match(&self, title: &str) -> bool {
-        let wanted = normalise(without_game_extension(title));
-        !self.names(&wanted) && self.truncated_name_of(&wanted)
-    }
-
-    /// Whether this entry names `title` (its game or its full file name).
-    fn names(&self, wanted: &str) -> bool {
-        normalise(&self.game) == wanted
-            || (!self.file_name.is_empty() && normalise(&self.file_name) == wanted)
-    }
-
     /// The code text, when there is one (some entries are notes only).
     pub fn code(&self) -> Option<&str> {
         self.native
@@ -553,6 +536,7 @@ pub struct KnownDiscoveries {
     entries: Vec<KnownDiscovery>,
     /// Entries in the file that were not understood.
     pub skipped: usize,
+    index: matching::MatchIndex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,6 +834,7 @@ pub fn parse_known_discoveries(bytes: &[u8]) -> Result<KnownDiscoveries, KnownDi
         }
     }
     Ok(KnownDiscoveries {
+        index: matching::MatchIndex::build(&kept),
         entries: kept,
         skipped,
     })
@@ -860,7 +845,8 @@ const GAME_FILE_EXTENSIONS: &[&str] = &[
     "md", "smd", "gen", "bin", "32x", "sms", "gg", "gb", "gbc", "gba", "nes", "fds", "sfc", "smc",
     "snes", "z64", "n64", "v64", "ndd", "nds", "3ds", "iso", "cue", "chd", "gcm", "rvz", "wbfs",
     "pce", "a26", "a78", "lnx", "j64", "ws", "wsc", "ngp", "ngc", "vb", "d64", "t64", "tap", "tzx",
-    "z80", "sna", "adf", "adz", "dsk", "ipf",
+    "z80", "sna", "adf", "adz", "dsk", "ipf", "trd", "scl", "st", "stx", "msa", "crt", "lha",
+    "lzx", "hdf", "zip", "7z", "rar",
 ];
 
 /// The name without one trailing known game-file extension ("Comix Zone
@@ -1008,39 +994,6 @@ impl KnownDiscoveries {
         found.truncate(limit);
         found
     }
-
-    /// Entries for one library game. An entry is included when its system is
-    /// the game's and either its whole normalised name is the game's, or (N64
-    /// header names) it is a truncated start of the game's name, or its
-    /// complete SHA-1 is the file's, whatever the name. Best fit and tier
-    /// first. Whether an entry is actually *compatible* is [`Fit`], not this.
-    pub fn for_game(
-        &self,
-        platform: &str,
-        title: &str,
-        file_sha1: Option<&str>,
-    ) -> Vec<&KnownDiscovery> {
-        let Some(platform) = crate::canonical_platform_for_alias(platform) else {
-            return Vec::new();
-        };
-        let wanted = normalise(without_game_extension(title));
-        // Only N64 names are cut to a 20-character header; elsewhere a short
-        // name that begins another title is a different game.
-        let truncating = crate::canonical_platform_for_alias("Nintendo 64") == Some(platform);
-        let mut found: Vec<&KnownDiscovery> = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                crate::canonical_platform_for_alias(&entry.system) == Some(platform)
-                    && (entry.fit(file_sha1) == Fit::Exact
-                        || (!wanted.is_empty()
-                            && (entry.names(&wanted)
-                                || (truncating && entry.truncated_name_of(&wanted)))))
-            })
-            .collect();
-        found.sort_by_key(|entry| (entry.fit(file_sha1), entry.tier()));
-        found
-    }
 }
 
 #[cfg(test)]
@@ -1061,6 +1014,21 @@ mod tests {
       {"id":"u","system":"Sega - Mega Drive - Genesis","game":"Addams Family, The (USA) (Beta)","tier":"known_untested","kind":"code","title":"Published","native":{"format":"retroarch_cht","code":"1234"}},
       {"id":"x","system":"Sega - Mega Drive - Genesis","game":"G","tier":"made_up","title":"?"}
     ]}"#;
+
+    fn find<'a>(
+        list: &'a KnownDiscoveries,
+        platform: &str,
+        name: &str,
+        sha1: Option<&str>,
+    ) -> Vec<DiscoveryMatch<'a>> {
+        list.for_game(&KnownGame {
+            platform: platform.into(),
+            file_name: name.into(),
+            sha1s: sha1.map(str::to_string).into_iter().collect(),
+            content_hashed: sha1.is_some(),
+            ..KnownGame::default()
+        })
+    }
 
     fn list() -> KnownDiscoveries {
         parse_known_discoveries(FILE.as_bytes()).unwrap()
@@ -1083,25 +1051,19 @@ mod tests {
     }
 
     #[test]
-    fn a_game_gets_entries_only_for_its_exact_name_and_system() {
+    fn a_game_gets_entries_only_for_its_title_and_system() {
         let list = list();
-        let found = list.for_game("Mega Drive", "ristar (usa, europe)", None);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].id, "a");
-        // Another region, a prefix, another system, or no system: nothing.
-        assert!(list.for_game("Mega Drive", "Ristar", None).is_empty());
-        assert!(
-            list.for_game("Mega Drive", "Ristar (Europe)", None)
-                .is_empty()
-        );
-        assert!(
-            list.for_game("SNES", "Ristar (USA, Europe)", None)
-                .is_empty()
-        );
-        assert!(
-            list.for_game("not a system", "Ristar (USA, Europe)", None)
-                .is_empty()
-        );
+        let found = find(&list, "Mega Drive", "ristar (usa, europe)", None);
+        // Its own edition first, then the other region's, said to be one.
+        assert_eq!(found[0].entry.id, "a");
+        assert_eq!(found[0].gap, Some(MatchGap::NoChecksum));
+        assert_eq!(found[1].entry.id, "b");
+        assert!(found[1].gap.as_ref().unwrap().other_version());
+        assert_eq!(found.len(), 2);
+        // A title that only begins the same, another system, or no system.
+        assert!(find(&list, "Mega Drive", "Ristar 2 (USA)", None).is_empty());
+        assert!(find(&list, "SNES", "Ristar (USA, Europe)", None).is_empty());
+        assert!(find(&list, "not a system", "Ristar (USA, Europe)", None).is_empty());
     }
 
     #[test]
@@ -1119,10 +1081,9 @@ mod tests {
         let list = v2();
         assert_eq!(list.len(), 4);
         assert_eq!(list.skipped, 1);
-        let tiers: Vec<_> = list
-            .for_game("Mega Drive", "Addams Family, The (USA) (Beta)", None)
+        let tiers: Vec<_> = find(&list, "Mega Drive", "Addams Family, The (USA) (Beta)", None)
             .iter()
-            .map(|entry| entry.tier().unwrap())
+            .map(|found| found.entry.tier().unwrap())
             .collect();
         // The research note names the game differently but carries the exact
         // file name, so it is found too; verified comes first, untested last.
@@ -1191,30 +1152,20 @@ mod tests {
         )
         .unwrap();
         // Same ROM under another library name: found by its complete SHA-1.
-        let by_hash = list.for_game("Nintendo 64", "Super Paper Renamed", Some(sha));
+        let by_hash = find(&list, "Nintendo 64", "Super Paper Renamed", Some(sha));
         assert_eq!(by_hash.len(), 1);
-        assert_eq!(by_hash[0].fit(Some(sha)), Fit::Exact);
+        assert_eq!(by_hash[0].fit(), Fit::Exact);
         // Without the hash that name finds nothing.
-        assert!(
-            list.for_game("Nintendo 64", "Super Paper Renamed", None)
-                .is_empty()
-        );
+        assert!(find(&list, "Nintendo 64", "Super Paper Renamed", None).is_empty());
         // A truncated N64 header name is a possible match for the full title,
         // but not for a different title that merely shares some letters.
-        assert!(
-            list.for_game("Nintendo 64", "Aero Fighters Rematch (USA)", None)
-                .is_empty()
-        );
+        assert!(find(&list, "Nintendo 64", "Aero Fighters Rematch (USA)", None).is_empty());
         assert_eq!(
-            list.for_game("Nintendo 64", "AERO FIGHTERS ASSAULT (USA)", None)
-                .len(),
+            find(&list, "Nintendo 64", "AERO FIGHTERS ASSAULT (USA)", None).len(),
             1
         );
         // The same shortcut is never used for another system.
-        assert!(
-            list.for_game("Mega Drive", "Sonic The Hedgehog 2 (World)", None)
-                .is_empty()
-        );
+        assert!(find(&list, "Mega Drive", "Sonic The Hedgehog 2 (World)", None).is_empty());
     }
 
     #[test]
@@ -1591,19 +1542,17 @@ mod tests {
             ),
         ]);
         let md = "Sega - Mega Drive - Genesis";
-        let name_only = list.for_game(md, "Comix Zone (USA).md", None);
+        let name_only = find(&list, md, "Comix Zone (USA).md", None);
         assert_eq!(name_only.len(), 1);
-        assert_eq!(
-            name_only[0].fit(None),
-            Fit::Unchecked,
-            "name-only, never exact"
-        );
-        assert_eq!(list.for_game(md, "COMIX ZONE (USA).MD", None).len(), 1);
+        assert_eq!(name_only[0].fit(), Fit::Unchecked, "name-only, never exact");
+        assert_eq!(find(&list, md, "COMIX ZONE (USA).MD", None).len(), 1);
         // Exact still needs the complete hash.
         let file_sha = "0123456789abcdef0123456789abcdef01234567";
-        assert_eq!(name_only[0].fit(Some(file_sha)), Fit::Exact);
+        assert_eq!(name_only[0].entry.fit(Some(file_sha)), Fit::Exact);
         assert_eq!(
-            name_only[0].fit(Some("ffffffffffffffffffffffffffffffffffffffff")),
+            name_only[0]
+                .entry
+                .fit(Some("ffffffffffffffffffffffffffffffffffffffff")),
             Fit::Other
         );
         // Parts of a real title that look like extensions are kept.
@@ -1616,8 +1565,8 @@ mod tests {
         assert_eq!(without_game_extension(".md"), ".md");
         assert_eq!(without_game_extension("Some Game.exe"), "Some Game.exe");
         let nes = "Nintendo - Nintendo Entertainment System";
-        assert_eq!(list.for_game(nes, "Dr. Mario (USA).nes", None).len(), 1);
-        assert_eq!(list.for_game(nes, "Dr. Mario (USA)", None).len(), 1);
+        assert_eq!(find(&list, nes, "Dr. Mario (USA).nes", None).len(), 1);
+        assert_eq!(find(&list, nes, "Dr. Mario (USA)", None).len(), 1);
     }
 
     #[test]
