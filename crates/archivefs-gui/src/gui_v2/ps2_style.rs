@@ -20,9 +20,12 @@ use crate::ui::components::{StatusTone, banner};
 
 /// Everything the panel needs about one game, found off the interface thread.
 #[derive(Debug, Clone)]
-struct Ps2Setup {
-    game_ini: PathBuf,
-    serial: String,
+pub(super) struct Ps2Setup {
+    pub(super) game_ini: PathBuf,
+    pub(super) serial: String,
+    pub(super) crc: String,
+    pub(super) data_dir: PathBuf,
+    pub(super) executable: PathBuf,
     context: Ps2Context,
     adapter: Option<String>,
 }
@@ -60,7 +63,7 @@ fn stores() -> Result<Pcsx2Stores, String> {
 
 /// The PCSX2 Play uses (the person's chosen program, never switched), the
 /// game's verified identity, and the sizing facts. Reads one game file.
-fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
+pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is not set")?;
@@ -90,6 +93,7 @@ fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
         return Err("EmuWiz could not verify this game's PlayStation 2 serial and checksum, so it cannot pick PCSX2's settings file for it.".into());
     };
     let game_ini = pcsx2::game_ini_path(&data_dir, &serial, &crc)?;
+    let crc = crc.to_ascii_uppercase();
     let adapter = pcsx2::recorded_adapter(&data_dir);
     let gpu = adapter
         .as_deref()
@@ -102,6 +106,9 @@ fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
             basis: pcsx2::weight_basis_for_serial(&serial),
         },
         serial,
+        crc,
+        data_dir,
+        executable,
         adapter,
     })
 }
