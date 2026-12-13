@@ -364,7 +364,8 @@ pub fn parse_verify_output(output: &str, set: &str) -> VerifyReport {
         {
             let kind = if let Some(after) = status.strip_prefix("NOT FOUND") {
                 let after = after.trim();
-                if after.contains("NO GOOD DUMP KNOWN") {
+                // Neither stops MAME: it says so itself.
+                if after.contains("NO GOOD DUMP KNOWN") || after.contains("BUT OPTIONAL") {
                     VerifyProblemKind::NotFoundNoGoodDump
                 } else {
                     let dependency = after
@@ -400,6 +401,13 @@ pub enum ArcadeReadiness {
     Ready,
     ReadyWithWarning,
     Blocked,
+}
+
+impl MameMachineFacts {
+    /// MAME's own words for a game whose emulation is unfinished.
+    pub fn is_preliminary(&self) -> bool {
+        self.status == "preliminary" || self.emulation == "preliminary"
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -623,13 +631,6 @@ pub fn evaluate_arcade_set(
             format!("{set} is a BIOS or device set, not a game MAME can run on its own"),
         );
     }
-    // MAME's own words for a machine that does not run.
-    if facts.status == "preliminary" || facts.emulation == "preliminary" {
-        return block(
-            ArcadeBlockReason::NotWorking,
-            format!("MAME marks {set} as not working (preliminary emulation); it would not play"),
-        );
-    }
     if let Some((_, why)) = KNOWN_FAILED.iter().find(|(name, _)| *name == set) {
         return block(ArcadeBlockReason::NotWorking, format!("{set}: {why}"));
     }
@@ -661,6 +662,11 @@ pub fn evaluate_arcade_set(
         }
     }
     let mut warnings: Vec<String> = wrong_dump_warning.into_iter().collect();
+    // Complete files and working emulation are separate facts: MAME starts
+    // these games after a warning of its own.
+    if facts.is_preliminary() {
+        warnings.push("MAME marks this game as not fully working; it may not play properly".into());
+    }
     if facts.requires_artwork && !artwork_present {
         match evidence_for(ARTWORK_EVIDENCE, set) {
             Some(SetOutcome::Block(why)) => {
@@ -1233,6 +1239,7 @@ fn bad_verdict(
 ) -> Result<String, ArcadeMameVerdict> {
     let mut deps: Vec<String> = Vec::new();
     let mut own_missing: Vec<String> = Vec::new();
+    let mut dep_files: Vec<String> = Vec::new();
     let mut wrong: Vec<String> = Vec::new();
     let mut wrong_files: Vec<&str> = Vec::new();
     let mut optional_bios_missing: Vec<&str> = Vec::new();
@@ -1264,6 +1271,7 @@ fn bad_verdict(
                 if !deps.contains(dep) {
                     deps.push(dep.clone());
                 }
+                dep_files.push(format!("{dep}/{label}"));
             }
             VerifyProblemKind::NotFound { dependency: None } => own_missing.push(label),
             VerifyProblemKind::IncorrectLength | VerifyProblemKind::IncorrectChecksum => {
@@ -1286,8 +1294,9 @@ fn bad_verdict(
     }
     if !deps.is_empty() {
         parts.push(format!(
-            "needs BIOS/device set {} which MAME could not find",
-            list(&deps)
+            "needs BIOS/device set {} which MAME could not find (missing: {})",
+            list(&deps),
+            list(&dep_files)
         ));
     }
     if !wrong.is_empty() {
@@ -1449,10 +1458,18 @@ pub fn read_extra_rompath_file(file: &Path) -> Vec<PathBuf> {
 }
 
 /// The MAME `-rompath` value: the set's own folder first, then each already
-/// validated extra path, `;`-separated.
+/// validated extra path, `;`-separated. A folder EmuWiz prepared for a set
+/// comes before both: MAME takes the first file of a name it meets, and the
+/// collection may hold another file under that name.
 pub fn rompath_argument(set_parent: &Path, extra: &[PathBuf]) -> OsString {
-    let mut value = set_parent.as_os_str().to_os_string();
-    for path in extra {
+    let prepared = |path: &&PathBuf| crate::arcade_set_correction::prepared::is_prepared(path);
+    let mut value = OsString::new();
+    for path in extra.iter().filter(prepared) {
+        value.push(path.as_os_str());
+        value.push(";");
+    }
+    value.push(set_parent.as_os_str());
+    for path in extra.iter().filter(|path| !prepared(path)) {
         value.push(";");
         value.push(path.as_os_str());
     }
@@ -1663,6 +1680,32 @@ pub fn probe_arcade_set(
     cancel: &AtomicBool,
 ) -> ArcadeProbe {
     probe_arcade_set_traced(executable, set, set_dir, extra_rompaths, timeout, cancel).0
+}
+
+/// The set `name` takes its shared ROMs from (`romof`), by MAME's own data.
+/// Used to follow a clone's parent to the BIOS set behind it.
+pub fn machine_rom_of(
+    executable: &Path,
+    name: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    if !is_probe_safe_set_name(name) {
+        return None;
+    }
+    let args = ["-noreadconfig", "-nowriteconfig", "-listxml", name].map(OsString::from);
+    let output = run_bounded(executable, &args, timeout, cancel).ok()?;
+    parse_machine_facts(&output.text, name).ok()??.rom_of
+}
+
+/// One metadata query's output, for [`crate::arcade_set_correction`].
+pub(crate) fn mame_query(
+    executable: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    Some(run_bounded(executable, args, timeout, cancel).ok()?.text)
 }
 
 /// [`probe_arcade_set`] plus what each MAME run did. The probe it returns is

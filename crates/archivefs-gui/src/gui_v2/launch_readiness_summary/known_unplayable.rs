@@ -457,11 +457,7 @@ mod tests {
         // Once filed as Xbox 360 it neither blames xemu nor asks again.
         let mut filed = super::super::not_started_summary();
         note_known_unplayable(&mut filed, &x360, Some("Xbox360"));
-        assert!(
-            filed.headline.starts_with("Xenia needs"),
-            "{}",
-            filed.headline
-        );
+        assert_eq!(filed.headline, "Play this disc from its ZIP");
         assert_eq!(
             filed.primary_action,
             Some(super::super::ReadinessAction::PlayFromZip)

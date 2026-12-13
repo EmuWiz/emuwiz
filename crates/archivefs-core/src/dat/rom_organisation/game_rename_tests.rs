@@ -3026,3 +3026,73 @@ fn selecting_every_disc_of_a_playlist_led_set_renames_the_set_and_one_disc_is_re
         "Undo restores every byte"
     );
 }
+
+/// One renamed file that has since been moved away does not keep the other
+/// files of the SAME batch from going back; putting it back lets a second Undo
+/// finish.
+#[test]
+fn one_missing_file_does_not_hold_back_the_rest_of_its_batch() {
+    use super::game_rename::RenameGroup;
+    use super::name_sources::{
+        NameSource, RuleGame, apply_by_rule_in_group, preview_by_rule, rule_previews,
+    };
+    let mut lib = Lib::new("one_X.nes", Some("nes"));
+    let second = add_game(&mut lib, "two_X.nes");
+    let third = add_game(&mut lib, "three_X.nes");
+    let dir = lib.root.join("nes");
+    let before = snapshot(&dir);
+    let games: Vec<RuleGame> = [lib.game.clone(), second, third]
+        .into_iter()
+        .map(|path| RuleGame {
+            title: "t".into(),
+            path,
+            platform: "NES".into(),
+        })
+        .collect();
+    let rows = preview_by_rule(
+        &lib.db,
+        &games,
+        &NameSource::FindReplace {
+            find: "_X".into(),
+            replace: "".into(),
+            case_sensitive: true,
+        },
+        &Default::default(),
+        &Default::default(),
+        1,
+        &none(),
+        false,
+    );
+    let previews = rule_previews(&rows, false);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let group = RenameGroup {
+        id: "bulk-one".into(),
+        step: 1,
+        of: 2,
+        games: 6,
+    };
+    let id = apply_by_rule_in_group(
+        &previews,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+        Some(&group),
+    )
+    .unwrap();
+    let elsewhere = lib.root.join("moved-away.nes");
+    std::fs::rename(dir.join("two.nes"), &elsewhere).unwrap();
+    let result = super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel());
+    assert!(dir.join("one_X.nes").exists(), "{result:?}");
+    assert!(dir.join("three_X.nes").exists(), "{result:?}");
+    let why = result.unwrap_err();
+    assert!(why.contains("2 file(s) are back"), "{why}");
+    assert!(why.contains("1 file(s) could not be put back"), "{why}");
+    assert!(why.contains("two.nes: it was moved or deleted"), "{why}");
+    assert!(!why.contains("RolledBack {"), "{why}");
+    std::fs::rename(&elsewhere, dir.join("two.nes")).unwrap();
+    super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel()).unwrap();
+    assert_eq!(snapshot(&dir), before);
+}

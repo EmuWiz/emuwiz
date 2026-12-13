@@ -95,6 +95,8 @@ const CONTENT_FORMATS: &[ContentFormat] = &[
     cf("fds", ContentKind::ComputerDisk),
     cf("smc", ContentKind::RomCartridge),
     cf("sfc", ContentKind::RomCartridge),
+    // Super Nintendo Satellaview broadcasts.
+    cf("bs", ContentKind::RomCartridge),
     cf("smd", ContentKind::RomCartridge),
     cf("gb", ContentKind::RomCartridge),
     cf("gbc", ContentKind::RomCartridge),

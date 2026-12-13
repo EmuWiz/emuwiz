@@ -348,8 +348,23 @@ impl ReadinessSources<'_> {
         // Only a catalogued Arcade set folder is ever handed to MAME here; any
         // other game (ScummVM, DOS, PS3 ...) never reaches the probe and its
         // identity is left exactly as the other routes resolved it.
-        let arcade_target =
-            arcade_probe_target(focused, self.is_arcade_set_directory, mame_executable);
+        // ZIP sets of the Arcade system are judged by the installed MAME too:
+        // the catalogue says which game a set is, not whether this MAME runs it.
+        let is_arcade_set = |path: &Path| {
+            is_arcade_set_path(path, self.is_arcade_set_directory, self.platform_hint)
+        };
+        let arcade_target = arcade_probe_target(focused, &is_arcade_set, mame_executable);
+        let catalogue_state = mame_set_resolutions.first().map(|r| r.state.clone());
+        // A file name is a hint: it never replaces what the catalogue verified.
+        let renamed = arcade_target.and_then(|(path, _)| {
+            crate::arcade_mame_probe::renamed_set(
+                path,
+                mame_set_resolutions
+                    .first()
+                    .map(|r| r.identity.game_name.as_str()),
+            )
+        });
+        let arcade_target = arcade_target.filter(|_| renamed.is_none());
         // Selection moved on: stop foreground probes for any other folder.
         crate::arcade_mame_probe::cancel_foreground_except(arcade_target.map(|(path, _)| path));
         let mut arcade_probe = None;
@@ -2172,6 +2187,27 @@ impl ReadinessSources<'_> {
                 &discovery.zipped_save_findings,
             );
         }
+        // A Satellaview broadcast needs the player's own BIOS. The file is read
+        // once, off this thread unless it is local.
+        if let Some(broadcast) = focused
+            .filter(|_| plan.platform_id.as_deref() == Some(archivefs_core::satellaview::PLATFORM))
+            .and_then(|path| {
+                crate::storage_gate::found(
+                    "satellaview",
+                    path,
+                    0,
+                    archivefs_core::satellaview::inspect,
+                )
+            })
+            .and_then(|found| *found)
+        {
+            archivefs_core::satellaview::apply(
+                &mut plan,
+                retroarch_environment,
+                broadcast,
+                crate::storage_gate::size_followed,
+            );
+        }
         archivefs_core::launch::cemu_readiness::apply_cemu_readiness(
             &mut plan,
             self.readiness.cemu.inspection_for(focused),
@@ -2226,7 +2262,10 @@ impl ReadinessSources<'_> {
             &amiberry_refusals,
         );
         if let Some(probe) = &arcade_probe {
-            crate::arcade_mame_probe::apply_warnings(&mut plan, probe);
+            crate::arcade_mame_probe::apply_verdict(&mut plan, probe, catalogue_state);
+        }
+        if let Some(blocker) = renamed {
+            crate::arcade_mame_probe::refuse(&mut plan, blocker);
         }
         refine_arcade_set_blocker(
             &mut plan,
@@ -2366,10 +2405,10 @@ fn is_loose_rom_platform(platform: archivefs_core::game_identity::IdentityPlatfo
     // 1-3 character extensions against `supported_loose_rom_format`, so a
     // platform or extension added there without a probe entry fails loudly.
     const PROBE: &[&str] = &[
-        "md", "gen", "smd", "bin", "sfc", "smc", "nes", "fds", "unf", "gb", "gbc", "gba", "vb",
-        "vboy", "min", "sv", "z64", "v64", "n64", "a26", "a52", "a78", "atr", "atx", "xex", "xfd",
-        "lnx", "lyx", "j64", "jag", "ngp", "ngc", "pce", "sms", "gg", "32x", "col", "cv", "sg",
-        "rom",
+        "md", "gen", "smd", "bin", "sfc", "smc", "bs", "nes", "fds", "unf", "gb", "gbc", "gba",
+        "vb", "vboy", "min", "sv", "z64", "v64", "n64", "a26", "a52", "a78", "atr", "atx", "xex",
+        "xfd", "lnx", "lyx", "j64", "jag", "ngp", "ngc", "pce", "sms", "gg", "32x", "col", "cv",
+        "sg", "rom",
     ];
     PROBE.iter().any(|ext| {
         archivefs_core::game_identity::supported_loose_rom_format(
@@ -2502,6 +2541,20 @@ fn arcade_probe_target<'a>(
 ) -> Option<(&'a Path, &'a Path)> {
     let path = focused.filter(|path| is_arcade_set_directory(path))?;
     Some((path, executable?))
+}
+
+/// A catalogued arcade set folder, or a ZIP the library files under Arcade.
+/// Any other ZIP is never handed to MAME.
+fn is_arcade_set_path(
+    path: &Path,
+    is_set_directory: &dyn Fn(&Path) -> bool,
+    platform_hint: &dyn Fn(&Path) -> Option<String>,
+) -> bool {
+    is_set_directory(path)
+        || (path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            && platform_hint(path).as_deref() == Some("Arcade"))
 }
 
 /// Says precisely what is missing for the MAME route when RetroArch refused an
@@ -3195,6 +3248,19 @@ mod arcade_set_shape_tests {
         assert_eq!(arcade_probe_target(None, &is_arcade, Some(exe)), None);
         // No MAME configured: nothing to ask.
         assert_eq!(arcade_probe_target(Some(arcade), &is_arcade, None), None);
+    }
+
+    #[test]
+    fn only_arcade_zips_and_set_folders_reach_mame() {
+        let not_a_folder = |_: &Path| false;
+        let hint = |platform: &'static str| move |_: &Path| Some(platform.to_string());
+        let zip = Path::new("/lib/arcade/galaga.ZIP");
+        assert!(is_arcade_set_path(zip, &not_a_folder, &hint("Arcade")));
+        assert!(!is_arcade_set_path(zip, &not_a_folder, &hint("NES")));
+        assert!(!is_arcade_set_path(zip, &not_a_folder, &|_| None));
+        let chd = Path::new("/lib/arcade/game.chd");
+        assert!(!is_arcade_set_path(chd, &not_a_folder, &hint("Arcade")));
+        assert!(is_arcade_set_path(chd, &|_| true, &hint("NES")));
     }
 
     #[test]

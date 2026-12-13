@@ -81,7 +81,8 @@ fn the_all_saves_page_offers_to_narrow_to_the_game_being_worked_on() {
     let context = egui::Context::default();
     let mut app = app_with_games(&context);
     app.go(Route::BrowsePlayGame(3));
-    app.go(Route::Section(Section::SavesStates));
+    // The list of every save; `SavesStates` is the overview of shortcuts.
+    app.go(Route::Section(Section::Saves));
     let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
     assert!(strings.iter().any(|s| s == "Working on:"), "{strings:?}");
     assert!(strings.iter().any(|s| s == "Show only this game's saves"));

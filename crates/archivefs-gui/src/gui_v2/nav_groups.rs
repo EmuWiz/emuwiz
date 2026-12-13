@@ -672,7 +672,15 @@ fn nav_row(
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if is_selected {
-            painter.rect_filled(rect, 10.0, palette::PRIMARY_ACTION);
+            painter.add(
+                crate::ui::page_kit::glow(crate::ui::theme::blue::VIOLET).as_shape(rect, 10.0),
+            );
+            crate::ui::neon::paint_pill(
+                painter,
+                rect,
+                palette::PRIMARY_ACTION,
+                egui::Color32::from_rgb(0x6f, 0x3f, 0xd8),
+            );
         } else if response.hovered() || star.as_ref().is_some_and(|s| s.hovered()) {
             painter.rect_filled(rect, 10.0, palette::HOVER);
         }

@@ -96,6 +96,8 @@ fn classify_adapter_blocker(name: &str) -> Cause {
     }
 }
 
+pub(super) const NO_EMULATOR: &str = "No emulator is set up for this system";
+
 fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction>) {
     match cause {
         Cause::InspectionIncomplete => (
@@ -129,7 +131,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             Some(ReadinessAction::ReviewIdentity),
         ),
         Cause::EmulatorMissing => (
-            "No emulator is set up for this system",
+            NO_EMULATOR,
             "EmuWiz found no usable emulator for this game. If you already installed one, choose its program in Emulator Setup; EmuWiz can't tell an uninstalled emulator from one it simply didn't detect.",
             Some(ReadinessAction::SetUpEmulator),
         ),
@@ -226,6 +228,20 @@ const ARCADE_SET_INCOMPLETE: Wording = Wording {
     fix: Some(ReadinessAction::CheckGamesFolder),
 };
 
+const ARCADE_NEEDS_OTHER_FILES: Wording = Wording {
+    cause: Cause::ArcadeSetIncomplete,
+    title: "This arcade set is incomplete",
+    why: "MAME needs the BIOS, device or parent sets this game depends on. If you keep them in another folder, add that folder. Your files are unchanged.",
+    fix: Some(ReadinessAction::AddArcadeFolder),
+};
+
+const ARCADE_NEEDS_OTHER_MAME: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Your MAME does not know this game",
+    why: "The installed MAME has no game of this name. A newer MAME may have it, or yours has it under another name. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const XEMU_NEEDS_DISC_IMAGE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "xemu can only start an Xbox disc image (.iso)",
@@ -278,6 +294,13 @@ const AMIGA_IPF_PLUGIN: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const SATELLAVIEW_BIOS: Wording = Wording {
+    cause: Cause::FirmwareMissing,
+    title: "Your Satellaview BIOS is missing",
+    why: "This is a Satellaview broadcast for the Super Nintendo. It starts from your own copy of the Satellaview BIOS: a 1 MB file named exactly BS-X.bin in RetroArch's system folder. It is not there, or is not the right size. Put your copy there, then check again. The technical details name the folder.",
+    fix: Some(ReadinessAction::CheckFirmware),
+};
+
 const AMIGA_SETTINGS: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The Amiga emulator has no settings EmuWiz can use",
@@ -302,6 +325,8 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,
+        MameSetUnknown => ARCADE_NEEDS_OTHER_MAME,
+        MameDependencyBlocked if adapter == Some("mame") => ARCADE_NEEDS_OTHER_FILES,
         XemuContentFormatUnsupported => XEMU_NEEDS_DISC_IMAGE,
         MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
         RequiredFirmwareMissing if adapter == Some("xemu") => XEMU_SYSTEM_FILES,
@@ -435,6 +460,10 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             .or_else(|| {
                 arcade_needs_review(blocker.kind, &blocker.detail).then_some(ARCADE_NEEDS_REVIEW)
             })
+            .or_else(|| {
+                archivefs_core::satellaview::is_bios_refusal(&blocker.detail)
+                    .then_some(SATELLAVIEW_BIOS)
+            })
             .or_else(|| specific(blocker.kind, adapter));
         push(
             wording.map_or_else(|| classify(blocker.kind), |wording| wording.cause),
@@ -452,6 +481,17 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         );
     }
     by_cause.sort_by_key(|(cause, _, _)| *cause);
+    // MAME's own list of what it could not find.
+    let mame_said = candidate
+        .blockers
+        .iter()
+        .find(|blocker| {
+            matches!(
+                blocker.kind,
+                LaunchBlockerKind::MameSetIncomplete | LaunchBlockerKind::MameDependencyBlocked
+            )
+        })
+        .map(|blocker| mame_shortfall(&blocker.detail));
     // The one missing thing the plan names exactly: the RetroArch core.
     let missing_core = match &candidate.target {
         LaunchTarget::RetroArchCore { core_stem, .. }
@@ -479,6 +519,7 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 fix,
                 missing: match &refusal {
                     Some((refused, reason)) if refused.cause == cause => Some(reason.clone()),
+                    _ if cause == Cause::ArcadeSetIncomplete => mame_said.clone(),
                     _ => (cause == Cause::EmulatorSetupIncomplete)
                         .then(|| missing_core.clone())
                         .flatten(),
@@ -487,6 +528,51 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             }
         })
         .collect()
+}
+
+/// The card has three short lines: the files MAME cannot find come first, and
+/// the whole explanation stays under the technical details.
+pub(super) fn mame_shortfall(detail: &str) -> String {
+    let listed = |start: &str, end: char| {
+        detail
+            .split_once(start)
+            .and_then(|(_, rest)| rest.split_once(end).map(|(l, _)| l).or(Some(rest)))
+    };
+    let files: Vec<&str> = [
+        listed("missing files: ", ';'),
+        listed("could not find (missing: ", ')'),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if files.is_empty() {
+        return detail.to_string();
+    }
+    let mut said = format!("Your MAME cannot find: {}.", first_three(&files));
+    if detail.contains("identifies this set as complete") {
+        said.push_str(" Your DAT names the game correctly.");
+    }
+    said
+}
+
+/// Three names and a count of the rest; MAME's own "and N more" is included.
+fn first_three(lists: &[&str]) -> String {
+    let mut names = Vec::new();
+    let mut unnamed = 0usize;
+    for list in lists {
+        let (list, more) = list
+            .rsplit_once(" and ")
+            .and_then(|(head, tail)| Some((head, tail.strip_suffix(" more")?.parse().ok()?)))
+            .unwrap_or((list, 0));
+        unnamed += more;
+        names.extend(list.split(", "));
+    }
+    let hidden = names.len().saturating_sub(3) + unnamed;
+    names.truncate(3);
+    match hidden {
+        0 => names.join(", "),
+        n => format!("{} and {n} more", names.join(", ")),
+    }
 }
 
 /// How a launch check words a refusal: "Atari800 was not started: …",

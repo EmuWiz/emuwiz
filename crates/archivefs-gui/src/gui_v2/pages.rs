@@ -1,4 +1,5 @@
 //! Paint-only pages: layout, in-memory projections and explicit user intents.
+use super::nav_groups::NavIcon;
 use super::{
     App,
     activity::Phase,
@@ -34,7 +35,7 @@ pub(super) fn primary(ui: &mut egui::Ui, text: &str) -> bool {
 const COMPACT_BODY_HEIGHT: f32 = 260.0;
 /// Below this window height Game Details keeps Play in the first screen: no
 /// page heading, a small cover, and contextual guidance after the page.
-const SHORT_GAME_WINDOW: f32 = 760.0;
+pub(super) const SHORT_GAME_WINDOW: f32 = 760.0;
 /// A pinned notice can expand its technical details; the page keeps the rest.
 const MAX_PINNED_NOTICE_SHARE: f32 = 0.4;
 const ALL_TOOLS_SCROLL: &str = "v2_all_tools_scroll";
@@ -84,7 +85,7 @@ pub(super) fn check_scroll(
         .data_mut(|d| d.insert_temp(id.with("content_height"), output.content_size.y));
 }
 
-fn short_window(context: &egui::Context) -> bool {
+pub(super) fn short_window(context: &egui::Context) -> bool {
     context.content_rect().height() < SHORT_GAME_WINDOW
 }
 
@@ -612,7 +613,9 @@ impl App {
             // Blue Home shows its tip in the Mr Wiz card instead.
             let blue_home = self.simple.simple_navigation()
                 && matches!(route, Route::Home | Route::Section(Section::Home));
-            let guidance = (!health_page && !blue_home)
+            // Blue Game Details says the same beside Play and under Identity.
+            let blue_game = self.simple.simple_navigation() && matches!(route, Route::Game(_));
+            let guidance = (!health_page && !blue_home && !blue_game)
                 .then(|| self.guidance_context(&route))
                 .flatten();
             // Keep contextual guidance in the bounded upper interaction area.
@@ -1161,6 +1164,13 @@ impl App {
     /// pages (anything deeper than a top-level destination), with Back.
     fn simple_breadcrumbs(&mut self, ui: &mut egui::Ui) {
         let route = self.router.current.clone();
+        // A compact Library has no trail: selecting a game would push the
+        // search and cards down under the pointer. Its title row has Back.
+        if matches!(route, Route::BrowsePlayGame(_))
+            && super::browse_play::library_compact(ui.ctx())
+        {
+            return;
+        }
         let game_title = route
             .game()
             .and_then(|id| self.library.game(id))
@@ -1387,14 +1397,33 @@ impl App {
                 .map(FeatureFamily::label)
                 .unwrap_or_else(|| self.router.current.section().title()),
         };
-        if matches!(self.router.current, Route::BrowsePlay) && self.simple.simple_navigation() {
-            // The Library's quick actions sit on the title row: no extra height.
+        if matches!(
+            self.router.current,
+            Route::BrowsePlay | Route::BrowsePlayGame(_)
+        ) && self.simple.simple_navigation()
+        {
+            // The Library's quick actions sit on the title row: no extra
+            // height, and the same row whether or not a game is selected.
             let mut chosen = None;
+            let back = matches!(self.router.current, Route::BrowsePlayGame(_))
+                && super::browse_play::library_compact(ui.ctx())
+                && self.router.can_back();
+            let mut go_back = false;
             ui.horizontal_wrapped(|ui| {
                 ui.heading(title);
+                if back {
+                    go_back = ui
+                        .link("\u{2039} Back")
+                        .on_hover_text("Return to the previous location (Alt+Left).")
+                        .clicked();
+                }
                 ui.add_space(16.0);
                 chosen = super::quick_actions::title_row_actions(ui);
             });
+            if go_back {
+                self.back();
+                return;
+            }
             if let Some(target) = chosen {
                 self.quick_target(target);
             }
@@ -2006,7 +2035,7 @@ impl App {
                 ui,
                 &mut self.imagery,
                 rect,
-                &game.title,
+                &game.shown_title(),
                 &game.platform,
                 &label,
                 detail_on_tile,
@@ -2263,9 +2292,17 @@ impl App {
             self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
             self.identify_read_only_note(ui);
-            self.identify_online_entry(ui);
+            // The systems come first where there is little height: the
+            // optional online step must not push them all below the window.
+            let systems_first = short_window(ui.ctx());
+            if !systems_first {
+                self.identify_online_entry(ui);
+            }
             ui.add_space(8.0);
             self.identify_system_cards(ui);
+            if systems_first {
+                self.identify_online_entry(ui);
+            }
             return;
         }
         let platform = self.check_platform.clone().unwrap_or_default();
@@ -2840,20 +2877,22 @@ impl App {
                                 f32::NEG_INFINITY..=f32::INFINITY,
                             ));
                             ui.set_clip_rect(clip);
-                            super::game_detail_blue::hero_card(ui, |ui| {
+                            self.detail_on_artwork(ui, game, left, |app, ui| {
                                 ui.horizontal_top(|ui| {
-                                    self.detail_cover(ui, game, super::game_detail_blue::HERO_COVER);
+                                    app.detail_cover(ui, game, super::game_detail_blue::HERO_COVER);
                                     ui.add_space(theme::SPACE_LG);
                                     ui.vertical(|ui| {
-                                        self.detail_heading(ui, &library, game);
-                                        self.collection_message(ui);
-                                        self.game_collection_actions(ui, game.archive.id, &game.title);
+                                        app.detail_heading(ui, &library, game);
+                                        app.detail_story(ui, game);
+                                        app.collection_message(ui);
+                                        app.game_collection_actions(ui, game.archive.id, &game.title);
                                         ui.add_space(theme::SPACE_SM);
-                                        self.detail_facts(ui, game);
+                                        app.detail_facts(ui, game);
                                         ui.add_space(theme::SPACE_MD);
-                                        self.detail_more(ui, game);
+                                        app.detail_more(ui, game);
                                     });
                                 });
+                                None
                             });
                             self.collection_dialogs(ui.ctx());
                             self.detail_body(ui, game, &key);
@@ -2870,6 +2909,9 @@ impl App {
                         |ui| {
                             super::game_detail_blue::side_card(ui, "Can I play it?", |ui| {
                                 self.detail_readiness(ui, game);
+                            });
+                            self.detail_museum(ui, game);
+                            super::game_detail_blue::side_card(ui, "", |ui| {
                                 self.detail_readiness_notes(ui, game, latest_verification.as_deref());
                                 self.show_arcade_input_details(ui, game);
                                 self.classic_trainers.show(ui, game);
@@ -2904,41 +2946,73 @@ impl App {
                 return;
             }
             let wide = ui.available_width() >= 760.0;
-            let cover = if short_window(ui.ctx()) {
+            let cover = if blue && wide && short_window(ui.ctx()) {
+                egui::vec2(168.0, 224.0)
+            } else if short_window(ui.ctx()) {
                 egui::vec2(120.0, 160.0)
             } else if wide {
                 egui::vec2(240.0, 320.0)
             } else {
                 egui::vec2(168.0, 224.0)
             };
-            ui.horizontal_top(|ui| {
-                self.detail_cover(ui, game, cover);
-                ui.add_space(theme::SPACE_LG);
-                ui.vertical(|ui| {
-                    self.detail_heading(ui, &library, game);
-                    self.collection_message(ui);
-                    self.game_collection_actions(ui, game.archive.id, &game.title);
-                    self.collection_dialogs(ui.ctx());
-                    ui.add_space(theme::SPACE_SM);
-                    self.detail_readiness(ui, game);
-                    let notes = latest_verification.as_deref();
-                    // A short window reaches quick actions and facts before
-                    // the long notes; taller ones keep the notes beside Play.
-                    let short = short_window(ui.ctx());
-                    if !short {
-                        self.detail_readiness_notes(ui, game, notes);
-                    }
-                    ui.add_space(theme::SPACE_SM);
-                    self.detail_more(ui, game);
-                    ui.add_space(theme::SPACE_MD);
-                    self.detail_facts(ui, game);
-                    if short {
-                        ui.add_space(theme::SPACE_MD);
-                        self.detail_readiness_notes(ui, game, notes);
-                    }
-                    self.show_arcade_input_details(ui, game);
+            let notes = latest_verification.as_deref();
+            // A short window reaches quick actions and facts before the long
+            // notes; taller ones keep the notes beside Play.
+            let short = short_window(ui.ctx());
+            if blue {
+                // On the artwork: what the game is and whether it plays. The
+                // rest follows at the full width of the page.
+                self.detail_on_artwork(ui, game, visible, |app, ui| {
+                    let mut art_end = None;
+                    ui.horizontal_top(|ui| {
+                        app.detail_cover(ui, game, cover);
+                        ui.add_space(theme::SPACE_LG);
+                        ui.vertical(|ui| {
+                            app.detail_heading(ui, &library, game);
+                            app.detail_story(ui, game);
+                            app.collection_message(ui);
+                            app.game_collection_actions(ui, game.archive.id, &game.title);
+                            app.collection_dialogs(ui.ctx());
+                            ui.add_space(theme::SPACE_SM);
+                            art_end = Some(ui.cursor().top());
+                            app.detail_readiness(ui, game);
+                        });
+                    });
+                    art_end
                 });
-            });
+            }
+            let rest = |app: &mut Self, ui: &mut egui::Ui| {
+                if !short {
+                    app.detail_readiness_notes(ui, game, notes);
+                }
+                ui.add_space(theme::SPACE_SM);
+                app.detail_more(ui, game);
+                ui.add_space(theme::SPACE_MD);
+                app.detail_facts(ui, game);
+                if short {
+                    ui.add_space(theme::SPACE_MD);
+                    app.detail_readiness_notes(ui, game, notes);
+                }
+                app.show_arcade_input_details(ui, game);
+            };
+            if blue {
+                self.detail_museum(ui, game);
+                rest(self, ui);
+            } else {
+                ui.horizontal_top(|ui| {
+                    self.detail_cover(ui, game, cover);
+                    ui.add_space(theme::SPACE_LG);
+                    ui.vertical(|ui| {
+                        self.detail_heading(ui, &library, game);
+                        self.collection_message(ui);
+                        self.game_collection_actions(ui, game.archive.id, &game.title);
+                        self.collection_dialogs(ui.ctx());
+                        ui.add_space(theme::SPACE_SM);
+                        self.detail_readiness(ui, game);
+                        rest(self, ui);
+                    });
+                });
+            }
             if blue && super::recording_integrity::eligible(game) {
                 super::game_detail_blue::side_card(ui, "Recording integrity", |ui| {
                     self.recording_integrity.show(ui, game);
@@ -2963,7 +3037,17 @@ impl App {
     /// that tells the two apart.
     fn detail_heading(&mut self, ui: &mut egui::Ui, library: &Library, game: &Game) {
         let id = game.archive.id;
-        super::title_fit::title_label(ui, &game.title, theme::TextRole::PageTitle, 3);
+        let shown = game.shown_title();
+        let title = super::title_fit::title_label(ui, &shown, theme::TextRole::PageTitle, 3);
+        if shown != game.title && short_window(ui.ctx()) {
+            // No height to spare above Play: the full name is one hover away.
+            title.on_hover_text(&game.title);
+        } else if shown != game.title {
+            // Which edition this is, in full.
+            ui.add(
+                egui::Label::new(RichText::new(&game.title).small().color(theme::muted(ui))).wrap(),
+            );
+        }
         ui.horizontal(|ui| {
             self.imagery.platform_icon(ui, &game.platform, 28.0);
             ui.label(
@@ -3300,7 +3384,18 @@ impl App {
             if !identity.is_verified() {
                 let review = self.identity_review_for(id);
                 let guess = super::detail_identity::likely_match(game, review.as_ref());
-                if let Some(route) = super::detail_identity::show_likely_match(ui, game, &guess) {
+                let route = if theme::blue_profile(ui) {
+                    egui::CollapsingHeader::new("Is this the right game?")
+                        .id_salt(("v2_detail_likely_match", id))
+                        .show(ui, |ui| {
+                            super::detail_identity::show_likely_match(ui, game, &guess)
+                        })
+                        .body_returned
+                        .flatten()
+                } else {
+                    super::detail_identity::show_likely_match(ui, game, &guess)
+                };
+                if let Some(route) = route {
                     match route {
                         Route::GameCheck(_) => self.go_verification(route),
                         other => self.go(other),
@@ -3388,7 +3483,11 @@ impl App {
             .clamp(140.0, 240.0)
             .min(ui.available_width());
         let button_height = if short_window(ui.ctx()) { 52.0 } else { 64.0 };
+        let size = egui::vec2(button_width, button_height);
+        let blue = self.simple.simple_navigation();
         ui.horizontal_wrapped(|ui| {
+            // Room for a label on two lines, so every button stays one height.
+            ui.spacing_mut().button_padding.y = 4.0;
             // This game only, through the existing one-game DAT check (or the
             // existing system choice when the game has no known system). That
             // page explains a missing catalogue and links DAT Management.
@@ -3399,11 +3498,14 @@ impl App {
                 game,
                 self.review.verification_guidance.result_for(id),
             );
-            if ui
-                .add_sized(
-                    [button_width, button_height],
-                    egui::Button::new(check.label()).wrap(),
-                )
+            let tile = |ui: &mut egui::Ui, icon: NavIcon, label: &str| {
+                if blue {
+                    super::game_detail_blue::tool_tile(ui, icon, label, size)
+                } else {
+                    ui.add_sized(size, egui::Button::new(label).wrap())
+                }
+            };
+            if tile(ui, NavIcon::Magnifier, check.label())
                 .on_hover_text("Checks only this game's file against a trusted catalogue. You see a preview first; the file is not read until you confirm.")
                 .clicked()
             {
@@ -3411,29 +3513,17 @@ impl App {
                 // on whichever system was chosen there last.
                 self.go_verification(check.route(game));
             }
-            for (label, section) in [
-                ("Artwork, Manuals & Extras", Section::Artwork),
-                ("Mods & Cheats", Section::Mods),
-                ("Saves & States", Section::Saves),
-                ("Fix Problems", Section::Problems),
+            for (icon, label, section) in [
+                (NavIcon::Picture, "Artwork, Manuals & Extras", Section::Artwork),
+                (NavIcon::Sparkle, "Mods & Cheats", Section::Mods),
+                (NavIcon::Disk, "Saves & States", Section::Saves),
+                (NavIcon::Wrench, "Fix Problems", Section::Problems),
             ] {
-                if ui
-                    .add_sized(
-                        [button_width, button_height],
-                        egui::Button::new(label).wrap(),
-                    )
-                    .clicked()
-                {
+                if tile(ui, icon, label).clicked() {
                     self.go(Route::Task { section, game: id });
                 }
             }
-            if ui
-                .add_sized(
-                    [button_width, button_height],
-                    egui::Button::new("Open Folder"),
-                )
-                .clicked()
-            {
+            if tile(ui, NavIcon::Folder, "Open Folder").clicked() {
                 let job = self
                     .activity
                     .queue("Opening the game folder", Route::Game(id), false);
@@ -3447,6 +3537,8 @@ impl App {
     /// collapsed disc and ROM evidence.
     fn detail_body(&mut self, ui: &mut egui::Ui, game: &Game, key: &super::artwork::Key) {
         super::hdf_contents::show(ui, game);
+        super::pico_book::show(ui, game);
+        super::satellaview_card::show(ui, game);
         if super::psp_iso_analyser::show(ui, game) {
             self.go(Route::Section(Section::Converter));
         }
@@ -3704,6 +3796,17 @@ impl App {
                         .request_repaint_after(crate::gui_v2::mods::FINDER_OFFER_RETRY);
                 }
             }
+        }
+        if self.simple.simple_navigation()
+            && let Some(game) = game_id.and_then(|id| self.library.game(id)).cloned()
+        {
+            if self
+                .selected_game_header(ui, &game, &["Game details"])
+                .is_some()
+            {
+                self.go(Route::Game(game.archive.id));
+            }
+            ui.add_space(theme::SPACE_MD);
         }
         let selected = game_id.and_then(|id| self.library.game(id));
         let workflows = self.native_workflows.get_or_insert_with(|| {

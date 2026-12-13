@@ -845,6 +845,21 @@ fn preflight_retroarch_launch_for(
         }
     }
 
+    if let Some((kind, detail)) = crate::satellaview::launch_refusal(
+        content_path,
+        &request.expected_platform_id,
+        &request.core_stem,
+        &fresh_environment,
+        request.profile,
+    ) {
+        let kind = if kind == super::readiness::LaunchBlockerKind::RequiredFirmwareMissing {
+            LaunchPreflightErrorKind::CandidateNotReady
+        } else {
+            LaunchPreflightErrorKind::CandidateContentUnsupported
+        };
+        return Err(preflight_error(kind, detail));
+    }
+
     if request.profile.profile_kind == ProfileKind::AppImage {
         revalidate_appimage_profile(
             &fresh_environment,
@@ -2479,6 +2494,26 @@ pub fn prepare_retroarch_launch_with_playlist(
             &request.expected_platform_id,
             accept,
         )
+    };
+    // A loose Sega Pico ROM whose book pages the player chose is played from a
+    // temporary copy with those pages beside it, like one out of a ZIP.
+    let staging = match staging {
+        Err(crate::zip_cartridge_stage::StageZipError::NotApplicable) if playlist.is_none() => {
+            crate::pico_storyware::stage_loose(
+                &request.selected_content_path,
+                &request.expected_platform_id,
+                || staged_launch_is_safe(request, filesystem, environment),
+                accept,
+            )
+            .ok_or(crate::zip_cartridge_stage::StageZipError::NotApplicable)
+        }
+        other => other.map(|staged| {
+            crate::pico_storyware::add_to_staged(
+                &request.selected_content_path,
+                &request.expected_platform_id,
+                staged,
+            )
+        }),
     };
     match staging {
         Ok(staged) => {

@@ -39,7 +39,11 @@ pub(super) struct RenameGamesUi {
 }
 
 pub(super) struct PageInput<'a> {
+    /// Mr Wizzy for the banner, when his picture has loaded.
+    pub mascot: Option<egui::TextureId>,
     pub busy: bool,
+    /// A preview is on show: the setup cards are folded into one line.
+    pub folded: bool,
     pub platforms: &'a [(String, usize)],
 }
 
@@ -52,13 +56,25 @@ pub(super) fn show_rename_games(
     input: &PageInput<'_>,
 ) -> Option<RenameAction> {
     let mut action = None;
-    page_kit::page_header(
-        ui,
-        "Rename Games",
-        "Give your games better names, one at a time or all together. Nothing changes until you apply, and you can undo it.",
-        None,
-    );
-    scope_card(ui, state, page, input, &mut action);
+    // On a short window a preview needs the banner's room; the breadcrumb
+    // still names the page.
+    if !(input.folded && ui.ctx().screen_rect().height() < 900.0) {
+        page_kit::hero_banner(
+            ui,
+            "Rename Games",
+            "Give your games better names, one at a time or all together. Nothing changes until you apply, and you can undo it.",
+            input.mascot,
+        );
+    }
+    if !input.folded {
+        scope_card(ui, state, page, input, &mut action);
+    }
+    action
+}
+
+/// The older rename views and DAT management, below the page's own work.
+fn show_advanced(ui: &mut egui::Ui) -> Option<RenameAction> {
+    let mut action = None;
     page_kit::advanced_section(ui, "rename-games-advanced", |ui| {
         ui.label(
             egui::RichText::new(
@@ -94,18 +110,22 @@ fn scope_card(
     action: &mut Option<RenameAction>,
 ) {
     page_kit::card_frame(ui, |ui| {
+        if state.scope().is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "Select games in the Library and choose Rename, or pick a platform here.",
+                )
+                .size(page_kit::BODY),
+            );
+        }
+        // On its own line: a disabled button cannot move to the next line,
+        // so this row must stay short enough at 150%.
         match state.scope() {
             Some(scope) => {
                 page_kit::status_chip(ui, &format!("Renaming {}", scope.label()), Chip::Neutral)
             }
             None => page_kit::status_chip(ui, "Choose games or a platform", Chip::Attention),
         };
-        ui.label(
-            egui::RichText::new(
-                "Select games in the Library and choose Rename, or pick a platform here.",
-            )
-            .size(page_kit::BODY),
-        );
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("rename-games-platform")
                 .selected_text(if page.platform_choice.is_empty() {
@@ -138,12 +158,6 @@ fn scope_card(
                 }
             });
         });
-        ui.label(
-            egui::RichText::new(
-                "The default names come from each game's saved, verified catalogue match. Guesses are never used.",
-            )
-            .size(page_kit::SMALL),
-        );
     });
     ui.add_space(page_kit::GAP);
 }
@@ -168,8 +182,13 @@ impl App {
             .map(|(name, count)| (name.clone(), *count))
             .collect();
         platforms.sort_by(|a, b| a.0.cmp(&b.0));
+        // The banner's picture already has him in it.
+        let mascot = None;
+        let folded = !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);
         let mut action = {
             let input = PageInput {
+                mascot,
+                folded,
                 busy,
                 platforms: &platforms,
             };
@@ -181,6 +200,7 @@ impl App {
             )
         };
         self.rename_rule_card(ui);
+        action = action.or(show_advanced(ui));
         if action.is_none() && self.rename_games.auto_preview && !busy {
             self.rename_games.auto_preview = false;
             action = Some(RenameAction::Preview);
