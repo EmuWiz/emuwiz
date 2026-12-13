@@ -60,8 +60,9 @@ does not mean those tests passed; GitHub runs them for real.
 
 ## Minutes and time
 
-50,000 compute minutes a month. Roughly: CodeQL 280 (about 46 minutes on a 16-core runner,
-no quicker than GitHub), tests 140, build 60 to 100, lint 55. New jobs are refused above
+50,000 compute minutes a month, charged at 0.5 per runner minute. Roughly: CodeQL 25 (about 48
+minutes on a 16-core runner), tests 14, build 10, lint 6. A labelled pull request whose
+coordinator stops part way makes `Analyze (rust)` wait up to 75 minutes before it scans. New jobs are refused above
 48,500 (`GITLAB_ROUTE_CAP`). `gitlab-ci usage` shows the count, worked out from the job list.
 
 ## Who is trusted

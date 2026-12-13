@@ -25,16 +25,17 @@ import subprocess
 import sys
 import time
 
-REPO = "kiehntre/emuwiz"
-OWNER = "kiehntre"
+# The organisation repository: GitHub redirects reads of the old name, but refuses POSTs with HTTP 307.
+REPO = "EmuWiz/emuwiz"
+OWNER = "kiehntre"  # the login that runs the coordinator and posts its statuses
 PROJECT = "89748103"
 GITLAB_GIT = "https://gitlab.com/emuwiz/emuwiz.git"
 UPLOAD_CONTEXT = "gitlab/codeql-upload"
 CATEGORY = "/language:rust"
 NATIVE_WORKFLOW = ".github/workflows/codeql.yml"
 MODES = ("codeql", "test", "build", "lint")
-# Compute minutes (16-core, factor 6) from runs measured 2026-12-10..13, rounded up.
-ESTIMATE = {"codeql": 290, "test": 150, "build": 110, "lint": 60}
+# Compute minutes (GitLab charges this project 0.5 per runner minute) from runs measured 2026-12-10..13, rounded up.
+ESTIMATE = {"codeql": 25, "test": 14, "build": 10, "lint": 6}
 TIME_LIMIT = {"codeql": 100 * 60, "test": 100 * 60, "build": 90 * 60, "lint": 90 * 60}  # queueing included
 RUNNING = ("created", "waiting_for_resource", "preparing", "pending", "running", "scheduled")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")

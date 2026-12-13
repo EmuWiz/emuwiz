@@ -296,7 +296,7 @@ class Tick(unittest.TestCase):
         self.assertEqual((len(self.c.pipelines), self.states()), (1, ["pending", "success"]))
 
     def test_allowance_refuses_and_says_so(self):
-        for used in (48460, None):
+        for used in (48499, None):
             with self.subTest(used=used):
                 self.tearDown()
                 self.setUp()
