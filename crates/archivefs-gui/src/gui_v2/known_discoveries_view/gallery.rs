@@ -4,12 +4,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownFit, KnownTier, MuseumKind,
-};
+use archivefs_core::patch_manager::{KnownDiscoveries, KnownDiscovery, KnownTier, MuseumKind};
 use eframe::egui;
 
-use super::{Game, KnownView, Load, RowEnv, game_sha1, row};
+use super::{Game, KnownView, Load, RowEnv, row};
 use crate::gui_v2::museum_library::known_game;
 use crate::ui::neon;
 use crate::ui::page_kit::{self as kit, Chip};
@@ -367,7 +365,15 @@ impl KnownView {
             return;
         };
         let game = self.gallery.owned.get(&id).and_then(|&i| games.get(i));
-        let fit = game.map(|game| entry.fit(game_sha1(game).as_deref()));
+        // The same answer the list view gives for this copy.
+        let found = game.zip(self.list()).and_then(|(game, list)| {
+            list.for_game(&known_game(game))
+                .into_iter()
+                .find(|found| found.entry.id == entry.id)
+                .map(|found| (found.fit(), found.gap))
+        });
+        let fit = found.as_ref().map(|(fit, _)| *fit);
+        let gap = found.and_then(|(_, gap)| gap);
         let mut open = true;
         let mut want = None;
         let screen = ctx.screen_rect().size();
@@ -384,7 +390,7 @@ impl KnownView {
                     explore: &mut self.explore,
                     want: &mut want,
                 };
-                row(ui, entry, fit, false, &mut env);
+                row(ui, entry, fit, gap.as_ref(), &mut env);
             });
         if want.is_some() {
             self.play(ctx, entry, games);
