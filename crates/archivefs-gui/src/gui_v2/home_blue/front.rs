@@ -34,7 +34,7 @@ pub(in crate::gui_v2) const EXPLORE_TOOLS: &str = "Explore Tools";
 pub(in crate::gui_v2) const RECENTLY_PLAYED: &str = "Recently Played";
 
 /// EmuWiz's own picture: an original night scene with the owner's Mr Wizzy.
-pub(super) const HERO: &[u8] = include_bytes!("../../../assets/emuwiz_home_hero.jpg");
+pub(in crate::gui_v2) const HERO: &[u8] = include_bytes!("../../../assets/emuwiz_home_hero.jpg");
 /// The owner's Mr Wizzy, waist up on a clear background.
 pub(super) const WIZZY: &[u8] = include_bytes!("../../../assets/emuwiz_home_wizzy.webp");
 
@@ -71,7 +71,7 @@ enum Art {
 
 /// A bundled picture, decoded once on a worker thread. `None` until then; its
 /// place is kept and shows the plain surface.
-pub(super) fn bundled_art(
+pub(in crate::gui_v2) fn bundled_art(
     context: &egui::Context,
     name: &'static str,
     bytes: &'static [u8],
@@ -140,7 +140,11 @@ pub(super) fn hero_height(width: f32, compact: bool) -> f32 {
     }
 }
 
-fn paint_hero(painter: &egui::Painter, rect: Rect, art: Option<&egui::TextureHandle>) {
+pub(in crate::gui_v2) fn paint_hero(
+    painter: &egui::Painter,
+    rect: Rect,
+    art: Option<&egui::TextureHandle>,
+) {
     let radius = CornerRadius::same(neon::RADIUS);
     let base = blue::DEEP_BACKGROUND;
     painter.rect_filled(rect, radius, base);
@@ -211,7 +215,7 @@ pub(super) fn grouped(number: usize) -> String {
 
 /// "just now", "2h ago", "Yesterday", "5 days ago"; nothing for a time that
 /// is not in the past.
-pub(super) fn played_ago(then: i64, now: i64) -> Option<String> {
+pub(in crate::gui_v2) fn played_ago(then: i64, now: i64) -> Option<String> {
     let seconds = now.checked_sub(then).filter(|seconds| *seconds >= 0)?;
     let (minutes, hours, days) = (seconds / 60, seconds / 3600, seconds / 86_400);
     Some(match (minutes, hours, days) {
@@ -226,7 +230,7 @@ pub(super) fn played_ago(then: i64, now: i64) -> Option<String> {
 
 /// A game on the Recently Played row, and when (if EmuWiz recorded it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PlayedGame {
+pub(in crate::gui_v2) struct PlayedGame {
     pub id: i64,
     pub at: Option<i64>,
 }
@@ -234,7 +238,10 @@ pub(super) struct PlayedGame {
 /// Games from EmuWiz's own sessions (which have times), then RetroArch's
 /// history (which has none), each game once. Launches that never started and
 /// games whose name play history may not show are left out.
-pub(super) fn played_games(sessions: &[ShownSession], retroarch: &[i64]) -> Vec<PlayedGame> {
+pub(in crate::gui_v2) fn played_games(
+    sessions: &[ShownSession],
+    retroarch: &[i64],
+) -> Vec<PlayedGame> {
     let mut games: Vec<PlayedGame> = Vec::new();
     let recorded = sessions
         .iter()
@@ -552,24 +559,30 @@ impl App {
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
-            for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
+            ui.horizontal_wrapped(|ui| {
+                open = neon::outline_button(ui, None, "Review game folders").clicked();
                 ui.label(
-                    RichText::new(storage_line(finding, *games))
-                        .size(page_kit::BODY)
-                        .color(blue::BODY_TEXT),
+                    RichText::new("Nothing has been removed from your library.")
+                        .size(page_kit::SMALL)
+                        .color(blue::SECONDARY_TEXT),
                 );
-            }
-            let more = found.len().saturating_sub(MAX_STORAGE_LINES);
-            if more > 0 {
-                let folders = if more == 1 { "folder" } else { "folders" };
-                ui.label(RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY));
-            }
-            ui.label(
-                RichText::new("Nothing has been removed from your library.")
-                    .size(page_kit::SMALL)
-                    .color(blue::SECONDARY_TEXT),
-            );
-            open = neon::outline_button(ui, None, "Review game folders").clicked();
+            });
+            ui.collapsing("Show folders", |ui| {
+                for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
+                    ui.label(
+                        RichText::new(storage_line(finding, *games))
+                            .size(page_kit::BODY)
+                            .color(blue::BODY_TEXT),
+                    );
+                }
+                let more = found.len().saturating_sub(MAX_STORAGE_LINES);
+                if more > 0 {
+                    let folders = if more == 1 { "folder" } else { "folders" };
+                    ui.label(
+                        RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY),
+                    );
+                }
+            });
         });
         ui.add_space(GAP);
         if open {
@@ -719,7 +732,7 @@ impl App {
 
     /// One cover card. The whole card is one button that opens the game's
     /// page; it never starts the game.
-    fn home_game_card(
+    pub(in crate::gui_v2) fn home_game_card(
         &mut self,
         ui: &mut egui::Ui,
         game: &super::super::library::Game,
@@ -878,7 +891,12 @@ impl App {
 
 /// Mr Wizzy standing out above his speech strip, his name, his words and an
 /// optional action. True when the action was clicked.
-fn wizzy_strip(ui: &mut egui::Ui, pictured: bool, words: &str, action: Option<&str>) -> bool {
+pub(in crate::gui_v2) fn wizzy_strip(
+    ui: &mut egui::Ui,
+    pictured: bool,
+    words: &str,
+    action: Option<&str>,
+) -> bool {
     const FIGURE: f32 = 176.0;
     const STRIP: f32 = 112.0;
     const PAD: f32 = 16.0;
@@ -982,7 +1000,12 @@ fn figure_look(label: &str) -> (NavIcon, Color32) {
 }
 
 /// The hover edge and keyboard focus ring of a whole-card button.
-pub(super) fn lit_edge(ui: &egui::Ui, response: &egui::Response, radius: f32, accent: Color32) {
+pub(in crate::gui_v2) fn lit_edge(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    radius: f32,
+    accent: Color32,
+) {
     if response.hovered() {
         ui.painter().rect_stroke(
             response.rect,

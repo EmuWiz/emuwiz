@@ -239,7 +239,12 @@ fn present_cover_and_screenshot_name_their_saved_source() {
             has(&strings, "From a saved image on this computer"),
             "blue={blue}: {strings:?}"
         );
-        assert!(has(&strings, "Screenshot 1 of 1"), "blue={blue}");
+        let one = if blue {
+            "1 screenshot. Press it to enlarge."
+        } else {
+            "Screenshot 1 of 1"
+        };
+        assert!(has(&strings, one), "blue={blue}: {strings:?}");
         assert!(!has(&strings, "No cover saved"), "blue={blue}");
         assert!(!has(&strings, "can't be shown"), "blue={blue}");
     }
@@ -394,8 +399,12 @@ fn screenshots_load_one_until_asked_then_step_by_keyboard() {
         put(&mut app, Kind::Screenshot(ordinal), ready(&context));
     }
     let strings = settled(&context, &mut app, DESKTOP);
-    assert!(has(&strings, "Screenshot 1 of 3"), "{strings:?}");
-    assert!(has(&strings, "Show all screenshots (3)"));
+    assert!(
+        has(&strings, "3 screenshots. Press one to enlarge."),
+        "{strings:?}"
+    );
+    // All three are already on the page.
+    assert!(!has(&strings, "Show all screenshots"));
     assert!(
         !has(&strings, "Next screenshot"),
         "thumbnails wait until asked for"
@@ -422,4 +431,153 @@ fn screenshots_load_one_until_asked_then_step_by_keyboard() {
     run(&context, &mut app, vec![key(egui::Key::Enter)]);
     let strings = settled(&context, &mut app, DESKTOP);
     assert!(has(&strings, "Screenshot 2 of 3"), "{strings:?}");
+}
+
+// --- the same page at the sizes a 1920x1080 window has at 80%, 100%, 150% --
+
+const SCALES: [(u32, [f32; 2]); 3] = [
+    (80, [2385.0, 1307.0]),
+    (100, [1908.0, 1046.0]),
+    (150, [1272.0, 697.0]),
+];
+
+fn events(
+    context: &egui::Context,
+    app: &mut App,
+    size: [f32; 2],
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+            events,
+            ..Default::default()
+        },
+        |context| app.show_with_shortcuts(context),
+    )
+}
+
+/// Tabs to the control named `label` and presses Enter, the way a person
+/// without a mouse does. Fails when it cannot be reached.
+fn press(context: &egui::Context, app: &mut App, size: [f32; 2], label: &str) {
+    for _ in 0..250 {
+        let output = events(context, app, size, vec![key(egui::Key::Tab)]);
+        if output.platform_output.events.iter().any(|event| {
+            matches!(event, egui::output::OutputEvent::FocusGained(info)
+                if info.label.as_deref() == Some(label))
+        }) {
+            events(context, app, size, vec![key(egui::Key::Enter)]);
+            frame(context, app, size);
+            frame(context, app, size);
+            return;
+        }
+    }
+    panic!("{label} could not be reached at {size:?}");
+}
+
+fn with_three(context: &egui::Context) -> App {
+    let mut index = MediaIndex::default();
+    index
+        .screenshots
+        .insert(GAME, vec![local("a"), local("b"), local("c")]);
+    let mut app = app(context, true, index);
+    for ordinal in 0..3 {
+        put(&mut app, Kind::Screenshot(ordinal), ready(context));
+    }
+    app
+}
+
+#[test]
+fn three_screenshots_enlarge_step_and_close_at_every_scale() {
+    for (percent, size) in SCALES {
+        let context = egui::Context::default();
+        let mut app = with_three(&context);
+        settled(&context, &mut app, size);
+        press(&context, &mut app, size, "Enlarge screenshot 2");
+        let strings = settled(&context, &mut app, size);
+        assert!(
+            has(&strings, "Screenshot 2 of 3"),
+            "{percent}%: {strings:?}"
+        );
+        events(&context, &mut app, size, vec![key(egui::Key::ArrowRight)]);
+        let strings = settled(&context, &mut app, size);
+        assert!(
+            has(&strings, "Screenshot 3 of 3"),
+            "{percent}%: {strings:?}"
+        );
+        // The last one goes no further.
+        events(&context, &mut app, size, vec![key(egui::Key::ArrowRight)]);
+        let strings = settled(&context, &mut app, size);
+        assert!(
+            has(&strings, "Screenshot 3 of 3"),
+            "{percent}%: {strings:?}"
+        );
+        events(&context, &mut app, size, vec![key(egui::Key::Escape)]);
+        let strings = settled(&context, &mut app, size);
+        assert!(
+            !has(&strings, "Screenshot 3 of 3"),
+            "{percent}%: {strings:?}"
+        );
+        // Looking at a picture never leaves the page.
+        assert_eq!(app.router.current, Route::Game(GAME));
+    }
+}
+
+fn exhibits(tier: &str, sha1: &str) -> String {
+    format!(
+        r#"{{"version":2,"entries":[{{"system":"Sony - PlayStation","game":"Fixture","tier":"{tier}","kind":"button_sequence","title":"Hidden room","text":"Pause, then press Select.","revision":"USA"{sha1},"tested":"emulator"}}]}}"#
+    )
+}
+
+#[test]
+fn the_museum_tile_shows_verified_exhibits_and_opens_them_at_every_scale() {
+    for (percent, size) in SCALES {
+        let context = egui::Context::default();
+        let mut app = with_three(&context);
+        app.cheats_centre
+            .known
+            .load_for_test(&exhibits("verified", ""));
+        let strings = settled(&context, &mut app, [size[0], 4000.0]);
+        assert!(
+            has(&strings, "1 verified discovery"),
+            "{percent}%: {strings:?}"
+        );
+        assert!(has(&strings, "Hidden room"), "{percent}%");
+        // Proved somewhere is not proved for this file.
+        assert!(
+            has(&strings, "Your version: not confirmed to match"),
+            "{percent}%: {strings:?}"
+        );
+        press(&context, &mut app, size, "Open its exhibits");
+        assert_eq!(
+            app.router.current,
+            Route::Tool(crate::gui_v2::routes::ToolPage::RosettaMuseum),
+            "{percent}%"
+        );
+        assert_eq!(app.cheats_centre.known.museum_game(), Some(GAME));
+        let strings = settled(&context, &mut app, [size[0], 4000.0]);
+        assert!(
+            has(&strings, "Exhibits for Fixture"),
+            "{percent}%: {strings:?}"
+        );
+        // Opened another way, the Museum is whole again.
+        app.go(Route::Home);
+        settled(&context, &mut app, size);
+        assert_eq!(app.cheats_centre.known.museum_game(), None, "{percent}%");
+    }
+}
+
+#[test]
+fn the_museum_tile_is_hidden_without_verified_exhibits() {
+    for list in [
+        r#"{"version":2,"entries":[]}"#.to_string(),
+        exhibits("lead", ""),
+        exhibits("research_note", ""),
+    ] {
+        let context = egui::Context::default();
+        let mut app = with_three(&context);
+        app.cheats_centre.known.load_for_test(&list);
+        let strings = settled(&context, &mut app, DESKTOP);
+        assert!(!has(&strings, "In the Museum"), "{list}: {strings:?}");
+    }
 }
