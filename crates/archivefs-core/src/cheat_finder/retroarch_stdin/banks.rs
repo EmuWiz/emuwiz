@@ -132,6 +132,7 @@ impl RetroArchStdinBackend {
     /// frame that runs, and only as a new key press, so a frame without it
     /// goes before. Both frames are counted.
     pub(super) fn take_banks(&mut self) -> Result<(), BackendError> {
+        use archivefs_memscan::MemoryBackend as _;
         let Some(moment) = self.paused_moment() else {
             return Ok(());
         };
