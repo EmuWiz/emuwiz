@@ -8117,6 +8117,10 @@ impl Database {
                 ) {
                     unsafe_probe = true;
                 }
+                // Behind a folder link whose disk is not connected, not
+                // finding the game says nothing about it.
+                let gone = probe == crate::emulator_environment::FsProbe::Missing
+                    && !linked.storage_is_away(&coverage.root, &path);
                 // A link row not seen this run (its target unavailable or not
                 // checked) keeps its header platform: the link is not the game.
                 if current_source.as_deref() == Some("header_identity")
@@ -8130,11 +8134,7 @@ impl Database {
                 {
                     unseen_headers.push((id, path, kind));
                 }
-                // Behind a folder link whose disk is not connected, not
-                // finding the game says nothing about it.
-                (probe == crate::emulator_environment::FsProbe::Missing
-                    && !linked.storage_is_away(&coverage.root, &path))
-                .then_some(id)
+                gone.then_some(id)
             })
             .collect();
         if unsafe_probe {
