@@ -44,17 +44,11 @@ fn a_recognised_save_is_a_candidate_with_its_integrity_kept_apart() {
     };
     assert!(game.contains("Pok"), "{game}");
     assert_eq!(integrity, Integrity::ChecksumsMatch);
-    // The same game with a stored checksum that no longer matches is still
-    // that game's structure, but never reported as intact.
+    // Generation I's checksum is part of how the Save Editor recognises it,
+    // so a save that fails it names no game (and is never reported intact).
     let mut changed = red();
     changed[0x3523] ^= 0x01;
-    match content_evidence(changed) {
-        SaveContentEvidence::Recognised { integrity, .. } => {
-            assert_eq!(integrity, Integrity::ChecksumsDiffer)
-        }
-        SaveContentEvidence::Damaged { game } => assert!(game.contains("Pok")),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(content_evidence(changed), SaveContentEvidence::Unknown);
 }
 
 #[test]

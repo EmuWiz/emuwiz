@@ -11,6 +11,7 @@ use archivefs_core::persistent_state_inventory::{PersistentStateRecord, Persiste
 use archivefs_core::save_library::save_evidence::{
     Integrity, SaveContentEvidence, file_content_evidence,
 };
+use eframe::egui;
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// Reading is bounded so a huge inventory cannot stall the worker.
