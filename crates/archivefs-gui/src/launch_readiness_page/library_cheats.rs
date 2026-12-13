@@ -122,6 +122,16 @@ pub(crate) fn has_ps2_cheats_on(request: &Pcsx2LaunchRequest) -> bool {
     })
 }
 
+/// Start the same game again without one cheat (owner 2026-12-13: an Off
+/// that cannot be live is a controlled restart).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestartWithout {
+    /// The cheat turned off, in the library too.
+    pub(crate) off: String,
+    /// The others that were on in the game, and stay on.
+    pub(crate) keep: Vec<String>,
+}
+
 /// The worker's half: decides the cheats against the exact core RetroArch
 /// will load, then starts the canonical cheat launch (or a plain one when
 /// none can be used, after saying why on the page).
@@ -129,7 +139,8 @@ pub(super) fn launch(
     request: &RetroArchLaunchRequest,
     probe: &dyn ProbeLauncher,
     environment: &DiscoveryEnvironment,
-) -> Result<(RetroArchCheatLaunch, PlayCheats), String> {
+    restart: Option<&RestartWithout>,
+) -> Result<(RetroArchCheatLaunch, Option<PlayCheats>), String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
     let command = preflight_retroarch_launch(request, &HostReadOnlyFilesystem, environment)
         .map_err(|e| refuse(format!("{e:?}")))?;
@@ -148,15 +159,35 @@ pub(super) fn launch(
             &VerifiedBuilds::at(&root),
         );
     }
-    let play = play_cheats::prepare(
+    if let Some(restart) = restart {
+        GameKey::of_file(&request.selected_content_path)
+            .and_then(|key| store.set_enabled(&key, &restart.off, false))
+            .map_err(refuse)?;
+    }
+    let play = play_cheats::prepare_with(
         &store,
         &root,
         &request.selected_content_path,
         &request.core_stem,
         &command.selection.core_library,
+        restart.map(|r| r.keep.as_slice()),
     )
-    .map_err(refuse)?
-    .ok_or_else(|| refuse("the cheats were turned off just now; press Play again".into()))?;
+    .map_err(refuse)?;
+    let Some(play) = play else {
+        if restart.is_none() {
+            return Err(refuse(
+                "the cheats were turned off just now; press Play again".into(),
+            ));
+        }
+        // That was the only cheat: the game starts as it does without any.
+        let launched = retroarch_cheats::launch_selection(
+            request,
+            retroarch_cheats::empty_selection(),
+            probe,
+            environment,
+        )?;
+        return Ok((launched, None));
+    };
     let choice = match &play.source {
         Some(source) => Some(from_library(request, source, &play)?),
         None => None,
@@ -172,7 +203,7 @@ pub(super) fn launch(
             environment,
         )?,
     };
-    Ok((launched, play))
+    Ok((launched, Some(play)))
 }
 
 /// What Game Details says when Play left out some turned-on cheats: the

@@ -56,6 +56,8 @@ pub const OTHER_GAME: &str =
 /// One of the person's saved cheats in the launch's cheat file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveCheat {
+    /// Its id in the person's cheat library.
+    pub id: String,
     pub name: String,
     /// Used once on request, never held.
     pub once: bool,
@@ -71,6 +73,7 @@ pub struct LiveCheat {
 /// What a page shows for one cheat.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveState {
+    pub id: String,
     pub name: String,
     pub once: bool,
     pub on: bool,
@@ -80,6 +83,9 @@ pub struct LiveState {
     pub problem: Option<String>,
     /// How often a one-time cheat was used in this session.
     pub used: u32,
+    /// The connection to the game was lost, so nobody knows whether it is
+    /// on. Never shown as off.
+    pub unknown: bool,
 }
 
 /// What a person can ask for; the number is the cheat's place in the list.
@@ -110,10 +116,19 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 impl LiveControls {
-    /// Every cheat's state now; `None` once the connection has ended.
-    pub fn states(&self) -> Option<Vec<LiveState>> {
+    /// Every cheat's state now. Once the connection has ended each one is
+    /// `unknown`.
+    pub fn states(&self) -> Vec<LiveState> {
         let shared = lock(&self.shared);
-        (!shared.ended).then(|| shared.cheats.clone())
+        let mut cheats = shared.cheats.clone();
+        if shared.ended {
+            for c in &mut cheats {
+                c.unknown = true;
+                c.changing = false;
+                c.problem = None;
+            }
+        }
+        cheats
     }
 
     pub fn request(&self, request: LiveRequest) {
@@ -408,6 +423,7 @@ impl Worker {
             cheats: cheats
                 .iter()
                 .map(|c| LiveState {
+                    id: c.spec.id.clone(),
                     name: c.spec.name.clone(),
                     once: c.spec.once,
                     on: c.held.iter().any(|h| *h),

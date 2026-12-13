@@ -63,6 +63,18 @@ impl StopControl {
         self.forced = Some(process.request_second_stop(Duration::ZERO));
     }
 
+    /// The same request to close, for a restart the person confirmed there.
+    /// `false`: not asked, because it was asked before or this is not
+    /// certainly RetroArch.
+    pub(super) fn close_for_restart(&mut self, process: &mut LaunchedRetroArchProcess) -> bool {
+        if self.outcome.is_some() {
+            return false;
+        }
+        self.confirmed = true;
+        self.request(process);
+        !matches!(self.outcome, None | Some(GracefulStopOutcome::Refused(_)))
+    }
+
     fn request(&mut self, process: &mut LaunchedRetroArchProcess) {
         if !self.confirmed || self.outcome.is_some() {
             return;

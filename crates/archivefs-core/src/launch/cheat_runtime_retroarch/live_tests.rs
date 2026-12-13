@@ -94,6 +94,7 @@ fn session() -> (Fake, Worker) {
         value,
     };
     let cheat = |name: &str, once, start_on, at: &[(u32, u8)]| LiveCheat {
+        id: name.into(),
         name: name.into(),
         once,
         start_on,

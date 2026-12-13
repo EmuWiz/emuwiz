@@ -157,8 +157,27 @@ pub fn prepare(
     core_stem: &str,
     core_file: &Path,
 ) -> Result<Option<PlayCheats>, String> {
+    prepare_with(store, store_root, content, core_stem, core_file, None)
+}
+
+/// [`prepare`] with exactly the cheats `on` (library ids) turned on, for a
+/// restart that keeps what the person had switched on in the game. The
+/// library is not changed.
+pub fn prepare_with(
+    store: &CheatStore,
+    store_root: &Path,
+    content: &Path,
+    core_stem: &str,
+    core_file: &Path,
+    on: Option<&[String]>,
+) -> Result<Option<PlayCheats>, String> {
     let key = GameKey::of_file(content)?;
     let mut all = store.list(&key)?;
+    if let Some(on) = on {
+        for c in &mut all {
+            c.enabled = on.contains(&c.id);
+        }
+    }
     if !all.iter().any(|c| c.enabled) {
         return Ok(None);
     }
@@ -229,6 +248,7 @@ pub fn prepare(
                 bytes.extend((op.address..).zip(value.bytes()));
             }
             play.live.push(LiveCheat {
+                id: c.id.clone(),
                 name: c.name.clone(),
                 once: c.kind == KIND_SET_ONCE,
                 start_on: c.enabled && c.kind != KIND_SET_ONCE,

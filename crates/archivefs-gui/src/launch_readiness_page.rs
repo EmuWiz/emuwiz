@@ -2995,6 +2995,8 @@ pub(crate) struct RetroArchLaunchState {
     /// out and why, for that launch only (Codex P2, #626: never silently).
     cheats_left_out: Option<(RetroArchLaunchKey, CheatsLeftOut)>,
     cheats_message: Option<String>,
+    /// Asked for and waiting for RetroArch to close normally.
+    restart: Option<(RetroArchLaunchRequest, library_cheats::RestartWithout)>,
     /// The read-only lookup of cheat sets already on this computer.
     cheat_sets: retroarch_cheat_sets::Lookup,
     /// The cheat cache the lookup reads; `None` is EmuWiz's default cache.
@@ -3268,6 +3270,7 @@ impl RetroArchLaunchState {
                             failure,
                         },
                     ));
+                    self.finish_restart();
                     true
                 } else {
                     self.tracked =
@@ -3386,6 +3389,77 @@ impl RetroArchLaunchState {
     /// RetroArch settings, saves backed up first). Every refusal happens in
     /// the worker before RetroArch starts.
     pub(crate) fn start_library_cheats(&mut self, request: RetroArchLaunchRequest) {
+        self.start_library(request, None);
+    }
+
+    /// Closes the running game normally, as Stop does, so it writes its own
+    /// save, and starts it again without the cheat `off` (a library id). No
+    /// save state is loaded or written. It is not started again when it did
+    /// not close by itself. `false`: this game is not running with cheats,
+    /// or is already being closed.
+    pub(crate) fn restart_without(&mut self, request: &RetroArchLaunchRequest, off: &str) -> bool {
+        let Some((
+            key,
+            RetroArchLaunchStage::RunningCheats {
+                session,
+                stop,
+                live,
+            },
+        )) = self.tracked.as_mut()
+        else {
+            return false;
+        };
+        if *key != RetroArchLaunchKey::from_request(request) {
+            return false;
+        }
+        let keep = live.as_ref().map_or_else(Vec::new, |live| {
+            live.states()
+                .into_iter()
+                .filter(|s| s.on && !s.once && s.id != off)
+                .map(|s| s.id)
+                .collect()
+        });
+        let Some(process) = session.process_mut() else {
+            return false;
+        };
+        if !stop.close_for_restart(process) {
+            return false;
+        }
+        let off = off.to_string();
+        self.restart = Some((
+            request.clone(),
+            library_cheats::RestartWithout { off, keep },
+        ));
+        true
+    }
+
+    /// After the game of a [`Self::restart_without`] has closed.
+    fn finish_restart(&mut self) {
+        let closed = match &self.tracked {
+            Some((_, RetroArchLaunchStage::ExitedCheats { session, stop, .. })) => Some(
+                !stop.forced()
+                    && session
+                        .receipt()
+                        .process
+                        .as_ref()
+                        .and_then(|process| process.exit.as_ref())
+                        .is_some_and(|exit| exit.success),
+            ),
+            _ => None,
+        };
+        if let Some(closed) = closed
+            && let Some((request, restart)) = self.restart.take()
+            && closed
+        {
+            self.start_library(request, Some(restart));
+        }
+    }
+
+    fn start_library(
+        &mut self,
+        request: RetroArchLaunchRequest,
+        restart: Option<library_cheats::RestartWithout>,
+    ) {
         if self.is_active() {
             return;
         }
@@ -3402,9 +3476,11 @@ impl RetroArchLaunchState {
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
             // The storage answers first, whichever page's button this was.
             let result = crate::storage_gate::before_launch(&request.selected_content_path)
-                .and_then(|()| library_cheats::launch(&request, probe.as_ref(), &environment))
+                .and_then(|()| {
+                    library_cheats::launch(&request, probe.as_ref(), &environment, restart.as_ref())
+                })
                 .map(|(launched, play)| {
-                    if let Some(note) = library_cheats::left_out_note(&play) {
+                    if let Some(note) = play.as_ref().and_then(library_cheats::left_out_note) {
                         let _ = note_sender.send(note);
                     }
                     launched
