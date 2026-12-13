@@ -467,7 +467,7 @@ impl KnownView {
             && (known_game(now) != known_game(shown)
                 || now.archive.absolute_path != shown.archive.absolute_path)
         {
-            *shown = Box::new(now.clone());
+            **shown = now.clone();
         }
     }
 
