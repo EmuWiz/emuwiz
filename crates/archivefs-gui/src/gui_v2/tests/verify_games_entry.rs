@@ -27,7 +27,7 @@ fn games() -> Vec<PersistedArchive> {
 /// The status bar along the bottom of the window, with room to spare.
 const STATUS_BAR_CLEARANCE: f32 = 64.0;
 
-fn click_text(context: &egui::Context, app: &mut App, size: [f32; 2], label: &str) {
+pub(super) fn click_text(context: &egui::Context, app: &mut App, size: [f32; 2], label: &str) {
     context.style_mut(|style| style.animation_time = 0.0);
     frame(context, app, size);
     let layout = frame(context, app, size);
@@ -115,7 +115,12 @@ fn library_verify_games_without_a_system_opens_the_platform_choice() {
         "{strings:?}"
     );
     // The system's own card, with its Identify button; no system is open.
-    assert!(strings.iter().any(|line| line == "SNES"), "{strings:?}");
+    assert!(
+        strings
+            .iter()
+            .any(|line| line == "Super Nintendo Entertainment System"),
+        "{strings:?}"
+    );
     assert!(strings.iter().any(|line| line == "Identify"), "{strings:?}");
     assert!(app.verification_job.is_none());
 }

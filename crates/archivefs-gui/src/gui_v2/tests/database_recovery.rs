@@ -324,3 +324,35 @@ fn blue_history_page_shows_the_recovery_section_for_a_pinned_database() {
         "{strings:?}"
     );
 }
+
+/// An Undo on History finishes while the restore receipts are being listed:
+/// the library is read again afterwards, not forgotten, and nothing is left
+/// saying a recovery action is running.
+#[test]
+fn a_library_reload_waits_for_the_recovery_worker_instead_of_being_lost() {
+    let context = egui::Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = super::fixture(&context);
+    app.database_recovery = State::pinned(temp.path().join("library.sqlite3"));
+    let _ = context.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.database_recovery.show(ui, false);
+        });
+    });
+    assert!(app.database_recovery.working(), "listing the receipts");
+    // Any page's request, asked once. Nothing redraws History from here on.
+    let mut due = app.library_reload_due(true);
+    let started = std::time::Instant::now();
+    while !due {
+        assert!(app.library_reload_wanted, "the request is kept");
+        assert!(started.elapsed().as_secs() < 30, "never reloaded");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        due = app.library_reload_due(false);
+    }
+    assert!(!app.database_recovery.working());
+    assert!(
+        app.notice.is_none(),
+        "no 'recovery action is running' notice"
+    );
+    assert!(!app.library_reload_due(false), "served once");
+}

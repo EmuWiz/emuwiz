@@ -1209,17 +1209,52 @@ pub fn undo_rename_by_id(
         }
         .into())
     } else {
-        Err(format!(
-            "Undo did not finish ({:?}). Open History and try Undo there.",
-            done.rollback.result
-        ))
+        Err(files_left_renamed_message(&opened))
     }
 }
 
+/// Which files an unfinished Undo left under their new names, why, and what to
+/// do: the first few by name, then a count. Read-only; never a dump of the
+/// record.
+pub fn files_left_renamed_message(transaction: &RenameTransaction) -> String {
+    use crate::dat::rename_apply::model::EntryState;
+    let left: Vec<_> = transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed
+            )
+        })
+        .collect();
+    let mut message = format!("{} file(s) could not be put back.", left.len());
+    for entry in left.iter().take(3) {
+        let why = if std::fs::symlink_metadata(&entry.destination_path).is_err() {
+            "it was moved or deleted"
+        } else if std::fs::symlink_metadata(&entry.source_path).is_ok() {
+            "something else now has its old name"
+        } else if entry.state == EntryState::Applied && entry.failure_reason.is_none() {
+            "not reached yet"
+        } else {
+            "it has changed since the rename, or could not be checked"
+        };
+        message.push_str(&format!(" {}: {why}.", entry.proposed_basename));
+    }
+    if left.len() > 3 {
+        message.push_str(&format!(" And {} more.", left.len() - 3));
+    }
+    message.push_str(
+        " Put that right, then press Undo again. If a file is gone for good, leave it: the others are already back and nothing else needs doing.",
+    );
+    message
+}
+
 /// One Undo for a whole bulk rename: when `transaction_id` is a step of a
-/// group, every step still applied is undone, last step first. It stops at
-/// the first step that cannot be undone and says so; steps already undone
-/// stay undone and steps not reached are left as they were. A rename that
+/// group, every step still applied is undone, last step first. A step that
+/// cannot be undone does not hold back the others (they are separate files,
+/// and each rollback checks its own and never overwrites); the failures are
+/// reported together at the end with what is and is not back. A rename that
 /// is not part of a group is undone like [`undo_rename_by_id`].
 pub fn undo_rename_group(
     journal_dir: &Path,
@@ -1238,6 +1273,8 @@ pub fn undo_rename_group(
     };
     let mut steps: Vec<(usize, String, bool)> = journals
         .iter()
+        // A step that never renamed anything has nothing to undo.
+        .filter(|journal| !never_changed(journal))
         .filter_map(|journal| {
             let other = rename_group_of(journal)?;
             (other.id == group.id).then(|| {
@@ -1249,22 +1286,24 @@ pub fn undo_rename_group(
         })
         .collect();
     steps.sort_by_key(|step| std::cmp::Reverse(step.0));
-    let mut undone = 0;
+    let mut failures: Vec<String> = Vec::new();
     for (step, id, settled) in &steps {
         if *settled {
             continue;
         }
-        match undo_rename_by_id(journal_dir, id, cancel) {
-            Ok(_) => undone += 1,
-            Err(why) => {
-                return Err(format!(
-                    "Step {step} of {} could not be undone: {why} {undone} later step{} {} put back; the other steps were left as they were.",
-                    group.of,
-                    if undone == 1 { "" } else { "s" },
-                    if undone == 1 { "was" } else { "were" },
-                ));
-            }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            failures.push(format!("Step {step} of {} was not started.", group.of));
+            continue;
         }
+        if let Err(why) = undo_rename_by_id(journal_dir, id, cancel) {
+            failures.push(format!(
+                "Step {step} of {} could not be undone: {why}",
+                group.of
+            ));
+        }
+    }
+    if !failures.is_empty() {
+        return Err(partly_undone_message(journal_dir, &group.id, &failures));
     }
     let applied = steps.len();
     Ok(format!(
@@ -1278,6 +1317,59 @@ pub fn undo_rename_group(
             ""
         }
     ))
+}
+
+/// A journalled step that never renamed anything: there is nothing to undo.
+pub fn never_changed(journal: &RenameTransaction) -> bool {
+    use crate::dat::rename_apply::model::{EntryState, TransactionState};
+    matches!(
+        journal.state,
+        TransactionState::Planned | TransactionState::ApplyFailed
+    ) && !journal.entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            EntryState::Applied
+                | EntryState::Applying
+                | EntryState::RollingBack
+                | EntryState::RollbackFailed
+        )
+    })
+}
+
+/// What a group Undo that could not finish left behind, read from the
+/// journals as they are now.
+fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -> String {
+    use crate::dat::rename_apply::model::EntryState;
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let (mut back, mut still, mut unsure) = (0, 0, 0);
+    for entry in journals
+        .iter()
+        .filter(|journal| rename_group_of(journal).is_some_and(|g| g.id == group))
+        .flat_map(|journal| &journal.entries)
+    {
+        match entry.state {
+            EntryState::RolledBack => back += 1,
+            EntryState::Applied | EntryState::RollbackFailed => still += 1,
+            EntryState::Applying | EntryState::RollingBack => unsure += 1,
+            _ => {}
+        }
+    }
+    let mut message = format!(
+        "This bulk rename is only partly undone: {back} file(s) are back under their old names and {still} are still renamed."
+    );
+    if unsure > 0 {
+        message.push_str(&format!(
+            " {unsure} file(s) were interrupted mid-rename and need checking."
+        ));
+    }
+    for failure in failures.iter().take(3) {
+        message.push(' ');
+        message.push_str(failure);
+    }
+    if failures.len() > 3 {
+        message.push_str(&format!(" And {} more step(s).", failures.len() - 3));
+    }
+    message
 }
 
 /// Rewrites each sheet of every disc set (atomically, only while it is still
