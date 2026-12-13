@@ -1217,7 +1217,7 @@ mod tests {
             .iter()
             .map(|name| match name.as_str() {
                 "relative_path" | "absolute_path_cached" => {
-                    format!("CAST('/nowhere/other-' || n || '.sfc' AS BLOB)")
+                    "CAST('/nowhere/other-' || n || '.sfc' AS BLOB)".to_string()
                 }
                 _ => name.clone(),
             })
