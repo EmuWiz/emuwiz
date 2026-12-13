@@ -231,7 +231,7 @@ pub use database::{
     pending_schema_migration_versions, persisted_archive_has_unknown_platform,
     platform_source_words, prepare_database_restore, prepare_journal_recovery,
     read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
-    undo_journal_recovery, upgrade_library_database,
+    undo_journal_recovery, upgrade_library_database, upgrade_library_database_if_index_only,
 };
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,

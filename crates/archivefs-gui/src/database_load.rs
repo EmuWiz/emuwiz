@@ -278,6 +278,10 @@ pub(crate) fn load_database_snapshot_at(
         });
     }
 
+    // As Blue's library loader: an index-only upgrade needs no question.
+    if let Err(error) = archivefs_core::upgrade_library_database_if_index_only(database_path) {
+        eprintln!("The library index could not be added yet: {error}");
+    }
     let health = check_database_health(database_path);
     if !health.database_exists {
         return Err(DatabaseLoadError::NotCreated {

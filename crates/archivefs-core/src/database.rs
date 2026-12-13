@@ -566,6 +566,37 @@ fn latest_known_version(migrations: &[Migration]) -> i64 {
         .unwrap_or(0)
 }
 
+/// Migrations that only add an index. A library missing nothing else holds
+/// exactly the same data in the same tables, so it is read as it is, and is
+/// upgraded (with the usual verified backup) as soon as it is loaded instead
+/// of waiting for the person to confirm a scan.
+const INDEX_ONLY_MIGRATIONS: [i64; 1] = [32];
+
+fn only_indexes_pending(migrations: &[Migration], current_version: i64) -> bool {
+    let pending = pending_migration_versions(migrations, current_version);
+    !pending.is_empty()
+        && pending
+            .iter()
+            .all(|version| INDEX_ONLY_MIGRATIONS.contains(version))
+}
+
+/// [`upgrade_library_database`], only for a library that lacks nothing but
+/// indexes. `Ok(false)` when there is nothing of that kind to do. A caller
+/// loading the library may ignore an error: the library can still be read.
+pub fn upgrade_library_database_if_index_only(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    let health = check_database_health(path);
+    if health.error.is_some()
+        || !health
+            .schema_version
+            .is_some_and(|version| only_indexes_pending(MIGRATIONS, version))
+    {
+        return Ok(false);
+    }
+    upgrade_library_database(path)?;
+    Ok(true)
+}
+
 fn pending_migration_versions(migrations: &[Migration], current_version: i64) -> Vec<i64> {
     migrations
         .iter()
@@ -1687,7 +1718,8 @@ impl Database {
                 path_lookup: Default::default(),
             });
         }
-        if current_version != expected_version {
+        if current_version != expected_version && !only_indexes_pending(MIGRATIONS, current_version)
+        {
             return Err(ArchiveFsError::Database(format!(
                 "library database schema version {current_version} is not the required current version {expected_version}; refusing to migrate or repair it during a read-only operation"
             )));
