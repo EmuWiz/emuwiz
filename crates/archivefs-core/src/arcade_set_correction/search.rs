@@ -72,6 +72,8 @@ pub(super) struct Found {
     pub(super) own_sizes: Vec<u64>,
     /// Something is missing and the collection's index is not up to date.
     pub(super) look_further: bool,
+    /// Given up before the end.
+    pub(super) unfinished: bool,
 }
 
 pub(super) struct Search {

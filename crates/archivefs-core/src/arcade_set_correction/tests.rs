@@ -38,6 +38,7 @@ def find(sets, rom, crc):
                 with zipfile.ZipFile(z) as a:
                     for i in a.infolist():
                         if i.CRC == int(crc or "0", 16): return a.read(i)
+                    if rom in a.namelist(): return a.read(rom)
 for m in [name] + devices:
     for rom in re.findall(r'<rom [^>]*/>', machines[m]):
         a = dict(re.findall(r'(\w+)="([^"]*)"', rom))
@@ -104,6 +105,7 @@ impl Bench {
         assert!(writer.wait().unwrap().success());
         bench.put("machines.xml", machines.as_bytes());
         std::fs::create_dir_all(bench.path("play")).unwrap();
+        prepared::TEST_FOLDER.with(|folder| *folder.borrow_mut() = Some(bench.path("play")));
         bench
     }
 
@@ -173,6 +175,7 @@ impl Bench {
                 folder: Some(&folder),
                 timeout,
                 cancel: &never,
+                slot: &NoSlot,
             },
             first,
         )
@@ -578,6 +581,7 @@ fn a_cancelled_check_makes_nothing() {
             folder: Some(&folder),
             timeout,
             cancel: &cancelled,
+            slot: &NoSlot,
         },
         first,
     );
@@ -623,4 +627,103 @@ fn a_file_is_found_in_a_sibling_clone_under_its_older_name() {
         bench.path("arcade/sib/ug14-vid")
     );
     assert_eq!(before, bench.listing("arcade"));
+}
+
+#[test]
+fn only_a_folder_really_inside_our_own_counts_as_prepared() {
+    let bench = Bench::new("");
+    let real = bench.path("play/emuwiz-arcade-set-gam-1/files");
+    std::fs::create_dir_all(&real).unwrap();
+    assert!(prepared::is_prepared(&real));
+    // The right name in the wrong place, and links into and out of ours.
+    let outside = bench.path("arcade/emuwiz-arcade-set-gam-1/files");
+    std::fs::create_dir_all(&outside).unwrap();
+    assert!(!prepared::is_prepared(&outside));
+    let link = bench.path("play/emuwiz-arcade-set-gam-2");
+    std::os::unix::fs::symlink(outside.parent().unwrap(), &link).unwrap();
+    assert!(!prepared::is_prepared(&link.join("files")));
+    assert!(!prepared::is_prepared(&bench.path("play/gone/files")));
+
+    let own = bench.path("arcade");
+    let paths = [outside.clone(), real.clone()];
+    let argument = crate::arcade_mame_routing::rompath_argument(&own, &paths);
+    let expected = [&real, &own, &outside].map(|path| path.to_str().unwrap());
+    assert_eq!(argument.to_str().unwrap(), expected.join(";"));
+}
+
+/// MAME takes a ZIP member of the right name even when its content is wrong.
+#[test]
+fn another_sets_zip_never_hides_the_sets_own_good_file() {
+    let bench = Bench::new(&machine(
+        "name=\"gam\"",
+        &format!(
+            "{}{}{GOOD}",
+            rom("1.bin", b"own data", ""),
+            rom("2.bin", b"borrowed", "")
+        ),
+    ));
+    bench.put("arcade/gam/1.bin", b"own data");
+    let zip = bench.zip(
+        "bios/other.zip",
+        &[("1.bin", b"not this one"), ("x", b"borrowed")],
+    );
+    let extras = [bench.path("bios")];
+    let judged = bench.judge("gam", &bench.path("arcade/gam"), &extras);
+    assert_eq!(judged.condition, ArcadeSetCondition::Corrected);
+    assert!(judged.rompaths[0].ends_with("files"), "searched first");
+    assert_eq!(
+        std::fs::read_link(judged.rompaths[0].join("gam/1.bin")).unwrap(),
+        bench.path("arcade/gam/1.bin")
+    );
+    let link = judged.rompaths[1].join("gam.zip");
+    assert_eq!(std::fs::read_link(link).unwrap(), zip);
+}
+
+#[test]
+fn mames_place_in_the_queue_is_free_while_files_are_searched() {
+    struct Counted(std::cell::RefCell<Vec<&'static str>>, bool);
+    impl MameSlot for Counted {
+        fn release(&self) {
+            self.0.borrow_mut().push("released");
+        }
+        fn take(&self) -> bool {
+            self.0.borrow_mut().push("taken");
+            self.1
+        }
+    }
+    let bench = Bench::new(&machine(
+        "name=\"gam\"",
+        &format!("{}{GOOD}", rom("new.bin", b"aaaa", "")),
+    ));
+    bench.put("arcade/gam/old.bin", b"aaaa");
+    let (exe, set, folder) = (
+        bench.path("mame"),
+        bench.path("arcade/gam"),
+        bench.path("play"),
+    );
+    let never = AtomicBool::new(false);
+    let timeout = Duration::from_secs(20);
+    for again in [true, false] {
+        let slot = Counted(Default::default(), again);
+        let judged = correct_arcade_set(
+            &CorrectionRequest {
+                executable: &exe,
+                set: "gam",
+                set_path: &set,
+                extra_rompaths: &[],
+                library: None,
+                folder: Some(&folder),
+                timeout,
+                cancel: &never,
+                slot: &slot,
+            },
+            probe_arcade_set(&exe, "gam", &set, &[], timeout, &never),
+        );
+        assert_eq!(*slot.0.borrow(), ["released", "taken"]);
+        // Stopped while it waited: no answer to remember.
+        assert_eq!(
+            (judged.condition.playable(), judged.unfinished),
+            (again, !again)
+        );
+    }
 }

@@ -98,8 +98,8 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
     Ok(disc)
 }
 
-/// Where unpacked copies are made: in the cache, never beside the game.
-pub fn disc_play_folder() -> Result<PathBuf, String> {
+/// EmuWiz's folder in the user's cache. Only its name: nothing is made.
+pub(crate) fn emuwiz_cache() -> Result<PathBuf, String> {
     let absolute = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -109,7 +109,12 @@ pub fn disc_play_folder() -> Result<PathBuf, String> {
         .or_else(|| absolute("XDG_CACHE_HOME"))
         .or_else(|| absolute("HOME").map(|home| home.join(".cache")))
         .ok_or("no cache folder is known")?;
-    let folder = cache.join("emuwiz").join("disc-play");
+    Ok(cache.join("emuwiz"))
+}
+
+/// Where unpacked copies are made: in the cache, never beside the game.
+pub fn disc_play_folder() -> Result<PathBuf, String> {
+    let folder = emuwiz_cache()?.join("disc-play");
     std::fs::create_dir_all(&folder)
         .map_err(|error| format!("the cache folder could not be made: {error}"))?;
     Ok(folder)

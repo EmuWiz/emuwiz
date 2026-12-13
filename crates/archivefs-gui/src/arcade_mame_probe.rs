@@ -590,6 +590,37 @@ fn acquire_slot(cancel: &AtomicBool) -> bool {
     true
 }
 
+/// One of the [`MAX_CONCURRENT`] places, given back when it goes.
+struct Slot<'a> {
+    cancel: &'a AtomicBool,
+    held: Cell<bool>,
+}
+
+impl archivefs_core::arcade_set_correction::MameSlot for Slot<'_> {
+    fn release(&self) {
+        if self.held.replace(false) {
+            if let Ok(mut state) = manager().state.lock() {
+                state.running = state.running.saturating_sub(1);
+            }
+            manager().changed.notify_all();
+        }
+    }
+
+    fn take(&self) -> bool {
+        if !self.held.get() {
+            self.held.set(acquire_slot(self.cancel));
+        }
+        self.held.get()
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        use archivefs_core::arcade_set_correction::MameSlot as _;
+        self.release();
+    }
+}
+
 /// Runs one probe and records the outcome. `None` when cancelled.
 fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
     let (_, set_dir, extras) = (&job.id.0, &job.id.1, &job.id.2);
@@ -617,7 +648,12 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         manager().changed.notify_all();
         return Some(probe);
     }
-    if !acquire_slot(cancel) {
+    use archivefs_core::arcade_set_correction::MameSlot as _;
+    let slot = Slot {
+        cancel,
+        held: Cell::new(false),
+    };
+    if !slot.take() {
         finish(true);
         return None;
     }
@@ -632,9 +668,10 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         cancel,
     );
     let listings = correction::listings();
-    let corrected = correction::correct(job, probe, cancel);
+    let corrected = correction::correct(job, probe, cancel, &slot);
     let probe = corrected.probe;
-    let failed = probe.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed);
+    let failed =
+        corrected.unfinished || probe.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed);
     let blocked = probe.verdict.readiness == ArcadeReadiness::Blocked;
     let dep_names = {
         use archivefs_core::arcade_mame_routing::VerifyProblemKind;
@@ -676,9 +713,7 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
         names
     };
     // Held until the parent query above, a MAME process too, has ended.
-    if let Ok(mut state) = manager().state.lock() {
-        state.running = state.running.saturating_sub(1);
-    }
+    drop(slot);
     if cancel.load(Ordering::Relaxed) {
         finish(true);
         return None;

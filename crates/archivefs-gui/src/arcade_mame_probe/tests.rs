@@ -545,7 +545,10 @@ fn a_zip_set_is_judged_by_mame_and_a_disagreement_with_the_catalogue_is_said() {
     apply_verdict(&mut plan, &probe, Some(SetState::Complete));
     assert_eq!(plan.candidates[0].readiness, LaunchReadiness::Blocked);
     let detail = &plan.candidates[0].blockers[0].detail;
-    assert!(detail.contains("namco51/51xx.bin"), "{detail}");
+    assert!(
+        detail.contains("parent or device set namco51") && detail.contains("51xx.bin"),
+        "{detail}"
+    );
     assert!(
         detail.contains("identifies this set as complete"),
         "{detail}"

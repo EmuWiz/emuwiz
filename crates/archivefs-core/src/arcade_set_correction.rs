@@ -94,6 +94,26 @@ pub struct CorrectionRequest<'a> {
     pub folder: Option<&'a Path>,
     pub timeout: Duration,
     pub cancel: &'a AtomicBool,
+    /// Gives MAME's place in the queue back while files are searched, which
+    /// needs no MAME.
+    pub slot: &'a dyn MameSlot,
+}
+
+/// A place among the MAME processes that may run at once.
+pub trait MameSlot {
+    fn release(&self);
+    /// Waits for a place again; `false` when cancelled first.
+    fn take(&self) -> bool;
+}
+
+/// For a caller that runs one check at a time.
+pub struct NoSlot;
+
+impl MameSlot for NoSlot {
+    fn release(&self) {}
+    fn take(&self) -> bool {
+        true
+    }
 }
 
 pub struct Corrected {
@@ -109,6 +129,9 @@ pub struct Corrected {
     /// Files are still missing and the whole collection has not been looked
     /// through: [`rom_index::refresh`] may find them.
     pub look_further: bool,
+    /// The search was stopped or took too long: "missing" is then no answer
+    /// to remember.
+    pub unfinished: bool,
 }
 
 /// A file MAME needs and did not accept, with its content by MAME's own data.
@@ -131,6 +154,7 @@ pub fn correct_arcade_set(request: &CorrectionRequest<'_>, first: ArcadeProbe) -
         rompaths: Vec::new(),
         relied_on: Vec::new(),
         look_further: false,
+        unfinished: false,
     };
     if first.verdict.readiness != ArcadeReadiness::Blocked {
         return simple(first, ArcadeSetCondition::Ready);
@@ -169,7 +193,13 @@ pub fn correct_arcade_set(request: &CorrectionRequest<'_>, first: ArcadeProbe) -
         .flat_map(|machine| &machine.roms)
         .filter_map(|rom| Some((rom.size_bytes?, rom.crc32.as_ref()?.to_ascii_lowercase())))
         .collect();
+    request.slot.release();
     let found = find(request, &wanted, required, near);
+    if !request.slot.take() {
+        let mut stopped = simple(first, ArcadeSetCondition::NotChecked);
+        stopped.unfinished = true;
+        return stopped;
+    }
     let look_further = found.look_further;
 
     let mut probe = first;
@@ -178,7 +208,13 @@ pub fn correct_arcade_set(request: &CorrectionRequest<'_>, first: ArcadeProbe) -
     if let Some(folder) = request.folder
         && !found.places.is_empty()
         && !request.cancel.load(Ordering::Relaxed)
-        && let Ok(ready) = prepared::prepare(folder, request, &wanted, &found.places)
+        && let Ok(ready) = prepared::prepare(
+            folder,
+            request,
+            &wanted,
+            &found.places,
+            &good_files(request, &catalogue, &wanted),
+        )
     {
         let mut paths = ready.rompaths.clone();
         paths.extend(request.extra_rompaths.iter().cloned());
@@ -216,7 +252,25 @@ pub fn correct_arcade_set(request: &CorrectionRequest<'_>, first: ArcadeProbe) -
         rompaths,
         relied_on,
         look_further: look_further && !condition.playable(),
+        unfinished: found.unfinished && !condition.playable(),
     }
+}
+
+/// The set's own loose files MAME accepted, by the names it asked for.
+fn good_files(
+    request: &CorrectionRequest<'_>,
+    catalogue: &ParsedDat,
+    wanted: &[Wanted],
+) -> Vec<(String, PathBuf)> {
+    catalogue
+        .games
+        .iter()
+        .filter(|game| game.name == request.set)
+        .flat_map(|game| &game.roms)
+        .filter(|rom| plain_name(&rom.name) && !wanted.iter().any(|item| item.name == rom.name))
+        .map(|rom| (rom.name.clone(), request.set_path.join(&rom.name)))
+        .filter(|(_, path)| path.is_file())
+        .collect()
 }
 
 /// The installed MAME's data for `name` and the devices it uses, through the
@@ -381,8 +435,15 @@ fn find(
     required: std::collections::BTreeSet<(u64, String)>,
     near: Vec<String>,
 ) -> search::Found {
-    if wanted.is_empty() || STUCK.load(Ordering::Relaxed) >= MAX_STUCK {
+    let gave_up = || search::Found {
+        unfinished: true,
+        ..Default::default()
+    };
+    if wanted.is_empty() {
         return search::Found::default();
+    }
+    if STUCK.load(Ordering::Relaxed) >= MAX_STUCK {
+        return gave_up();
     }
     let mut roots: Vec<PathBuf> = request
         .set_path
@@ -422,7 +483,7 @@ fn find(
         match receive.recv_timeout(Duration::from_millis(100)) {
             Ok(found) => return found,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return search::Found::default();
+                return gave_up();
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -431,7 +492,7 @@ fn find(
             if !finished.swap(true, Ordering::AcqRel) {
                 STUCK.fetch_add(1, Ordering::Relaxed);
             }
-            return search::Found::default();
+            return gave_up();
         }
     }
 }
