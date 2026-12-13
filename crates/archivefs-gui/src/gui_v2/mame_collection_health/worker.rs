@@ -71,6 +71,16 @@ pub(in crate::gui_v2) struct Report {
     pub json_unavailable: Option<String>,
 }
 
+/// Why reading the catalogue ended early: a cancel is said as one, not as an
+/// error's internal name.
+fn hashing_stopped(cancelled: bool, error: &dyn std::fmt::Debug) -> String {
+    if cancelled {
+        "Inspection cancelled while the catalogue was being read.".into()
+    } else {
+        format!("Catalogue hashing stopped: {error:?}")
+    }
+}
+
 pub(in crate::gui_v2) fn run(
     request: Request,
     cancel: &AtomicBool,
@@ -89,7 +99,7 @@ pub(in crate::gui_v2) fn run(
         return Err("Catalogue exceeds the bounded parser file-size limit.".into());
     }
     let hash = hash_member_stream(file.into_file(), before.bytes, cancel)
-        .map_err(|e| format!("Catalogue hashing stopped: {e:?}"))?;
+        .map_err(|e| hashing_stopped(cancel.load(Ordering::Relaxed), &e))?;
     let mut inputs = request.snapshot.inputs();
     inputs.limits.max_entries = 100_000;
     inputs.limits.max_roms_per_entry = 16_384;
@@ -306,4 +316,15 @@ pub(in crate::gui_v2) fn bounded_json(
     };
     serde_json::to_writer_pretty(&mut buffer, value).map_err(|e| e.to_string())?;
     String::from_utf8(buffer.bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_cancel_while_the_catalogue_is_read_is_said_as_a_cancel() {
+        let cancelled = super::hashing_stopped(true, &"Cancelled");
+        assert!(cancelled.contains("cancelled while"), "{cancelled}");
+        let failed = super::hashing_stopped(false, &"Io");
+        assert!(failed.contains("stopped") && failed.contains("Io"));
+    }
 }

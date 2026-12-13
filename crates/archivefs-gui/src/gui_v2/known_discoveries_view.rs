@@ -16,6 +16,9 @@ use archivefs_core::patch_manager::{
 use eframe::egui;
 
 use super::library::Game;
+use super::museum_copies::{
+    Copies, Offer, Reach, Way, checked_thing, exhibit_explorable, explorable, reach,
+};
 use super::museum_explore::Explore;
 
 mod gallery;
@@ -334,32 +337,30 @@ impl KnownView {
 
     /// The Museum page: its own header already names the page, so the
     /// repeated heading and blurb are left out and the list starts higher.
-    /// Its rooms come first; the whole list is one tab away. When a game
-    /// was chosen, only that game's exhibits are listed.
-    pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui, games: &[Game]) {
-        let game = self.museum_game.take();
-        if game.is_none() {
-            self.poll(ui.ctx());
-            self.explore.poll(ui.ctx());
-            self.poll_refresh(ui.ctx());
-            if self.show_gallery(ui, games) {
-                return;
+    /// One chosen game's exhibits come first; otherwise the rooms, with the
+    /// whole list one tab away.
+    pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
+        self.poll(ui.ctx());
+        self.explore.poll(ui.ctx());
+        self.poll_refresh(ui.ctx());
+        let Some(game) = self.museum_game.take() else {
+            if !self.show_gallery(ui) {
+                self.show_with(ui, None, false);
             }
-        }
+            return;
+        };
         let mut whole = false;
-        if let Some(game) = &game {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("Exhibits for {}", game.shown_title()))
-                        .size(kit::H3)
-                        .strong(),
-                );
-                whole = kit::secondary_button(ui, "Show the whole Museum").clicked();
-            });
-        }
-        self.show_with(ui, game.as_deref(), false);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Exhibits for {}", game.shown_title()))
+                    .size(kit::H3)
+                    .strong(),
+            );
+            whole = kit::secondary_button(ui, "Show the whole Museum").clicked();
+        });
+        self.show_with(ui, Some(&game), false);
         if !whole {
-            self.museum_game = game;
+            self.museum_game = Some(game);
         }
     }
 
@@ -494,6 +495,7 @@ impl KnownView {
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui, list: &Arc<KnownDiscoveries>, game: Option<&Game>) {
+        let copies = self.in_library.copies();
         if let Some(game) = game {
             self.match_game(list, game);
             kit::section_title(ui, "Known for this game");
@@ -520,6 +522,7 @@ impl KnownView {
                     thumbs: &mut self.thumbs,
                     folder: self.list_folder.as_deref(),
                     explore: &mut self.explore,
+                    copies: copies.as_deref(),
                     want: &mut want,
                 };
                 for (entry, fit, gap) in &self.for_game {
@@ -535,7 +538,7 @@ impl KnownView {
                         .size(kit::SMALL),
                     );
                 }
-                if let Some(entry) = want {
+                if let Some((entry, _)) = want {
                     let rom = game.archive.absolute_path.clone();
                     self.explore
                         .start(ui.ctx(), &entry, rom, self.list_folder.clone());
@@ -622,11 +625,13 @@ impl KnownView {
                     thumbs: &mut self.thumbs,
                     folder: self.list_folder.as_deref(),
                     explore: &mut self.explore,
+                    copies: copies.as_deref(),
                     want: &mut want,
                 };
                 for entry in &featured {
                     row(ui, entry, None, None, &mut env);
                 }
+                self.start_wanted(ui.ctx(), want);
             }
             return;
         }
@@ -647,13 +652,27 @@ impl KnownView {
             thumbs: &mut self.thumbs,
             folder: self.list_folder.as_deref(),
             explore: &mut self.explore,
+            copies: copies.as_deref(),
             want: &mut want,
         };
         for entry in &self.found {
             row(ui, entry, None, None, &mut env);
         }
+        self.start_wanted(ui.ctx(), want);
+    }
+
+    /// Starts the exhibit whose button was pressed, with the copy it named.
+    fn start_wanted(&mut self, ctx: &egui::Context, want: Want) {
+        if let Some((entry, Some(rom))) = want {
+            self.explore
+                .start(ctx, &entry, rom, self.list_folder.clone());
+        }
     }
 }
+
+/// The discovery to explore, and the copy when an exhibit chose it (`None`:
+/// the game whose page this is).
+type Want = Option<(KnownDiscovery, Option<PathBuf>)>;
 
 /// A status chip that moves to the next line when it would not fit. Without
 /// this a chip at the end of a full line is squeezed to a sliver and wraps
@@ -754,44 +773,45 @@ fn explore_section(
     fit: Option<KnownFit>,
     env: &mut RowEnv<'_>,
 ) {
-    // Only a verified discovery with a recipe is offered; notes and leads
-    // that merely carry launch data stay cards to read.
-    if entry.launch.is_none()
-        || entry.compat_limit().is_some()
-        || entry.tier() != Some(KnownTier::Verified)
-        || entry.restoration_blocked().is_some()
-    {
+    if !explorable(entry) {
         return;
     }
-    match fit {
-        None => {
-            ui.label(
-                egui::RichText::new("Open this game's own page to explore it with your copy.")
-                    .size(kit::SMALL)
-                    .color(blue::SECONDARY_TEXT),
-            );
-            return;
-        }
-        Some(KnownFit::Exact) => {}
-        // A disc is rarely hashed in the library; Explore hashes it itself
-        // before anything starts.
-        Some(KnownFit::Unchecked)
-            if entry
-                .launch
-                .as_ref()
-                .is_some_and(|l| ["pcsx_rearmed_libretro", "pcsx2"].contains(&l.core.as_str())) => {
-        }
-        Some(_) => {
-            ui.label(
-                egui::RichText::new(
-                    "Explore needs your game file to be the exact version this was verified on.",
-                )
+    let quiet = |ui: &mut egui::Ui, text: String| {
+        ui.label(
+            egui::RichText::new(text)
                 .size(kit::SMALL)
                 .color(blue::SECONDARY_TEXT),
-            );
-            return;
+        );
+    };
+    // Where each button starts: this page's own game, or the copies that fit
+    // an exhibit shown without one.
+    let mut copies = Vec::new();
+    let checked_first = match fit {
+        Some(fit) => match reach(entry, fit) {
+            Reach::Exact => false,
+            Reach::CheckFirst => true,
+            Reach::No => {
+                let why =
+                    "Explore needs your game file to be the exact version this was verified on.";
+                return quiet(ui, why.into());
+            }
+        },
+        None if !exhibit_explorable(entry) => {
+            let why = "Only tested in an emulator core so far. Its game's own page can try it.";
+            return quiet(ui, why.into());
         }
-    }
+        None => match env.copies.map(|copies| copies.offer(entry)) {
+            None => return quiet(ui, "Looking for this in your library…".into()),
+            Some(Offer::No(why)) => return quiet(ui, why),
+            Some(Offer::Copies {
+                copies: found,
+                checked_first,
+            }) => {
+                copies = found;
+                checked_first
+            }
+        },
+    };
     if entry.loading_level() == KnownLoading::Headless {
         ui.label(
             egui::RichText::new(
@@ -809,23 +829,48 @@ fn explore_section(
         );
     }
     let mine = env.explore.entry() == Some(entry.id.as_str());
-    let button = if fit == Some(KnownFit::Exact) && entry.restoration.is_some() {
-        "Try it"
-    } else if fit == Some(KnownFit::Exact) {
-        "Explore this in a disposable session"
-    } else {
-        ui.label(
-            egui::RichText::new(
-                "Your disc's checksum is not known yet. It is checked first, and nothing starts \
-                 unless it is the exact version this was verified on.",
-            )
-            .size(kit::SMALL)
-            .color(blue::SECONDARY_TEXT),
+    let thing = checked_thing(entry);
+    let button = if checked_first {
+        quiet(
+            ui,
+            format!(
+                "Your {thing}'s checksum is not known yet. It is checked first, and nothing \
+                 starts unless it is the exact version this was verified on."
+            ),
         );
-        "Check my disc, then explore"
+        format!("Check my {thing}, then explore")
+    } else {
+        if entry.restoration.is_some() {
+            "Try it"
+        } else {
+            "Explore this in a disposable session"
+        }
+        .to_string()
     };
-    if kit::primary_button(ui, button).clicked() && !env.explore.busy() {
-        *env.want = Some(entry.clone());
+    if let [first, _, ..] = copies.as_slice() {
+        let first = first.title.clone();
+        let count = copies.len();
+        quiet(
+            ui,
+            format!("You have {count} copies of {first}. Choose one:"),
+        );
+        for copy in &copies {
+            let folder = copy.path.parent().unwrap_or(&copy.path).display();
+            if kit::primary_button(ui, &format!("Explore {}", copy.title)).clicked()
+                && !env.explore.busy()
+            {
+                *env.want = Some((entry.clone(), Some(copy.path.clone())));
+            }
+            quiet(ui, format!("In {folder}"));
+        }
+    } else {
+        let only = copies.first();
+        if let Some(copy) = only {
+            quiet(ui, format!("In your library: {}", copy.title));
+        }
+        if kit::primary_button(ui, &button).clicked() && !env.explore.busy() {
+            *env.want = Some((entry.clone(), only.map(|copy| copy.path.clone())));
+        }
     }
     if env.explore.busy() && !mine {
         ui.label(
@@ -836,8 +881,10 @@ fn explore_section(
         match &*env.explore {
             Explore::Preparing { .. } => {
                 ui.label(
-                    egui::RichText::new("Checking your game and core, then starting RetroArch…")
-                        .size(kit::BODY),
+                    egui::RichText::new(
+                        "Checking your game, then starting it… A disc can take a minute or two.",
+                    )
+                    .size(kit::BODY),
                 );
             }
             Explore::Running { instructions, .. } => {
@@ -893,7 +940,7 @@ fn row(
             wrap_chip(ui, tier.label(), chip);
             for kind in entry.kinds() {
                 match kind {
-                    MuseumKind::Playable => wrap_chip(ui, "Playable", Chip::Good),
+                    MuseumKind::Playable => wrap_chip(ui, Way::of(entry).label(), Chip::Good),
                     MuseumKind::Documented => wrap_chip(ui, "Documented", Chip::Neutral),
                     MuseumKind::Mystery => wrap_chip(ui, "Unsolved mystery", Chip::Attention),
                     MuseumKind::Limited => wrap_chip(ui, "Emulator limit", Chip::Problem),
@@ -964,6 +1011,8 @@ fn row(
             ui.label(
                 egui::RichText::new(if entry.recipe_verified_in_retroarch() {
                     "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
+                } else if entry.launch.as_ref().is_some_and(|l| l.core == "scummvm") {
+                    "Recipe checked in ScummVM itself."
                 } else {
                     "Recipe checked in the test host only. Not yet shown working through EmuWiz."
                 })
@@ -1138,8 +1187,11 @@ struct RowEnv<'a> {
     thumbs: &'a mut Thumbs,
     folder: Option<&'a Path>,
     explore: &'a mut Explore,
+    /// The player's copies for exhibits shown without a game; `None` until
+    /// the library has been looked through.
+    copies: Option<&'a Copies>,
     /// Set when the person pressed Explore on an entry.
-    want: &'a mut Option<KnownDiscovery>,
+    want: &'a mut Want,
 }
 
 fn safe_id(id: &str) -> bool {
@@ -1273,6 +1325,7 @@ mod tests {
                             thumbs: &mut thumbs,
                             folder: None,
                             explore: &mut explore,
+                            copies: None,
                             want: &mut want,
                         };
                         for entry in list.search("", 10) {

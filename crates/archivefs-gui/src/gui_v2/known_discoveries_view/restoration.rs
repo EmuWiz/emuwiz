@@ -374,6 +374,7 @@ mod tests {
                         thumbs: &mut Default::default(),
                         folder: None,
                         explore: &mut Default::default(),
+                        copies: None,
                         want: &mut None,
                     };
                     super::rooms(ui, &entry, &it, &mut env);

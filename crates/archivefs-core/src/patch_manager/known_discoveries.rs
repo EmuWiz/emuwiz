@@ -307,8 +307,9 @@ impl KnownLaunch {
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
         };
-        // `pcsx2` is the one standalone emulator a recipe may name.
-        if !((self.core == "pcsx2" || self.core.ends_with("_libretro")) && plain(&self.core, "_")) {
+        // `pcsx2` and `scummvm` are the standalone programs a recipe may name.
+        let standalone = ["pcsx2", "scummvm"].contains(&self.core.as_str());
+        if !((standalone || self.core.ends_with("_libretro")) && plain(&self.core, "_")) {
             return Err(LaunchRefusal::CoreName);
         }
         if self.core_options.len() > MAX_LAUNCH_OPTIONS {
@@ -438,16 +439,6 @@ impl KnownDiscovery {
             }
             _ => Fit::Unchecked,
         }
-    }
-
-    /// Whether a library game on `platform` with this title is named by the
-    /// entry. A name is a hint only: Explore still checks the file itself.
-    pub fn is_named_by(&self, platform: &str, title: &str) -> bool {
-        let wanted = normalise(without_game_extension(title));
-        !wanted.is_empty()
-            && crate::canonical_platform_for_alias(&self.system)
-                == crate::canonical_platform_for_alias(platform)
-            && self.names(&wanted)
     }
 
     /// Screenshot names that are safe to join to the evidence folder: bare

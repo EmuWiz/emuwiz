@@ -267,6 +267,14 @@ fn find_pcsx2(
     Ok((bios, Runner::Flatpak { program, user_dir }))
 }
 
+/// The ScummVM that Play uses. The launcher checks its version and that it
+/// recognises the game.
+fn find_scummvm() -> Result<(PathBuf, Runner), String> {
+    let program = archivefs_core::scummvm_detection::resolve_scummvm_executable()
+        .ok_or("ScummVM was not found. Install it (version 2.8.0 or newer), then try again.")?;
+    Ok((program.clone(), Runner::Native { program }))
+}
+
 fn find_runner(home: Option<&Path>) -> Result<Runner, String> {
     let user_dir = home.map(|h| h.join(".local/share/flatpak"));
     let flatpak = Path::new("/usr/bin/flatpak");
@@ -317,6 +325,41 @@ fn passthrough_env() -> Vec<(OsString, OsString)> {
     .collect()
 }
 
+/// The disc a discovery was made on, from a playlist that names every disc of
+/// its game. The launcher checks that disc itself, like any other.
+fn disc_in_playlist(playlist: &Path, game: &str) -> Result<PathBuf, String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(playlist)
+        .and_then(|file| file.take(64 * 1024).read_to_string(&mut text))
+        .map_err(|why| format!("Your game's playlist could not be read: {why}"))?;
+    let discs: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let number = game
+        .to_ascii_lowercase()
+        .split_once("disc ")
+        .and_then(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(1_usize);
+    let name = number
+        .checked_sub(1)
+        .and_then(|at| discs.get(at))
+        .ok_or_else(|| format!("This needs disc {number}, and your playlist does not name it."))?;
+    // Only a disc beside the playlist or below it.
+    let plain = |part| matches!(part, std::path::Component::Normal(_));
+    if !Path::new(name).components().all(plain) {
+        return Err("Your game's playlist points outside its own folder.".into());
+    }
+    Ok(playlist.with_file_name(name))
+}
+
 const ARCHIVE_SUFFIXES: [&str; 5] = ["zip", "7z", "rar", "tar", "gz"];
 
 pub(super) fn run(
@@ -330,6 +373,21 @@ pub(super) fn run(
         return fail(
             "This discovery has no launch recipe yet. Read its steps and try it yourself.".into(),
         );
+    };
+    let disc;
+    let rom = if rom
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
+    {
+        match disc_in_playlist(rom, &entry.game) {
+            Ok(path) => {
+                disc = path;
+                disc.as_path()
+            }
+            Err(why) => return fail(why),
+        }
+    } else {
+        rom
     };
     if rom
         .extension()
@@ -347,6 +405,8 @@ pub(super) fn run(
     // emulator build is checked instead of a core file.
     let found = if launch.core == "pcsx2" {
         find_pcsx2(launch, home.as_deref())
+    } else if launch.core == "scummvm" {
+        find_scummvm()
     } else {
         find_core(&launch.core, &launch.core_sha256, home.as_deref())
             .and_then(|core| Ok((core, find_runner(home.as_deref())?)))
@@ -570,6 +630,27 @@ mod tests {
         std::fs::create_dir(&live).unwrap();
         retire_stale_sessions(parent);
         assert!(!stale.exists() && live.exists());
+    }
+
+    #[test]
+    fn a_playlist_gives_the_disc_the_discovery_was_made_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("Zed (USA).m3u");
+        std::fs::write(
+            &list,
+            "#EXTM3U\nZed (Disc 1).chd\r\n\ndiscs/Zed (Disc 2).chd\n",
+        )
+        .unwrap();
+        let disc = |game: &str| disc_in_playlist(&list, game);
+        assert_eq!(disc("Zed (USA)"), Ok(dir.path().join("Zed (Disc 1).chd")));
+        let second = dir.path().join("discs/Zed (Disc 2).chd");
+        assert_eq!(disc("Zed (USA) (Disc 2)"), Ok(second.clone()));
+        assert_eq!(disc("Zed (NA - Disc 2)"), Ok(second));
+        assert!(disc("Zed (USA) (Disc 3)").unwrap_err().contains("disc 3"));
+        std::fs::write(&list, "../elsewhere.chd\n").unwrap();
+        assert!(disc("Zed").unwrap_err().contains("outside"));
+        std::fs::write(&list, "/elsewhere.chd\n").unwrap();
+        assert!(disc("Zed").unwrap_err().contains("outside"));
     }
 
     #[test]

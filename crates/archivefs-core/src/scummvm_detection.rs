@@ -694,8 +694,15 @@ pub fn scummvm_version(executable: &Path) -> Option<String> {
     let _ = fs::remove_file(&config);
     let output = output.ok()?;
     let text = std::str::from_utf8(&output).ok()?;
-    let first_line = text.lines().next()?.trim();
-    (!first_line.is_empty()).then(|| first_line.to_string())
+    // With a configuration it has not seen before, the real program first says
+    // "Creating configuration file: <path>"; the version is on the next line.
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    let version = std::iter::once(first)
+        .chain(lines)
+        .find(|line| line.starts_with("ScummVM "))
+        .unwrap_or(first);
+    Some(version.to_string())
 }
 
 fn isolated_config_path() -> PathBuf {
@@ -1845,9 +1852,10 @@ mod tests {
     const UNUSUAL_USER_CONFIG: &str = "# my notes - keep me\n[scummvm]\nzz_last = 1\n   aa_first=2   \n; a comment\n\n[mygame]\npath = /games/x\n\n";
 
     /// A fake ScummVM whose `--version` does what the real one does: it loads
-    /// and re-saves a configuration. With `--config=<file>` that is the throwaway
-    /// file; without it, it is the (embedded) user configuration, which it
-    /// normalises by sorting the lines. Every call's arguments are recorded.
+    /// and re-saves a configuration, and says so first when the file is new.
+    /// With `--config=<file>` that is the throwaway file; without it, it is the
+    /// (embedded) user configuration, which it normalises by sorting the lines.
+    /// Every call's arguments are recorded.
     #[cfg(unix)]
     fn config_rewriting_fake(dir: &Path, user_config: &Path, exit_code: i32) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -1855,7 +1863,7 @@ mod tests {
         fs::write(
             &exe,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncfg='{user}'\nfor a in \"$@\"; do case \"$a\" in --config=*) cfg=\"${{a#--config=}}\";; esac; done\nif [ -e \"$cfg\" ]; then sort \"$cfg\" > \"$cfg.tmp\" && mv \"$cfg.tmp\" \"$cfg\"; else echo '[scummvm]' > \"$cfg\"; fi\n[ {code} -eq 0 ] && echo 'ScummVM 2.8.0 (test)'\nexit {code}\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncfg='{user}'\nfor a in \"$@\"; do case \"$a\" in --config=*) cfg=\"${{a#--config=}}\";; esac; done\nif [ -e \"$cfg\" ]; then sort \"$cfg\" > \"$cfg.tmp\" && mv \"$cfg.tmp\" \"$cfg\"; else echo \"Creating configuration file: $cfg\"; echo '[scummvm]' > \"$cfg\"; fi\n[ {code} -eq 0 ] && echo 'ScummVM 2.8.0 (test)'\nexit {code}\n",
                 log = dir.join("calls.log").display(),
                 user = user_config.display(),
                 code = exit_code,

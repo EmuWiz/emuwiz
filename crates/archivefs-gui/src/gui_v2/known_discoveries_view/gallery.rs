@@ -1,15 +1,15 @@
 //! The Museum's rooms: the entries the list marks as exhibits, shown as cards
-//! with their own screenshot. A Play or Explore button is offered only for a
-//! game in the library that the discovery was verified on.
-use std::collections::HashMap;
+//! with their own screenshot. Play or Explore starts the copy in the library that
+//! the discovery was verified on; without one the card says why.
 use std::sync::Arc;
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownFit, KnownTier, MuseumKind, RestorationOrigin,
+    KnownDiscoveries, KnownDiscovery, KnownTier, MuseumKind, RestorationOrigin,
 };
 use eframe::egui;
 
-use super::{Game, KnownView, Load, RowEnv, Thumbs, game_sha1, row};
+use super::{KnownView, Load, RowEnv, Thumbs, Want, row};
+use crate::gui_v2::museum_copies::{Copies, Offer, Way, exhibit_explorable};
 use crate::ui::neon;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
@@ -53,9 +53,6 @@ pub(super) struct Gallery {
     /// The entry whose full card is open.
     open: Option<String>,
     exhibits: Option<Arc<Vec<KnownDiscovery>>>,
-    /// Exhibit id to library game, for the library it was worked out from.
-    owned: HashMap<String, usize>,
-    owned_for: Option<(usize, usize)>,
 }
 
 fn room_order(name: &str) -> (usize, &str) {
@@ -88,39 +85,9 @@ fn sorted(list: &KnownDiscoveries, keep: fn(&KnownDiscovery) -> bool) -> Vec<Kno
     found
 }
 
-/// Only a verified discovery with a recipe, outside the open questions.
+/// Open questions are never started, whatever their entry carries.
 fn can_explore(entry: &KnownDiscovery) -> bool {
-    entry.section != MYSTERIES
-        && entry.launch.is_some()
-        && entry.compat_limit().is_none()
-        && entry.restoration_blocked().is_none()
-        && entry.tier() == Some(KnownTier::Verified)
-}
-
-/// The library game each playable exhibit was verified on: its exact file, or
-/// for a PlayStation disc (rarely hashed) its name; Explore hashes it first.
-fn owned_games(exhibits: &[KnownDiscovery], games: &[Game]) -> HashMap<String, usize> {
-    let hashes: Vec<Option<String>> = games.iter().map(game_sha1).collect();
-    exhibits
-        .iter()
-        .filter(|entry| can_explore(entry))
-        .filter_map(|entry| {
-            let disc = entry
-                .launch
-                .as_ref()
-                .is_some_and(|l| l.core == "pcsx_rearmed_libretro");
-            let exact = hashes
-                .iter()
-                .position(|sha1| sha1.is_some() && entry.fit(sha1.as_deref()) == KnownFit::Exact);
-            let index = exact.or_else(|| {
-                (0..games.len()).find(|&i| {
-                    disc && hashes[i].is_none()
-                        && entry.is_named_by(&games[i].platform, &games[i].title)
-                })
-            })?;
-            Some((entry.id.clone(), index))
-        })
-        .collect()
+    entry.section != MYSTERIES && exhibit_explorable(entry)
 }
 
 impl Gallery {
@@ -193,7 +160,7 @@ pub(super) fn picture(
 impl KnownView {
     /// Draws the Museum's rooms. False when the whole list should be drawn
     /// instead: it is not loaded, has no exhibits, or was asked for.
-    pub(super) fn show_gallery(&mut self, ui: &mut egui::Ui, games: &[Game]) -> bool {
+    pub(super) fn show_gallery(&mut self, ui: &mut egui::Ui) -> bool {
         let Load::Ready(list) = &self.load else {
             return false;
         };
@@ -256,8 +223,6 @@ impl KnownView {
                     self.gallery.shown = 0;
                     self.gallery.system = None;
                     self.gallery.open = None;
-                    // Worked out for the other tab's entries.
-                    self.gallery.owned_for = None;
                 }
             }
         });
@@ -268,19 +233,16 @@ impl KnownView {
         // new exhibits, rooms and systems without a rebuild.
         self.refresh_controls(ui);
         if self.gallery.tab == Tab::Vault {
-            self.rooms(ui, &vault, games);
+            self.rooms(ui, &vault);
         } else {
-            self.rooms(ui, &exhibits, games);
+            self.rooms(ui, &exhibits);
         }
         true
     }
 
-    fn rooms(&mut self, ui: &mut egui::Ui, exhibits: &[KnownDiscovery], games: &[Game]) {
-        let library = (games.as_ptr() as usize, games.len());
-        if self.gallery.owned_for != Some(library) {
-            self.gallery.owned = owned_games(exhibits, games);
-            self.gallery.owned_for = Some(library);
-        }
+    fn rooms(&mut self, ui: &mut egui::Ui, exhibits: &[KnownDiscovery]) {
+        let copies = self.in_library.copies();
+        let copies = copies.as_deref();
         let mut rooms: Vec<(&str, usize)> = Vec::new();
         for entry in exhibits {
             match rooms.last_mut() {
@@ -347,7 +309,7 @@ impl KnownView {
         let mut play = None;
         kit::card_grid(ui, "museum_cards", CARD_WIDTH, shown, |ui, index| {
             let entry = chosen[index];
-            self.card(ui, entry, &mut play);
+            self.card(ui, entry, copies, &mut play);
         });
         if shown < chosen.len()
             && kit::secondary_button(ui, &format!("Show more ({} left)", chosen.len() - shown))
@@ -355,10 +317,8 @@ impl KnownView {
         {
             self.gallery.shown = shown + PAGE;
         }
-        if let Some(entry) = play {
-            self.play(ui.ctx(), &entry, games);
-        }
-        self.open_card(ui.ctx(), exhibits, games);
+        self.start_wanted(ui.ctx(), play);
+        self.open_card(ui.ctx(), exhibits, copies);
         self.thumbs.show_enlarged(ui.ctx());
     }
 
@@ -399,27 +359,12 @@ impl KnownView {
         });
     }
 
-    fn play(&mut self, ctx: &egui::Context, entry: &KnownDiscovery, games: &[Game]) {
-        let Some(game) = self
-            .gallery
-            .owned
-            .get(&entry.id)
-            .and_then(|&i| games.get(i))
-        else {
-            return;
-        };
-        let rom = game.archive.absolute_path.clone();
-        self.explore
-            .start(ctx, entry, rom, self.list_folder.clone());
-        // The full card says what the session is doing.
-        self.gallery.open = Some(entry.id.clone());
-    }
-
     fn card(
         &mut self,
         ui: &mut egui::Ui,
         entry: &KnownDiscovery,
-        play: &mut Option<KnownDiscovery>,
+        copies: Option<&Copies>,
+        play: &mut Want,
     ) {
         let folder = self.list_folder.as_deref();
         let first = entry.evidence_files().first().copied();
@@ -443,6 +388,23 @@ impl KnownView {
                 Chip::Attention
             },
         );
+        let way = if entry.section == MYSTERIES {
+            Way::Read
+        } else {
+            Way::of(entry)
+        };
+        // A restoration's own chip already says what it is.
+        if entry.restoration.is_none() {
+            kit::status_chip(
+                ui,
+                way.label(),
+                match way {
+                    Way::Direct | Way::Restoration => Chip::Good,
+                    Way::Guided => Chip::Attention,
+                    Way::Read => Chip::Neutral,
+                },
+            );
+        }
         ui.label(
             egui::RichText::new(&entry.title)
                 .size(kit::BODY)
@@ -455,29 +417,65 @@ impl KnownView {
                 .color(blue::SECONDARY_TEXT),
         );
         ui.label(egui::RichText::new(blurb(entry)).size(kit::SMALL));
+        let offer = copies
+            .filter(|_| can_explore(entry))
+            .map(|copies| copies.offer(entry));
         ui.horizontal_wrapped(|ui| {
-            if self.gallery.owned.contains_key(&entry.id) {
-                let label = if entry.explore == "play" {
+            if let Some(Offer::Copies { copies, .. }) = &offer {
+                let word = if entry.restoration.is_some() {
+                    "Try it"
+                } else if entry.explore == "play" {
                     "Play"
                 } else {
                     "Explore"
                 };
+                // Several copies: the full card lists them to choose from.
+                let one = copies.len() == 1;
+                let label = if one {
+                    word.to_string()
+                } else {
+                    format!("{word}: choose a copy ({})", copies.len())
+                };
                 if ui
-                    .add_enabled_ui(!self.explore.busy(), |ui| kit::primary_button(ui, label))
+                    .add_enabled_ui(!self.explore.busy(), |ui| kit::primary_button(ui, &label))
                     .inner
                     .clicked()
                 {
-                    *play = Some(entry.clone());
+                    if one {
+                        *play = Some((entry.clone(), Some(copies[0].path.clone())));
+                    }
+                    // The full card also says what the session is doing.
+                    self.gallery.open = Some(entry.id.clone());
                 }
             }
             if kit::secondary_button(ui, "Details").clicked() {
                 self.gallery.open = Some(entry.id.clone());
             }
         });
+        let why = match offer {
+            Some(Offer::No(why)) => Some(why),
+            Some(Offer::Copies { .. }) => None,
+            None if entry.tier() == Some(KnownTier::Verified) && !can_explore(entry) => {
+                Some("To read: there is no tested way to open this one from here yet.".into())
+            }
+            None => None,
+        };
+        if let Some(why) = why {
+            ui.label(
+                egui::RichText::new(why)
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
     }
 
     /// The exhibit's full card, with everything the list view shows.
-    fn open_card(&mut self, ctx: &egui::Context, exhibits: &[KnownDiscovery], games: &[Game]) {
+    fn open_card(
+        &mut self,
+        ctx: &egui::Context,
+        exhibits: &[KnownDiscovery],
+        copies: Option<&Copies>,
+    ) {
         let Some(id) = self.gallery.open.clone() else {
             return;
         };
@@ -485,40 +483,34 @@ impl KnownView {
             self.gallery.open = None;
             return;
         };
-        let game = self.gallery.owned.get(&id).and_then(|&i| games.get(i));
-        let fit = game.map(|game| entry.fit(game_sha1(game).as_deref()));
         let mut open = true;
         let mut want = None;
         let screen = ctx.screen_rect().size();
-        egui::Window::new(if entry.restoration.is_some() {
-            "Restoration"
+        let (title, width) = if entry.restoration.is_some() {
+            ("Restoration", (screen.x * 0.8).min(1100.0))
         } else {
-            "Exhibit"
-        })
-        .open(&mut open)
-        .collapsible(false)
-        .default_width(if entry.restoration.is_some() {
-            (screen.x * 0.8).min(1100.0)
-        } else {
-            (screen.x * 0.6).min(760.0)
-        })
-        .max_height(screen.y * 0.8)
-        .vscroll(true)
-        .show(ctx, |ui| {
-            let mut env = RowEnv {
-                thumbs: &mut self.thumbs,
-                folder: self.list_folder.as_deref(),
-                explore: &mut self.explore,
-                want: &mut want,
-            };
-            match &entry.restoration {
-                Some(it) => super::restoration::page(ui, entry, it, fit, &mut env),
-                None => row(ui, entry, fit, None, &mut env),
-            }
-        });
-        if want.is_some() {
-            self.play(ctx, entry, games);
-        }
+            ("Exhibit", (screen.x * 0.6).min(760.0))
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(width)
+            .max_height(screen.y * 0.8)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                let mut env = RowEnv {
+                    thumbs: &mut self.thumbs,
+                    folder: self.list_folder.as_deref(),
+                    explore: &mut self.explore,
+                    copies,
+                    want: &mut want,
+                };
+                match &entry.restoration {
+                    Some(it) => super::restoration::page(ui, entry, it, None, &mut env),
+                    None => row(ui, entry, None, None, &mut env),
+                }
+            });
+        self.start_wanted(ctx, want);
         if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.gallery.open = None;
         }
@@ -571,33 +563,5 @@ mod tests {
             total += vault.iter().filter(|e| gallery.keeps(e)).count();
         }
         assert_eq!(total, 2);
-    }
-
-    #[test]
-    fn play_is_offered_only_for_the_exact_file_it_was_verified_on() {
-        use crate::gui_v2::library::Library;
-        use crate::gui_v2::tests::archive;
-
-        let sha1 = "a".repeat(40);
-        let list = parse_known_discoveries(
-            format!(
-                r#"{{"version":2,"entries":[{{"id":"l","system":"Sega - Mega Drive - Genesis","game":"A","tier":"verified","kind":"note","title":"Room","section":"Lost Levels","sha1":"{sha1}","launch":{{"core":"genesis_plus_gx_libretro"}}}}]}}"#
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        let found = exhibits(&list);
-        let mut library = Library::new(vec![archive(1, "A", Some("MegaDrive"))]);
-        assert!(
-            owned_games(&found, &library.games).is_empty(),
-            "a name is not enough"
-        );
-        library.games[0].saved_hashes = Some(
-            archivefs_core::dat::library_identity_summary::LibraryItemHashes {
-                sha1: Some(sha1),
-                ..Default::default()
-            },
-        );
-        assert_eq!(owned_games(&found, &library.games).get("l"), Some(&0));
     }
 }

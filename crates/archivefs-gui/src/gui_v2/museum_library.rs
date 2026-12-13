@@ -14,6 +14,7 @@ use eframe::egui;
 
 use super::App;
 use super::library::{Game, Library};
+use super::museum_copies::Copies;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
 
@@ -21,8 +22,8 @@ use crate::ui::theme::blue;
 const MAX_GAMES: usize = 12;
 
 /// Files whose own checksum is not the checksum of the game inside them.
-const CONTAINERS: [&str; 12] = [
-    "zip", "7z", "rar", "gz", "tar", "lha", "chd", "rvz", "wbfs", "cso", "pbp", "cue",
+const CONTAINERS: [&str; 13] = [
+    "zip", "7z", "rar", "gz", "tar", "lha", "chd", "rvz", "wbfs", "cso", "pbp", "cue", "m3u",
 ];
 
 /// What the library has saved about `game`, for matching discoveries only.
@@ -74,20 +75,26 @@ struct Found {
 }
 
 #[derive(Debug, Default)]
-struct Answer {
+pub(super) struct Answer {
     games: Vec<Found>,
     verified: usize,
+    /// For each exhibit, the copies it could be explored with.
+    pub(super) copies: Arc<Copies>,
     /// How many games the library had.
     looked_at: usize,
 }
 
-fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
+pub(super) fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
     let started = Instant::now();
     let mut games: Vec<Found> = Vec::new();
+    let mut copies = Copies::default();
     for game in &library.games {
         let found = list.for_game(&known_game(game));
         if found.is_empty() {
             continue;
+        }
+        for found in &found {
+            copies.add(found.entry, game, found.fit(), found.gap.clone());
         }
         let verified = found.iter().filter(|found| found.verified()).count();
         games.push(Found {
@@ -119,6 +126,7 @@ fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
     Answer {
         games,
         verified,
+        copies: Arc::new(copies),
         looked_at: library.games.len(),
     }
 }
@@ -134,6 +142,11 @@ pub(super) struct InLibrary {
 }
 
 impl InLibrary {
+    /// Each exhibit's copies; `None` until the first look is done.
+    pub(super) fn copies(&self) -> Option<Arc<Copies>> {
+        self.answer.as_ref().map(|answer| answer.copies.clone())
+    }
+
     /// Starts a look when the library or the list is another one than last
     /// time, and takes in a finished one.
     fn follow(
@@ -256,12 +269,22 @@ impl InLibrary {
 }
 
 impl App {
-    pub(super) fn museum_library(&mut self, ui: &mut egui::Ui) {
-        let Some(list) = self.cheats_centre.known.list().cloned() else {
-            return;
-        };
+    /// Keeps what the exhibits know about the library up to date, on every
+    /// page that shows them. False until a list is loaded.
+    pub(super) fn follow_discoveries(&mut self, context: &egui::Context) -> bool {
         let known = &mut self.cheats_centre.known;
-        known.in_library.follow(ui.ctx(), &self.library, &list);
+        let Some(list) = known.list().cloned() else {
+            return false;
+        };
+        known.in_library.follow(context, &self.library, &list);
+        true
+    }
+
+    pub(super) fn museum_library(&mut self, ui: &mut egui::Ui) {
+        if !self.follow_discoveries(ui.ctx()) {
+            return;
+        }
+        let known = &mut self.cheats_centre.known;
         // One game's exhibits are open: they come first on the page.
         if known.museum_game().is_some() {
             known.update_museum_game(&self.library);
