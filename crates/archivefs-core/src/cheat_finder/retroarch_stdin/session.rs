@@ -58,8 +58,10 @@ use std::time::Duration;
 use crate::launch::cheat_runtime_retroarch::{SeedOutcome, compose_base_config};
 
 use super::backend::{RetroArchStdinBackend, StdinOptions};
+use super::build_check::Trust;
 use super::bus::{DBUS_DAEMON, PrivateBus};
 use super::child::{FinderChild, QUIT_WAIT, StopOutcome, TERM_WAIT};
+use super::flatpak::FlatpakRetroArch;
 use super::link::Link;
 use super::live::{LiveCore, LiveProcess};
 use crate::cheat_finder::core_ram;
@@ -1576,6 +1578,18 @@ fn options_for_content(options: &[CoreOption], content: &Path) -> Vec<CoreOption
 }
 
 /// [`prepare`] with the real config already read once.
+/// The core file RetroArch loads: the player's own (read only), or the copy
+/// in scratch that the Flatpak's sandbox can see.
+fn core_to_run(launch: &FinderLaunch) -> PathBuf {
+    match (
+        FlatpakRetroArch::of(&launch.program),
+        launch.core.file_name(),
+    ) {
+        (Some(_), Some(name)) => launch.scratch.join(super::flatpak::CORE_DIR).join(name),
+        _ => launch.core.clone(),
+    }
+}
+
 fn prepare_seeded(
     launch: &FinderLaunch,
     seed_read: SeedRead,
@@ -1585,8 +1599,13 @@ fn prepare_seeded(
     refuse_multi_file(&launch.content)?;
     refuse_puae_reference(&launch.core, &launch.content)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let core_info = resolve_core_info(&launch.core, seed_read.text.as_deref(), home.as_deref())
-        .map_err(FinderStartError::CoreInfo)?;
+    let flatpak = FlatpakRetroArch::of(&launch.program);
+    let mut core_info = match &flatpak {
+        // Its settings name folders inside the sandbox; its files are here.
+        Some(app) => resolve_core_info_in(&launch.core, None, None, &[&app.info_dir()]),
+        None => resolve_core_info(&launch.core, seed_read.text.as_deref(), home.as_deref()),
+    }
+    .map_err(FinderStartError::CoreInfo)?;
     log::info!(
         "cheat finder: core folder {}, core info folder {}",
         core_info.cores_dir.display(),
@@ -1595,6 +1614,22 @@ fn prepare_seeded(
     for sub in SUBDIRS {
         fs::create_dir(launch.scratch.join(sub))
             .map_err(|e| FinderStartError::Scratch(format!("{sub}: {e}")))?;
+    }
+    let core = core_to_run(launch);
+    if flatpak.is_some() {
+        let folder = launch.scratch.join(super::flatpak::CORE_DIR);
+        fs::create_dir(&folder)
+            .map_err(|e| FinderStartError::Scratch(format!("{}: {e}", folder.display())))?;
+        let mut budget = COPY_LIMIT;
+        copy_in(&launch.core, &folder, &mut budget)?;
+        if let Some(stem) = launch.core.file_stem() {
+            let info = Path::new(stem).with_extension("info");
+            copy_in(&core_info.info_dir.join(info), &folder, &mut budget)?;
+        }
+        core_info = CoreInfo {
+            cores_dir: folder.clone(),
+            info_dir: folder,
+        };
     }
     // Controller profiles, filtered (read-only on the originals). A failure
     // leaves the controller unmapped, never a RetroArch action on a button.
@@ -1698,7 +1733,7 @@ fn prepare_seeded(
         OsString::from("--config"),
         config.clone().into_os_string(),
         OsString::from("-L"),
-        launch.core.clone().into_os_string(),
+        core.into_os_string(),
         content.into_os_string(),
     ]);
     Ok((config, args, outcome, seeded))
@@ -1732,6 +1767,8 @@ pub struct FinderSession {
     held: Vec<Held>,
     /// The player's progress this session started from (evidence only).
     progress: Vec<SeededFile>,
+    /// Which programs values may be changed with ([`super::build_check`]).
+    trust: Trust,
 }
 
 /// W3: a value the session holds, written again on every freeze tick
@@ -1833,18 +1870,39 @@ impl FinderSession {
             })?;
         let bus = PrivateBus::start(&launch.dbus_daemon, &launch.scratch, runtime)
             .map_err(FinderStartError::Bus)?;
-        let env = launch
+        let mut env = launch
             .environment
             .pairs(&launch.scratch.join("home"), bus.address());
+        let (mut program, mut args) = (launch.program.clone(), args);
+        if let Some(app) = FlatpakRetroArch::of(&launch.program) {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let shown = &launch.environment;
+            let plan = app
+                .plan(
+                    &launch.scratch,
+                    args,
+                    &shown.path,
+                    home.as_deref(),
+                    shown.display.is_some() || shown.wayland_display.is_some(),
+                )
+                .and_then(|plan| {
+                    env.extend(plan.environment.iter().cloned());
+                    FlatpakRetroArch::prove(&plan, &env, &launch.scratch).map(|()| plan)
+                })
+                .map_err(FinderStartError::Config)?;
+            (program, args) = (plan.program, plan.arguments);
+        }
         // R0: recorded just before RetroArch starts and loads the core. A
         // failure does not stop a read-only session; it only means this
         // session can never write (logged once).
-        let core_identity =
-            CoreIdentity::record(&launch.core, &launch.scratch.join(CORE_OPTIONS_FILE));
+        let core_identity = CoreIdentity::record(
+            &core_to_run(&launch),
+            &launch.scratch.join(CORE_OPTIONS_FILE),
+        );
         if let Err(why) = &core_identity {
             log::info!("cheat finder: core identity not recorded, no writes: {why}");
         }
-        let (mut child, stdin, stdout) = match FinderChild::spawn(&launch.program, &args, &env) {
+        let (mut child, stdin, stdout) = match FinderChild::spawn(&program, &args, &env) {
             Ok(spawned) => spawned,
             Err(error) => {
                 let bus = bus.stop();
@@ -1875,6 +1933,7 @@ impl FinderSession {
                     .file_name()
                     .map(|n| launch.scratch.join("content").join(n)),
                 progress,
+                trust: Trust::default(),
             }),
             Err(error) => {
                 // The link (and its stdin) is gone; stop without QUIT. Wait
@@ -1926,12 +1985,16 @@ impl FinderSession {
             return Err("this session's writes are already bound".into());
         }
         if let Some(binding) = core_ram::binding(profile_id) {
-            return match self.read_ram_binding(finder_session, binding) {
-                Ok(bound) => {
+            let ready = self
+                .read_ram_binding(finder_session, binding)
+                .and_then(|bound| {
                     self.write_bound = Some(bound);
-                    Ok(())
-                }
+                    super::build_check::known(self, finder_session, binding)
+                });
+            return match ready {
+                Ok(()) => Ok(()),
                 Err(why) => {
+                    self.write_bound = None;
                     self.write_lock.close(&why);
                     Err(why)
                 }
@@ -1957,11 +2020,33 @@ impl FinderSession {
         }
     }
 
+    pub(super) fn trust(&self) -> &Trust {
+        &self.trust
+    }
+
+    /// Set before [`Self::write_binding`].
+    pub fn set_trust(&mut self, trust: Trust) {
+        self.trust = trust;
+    }
+
+    /// The SHA-256 of the running RetroArch and of the core it loaded, as
+    /// this bound session recorded them.
+    pub(super) fn programs(&self) -> Result<(String, String), String> {
+        let live = self
+            .write_bound
+            .as_ref()
+            .and_then(|b| b.ram.as_ref())
+            .ok_or("the running programs were not recorded")?;
+        let core = self.core_identity.as_ref().map_err(String::clone)?;
+        let hex = core.core_sha256().iter().map(|b| format!("{b:02x}"));
+        Ok((live.live.exe_sha256().to_string(), hex.collect()))
+    }
+
     /// Stage A: binds a CORE_RAM session (read only). The memory was verified
     /// when the session started (R1): the measured work memory first, then
     /// only save RAM, which is never written;
-    /// the running program, the mapped core and the core file must be the
-    /// measured ones (M1); the game must be the session's own copy (system,
+    /// the running program and the mapped core are recorded, and held to
+    /// what is known of them after this ([`super::build_check::known`]); the game must be the session's own copy (system,
     /// CRC of the file) and on the machine's positive list (N1).
     fn read_ram_binding(
         &mut self,
@@ -1976,18 +2061,7 @@ impl FinderSession {
             _ => return Err("the game's memory was not verified".into()),
         }
         let core = self.core_identity.as_ref().map_err(String::clone)?;
-        let hex = |h: &[u8]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        if hex(&core.core_sha256()) != binding.core_sha256 {
-            return Err(
-                "this version of the core is not the measured one, so nothing is changed".into(),
-            );
-        }
         let live = LiveProcess::record(self.child.pid(), core.core_dev_ino())?;
-        if live.exe_sha256() != binding.exe_sha256 {
-            return Err(
-                "this version of RetroArch is not the measured one, so nothing is changed".into(),
-            );
-        }
         let status = self
             .backend
             .content_status()

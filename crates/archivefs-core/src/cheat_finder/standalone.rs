@@ -69,7 +69,7 @@ pub struct Preflight {
 pub const PREFLIGHT_WAIT: Duration = Duration::from_secs(60);
 
 /// Runs `preflight` to its end, or stops it after [`PREFLIGHT_WAIT`].
-fn proven(
+pub(crate) fn proven(
     program: &Path,
     preflight: &Preflight,
     environment: &[(OsString, OsString)],

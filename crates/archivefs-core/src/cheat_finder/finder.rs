@@ -28,6 +28,7 @@ use serde_json::{Value as Json, json};
 use super::cheat_store::CheatStore;
 use super::kept_log::{self, KEPT_LOG_LINES};
 use super::profiles::{Area, Basis, Profile, core_stem};
+use super::retroarch_stdin::build_check;
 use super::retroarch_stdin::bus::DBUS_DAEMON;
 use super::retroarch_stdin::{
     CLOSED_NOTICE, CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError,
@@ -35,6 +36,7 @@ use super::retroarch_stdin::{
 };
 use super::scratch_cleanup::{Discard, ScratchFolder};
 use super::script::{Command, Compare, HELP, Start};
+use super::verified_builds::VerifiedBuilds;
 use super::workshop::Workshop;
 
 /// What the run is for.
@@ -1552,6 +1554,21 @@ impl FinderRun {
             )
             .map_err(fail)?,
         );
+        // A RetroArch or core that is new here is checked first, by itself.
+        let builds = CheatStore::default_root()
+            .ok()
+            .filter(|_| args.mode == Mode::Find)
+            .map(|root| VerifiedBuilds::at(&root));
+        let build_note = builds.as_ref().and_then(|builds| {
+            build_check::before_start(
+                args.profile,
+                &args.retroarch,
+                &core,
+                &args.scratch_parent,
+                &args.environment,
+                builds,
+            )
+        });
         let scratch = ScratchFolder::create(&args.scratch_parent)
             .map_err(|e| fail(format!("scratch folder: {e}")))?;
         let launch = FinderLaunch {
@@ -1613,6 +1630,9 @@ impl FinderRun {
                 });
             }
         };
+        if let Some(builds) = builds {
+            session.set_trust(build_check::Trust::Checked(builds));
+        }
         let blind = args.blind;
         let applied = apply_profile(args.profile, session.backend());
         let mut regions = match applied {
@@ -1661,6 +1681,12 @@ impl FinderRun {
             let _ = write!(started.text, "\nNote: {note}");
             if let Some(map) = started.json.as_object_mut() {
                 map.insert("banks".into(), json!(note));
+            }
+        }
+        if let Some(note) = build_note {
+            let _ = write!(started.text, "\nNote: {note}");
+            if let Some(map) = started.json.as_object_mut() {
+                map.insert("build_check".into(), json!(note));
             }
         }
         let search = Search::new(args.profile, report.identity.clone(), blind);

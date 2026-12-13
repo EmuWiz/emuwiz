@@ -167,6 +167,20 @@ fn only_the_proved_part_is_searched() {
 
 /// N6: anything but one plain registration set, at the right moment, refuses
 /// the session.
+/// RetroArch 1.22 drops the colon after `[RCHEEVOS]` (measured 2026-12-13);
+/// its version alone refuses nothing.
+#[test]
+fn the_memory_report_of_retroarch_1_22_is_read() {
+    let newer = ROW.replace("[RCHEEVOS]:", "[RCHEEVOS]");
+    assert_ne!(newer, ROW);
+    let ram = MockRam {
+        log_instead: Some(vec![newer]),
+        ..snes()
+    };
+    let (b, _h) = connect("snes-snes9x", ram).unwrap();
+    assert!(b.ram_map().is_some());
+}
+
 #[test]
 fn a_session_is_refused_unless_the_memory_report_is_exact() {
     let instead = |lines: &[&str]| MockRam {

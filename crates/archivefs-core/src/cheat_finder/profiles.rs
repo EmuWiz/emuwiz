@@ -282,7 +282,7 @@ const fn ram_profile(
             paused_stable: Measured::NO,
         },
         notes: &[
-            "Work RAM only, as RetroArch reports it for the running game (RetroArch 1.21.0).",
+            "Work RAM only, as RetroArch reports it for the running game.",
             "Values change one byte at a time (also 16-bit values on the N64, and 16- and 32-bit values on the DS with melonDS, each as one change), in plain game files only.",
             "If RetroArch restarts the game or sets up its memory again at the very moment of a change, that one change (one byte; up to two on the N64, four on the DS) may land in the restarted game. The session's saves are copies; yours are not touched.",
         ],

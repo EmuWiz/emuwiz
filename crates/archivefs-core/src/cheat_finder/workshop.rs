@@ -2609,9 +2609,21 @@ impl Workshop {
     }
 
     /// §9.3: recorded with the running core, or one measured compatible,
-    /// or (W6) re-verified here on it, for this cheat only.
+    /// or (W6) re-verified here on it, for this cheat only; or both cores'
+    /// addresses were proved the same.
     fn offered(&self, c: &SavedCheat) -> bool {
-        c.verified_for(self.running_core.as_deref())
+        let Some(running) = self.running_core.as_deref() else {
+            return false;
+        };
+        c.verified_for(Some(running))
+            || self.store_root.as_ref().is_ok_and(|root| {
+                super::retroarch_stdin::build_check::carries_over(
+                    &c.profile,
+                    &c.core_sha256,
+                    running,
+                    &super::verified_builds::VerifiedBuilds::at(root),
+                )
+            })
     }
 
     /// W6: may this cheat be chosen for play here? Verified, this machine,

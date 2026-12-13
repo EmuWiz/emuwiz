@@ -87,10 +87,12 @@ pub(in crate::gui_v2) fn resolve_launch(
             e.detail
         )
     })?;
-    if !is_program(&command.executable) {
+    let retroarch =
+        archivefs_core::cheat_finder::retroarch_stdin::flatpak::own_program(&command.executable)?;
+    if !is_program(&retroarch) {
         return Err(
-            "The Cheat Finder needs RetroArch's own program, not a script or a Flatpak, so \
-             that closing the game reaches RetroArch itself."
+            "The Cheat Finder needs RetroArch's own program, not a script, so that closing \
+             the game reaches RetroArch itself."
                 .into(),
         );
     }
@@ -101,7 +103,7 @@ pub(in crate::gui_v2) fn resolve_launch(
         &DiscoveryEnvironment::from_process_environment(),
     );
     Ok(LaunchPaths {
-        retroarch: command.executable,
+        retroarch,
         core: command.selection.core_library,
         content: command.selection.content_path,
         seed_config: request.expected_configuration_file.clone(),

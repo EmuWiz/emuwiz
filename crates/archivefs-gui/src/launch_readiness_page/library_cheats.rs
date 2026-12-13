@@ -14,6 +14,8 @@ use super::retroarch_cheats::{self, Choice, Row};
 use archivefs_core::cheat_finder::cheat_store::{CheatStore, GameKey};
 use archivefs_core::cheat_finder::native_export;
 use archivefs_core::cheat_finder::play_cheats::{self, PlayCheats};
+use archivefs_core::cheat_finder::retroarch_stdin::{build_check, flatpak::own_program};
+use archivefs_core::cheat_finder::verified_builds::VerifiedBuilds;
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::DiscoveryEnvironment;
 use archivefs_core::game_identity::{
@@ -133,6 +135,19 @@ pub(super) fn launch(
         .map_err(|e| refuse(format!("{e:?}")))?;
     let root = CheatStore::default_root().map_err(refuse)?;
     let store = CheatStore::open(&root).map_err(refuse)?;
+    // After an update of the core, before the game starts: the cheats saved
+    // with the old one stay usable when the check passes.
+    if let (Ok(on), Ok(retroarch)) = (
+        GameKey::of_file(&request.selected_content_path).and_then(|k| store.list(&k)),
+        own_program(&command.executable),
+    ) {
+        build_check::before_play(
+            &on,
+            &retroarch,
+            &command.selection.core_library,
+            &VerifiedBuilds::at(&root),
+        );
+    }
     let play = play_cheats::prepare(
         &store,
         &root,

@@ -70,9 +70,7 @@ use archivefs_memscan::{
 use super::link::{Link, MAX_LINE, Noise};
 use super::protocol::{ContentStatus, MAX_ADDRESS, MemoryReply, Request, Status};
 use super::registrations::{ErrorLog, Seen};
-use crate::cheat_finder::core_ram::{
-    Binding, Layout, MAX_READ, RETROARCH_VERSION, RamMap, RamRead,
-};
+use crate::cheat_finder::core_ram::{Binding, Layout, MAX_READ, RamMap, RamRead};
 
 /// A counter in game memory expected to move by one each frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,15 +646,6 @@ impl RetroArchStdinBackend {
     ) -> Result<(), BackendError> {
         let no = |why: String| BackendError::Refused(why);
         let log = log.ok_or_else(|| no("RetroArch's log is not read live".into()))?;
-        if self.report.frontend_version.as_deref() != Some(RETROARCH_VERSION) {
-            return Err(no(format!(
-                "this memory can only be read with RetroArch {RETROARCH_VERSION}; this one reports {}",
-                self.report
-                    .frontend_version
-                    .as_deref()
-                    .unwrap_or("no version")
-            )));
-        }
         if self.report.system_label.as_deref() != Some(binding.system) {
             return Err(no(format!(
                 "RetroArch reports system {:?}, not {:?}",

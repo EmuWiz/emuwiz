@@ -51,7 +51,9 @@ pub struct LiveProcess {
 }
 
 impl LiveProcess {
+    /// `pid` is the emulator, or the launcher that started it (Flatpak).
     pub fn record(pid: u32, core: (u64, u64)) -> Result<Self, String> {
+        let pid = with_core(pid, core).unwrap_or(pid);
         let proc = PathBuf::from(format!("/proc/{pid}"));
         let no = |e: std::io::Error| format!("the running emulator could not be read: {e}");
         let mut file = fs::File::open(proc.join("exe")).map_err(no)?;
@@ -100,6 +102,33 @@ impl LiveProcess {
         }
         mapped(&String::from_utf8_lossy(&maps), self.core)
     }
+}
+
+/// The process at or below `pid` that has loaded `core`.
+fn with_core(pid: u32, core: (u64, u64)) -> Option<u32> {
+    const MOST: usize = 64;
+    let mut look = vec![pid];
+    let mut at = 0;
+    while let Some(&pid) = look.get(at) {
+        at += 1;
+        let maps = fs::read(format!("/proc/{pid}/maps")).unwrap_or_default();
+        if mapped(&String::from_utf8_lossy(&maps), core).is_ok() {
+            return Some(pid);
+        }
+        let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for thread in threads.flatten() {
+            let children = fs::read_to_string(thread.path().join("children")).unwrap_or_default();
+            look.extend(
+                children
+                    .split_whitespace()
+                    .filter_map(|c| c.parse::<u32>().ok()),
+            );
+        }
+        look.truncate(MOST);
+    }
+    None
 }
 
 /// `maps` has code of the file `core` (device, inode), and of no other file

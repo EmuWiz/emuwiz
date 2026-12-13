@@ -6,6 +6,13 @@
 //! own compatibility check has passed, may be used. A pass is remembered
 //! for that exact build, so the check is not repeated. Nothing here stops
 //! an update, and ordinary play never asks.
+//!
+//! [`CheckedBuild`] is the fuller answer (owner 2026-12-13): what was found
+//! for one exact combination of programs, operation by operation, by one
+//! version of the check. An update changes a program's hash, so its answer is
+//! simply not here and the check runs again; nothing has to be approved or
+//! added by a developer. Only answers are kept: a check that could not be
+//! carried out is not one, and is tried again next time.
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -25,9 +32,59 @@ pub struct VerifiedBuild {
     pub checked_at_unix: u64,
 }
 
+/// What a check found for one operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Works,
+    /// Tried, and it does not work. Why, for people.
+    Fails(String),
+    /// Not tried. Why, for people. Never shown as working.
+    NotChecked(String),
+}
+
+impl Verdict {
+    pub fn works(&self) -> bool {
+        *self == Self::Works
+    }
+}
+
+/// What one check found for one exact combination of programs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckedBuild {
+    /// The Cheat Finder profile, e.g. `mega-drive-genesis-plus-gx`.
+    pub backend: String,
+    /// What was running: the SHA-256 of each program file, or a Flatpak
+    /// commit, always in the same order for one backend.
+    pub parts: Vec<String>,
+    /// The version of the check. A newer check asks again.
+    pub check: u32,
+    /// The game's memory can be read and searched.
+    pub search: Verdict,
+    /// A change arrives, and stays inside the game's memory.
+    pub write: Verdict,
+    /// Every address means the same as on the builds EmuWiz was tested with,
+    /// so a cheat saved there can be used here.
+    pub layout: Verdict,
+    /// A held value is let go when its cheat is turned off.
+    pub release: Verdict,
+    pub checked_at_unix: u64,
+}
+
+/// Answers kept; the oldest go first.
+const MAX_CHECKED: usize = 256;
+
 #[derive(Default, Serialize, Deserialize)]
 struct Stored {
     builds: Vec<VerifiedBuild>,
+    #[serde(default)]
+    checked: Vec<CheckedBuild>,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The builds remembered under one EmuWiz data folder.
@@ -88,11 +145,6 @@ impl VerifiedBuilds {
         if !plain_build(build) || !plain_build(backend) {
             return Err("this build has no plain id to remember".into());
         }
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.folder)
-            .map_err(|e| format!("{}: {e}", self.folder.display()))?;
         let mut stored = self.load()?;
         if stored
             .builds
@@ -104,11 +156,61 @@ impl VerifiedBuilds {
         stored.builds.push(VerifiedBuild {
             backend: backend.into(),
             build: build.into(),
-            checked_at_unix: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
+            checked_at_unix: now_unix(),
         });
-        let text = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
+        self.save(&stored)
+    }
+
+    /// What check `check` found for exactly these programs. `None`: it has
+    /// not been answered (or the record cannot be read), so ask again.
+    pub fn checked(&self, backend: &str, parts: &[&str], check: u32) -> Option<CheckedBuild> {
+        self.load()
+            .ok()?
+            .checked
+            .into_iter()
+            .find(|c| c.backend == backend && c.parts == parts && c.check == check)
+    }
+
+    /// Whether check `check` proved the addresses of `part` (a program's
+    /// SHA-256) with any of the programs it was tried with.
+    pub fn layout_works(&self, backend: &str, part: &str, check: u32) -> bool {
+        self.load().is_ok_and(|stored| {
+            stored.checked.iter().any(|c| {
+                c.backend == backend
+                    && c.check == check
+                    && c.layout.works()
+                    && c.parts.iter().any(|p| p.eq_ignore_ascii_case(part))
+            })
+        })
+    }
+
+    /// Remembers what a check found, in place of any older answer for the
+    /// same programs. The time is set here.
+    pub fn record_check(&self, mut found: CheckedBuild) -> Result<(), String> {
+        if found.parts.is_empty()
+            || !plain_build(&found.backend)
+            || !found.parts.iter().all(|p| plain_build(p))
+        {
+            return Err("this build has no plain id to remember".into());
+        }
+        let mut stored = self.load()?;
+        stored
+            .checked
+            .retain(|c| !(c.backend == found.backend && c.parts == found.parts));
+        found.checked_at_unix = now_unix();
+        stored.checked.push(found);
+        let extra = stored.checked.len().saturating_sub(MAX_CHECKED);
+        stored.checked.drain(..extra);
+        self.save(&stored)
+    }
+
+    fn save(&self, stored: &Stored) -> Result<(), String> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.folder)
+            .map_err(|e| format!("{}: {e}", self.folder.display()))?;
+        let text = serde_json::to_string_pretty(stored).map_err(|e| e.to_string())?;
         // Written whole beside the record, then renamed over it.
         let staged = self
             .folder
@@ -213,6 +315,48 @@ mod tests {
             "not json"
         );
         assert!(builds.record("ps2", "../x").is_err());
+    }
+
+    #[test]
+    fn an_answer_is_for_exactly_those_programs_and_that_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builds = VerifiedBuilds::at(tmp.path());
+        let (front, core, updated) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        builds.record("ps2", &front).unwrap();
+        let answer = |write: Verdict| CheckedBuild {
+            backend: "mega".into(),
+            parts: vec![front.clone(), core.clone()],
+            check: 1,
+            search: Verdict::Works,
+            write,
+            layout: Verdict::NotChecked("no test program".into()),
+            release: Verdict::NotChecked("not tried".into()),
+            checked_at_unix: 0,
+        };
+        assert!(builds.checked("mega", &[&front, &core], 1).is_none());
+        builds
+            .record_check(answer(Verdict::Fails("it did not arrive".into())))
+            .unwrap();
+        builds.record_check(answer(Verdict::Works)).unwrap();
+        let found = builds.checked("mega", &[&front, &core], 1).unwrap();
+        assert!(found.write.works() && !found.layout.works());
+        assert!(!builds.layout_works("mega", &core, 1));
+        assert!(found.checked_at_unix > 0);
+        // An updated program, another machine or a newer check: asked again.
+        assert!(builds.checked("mega", &[&front, &updated], 1).is_none());
+        assert!(builds.checked("mega", &[&updated, &core], 1).is_none());
+        assert!(builds.checked("snes", &[&front, &core], 1).is_none());
+        assert!(builds.checked("mega", &[&front, &core], 2).is_none());
+        // Neither kind of record loses the other.
+        assert!(builds.is_verified("ps2", &front, &[]));
+        builds.record("ps2", &updated).unwrap();
+        assert!(builds.checked("mega", &[&front, &core], 1).is_some());
+        // A record of the older form, without answers, still reads.
+        let old = tempfile::tempdir().unwrap();
+        std::fs::write(old.path().join(FILE_NAME), r#"{"builds":[]}"#).unwrap();
+        let old = VerifiedBuilds::at(old.path());
+        old.record_check(answer(Verdict::Works)).unwrap();
+        assert!(old.checked("mega", &[&front, &core], 1).is_some());
     }
 
     #[test]

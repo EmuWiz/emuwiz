@@ -31,6 +31,8 @@ use sha2::{Digest, Sha256};
 
 use super::cheat_store::{CheatStore, GameKey, KIND_FREEZE, KIND_SET_ONCE, SavedCheat, real_dir};
 use super::native_export::{self, ExportRule};
+use super::retroarch_stdin::build_check;
+use super::verified_builds::VerifiedBuilds;
 use super::{disc_key, pine, profiles, workshop};
 use crate::launch::cheat_runtime_retroarch::live::LiveCheat;
 
@@ -156,12 +158,22 @@ pub fn prepare(
     core_file: &Path,
 ) -> Result<Option<PlayCheats>, String> {
     let key = GameKey::of_file(content)?;
-    let (on, off): (Vec<SavedCheat>, Vec<SavedCheat>) =
-        store.list(&key)?.into_iter().partition(|c| c.enabled);
-    if on.is_empty() {
+    let mut all = store.list(&key)?;
+    if !all.iter().any(|c| c.enabled) {
         return Ok(None);
     }
     let core_sha256 = file_sha256(core_file)?;
+    // Saved with another version of this core, whose addresses are known to
+    // be the same: as good as saved with this one. The library is not changed.
+    let builds = VerifiedBuilds::at(store_root);
+    for c in &mut all {
+        if !c.verified_for(Some(&core_sha256))
+            && build_check::carries_over(&c.profile, &c.core_sha256, &core_sha256, &builds)
+        {
+            c.core_sha256.clone_from(&core_sha256);
+        }
+    }
+    let (on, off): (Vec<SavedCheat>, Vec<SavedCheat>) = all.into_iter().partition(|c| c.enabled);
     let mut play = PlayCheats {
         game_sha256: key.sha_hex(),
         source: None,

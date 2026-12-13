@@ -112,7 +112,8 @@ pub struct Binding {
     /// RAM at 0 with `system_len`); rows after it may only be save RAM, of
     /// any size (a game's save chip), and are never written.
     pub rows: &'static [Row],
-    /// SHA-256 of the emulator and core the calibration ran on (writes).
+    /// SHA-256 of the emulator and core the calibration ran on: known good,
+    /// so the automatic check is not needed. Never the only way in.
     pub exe_sha256: &'static str,
     pub core_sha256: &'static str,
     pub content: ContentRule,
@@ -134,11 +135,9 @@ pub enum ContentRule {
     Atari8Bit,
 }
 
-/// The RetroArch version all bindings were measured on. The log and reply
-/// formats below are this version's; any other version is refused, also for
-/// searching.
-pub const RETROARCH_VERSION: &str = "1.21.0";
-
+/// The RetroArch (1.21.0) the measured cores below ran on. Any other version
+/// is held to the same live proof of the memory; changing values then needs
+/// the automatic check ([`super::retroarch_stdin::build_check`]).
 const EXE: &str = "07ecc7728586b3297c7b9101738a03d6f40fd6b6d87911ba051318eb7fdbd4e8";
 const GENESIS_PLUS_GX: &str = "6c2d445e98cbc35456980eb20f8051ee7bd904ae5f9bb986b4f620802afa169a";
 const PICODRIVE: &str = "7ae16ad3744f22e81b9bc57cf45e1ec336656aab4897412855ce4a4c93e920ed";
@@ -810,7 +809,8 @@ pub enum LogLine {
 }
 
 /// Reads one log line (without its newline). Anything that mentions a
-/// registration counts; only RetroArch 1.21.0's exact form is a row:
+/// registration counts; only RetroArch's exact form is a row (from 1.22 on
+/// without the first colon):
 /// `[INFO] [RCHEEVOS]: Registered 0x2000 bytes of SRAM at $002000 (offset 0x000000)`.
 pub fn read_log_line(line: &[u8]) -> LogLine {
     let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
@@ -829,7 +829,10 @@ pub fn read_log_line(line: &[u8]) -> LogLine {
 }
 
 fn exact_row(line: &str) -> Option<Row> {
-    let rest = line.strip_prefix("[INFO] [RCHEEVOS]: Registered 0x")?;
+    // 1.21 writes `[RCHEEVOS]: `, 1.22 `[RCHEEVOS] ` (both measured).
+    let rest = line.strip_prefix("[INFO] [RCHEEVOS]")?;
+    let rest = rest.strip_prefix(':').unwrap_or(rest);
+    let rest = rest.strip_prefix(" Registered 0x")?;
     let (len, rest) = rest.split_once(" bytes of ")?;
     let (kind, rest) = rest.split_once(" at $")?;
     let (start, rest) = rest.split_once(' ')?;
