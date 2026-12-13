@@ -522,17 +522,15 @@ impl RuleState {
                             lines.push(line);
                         }
                     }
-                    match lines.as_slice() {
-                        [] => {}
-                        [line] => {
-                            let _ = followed.set(line.clone());
+                    if !lines.is_empty() {
+                        let more = lines.len().saturating_sub(3);
+                        let mut text = lines[..lines.len() - more].join(" ");
+                        if more > 0 {
+                            text.push_str(&format!(
+                                " History lists what followed the other {more} batches."
+                            ));
                         }
-                        _ => {
-                            let _ = followed.set(
-                                "Playlists, gamelists and artwork were updated batch by batch; History shows anything left under its old name."
-                                    .to_string(),
-                            );
-                        }
+                        let _ = followed.set(text);
                     }
                     done
                 }
@@ -765,19 +763,21 @@ impl RuleState {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // The same Undo History uses: every batch, carrying on past one
-            // that fails.
-            let before = archivefs_core::dat::rom_organisation::playlist_follow::bulk_transactions(
-                &journal, &ids,
-            );
+            // that fails. What followed is then matched to what is on disk,
+            // for every batch, however far an earlier attempt got.
+            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
             let result = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
                 &journal,
                 &id,
                 &std::sync::atomic::AtomicBool::new(false),
             );
             let line = {
-                use archivefs_core::dat::rom_organisation::playlist_follow as follow;
                 let home = (!cfg!(test)).then(follow::home_folder).flatten();
-                follow::follow_undone_in_home(home.as_deref(), &journal, &before)
+                let all: Vec<String> = follow::bulk_transactions(&journal, &ids)
+                    .iter()
+                    .map(|transaction| transaction.transaction_id.clone())
+                    .collect();
+                follow::finish_follows(home.as_deref(), &journal, Some(&all))
             };
             let with_line = |message: String| match &line {
                 Some(line) => format!("{message} {line}"),
@@ -1606,6 +1606,39 @@ mod tests {
             std::fs::read_to_string(nes.join("gamelist.xml")).unwrap(),
             list
         );
+    }
+
+    /// Undo stopped after the games came back but before the artwork did (the
+    /// app closed): pressing Undo again, or the next start, finishes it.
+    #[test]
+    fn an_undo_cut_short_is_finished_later() {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        let (f, games) = fixture(&[("", "zelda_old.nes")]);
+        let nes = f.root.join("nes");
+        std::fs::create_dir_all(nes.join("covers")).unwrap();
+        std::fs::write(nes.join("covers/zelda_old.png"), b"cover").unwrap();
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_old".into();
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        assert!(nes.join("covers/zelda.png").is_file());
+        let journal = f.temp.path().join("journal");
+        let id = state.last_transaction[0].clone();
+        // The core Undo alone: the games go back and nothing follows.
+        archivefs_core::dat::rom_organisation::game_rename::undo_rename_by_id(
+            &journal,
+            &id,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(games[0].path.is_file() && nes.join("covers/zelda.png").is_file());
+        let line = follow::finish_follows(None, &journal, None);
+        assert!(nes.join("covers/zelda_old.png").is_file(), "{line:?}");
+        assert!(!nes.join("covers/zelda.png").exists());
+        assert_eq!(follow::finish_follows(None, &journal, None), None);
     }
 
     /// A multi-disc set is one row that says what else it renames and

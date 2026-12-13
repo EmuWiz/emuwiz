@@ -412,13 +412,16 @@ impl RepairHistoryPageState {
 
         std::thread::spawn(move || {
             use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-            // As they were, so playlists, artwork and gamelists can follow
-            // what this Undo puts back (History records what they did).
-            let before =
-                follow::bulk_transactions(&journal_dir, std::slice::from_ref(&transaction_id));
+            // Playlists, artwork and gamelists then match what is on disk,
+            // for every step (History records what they did).
             let follow_back = || {
                 let home = (!cfg!(test)).then(follow::home_folder).flatten();
-                follow::follow_undone_in_home(home.as_deref(), &journal_dir, &before);
+                let all: Vec<String> =
+                    follow::bulk_transactions(&journal_dir, std::slice::from_ref(&transaction_id))
+                        .iter()
+                        .map(|transaction| transaction.transaction_id.clone())
+                        .collect();
+                follow::finish_follows(home.as_deref(), &journal_dir, Some(&all));
             };
             let mut transaction = match read_journal(&path) {
                 Ok(transaction) => transaction,

@@ -759,34 +759,147 @@ pub fn bulk_transactions(journal_dir: &Path, ids: &[String]) -> Vec<RenameTransa
         .collect()
 }
 
-/// [`follow_in_home`] for the games an Undo put back, given the transactions
-/// as they were before it. Only renames count: removing a link or a copy the
-/// transaction made moved no game.
-pub fn follow_undone_in_home(
-    home: Option<&Path>,
-    journal_dir: &Path,
-    before: &[RenameTransaction],
-) -> Option<String> {
-    let ids: Vec<String> = before.iter().map(|t| t.transaction_id.clone()).collect();
-    let after = bulk_transactions(journal_dir, &ids);
-    let mut back = BTreeMap::new();
-    for transaction in before {
-        let renames_only = transaction.entries.iter().all(|entry| {
+/// Notes that the playlists, gamelists and artwork of `history_id` still have
+/// to follow its rename or Undo. Written before anything moves; cleared only
+/// once they have, so whatever stops that (the app closing, ES-DE being open,
+/// a failed write) is picked up by [`finish_follows`].
+pub fn mark_follow_pending(journal_dir: &Path, history_id: &str) {
+    let folder = record_folder(journal_dir);
+    if let Some(path) = record_path(&folder, history_id) {
+        // Best effort: without it only the retry is lost.
+        let _ = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(path.with_extension("pending"), b""));
+    }
+}
+
+fn clear_follow_pending(journal_dir: &Path, history_id: &str) {
+    if let Some(path) = record_path(&record_folder(journal_dir), history_id) {
+        let _ = std::fs::remove_file(path.with_extension("pending"));
+    }
+}
+
+fn pending_follows(journal_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(record_folder(journal_dir)) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|x| x == "pending"))
+        .filter_map(|entry| Some(entry.path().file_stem()?.to_str()?.to_string()))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// New path to old path for every rename of `transaction` that is undone now,
+/// whenever that happened.
+fn moves_now_back(transaction: &RenameTransaction) -> BTreeMap<PathBuf, PathBuf> {
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::RolledBack)
+        .filter(|entry| {
             matches!(
                 entry.operation,
                 crate::dat::rename_apply::model::TransactionOperation::RenameMove
             )
-        });
-        if let Some(now) = after
-            .iter()
-            .find(|now| now.transaction_id == transaction.transaction_id)
-            && renames_only
-        {
-            back.extend(undone_moves(transaction, now));
+        })
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .filter(|entry| is_back(&entry.destination_path, &entry.source_path))
+        .map(|entry| (entry.destination_path.clone(), entry.source_path.clone()))
+        .collect()
+}
+
+/// Makes the lists and artwork match what each rename's files are now: every
+/// one still pending, or (`only`) those transactions, pending or not. Safe to
+/// run again: what already matches is left alone.
+pub fn finish_follows(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    only: Option<&[String]>,
+) -> Option<String> {
+    let ids = match only {
+        Some(ids) => ids.to_vec(),
+        None => pending_follows(journal_dir),
+    };
+    if ids.is_empty() {
+        return None;
+    }
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let mut lines = Vec::new();
+    for id in &ids {
+        let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
+            clear_follow_pending(journal_dir, id);
+            continue;
+        };
+        let forward = applied_moves(transaction);
+        let back = moves_now_back(transaction);
+        if forward.is_empty() && back.is_empty() {
+            clear_follow_pending(journal_dir, id);
+        }
+        for (kind, moves) in [(FollowKind::Undo, back), (FollowKind::Follow, forward)] {
+            lines.extend(follow_in_home(
+                home,
+                journal_dir,
+                &[id.as_str()],
+                kind,
+                &moves,
+            ));
         }
     }
-    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    follow_in_home(home, journal_dir, &ids, FollowKind::Undo, &back)
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// Whether nothing is left to do for `moves`: no list is being held by an open
+/// app, and no file or gamelist beside the games still has the other name.
+fn follow_is_complete(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> bool {
+    use crate::es_de_gamelist_relink as es_de;
+    if let Some(home) = home
+        && ((es_de::es_de_root(home).join("gamelists").is_dir() && es_de::es_de_may_be_running())
+            || (!playlist_dirs(home).is_empty() && retroarch_is_running()))
+    {
+        return false;
+    }
+    let mut pointed = moves.clone();
+    let left = match kind {
+        FollowKind::Follow => crate::rom_folder_media::plan(moves),
+        FollowKind::Undo => {
+            let recorded = of_games(
+                recorded_artwork(Target::RomMedia, journal_dir, history_ids),
+                moves,
+            );
+            pointed.extend(
+                recorded
+                    .iter()
+                    .map(|(from, to, _)| (to.clone(), from.clone())),
+            );
+            crate::es_de_media_follow::undo_plan(&recorded)
+        }
+    };
+    if !left.renames.is_empty() {
+        return false;
+    }
+    moves
+        .keys()
+        .filter_map(|old| old.parent())
+        .collect::<std::collections::BTreeSet<_>>()
+        .iter()
+        .all(|folder| {
+            let list = folder.join("gamelist.xml");
+            let Ok(text) = std::fs::read_to_string(&list) else {
+                return !list.exists();
+            };
+            matches!(
+                crate::rom_folder_media::gamelist_text(&text, folder, &pointed),
+                Ok(None)
+            )
+        })
 }
 
 /// Every gamelist entry recorded as moved to another system for
@@ -842,6 +955,11 @@ pub fn follow_in_home(
             })
         }))
         .collect();
+    if follow_is_complete(home, journal_dir, history_ids, kind, moves) {
+        for id in history_ids {
+            clear_follow_pending(journal_dir, id);
+        }
+    }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 

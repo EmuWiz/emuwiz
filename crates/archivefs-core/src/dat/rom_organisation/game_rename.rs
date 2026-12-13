@@ -1106,6 +1106,7 @@ pub fn apply_game_rename_batch_in_group(
     }
     std::fs::create_dir_all(journal_dir)
         .map_err(|error| format!("could not create the History folder: {error}"))?;
+    super::playlist_follow::mark_follow_pending(journal_dir, &transaction.transaction_id);
     let result = apply_organisation_transaction(
         &mut transaction,
         &approved,
@@ -1201,6 +1202,7 @@ pub fn undo_rename_by_id(
             .unknown
             .contains_key(crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY)
     });
+    super::playlist_follow::mark_follow_pending(journal_dir, &opened.transaction_id);
     let done = super::rollback_organisation_transaction(&mut opened, journal_dir, cancel, &root)
         .map_err(|error| error.to_string())?;
     if done.rollback.result == crate::dat::rename_apply::RollbackResult::FullyRolledBack {

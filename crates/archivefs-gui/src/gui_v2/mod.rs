@@ -346,6 +346,18 @@ pub fn run() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    // A rename or Undo that was stopped, or met an open ES-DE or RetroArch,
+    // may still owe its playlists, gamelists and artwork: finish those now.
+    std::thread::spawn(|| {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        if let Ok(journal) =
+            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+            && let Some(line) =
+                follow::finish_follows(follow::home_folder().as_deref(), &journal, None)
+        {
+            eprintln!("EmuWiz: {line}");
+        }
+    });
     let handoff = args.iter().position(|arg| arg == "--legacy").map(|index| {
         let section = args
             .get(index + 1)

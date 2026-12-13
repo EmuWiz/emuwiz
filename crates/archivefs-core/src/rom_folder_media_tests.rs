@@ -146,3 +146,30 @@ fn a_partial_undo_leaves_the_artwork_of_games_still_renamed() {
     assert!(games.join("covers/B.png").is_file());
     assert!(!games.join("covers/b.png").exists());
 }
+
+/// An Undo whose follow did not happen (the app closed, or ES-DE was open)
+/// is finished by a later run, from what is on disk, and only once.
+#[test]
+fn a_follow_that_did_not_complete_can_be_run_again() {
+    use crate::dat::rom_organisation::playlist_follow::mark_follow_pending;
+    let folder = renamed();
+    let games = folder.temp.path().join("gamegear");
+    let journal = folder.temp.path().join("journal");
+    // ES-DE open: nothing is changed, and it says so.
+    let line =
+        follow_folder_and_record(true, &journal, &["one"], FollowKind::Follow, &folder.moves)
+            .unwrap();
+    assert!(line.contains("ES-DE may be open"), "{line}");
+    assert!(games.join("covers/Old & Bold.png").is_file());
+    mark_follow_pending(&journal, "one");
+    // Running the same follow again, ES-DE closed, finishes it; a third run
+    // finds nothing to do.
+    follow(&folder, FollowKind::Follow, &folder.moves);
+    assert!(games.join("covers/New.png").is_file());
+    let list = std::fs::read_to_string(games.join("gamelist.xml")).unwrap();
+    follow(&folder, FollowKind::Follow, &folder.moves);
+    assert_eq!(
+        std::fs::read_to_string(games.join("gamelist.xml")).unwrap(),
+        list
+    );
+}
