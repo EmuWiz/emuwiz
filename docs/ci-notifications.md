@@ -25,7 +25,7 @@ with the PR number/link, full SHA, result and workflow/job links:
   again. Missing results never count as success.
 
 Only the seven release/installer/maintenance/reproducibility jobs conditional in CI
-may skip on the existing core/gui tiers. The notifier uses the trusted existing
+may skip on the core, gui and code tiers. The notifier uses the trusted existing
 path classifier and matches skip exceptions to exact check IDs in the CI run.
 All four configured CodeQL languages (Actions, C/C++, Python and Rust) are
 required. Update the notifier contract/tests when CI job names, shards or
@@ -33,7 +33,7 @@ CodeQL languages change. At installation, `main` has no branch protection or
 rulesets; this feature does not change repository settings. Future GitHub
 merge restrictions must still report `CLEAN` before READY.
 
-On core/gui PRs, GitHub may evaluate the reproducibility job condition before
+On core/gui/code PRs, GitHub may evaluate the reproducibility job condition before
 expanding its matrix. One skipped `Reproducibility build ${{ matrix.run }}` job
 then represents both conditional builds. The notifier accepts that exact CI
 representation only after successful classification, with no expanded build

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-# Classify paths for the CI fast tier. Anything outside the explicit Rust
-# source areas, or matching a preservation/write boundary, gets full CI.
+# Classify paths for CI. Prints one tier:
+#   gui, core  one crate's ordinary Rust; that crate's tests
+#   code       any other change made only of Rust source or tests of the core,
+#              gui and cli crates: every code check of the full tier, without
+#              the packaging, installer, maintenance and reproducibility jobs
+#   full       everything else: anything not named here, so when unsure, full
+# Risk words (write, rename, restore, ...) keep a change off gui and core.
 # A crate's own integration tests (tests/*.rs) select that crate's tier: they
 # can change a test, never production behaviour, and the tier runs them. The
 # risk words below still apply to their names.
@@ -20,6 +25,46 @@ NAVIGATION_ONLY=(
   crates/archivefs-gui/src/gui_v2/mods_patches.rs
 )
 
+# Rust files that a packaging, installer or reproducibility check depends on.
+# A change to one keeps the full tier instead of code. Exact paths only.
+# scripts/test_classify_ci_changes.py searches the tree for such dependencies
+# and fails the PR when one is missing here or a listed file no longer exists.
+PACKAGING_SOURCES=(
+  # The programs the release ships, and the aliases the installer makes.
+  # package_release.py records emuwiz.rs as the GUI entry point.
+  crates/archivefs-cli/src/main.rs
+  crates/archivefs-cli/src/bin/emuwiz-r2.rs
+  crates/archivefs-gui/src/bin/emuwiz.rs
+  crates/archivefs-gui/src/bin/emuwiz-gui.rs
+  crates/archivefs-gui/src/bin/emuwiz-v2.rs
+  crates/archivefs-gui/src/bin/archivefs-gui.rs
+  # scripts/qa/upgrade-preflight-selftest.sh (installer tests, assets suite)
+  # reads the newest schema number from its MIGRATIONS list.
+  crates/archivefs-core/src/database.rs
+  # Holds the test-only hook that packaging refuses in a shipped binary
+  # (TEST_ONLY_HOOK_MARKERS in scripts/release/package_release.py).
+  crates/archivefs-core/src/dat/rename_apply/writer_gate.rs
+  # Embeds the observer library that build.rs compiles during the build, so
+  # it is an input to the byte-for-byte reproducibility comparison.
+  crates/archivefs-core/src/sram_provenance/capture.rs
+  crates/archivefs-core/src/sram_provenance/tests.rs
+)
+
+# The code tier needs every path to be a plain .rs file below src/ or tests/ of
+# a crate listed here and none of them a packaging source. Each path is matched
+# whole: dots are allowed only in the extension, so no ".." or hidden file.
+code_or_full() {
+  local path source
+  for path in "$@"; do
+    [[ "$path" =~ ^crates/archivefs-(core|gui|cli)/(src|tests)/[A-Za-z0-9_/-]+\.rs$ && "$path" != *//* ]] ||
+      { echo full; return; }
+    for source in "${PACKAGING_SOURCES[@]}"; do
+      [[ "$path" != "$source" ]] || { echo full; return; }
+    done
+  done
+  echo code
+}
+
 saw_gui=false
 saw_core=false
 for path in "$@"; do
@@ -34,7 +79,7 @@ for path in "$@"; do
 
   case "$lower" in
     *filesystem*|*/fs/*|*/fs.rs|*atomic*|*rename*|*install*|*repair*|*undo*|*history*|*journal*|*transaction*|*write*|*apply*|*rom*|*patch*|*mount*|*preserv*|*rollback*|*delete*|*remove*|*restore*|*cue*|*chd*|*cleanup*|*stage*|*publish*|*convert*|*extract*|*replace*|*copy*|*move*|*truncate*|*symlink*)
-      echo full
+      code_or_full "$@"
       exit 0
       ;;
   esac
@@ -47,14 +92,14 @@ for path in "$@"; do
       saw_core=true
       ;;
     *)
-      echo full
+      code_or_full "$@"
       exit 0
       ;;
   esac
 done
 
 if [[ "$saw_gui" == true && "$saw_core" == true ]]; then
-  echo full
+  code_or_full "$@"
 elif [[ "$saw_core" == true ]]; then
   echo core
 else

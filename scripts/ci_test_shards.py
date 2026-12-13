@@ -61,6 +61,8 @@ GUI_TIER_SHARDS: list[tuple[str, list[str]]] = [
 PACKAGES = {
     "gui": ["-p", "archivefs-gui"],
     "core": ["-p", "archivefs-core"],
+    # Rust-only changes: exactly the full tier's tests, without its packaging jobs.
+    "code": ["--workspace"],
     "full": ["--workspace"],
 }
 

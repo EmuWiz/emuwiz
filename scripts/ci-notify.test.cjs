@@ -20,12 +20,15 @@ function fixture(tier = 'full') {
   return {runs, jobs, checks, statuses: [], tier, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', draft: false};
 }
 
-for (const tier of ['full', 'core', 'gui']) {
+for (const tier of ['full', 'core', 'gui', 'code']) {
   test(`${tier}: all applicable gates must pass`, () => assert.equal(decide(fixture(tier)).status, 'READY'));
 }
 test('classifies paths with the trusted existing policy, including shell metacharacters', () => {
   assert.equal(classify([{filename: 'crates/archivefs-gui/src/view.rs'}]), 'gui');
   assert.equal(classify([{filename: 'crates/archivefs-core/src/catalog.rs'}]), 'core');
+  assert.equal(classify([{filename: 'crates/archivefs-core/src/catalog.rs'},
+    {filename: 'crates/archivefs-gui/src/view.rs'}]), 'code');
+  assert.equal(classify([{filename: 'crates/archivefs-core/src/catalog.rs', previous_filename: 'install.sh'}]), 'full');
   assert.equal(classify([{filename: '$(touch /tmp/DO_NOT_CREATE)'}]), 'full');
 });
 for (const location of ['runs', 'jobs', 'checks']) {
@@ -103,13 +106,13 @@ function collapsedMatrix(tier = 'core') {
   x.checks.push({...job, id: Number(job.check_run_url.split('/').pop())});
   return x;
 }
-for (const tier of ['core', 'gui']) {
+for (const tier of ['core', 'gui', 'code']) {
   test(`${tier}: GitHub's unexpanded skipped matrix represents both conditional builds`, () => {
     assert.equal(decide(collapsedMatrix(tier)).status, 'READY');
   });
 }
 test('every full-tier matrix may collapse on a fast tier, and only there', () => {
-  for (const tier of ['core', 'gui', 'full']) {
+  for (const tier of ['core', 'gui', 'code', 'full']) {
     const x = fixture(tier);
     for (const m of MATRIX_FULL) {
       const first = x.jobs.find(j => m.expanded.includes(j.name));

@@ -72,7 +72,7 @@ class PartitionTests(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def test_real_enumeration_is_an_exact_partition(self) -> None:
-        for tier in ("full", "core", "gui"):
+        for tier in ("full", "core", "gui", "code"):
             with self.subTest(tier=tier):
                 for path in self.lists.iterdir():
                     path.unlink()
@@ -186,7 +186,7 @@ class WorkflowStepTests(unittest.TestCase):
             return [line.split("\x1f")[:-1] for line in log.read_text().splitlines()]
 
     def test_the_test_run_uses_exactly_the_enumerated_selection(self) -> None:
-        for tier in ("gui", "core", "full"):
+        for tier in ("gui", "core", "code", "full"):
             for shard in ci_test_shards.shards(tier):
                 with self.subTest(tier=tier, shard=shard):
                     packages = ci_test_shards.PACKAGES[tier]
@@ -226,9 +226,11 @@ class SelectionTests(unittest.TestCase):
         groups = ["gui_v2::tests::", "gui_v2::retroarch_journey_tests::", "gui_v2::vice_evidence::"]
         self.assertEqual(ci_test_shards.selection("gui-tier-v2"), groups)
         self.assertEqual(ci_test_shards.selection("gui-tier-other"), [a for g in groups for a in ("--skip", g)])
-        for tier in ("core", "full"):
+        for tier in ("core", "code", "full"):
             self.assertEqual(ci_test_shards.shards(tier), [name for name, _ in ci_test_shards.SHARDS])
         self.assertEqual(ci_test_shards.PACKAGES["full"], ["--workspace"])
+        # The code tier drops packaging jobs, never a test.
+        self.assertEqual(ci_test_shards.PACKAGES["code"], ci_test_shards.PACKAGES["full"])
 
     def test_unknown_tier_or_shard_is_refused(self) -> None:
         for args in (["shards", "other"], ["packages", "other"], ["selection", "other"], ["selection", "all"]):
@@ -260,6 +262,10 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertIn("(github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main')", block)
         self.assertIn("|| github.sha", block)
         self.assertNotIn("queue:", block)
+
+    def test_a_release_candidate_commit_can_still_be_validated_by_hand(self) -> None:
+        trigger = re.search(r"(?ms)^on:\n(.*?)(?=^\S)", WORKFLOW.read_text(encoding="utf-8")).group(1)
+        self.assertRegex(trigger, r"(?m)^  workflow_dispatch:")
 
 
 if __name__ == "__main__":

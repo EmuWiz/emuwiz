@@ -10,6 +10,13 @@ on:
   merge_group:
   workflow_dispatch:
 
+# Pull requests: a newer push cancels the older run. Main: a running run is never
+# cancelled; at most one waits, and a newer merge replaces the waiting one, so
+# the newest main commit is always fully checked while a commit overtaken before
+# its run started shows "cancelled". Such a commit is not validated: before it
+# is installed or released, run this workflow on it (push a tag or branch at that
+# commit, then `gh workflow run ci.yml --ref <that ref>`). Manual and merge
+# group runs keep one group per commit, so nothing replaces them.
 concurrency:
   # Main pushes share one group: finish the running check, keep only the newest waiting check.
   # PR checks stay isolated per PR; merge-group and manual runs stay isolated per commit.
@@ -44,7 +51,9 @@ jobs:
           if [[ "$EVENT_NAME" != pull_request ]]; then
             tier=full
           else
-            mapfile -d '' changed < <(git diff --name-only -z "$BASE_SHA...$HEAD_SHA")
+            # --no-renames lists a renamed file's old path too, so moving a file
+            # out of a full-tier area cannot hide it.
+            mapfile -d '' changed < <(git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA")
             if ((${#changed[@]} == 0)); then
               tier=full
             else
@@ -93,7 +102,7 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
-  # The core and full tiers run their one `cargo test` command in parallel
+  # The core, code and full tiers run their one `cargo test` command in parallel
   # shards defined by scripts/ci_test_shards.py: each shard runs its own libtest
   # name filters and --skips every earlier shard's, the last skips them all, so
   # every test (unit, integration and doc) runs in exactly one shard. Every shard
@@ -221,6 +230,11 @@ jobs:
           if [[ "$CI_TIER" == core && "$SHARD" == rest ]]; then
             cargo check -p archivefs-cli -p archivefs-gui --locked
           fi
+      # What the packaging jobs check first on the release binaries, so a change
+      # to a program's identity fails here even where those jobs do not run.
+      - name: The built programs report the version and identity packaging expects
+        if: matrix.shard == 'rest' && (needs.classify.outputs.tier == 'code' || needs.classify.outputs.tier == 'full')
+        run: scripts/check-version-consistency.sh --binary-dir target/debug
       - name: Disk space after tests
         if: always()
         run: |
@@ -295,6 +309,11 @@ jobs:
       - name: Test the GUI condition waiter
         run: python3 -B scripts/qa/test_gui_wait.py
       - run: scripts/clippy-ratchet.sh
+      # Tests and Clippy compile with the test-support feature and debug
+      # assertions; the shipped programs have neither. Code that only compiles
+      # with them must fail here, because not every pull request builds a release.
+      - name: Compile the programs as they ship
+        run: cargo check --workspace --release --locked
 
   # Independent of the workspace suite so unrelated failures there cannot stop
   # the R2 filesystem-gate proofs from running. The gate itself is not relaxed.
