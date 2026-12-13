@@ -171,7 +171,8 @@ fn clipped_text(output: &egui::FullOutput, size: [f32; 2]) -> Vec<String> {
     fn gather(shape: &egui::Shape, clip: egui::Rect, size: [f32; 2], found: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(text) => {
-                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                // Where it is painted: right-aligned text ends at its position.
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
                 let limit = clip.intersect(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(size[0], size[1]),
@@ -179,7 +180,7 @@ fn clipped_text(output: &egui::FullOutput, size: [f32; 2]) -> Vec<String> {
                 if rect.width() > 1.0
                     && (rect.max.x > limit.max.x + 1.0 || rect.min.x < limit.min.x - 1.0)
                 {
-                    found.push(format!("{:?}", text.galley.text()));
+                    found.push(format!("{:?} {rect:?} {limit:?}", text.galley.text()));
                 }
             }
             egui::Shape::Vec(shapes) => {
