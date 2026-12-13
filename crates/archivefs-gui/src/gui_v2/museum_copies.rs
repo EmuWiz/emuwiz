@@ -11,6 +11,10 @@ use archivefs_core::patch_manager::{KnownDiscovery, KnownFit, KnownGap, KnownTie
 
 use super::library::Game;
 
+/// Programs whose games are discs or folders. The library rarely has their
+/// checksum, so Explore works it out first and refuses any other version.
+const CHECKED_FIRST: [&str; 3] = ["pcsx_rearmed_libretro", "pcsx2", "scummvm"];
+
 /// How far one copy gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reach {
@@ -22,10 +26,12 @@ pub(super) enum Reach {
 }
 
 pub(super) fn reach(entry: &KnownDiscovery, fit: KnownFit) -> Reach {
+    let checked = |launch: &archivefs_core::patch_manager::KnownLaunch| {
+        CHECKED_FIRST.contains(&launch.core.as_str())
+    };
     match fit {
         KnownFit::Exact => Reach::Exact,
-        KnownFit::Other => Reach::No,
-        _ if entry.launch.is_some() => Reach::CheckFirst,
+        KnownFit::Unchecked if entry.launch.as_ref().is_some_and(checked) => Reach::CheckFirst,
         _ => Reach::No,
     }
 }
@@ -265,9 +271,10 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_of_another_version_is_explained_and_never_offered() {
+    fn a_cartridge_that_is_not_confirmed_is_explained_and_never_offered() {
         let list = list("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
         let why = |names: &[&str]| offered(&list, &library("MegaDrive", names)).unwrap_err();
+        assert!(why(&["Zed (USA)"]).contains("Identify it"));
         assert!(why(&["Zed (Europe)"]).contains("another region"));
         assert!(why(&["Other (USA)"]).contains("This needs Zed (USA)"));
         assert!(why(&[]).contains("None of your games match"));
@@ -277,13 +284,8 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_without_a_checksum_is_checked_first() {
+    fn discs_and_game_folders_without_a_checksum_are_checked_first() {
         for (system, core, platform) in [
-            (
-                "Sega - Mega Drive - Genesis",
-                "genesis_plus_gx_libretro",
-                "MegaDrive",
-            ),
             ("Sony - PlayStation", "pcsx_rearmed_libretro", "PSX"),
             ("Sony - PlayStation 2", "pcsx2", "PS2"),
             ("ScummVM", "scummvm", "ScummVM"),
@@ -302,12 +304,15 @@ mod tests {
     #[test]
     fn what_can_be_opened_now_comes_first() {
         let list = list("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
-        let place = |names: &[&str]| {
-            let answer = look(&library("MegaDrive", names), &list);
+        let place = |games: &Library| {
+            let answer = look(games, &list);
             answer.copies.place(list.search("", 9)[0])
         };
-        assert!(place(&["Zed (USA)"]) < place(&["Zed (Europe)"]));
-        assert_eq!(place(&["Zed (Europe)"]), place(&[]));
+        let mut owned = library("MegaDrive", &["Zed (USA)"]);
+        identify(&mut owned.games[0], SHA);
+        let other = library("MegaDrive", &["Zed (Europe)"]);
+        assert!(place(&owned) < place(&other));
+        assert_eq!(place(&other), place(&library("MegaDrive", &[])));
     }
 
     #[test]
