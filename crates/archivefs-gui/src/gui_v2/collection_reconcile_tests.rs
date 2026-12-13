@@ -340,3 +340,53 @@ fn the_repair_tab_previews_only_identified_links_and_says_why_others_are_left_al
     );
     assert!(!state.busy(), "nothing starts until confirmed");
 }
+
+#[test]
+fn a_link_beside_its_real_file_is_shown_as_not_needed_and_absent_storage_as_not_available() {
+    let mut report = report();
+    let broken = |link: &str, target: &str, cause, there: &str| LinkFinding {
+        link: link.into(),
+        stored_target: target.into(),
+        resolved_target: target.into(),
+        grade: LinkGrade::Unresolved,
+        cause: Some(cause),
+        deepest_existing_ancestor: Some(there.into()),
+        found: None,
+        found_inode: None,
+        found_device: None,
+        evidence: Vec::new(),
+    };
+    let mut beside = broken(
+        "/library/sharp-x68000/Game.dim",
+        "/old/X68000/Disks/Game.dim",
+        LinkCause::LocationGone,
+        "/",
+    );
+    beside.grade = LinkGrade::PlausibleCandidate;
+    beside.found = Some("/library/sharp-x68000/Disks/Game.dim".into());
+    report.link_findings.extend([
+        beside,
+        broken(
+            "/library/ps2/Away.iso",
+            "/mnt/other-disk/ps2/Away.iso",
+            LinkCause::LocationGone,
+            "/mnt",
+        ),
+    ]);
+    let preview = crate::gui_v2::link_repair_section::Preview::from_report(&report);
+    assert_eq!(preview.proposed.len(), 1, "neither is ever repaired");
+    assert_eq!((preview.not_needed, preview.unavailable), (1, 1));
+    assert_eq!(
+        preview.left_alone[0].1,
+        "not needed: a real file with this name is already in the same folder (/library/sharp-x68000/Disks/Game.dim)"
+    );
+    assert_eq!(
+        preview.left_alone[1].1,
+        "not available: /mnt/other-disk is not connected, or is empty; connect it and check again"
+    );
+    let mut state = State::with_report(report);
+    state.tab = Tab::Repair;
+    let visible = render(&mut state);
+    assert!(visible.contains("1 link (the real file is already in the same folder)"));
+    assert!(visible.contains("1 link (the storage is not connected, or is empty)"));
+}

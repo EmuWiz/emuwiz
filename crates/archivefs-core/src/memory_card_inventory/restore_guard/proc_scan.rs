@@ -737,6 +737,9 @@ impl EmulatorIdentity {
                 // upstream): nothing can match this id.
                 "atari800" => (&["atari800"], NO_FLATPAK, &["atari800"]),
                 "caprice32" => (&["cap32"], NO_FLATPAK, &["cap32"]),
+                // Built from source; nobody packages it. `setarch -R`, which
+                // EmuWiz starts it through, becomes beebjit itself.
+                "beebjit" => (&["beebjit"], NO_FLATPAK, &["beebjit"]),
                 // Measured: Ubuntu's `dosbox` 0.74-3. The Flathub id exists
                 // but that build was not installed or measured here.
                 "dosbox" => (&["dosbox"], "com.dosbox.DOSBox", &["dosbox"]),

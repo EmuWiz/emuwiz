@@ -230,7 +230,7 @@ pub(crate) fn project(
         LaunchReadinessInput::AtariSt(snapshot) => {
             let mut summary = project_plan(&snapshot.plan(), true, true);
             summary.status = ReadinessPresentationState::Blocked;
-            summary.headline = "Atari ST / Hatari readiness".into();
+            summary.headline = "This Atari ST game cannot start yet".into();
             summary.explanation = snapshot.reason();
             summary.identity = IdentitySummary::NeedsReview;
             summary.primary_action = None;

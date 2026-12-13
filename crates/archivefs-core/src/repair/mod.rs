@@ -45,6 +45,8 @@ pub mod exact_duplicate;
 pub mod execute;
 mod identity;
 pub mod library;
+pub mod link_check;
+pub mod link_confirm;
 pub mod link_repair;
 pub mod loose_checksums;
 pub mod n64_equivalent;

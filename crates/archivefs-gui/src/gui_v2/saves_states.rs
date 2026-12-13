@@ -391,6 +391,18 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         if page_kit::page_header(ui, title, subtitle, primary) && !loading {
             refresh = true;
         }
+        // Original Xbox saves are inside xemu's virtual hard drive, so say
+        // which one Play uses.
+        let xbox = match &selected_game {
+            Some(game) => game.platform == "Xbox",
+            None => app.library.games.iter().any(|game| game.platform == "Xbox"),
+        };
+        if xbox
+            && !app.saves_states.vault_open
+            && let Some(workflows) = app.native_workflows.as_mut()
+        {
+            workflows.app.emulator_readiness.show_xemu_drive(ui);
+        }
         if app.saves_states.vault_open {
             // Restoring changes a card: the cue stays where the person acts.
             ui.horizontal_wrapped(|ui| {

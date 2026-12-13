@@ -282,6 +282,7 @@ pub mod archive_mount_stage;
 /// Header-only choice of how a game inside an archive is played, and the
 /// readers that fetch each source byte at most once.
 pub mod archive_play_route;
+pub mod disc_keep;
 pub mod disc_zip_stage;
 /// Floppy sets of home-computer games inside archives.
 pub mod floppy_set_stage;
@@ -4254,6 +4255,9 @@ pub struct ScanControl<'a> {
     /// Set when the scan stopped early: where [`resume_scan_controlled`]
     /// carries on from. Nothing is held open while it waits.
     pub stopped_at: Option<ScanStoppedAt>,
+    /// The broken links met in each source scanned completely, for
+    /// [`repair::link_check`] once the scan is saved.
+    pub(crate) broken_links: Vec<(PathBuf, Vec<scan_links::LinkDiagnostic>)>,
 }
 
 /// Where a stopped scan can carry on from.
@@ -4301,6 +4305,7 @@ impl<'a> ScanControl<'a> {
             cancel,
             progress,
             stopped_at: None,
+            broken_links: Vec::new(),
         }
     }
 
@@ -16162,6 +16167,13 @@ mod tests {
             source.join(".emuwiz-undone-801-2b"),
         )
         .unwrap();
+        // Links a repair keeps for Undo, named by this and earlier versions.
+        for kept in [
+            ".emuwiz-held-link.1f.Game.zip.emuwiz-kept",
+            ".emuwiz-held-link.1f.Game.zip",
+        ] {
+            symlink(originals.join("Game.zip"), source.join(kept)).unwrap();
+        }
 
         let archives = ArchiveScanner::new(&scanner_config(&source))
             .scan_archives()

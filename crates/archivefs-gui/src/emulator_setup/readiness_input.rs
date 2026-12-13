@@ -153,7 +153,7 @@ fn xemu_profile_inputs(
 
 /// Where Play looks for xemu. A program chosen in Emulator Setup is the only
 /// executable considered, so a PATH or managed copy cannot make it ambiguous.
-fn xemu_launch_roots(
+pub(crate) fn xemu_launch_roots(
     chosen: Option<&std::path::Path>,
     managed: Vec<std::path::PathBuf>,
 ) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
@@ -1446,7 +1446,7 @@ impl ReadinessSources<'_> {
                 .chain(flycast_standalone_profiles)
                 .chain(amiga_whdload_profiles)
                 .chain(amiga_adf_profiles)
-                .chain(hatari_dat.map(|inputs| inputs.profiles).unwrap_or_default())
+                .chain(hatari_dat.iter().flat_map(|inputs| inputs.profiles.clone()))
                 .collect();
 
         if let Some(context) = &vice_context {
@@ -2133,6 +2133,21 @@ impl ReadinessSources<'_> {
             retroarch_environment,
             &remembered,
         );
+        if let (Some(inputs), Some(path)) = (&hatari_dat, focused) {
+            use crate::emulator_setup::hatari_dat;
+            hatari_dat::let_emutos_stand_in(path, inputs, &mut plan, |hatari| {
+                standalone_profiles.retain(|profile| profile.adapter_id != "hatari");
+                standalone_profiles.extend(hatari);
+                archivefs_core::launch::build_launch_plan(
+                    &identity_status,
+                    &content,
+                    &standalone_profiles,
+                    retroarch_environment,
+                    &remembered,
+                )
+            });
+            hatari_dat::say_how_it_starts(path, &mut plan);
+        }
         // Only RetroArch can launch a zipped cartridge; a standalone emulator
         // would be handed the ZIP itself, which its preflight refuses. Mesen
         // is the one exception, for a zipped NES cartridge: its Play extracts

@@ -371,7 +371,12 @@ impl App {
                     OrganisationView::Landing
                 };
             }
-            super::mame_collection_health::show_read_only(ui, &mut self.organisation.mame_health);
+            let library = &self.library;
+            super::mame_collection_health::show_read_only(
+                ui,
+                &mut self.organisation.mame_health,
+                || super::one_per_game::arcade_folders(library),
+            );
             if self.organisation.mame_health.take_repair_history_request() {
                 self.send(0, super::Command::LoadRepairHistory);
                 if let Some(workflows) = &mut self.native_workflows {

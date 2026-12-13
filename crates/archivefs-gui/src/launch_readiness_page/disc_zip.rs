@@ -61,11 +61,13 @@ impl DiscZipRequest {
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
         }?;
         let folder = disc_zip_stage::disc_play_folder()?;
+        let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
         let progress = &self.progress;
         let staged = disc_zip_stage::stage_disc_for_play(
             &self.zip,
             platform,
             &folder,
+            &settings,
             &progress.cancel,
             &mut |done, total| {
                 progress.total.store(total, Ordering::Relaxed);
@@ -102,7 +104,7 @@ pub(super) fn show(context: &egui::Context, progress: &DiscProgress) {
                 ui.label("Opening the ZIP. An uncompressed disc is played in place and can take several minutes to appear.");
             } else {
                 ui.label(format!(
-                    "Unpacking a temporary copy: {:.1} of {:.1} GB. Your ZIP is not changed.",
+                    "Unpacking the disc: {:.1} of {:.1} GB. Your ZIP is not changed.",
                     done as f64 / 1e9,
                     total as f64 / 1e9
                 ));

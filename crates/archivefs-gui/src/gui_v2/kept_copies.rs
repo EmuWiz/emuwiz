@@ -487,6 +487,8 @@ fn launch_offer_shown(
     choice
 }
 
+/// Opens the page with the game's Reset and its earlier saved disks.
+pub(super) const START_AGAIN: &str = "Start again from the original, or use an earlier disc…";
 pub(super) const ADD_AND_PLAY: &str = "Add to private copy and play";
 pub(super) const NOT_NOW: &str = "Not now";
 pub(super) const ACCEPT_UNVERIFIED: &str = "Add this unverified disk to the game";
@@ -510,6 +512,7 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     let mut chosen_by_name = state.chosen_by_name.clone();
     let mut step = None;
     let mut cancel = false;
+    let mut start_again = false;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong("Private copy with this game's saves");
         ui.label("This game saves into a private copy EmuWiz keeps, not into your original. A backup holds the whole copy.");
@@ -524,6 +527,12 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
                     step = Some(next);
                 }
             });
+        }
+        // A ready BBC Micro game starts from its card, so nothing else leads
+        // to the page where its saved disc is reset or an earlier one used.
+        if game.platform == archivefs_core::launch::beebjit::PLATFORM_ID && !state.copies.is_empty()
+        {
+            start_again = ui.button(START_AGAIN).clicked();
         }
         if takes_disk {
             ui.separator();
@@ -564,6 +573,12 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     ui.add_space(theme::SPACE_SM);
     app.saves_states.kept.disk_name = disk_name;
     app.saves_states.kept.chosen_by_name = chosen_by_name;
+    if start_again {
+        app.go(Route::Task {
+            section: Section::Launch,
+            game: game.archive.id,
+        });
+    }
     if cancel {
         app.saves_states.kept.confirm = None;
     } else if let Some((label, step)) = step {

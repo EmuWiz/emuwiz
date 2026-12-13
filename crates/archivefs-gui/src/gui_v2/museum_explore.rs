@@ -339,18 +339,27 @@ pub(super) fn run(
     };
     let arcade = launch.core == EXPLORE_MAME;
     // MAME reads its own archives; every other emulator needs the plain file.
-    if !arcade
-        && rom
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| ARCHIVE_SUFFIXES.contains(&e.to_ascii_lowercase().as_str()))
-    {
-        return fail(
-            "Explore needs the plain game file, and this copy is inside an archive. Extract the \
-             game next to it (or use the unpacked copy), then try again."
-                .into(),
-        );
-    }
+    let extension = rom
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    // A game in a ZIP is taken out into a private temporary folder, only until
+    // the session has its own copy.
+    let mut staged = None;
+    let rom: &Path = if !arcade && extension == "zip" {
+        match archivefs_core::research_launch::stage_zipped_game(&entry.system, rom) {
+            Ok(copy) => staged.insert(copy).path(),
+            Err(message) => return fail(message),
+        }
+    } else if !arcade && ARCHIVE_SUFFIXES.contains(&extension.as_str()) {
+        return fail(format!(
+            "Explore needs the plain game file, and this copy is inside a .{extension} archive. \
+             Extract the game next to it (or use the unpacked copy), then try again."
+        ));
+    } else {
+        rom
+    };
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let Some(parent) = session_parent(home.as_deref(), &fail) else {
         return;
@@ -403,22 +412,21 @@ pub(super) fn run(
         real_home: home.as_deref(),
         passthrough_env: passthrough_env(),
     };
-    match prepare(&request) {
-        Ok(prepared) => play(&parent, &prepared, &[], say),
-        Err(refusal) => fail(describe(&refusal)),
-    }
+    let prepared = match prepare(&request) {
+        Ok(prepared) => prepared,
+        Err(refusal) => return fail(describe(&refusal)),
+    };
+    // The session now holds its own copy. Removing this one before the emulator
+    // starts means a killed EmuWiz cannot leave it behind.
+    drop(staged);
+    play(&parent, &prepared, &[], say);
 }
 
 /// Where session folders are made. Folders left by an EmuWiz that no longer
 /// runs are removed first.
 fn session_parent(home: Option<&Path>, fail: &impl Fn(String)) -> Option<PathBuf> {
     let made = archivefs_core::cheat_finder::finder::scratch_parent(None, || {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| home.map(|h| h.join(".cache")))
-            .ok_or("no cache folder")?;
-        Ok(base.join("emuwiz").join("research"))
+        research_cache(home).ok_or_else(|| "no cache folder".to_string())
     });
     match made {
         Ok(parent) => {
@@ -611,6 +619,23 @@ fn remove_session(parent: &Path, scratch: &Path) {
     }
 }
 
+/// Where disposable session folders are kept.
+fn research_cache(home: Option<&Path>) -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| h.join(".cache")))
+        .map(|base| base.join("emuwiz").join("research"))
+}
+
+/// Run when EmuWiz opens: clears sessions a killed EmuWiz could not remove.
+pub(super) fn retire_left_over_sessions() {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(parent) = research_cache(home.as_deref()) {
+        std::thread::spawn(move || retire_stale_sessions(&parent));
+    }
+}
+
 /// Removes session folders left by an EmuWiz that no longer runs.
 fn retire_stale_sessions(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
@@ -748,11 +773,11 @@ mod tests {
         )
         .unwrap();
         let (sender, receiver) = channel();
-        run(&entry, Path::new("/games/pm.zip"), None, |u| {
+        run(&entry, Path::new("/games/pm.7z"), None, |u| {
             let _ = sender.send(u);
         });
         match receiver.try_recv() {
-            Ok(Update::Failed(text)) => assert!(text.contains("inside an archive"), "{text}"),
+            Ok(Update::Failed(text)) => assert!(text.contains("inside a .7z archive"), "{text}"),
             _ => panic!("expected an explanation"),
         }
     }

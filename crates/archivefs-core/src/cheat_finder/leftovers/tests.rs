@@ -180,6 +180,40 @@ fn a_process_with_its_home_in_the_folder_and_nothing_open_is_kept() {
     );
 }
 
+#[test]
+fn a_program_that_is_only_just_starting_is_not_taken_for_unused() {
+    // What /proc shows between the start of a program and the moment its
+    // environment is in place: everything readable, the environment empty
+    // and its end at 0.
+    let (_t, p) = parent();
+    let folder = p.join("session-00000000000000aa");
+    fs::create_dir(&folder).unwrap();
+    let base = p.join("proc");
+    fs::create_dir_all(base.join("ns")).unwrap();
+    fs::create_dir(base.join("fd")).unwrap();
+    let ours = fs::read_link("/proc/self/ns/mnt").unwrap();
+    std::os::unix::fs::symlink(&ours, base.join("ns/mnt")).unwrap();
+    for link in ["cwd", "root", "exe"] {
+        std::os::unix::fs::symlink("/", base.join(link)).unwrap();
+    }
+    fs::write(base.join("maps"), "").unwrap();
+    fs::write(base.join("environ"), "").unwrap();
+    let stat = |end: &str| {
+        let mut fields = vec!["1"; 50];
+        fields[51 - 3] = end;
+        fs::write(base.join("stat"), format!("7 (a ) b) {}", fields.join(" "))).unwrap();
+    };
+    let place = Place::of(&folder).unwrap();
+    stat("0");
+    assert!(uses(&base, &folder, &place, &ours).is_err());
+    // A program that really has no environment is simply not a user of it.
+    stat("140737488351200");
+    assert!(!uses(&base, &folder, &place, &ours).unwrap());
+    let home = format!("HOME={}/scratch/home", folder.display());
+    fs::write(base.join("environ"), home).unwrap();
+    assert!(uses(&base, &folder, &place, &ours).unwrap());
+}
+
 /// A `sleep 30` child of this test, sent one SIGTERM and reaped on drop
 /// (also when an assertion fails first).
 struct Sleeper(std::process::Child);

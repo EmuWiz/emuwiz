@@ -9,6 +9,7 @@ use archivefs_core::mame_playing_library::MamePlayingLibraryPlan;
 use eframe::egui;
 
 mod page;
+mod playable;
 mod repair;
 mod view;
 mod worker;
@@ -17,11 +18,33 @@ pub(super) use page::HealthPage;
 pub(super) use page::tests::{Fixture as HealthFixture, GOOD as HEALTH_GOOD_FIXTURE};
 #[cfg(test)]
 pub(super) use page::{Job as HealthJob, Message as HealthMessage};
+pub(super) use playable::Setup as PlayableSetup;
 #[cfg(test)]
 pub(super) use worker::run as run_worker_for_test;
 
-pub(super) fn show_read_only(ui: &mut egui::Ui, page: &mut HealthPage) {
+pub(super) fn show_read_only(
+    ui: &mut egui::Ui,
+    page: &mut HealthPage,
+    setup: impl Fn() -> PlayableSetup,
+) {
+    crate::ui::components::section_header(
+        ui,
+        "Which arcade games can I play?",
+        Some(
+            "Compares your arcade folders with what your own MAME needs. Games are never changed.",
+        ),
+    );
+    show_playable(ui, page, setup);
     page.show(ui);
+}
+
+/// "Which arcade games can I play?" alone.
+pub(super) fn show_playable(
+    ui: &mut egui::Ui,
+    page: &mut HealthPage,
+    setup: impl Fn() -> PlayableSetup,
+) {
+    page.playable.show(ui, setup);
 }
 
 pub(super) fn show(ui: &mut egui::Ui) {

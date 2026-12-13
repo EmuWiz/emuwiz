@@ -94,6 +94,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         active_game: None,
         review: Default::default(),
         game_dat_check: Default::default(),
+        disc_play: Default::default(),
         session_checks: (None, None),
         saved_recheck: Default::default(),
         scan_pause: Default::default(),

@@ -24,6 +24,7 @@ use archivefs_core::collection_intelligence::{
     EvidenceClass, EvidenceTier, LinkFinding, LinkGrade, Progress, ReconcileRequest,
     ReconciliationReport, RecordFinding, RecordSet, reconcile,
 };
+use archivefs_core::repair::link_check;
 use eframe::egui;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -94,7 +95,7 @@ pub(super) struct State {
     selected: Option<usize>,
     selected_link: Option<usize>,
     compare_contents: bool,
-    repair: super::link_repair_section::State,
+    pub(super) repair: super::link_repair_section::State,
 }
 
 fn tone(class: EvidenceClass) -> StatusTone {
@@ -130,7 +131,7 @@ fn link_tone(grade: LinkGrade) -> StatusTone {
     }
 }
 
-fn thousands(value: u64) -> String {
+pub(super) fn thousands(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -158,6 +159,11 @@ impl State {
     #[cfg(test)]
     pub(super) fn busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_repair_tab(&self) -> bool {
+        self.tab == Tab::Repair
     }
 
     #[cfg(test)]
@@ -207,9 +213,25 @@ impl State {
                 .map_err(|error| error.to_string())
             }))
             .unwrap_or_else(|_| Err("The check stopped unexpectedly. Nothing was changed.".into()));
+            if let Ok(report) = &result {
+                // For Doctor. Without it Doctor only waits for the next look.
+                let store = link_check::store_path(&request.database_path);
+                if let Err(error) = link_check::save_report(&store, report) {
+                    eprintln!("emuwiz: what the link check found was not kept: {error}");
+                }
+            }
             let _ = sender.send(Message::Finished(Box::new(result)));
             ctx.request_repaint();
         });
+    }
+
+    /// Opens the "Repair links" tab. It needs the check's result, so a check
+    /// starts when there is none yet.
+    pub(super) fn open_repair(&mut self, ctx: &egui::Context) {
+        self.tab = Tab::Repair;
+        if self.report.is_none() {
+            self.start(ctx);
+        }
     }
 
     fn cancel(&mut self) {

@@ -205,6 +205,13 @@ pub(crate) enum IdentityUnknownReason {
     FileNotChecked(&'static str),
 }
 
+/// For a system one emulator can try these games for, what is missing for it.
+fn what_would_try(system: &str) -> Option<String> {
+    (system == archivefs_core::launch::beebjit::PLATFORM_ID)
+        .then(crate::emulator_setup::beebjit::what_is_missing)
+        .flatten()
+}
+
 impl IdentityUnknownReason {
     /// True when the Review identity screen could show something actionable.
     /// For the other reasons only a plain "Recheck readiness" is offered.
@@ -336,7 +343,7 @@ impl IdentityUnknownReason {
                  choice is listed below and starts it once with a \"game not identified\" \
                  warning; when nothing is listed, no installed emulator can try it. Your choice \
                  does not identify the game or count as catalogue (DAT) verification.", a_system = archivefs_core::platform::with_article(system)),
-            Self::FolderOnlyNoRoute(system) => format!(
+            Self::FolderOnlyNoRoute(system) => what_would_try(system).unwrap_or_else(|| format!(
                 "EmuWiz only knows this is {a_system} game from the folder it is in: no \
                  catalogue confirms this file, and files of this type are also used by other \
                  systems. The emulators installed here start only {system} games a catalogue \
@@ -344,7 +351,7 @@ impl IdentityUnknownReason {
                  that are not confirmed. If the file is damaged or is not {a_system} game, no \
                  emulator will start it. If you know which game this is, use Review identity.",
                 a_system = archivefs_core::platform::with_article(system)
-            ),
+            )),
             Self::ChangedSinceVerified(system) => format!(
                 "EmuWiz verified this file as {a_system} game, and the file has been changed \
                  since then. It is no longer that verified file, and it may not be a valid \
@@ -767,9 +774,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Mgba(_)) => vec![mgba::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Rmg(_)) => vec![rmg::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
-            Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => {
-                vec![request.limitation()]
-            }
+            Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => request.caveats(),
             Self::Standalone(StandaloneLaunchRequest::Beebjit(_)) => vec![beebjit::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Pocket(request)) => request.limitations(),
             Self::Standalone(StandaloneLaunchRequest::Ryujinx(_)) => vec![ryujinx::LIMITATION],
@@ -2210,7 +2215,15 @@ impl StandaloneLaunchState {
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
-            Some((_, _, StandaloneLaunchStage::Failed(error))) => Some(error.clone()),
+            Some((_, _, StandaloneLaunchStage::Failed(error))) => {
+                (!self.was_cancelled()).then(|| error.clone())
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
+                process.stopped_early()
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
+                process.stopped_early()
+            }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(process)))) => {
                 process.exit_report().and_then(mgba::exit_failure)
             }
@@ -2260,6 +2273,25 @@ impl StandaloneLaunchState {
             )) => vice::trainers::failure_detail(session),
             _ => None,
         }
+    }
+
+    /// The player pressed Cancel while a disc was being got ready.
+    pub(crate) fn was_cancelled(&self) -> bool {
+        matches!(&self.tracked, Some((_, _, StandaloneLaunchStage::Failed(error))) if error == "cancelled")
+    }
+
+    /// What went wrong in words, where the particulars are long.
+    pub(crate) fn failure_message(&self) -> Option<&'static str> {
+        let early = match &self.tracked {
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
+                process.stopped_early()
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
+                process.stopped_early()
+            }
+            _ => None,
+        };
+        early.map(|_| "The emulator closed soon after starting.")
     }
 
     fn start(&mut self, request: StandaloneLaunchRequest) {
@@ -5037,8 +5069,9 @@ pub(crate) fn show_launch_readiness_panel(
                 show_standalone_launch_action(
                     ui,
                     standalone_launch_state,
-                    StandaloneLaunchRequest::Beebjit(request),
+                    StandaloneLaunchRequest::Beebjit(request.clone()),
                 );
+                kept_disk::show(ui, standalone_launch_state, &request.key().0, None);
             }
         }
         LaunchReadinessInput::Pocket(snapshot) => {

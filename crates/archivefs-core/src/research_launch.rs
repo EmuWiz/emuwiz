@@ -324,6 +324,52 @@ pub(crate) fn new_session_folder(parent: &Path) -> PathBuf {
     ))
 }
 
+/// The platform name zipped-cartridge staging knows a catalogue system by.
+fn zip_platform(system: &str) -> Option<&'static str> {
+    let s = system.to_ascii_lowercase();
+    // Longest names first: "Game Boy" is inside "Game Boy Advance".
+    [
+        ("game boy advance", "gba"),
+        ("game boy color", "gbc"),
+        ("game boy", "gb"),
+        ("mega drive", "megadrive"),
+        ("master system", "sms"),
+        ("game gear", "game gear"),
+        ("32x", "32x"),
+        ("nintendo 64", "n64"),
+        ("virtual boy", "virtual boy"),
+        ("super nintendo", "snes"),
+        ("nintendo entertainment system", "nes"),
+    ]
+    .into_iter()
+    .find(|(name, _)| s.contains(name))
+    .map(|(_, hint)| hint)
+}
+
+/// A game inside a ZIP, taken out into a private temporary folder for one
+/// session (the ZIP is never changed). The folder goes away when the result
+/// is dropped, so keep it until the game has closed. The caller still
+/// checks the file's SHA-1 against the recipe, so a different game or
+/// version in the ZIP is refused there.
+pub fn stage_zipped_game(
+    system: &str,
+    zip: &Path,
+) -> Result<crate::zip_cartridge_stage::StagedCartridge, String> {
+    use crate::zip_cartridge_stage::{StageZipError, stage_zip_cartridge_for_launch};
+    let Some(platform) = zip_platform(system) else {
+        return Err(format!(
+            "Explore cannot open zipped games for {system} yet. Extract the game next to the \
+             archive, then try again."
+        ));
+    };
+    stage_zip_cartridge_for_launch(zip, platform).map_err(|error| match error {
+        StageZipError::Refused(why) => format!("This ZIP cannot be opened for Explore: {why}"),
+        _ => "This ZIP does not hold one game file Explore can open. Extract the game next to it, \
+              then try again."
+            .to_string(),
+    })
+}
+
 fn system_of(launch: &KnownLaunch) -> Result<&'static System, Refusal> {
     SYSTEMS
         .iter()
@@ -804,6 +850,8 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
                 "--device=dri".into(),
                 "--unshare=network".into(),
                 "--nosocket=session-bus".into(),
+                // Closing or killing EmuWiz must not leave the emulator running.
+                "--die-with-parent".into(),
                 format!("--env=HOME={}", home.display()),
                 "org.libretro.RetroArch".into(),
             ] {
@@ -875,6 +923,80 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zip_of(dir: &Path, name: &str, members: &[(&str, &[u8])]) -> PathBuf {
+        use std::io::Write as _;
+        let path = dir.join(name);
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (member, bytes) in members {
+            zip.start_file(*member, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn a_game_in_a_zip_is_taken_out_for_one_session_and_the_zip_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let game: Vec<u8> = (0..65536u32).map(|i| (i * 7 % 251) as u8).collect();
+        let zip = zip_of(
+            dir.path(),
+            "Some Game (USA).zip",
+            &[("Some Game (USA).gb", &game)],
+        );
+        let before = std::fs::read(&zip).unwrap();
+        let staged = stage_zipped_game("Nintendo - Game Boy", &zip).unwrap();
+        let path = staged.path().to_path_buf();
+        // The staged file is the member itself, so its hash is the game's.
+        assert_eq!(
+            hex(&Sha1::digest(std::fs::read(&path).unwrap())),
+            hex(&Sha1::digest(&game))
+        );
+        assert_eq!(path.extension().unwrap(), "gb");
+        assert_eq!(std::fs::read(&zip).unwrap(), before);
+        drop(staged);
+        assert!(
+            !path.exists(),
+            "the temporary copy must go with the session"
+        );
+    }
+
+    #[test]
+    fn a_zip_without_one_game_or_for_another_system_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let two = zip_of(
+            dir.path(),
+            "two.zip",
+            &[("a.gb", &[1u8; 4096]), ("b.gb", &[2u8; 4096])],
+        );
+        let message = stage_zipped_game("Nintendo - Game Boy", &two).unwrap_err();
+        assert!(message.contains("multiple candidate"), "{message}");
+        let message = stage_zipped_game("Sony - PlayStation", &two).unwrap_err();
+        assert!(message.contains("cannot open zipped games"), "{message}");
+    }
+
+    #[test]
+    fn catalogue_systems_map_to_the_platform_zipped_games_are_staged_under() {
+        assert_eq!(zip_platform("Nintendo - Game Boy Advance"), Some("gba"));
+        assert_eq!(zip_platform("Nintendo - Game Boy Color"), Some("gbc"));
+        assert_eq!(zip_platform("Nintendo - Game Boy"), Some("gb"));
+        assert_eq!(
+            zip_platform("Sega - Mega Drive - Genesis"),
+            Some("megadrive")
+        );
+        assert_eq!(zip_platform("Sega - Master System - Mark III"), Some("sms"));
+        assert_eq!(
+            zip_platform("Nintendo - Super Nintendo Entertainment System"),
+            Some("snes")
+        );
+        assert_eq!(
+            zip_platform("Nintendo - Nintendo Entertainment System"),
+            Some("nes")
+        );
+        assert_eq!(zip_platform("Sony - PlayStation 2"), None);
+    }
 
     struct World {
         _dir: tempfile::TempDir,
@@ -1151,6 +1273,7 @@ mod tests {
             .collect();
         assert!(args.contains(&"--nofilesystem=host:reset".to_string()));
         assert!(args.contains(&"--unshare=network".to_string()));
+        assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(
             args.iter()
                 .any(|a| a == &format!("--filesystem={}", prepared.scratch.display()))

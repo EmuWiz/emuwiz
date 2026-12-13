@@ -134,7 +134,9 @@ pub mod fsuae_ipf_zip;
 pub mod fuse_command;
 pub mod game_working_copy;
 pub mod game_working_earlier;
+pub mod hatari_autostart;
 pub mod hatari_command;
+pub mod hatari_emutos;
 pub mod hatari_execution;
 pub mod hatari_session;
 pub mod hatari_tos_evidence;
@@ -678,10 +680,10 @@ pub use xemu_command::{
     build_xemu_command_plan,
 };
 pub use xemu_execution::{
-    LaunchedXemuProcess, XemuLaunchCommandFacts, XemuLaunchExecutionError, XemuLaunchExitReport,
-    XemuLaunchPreflightError, XemuLaunchPreflightErrorKind, XemuLaunchRequest,
-    XemuLaunchSpawnError, launch_xemu_from_zip, preflight_and_launch_xemu, preflight_xemu_launch,
-    spawn_xemu, xemu_for_disc,
+    LaunchedXemuProcess, XemuChoice, XemuLaunchCommandFacts, XemuLaunchExecutionError,
+    XemuLaunchExitReport, XemuLaunchPreflightError, XemuLaunchPreflightErrorKind,
+    XemuLaunchRequest, XemuLaunchSpawnError, launch_xemu_from_zip, preflight_and_launch_xemu,
+    preflight_xemu_launch, spawn_xemu, xemu_choice, xemu_for_disc,
 };
 pub use xenia_command::{
     XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, XeniaCommandPlan, XeniaCommandSelection,
