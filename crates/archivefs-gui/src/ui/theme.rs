@@ -148,6 +148,11 @@ pub(crate) mod blue {
     /// reaches 4.5:1, as the token table allows.
     pub(crate) const PRIMARY_ACTION: Color32 = Color32::from_rgb(0x29, 0x6c, 0xe0);
     pub(crate) const ACCENT: Color32 = Color32::from_rgb(0x6a, 0xb0, 0xff);
+    /// The three identity accents. Decoration and glow only; a status is
+    /// still said with [`OK`], [`WARN`] or [`BAD`] and in words.
+    pub(crate) const CYAN: Color32 = Color32::from_rgb(0x3f, 0xe0, 0xf0);
+    pub(crate) const VIOLET: Color32 = Color32::from_rgb(0x8b, 0x6c, 0xff);
+    pub(crate) const MAGENTA: Color32 = Color32::from_rgb(0xe4, 0x5c, 0xd0);
     pub(crate) const OK: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
     pub(crate) const WARN: Color32 = Color32::from_rgb(0xf5, 0xb8, 0x3d);
     pub(crate) const BAD: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);

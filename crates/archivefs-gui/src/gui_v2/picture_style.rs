@@ -624,10 +624,11 @@ pub(super) fn show(
     for preset in VisualPreset::ALL {
         match route.support(preset) {
             Ok(()) => {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.radio(selected == Some(preset), preset.label()).clicked() {
-                        state.selected = Some(Some(preset));
-                    }
+                if ui.radio(selected == Some(preset), preset.label()).clicked() {
+                    state.selected = Some(Some(preset));
+                }
+                // Under its name, so it wraps inside a narrow side panel.
+                ui.indent(preset.label(), |ui| {
                     ui.label(egui::RichText::new(preset.summary()).weak());
                 });
             }
@@ -636,7 +637,8 @@ pub(super) fn show(
     }
 
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    // Wrapped: a long system name must not widen the panel past the window.
+    ui.horizontal_wrapped(|ui| {
         ui.label("Use for:");
         ui.add_enabled_ui(game_key.is_some(), |ui| {
             if ui.radio(!state.all_games, "Only this game").clicked() {

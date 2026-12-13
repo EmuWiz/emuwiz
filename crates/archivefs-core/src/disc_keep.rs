@@ -79,7 +79,7 @@ impl DiscPlaySettings {
         match &self.keep_folder {
             Some(folder) if folder.is_absolute() => Ok(folder.clone()),
             Some(_) => Err("the folder for kept copies must be a full path".into()),
-            None => Ok(crate::disc_zip_stage::cache_folder()?.join("disc-kept")),
+            None => Ok(crate::disc_zip_stage::emuwiz_cache()?.join("disc-kept")),
         }
     }
 
@@ -290,6 +290,22 @@ pub fn remove_kept(kept: &Path, folder: &Path) -> Result<(), String> {
     let note = read_note(folder).ok_or("that folder is not a kept copy")?;
     if crate::archive_mount_stage::named_by_a_process(folder) {
         return Err("that copy is being played; close the game first".into());
+    }
+    // Anything of the player's own in the folder (a save the emulator made,
+    // a file they put there): leave everything as it is, the note and the
+    // disc too, so the copy stays recognisable and listed.
+    let others = std::fs::read_dir(folder)
+        .map_err(|error| error.to_string())?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name != NOTE_FILE && name != UNFINISHED_FILE && name != note.file.as_str()
+        })
+        .count();
+    if others > 0 {
+        return Err(
+            "the folder holds other files besides the disc copy; nothing was removed".into(),
+        );
     }
     std::fs::remove_file(folder.join(NOTE_FILE)).map_err(|error| error.to_string())?;
     std::fs::remove_file(folder.join(note.file)).map_err(|error| error.to_string())?;

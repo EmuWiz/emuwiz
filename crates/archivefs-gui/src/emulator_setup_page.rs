@@ -721,6 +721,9 @@ pub(crate) fn show(
                             {
                                 action = Some(remediation_action);
                             }
+                            if candidate.adapter_id == "mame" {
+                                crate::mame_folders::show(ui);
+                            }
                             if let Some(program) =
                                 crate::emulator_setup::native_program::NativeProgram::for_adapter(
                                     candidate.adapter_id,

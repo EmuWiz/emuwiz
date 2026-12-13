@@ -1701,6 +1701,7 @@ pub fn supported_loose_rom_format(path: &Path, platform: IdentityPlatform) -> Op
         (IdentityPlatform::MegaDrive, "bin") => Some("bin"),
         (IdentityPlatform::Snes, "sfc") => Some("sfc"),
         (IdentityPlatform::Snes, "smc") => Some("smc"),
+        (IdentityPlatform::Snes, "bs") => Some("bs"),
         (IdentityPlatform::Nes, "nes") => Some("nes"),
         (IdentityPlatform::Nes, "fds") => Some("fds"),
         (IdentityPlatform::Nes, "unf") => Some("unf"),

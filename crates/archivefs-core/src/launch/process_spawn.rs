@@ -998,10 +998,13 @@ fn spawn_watched_process_inner(
     };
 
     let (sender, receiver) = mpsc::channel();
+    let spawned_arguments = command.arguments.clone();
     thread::spawn(move || {
         let stderr_bytes = match shared_output {
             Some(output) => read_start_and_end(
-                output,
+                // Notices page turns of a Sega Pico book; the output is
+                // captured unchanged.
+                crate::pico_storyware::live::follow(output, &spawned_arguments),
                 PROCESS_STDERR_CAPTURE_LIMIT,
                 DIAGNOSTIC_TAIL_CAPTURE_LIMIT,
             ),

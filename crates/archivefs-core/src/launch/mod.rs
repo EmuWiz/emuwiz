@@ -232,6 +232,7 @@ pub mod tsugaru_command;
 pub mod tsugaru_execution;
 pub mod version_probe;
 pub mod vice_command;
+mod vice_drive_rom;
 pub mod vice_execution;
 pub mod vita3k_command;
 pub mod vita3k_execution;

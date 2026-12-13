@@ -109,8 +109,8 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
     Ok(disc)
 }
 
-/// EmuWiz's own cache folder.
-pub(crate) fn cache_folder() -> Result<PathBuf, String> {
+/// EmuWiz's folder in the user's cache. Only its name: nothing is made.
+pub(crate) fn emuwiz_cache() -> Result<PathBuf, String> {
     let absolute = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -123,9 +123,9 @@ pub(crate) fn cache_folder() -> Result<PathBuf, String> {
     Ok(cache.join("emuwiz"))
 }
 
-/// Where temporary copies are made: in the cache, never beside the game.
+/// Where unpacked copies are made: in the cache, never beside the game.
 pub fn disc_play_folder() -> Result<PathBuf, String> {
-    let folder = cache_folder()?.join("disc-play");
+    let folder = emuwiz_cache()?.join("disc-play");
     std::fs::create_dir_all(&folder)
         .map_err(|error| format!("the cache folder could not be made: {error}"))?;
     Ok(folder)
@@ -484,6 +484,9 @@ mod tests {
         std::fs::write(&mine, b"my progress").unwrap();
         // The removal stops at the folder; the player's file stays.
         assert!(crate::disc_keep::remove_kept(&kept, &folder).is_err());
+        // Refused before anything was removed: still a listed kept copy.
+        assert_eq!(crate::disc_keep::kept_copies(&kept).len(), 1);
+        assert!(folder.join("emuwiz-kept.json").exists());
         let folder = orphaned(&folder);
         // Another Keep launch, with the first process gone, sweeps.
         let elsewhere = temp.path().join("elsewhere");
