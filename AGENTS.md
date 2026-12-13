@@ -543,7 +543,7 @@ rules; efficiency never overrides those guarantees.
       solely because another PR merged first; a PR whose required checks (CI gate and the
       CodeQL checks) passed on its own head merges. Never restore strict freshness
       automatically. Agents may enable the pinned auto-merge
-      (`gh pr merge <N> -R kiehntre/emuwiz --auto --merge --match-head-commit <full head SHA>`)
+      (`gh pr merge <N> -R EmuWiz/emuwiz --auto --merge --match-head-commit <full head SHA>`)
       on their own PRs without asking the owner when required checks and reviews pass, the
       base is protected `main` and no explicit owner HOLD exists. If an integration
       regression reaches `main`, investigate and promptly fix or revert the offending

@@ -11,7 +11,7 @@ fn check(status: EmuWizUpdateStatus) -> EmuWizUpdateCheck {
     EmuWizUpdateCheck {
         current_version: current_emuwiz_version().into(),
         latest_version: Some("v99.0.0".into()),
-        release_url: Some("https://github.com/kiehntre/emuwiz/releases/tag/v99.0.0".into()),
+        release_url: Some("https://github.com/EmuWiz/emuwiz/releases/tag/v99.0.0".into()),
         release_notes: Some("Synthetic notes".into()),
         status,
         detail: None,
@@ -289,8 +289,8 @@ fn forged_untrusted_or_mismatched_release_links_are_not_exposed() {
     assert!(release_link(&r).is_some());
     for link in [
         "https://evil.test/",
-        "https://github.com/kiehntre/emuwiz/issues/1",
-        "https://github.com/kiehntre/emuwiz/releases/tag/v1.0.0",
+        "https://github.com/EmuWiz/emuwiz/issues/1",
+        "https://github.com/EmuWiz/emuwiz/releases/tag/v1.0.0",
     ] {
         r.release_url = Some(link.into());
         assert!(release_link(&r).is_none());
