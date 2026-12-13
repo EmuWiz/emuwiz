@@ -80,6 +80,8 @@ pub(super) struct Answer {
     verified: usize,
     /// For each exhibit, the copies it could be explored with.
     pub(super) copies: Arc<Copies>,
+    /// How many games the library had.
+    looked_at: usize,
 }
 
 pub(super) fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
@@ -125,6 +127,7 @@ pub(super) fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
         games,
         verified,
         copies: Arc::new(copies),
+        looked_at: library.games.len(),
     }
 }
 
@@ -195,6 +198,13 @@ impl InLibrary {
             small(ui, "Looking for discoveries for your games…".into());
             return None;
         };
+        if answer.looked_at == 0 {
+            small(
+                ui,
+                "Your games are still being read, or none have been added yet.".into(),
+            );
+            return None;
+        }
         if answer.games.is_empty() {
             small(
                 ui,
