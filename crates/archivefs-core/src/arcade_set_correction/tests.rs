@@ -754,6 +754,7 @@ fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
         &play,
         &roots,
         &never,
+        rom_index::Look::Once,
         &mut |_, _| ()
     ));
     assert_eq!(found("old.bin", 4).len(), 1);
@@ -775,6 +776,7 @@ fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
         &play,
         &roots,
         &never,
+        rom_index::Look::Once,
         &mut |_, _| ()
     ));
     assert_eq!(found("old.bin", 4).len(), 1, "what was known is kept");
@@ -794,6 +796,7 @@ fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
         &play,
         &roots,
         &never,
+        rom_index::Look::Once,
         &mut |_, _| ()
     ));
     assert_eq!(found("e.bin", 14), [bench.path("arcade/here/e.bin")]);
@@ -810,6 +813,7 @@ fn a_mount_or_link_inside_an_arcade_folder_is_not_touched_by_the_listing() {
         &play,
         &roots,
         &never,
+        rom_index::Look::Once,
         &mut |_, _| ()
     ));
     assert_eq!(rom_index::not_searched(&index), roots);
@@ -874,6 +878,7 @@ fn a_windows_drive_mounted_through_fuse_is_a_local_drive() {
         &play,
         &roots,
         &never,
+        rom_index::Look::Once,
         &mut |_, _| ()
     ));
     let index = rom_index::file(&play);

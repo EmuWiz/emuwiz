@@ -207,7 +207,18 @@ fn stamp(meta: &std::fs::Metadata) -> String {
 /// time (one listing per set); afterwards one look per set. `true` when it
 /// finished.
 pub fn refresh(folder: &Path, roots: &[PathBuf], stop: &AtomicBool) -> bool {
-    refresh_on(&StorageMap::load(), folder, roots, stop, &mut |_, _| ())
+    let storage = StorageMap::load();
+    refresh_on(&storage, folder, roots, stop, Look::Once, &mut |_, _| ())
+}
+
+/// How thoroughly folders that were listed before are looked at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Look {
+    /// Not again in this session; afterwards only what changed by its date.
+    Once,
+    /// Now, and every loose file too: one overwritten in place leaves the
+    /// date of its folder as it was.
+    Again,
 }
 
 pub(super) fn refresh_on(
@@ -215,6 +226,7 @@ pub(super) fn refresh_on(
     folder: &Path,
     roots: &[PathBuf],
     stop: &AtomicBool,
+    how: Look,
     tell: &mut dyn FnMut(usize, usize),
 ) -> bool {
     let index = file(folder);
@@ -223,11 +235,15 @@ pub(super) fn refresh_on(
     };
     let disks = LocalDisks::of(storage);
     for root in roots {
-        if is_fresh(&index, std::slice::from_ref(root)) {
+        let fresh = is_fresh(&index, std::slice::from_ref(root));
+        if fresh && how == Look::Once {
             continue;
         }
-        if refresh_root(&mut connection, &disks, root, stop, tell).is_none() {
+        if refresh_root(&mut connection, &disks, root, (stop, how), tell).is_none() {
             return false;
+        }
+        if fresh {
+            continue;
         }
         FRESH
             .lock()
@@ -289,6 +305,7 @@ fn look(
     (root, real_root): (&Path, &Path),
     entry: &std::fs::DirEntry,
     known: &HashMap<Vec<u8>, (i64, String)>,
+    how: Look,
 ) -> Option<(Vec<u8>, Seen)> {
     let path = root.join(entry.file_name());
     let bytes = path.as_os_str().as_bytes().to_vec();
@@ -299,26 +316,28 @@ fn look(
     if !meta.is_dir() && !(meta.is_file() && is_zip(&path)) {
         return None;
     }
-    let stamp = stamp(&meta);
-    if known.get(&bytes).is_some_and(|(_, then)| *then == stamp) {
+    let mut stamp = stamp(&meta);
+    let same = known
+        .get(&bytes)
+        .is_some_and(|(_, then)| then.split('|').next() == Some(&stamp));
+    if same && !(meta.is_dir() && how == Look::Again) {
         return Some((bytes, Seen::Kept));
     }
     let files = if meta.is_dir() {
-        loose_files(disks, &place)
+        let Some((files, newest)) = loose_files(disks, &place) else {
+            return Some((bytes, Seen::Kept));
+        };
+        stamp = format!("{stamp}|{}.{}", newest.0, newest.1);
+        files
     } else {
         // A damaged ZIP is remembered as empty until it changes.
-        Some(
-            zip_members(&place)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, size, crc)| (name, size, Some(crc)))
-                .collect(),
-        )
+        zip_members(&place)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, size, crc)| (name, size, Some(crc)))
+            .collect()
     };
-    Some((
-        bytes,
-        files.map_or(Seen::Kept, |files| Seen::New(stamp, files)),
-    ))
+    Some((bytes, Seen::New(stamp, files)))
 }
 
 /// Lists first and writes in short steps: a disk that is slow to answer does
@@ -327,7 +346,7 @@ fn refresh_root(
     connection: &mut Connection,
     disks: &LocalDisks<'_>,
     root: &Path,
-    stop: &AtomicBool,
+    (stop, how): (&AtomicBool, Look),
     tell: &mut dyn FnMut(usize, usize),
 ) -> Option<()> {
     let root_bytes = root.as_os_str().as_bytes();
@@ -356,7 +375,7 @@ fn refresh_root(
             while !stop.load(Ordering::Relaxed)
                 && let Some(entry) = part.get(next.fetch_add(1, Ordering::Relaxed))
             {
-                seen.extend(look(disks, places, entry, &known));
+                seen.extend(look(disks, places, entry, &known, how));
             }
             seen
         };
@@ -462,8 +481,11 @@ fn note_unsearched<'a>(
 
 /// The files of a set's folder on a local disk. Those a link or mount takes
 /// elsewhere are left out.
-fn loose_files(disks: &LocalDisks<'_>, folder: &Path) -> Option<Files> {
+/// The files of a set folder, and when the last of them changed.
+fn loose_files(disks: &LocalDisks<'_>, folder: &Path) -> Option<(Files, (i64, i64))> {
+    use std::os::unix::fs::MetadataExt;
     let mut files = Vec::new();
+    let mut newest = (0, 0);
     let mut entries = std::fs::read_dir(folder)
         .ok()?
         .collect::<Result<Vec<_>, _>>()
@@ -481,9 +503,10 @@ fn loose_files(disks: &LocalDisks<'_>, folder: &Path) -> Option<Files> {
             && meta.is_file()
         {
             files.push((name, meta.len(), None));
+            newest = newest.max((meta.ctime(), meta.ctime_nsec()));
         }
     }
-    Some(files)
+    Some((files, newest))
 }
 
 #[cfg(test)]

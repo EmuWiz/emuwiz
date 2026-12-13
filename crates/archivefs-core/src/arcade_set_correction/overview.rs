@@ -83,8 +83,10 @@ pub struct OverviewRow {
     pub set: String,
     pub title: String,
     pub path: PathBuf,
-    /// The set's own folder or ZIP when it was judged.
-    stamp: String,
+    /// Every folder and ZIP an answer of MAME rests on, as it was when this
+    /// was judged: the set's, its parent's, BIOS and devices', and those that
+    /// lend it files.
+    rests_on: String,
     pub files: SetFiles,
     /// Names of files that are missing, for the states that miss some.
     pub missing: Vec<String>,
@@ -103,7 +105,7 @@ impl OverviewRow {
             set: set.to_string(),
             title: title.to_string(),
             path: PathBuf::new(),
-            stamp: String::new(),
+            rests_on: String::new(),
             files: SetFiles::Unread,
             missing: Vec::new(),
             preliminary: false,
@@ -167,7 +169,8 @@ impl Overview {
             .collect();
         for row in &mut self.rows {
             if let Some(then) = answers.get(row.path.as_path())
-                && (&then.stamp, then.files, &then.missing) == (&row.stamp, row.files, &row.missing)
+                && (&then.rests_on, then.files, &then.missing)
+                    == (&row.rests_on, row.files, &row.missing)
             {
                 row.verified = then.verified.clone();
             }
@@ -273,7 +276,8 @@ pub fn overview(
             "Listing your arcade folders: {done} of {sets} sets"
         ));
     };
-    if !rom_index::refresh_on(&storage, request.folder, &roots, request.cancel, &mut tell) {
+    let (folder, look) = (request.folder, rom_index::Look::Again);
+    if !rom_index::refresh_on(&storage, folder, &roots, request.cancel, look, &mut tell) {
         return Err(stopped(request).unwrap_or("Your arcade folders could not be listed.".into()));
     }
     progress("Reading what your MAME needs for each game");
@@ -424,24 +428,30 @@ pub(super) fn judge(
     collections: &[PathBuf],
 ) -> (Vec<OverviewRow>, Vec<WantedFile>) {
     let mut sets: HashMap<&str, Vec<&Held>> = HashMap::new();
-    let mut content: HashSet<(u64, &str)> = HashSet::new();
-    let mut games: BTreeMap<&str, (&Path, &str)> = BTreeMap::new();
+    let mut homes: HashMap<&str, Vec<Home<'_>>> = HashMap::new();
+    let mut content: Content<'_> = HashMap::new();
+    let mut games: BTreeMap<&str, &Path> = BTreeMap::new();
     for (container, (stamp, files)) in held {
         let Some(name) = set_name(container) else {
             continue;
         };
         sets.entry(name).or_default().extend(files);
-        content.extend(
-            files
-                .iter()
-                .filter_map(|file| Some((file.size, file.crc32.as_deref()?))),
-        );
+        homes
+            .entry(name)
+            .or_default()
+            .push((container.as_path(), stamp.as_str()));
+        for file in files {
+            if let Some(crc32) = file.crc32.as_deref() {
+                let lenders = content.entry((file.size, crc32)).or_default();
+                lenders.push((container.as_path(), stamp.as_str()));
+            }
+        }
         let in_collection = container
             .parent()
             .is_some_and(|parent| collections.iter().any(|root| root == parent));
         if in_collection && !files.is_empty() {
             // A set may be there as a folder and as a ZIP: one row.
-            let own = (container.as_path(), stamp.as_str());
+            let own = container.as_path();
             games
                 .entry(name)
                 .and_modify(|kept| *kept = (*kept).min(own))
@@ -451,7 +461,7 @@ pub(super) fn judge(
     let mut wanted: BTreeMap<(u64, &str), WantedFile> = BTreeMap::new();
     let rows = games
         .into_iter()
-        .filter_map(|(set, (path, stamp))| {
+        .filter_map(|(set, path)| {
             let machine = machines.get(set);
             if machine.is_some_and(|machine| !machine.game) {
                 return None;
@@ -474,9 +484,10 @@ pub(super) fn judge(
                     (files, missing)
                 })
                 .unwrap_or((SetFiles::OtherMame, Vec::new()));
+            let rests_on = rests_on(set, files, machines, &homes, &content);
             Some(OverviewRow {
                 path: path.to_path_buf(),
-                stamp: stamp.to_string(),
+                rests_on,
                 files,
                 missing,
                 preliminary: machine.is_some_and(|machine| machine.preliminary),
@@ -507,6 +518,57 @@ fn chain<'a>(set: &'a str, machines: &'a HashMap<String, Machine>) -> Vec<&'a st
     names
 }
 
+/// A folder or ZIP and how it looked.
+type Home<'a> = (&'a Path, &'a str);
+/// Where each file that was read is, by size and CRC32.
+type Content<'a> = HashMap<(u64, &'a str), Vec<Home<'a>>>;
+
+/// What MAME's answer about this set depends on, as one checksum.
+fn rests_on(
+    set: &str,
+    files: SetFiles,
+    machines: &HashMap<String, Machine>,
+    homes: &HashMap<&str, Vec<Home<'_>>>,
+    content: &Content<'_>,
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    let machine = machines.get(set);
+    let devices = || machine.iter().flat_map(|machine| &machine.devices);
+    let mut places: std::collections::BTreeSet<Home<'_>> = chain(set, machines)
+        .into_iter()
+        .chain(devices().map(String::as_str))
+        .filter_map(|name| homes.get(name))
+        .flatten()
+        .copied()
+        .collect();
+    if files == SetFiles::Recoverable {
+        let needs = devices().filter_map(|device| machines.get(device));
+        for rom in machine
+            .into_iter()
+            .chain(needs)
+            .flat_map(|needs| &needs.roms)
+        {
+            places.extend(
+                content
+                    .get(&(rom.size, rom.crc32.as_str()))
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    let mut sum = Sha256::new();
+    for (path, stamp) in places {
+        sum.update(path.as_os_str().as_encoded_bytes());
+        sum.update([0]);
+        sum.update(stamp);
+        sum.update([0]);
+    }
+    sum.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// The state, the missing names that go with it, and the missing file when it
 /// is the only thing the set lacks.
 fn one<'a>(
@@ -514,7 +576,7 @@ fn one<'a>(
     machine: &'a Machine,
     machines: &'a HashMap<String, Machine>,
     sets: &HashMap<&str, Vec<&Held>>,
-    content: &HashSet<(u64, &str)>,
+    content: &Content<'_>,
 ) -> (SetFiles, Vec<String>, Option<&'a Rom>) {
     let chain = chain(set, machines);
     let mut renamed = false;
@@ -568,7 +630,7 @@ fn one<'a>(
                 renamed |= !(found.zipped || found.name == rom.name);
                 continue;
             }
-            if content.contains(&(rom.size, rom.crc32.as_str())) {
+            if content.contains_key(&(rom.size, rom.crc32.as_str())) {
                 elsewhere = true;
                 continue;
             }
@@ -805,13 +867,32 @@ mod tests {
             result.rows[row].verified = Some((Condition::Ready, String::new()));
         }
         loose("cart", &[("bios.1", b"bios-data")]);
-        rom_index::forget_fresh(&rom_index::file(&folder));
         let mut again = look();
         again.keep_answers_of(&result);
         let row = &again.rows[at(&again, "good")];
         assert!(row.verified_playable());
         let row = &again.rows[at(&again, "cart")];
         assert_eq!((row.files, &row.verified), (SetFiles::Complete, &None));
+
+        // A shared BIOS overwritten in place by a file of the same size: the
+        // list looks the same, what MAME said about the cartridge is void.
+        loose("nobios", &[("bios.1", b"bios-data")]);
+        let mut result = look();
+        for set in ["good", "cart"] {
+            let row = at(&result, set);
+            result.rows[row].verified = Some((Condition::Ready, String::new()));
+        }
+        let answered = |list: &Overview, set: &str| list.rows[at(list, set)].verified.is_some();
+        let mut again = look();
+        again.keep_answers_of(&result);
+        assert!(answered(&again, "good") && answered(&again, "cart"));
+        std::thread::sleep(Duration::from_millis(50));
+        loose("nobios", &[("bios.1", b"BIOS-DATA")]);
+        let mut again = look();
+        again.keep_answers_of(&result);
+        assert_eq!(again.rows[at(&again, "cart")].files, SetFiles::Complete);
+        assert!(answered(&again, "good") && !answered(&again, "cart"));
+
         let lists = std::fs::read_to_string(root.path().join("lists")).unwrap();
         assert_eq!(lists.lines().count(), 1);
     }
