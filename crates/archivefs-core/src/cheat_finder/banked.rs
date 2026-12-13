@@ -436,4 +436,4 @@ pub fn content_fixes_128k(name: &std::path::Path, bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

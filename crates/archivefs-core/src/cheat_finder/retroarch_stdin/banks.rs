@@ -10,6 +10,7 @@
 //!   whole, with its bank in a state of the same paused moment. The bank at
 //!   0xC000 is the one the game file itself had paged in; a file that does
 //!   not say, or a window that differs, leaves the search on the windows.
+//! - A state is the game one frame before the moment it is paused at now.
 //! - A state serves reads only for the paused moment it was taken in: the
 //!   frame count it was taken at must still be the current one, and any use
 //!   of the link by others (a write, a state load) drops it.
@@ -18,7 +19,7 @@
 //!   write allowlist ends at 0xFFFF.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use archivefs_memscan::{
@@ -32,8 +33,6 @@ use crate::cheat_finder::banked::{self, BANK_LEN, Snapshot};
 
 /// How long one state may take to appear whole (measured: 0.01 to 0.15 s).
 const STATE_WAIT: Duration = Duration::from_secs(3);
-/// When a save that wrote nothing is asked for again.
-const STATE_AGAIN: Duration = Duration::from_millis(700);
 const STATE_POLL: Duration = Duration::from_millis(5);
 /// Fuse publishes its memory in 2 KiB pieces; a read stops at each.
 const PIECE: u32 = 0x800;
@@ -76,7 +75,9 @@ impl RetroArchStdinBackend {
     ) -> Result<Vec<Region>, BackendError> {
         use archivefs_memscan::MemoryBackend as _;
         self.pause()?;
-        let snapshot = take(self.link(), &path)?;
+        self.frame_advance()?;
+        // The state below holds exactly this moment.
+        let mut windows = Vec::new();
         for (window, bank) in [(0x4000u32, 5u8), (0x8000, 2), (0xC000, high)] {
             let mut live = Vec::with_capacity(BANK_LEN);
             while live.len() < BANK_LEN {
@@ -92,17 +93,18 @@ impl RetroArchStdinBackend {
                     }
                 }
             }
+            windows.push((window, bank, live));
+        }
+        let snapshot = self.save_on_next_frame(&path)?;
+        for (window, bank, live) in windows {
             if live != snapshot.banks[usize::from(bank)] {
                 return Err(BackendError::Refused(format!(
                     "the memory at {window:#x} is not RAM bank {bank}"
                 )));
             }
         }
-        self.set_banks(Banks {
-            path,
-            high,
-            taken: None,
-        });
+        let taken = self.paused_moment().map(|now| (now, snapshot));
+        self.set_banks(Banks { path, high, taken });
         let label = |v| Attr::new(v, Provenance::VerifiedProfile);
         Ok((0..banked::BANKS as u8)
             .filter(|b| ![5, 2, high].contains(b))
@@ -119,6 +121,55 @@ impl RetroArchStdinBackend {
                 r
             })
             .collect())
+    }
+
+    /// Takes the state of this paused moment, unless it is already here. A
+    /// search asks for the frame count before it reads anything, so this
+    /// runs first and the whole search is one moment.
+    ///
+    /// Costs two frames of the game (measured on RetroArch 1.21.0,
+    /// 2026-12-13): after a `FRAMEADVANCE` it looks at `SAVE_STATE` only in a
+    /// frame that runs, and only as a new key press, so a frame without it
+    /// goes before. Both frames are counted.
+    pub(super) fn take_banks(&mut self) -> Result<(), BackendError> {
+        let Some(moment) = self.paused_moment() else {
+            return Ok(());
+        };
+        let Some(banks) = self.banks_mut() else {
+            return Ok(());
+        };
+        if banks.taken.as_ref().is_some_and(|(at, _)| *at == moment) {
+            return Ok(());
+        }
+        banks.taken = None;
+        let path = banks.path.clone();
+        self.frame_advance()?;
+        let snapshot = self.save_on_next_frame(&path)?;
+        let taken = self.paused_moment().map(|now| (now, snapshot));
+        if let Some(banks) = self.banks_mut() {
+            banks.taken = taken;
+        }
+        Ok(())
+    }
+
+    /// Runs one frame and saves the game as it was before that frame, to the
+    /// session's own slot file. The old file is removed first, so what is
+    /// read is this save.
+    fn save_on_next_frame(&mut self, path: &Path) -> Result<Snapshot, BackendError> {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_file() => {
+                fs::remove_file(path).map_err(|e| refused(e.to_string()))?;
+            }
+            Ok(_) => return Err(refused("the slot path is not a plain file".into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(refused(e.to_string())),
+        }
+        self.uncounted_step(&[
+            Request::FrameAdvance,
+            Request::SaveState,
+            Request::GetStatus,
+        ])?;
+        arrived(path)
     }
 
     /// Bytes of RAM from the state of this paused moment. `Ok(None)`: not a
@@ -145,12 +196,7 @@ impl RetroArchStdinBackend {
             ));
         };
         if banks.taken.as_ref().is_none_or(|(at, _)| *at != moment) {
-            banks.taken = None;
-            let path = banks.path.clone();
-            let snapshot = take(self.link(), &path)?;
-            if let Some(banks) = self.banks_mut() {
-                banks.taken = Some((moment, snapshot));
-            }
+            self.take_banks()?;
         }
         Ok(self
             .banks_mut()
@@ -162,28 +208,10 @@ impl RetroArchStdinBackend {
     }
 }
 
-/// Saves the paused game to the session's own slot file and reads it. The
-/// old file is removed first, so what is read is this save; it is whole
-/// when every bank of it parses.
-fn take(link: &mut super::link::Link, path: &std::path::Path) -> Result<Snapshot, BackendError> {
-    let refused = |why: String| BackendError::Refused(format!("the RAM banks: {why}"));
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => {
-            fs::remove_file(path).map_err(|e| refused(e.to_string()))?;
-        }
-        Ok(_) => return Err(refused("the slot path is not a plain file".into())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(refused(e.to_string())),
-    }
-    // RetroArch drops a save asked for in the frame of another command, such
-    // as the pause just before (measured): two answers are two frames.
-    for _ in 0..2 {
-        link.send(&[Request::GetStatus])?;
-        link.expect_status(STATE_WAIT)?;
-    }
-    link.send(&[Request::SaveState])?;
+/// The state RetroArch is writing to `path`, once it is whole: when every
+/// bank of it parses.
+fn arrived(path: &Path) -> Result<Snapshot, BackendError> {
     let deadline = Instant::now() + STATE_WAIT;
-    let mut again = Some(Instant::now() + STATE_AGAIN);
     loop {
         std::thread::sleep(STATE_POLL);
         let whole = fs::symlink_metadata(path)
@@ -193,11 +221,6 @@ fn take(link: &mut super::link::Link, path: &std::path::Path) -> Result<Snapshot
             .map(|bytes| banked::parse(&bytes));
         match whole {
             Some(Ok(snapshot)) => return Ok(snapshot),
-            // Nothing written at all: asked once more.
-            None if again.is_some_and(|at| Instant::now() >= at) => {
-                again = None;
-                link.send(&[Request::SaveState])?;
-            }
             _ if Instant::now() < deadline => {}
             Some(Err(why)) => return Err(refused(why.0)),
             None => {
@@ -207,6 +230,10 @@ fn take(link: &mut super::link::Link, path: &std::path::Path) -> Result<Snapshot
             }
         }
     }
+}
+
+fn refused(why: String) -> BackendError {
+    BackendError::Refused(format!("the RAM banks: {why}"))
 }
 
 #[cfg(test)]

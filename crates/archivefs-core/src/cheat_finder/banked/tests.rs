@@ -20,7 +20,7 @@ fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
 }
 
 /// A state as Fuse writes it: ZXST header, CRTR, SPCR, eight plain RAMP.
-fn state_with(machine: u8, paging: u8, banks: &[Vec<u8>], extra: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn state_with(machine: u8, paging: u8, banks: &[Vec<u8>], extra: &[Vec<u8>]) -> Vec<u8> {
     let mut szx = b"ZXST\x01\x05".to_vec();
     szx.extend([machine, 0]);
     szx.extend(chunk(b"CRTR", &[0; 36]));

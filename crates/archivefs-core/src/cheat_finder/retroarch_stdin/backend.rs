@@ -584,6 +584,22 @@ impl RetroArchStdinBackend {
 
     /// The paused moment the adapter is counting from; `None` while the game
     /// may be running.
+    /// Sends a request that runs one frame, counted but not verified.
+    pub(super) fn uncounted_step(&mut self, requests: &[Request]) -> Result<(), BackendError> {
+        let live = std::mem::take(&mut self.frames.live);
+        self.link.send(requests)?;
+        self.link.expect_status(self.timeout())?;
+        if !self.status()?.paused {
+            return Err(BackendError::Protocol(
+                "FRAMEADVANCE left the game running".into(),
+            ));
+        }
+        self.frames.live = live;
+        self.frames.verified = false;
+        self.frames.value += 1;
+        Ok(())
+    }
+
     pub(super) fn paused_moment(&self) -> Option<(u32, u64)> {
         self.frames
             .live
@@ -1142,6 +1158,8 @@ impl MemoryBackend for RetroArchStdinBackend {
 
     fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
         self.recheck_count()?;
+        // A search reads after this: all of it from one state.
+        self.take_banks()?;
         let basis = if self.frames.verified {
             FrameBasis::CountedVerified
         } else {
