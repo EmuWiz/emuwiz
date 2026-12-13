@@ -1388,9 +1388,20 @@ impl RomOrganisationPageState {
             ));
             return;
         }
+        if let Some(refusal) =
+            archivefs_core::dat::rom_organisation::undo_overlap_refusal(&self.applied_journal, &id)
+        {
+            self.error = Some(refusal);
+            return;
+        }
         if let Some(held) = &self.applied
             && held.transaction_id != id
             && held_needs_recovery(held)
+            // A plain rename History can reopen does not hold up later ones.
+            && !archivefs_core::dat::rom_organisation::undo_can_wait_in_history(
+                &self.applied_journal,
+                &held.transaction_id,
+            )
         {
             self.error = Some(format!(
                 "Transaction {} still needs recovery and holds this page. Nothing was changed. To resolve it, press Undo on this page: it retries only what is still in place and names any file that stops it. Put that file right and press Undo again. Then open {id} from History.",
@@ -1571,6 +1582,14 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
+                if !fully && self.mode == OrganisationMode::RenameInPlace {
+                    self.result_message = Some(format!(
+                        "Undo is NOT complete. {}",
+                        archivefs_core::dat::rom_organisation::game_rename::files_left_renamed_message(
+                            &transaction,
+                        )
+                    ));
+                }
                 if let (Some(line), Some(message)) = (&playlists, self.result_message.as_mut()) {
                     message.push(' ');
                     message.push_str(line);
@@ -1622,7 +1641,7 @@ impl RomOrganisationPageState {
     ) {
         use archivefs_core::dat::rename_apply::journal::list_journals;
         use archivefs_core::dat::rom_organisation::game_rename::{
-            rename_group_of, undo_rename_group,
+            never_changed, rename_group_of, undo_rename_group,
         };
         use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         let journal = self.applied_journal.clone();
@@ -1674,11 +1693,18 @@ impl RomOrganisationPageState {
                 self.persist_approved_set();
             }
             Err(why) => {
-                // Keep Undo on a step that is still renamed, so it can retry.
+                // Keep Undo on a step that is still renamed, so it can retry:
+                // the same step History's row opens.
+                use archivefs_core::dat::rename_apply::model::TransactionState;
                 self.applied = after
                     .into_iter()
-                    .filter(|step| !step.is_fully_rolled_back())
-                    .max_by_key(|step| rename_group_of(step).map(|g| g.step))
+                    .filter(|step| !never_changed(step) && !step.is_fully_rolled_back())
+                    .max_by_key(|step| {
+                        (
+                            step.state == TransactionState::Applied,
+                            rename_group_of(step).map(|g| g.step),
+                        )
+                    })
                     .or(Some(transaction));
                 self.error = Some(format!("{why}{playlists}"));
                 self.error_after_changes = true;
