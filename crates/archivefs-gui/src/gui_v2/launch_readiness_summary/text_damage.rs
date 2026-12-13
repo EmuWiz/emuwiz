@@ -62,7 +62,7 @@ fn look(folder: &Path, choice: Option<bool>, others: &[PathBuf]) -> Reply {
 }
 
 /// Takes what arrived and starts what the pages asked for.
-pub(crate) fn poll(app: &mut App, context: &egui::Context) {
+pub(in crate::gui_v2) fn poll(app: &mut App, context: &egui::Context) {
     let decided = HELD.with_borrow_mut(|held| {
         let mut decided = false;
         for held in held.values_mut() {
@@ -171,7 +171,7 @@ fn apply(summary: &mut GameReadinessSummary, found: &Assessment, healthy: Option
     if found.recognised {
         summary.warnings.insert(
             0,
-            "Some of this game's files were damaged by an old copy that treated them as text. ScummVM still recognises the game, but it may stop or misbehave in places.".into(),
+            "Some of this game's files were damaged by an old copy that treated them as text. ScummVM still recognises the game, but it may not start, or stop in places. A fresh copy of the game would put that right.".into(),
         );
         return;
     }
@@ -210,7 +210,7 @@ fn apply(summary: &mut GameReadinessSummary, found: &Assessment, healthy: Option
 }
 
 /// Under the card: the healthy copy, and the choice about an uncertain one.
-pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
+pub(in crate::gui_v2) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     if game.archive.archive_kind != "scummvm_directory" {
         return;
     }

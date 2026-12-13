@@ -263,6 +263,7 @@ mod scummvm_wording_tests {
             ambiguous: vec![PathBuf::from("/g/Mixed")],
             rejected: vec![PathBuf::from("/g/Odd")],
             unknown_variants: vec![PathBuf::from("/g/Tapes")],
+            damaged_games: vec![PathBuf::from("/g/kq2")],
             contained_media: vec![PathBuf::from("/g/Queen/bonus.gba")],
             identical_copies: vec![(PathBuf::from("/g/sq4"), PathBuf::from("/g/Space Quest 4"))],
             same_game: vec![(
@@ -282,6 +283,7 @@ mod scummvm_wording_tests {
         assert!(text.contains("more than one game") && text.contains("Mixed"));
         assert!(text.contains("own folder check") && text.contains("Odd"));
         assert!(text.contains("only guessed these folders") && text.contains("Tapes"));
+        assert!(text.contains("treated their files as text") && text.contains("kq2"));
         assert!(text.contains("1 recognised game file(s) sit inside"));
         assert!(
             text.contains("byte-for-byte copy") && text.contains("sq4 (same as Space Quest 4)"),
