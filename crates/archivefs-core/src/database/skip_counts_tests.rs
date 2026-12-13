@@ -491,7 +491,7 @@ fn a_schema_29_library_upgrades_keeps_older_runs_unrecorded_and_can_go_back() {
     Connection::open(&path)
         .unwrap()
         .execute_batch(
-            "DROP TABLE installed_games; DROP TABLE installed_game_hidden; DELETE FROM schema_migrations WHERE version=31; DROP TABLE scan_run_skip_counts; DELETE FROM schema_migrations WHERE version=30; PRAGMA user_version=29;",
+            "DROP INDEX archives_absolute_path; DELETE FROM schema_migrations WHERE version=32; DROP TABLE installed_games; DROP TABLE installed_game_hidden; DELETE FROM schema_migrations WHERE version=31; DROP TABLE scan_run_skip_counts; DELETE FROM schema_migrations WHERE version=30; PRAGMA user_version=29;",
         )
         .unwrap();
     let schema_29_rows = all_rows(&path);
@@ -501,8 +501,8 @@ fn a_schema_29_library_upgrades_keeps_older_runs_unrecorded_and_can_go_back() {
     );
 
     let report = upgrade_library_database(&path).unwrap();
-    assert_eq!((report.from_version, report.to_version), (29, 31));
-    assert_eq!(report.applied_versions, vec![30, 31]);
+    assert_eq!((report.from_version, report.to_version), (29, 32));
+    assert_eq!(report.applied_versions, vec![30, 31, 32]);
     // Every existing row is kept, and going back is the verified backup: a
     // schema-29 library without the table, holding exactly the same rows.
     assert_eq!(all_rows(&path), schema_29_rows);
@@ -525,7 +525,7 @@ fn a_schema_29_library_upgrades_keeps_older_runs_unrecorded_and_can_go_back() {
         inspect_upgrade_backups(&path).unwrap()[0].state,
         crate::UpgradeBackupState::Verified {
             from_version: 29,
-            to_version: 31,
+            to_version: 32,
             ..
         }
     ));
