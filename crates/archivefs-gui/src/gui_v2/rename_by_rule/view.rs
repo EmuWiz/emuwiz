@@ -690,13 +690,14 @@ struct Columns {
     new: f32,
 }
 
-const CHECK: f32 = 24.0;
+const CHECK: f32 = 28.0;
 const COVER_WIDE: f32 = 66.0;
 const ROW: f32 = 44.0;
 /// Spare width, so a row never grows wider than the one above it.
 const SLACK: f32 = 24.0;
-const SYSTEM: f32 = 96.0;
-const STATUS: f32 = 140.0;
+const SYSTEM: f32 = 128.0;
+/// Wide enough for the longest word, "No change needed".
+const STATUS: f32 = 168.0;
 const MORE: f32 = 40.0;
 const SPACE: f32 = 10.0;
 

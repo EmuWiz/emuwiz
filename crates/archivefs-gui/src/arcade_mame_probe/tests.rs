@@ -114,7 +114,7 @@ fn imperfect_set_gets_a_named_warning_on_the_mame_candidate() {
     );
     let probe = settle(&exe, &set_dir(root.path()), &[]);
     let mut plan = plan_with_mame();
-    apply_warnings(&mut plan, &probe);
+    apply_verdict(&mut plan, &probe, None);
     assert_eq!(
         plan.candidates[0].readiness,
         LaunchReadiness::ReadyWithWarnings
@@ -176,7 +176,9 @@ fn files_unsafe_names_and_non_set_paths_are_never_probed() {
     let log = root.path().join("calls");
     let exe = root.path().join("spy");
     write_script(&exe, &format!("#!/bin/sh\necho x >> {}\n", log.display()));
-    let file = root.path().join("gam.zip");
+    // Only folders and ZIPs are sets; which ZIPs are arcade ones is the
+    // caller's gate (see `is_arcade_set_path`).
+    let file = root.path().join("gam.sfc");
     std::fs::write(&file, b"z").unwrap();
     assert!(lookup_with(&exe, &file, &[], &[]).is_none());
     let odd = root.path().join("arcade").join("a b");
@@ -468,4 +470,194 @@ fn a_set_blocked_by_its_bios_setting_is_checked_again_once_corrected() {
         again.verdict.warnings
     );
     assert!(again.bios_evidence.is_some());
+}
+
+fn zip_set(root: &Path) -> PathBuf {
+    let collection = root.join("arcade");
+    std::fs::create_dir_all(&collection).unwrap();
+    let zip = collection.join("gam.zip");
+    std::fs::write(&zip, b"set").unwrap();
+    zip
+}
+
+const GOOD: &str = "romset gam is good";
+
+#[test]
+fn a_zip_set_is_judged_by_mame_and_a_disagreement_with_the_catalogue_is_said() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    let exe = fake(
+        root.path(),
+        "mame",
+        "",
+        "",
+        "gam         : 51xx.bin (1024 bytes) - NOT FOUND (namco51)\nromset gam is bad",
+    );
+    let probe = settle(&exe, &zip, &[]);
+    assert_eq!(probe.set, "gam");
+    let mut plan = plan_with_mame();
+    apply_verdict(&mut plan, &probe, Some(SetState::Complete));
+    assert_eq!(plan.candidates[0].readiness, LaunchReadiness::Blocked);
+    let detail = &plan.candidates[0].blockers[0].detail;
+    assert!(detail.contains("namco51/51xx.bin"), "{detail}");
+    assert!(
+        detail.contains("identifies this set as complete"),
+        "{detail}"
+    );
+
+    let exe = fake(root.path(), "mame2", "", "", GOOD);
+    let probe = settle(&exe, &zip, &[]);
+    let mut plan = plan_with_mame();
+    apply_verdict(&mut plan, &probe, Some(SetState::Incomplete));
+    assert_eq!(
+        plan.candidates[0].readiness,
+        LaunchReadiness::ReadyWithWarnings
+    );
+    assert!(plan.candidates[0].warnings[0].detail.contains("incomplete"));
+}
+
+#[test]
+fn a_new_mame_or_a_removed_bios_set_discards_a_successful_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    let bios = root.path().join("arcade").join("thebios.zip");
+    std::fs::write(&bios, b"bios").unwrap();
+    let program = fake(root.path(), "real-mame", "", "romof=\"thebios\"", GOOD);
+    // The configured program is a launcher for it, as `~/.local/bin/mame` is.
+    let launcher = root.path().join("launcher");
+    write_script(
+        &launcher,
+        &format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", program.display()),
+    );
+    let ready = |probe: &ArcadeSetProbe| probe.verdict.readiness == ArcadeReadiness::Ready;
+    assert!(ready(&settle(&launcher, &zip, &[])));
+    let later = |exe: &Path| {
+        std::thread::sleep(REVALIDATE_EVERY + Duration::from_millis(100));
+        settle(exe, &zip, &[])
+    };
+
+    fake(
+        root.path(),
+        "real-mame",
+        "",
+        "romof=\"thebios\"",
+        "gam : new.bin (16 bytes) - NOT FOUND\nromset gam is bad",
+    );
+    assert!(!ready(&later(&launcher)), "the upgrade went unnoticed");
+
+    fake(root.path(), "real-mame", "", "romof=\"thebios\"", GOOD);
+    assert!(ready(&later(&launcher)));
+    let before = fingerprint(&launcher, &zip, &[], &["thebios".into()]);
+    std::fs::write(&bios, b"other bios").unwrap();
+    assert!(before != fingerprint(&launcher, &zip, &[], &["thebios".into()]));
+}
+
+/// What a restart does to the in-memory answers.
+fn forget_session(set_path: &Path) {
+    let mut state = manager().state.lock().unwrap();
+    state.done.retain(|id, _| id.1 != set_path);
+    state.failed.retain(|id, _| id.1 != set_path);
+}
+
+#[test]
+fn a_successful_answer_survives_a_restart_until_something_it_rested_on_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    saved::TEST_FILE.with(|f| *f.borrow_mut() = Some(root.path().join("saved.json")));
+    let calls = root.path().join("calls");
+    let exe = root.path().join("counting");
+    let program = fake(root.path(), "real", "", "", GOOD);
+    write_script(
+        &exe,
+        &format!(
+            "#!/bin/sh\necho x >> {}\nexec \"{}\" \"$@\"\n",
+            calls.display(),
+            program.display()
+        ),
+    );
+    let runs = || std::fs::read_to_string(&calls).map_or(0, |t| t.lines().count());
+    let restart = || {
+        forget_session(&zip);
+        settle(&exe, &zip, &[])
+    };
+    let first = settle(&exe, &zip, &[]);
+    assert_eq!(first.verdict.readiness, ArcadeReadiness::Ready);
+    let once = runs();
+    assert!(once > 0);
+
+    assert_eq!(restart().verdict.readiness, ArcadeReadiness::Ready);
+    assert_eq!(runs(), once, "MAME ran again for an unchanged set");
+
+    std::fs::write(&zip, b"replaced").unwrap();
+    restart();
+    let after_change = runs();
+    assert!(after_change > once, "a replaced set was not checked again");
+
+    fake(root.path(), "real", "", "", GOOD);
+    restart();
+    assert!(runs() > after_change, "a new MAME was not noticed");
+
+    let before_recheck = runs();
+    invalidate_path(&zip);
+    settle(&exe, &zip, &[]);
+    assert!(runs() > before_recheck, "recheck used the saved answer");
+    saved::TEST_FILE.with(|f| *f.borrow_mut() = None);
+}
+
+#[test]
+fn a_flatpak_launcher_is_followed_to_the_deployed_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let branch = root.path().join("app/org.mamedev.MAME/current");
+    for commit in ["aaa", "bbb"] {
+        std::fs::create_dir_all(branch.join(commit)).unwrap();
+    }
+    let active = branch.join("active");
+    std::os::unix::fs::symlink("aaa", &active).unwrap();
+    // As `flatpak` exports it.
+    let launcher = root.path().join("org.mamedev.MAME");
+    write_script(
+        &launcher,
+        "#!/bin/sh\nexec /usr/bin/flatpak run --branch=stable --command=mame org.mamedev.MAME \"$@\"\n",
+    );
+    let roots = [root.path().to_path_buf()];
+    let first = flatpak_deployments(&launcher, &roots);
+    assert_eq!(first.len(), 1);
+    std::fs::remove_file(&active).unwrap();
+    std::os::unix::fs::symlink("bbb", &active).unwrap();
+    assert_ne!(flatpak_deployments(&launcher, &roots), first);
+    let native = fake(root.path(), "mame", "", "", GOOD);
+    assert!(flatpak_deployments(&native, &roots).is_empty());
+}
+
+#[test]
+fn a_bios_rewritten_in_an_extra_rom_path_discards_the_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let (games, bios) = (root.path().join("games"), root.path().join("bios"));
+    std::fs::create_dir_all(&games).unwrap();
+    std::fs::create_dir_all(bios.join("loose")).unwrap();
+    let set = games.join("game.zip");
+    std::fs::write(&set, b"set").unwrap();
+    std::fs::write(bios.join("neogeo.zip"), b"good").unwrap();
+    std::fs::write(bios.join("loose/a.bin"), b"good").unwrap();
+    let extras = vec![bios.clone()];
+    let names = vec!["neogeo".to_string(), "loose".to_string()];
+    let take = || fingerprint(&set, &set, &extras, &names);
+
+    for dependency in ["neogeo.zip", "loose/a.bin"] {
+        let before = take();
+        std::fs::write(bios.join(dependency), b"no longer the right bytes").unwrap();
+        assert!(before != take(), "{dependency}");
+    }
+}
+
+#[test]
+fn a_file_name_never_answers_for_a_differently_catalogued_set() {
+    let root = tempfile::tempdir().unwrap();
+    let renamed = root.path().join("pacman.zip");
+    std::fs::write(&renamed, b"galaga").unwrap();
+    let blocker = renamed_set(&renamed, Some("galaga")).expect("refused");
+    assert!(blocker.detail.contains("pacman") && blocker.detail.contains("galaga"));
+    assert_eq!(renamed_set(&renamed, Some("pacman")), None);
+    // Nothing catalogued: MAME's own content check is the only answer.
+    assert_eq!(renamed_set(&renamed, None), None);
 }
