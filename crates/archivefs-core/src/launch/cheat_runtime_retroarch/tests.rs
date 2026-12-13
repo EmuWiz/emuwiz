@@ -1391,3 +1391,28 @@ fn an_unwitnessed_cheat_launch_says_which_detail_was_missing() {
         "{shown}"
     );
 }
+
+#[test]
+fn a_launch_with_cheats_shows_the_remembered_picture_style() {
+    let mut settings = super::super::cheat_launch_plan::RetroArchCheatLaunchSettings {
+        base_config_path: "/l/retroarch.cfg".into(),
+        base_config_contents: "config_save_on_exit = \"true\"\n".into(),
+        cheats_directory: "/l/cheats".into(),
+        extra_arguments: Vec::new(),
+    };
+    let mut arguments: Vec<OsString> = vec!["-L".into(), "/c.so".into(), "/g.md".into()];
+    add_style(
+        std::path::Path::new("/shaders/nearest.slangp"),
+        &mut settings,
+        &mut arguments,
+    );
+    assert_eq!(arguments[3..], ["--set-shader", "/shaders/nearest.slangp"]);
+    // The person's own shape gives way for this launch, and is not saved over:
+    // a key of the launch's own is never written back.
+    let (text, _) = compose_base_config(
+        Some("aspect_ratio_index = \"0\"\nvideo_smooth = \"true\"\n"),
+        &settings.base_config_contents,
+    );
+    assert!(!text.contains("aspect_ratio_index = \"0\""));
+    assert!(text.contains("aspect_ratio_index = \"22\"") && text.contains("video_smooth"));
+}

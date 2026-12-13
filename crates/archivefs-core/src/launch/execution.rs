@@ -1929,7 +1929,7 @@ pub fn preflight_and_launch_retroarch(
 
 /// [`spawn_retroarch`], then (when a picture style runs RetroArch on a copy
 /// of the person's settings) keeps what they change during play once it exits.
-fn spawn_with_style(
+pub(super) fn spawn_with_style(
     command: RetroArchCommand,
     style: Option<crate::apollo::retroarch::PendingStyleWriteback>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
@@ -1949,18 +1949,21 @@ fn spawn_with_style(
     }
 }
 
-/// APOLLO: adds the picture style remembered for this game (else for its
-/// system) to a plain Play command, after every check and only when the
-/// game is really being started, so a preview or a refused launch writes
-/// nothing. Play with cheats builds its own settings and never calls this.
-/// Never blocks Play: anything missing is logged and RetroArch then uses
-/// the person's own settings, exactly as before.
-fn add_picture_style(
-    command: &mut RetroArchCommand,
-    request: &RetroArchLaunchRequest,
+/// Where APOLLO keeps picture styles, and this launch's own settings file
+/// and shader folder. `None` when no style was ever chosen.
+struct StylePlaces {
+    store: PathBuf,
+    output_dir: PathBuf,
+    backup_dir: PathBuf,
+    config: PathBuf,
+    shaders: Option<PathBuf>,
+}
+
+fn style_places(
+    command: &RetroArchCommand,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
-) -> Option<crate::apollo::retroarch::PendingStyleWriteback> {
+) -> Option<StylePlaces> {
     if cfg!(test) {
         return None;
     }
@@ -1975,28 +1978,68 @@ fn add_picture_style(
     if !store.exists() {
         return None;
     }
-    let (config, shaders) = match super::cheat_runtime_retroarch::real_retroarch_display_folders(
+    match super::cheat_runtime_retroarch::real_retroarch_display_folders(
         command,
         filesystem,
         environment,
     ) {
-        Ok(found) => found,
+        Ok((config, shaders)) => Some(StylePlaces {
+            store,
+            output_dir,
+            backup_dir,
+            config,
+            shaders,
+        }),
         Err(error) => {
             log::warn!("APOLLO: picture style not applied: {error}");
-            return None;
+            None
         }
-    };
+    }
+}
+
+/// APOLLO: adds the picture style remembered for this game (else for its
+/// system) to a plain Play command, after every check and only when the
+/// game is really being started, so a preview or a refused launch writes
+/// nothing. A launch with cheats has its own settings copy and puts the
+/// style there ([`remembered_picture_style`]). Never blocks Play: anything
+/// missing is logged and RetroArch then uses the person's own settings.
+pub(super) fn add_picture_style(
+    command: &mut RetroArchCommand,
+    request: &RetroArchLaunchRequest,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) -> Option<crate::apollo::retroarch::PendingStyleWriteback> {
+    let places = style_places(command, filesystem, environment)?;
     crate::apollo::retroarch::apply_remembered_retroarch_style(
-        &store,
-        &output_dir,
-        &backup_dir,
+        &places.store,
+        &places.output_dir,
+        &places.backup_dir,
         &request.expected_platform_id,
         Some(&request.expected_game_key),
-        &config,
-        shaders.as_deref(),
+        &places.config,
+        places.shaders.as_deref(),
         &mut command.arguments,
     )
     .and_then(|applied| applied.writeback)
+}
+
+/// The shader preset of the picture style [`add_picture_style`] would use,
+/// for a launch that makes its own settings copy.
+pub(super) fn remembered_picture_style(
+    command: &RetroArchCommand,
+    request: &RetroArchLaunchRequest,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) -> Option<PathBuf> {
+    let places = style_places(command, filesystem, environment)?;
+    crate::apollo::retroarch::remembered_retroarch_shader(
+        &places.store,
+        &request.expected_platform_id,
+        Some(&request.expected_game_key),
+        &places.config,
+        places.shaders.as_deref(),
+    )
+    .map(|(_, shader)| shader)
 }
 
 /// [`preflight_retroarch_launch`] (unchanged) followed, when Preview planned

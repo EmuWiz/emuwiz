@@ -50,7 +50,8 @@ use super::cheat_runtime::{
 };
 use super::execution::{
     LaunchPreflightError, LaunchSpawnError, LaunchedRetroArchProcess, RetroArchLaunchRequest,
-    preflight_retroarch_cheat_launch, spawn_retroarch,
+    add_picture_style, preflight_retroarch_cheat_launch, remembered_picture_style, spawn_retroarch,
+    spawn_with_style,
 };
 use super::resource_grants::{LaunchProjectionMethod, LaunchResourceRole};
 use super::retroarch_command::{RetroArchCommand, flatpak_arguments_with_launch_folder};
@@ -60,6 +61,7 @@ use super::retroarch_launch_visibility::{
     select_retroarch_approved_root,
 };
 use super::retroarch_resource_projection::approved_retroarch_data_launch_root;
+use crate::apollo::retroarch::{CORE_PROVIDED_ASPECT_INDEX, STYLE_OWNED_KEYS};
 use crate::emulator_environment::retroarch::{
     DiscoveryEnvironment, DiscoveryError, PathPurpose, ProfileKind, discover_retroarch_environment,
 };
@@ -748,10 +750,11 @@ pub fn preflight_and_launch_retroarch_with_cheats(
             },
         ));
     }
-    let command = preflight_retroarch_cheat_launch(request, filesystem, environment)
+    let mut command = preflight_retroarch_cheat_launch(request, filesystem, environment)
         .map_err(RetroArchCheatLaunchError::Preflight)?;
     if cheats.selections.is_empty() {
-        let process = spawn_retroarch(command).map_err(RetroArchCheatLaunchError::Spawn)?;
+        let style = add_picture_style(&mut command, request, filesystem, environment);
+        let process = spawn_with_style(command, style).map_err(RetroArchCheatLaunchError::Spawn)?;
         return Ok(RetroArchCheatLaunch::Plain(process));
     }
     let approved_root = select_retroarch_approved_root(
@@ -805,6 +808,20 @@ fn cheat_run_attestation(
     })
 }
 
+/// Puts a picture style into the launch's own settings, as plain Play does
+/// with its copy: the shape the core reports, and the shader for this run.
+fn add_style(
+    shader: &Path,
+    settings: &mut super::cheat_launch_plan::RetroArchCheatLaunchSettings,
+    arguments: &mut Vec<OsString>,
+) {
+    settings.base_config_contents.push_str(&format!(
+        "aspect_ratio_index = \"{CORE_PROVIDED_ASPECT_INDEX}\"\n"
+    ));
+    arguments.push("--set-shader".into());
+    arguments.push(shader.as_os_str().to_owned());
+}
+
 /// The composition after preflight and root selection, separate so it can be
 /// tested with a command built around a fake emulator executable and a known
 /// Flatpak layout.
@@ -852,6 +869,8 @@ pub fn launch_prepared_command(
         }
     }
     let launch_root = roots.approved_root.join(workspace_name(launch_id));
+    // The picture style plain Play would use.
+    let style = remembered_picture_style(&command, request, filesystem, environment);
     let facts = retroarch_facts(
         &command,
         filesystem,
@@ -971,6 +990,9 @@ pub fn launch_prepared_command(
                 .push_str(&format!("{key} = \"{value}\"\n"));
         }
     }
+    if let (Some(shader), Some(settings)) = (&style, &mut plan.retroarch) {
+        add_style(shader, settings, &mut command.arguments);
+    }
     // Game Boy work RAM bank 1 cheats (EmuWiz library only): written off,
     // turned on after the launch's own memory-map check (see `gb_bank1`).
     let mut bank1 = None;
@@ -1015,6 +1037,7 @@ pub fn launch_prepared_command(
                     .base_config_contents
                     .lines()
                     .filter_map(config_key)
+                    .chain(style.iter().flat_map(|_| STYLE_OWNED_KEYS.iter().copied()))
                     .map(str::to_string)
                     .collect(),
                 launch_root: launch_root.clone(),
