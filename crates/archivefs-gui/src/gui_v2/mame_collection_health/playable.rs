@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use archivefs_core::arcade_set_correction::ArcadeSetCondition as Condition;
 use archivefs_core::arcade_set_correction::overview::{
-    Overview, OverviewRequest, OverviewRow, overview,
+    Overview, OverviewRequest, OverviewRow, label, overview,
 };
 use eframe::egui;
 
@@ -21,7 +21,7 @@ const PAGE_SIZE: usize = 50;
 const KEPT: &str = "overview.json";
 
 /// The order they are shown in: what can be played, then what needs help.
-const CONDITIONS: [Condition; 10] = [
+const CONDITIONS: [Condition; 9] = [
     Condition::Ready,
     Condition::Corrected,
     Condition::SharedBiosMissing,
@@ -30,7 +30,6 @@ const CONDITIONS: [Condition; 10] = [
     Condition::ChdMissing,
     Condition::Incomplete,
     Condition::NeedsOtherMame,
-    Condition::NotWorking,
     Condition::NotChecked,
 ];
 
@@ -210,17 +209,14 @@ impl Playable {
     }
 
     fn show_result(&mut self, ui: &mut egui::Ui, result: &Overview) {
-        let playable = result
-            .rows
-            .iter()
-            .filter(|row| row.condition.playable())
-            .count();
+        let ready = result.rows.iter().filter(|row| row.ready()).count();
+        let repairable = result.rows.iter().filter(|row| row.repairable()).count();
         ui.strong(format!(
-            "{playable} of {} games are ready to play with your MAME {}",
+            "{ready} of {} games look ready to play with your MAME {}; {repairable} more should be repairable",
             result.rows.len(),
             result.mame
         ));
-        ui.label("This is a forecast from file names, sizes and checksums. MAME has the last word when you open a game.");
+        ui.label("This is a forecast from file names, sizes and checksums. When you open a game, MAME checks it, and EmuWiz repairs what it can. A repaired game that MAME marks as not working yet still may not play.");
         let counts = result.counts();
         ui.horizontal_wrapped(|ui| {
             let mut choose = |ui: &mut egui::Ui, filter: Option<Condition>, label: String| {
@@ -231,12 +227,8 @@ impl Playable {
             };
             choose(ui, None, format!("All {}", result.rows.len()));
             for condition in CONDITIONS {
-                if let Some(count) = counts.get(condition.label()) {
-                    choose(
-                        ui,
-                        Some(condition),
-                        format!("{} {count}", condition.label()),
-                    );
+                if let Some(count) = counts.get(label(condition)) {
+                    choose(ui, Some(condition), chip(label(condition), *count));
                 }
             }
         });
@@ -304,8 +296,23 @@ fn matching<'a>(
         .collect()
 }
 
+fn chip(label: &str, (sets, preliminary): (usize, usize)) -> String {
+    match preliminary {
+        0 => format!("{label} {sets}"),
+        _ => format!("{label} {sets} ({preliminary} not working in this MAME yet)"),
+    }
+}
+
 fn explain(row: &OverviewRow) -> String {
-    let label = row.condition.label();
+    let said = missing(row);
+    if row.preliminary {
+        return format!("{said}. Not working in this MAME yet");
+    }
+    said
+}
+
+fn missing(row: &OverviewRow) -> String {
+    let label = row.label();
     if row.missing.is_empty() {
         return label.to_string();
     }
@@ -327,6 +334,7 @@ mod tests {
             title: title.into(),
             condition,
             missing: missing.iter().map(|name| name.to_string()).collect(),
+            preliminary: false,
         }
     }
 
@@ -343,7 +351,19 @@ mod tests {
         ];
         assert_eq!(matching(&rows, None, "kombat").len(), 2);
         assert_eq!(matching(&rows, Some(Condition::Corrected), "").len(), 1);
-        assert_eq!(explain(&rows[0]), "Ready to play, corrected by EmuWiz");
+        assert_eq!(explain(&rows[0]), "Should be repairable");
+        let early = OverviewRow {
+            preliminary: true,
+            ..rows[0].clone()
+        };
+        assert_eq!(
+            explain(&early),
+            "Should be repairable. Not working in this MAME yet"
+        );
+        assert_eq!(
+            chip("Should be repairable", (1642, 659)),
+            "Should be repairable 1642 (659 not working in this MAME yet)"
+        );
         assert_eq!(explain(&rows[1]), "Files missing: a, b, c and 1 more");
     }
 
@@ -373,6 +393,8 @@ mod tests {
             page.show(ui, Setup::default);
         });
         let text = format!("{:?}", output.shapes);
-        assert!(text.contains("2 of 10 games are ready to play with your MAME 0.264"));
+        assert!(text.contains(
+            "1 of 9 games look ready to play with your MAME 0.264; 1 more should be repairable"
+        ));
     }
 }

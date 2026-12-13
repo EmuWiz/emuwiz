@@ -28,6 +28,36 @@ pub struct OverviewRow {
     pub condition: Condition,
     /// Names of files that are missing, for the conditions that miss some.
     pub missing: Vec<String>,
+    /// MAME itself calls the game's emulation preliminary: complete files do
+    /// not make it a working game.
+    #[serde(default)]
+    pub preliminary: bool,
+}
+
+impl OverviewRow {
+    /// The files are all there and this MAME can run the game.
+    pub fn ready(&self) -> bool {
+        self.condition == Condition::Ready && !self.preliminary
+    }
+
+    /// Every file is there under another name. Only MAME, asked about the
+    /// prepared set when the game is opened, can call it corrected.
+    pub fn repairable(&self) -> bool {
+        self.condition == Condition::Corrected
+    }
+
+    pub fn label(&self) -> &'static str {
+        label(self.condition)
+    }
+}
+
+/// As [`Condition::label`], but nothing here was verified by MAME yet.
+pub fn label(condition: Condition) -> &'static str {
+    match condition {
+        Condition::Ready => "Files complete",
+        Condition::Corrected => "Should be repairable",
+        other => other.label(),
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -38,10 +68,14 @@ pub struct Overview {
 }
 
 impl Overview {
-    pub fn counts(&self) -> BTreeMap<&'static str, usize> {
-        let mut counts = BTreeMap::new();
+    /// How many sets have each label, and how many of them MAME calls
+    /// preliminary.
+    pub fn counts(&self) -> BTreeMap<&'static str, (usize, usize)> {
+        let mut counts = BTreeMap::<_, (usize, usize)>::new();
         for row in &self.rows {
-            *counts.entry(row.condition.label()).or_default() += 1;
+            let count = counts.entry(row.label()).or_default();
+            count.0 += 1;
+            count.1 += usize::from(row.preliminary);
         }
         counts
     }
@@ -268,6 +302,7 @@ pub(super) fn judge(
                 title: set.to_string(),
                 condition: Condition::NeedsOtherMame,
                 missing: Vec::new(),
+                preliminary: false,
             }),
         })
         .collect()
@@ -402,7 +437,6 @@ fn one(
     }
     let (condition, files) = match missing.into_values().next() {
         Some(first) => first,
-        None if machine.preliminary => (Condition::NotWorking, Vec::new()),
         None if unread => (Condition::NotChecked, Vec::new()),
         None if renamed => (Condition::Corrected, Vec::new()),
         None => (Condition::Ready, Vec::new()),
@@ -412,6 +446,7 @@ fn one(
         title: machine.title.clone(),
         condition,
         missing: files,
+        preliminary: machine.preliminary,
     }
 }
 
@@ -533,10 +568,14 @@ mod tests {
             ("other", (Condition::WrongRevision, vec!["o"])),
             ("cart", (Condition::SharedBiosMissing, vec!["bios.1"])),
             ("disc", (Condition::ChdMissing, vec!["big"])),
-            ("early", (Condition::NotWorking, vec![])),
+            ("early", (Condition::Ready, vec![])),
             ("unread", (Condition::NotChecked, vec![])),
             ("renamed", (Condition::NeedsOtherMame, vec![])),
         ]);
         assert_eq!(said, expected);
+        let early = result.rows.iter().find(|row| row.set == "early").unwrap();
+        assert!(early.preliminary && !early.ready(), "complete, not working");
+        assert_eq!(result.rows.iter().filter(|row| row.ready()).count(), 2);
+        assert_eq!(result.counts()["Files complete"], (3, 1));
     }
 }
