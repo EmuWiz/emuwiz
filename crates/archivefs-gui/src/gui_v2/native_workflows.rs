@@ -1781,6 +1781,9 @@ impl NativeWorkflows {
         if action == ReadinessAction::SetUpArcadeVerification {
             self.app.sources_ui.arcade_setup_requested = true;
         }
+        if action == ReadinessAction::AddArcadeFolder {
+            crate::mame_folders::request_focus(context);
+        }
         route_for_action(action, game_id)
     }
 
@@ -6788,6 +6791,8 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
             game: game_id,
         }),
         ReadinessAction::SetUpEmulator => Some(Route::Section(Section::Emulators)),
+        // The Emulators overview, where the folder list is.
+        ReadinessAction::AddArcadeFolder => Some(Route::Section(Section::EmulatorsFamily)),
         ReadinessAction::CheckFirmware => Some(Route::Section(Section::Firmware)),
         ReadinessAction::ReviewIdentity
         | ReadinessAction::VerifyIdentity

@@ -115,7 +115,12 @@ fn library_verify_games_without_a_system_opens_the_platform_choice() {
         "{strings:?}"
     );
     // The system's own card, with its Identify button; no system is open.
-    assert!(strings.iter().any(|line| line == "SNES"), "{strings:?}");
+    assert!(
+        strings
+            .iter()
+            .any(|line| line == "Super Nintendo Entertainment System"),
+        "{strings:?}"
+    );
     assert!(strings.iter().any(|line| line == "Identify"), "{strings:?}");
     assert!(app.verification_job.is_none());
 }
