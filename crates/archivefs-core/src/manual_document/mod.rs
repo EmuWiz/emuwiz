@@ -23,7 +23,7 @@
 //!   size, line and character bounds with the same file-identity checks.
 
 mod detect;
-mod order;
+pub(crate) mod order;
 mod pdf;
 pub mod pdf_render;
 mod rar_pages;

@@ -16,6 +16,8 @@ use archivefs_core::cheat_finder::cheat_store::{
 use archivefs_core::cheat_finder::play_cheats::SET_ONCE_IN_PLAY;
 use eframe::egui;
 
+use crate::ui::{neon, page_kit, theme::blue};
+
 /// The largest game file looked at here (matches Play's limit).
 const MAX_GAME_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -59,12 +61,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn open_store() -> Result<(PathBuf, CheatStore), String> {
+/// The folder the saved cheats are kept in; not made by asking.
+pub(super) fn store_root() -> Result<PathBuf, String> {
     #[cfg(test)]
     if let Some(root) = STORE_ROOT.with(|root| root.borrow().clone()) {
-        return CheatStore::open(&root).map(|store| (root, store));
+        return Ok(root);
     }
-    let root = CheatStore::default_root()?;
+    CheatStore::default_root()
+}
+
+fn open_store() -> Result<(PathBuf, CheatStore), String> {
+    let root = store_root()?;
     let store = CheatStore::open(&root)?;
     Ok((root, store))
 }
@@ -256,7 +263,7 @@ impl GameCheats {
             });
             return action;
         }
-        crate::ui::components::card(ui, |ui| {
+        neon::panel(ui, None, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Cheats");
                 if ui.button("Find a new cheat…").clicked() {
@@ -307,10 +314,47 @@ impl GameCheats {
                 self.edit_form(ui);
                 continue;
             }
+            self.row(ui, c);
+            ui.add_space(6.0);
+        }
+    }
+
+    /// One cheat: its tick and name, what it does in the person's words,
+    /// how far it is proved, and Edit and Delete.
+    fn row(&mut self, ui: &mut egui::Ui, c: &SavedCheat) {
+        let frame = egui::Frame::new()
+            .fill(blue::CARD_SURFACE_TOP)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                if c.enabled {
+                    blue::CYAN
+                } else if c.stage != Stage::BehaviourVerified {
+                    blue::WARN.gamma_multiply(0.7)
+                } else {
+                    blue::BORDER_SUBTLE
+                },
+            ))
+            .corner_radius(neon::CONTROL_RADIUS)
+            .inner_margin(egui::Margin::symmetric(14, 10));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 let usable = c.stage == Stage::BehaviourVerified;
                 let mut on = c.enabled;
-                let tick = ui.add_enabled(usable || on, egui::Checkbox::new(&mut on, &c.name));
+                let name = egui::RichText::new(&c.name).size(page_kit::BODY).strong();
+                // The one control here that matters most: a clear, lit box.
+                let tick = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().icon_width = 24.0;
+                        ui.spacing_mut().icon_width_inner = 14.0;
+                        let accent = crate::ui::theme::accent(ui);
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        for w in [&mut widgets.inactive, &mut widgets.hovered] {
+                            w.bg_stroke = egui::Stroke::new(1.5_f32, accent);
+                        }
+                        ui.add_enabled(usable || on, egui::Checkbox::new(&mut on, name))
+                    })
+                    .inner;
                 let tick = if usable {
                     tick
                 } else {
@@ -322,7 +366,20 @@ impl GameCheats {
                     let id = c.id.clone();
                     self.change(|s, k| s.set_enabled(k, &id, on));
                 }
-                ui.weak(format!("{} · {}", c.memory_label(), c.stage_words()));
+                // Said in words as well as colour, and apart from each other:
+                // whether Play uses it, and whether it was proved.
+                ui.scope(|ui| {
+                    // As tall as their words, not as a button.
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    if c.enabled {
+                        page_kit::status_chip(ui, "On", page_kit::Chip::Good);
+                    } else {
+                        page_kit::status_chip(ui, "Off", page_kit::Chip::Neutral);
+                    }
+                    if !usable {
+                        page_kit::status_chip(ui, "Not verified", page_kit::Chip::Attention);
+                    }
+                });
                 if ui.small_button("Edit").clicked() {
                     self.deleting = None;
                     self.editing = Some(EditForm {
@@ -349,14 +406,26 @@ impl GameCheats {
                 }
             });
             if !c.description.is_empty() {
-                ui.indent(&c.id, |ui| ui.weak(&c.description));
+                ui.label(
+                    egui::RichText::new(&c.description)
+                        .size(page_kit::BODY)
+                        .color(blue::BODY_TEXT),
+                );
+            }
+            ui.weak(format!("{} · {}", c.memory_label(), c.stage_words()));
+            if c.stage != Stage::BehaviourVerified {
+                ui.label(
+                    egui::RichText::new(
+                        "Play can't use it yet. Try it in Cheat Finder and answer Yes if it works.",
+                    )
+                    .size(page_kit::SMALL)
+                    .color(blue::WARN),
+                );
             }
             if c.enabled && c.kind == KIND_SET_ONCE {
-                ui.indent((&c.id, "once"), |ui| {
-                    ui.weak(format!("Not used during Play yet: {SET_ONCE_IN_PLAY}."))
-                });
+                ui.weak(format!("Not used during Play yet: {SET_ONCE_IN_PLAY}."));
             }
-        }
+        });
     }
 
     fn edit_form(&mut self, ui: &mut egui::Ui) {

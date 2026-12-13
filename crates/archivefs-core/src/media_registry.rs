@@ -480,6 +480,11 @@ pub const MEDIA_FORMATS: &[MediaFormat] = &[
         extension: "smc",
         kind: ArchiveKind::DirectGameImage,
     },
+    // Satellaview broadcast.
+    MediaFormat {
+        extension: "bs",
+        kind: ArchiveKind::DirectGameImage,
+    },
     // --- Nintendo Entertainment System ---
     MediaFormat {
         extension: "nes",

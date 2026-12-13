@@ -638,14 +638,23 @@ fn show(ui: &mut eframe::egui::Ui, guidance: &Guidance, one_game: Action) -> boo
     } else {
         ui.button(guidance.action.label()).clicked()
     };
-    ui.small(match guidance.action {
-        Action::Review => "Opens this game's saved result.",
-        _ => "You will see a preview first. Nothing is checked until you confirm.",
-    });
-    ui.small(
-        "Verification is about this game's identity. Whether it can launch is shown separately under Launch readiness.",
-    );
+    let notes = |ui: &mut eframe::egui::Ui| {
+        ui.small(match guidance.action {
+            Action::Review => "Opens this game's saved result.",
+            _ => "You will see a preview first. Nothing is checked until you confirm.",
+        });
+        ui.small(
+            "Verification is about this game's identity. Whether it can launch is shown separately under Launch readiness.",
+        );
+    };
+    let blue = crate::ui::theme::blue_profile(ui);
+    if !blue {
+        notes(ui);
+    }
     ui.collapsing("Technical details", |ui| {
+        if blue {
+            notes(ui);
+        }
         ui.strong(format!("DAT: {}", guidance.reason));
         ui.label(&guidance.explanation);
     });

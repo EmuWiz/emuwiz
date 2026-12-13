@@ -72,6 +72,69 @@ pub(crate) fn project_platforms(
 /// Resolves a persisted platform ID or alias without rewriting the stored
 /// catalogue. Unknown assigned IDs remain visible verbatim; only an absent
 /// assignment becomes the explicit unknown bucket.
+/// A stored title as a card shows it: no file extension the scanner left on,
+/// no trailing release tags such as `(USA)`, and an Amiga WHDLoad name
+/// (`BubbleDizzy_v1.1_1644`) as words. See [`Game::shown_title`].
+fn clean_title(title: &str, platform: &str) -> String {
+    const EXTENSIONS: [&str; 5] = ["md", "gen", "bin", "hdf", "cue"];
+    let mut shown = title.trim();
+    if let Some((stem, extension)) = shown.rsplit_once('.')
+        && EXTENSIONS
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        shown = stem.trim_end();
+    }
+    let untagged = |text: &str| {
+        let open = match text.chars().last()? {
+            ')' => '(',
+            ']' => '[',
+            _ => return None,
+        };
+        let at = text.rfind(open)?;
+        Some(text[..at].trim_end().len())
+    };
+    while let Some(end) = untagged(shown).filter(|end| *end > 0) {
+        shown = &shown[..end];
+    }
+    let words = platform
+        .starts_with("Amiga")
+        .then(|| whdload_words(shown))
+        .flatten();
+    match words {
+        Some(words) => words,
+        None if shown.is_empty() => title.to_owned(),
+        None => shown.to_owned(),
+    }
+}
+
+/// `CrystalKingdomDizzy_v1.0` as "Crystal Kingdom Dizzy". `None` when the
+/// name does not have WHDLoad's `Name_v<version>` form.
+fn whdload_words(name: &str) -> Option<String> {
+    let (stem, version) = name.split_once("_v")?;
+    if stem.is_empty() || stem.contains(' ') || !version.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut words = String::with_capacity(stem.len() + 8);
+    let mut before: Option<char> = None;
+    for letter in stem.chars() {
+        if letter == '_' {
+            words.push(' ');
+        } else {
+            let starts_word = before.is_some_and(|last| {
+                letter.is_uppercase() && last.is_lowercase()
+                    || letter.is_ascii_digit() && last.is_alphabetic()
+            });
+            if starts_word && !words.ends_with("Mc") {
+                words.push(' ');
+            }
+            words.push(letter);
+        }
+        before = Some(letter);
+    }
+    Some(words)
+}
+
 pub(crate) fn canonical_platform_name(platform: Option<&str>) -> String {
     let Some(raw) = platform.filter(|raw| !raw.trim().is_empty()) else {
         return UNKNOWN_PLATFORM.to_string();
@@ -253,6 +316,12 @@ impl VerificationCounts {
 }
 
 impl Game {
+    /// The title for cards and headings. Never for a file name, a rename or a
+    /// comparison with a stored title: those use `title`.
+    pub fn shown_title(&self) -> String {
+        clean_title(&self.title, &self.platform)
+    }
+
     pub fn from_archive(archive: PersistedArchive) -> Self {
         let title =
             crate::media_sets_page::title_without_cue_suffix(&archive.display_name).to_string();
@@ -293,20 +362,23 @@ impl Game {
     /// Confirmed gone by a complete scan, on storage that is there now. Files on
     /// storage that is away are not this.
     pub fn known_missing(&self) -> bool {
-        self.archive.last_verified_missing_at.is_some() && self.storage.is_none()
+        self.archive.last_verified_missing_at.is_some()
+            && matches!(
+                self.storage,
+                None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
+            )
     }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
-        matches!(
-            self.storage,
-            Some(FolderState::Away | FolderState::NotResponding)
-        )
+        self.storage.is_some_and(FolderState::is_away)
     }
-    /// Not there now, but not known to be gone: its storage is away, or its
-    /// Missing mark cannot be confirmed.
+    /// Not there now, but no scan has confirmed it gone: its storage is away,
+    /// its folder holds nothing, or its Missing mark cannot be confirmed.
     pub fn unavailable(&self) -> bool {
-        self.storage_away()
-            || self.storage.is_some() && self.archive.last_verified_missing_at.is_some()
+        !self.known_missing()
+            && self.storage.is_some_and(|state| {
+                state.holds_nothing() || self.archive.last_verified_missing_at.is_some()
+            })
     }
     /// Why it is not there now, if it is not.
     pub fn not_here(&self) -> Option<&'static str> {
@@ -314,7 +386,11 @@ impl Game {
             Some(FolderState::Away) => Some("Storage not connected"),
             Some(FolderState::NotResponding) => Some("Storage not responding"),
             Some(FolderState::NotConfirmed) if self.unavailable() => Some("Storage not confirmed"),
-            _ => self.known_missing().then_some("Missing file"),
+            Some(FolderState::Uncertain) => Some("Storage cannot be checked"),
+            _ if self.known_missing() => Some("Missing file"),
+            Some(FolderState::FolderGone) => Some("Game folder not found"),
+            Some(FolderState::FolderEmpty) => Some("Game folder is empty"),
+            _ => None,
         }
     }
     /// These files belong to an emulator's installation; EmuWiz never plans
@@ -527,6 +603,9 @@ pub(super) struct Library {
     pub(super) known_missing: BTreeMap<String, usize>,
     /// Games that are not there now but not known to be gone, by system.
     pub(super) unavailable: BTreeMap<String, usize>,
+    /// Folders whose storage or contents are not there, and how many games
+    /// each affects.
+    pub(super) storage_findings: Vec<(FolderFinding, usize)>,
     pub(super) title_twins: std::collections::HashSet<i64>,
     pub platforms: BTreeMap<String, usize>,
     pub platform_sources: BTreeMap<String, BTreeMap<(i64, std::path::PathBuf), usize>>,
@@ -723,14 +802,26 @@ impl Library {
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
         self.known_missing.clear();
         self.unavailable.clear();
+        let mut affected = vec![0; findings.len()];
         for game in &mut self.games {
             let path = &game.archive.absolute_path;
-            // Away wins over not confirmed.
-            game.storage = findings
+            // Away wins over the others, and not confirmed over none.
+            let finding = findings
                 .iter()
-                .filter(|finding| path.starts_with(&finding.folder))
-                .map(|finding| finding.state)
-                .min_by_key(|state| *state == FolderState::NotConfirmed);
+                .enumerate()
+                .filter(|(_, finding)| path.starts_with(&finding.folder))
+                .min_by_key(|(_, finding)| match finding.state {
+                    FolderState::Away | FolderState::NotResponding => 0,
+                    FolderState::Uncertain => 1,
+                    FolderState::FolderGone | FolderState::FolderEmpty => 2,
+                    FolderState::NotConfirmed => 3,
+                });
+            game.storage = finding.map(|(_, finding)| finding.state);
+            if let Some((at, _)) = finding
+                && game.not_here().is_some()
+            {
+                affected[at] += 1;
+            }
             let counts = match game.not_here() {
                 None => continue,
                 Some(_) if game.known_missing() => &mut self.known_missing,
@@ -738,6 +829,12 @@ impl Library {
             };
             *counts.entry(game.platform.clone()).or_default() += 1;
         }
+        self.storage_findings = findings
+            .iter()
+            .cloned()
+            .zip(affected)
+            .filter(|(_, games)| *games > 0)
+            .collect();
     }
     /// [`Self::filter`] over `members` only, in title order: walks the members,
     /// not the library.
@@ -1251,6 +1348,29 @@ mod tests {
         canonical_platform_name,
     };
     use archivefs_core::PersistedArchive;
+
+    #[test]
+    fn card_titles_lose_extensions_tags_and_whdload_versions_only() {
+        for (title, platform, shown) in [
+            ("Turbo Comet.md", "MegaDrive", "Turbo Comet"),
+            (
+                "Star Harbour (USA) (Rev A).BIN",
+                "Atari 2600",
+                "Star Harbour",
+            ),
+            ("Moss Kingdom [FD] [Set 2]", "Sharp X68000", "Moss Kingdom"),
+            ("CloudRacers_v1.1_1644.hdf", "Amiga", "Cloud Racers"),
+            ("1000ccComet_v1.0", "Amiga", "1000cc Comet"),
+            ("RobotGarden2_v2.0_AGA", "Amiga", "Robot Garden 2"),
+            // Not touched: no such ending, or nothing would be left.
+            ("Dr. Comet", "SNES", "Dr. Comet"),
+            ("(Untitled)", "SNES", "(Untitled)"),
+            ("Comet_v2 demo", "SNES", "Comet_v2 demo"),
+            ("Smile :)", "SNES", "Smile :)"),
+        ] {
+            assert_eq!(super::clean_title(title, platform), shown);
+        }
+    }
 
     #[test]
     fn scummvm_aliases_project_to_the_canonical_selector_identity() {

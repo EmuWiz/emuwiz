@@ -438,7 +438,7 @@ pub fn stage_zip_cartridge_for_launch_checked(
 }
 
 #[cfg(unix)]
-fn private_folder() -> Result<tempfile::TempDir, String> {
+pub(crate) fn private_folder() -> Result<tempfile::TempDir, String> {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new()
         .prefix(STAGE_PREFIX)

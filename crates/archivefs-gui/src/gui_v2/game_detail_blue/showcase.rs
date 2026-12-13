@@ -178,7 +178,7 @@ pub(in crate::gui_v2) fn caption(what: &str, state: &ArtworkState) -> Option<Cap
     }
 }
 
-fn show_caption(ui: &mut egui::Ui, caption: &Caption) {
+pub(super) fn show_caption(ui: &mut egui::Ui, caption: &Caption) {
     let color = match caption.tone {
         Tone::Plain => theme::muted(ui),
         Tone::Warning => theme::warning(ui),
@@ -211,6 +211,12 @@ impl App {
             self.artwork.pictures.get(&key),
             self.artwork.paused,
         )
+    }
+
+    /// The caption for a picture only when something is wrong with it.
+    pub(super) fn picture_warning(&self, what: &str, game: i64, kind: Kind) -> Option<Caption> {
+        caption(what, &self.artwork_state(game, kind))
+            .filter(|caption| caption.tone == Tone::Warning)
     }
 
     /// The Game Details cover, with a caption saying where it came from and
@@ -267,6 +273,26 @@ impl App {
         } else {
             0
         };
+        let on_this_computer = self.artwork.index.as_ref().is_some_and(|index| {
+            (0..count.min(3)).all(|ordinal| {
+                matches!(
+                    index.source(id, Kind::Screenshot(ordinal)),
+                    Some(Source::Local(_))
+                )
+            })
+        });
+        if self.simple.simple_navigation() && !self.screenshots {
+            self.detail_gallery(ui, game, count, on_this_computer);
+            let shown = if on_this_computer { 3 } else { 1 };
+            if count > shown
+                && ui
+                    .button(format!("Show all screenshots ({count})"))
+                    .clicked()
+            {
+                self.screenshots = true;
+            }
+            return;
+        }
         let size = preview_size(ui.available_width());
         self.picture(ui, game, Kind::Screenshot(selected), size);
         ui.add_space(6.0);
