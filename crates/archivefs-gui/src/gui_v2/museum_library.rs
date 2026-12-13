@@ -21,9 +21,11 @@ use crate::ui::theme::blue;
 /// The most games listed at once.
 const MAX_GAMES: usize = 12;
 
-/// Files whose own checksum is not the checksum of the game inside them.
-const CONTAINERS: [&str; 13] = [
+/// Files whose own checksum is not the checksum of the game inside them, or,
+/// for the N64's two other byte orders, of the game as catalogues list it.
+const CONTAINERS: [&str; 15] = [
     "zip", "7z", "rar", "gz", "tar", "lha", "chd", "rvz", "wbfs", "cso", "pbp", "cue", "m3u",
+    "v64", "n64",
 ];
 
 /// What the library has saved about `game`, for matching discoveries only.

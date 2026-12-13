@@ -187,11 +187,15 @@ impl KnownView {
         if before != (self.gallery.room.clone(), self.gallery.system.clone()) {
             self.gallery.shown = 0;
         }
-        let chosen: Vec<&KnownDiscovery> = exhibits
+        let mut chosen: Vec<&KnownDiscovery> = exhibits
             .iter()
             .filter(|e| self.gallery.room.as_ref().is_none_or(|r| *r == e.section))
             .filter(|e| self.gallery.system.as_ref().is_none_or(|s| *s == e.system))
             .collect();
+        // The player's own come first; each group keeps its order.
+        if let Some(copies) = copies {
+            chosen.sort_by_cached_key(|entry| copies.place(entry));
+        }
         let shown = self.gallery.shown.max(PAGE).min(chosen.len());
         ui.add_space(kit::GAP);
         if chosen.is_empty() {

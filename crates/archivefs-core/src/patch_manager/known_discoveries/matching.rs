@@ -373,6 +373,11 @@ impl Release {
             self.revision = revision;
             return;
         }
+        // `(NA - Disc 1)`: two facts in one pair of brackets.
+        if let Some((one, other)) = word.split_once(" - ") {
+            self.read_word(one.trim());
+            return self.read_word(other.trim());
+        }
         let mut read = edition_tokens(&format!("x ({word})"));
         // `(USA Australia)`, when every word is a region.
         if read.regions.is_empty() && word.contains(' ') {
