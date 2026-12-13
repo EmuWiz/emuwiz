@@ -9,7 +9,7 @@
 //! jobs, so the window stays responsive and a stuck drive cannot freeze it. No
 //! game file is moved, copied or changed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use archivefs_core::library_actions::{self, FolderOverview, FolderReach, RescanReport};
 use eframe::egui;
@@ -34,8 +34,8 @@ pub(super) struct State {
 pub(super) enum FolderAction {
     /// Read each folder's count, reach and last scan time.
     Load,
-    /// Rescan one folder, then read the list again.
-    Rescan(PathBuf),
+    /// Rescan these folders one after another, then read the list again.
+    Rescan(Vec<PathBuf>),
     /// Add `folder` as a game folder, scan it, then read the list again.
     Add(PathBuf),
 }
@@ -53,12 +53,14 @@ pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
     let mut report = None;
     match action {
         FolderAction::Load => {}
-        FolderAction::Rescan(folder) => {
-            let summary = archivefs_core::scan_source_folder_default(folder)
-                .map_err(|error| error.to_string())?;
+        FolderAction::Rescan(folders) => {
             report = Some((
-                folder.display().to_string(),
-                RescanReport::from_summary(&summary, None),
+                named(folders),
+                rescan_each(folders, &mut |folder| {
+                    archivefs_core::scan_source_folder_default(folder)
+                        .map(|summary| RescanReport::from_summary(&summary, None))
+                        .map_err(|error| error.to_string())
+                })?,
             ));
         }
         FolderAction::Add(folder) => {
@@ -84,7 +86,54 @@ pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
     Ok(LibraryFolders { folders, report })
 }
 
+fn named(folders: &[PathBuf]) -> String {
+    let names: Vec<_> = folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect();
+    names.join(", ")
+}
+
+/// Scans `folders` in turn into one report. A folder that fails is named in
+/// it and does not stop the others; when none could be scanned, the first
+/// reason is the answer.
+fn rescan_each(
+    folders: &[PathBuf],
+    scan: &mut dyn FnMut(&Path) -> Result<RescanReport, String>,
+) -> Result<RescanReport, String> {
+    let mut report = RescanReport::default();
+    let mut failed = Vec::new();
+    for folder in folders {
+        match scan(folder) {
+            Ok(found) => report.add(found),
+            Err(error) => failed.push((folder.clone(), error)),
+        }
+    }
+    if failed.len() == folders.len() {
+        return Err(failed
+            .into_iter()
+            .next()
+            .map_or_else(|| "There is no folder to scan.".into(), |(_, error)| error));
+    }
+    report.folders_not_read.extend(failed);
+    Ok(report)
+}
+
 impl App {
+    /// Scans these game folders with the ordinary folder scan and shows the
+    /// page that reports it. Does nothing while a scan is running.
+    pub(super) fn rescan_folders(&mut self, folders: Vec<PathBuf>) {
+        if folders.is_empty() || self.library_scan_running() {
+            return;
+        }
+        self.go(Route::LibraryFolders);
+        self.start_library_folders(FolderAction::Rescan(folders));
+    }
+
+    pub(super) fn library_scan_running(&self) -> bool {
+        self.library_folders.job.is_some() || self.load_job.is_some()
+    }
+
     /// What the Home and Library quick buttons do beyond opening a page.
     pub(super) fn quick_target(&mut self, target: QuickTarget) {
         match target {
@@ -121,7 +170,7 @@ impl App {
         }
         let label = match &action {
             FolderAction::Load => "Reading your game folders".to_string(),
-            FolderAction::Rescan(folder) => format!("Scanning {}", folder.display()),
+            FolderAction::Rescan(folders) => format!("Scanning {}", named(folders)),
             FolderAction::Add(folder) => format!("Adding and scanning {}", folder.display()),
         };
         let job =
@@ -157,7 +206,7 @@ impl App {
         if !self.library_folders.loaded && self.library_folders.job.is_none() {
             self.start_library_folders(FolderAction::Load);
         }
-        let busy = self.library_folders.job.is_some() || self.load_job.is_some();
+        let busy = self.library_scan_running();
         if page_kit::page_header(
             ui,
             "Manage Existing Folders",
@@ -256,8 +305,39 @@ impl App {
         });
         match choice {
             Some(None) => self.quick_target(QuickTarget::AddFolder),
-            Some(Some(path)) => self.start_library_folders(FolderAction::Rescan(path)),
+            Some(Some(path)) => self.start_library_folders(FolderAction::Rescan(vec![path])),
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_folders_are_scanned_in_turn_into_one_report_and_a_failure_is_named() {
+        let folders: Vec<PathBuf> = ["/a", "/b", "/c"].map(PathBuf::from).into();
+        let mut scanned = Vec::new();
+        let report = rescan_each(&folders, &mut |folder| {
+            scanned.push(folder.to_path_buf());
+            if folder == Path::new("/b") {
+                return Err("not connected".into());
+            }
+            Ok(RescanReport {
+                found: 10,
+                new: 4,
+                ..RescanReport::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(scanned, folders);
+        assert_eq!((report.found, report.new), (20, 8));
+        assert_eq!(
+            report.folders_not_read,
+            [(PathBuf::from("/b"), "not connected".to_string())]
+        );
+        let none = rescan_each(&folders, &mut |_| Err("not connected".into()));
+        assert_eq!(none.unwrap_err(), "not connected");
     }
 }

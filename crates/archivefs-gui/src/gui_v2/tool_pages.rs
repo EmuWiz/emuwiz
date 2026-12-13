@@ -21,6 +21,7 @@ pub(super) struct ToolPagesState {
     pub optical_compare: super::optical_compare::State,
     pub source_impact: super::source_impact::State,
     pub needs_attention: super::needs_attention_page::NeedsAttentionState,
+    pub broken_links: super::doctor_links::State,
     pub mounts: super::mounts_page::MountsState,
     pub media_sets: super::media_sets_tool::MediaSetsToolState,
     pub library_views: super::library_views_page::State,
@@ -52,6 +53,7 @@ impl ToolPagesState {
     pub(super) fn live() -> Self {
         Self {
             needs_attention: super::needs_attention_page::NeedsAttentionState::live(),
+            broken_links: super::doctor_links::State::live(),
             mounts: super::mounts_page::MountsState::live(),
             media_sets: Default::default(),
             library_views: Default::default(),

@@ -77,9 +77,9 @@ pub(super) fn cards() -> Vec<Card> {
         Card {
             title: "Fix broken links in your library",
             icon: NavIcon::Wrench,
-            line: "After an interrupted write, a guided repair shows what is wrong and puts it right, with Undo.",
-            button: "Open Problems & Repair",
-            route: Route::Section(Section::Problems),
+            line: "When games were moved, links to them stop working. EmuWiz finds the files and repairs the links, with Undo.",
+            button: "Open Setup & Doctor",
+            route: Route::Section(Section::Setup),
             limit: "",
         },
         Card {

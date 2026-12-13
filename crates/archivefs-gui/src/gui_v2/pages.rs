@@ -1501,6 +1501,7 @@ impl App {
         // First, so its status and next step are visible without scrolling.
         self.doctor_launch_check(ui);
         self.folder_check_cards(ui);
+        self.doctor_links_card(ui);
         // A summary that arrived since the last frame goes to the clipboard once.
         if let Some(summary) = self.setup_actions.summary.take() {
             ui.ctx().copy_text(summary);

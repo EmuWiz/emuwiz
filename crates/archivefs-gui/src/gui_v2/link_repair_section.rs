@@ -6,8 +6,11 @@
 //! What may be repaired comes only from the check
 //! (`archivefs_core::collection_intelligence`): a link graded "Target
 //! identified" (same relative path under a relocated folder, the file older
-//! than the link). A plausible copy or an unresolved link is never repaired;
-//! it is listed as left alone, with why. The repair itself is
+//! than the link) is chosen from the start. A file that shares only the
+//! link's name is shown apart from those and is never chosen unless the
+//! person ticks it, or its content is confirmed by checksum against their
+//! own catalogues (`archivefs_core::repair::link_confirm`). An unresolved
+//! link is listed as left alone, with why. The repair itself is
 //! `archivefs_core::repair::link_repair`: links are renamed or made, never a
 //! game file, journalled in parts with one receipt. Planning, repairing and
 //! Undo run on a worker thread.
@@ -20,11 +23,14 @@ use crate::ui::components::{
 };
 use archivefs_core::collection_intelligence::{LinkFinding, LinkGrade, ReconciliationReport};
 use archivefs_core::job_progress::JobProgress;
+use archivefs_core::repair::link_check::{BrokenLinkKind, kind_of};
+use archivefs_core::repair::link_confirm::{Confirmation, confirm as confirm_content, system_of};
 use archivefs_core::repair::link_repair::{
     LinkChange, LinkRepairOutcome, LinkRepairReceipt, latest_link_repair, plan_link_changes_in,
     repair_links, undo_link_repair,
 };
 use eframe::egui;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,8 +38,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 pub(super) const WHAT_CHANGES: &str = "Only the links change: each repaired link is pointed at the file the check found. No game file is moved, copied, renamed or deleted. Every link's original text is recorded first, and one Undo puts every link back exactly as it was.";
-const LEFT_ALONE: &str = "Links whose file was not found for certain are left exactly as they are. A file that only looks like the right one is never chosen.";
+const LEFT_ALONE: &str = "Links whose file was not found for certain are left exactly as they are. A file that only shares the name is never chosen for you.";
 const ROW_HEIGHT: f32 = 22.0;
+/// The lists keep this height inside the page's own scrolling.
+const LIST_HEIGHT: f32 = 220.0;
 
 /// Where repair records are kept. Live uses EmuWiz's data folder; tests name
 /// a folder.
@@ -70,12 +78,33 @@ pub(super) struct Proposed {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Preview {
     pub proposed: Vec<Proposed>,
+    /// Links for which only a file of the same name was found. Never chosen
+    /// by themselves; each is also in `left_alone`.
+    pub by_name: Vec<Proposed>,
+    /// Of `by_name`: the file is already in the link's own folder, so the
+    /// link is not needed.
+    pub beside: HashSet<PathBuf>,
     /// Broken links left alone, with why.
     pub left_alone: Vec<(PathBuf, String)>,
+    /// Of those left alone: the real file is already in the link's folder.
+    pub not_needed: usize,
+    /// Of those left alone: the storage they lead to is not there now.
+    pub unavailable: usize,
     pub library_folders: Vec<PathBuf>,
 }
 
 impl Preview {
+    /// `link` as the person knows it: inside its library folder.
+    fn in_library(&self, link: &Path) -> String {
+        self.library_folders
+            .iter()
+            .filter_map(|folder| link.strip_prefix(folder).ok())
+            .min_by_key(|inside| inside.components().count())
+            .unwrap_or(link)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     pub(super) fn from_report(report: &ReconciliationReport) -> Self {
         let mut preview = Self {
             library_folders: report.library_folders.clone(),
@@ -84,22 +113,57 @@ impl Preview {
         for link in &report.link_findings {
             match (link.grade, &link.found) {
                 (LinkGrade::Resolves, _) => {}
-                (LinkGrade::TargetIdentified, Some(found)) => preview.proposed.push(Proposed {
-                    link: link.link.clone(),
-                    now: link.stored_target.clone(),
-                    new_target: found.clone(),
-                    found: link.found_device.zip(link.found_inode),
-                }),
-                _ => preview
-                    .left_alone
-                    .push((link.link.clone(), why_left_alone(link))),
+                (LinkGrade::TargetIdentified, Some(found)) => {
+                    preview.proposed.push(proposal(link, found))
+                }
+                _ => {
+                    let kind = kind_of(link);
+                    match kind {
+                        Some(BrokenLinkKind::AlreadyHere(_)) => preview.not_needed += 1,
+                        Some(BrokenLinkKind::Unavailable(_)) => preview.unavailable += 1,
+                        _ => {}
+                    }
+                    if let (LinkGrade::PlausibleCandidate, Some(found)) = (link.grade, &link.found)
+                    {
+                        if matches!(kind, Some(BrokenLinkKind::AlreadyHere(_))) {
+                            preview.beside.insert(link.link.clone());
+                        }
+                        preview.by_name.push(proposal(link, found));
+                    }
+                    preview
+                        .left_alone
+                        .push((link.link.clone(), why_left_alone(link, kind)));
+                }
             }
         }
         preview
     }
 }
 
-fn why_left_alone(link: &LinkFinding) -> String {
+fn proposal(link: &LinkFinding, found: &Path) -> Proposed {
+    Proposed {
+        link: link.link.clone(),
+        now: link.stored_target.clone(),
+        new_target: found.to_path_buf(),
+        found: link.found_device.zip(link.found_inode),
+    }
+}
+
+fn why_left_alone(link: &LinkFinding, kind: Option<BrokenLinkKind>) -> String {
+    if let Some(BrokenLinkKind::AlreadyHere(found)) = &kind {
+        return format!(
+            "not needed: a real file with this name is already in the same folder ({})",
+            found.display()
+        );
+    }
+    if link.grade == LinkGrade::Unresolved
+        && let Some(BrokenLinkKind::Unavailable(location)) = &kind
+    {
+        return format!(
+            "not available: {} is not connected, or is empty; connect it and check again",
+            location.display()
+        );
+    }
     match (link.grade, &link.found) {
         (LinkGrade::PlausibleCandidate, Some(found)) => format!(
             "only a possible match was found ({}); it is not chosen without certainty",
@@ -127,12 +191,17 @@ pub(super) struct Results {
     pub stopped: bool,
     /// The receipt, when anything was changed (for Undo).
     pub receipt: Option<PathBuf>,
+    /// The library folders holding the repaired links: their games appear
+    /// in the library after a scan of these.
+    pub scan_folders: Vec<PathBuf>,
 }
 
 enum Message {
     Progress(JobProgress),
     Repaired(Box<Result<Results, String>>),
     Undone(Box<Result<LinkRepairReceipt, String>>),
+    /// What the checksums said, by link, and whether every file was read.
+    Confirmed(Box<(HashMap<PathBuf, Confirmation>, bool)>),
 }
 
 struct Worker {
@@ -159,8 +228,16 @@ pub(super) struct State {
     error: Option<String>,
     earlier: Option<(Instant, Option<Earlier>)>,
     show_left_alone: bool,
+    /// The name-only links the person ticked, or a checksum confirmed.
+    chosen: HashSet<PathBuf>,
+    /// What the checksums said, by link.
+    confirmed: HashMap<PathBuf, Confirmation>,
     /// The records being looked at off the UI thread.
     looking: Option<std::sync::mpsc::Receiver<Look>>,
+    /// A library scan is running, so another cannot be started.
+    pub(super) scan_running: bool,
+    /// The person asked for these folders to be scanned.
+    scan_asked: Option<Vec<PathBuf>>,
 }
 
 /// What a look at the repair records found: the newest repair that can be
@@ -222,6 +299,11 @@ impl State {
             .and_then(|worker| worker.job.cancel.clone())
     }
 
+    /// The folders to scan, once, when the person asked for it.
+    pub(super) fn take_scan_request(&mut self) -> Option<Vec<PathBuf>> {
+        self.scan_asked.take()
+    }
+
     fn preview(&mut self, report: &ReconciliationReport) -> Arc<Preview> {
         let key = report.generated_at_unix ^ report.link_findings.len() as u64;
         match &self.preview {
@@ -229,6 +311,8 @@ impl State {
             _ => {
                 let preview = Arc::new(Preview::from_report(report));
                 self.preview = Some((key, preview.clone()));
+                self.chosen.clear();
+                self.confirmed.clear();
                 preview
             }
         }
@@ -322,8 +406,73 @@ impl State {
         }
     }
 
+    /// What a repair would change now: every link whose file was moved, and
+    /// the name-only ones that were chosen.
+    fn to_repair<'a>(&'a self, preview: &'a Preview) -> impl Iterator<Item = &'a Proposed> {
+        preview.proposed.iter().chain(
+            preview
+                .by_name
+                .iter()
+                .filter(|named| self.chosen.contains(&named.link)),
+        )
+    }
+
+    /// Reads each found file once and looks its checksum up in the person's
+    /// catalogues, off the interface thread. Changes nothing.
+    fn start_confirm(&mut self, ctx: &egui::Context, preview: &Arc<Preview>) {
+        if self.worker.is_some() {
+            return;
+        }
+        self.error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut job = Self::job(
+            "Checking the found files",
+            "Reading your catalogues",
+            Some(cancel.clone()),
+        );
+        job.progress = Some(JobProgress::new("Reading your catalogues", "files"));
+        let (sender, receiver) = mpsc::channel();
+        self.worker = Some(Worker { job, receiver });
+        let preview = preview.clone();
+        let ctx = ctx.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                confirm_all(&preview, &cancel, &mut |done, total| {
+                    let mut progress =
+                        JobProgress::new("Reading the found files", "files").with_total(total);
+                    progress.completed = done;
+                    let _ = sender.send(Message::Progress(progress));
+                    ctx.request_repaint();
+                })
+            }));
+            if let Ok(answer) = answer {
+                let _ = sender.send(Message::Confirmed(Box::new(answer)));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Takes the checksums' answer. A name-only file confirmed under the
+    /// link's own name is chosen, unless the link is not needed at all.
+    fn take_confirmed(&mut self, confirmed: HashMap<PathBuf, Confirmation>) {
+        if let Some((_, preview)) = &self.preview {
+            self.chosen.extend(
+                preview
+                    .by_name
+                    .iter()
+                    .map(|named| &named.link)
+                    .filter(|link| {
+                        !preview.beside.contains(*link)
+                            && confirmed.get(*link).is_some_and(Confirmation::is_confirmed)
+                    })
+                    .cloned(),
+            );
+        }
+        self.confirmed = confirmed;
+    }
+
     pub(super) fn start_repair(&mut self, ctx: &egui::Context, preview: &Preview) {
-        if self.worker.is_some() || preview.proposed.is_empty() {
+        if self.worker.is_some() || self.to_repair(preview).next().is_none() {
             return;
         }
         let dir = match self.records.dir() {
@@ -339,9 +488,8 @@ impl State {
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Self::job("Repairing links", "Repairing links", Some(cancel.clone()));
         let (sender, receiver) = mpsc::channel();
-        let changes: Vec<LinkChange> = preview
-            .proposed
-            .iter()
+        let changes: Vec<LinkChange> = self
+            .to_repair(preview)
             .map(|proposed| LinkChange {
                 link: proposed.link.clone(),
                 new_target: Some(proposed.new_target.clone()),
@@ -352,7 +500,12 @@ impl State {
             })
             .collect();
         let roots = preview.library_folders.clone();
-        let left_alone = preview.left_alone.clone();
+        let left_alone = preview
+            .left_alone
+            .iter()
+            .filter(|(link, _)| !self.chosen.contains(link))
+            .cloned()
+            .collect();
         let ctx = ctx.clone();
         self.worker = Some(Worker { job, receiver });
         crate::gui_v2::backend::spawn_worker(move || {
@@ -434,6 +587,16 @@ impl State {
                         Err(error) => self.error = Some(error),
                     }
                 }
+                Ok(Message::Confirmed(answer)) => {
+                    self.worker = None;
+                    let (confirmed, complete) = *answer;
+                    self.take_confirmed(confirmed);
+                    if !complete {
+                        self.error = Some(
+                            "The checksum check was stopped; only some files were checked.".into(),
+                        );
+                    }
+                }
                 Ok(Message::Undone(result)) => {
                     self.worker = None;
                     self.earlier = None;
@@ -464,6 +627,56 @@ impl State {
             }
         }
     }
+}
+
+/// Every found file of `preview` against the configured catalogues of the
+/// systems its links are filed under. False when it was stopped part-way.
+fn confirm_all(
+    preview: &Preview,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> (HashMap<PathBuf, Confirmation>, bool) {
+    let found: Vec<&Proposed> = preview.proposed.iter().chain(&preview.by_name).collect();
+    let system = |link: &Path| {
+        let folder = preview
+            .library_folders
+            .iter()
+            .filter(|folder| link.starts_with(folder))
+            .max_by_key(|folder| folder.components().count())?;
+        system_of(link, folder)
+    };
+    let mut systems: Vec<&'static str> = found
+        .iter()
+        .filter_map(|proposed| system(&proposed.link))
+        .collect();
+    systems.sort_unstable();
+    systems.dedup();
+    let configured = archivefs_core::dat::sources::default_dat_sources_config_path()
+        .map(|path| archivefs_core::dat::configured_catalogues::load_configured_catalogues(&path))
+        .unwrap_or_default();
+    let (catalogues, complete) =
+        archivefs_core::folder_platform_check::load_catalogues_for(&configured, &systems, cancel);
+    let mut answers = HashMap::new();
+    if !complete {
+        return (answers, false);
+    }
+    let total = found.len() as u64;
+    for (done, proposed) in found.into_iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return (answers, false);
+        }
+        progress(done as u64, total);
+        answers.insert(
+            proposed.link.clone(),
+            confirm_content(
+                &proposed.link,
+                &proposed.new_target,
+                system(&proposed.link),
+                &catalogues,
+            ),
+        );
+    }
+    (answers, true)
 }
 
 /// Plans (the final check of every link and target) and repairs, off the
@@ -506,6 +719,11 @@ fn run_repair(
             .into_iter()
             .map(|(link, why)| (link, format!("not repaired: {why}"))),
     );
+    results.scan_folders = roots
+        .iter()
+        .filter(|root| repaired.iter().any(|link| link.starts_with(root)))
+        .cloned()
+        .collect();
     results.repaired = repaired;
     results.failed = failed;
     results.stopped = stopped;
@@ -581,46 +799,93 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
             "Can be repaired",
             &plural(preview.proposed.len(), "link", "links"),
         );
+        if !preview.by_name.is_empty() {
+            detail_row(
+                ui,
+                "Only a file of the same name was found",
+                &format!(
+                    "{}, {} chosen",
+                    plural(preview.by_name.len(), "link", "links"),
+                    state.chosen.len()
+                ),
+            );
+        }
         detail_row(
             ui,
             "Left alone",
-            &plural(preview.left_alone.len(), "link", "links"),
+            &plural(
+                preview.left_alone.len() - state.chosen.len(),
+                "link",
+                "links",
+            ),
         );
-        ui.label("A link is repaired only when the check found its file at the same place inside the folder it was moved to, and that file is older than the link.");
+        if preview.not_needed > 0 {
+            detail_row(
+                ui,
+                "Of these, not needed",
+                &format!(
+                    "{} (the real file is already in the same folder)",
+                    plural(preview.not_needed, "link", "links")
+                ),
+            );
+        }
+        if preview.unavailable > 0 {
+            detail_row(
+                ui,
+                "Of these, not available now",
+                &format!(
+                    "{} (the storage is not connected, or is empty)",
+                    plural(preview.unavailable, "link", "links")
+                ),
+            );
+        }
+        ui.label("A link is chosen for you only when the check found its file at the same place inside the folder it was moved to, and that file is older than the link.");
         ui.label(WHAT_CHANGES);
         ui.label(LEFT_ALONE);
         ui.label("The repair runs in the background, shows its progress and can be stopped; links already repaired stay repaired until you choose Undo.");
-        let label = format!(
-            "Repair {}…",
-            plural(preview.proposed.len(), "link", "links")
-        );
-        if action_button(
-            ui,
-            &label,
-            ActionStyle::Primary,
-            !preview.proposed.is_empty(),
-        )
-        .clicked()
-        {
-            state.confirming = true;
+        let count = state.to_repair(&preview).count();
+        let label = format!("Repair {}…", plural(count, "link", "links"));
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, &label, ActionStyle::Primary, count > 0).clicked() {
+                state.confirming = true;
+            }
+            if action_button(
+                ui,
+                "Check the found files by checksum",
+                ActionStyle::Secondary,
+                !preview.proposed.is_empty() || !preview.by_name.is_empty(),
+            )
+            .on_hover_text("Reads each found file once and looks it up in your own catalogues (DATs). Nothing is changed.")
+            .clicked()
+            {
+                state.start_confirm(ui.ctx(), &preview);
+            }
+        });
+        if let Some(summary) = confirmed_summary(&state.confirmed) {
+            ui.label(summary);
         }
     });
     if !preview.proposed.is_empty() {
-        ui.label("What will change:");
-        egui::ScrollArea::vertical()
+        ui.label("Found where the folder was moved to (these are repaired):");
+        egui::ScrollArea::both()
             .id_salt("link_repair_preview")
-            .max_height(220.0)
+            .max_height(LIST_HEIGHT)
+            .min_scrolled_height(LIST_HEIGHT)
             .auto_shrink([false, true])
             .show_rows(ui, ROW_HEIGHT, preview.proposed.len(), |ui, rows| {
                 for row in rows {
                     let proposed = &preview.proposed[row];
                     ui.horizontal(|ui| {
-                        ui.monospace(proposed.link.to_string_lossy());
+                        evidence(ui, state.confirmed.get(&proposed.link), "Folder moved");
+                        ui.monospace(preview.in_library(&proposed.link));
                         ui.label("->");
                         ui.monospace(proposed.new_target.to_string_lossy());
                     });
                 }
             });
+    }
+    if !preview.by_name.is_empty() {
+        name_only(ui, state, &preview);
     }
     if !preview.left_alone.is_empty() {
         ui.checkbox(
@@ -635,7 +900,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
         }
     }
     if state.confirming {
-        match confirm(ui.ctx(), &preview) {
+        match confirm(ui.ctx(), preview.proposed.len(), state.chosen.len()) {
             Some(true) => {
                 state.confirming = false;
                 state.start_repair(ui.ctx(), &preview);
@@ -646,10 +911,123 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, report: &Reconciliation
     }
 }
 
+/// How sure the found file is, first in its row so that no long path hides
+/// it. The whole answer is in the hover text.
+fn evidence(ui: &mut egui::Ui, confirmed: Option<&Confirmation>, otherwise: &str) {
+    let (said, tone) = match confirmed {
+        Some(Confirmation::SameName { .. }) => (
+            format!("{otherwise}, checksum confirmed"),
+            StatusTone::Success,
+        ),
+        Some(Confirmation::OtherName { .. }) => (
+            format!("{otherwise}, checksum is another game"),
+            StatusTone::Warning,
+        ),
+        Some(Confirmation::NotListed) => (
+            format!("{otherwise}, not in your catalogues"),
+            StatusTone::Pending,
+        ),
+        Some(Confirmation::NotRead(_)) => {
+            (format!("{otherwise}, not checked"), StatusTone::Pending)
+        }
+        None => (otherwise.to_string(), StatusTone::Pending),
+    };
+    let shown = ui.label(egui::RichText::new(said).color(tone.color(ui)).strong());
+    if let Some(confirmation) = confirmed {
+        shown.on_hover_text(confirmation.describe());
+    }
+}
+
+fn confirmed_summary(confirmed: &HashMap<PathBuf, Confirmation>) -> Option<String> {
+    if confirmed.is_empty() {
+        return None;
+    }
+    let count = |wanted: fn(&Confirmation) -> bool| {
+        confirmed.values().filter(|found| wanted(found)).count()
+    };
+    Some(format!(
+        "Checksums: {} confirmed under the link's own name, {} known under another name, {} in none of your catalogues, {} not checked. Not being in a catalogue does not mean a file is damaged.",
+        count(Confirmation::is_confirmed),
+        count(|found| matches!(found, Confirmation::OtherName { .. })),
+        count(|found| matches!(found, Confirmation::NotListed)),
+        count(|found| matches!(found, Confirmation::NotRead(_))),
+    ))
+}
+
+/// The links for which only a file of the same name was found: apart from
+/// the others, and chosen one by one.
+fn name_only(ui: &mut egui::Ui, state: &mut State, preview: &Preview) {
+    card(ui, |ui| {
+        ui.strong("Only a file of the same name was found");
+        ui.label("The same name does not prove it is the same game, so none of these is chosen for you. Tick the ones you want to point at the file shown. A file whose checksum your catalogues confirm under the same name is ticked after the checksum check, unless the link is not needed.");
+        ui.horizontal_wrapped(|ui| {
+            if action_button(
+                ui,
+                "Tick all except those not needed",
+                ActionStyle::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                state.chosen.extend(
+                    preview
+                        .by_name
+                        .iter()
+                        .map(|named| &named.link)
+                        .filter(|link| !preview.beside.contains(*link))
+                        .cloned(),
+                );
+            }
+            if action_button(
+                ui,
+                "Tick none",
+                ActionStyle::Secondary,
+                !state.chosen.is_empty(),
+            )
+            .clicked()
+            {
+                state.chosen.clear();
+            }
+        });
+        egui::ScrollArea::both()
+            .id_salt("link_repair_by_name")
+            .max_height(LIST_HEIGHT)
+            .min_scrolled_height(LIST_HEIGHT)
+            .auto_shrink([false, true])
+            .show_rows(ui, ROW_HEIGHT, preview.by_name.len(), |ui, rows| {
+                for row in rows {
+                    let named = &preview.by_name[row];
+                    ui.horizontal(|ui| {
+                        let mut ticked = state.chosen.contains(&named.link);
+                        let name = egui::RichText::new(preview.in_library(&named.link)).monospace();
+                        let ticked_now = ui.checkbox(&mut ticked, "").changed();
+                        let otherwise = if preview.beside.contains(&named.link) {
+                            "Not needed"
+                        } else {
+                            "Name only"
+                        };
+                        evidence(ui, state.confirmed.get(&named.link), otherwise);
+                        if ticked_now {
+                            if ticked {
+                                state.chosen.insert(named.link.clone());
+                            } else {
+                                state.chosen.remove(&named.link);
+                            }
+                        }
+                        ui.label(name);
+                        ui.label("->");
+                        ui.monospace(named.new_target.to_string_lossy());
+                    });
+                }
+            });
+    });
+}
+
 fn reasons(ui: &mut egui::Ui, id: &str, rows: &[(PathBuf, String)]) {
     egui::ScrollArea::vertical()
         .id_salt(id)
-        .max_height(180.0)
+        .max_height(LIST_HEIGHT)
+        .min_scrolled_height(LIST_HEIGHT)
         .auto_shrink([false, true])
         .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
             for row in range {
@@ -706,6 +1084,26 @@ fn show_results(ui: &mut egui::Ui, state: &mut State, results: &Results) {
         });
         ui.label("Run the check again to see your links as they are now.");
     });
+    if !results.scan_folders.is_empty() {
+        card(ui, |ui| {
+            ui.strong("Show the repaired games in your library");
+            ui.label("The repaired games appear in your library after a scan. It is the ordinary library scan and changes no game file:");
+            for folder in &results.scan_folders {
+                ui.monospace(folder.to_string_lossy());
+            }
+            let label = if results.scan_folders.len() == 1 {
+                "Scan this folder now"
+            } else {
+                "Scan these folders now"
+            };
+            if action_button(ui, label, ActionStyle::Primary, !state.scan_running).clicked() {
+                state.scan_asked = Some(results.scan_folders.clone());
+            }
+            if state.scan_running {
+                ui.label("A library scan is already running; its progress is in Activity.");
+            }
+        });
+    }
     if !results.failed.is_empty() {
         ui.label("Failed:");
         reasons(ui, "link_repair_failed", &results.failed);
@@ -718,7 +1116,8 @@ fn show_results(ui: &mut egui::Ui, state: &mut State, results: &Results) {
         technical_details(ui, "Repaired links", |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("link_repair_repaired")
-                .max_height(160.0)
+                .max_height(LIST_HEIGHT)
+                .min_scrolled_height(LIST_HEIGHT)
                 .show_rows(ui, ROW_HEIGHT, results.repaired.len(), |ui, range| {
                     for row in range {
                         ui.monospace(results.repaired[row].to_string_lossy());
@@ -729,15 +1128,20 @@ fn show_results(ui: &mut egui::Ui, state: &mut State, results: &Results) {
 }
 
 /// The confirmation. `Some(true)` repairs, `Some(false)` keeps the links.
-fn confirm(context: &egui::Context, preview: &Preview) -> Option<bool> {
+fn confirm(context: &egui::Context, moved: usize, chosen: usize) -> Option<bool> {
     let id = egui::Id::new("link_repair_confirm");
     let mut answer = None;
     let modal = egui::Modal::new(id).show(context, |ui| {
         ui.set_max_width(600.0);
         ui.strong(format!(
             "Repair {}?",
-            plural(preview.proposed.len(), "broken link", "broken links")
+            plural(moved + chosen, "broken link", "broken links")
         ));
+        if chosen > 0 {
+            ui.label(format!(
+                "{moved} were found where their folder moved to. {chosen} you chose, or a checksum confirmed, from the files that share the link's name."
+            ));
+        }
         ui.label(WHAT_CHANGES);
         ui.label(LEFT_ALONE);
         ui.label("A large repair can take a while; it runs in the background and can be stopped.");
@@ -806,6 +1210,7 @@ mod tests {
             proposed,
             left_alone: vec![(games.join("Lost.st"), "its file was not found".into())],
             library_folders: vec![library.clone()],
+            ..Preview::default()
         };
         Scene {
             _dir: dir,
@@ -854,6 +1259,7 @@ mod tests {
         assert_eq!(results.repaired.len(), 3);
         assert!(results.failed.is_empty());
         assert!(!results.stopped);
+        assert_eq!(results.scan_folders, std::slice::from_ref(&s.library));
         assert_eq!(
             results.skipped, s.preview.left_alone,
             "left alone, with why"
@@ -1119,5 +1525,180 @@ mod tests {
             std::fs::read_link(s.games.join("Game 1.st")).unwrap(),
             found
         );
+    }
+
+    #[test]
+    fn after_a_repair_the_scan_of_its_library_folder_is_offered_and_asked_for_once() {
+        let s = scene(2);
+        let ctx = egui::Context::default();
+        let mut state = State::with_records(s.records.clone());
+        state.start_repair(&ctx, &s.preview);
+        finish(&mut state);
+        let results = state.results().unwrap().clone();
+        let draw = |state: &mut State, events: Vec<egui::Event>| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 1200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| show_results(ui, state, &results));
+                },
+            );
+            (
+                crate::gui_v2::tests::text(&output),
+                crate::gui_v2::tests::text_pos(&output, "Scan this folder now"),
+            )
+        };
+        draw(&mut state, Vec::new());
+        let (strings, button) = draw(&mut state, Vec::new());
+        let shown = strings.join("\n");
+        assert!(
+            shown.contains("The repaired games appear in your library after a scan."),
+            "{shown}"
+        );
+        assert!(shown.contains(&*s.library.to_string_lossy()), "{shown}");
+        let button = button.expect("the scan is offered");
+        let click = |state: &mut State| {
+            for pressed in [true, false] {
+                draw(
+                    state,
+                    vec![
+                        egui::Event::PointerMoved(button),
+                        egui::Event::PointerButton {
+                            pos: button,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        state.scan_running = true;
+        click(&mut state);
+        assert_eq!(state.take_scan_request(), None, "one scan at a time");
+        state.scan_running = false;
+        // A button answers only once it has been drawn enabled.
+        draw(&mut state, Vec::new());
+        click(&mut state);
+        assert_eq!(state.take_scan_request(), Some(vec![s.library.clone()]));
+        assert_eq!(state.take_scan_request(), None, "asked for once");
+    }
+
+    #[test]
+    fn a_name_only_file_is_never_chosen_by_itself_and_is_repaired_only_when_ticked_or_confirmed() {
+        let s = scene(2);
+        let ctx = egui::Context::default();
+        // "Lost.st" has a file of its name elsewhere; "Beside.st" has its
+        // real file in its own folder tree.
+        let elsewhere = s.moved.with_file_name("Elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut preview = s.preview.clone();
+        for name in ["Lost.st", "Beside.st"] {
+            std::fs::write(elsewhere.join(name), "a disk").unwrap();
+            let link = s.games.join(name);
+            if name == "Beside.st" {
+                symlink("/emuwiz-test-old/Disks/Beside.st", &link).unwrap();
+                preview.beside.insert(link.clone());
+                preview.left_alone.push((link.clone(), "not needed".into()));
+            }
+            preview.by_name.push(Proposed {
+                now: std::fs::read_link(&link).unwrap(),
+                link,
+                new_target: elsewhere.join(name),
+                found: None,
+            });
+        }
+        let (lost, beside) = (s.games.join("Lost.st"), s.games.join("Beside.st"));
+        let mut state = State::with_records(s.records.clone());
+        state.preview = Some((0, Arc::new(preview.clone())));
+        assert_eq!(state.to_repair(&preview).count(), 2, "only the moved ones");
+
+        // Content in no catalogue, or known under another name, chooses nothing.
+        state.take_confirmed(HashMap::from([
+            (lost.clone(), Confirmation::NotListed),
+            (
+                beside.clone(),
+                Confirmation::OtherName {
+                    name: "Another Game".into(),
+                    catalogue: "a catalogue".into(),
+                },
+            ),
+        ]));
+        assert!(state.chosen.is_empty());
+
+        // Confirmed under its own name: chosen, unless the link is not needed.
+        let confirmed = Confirmation::SameName {
+            catalogue: "a catalogue".into(),
+        };
+        state.take_confirmed(HashMap::from([
+            (lost.clone(), confirmed.clone()),
+            (beside.clone(), confirmed),
+        ]));
+        assert_eq!(state.chosen, HashSet::from([lost.clone()]));
+
+        state.start_repair(&ctx, &preview);
+        finish(&mut state);
+        let results = state.results().unwrap().clone();
+        assert_eq!(results.repaired.len(), 3);
+        assert_eq!(
+            std::fs::read_link(&lost).unwrap(),
+            elsewhere.join("Lost.st")
+        );
+        assert_eq!(
+            results.skipped,
+            [(beside.clone(), "not needed".to_string())],
+            "the one not chosen is left alone"
+        );
+        // One Undo puts the chosen one back with the others.
+        state.start_undo(&ctx, results.receipt.unwrap());
+        finish(&mut state);
+        assert!(!lost.exists() && std::fs::read_link(&lost).is_ok());
+    }
+
+    #[test]
+    fn the_preview_shows_name_only_links_apart_and_unticked() {
+        let s = scene(1);
+        let mut preview = s.preview.clone();
+        preview.by_name.push(Proposed {
+            link: s.games.join("Lost.st"),
+            now: "/old/Lost.st".into(),
+            new_target: "/elsewhere/Lost.st".into(),
+            found: None,
+        });
+        let mut state = State::with_records(s.records.clone());
+        let ctx = egui::Context::default();
+        let mut strings = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| name_only(ui, &mut state, &preview));
+                },
+            );
+            strings = crate::gui_v2::tests::text(&output);
+        }
+        let shown = strings.join("\n");
+        for wanted in [
+            "Only a file of the same name was found",
+            "none of these is chosen for you",
+            "/elsewhere/Lost.st",
+            "Name only",
+        ] {
+            assert!(shown.contains(wanted), "{wanted}: {shown}");
+        }
+        assert!(state.chosen.is_empty(), "looking at it ticks nothing");
     }
 }

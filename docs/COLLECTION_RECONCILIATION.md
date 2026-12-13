@@ -432,6 +432,8 @@ Two situations come up, and they call for different answers.
 |---|---|---|
 | A folder was moved or renamed, breaking every link into it. The file exists at the same relative path under the new folder and is older than the link | Target identified | Offered for repair: the link is rewritten to the file's new location |
 | The storage a link pointed at is gone, and a newer file with the same relative path sits beside the link | Plausible candidate only | Never selected. Listed as left alone, with the reason: the newer file is a later copy, and nothing was recorded about the original target |
+| The real file is already in the link's own folder tree, at the same folder and name the link's target had | Plausible candidate only | Never selected. Shown as not needed, and left alone |
+| The storage the link leads to is not there now (missing or empty) and its file was not found | Unresolved | Never selected. Shown as not available, with the location; never counted as broken |
 | No file found | Unresolved | Listed as left alone, with the cause |
 
 How a repair runs:
@@ -439,6 +441,14 @@ How a repair runs:
 - **Preview:** every proposed link with its new target, and every link left alone with why.
   Planning refuses a link outside the library folders, a path that is not a link, and a target
   that is not absolute, is itself a link, or is not a regular, non-empty file.
+- **How sure each file is:** links whose folder was moved are chosen from the start. A file that
+  only shares the link's name is listed apart, says so, and is never chosen unless the person ticks
+  it. "Check the found files by checksum" reads each found file once (local storage only, 16 MiB at
+  most) and looks its SHA-1 up in the person's own catalogues (`repair::link_confirm`): listed under
+  the link's own name is shown as confirmed, and a name-only file is then chosen unless the link is
+  not needed. Listed under another name, or not listed, is said and changes no choice.
+- **Never into an archive mount:** a target on a FUSE or network mount is refused. A link into a
+  ratarmount folder would work only while that mount is up, and break again without it.
 - **Only what the check saw:** each change carries the link text the check read and the found
   file's device and inode. Planning, the check before each part and the apply step refuse a link
   that now says anything else, or a target that is now another file object (a copy put in its
@@ -447,6 +457,12 @@ How a repair runs:
   data folder (`link-repair/`). Each user link is renamed aside (`renameat2` with
   `RENAME_NOREPLACE`, never deleted). The new link is created under a hidden name and renamed
   into place.
+- **Names no front end lists:** the link kept aside is named
+  `.emuwiz-held-link.<id>.<name>.emuwiz-kept`. ES-DE shows hidden files by default and picks games
+  by the last extension alone, so a kept link still ending in `.st` was listed there as a second,
+  dead game. Earlier versions wrote the name without that ending; those names are still skipped by
+  the scan and the link check, and their receipts still undo and finalise. They keep their old name
+  until then. A link whose name leaves no room for the ending (255 bytes) is refused, with why.
 - **Parts:** at most 100 links per part, pinned at compile time. The per-entry journal rewrite
   makes one part's cost quadratic in its size; across parts it adds up linearly. Measured on
   Saltbox: 0.29 s/link at 100, 0.56 s/link at 200.
@@ -461,7 +477,19 @@ How a repair runs:
   A repair killed part-way is undone completely from its receipt (rehearsed on 8,046 scratch
   links, 2026-12-06).
 
-Repairing links does not add their games to the library; the scan does that (section 8).
+Repairing links does not add their games to the library; the scan does that (section 8). The
+results say so and offer to scan the library folders the repaired links are in, with the ordinary
+folder scan.
+
+### What Doctor says
+
+Setup & Doctor shows "N games point to files that were moved", with a button to the Repair links
+tab. The number is what the last look kept in `link-check.json` beside the library database
+(`repair::link_check`): the link check writes it for every library folder, and a library scan for
+each folder it scanned completely, from the broken links it met anyway. Doctor reads the file on a
+worker and reads each saved link's text again, so repaired or changed links are no longer counted,
+and links put back by a later Undo are. Links into storage that is not connected are named with
+their location, apart from the number.
 
 ## 10. Known limits
 
