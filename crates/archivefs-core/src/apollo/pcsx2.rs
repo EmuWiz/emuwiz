@@ -383,6 +383,72 @@ impl IniText {
         Ok(())
     }
 
+    /// Every value of a key that may appear several times (`Enable`).
+    pub fn values(&self, section: &str, key: &str) -> Result<Vec<String>, String> {
+        let Some((start, end)) = self.section(section)? else {
+            return Ok(Vec::new());
+        };
+        Ok((start + 1..end)
+            .filter_map(|i| key_of(&self.lines[i]))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_string())
+            .collect())
+    }
+
+    /// Adds one more `key = value` line after the section's last line of that
+    /// key (or at the section's end), creating the section when it is absent.
+    /// True when the section had to be created.
+    pub fn push_value(&mut self, section: &str, key: &str, value: &str) -> Result<bool, String> {
+        let line = format!("{key} = {value}");
+        if let Some((start, end)) = self.section(section)? {
+            let after_last = (start + 1..end)
+                .rev()
+                .find(|&i| key_of(&self.lines[i]).is_some_and(|(k, _)| k == key))
+                .map(|i| i + 1);
+            let mut at = after_last.unwrap_or(end);
+            while after_last.is_none() && at > start + 1 && self.lines[at - 1].trim().is_empty() {
+                at -= 1;
+            }
+            self.lines.insert(at, line);
+            self.trailing_newline = true;
+            return Ok(false);
+        }
+        if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {
+            self.lines.push(String::new());
+        }
+        self.lines.push(format!("[{section}]"));
+        self.lines.push(line);
+        self.trailing_newline = true;
+        Ok(true)
+    }
+
+    /// Removes the last `key = value` line holding exactly this value.
+    pub fn pop_value(&mut self, section: &str, key: &str, value: &str) -> Result<bool, String> {
+        let Some((start, end)) = self.section(section)? else {
+            return Ok(false);
+        };
+        let hit = (start + 1..end)
+            .rev()
+            .find(|&i| key_of(&self.lines[i]).is_some_and(|(k, v)| k == key && v == value));
+        Ok(hit.map(|i| self.lines.remove(i)).is_some())
+    }
+
+    /// Removes a section that has nothing but blank lines left in it, with
+    /// the blank line that was added before it.
+    pub fn drop_section_if_empty(&mut self, section: &str) -> Result<(), String> {
+        if let Some((start, end)) = self.section(section)?
+            && self.lines[start + 1..end]
+                .iter()
+                .all(|l| l.trim().is_empty())
+        {
+            self.lines.drain(start..end);
+            while self.lines.last().is_some_and(|l| l.trim().is_empty()) {
+                self.lines.pop();
+            }
+        }
+        Ok(())
+    }
+
     pub fn remove(&mut self, section: &str, key: &str) -> Result<(), String> {
         if let Some(i) = self.key_line(section, key)? {
             self.lines.remove(i);
@@ -410,11 +476,23 @@ pub fn data_dir_for(executable: &Path, home: &Path, xdg_config_home: &Path) -> O
         return Some(folder.to_path_buf());
     }
     let flatpak = home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
-    if resolved.to_string_lossy().contains("flatpak") && flatpak.is_dir() {
+    // A launcher that only runs the Flatpak (`flatpak run net.pcsx2.PCSX2`)
+    // uses the Flatpak's folder, whatever the launcher itself is called.
+    if (resolved.to_string_lossy().contains("flatpak") || launches_flatpak(&resolved))
+        && flatpak.is_dir()
+    {
         return Some(flatpak);
     }
     let native = xdg_config_home.join("PCSX2");
     native.is_dir().then_some(native)
+}
+
+/// Whether `executable` is a small launcher script that runs the PCSX2 Flatpak.
+pub fn launches_flatpak(executable: &Path) -> bool {
+    fs::metadata(executable).is_ok_and(|m| m.is_file() && m.len() <= 4096)
+        && fs::read_to_string(executable).is_ok_and(|text| {
+            text.starts_with("#!") && text.contains("flatpak") && text.contains("net.pcsx2.PCSX2")
+        })
 }
 
 /// `gamesettings/<SERIAL>_<CRC>.ini`, from a verified serial and CRC.
@@ -757,6 +835,8 @@ pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>,
         removed_file: remove_file,
     }))
 }
+
+pub mod patches;
 
 #[cfg(test)]
 mod tests;

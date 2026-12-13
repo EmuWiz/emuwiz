@@ -2350,6 +2350,15 @@ impl App {
                                         )
                                     });
                             }
+                            if super::enhancements_panel::applies_to_platform(&game.platform) {
+                                super::enhancements_panel::show(
+                                    ui,
+                                    &mut self.enhancements,
+                                    id,
+                                    &game.archive.absolute_path,
+                                    &game.title,
+                                );
+                            }
                             if super::ps2_style::applies_to_platform(&game.platform) {
                                 ui.add_space(theme::SPACE_SM);
                                 egui::CollapsingHeader::new("Picture, performance and audio")
