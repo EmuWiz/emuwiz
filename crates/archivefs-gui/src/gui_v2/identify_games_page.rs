@@ -3,12 +3,16 @@
 //! (Identify, Review). Reads the same identity tally every other page uses;
 //! nothing new is decided here and no game file is touched.
 
+use crate::dat_sources_page::simple::ArcadeSetupState;
 use eframe::egui;
 
 use super::App;
 use super::identity_review_page::{CheckSummary, summarize_platform};
 use super::routes::{Route, ToolPage};
 use crate::ui::page_kit::{self, Chip};
+
+/// What this page is for, under its heading.
+pub(super) const PURPOSE: &str = "Check your games against trusted catalogues, system by system.";
 
 /// The per-system tally, kept until the library is read again.
 #[derive(Default)]
@@ -34,6 +38,7 @@ impl Card {
 enum Pressed {
     Identify(String),
     Review(String),
+    SetUpArcade(String),
 }
 
 impl App {
@@ -70,15 +75,15 @@ impl App {
         let has_arcade = cards
             .iter()
             .any(|card| card.platform.eq_ignore_ascii_case("Arcade"));
-        let arcade_ready = has_arcade && {
+        let arcade_state = has_arcade.then(|| {
             let workflows = self.native_workflows.get_or_insert_with(|| {
                 Box::new(super::native_workflows::NativeWorkflows::new(
                     ui.ctx().clone(),
                 ))
             });
             let _ = workflows.app.ensure_dat_sources_page_loaded();
-            workflows.app.arcade_verification_data_ready()
-        };
+            workflows.app.arcade_setup_state()
+        });
         let mut pressed = None;
         let count = |n: usize| super::job_card::count(n as u64);
         let imagery = &mut self.imagery;
@@ -134,11 +139,20 @@ impl App {
                         Chip::Neutral,
                     );
                 }
-                if card.platform.eq_ignore_ascii_case("Arcade") && !arcade_ready {
-                    page_kit::status_chip(ui, "Needs a MAME catalogue", Chip::Attention)
+                let arcade_needs = arcade_state
+                    .filter(|_| card.platform.eq_ignore_ascii_case("Arcade"))
+                    .and_then(arcade_chip);
+                if let Some(chip) = arcade_needs {
+                    page_kit::status_chip(ui, chip, Chip::Attention);
+                    if page_kit::secondary_button(ui, "Set up arcade verification")
                         .on_hover_text(
-                            "Add and validate a MAME catalogue in DAT Catalogues first.",
-                        );
+                            "Checks your MAME catalogue, gives it the Arcade system and saves \
+                             it. Your game files are never changed.",
+                        )
+                        .clicked()
+                    {
+                        pressed = Some(Pressed::SetUpArcade(card.platform.clone()));
+                    }
                 } else if card.summary.no_data > 0 {
                     page_kit::status_chip(ui, "Needs catalogue data", Chip::Neutral);
                 }
@@ -173,6 +187,16 @@ impl App {
             Some(Pressed::Identify(platform) | Pressed::Review(platform)) => {
                 self.check_platform(platform);
             }
+            Some(Pressed::SetUpArcade(platform)) => {
+                // The same guided page the readiness card opens, with the
+                // workflows started if this is the first time they are needed.
+                let context = ui.ctx().clone();
+                let workflows = self.native_workflows.get_or_insert_with(|| {
+                    Box::new(super::native_workflows::NativeWorkflows::new(context))
+                });
+                workflows.app.sources_ui.arcade_setup_requested = true;
+                self.go(super::Route::PlatformCheck(platform));
+            }
             None => {}
         }
     }
@@ -206,11 +230,18 @@ impl App {
 
     /// The page's heading, matching its sidebar entry.
     pub(super) fn identify_games_header(&mut self, ui: &mut egui::Ui) {
-        page_kit::page_header(
-            ui,
-            "Identify Games",
-            "Check your games against trusted catalogues, system by system.",
-            None,
-        );
+        page_kit::page_header(ui, "Identify Games", PURPOSE, None);
+    }
+}
+
+/// What the Arcade card says about its MAME catalogue; `None` when nothing is
+/// needed.
+fn arcade_chip(state: ArcadeSetupState) -> Option<&'static str> {
+    match state {
+        ArcadeSetupState::Ready => None,
+        ArcadeSetupState::Running => Some("Checking the MAME catalogue"),
+        ArcadeSetupState::NeedsSystem => Some("MAME catalogue needs the Arcade system"),
+        ArcadeSetupState::NeedsCheck => Some("MAME catalogue needs checking"),
+        ArcadeSetupState::NoCatalogue => Some("Needs a MAME catalogue"),
     }
 }

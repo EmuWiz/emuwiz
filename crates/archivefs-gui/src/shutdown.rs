@@ -221,7 +221,11 @@ pub(crate) fn window_closing() {
     close_databases();
     // Armed only now, with the seal writer closed: from here the process
     // ends within the bound, whether or not a worker ever comes back.
-    end_process_after(WINDOW_WAIT + EXIT_WAIT + EXIT_MARGIN);
+    // Never inside the test program: a test that closes a window would end
+    // every test still running, with exit code 0, and hide their failures.
+    if !cfg!(test) {
+        end_process_after(WINDOW_WAIT + EXIT_WAIT + EXIT_MARGIN);
+    }
 }
 
 /// Closes the connections this process keeps open between operations. A
@@ -384,6 +388,15 @@ mod tests {
             dir.path().join("finished-its-steps").is_file(),
             "the process was ended while a section held the exit"
         );
+    }
+
+    /// Regression: tests that close a window armed the exit timer, which
+    /// ended the whole test program with success about twelve seconds later,
+    /// whatever was still running or had failed.
+    #[test]
+    fn closing_a_window_in_a_test_does_not_end_the_test_program() {
+        window_closing();
+        assert!(!TIMER.load(Ordering::SeqCst));
     }
 
     const BUSY_CHILD: &str = "EMUWIZ_TEST_BUSY_SCAN_DIR";
