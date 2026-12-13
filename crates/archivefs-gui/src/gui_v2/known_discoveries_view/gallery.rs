@@ -444,7 +444,7 @@ mod tests {
         let sha1 = "a".repeat(40);
         let list = parse_known_discoveries(
             format!(
-                r#"{{"version":2,"entries":[{{"id":"l","system":"Sega - Mega Drive - Genesis","game":"A","tier":"verified","kind":"note","title":"Room","section":"Lost Levels","sha1":"{sha1}","launch":{{"core":"genesis_plus_gx_libretro"}}}}]}}"#
+                r#"{{"version":2,"entries":[{{"id":"l","system":"Sega - Mega Drive - Genesis","game":"A","tier":"verified","kind":"note","title":"Room","section":"Lost Levels","sha1":"{sha1}","launch":{{"core":"genesis_plus_gx_libretro","rom_sha1":"{sha1}"}}}}]}}"#
             )
             .as_bytes(),
         )
