@@ -656,7 +656,8 @@ fn explore_section(
             if entry
                 .launch
                 .as_ref()
-                .is_some_and(|l| l.core == "pcsx_rearmed_libretro") => {}
+                .is_some_and(|l| ["pcsx_rearmed_libretro", "pcsx2"].contains(&l.core.as_str())) => {
+        }
         Some(_) => {
             ui.label(
                 egui::RichText::new(

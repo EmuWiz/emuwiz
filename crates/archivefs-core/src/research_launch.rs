@@ -103,6 +103,222 @@ fn disc_sha1(path: &Path) -> Result<String, String> {
     }
 }
 
+/// A PlayStation 2 recipe names this instead of a libretro core. Its
+/// `core_sha256` is the exact Flatpak deployment (commit) it was verified on,
+/// its `bios-sha1` option the BIOS its saved state was made with, and the
+/// request's `core` is the player's copy of that BIOS.
+const PCSX2: &str = "pcsx2";
+
+/// Keyboard and first-controller bindings for the disposable profile.
+const PCSX2_PAD: &[(&str, &str, &str)] = &[
+    ("Up", "Up", "DPadUp"),
+    ("Down", "Down", "DPadDown"),
+    ("Left", "Left", "DPadLeft"),
+    ("Right", "Right", "DPadRight"),
+    ("LUp", "I", "-LeftY"),
+    ("LDown", "K", "+LeftY"),
+    ("LLeft", "J", "-LeftX"),
+    ("LRight", "L", "+LeftX"),
+    ("RUp", "T", "-RightY"),
+    ("RDown", "G", "+RightY"),
+    ("RLeft", "F", "-RightX"),
+    ("RRight", "H", "+RightX"),
+    ("Cross", "X", "FaceSouth"),
+    ("Circle", "C", "FaceEast"),
+    ("Square", "Z", "FaceWest"),
+    ("Triangle", "V", "FaceNorth"),
+    ("L1", "1", "LeftShoulder"),
+    ("R1", "2", "RightShoulder"),
+    ("L2", "4", "+LeftTrigger"),
+    ("R2", "3", "+RightTrigger"),
+    ("Start", "Return", "Start"),
+    ("Select", "Backspace", "Back"),
+];
+
+/// The settings of a profile that exists only for one session: every folder it
+/// can write is inside `root`, so the player's memory cards, states and
+/// settings are never touched.
+fn pcsx2_settings(root: &Path, bios: &str) -> String {
+    let root = root.display();
+    let mut text = format!(
+        "[UI]\nSettingsVersion = 1\nSetupWizardIncomplete = false\nConfirmShutdown = false\n\
+         [AutoUpdater]\nCheckAtStartup = false\n\
+         [Folders]\nBios = {root}/bios\nSavestates = {root}/sstates\nMemoryCards = {root}/memcards\n\
+         Snapshots = {root}/snaps\nCheats = {root}/cheats\nPatches = {root}/patches\n\
+         [Filenames]\nBIOS = {bios}\n\
+         [EmuCore]\nEnableCheats = false\nSaveStateOnShutdown = false\n\
+         [InputSources]\nKeyboard = true\nSDL = true\n\
+         [Pad1]\nType = DualShock2\n"
+    );
+    for (button, key, pad) in PCSX2_PAD {
+        text.push_str(&format!(
+            "{button} = Keyboard/{key}\n{button} = SDL-0/{pad}\n"
+        ));
+    }
+    text
+}
+
+fn prepare_pcsx2(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
+    use std::os::unix::fs::DirBuilderExt;
+    let Runner::Flatpak { program, user_dir } = &request.runner else {
+        return Err(Refusal::Setting(
+            "PlayStation 2 discoveries need the Flatpak net.pcsx2.PCSX2.".into(),
+        ));
+    };
+    let extension = request
+        .rom
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !["iso", "chd"].contains(&extension.as_str()) {
+        return Err(Refusal::WrongFileType {
+            expected: ".iso, .chd".into(),
+        });
+    }
+    let found = disc_sha1(request.rom).map_err(Refusal::RomUnreadable)?;
+    if found != request.launch.rom_sha1.trim().to_ascii_lowercase() {
+        return Err(Refusal::RomMismatch { found });
+    }
+    let bios = read_capped(request.core, MAX_BIOS_BYTES).map_err(Refusal::CoreUnreadable)?;
+    let want_bios = request.launch.core_options.get("bios-sha1");
+    if want_bios.map(|s| s.to_ascii_lowercase()) != Some(hex(&Sha1::digest(&bios))) {
+        return Err(Refusal::Setting(
+            "Your PlayStation 2 BIOS is not the one this starting point was made with.".into(),
+        ));
+    }
+    let original =
+        std::fs::canonicalize(request.rom).map_err(|e| Refusal::RomUnreadable(e.to_string()))?;
+    // A colon would change what the sandbox rule below grants.
+    if original.to_string_lossy().contains(':') {
+        return Err(Refusal::RomUnreadable("its name cannot be used".into()));
+    }
+    let want_state = request.launch.state_sha256.trim().to_ascii_lowercase();
+    let state = request
+        .state
+        .filter(|_| !want_state.is_empty())
+        .and_then(|path| read_capped(path, crate::patch_manager::MAX_SESSION_STATE_BYTES).ok())
+        .filter(|bytes| sha256_hex(bytes) == want_state);
+
+    let scratch = new_session_folder(request.scratch_parent);
+    let root = scratch.join("pcsx2");
+    let home = scratch.join("home");
+    for path in [
+        scratch.clone(),
+        home.clone(),
+        root.clone(),
+        root.join("PCSX2"),
+        root.join("PCSX2").join("inis"),
+        root.join("bios"),
+        root.join("memcards"),
+        root.join("sstates"),
+    ] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| Refusal::Scratch(format!("{}: {e}", path.display())))?;
+    }
+    let write = |path: &Path, bytes: &[u8]| {
+        std::fs::write(path, bytes)
+            .map_err(|e| Refusal::Scratch(format!("{}: {e}", path.display())))
+    };
+    write(&root.join("bios").join("bios.bin"), &bios)?;
+    // With -datapath, PCSX2 reads its settings from a PCSX2 folder inside it.
+    write(
+        &root.join("PCSX2").join("inis").join("PCSX2.ini"),
+        pcsx2_settings(&root, "bios.bin").as_bytes(),
+    )?;
+
+    let mut env: Vec<(OsString, OsString)> = request.passthrough_env.clone();
+    for (key, sub) in [
+        ("HOME", ""),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ] {
+        let path = if sub.is_empty() {
+            home.clone()
+        } else {
+            home.join(sub)
+        };
+        let _ = std::fs::create_dir_all(&path);
+        env.push((key.into(), path.into_os_string()));
+    }
+    let no_input = env.iter().any(|(k, _)| k == "EMUWIZ_EXPLORE_NO_INPUT");
+    env.retain(|(k, _)| k != "EMUWIZ_EXPLORE_NO_INPUT");
+    env.push(("FLATPAK_USER_DIR".into(), user_dir.clone().into_os_string()));
+
+    let mut args: Vec<OsString> = [
+        "run".to_string(),
+        format!("--commit={}", request.launch.core_sha256),
+        "--nofilesystem=host:reset".into(),
+        format!("--filesystem={}", scratch.display()),
+        format!("--filesystem={}:ro", original.display()),
+        "--unshare=network".into(),
+        "--nosocket=session-bus".into(),
+        // A game session needs neither the accessibility bus nor file portals.
+        "--no-a11y-bus".into(),
+        "--no-documents-portal".into(),
+        format!("--env=HOME={}", home.display()),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    if no_input {
+        args.push("--nodevice=all".into());
+        args.push("--device=dri".into());
+    }
+    args.push("net.pcsx2.PCSX2".into());
+    args.push("-datapath".into());
+    args.push(root.clone().into_os_string());
+    args.push("-batch".into());
+    let mut instructions = Vec::new();
+    match &state {
+        Some(bytes) => {
+            let start = root.join("start.p2s");
+            write(&start, bytes)?;
+            args.push("-statefile".into());
+            args.push(start.into_os_string());
+            instructions.push("You start inside the discovery.".to_string());
+        }
+        None => instructions.push(
+            "The saved starting point is missing or does not match, so the game starts from the \
+             beginning. Follow the steps below."
+                .to_string(),
+        ),
+    }
+    args.push("--".into());
+    args.push(original.into_os_string());
+    instructions.extend(request.launch.steps.iter().cloned());
+    instructions.push(
+        "This session has its own blank memory cards. Your saves cannot be reached, and anything \
+         saved here is deleted when you close it."
+            .into(),
+    );
+    Ok(Prepared {
+        scratch,
+        program: program.clone(),
+        args,
+        env,
+        instructions,
+    })
+}
+
+/// PlayStation 2 BIOS images are 4 MiB.
+const MAX_BIOS_BYTES: u64 = 8 * 1024 * 1024;
+
+/// A new, unused session folder name, `research-<pid>-<time>`.
+fn new_session_folder(parent: &Path) -> PathBuf {
+    parent.join(format!(
+        "research-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ))
+}
+
 fn system_of(launch: &KnownLaunch) -> Result<&'static System, Refusal> {
     SYSTEMS
         .iter()
@@ -375,6 +591,9 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     if want_core.len() != 64 || !want_core.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Refusal::NoCoreHash);
     }
+    if request.launch.core == PCSX2 {
+        return prepare_pcsx2(request);
+    }
     let system = system_of(request.launch)?;
     let n64 = system.core == N64_CORE;
     let cheat_text = request
@@ -442,14 +661,7 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         .filter(|bytes| sha256_hex(bytes) == want_state);
 
     // One new private folder; every write below is inside it.
-    let scratch = request.scratch_parent.join(format!(
-        "research-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let scratch = new_session_folder(request.scratch_parent);
     let make = |path: &Path| {
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -1074,6 +1286,46 @@ mod tests {
         std::fs::write(&file, b"something else").unwrap();
         let fallback = prepare(&wanted).unwrap();
         assert!(!fallback.scratch.join("states/Zone.state.auto").exists());
+        assert!(fallback.instructions[0].contains("Follow the steps"));
+    }
+
+    #[test]
+    fn a_ps2_session_has_its_own_cards_and_only_reads_the_disc() {
+        let w = world_for("pcsx_rearmed_libretro", "Colossus.iso");
+        let mut launch = w.launch.clone();
+        launch.core = "pcsx2".into();
+        launch.core_sha256 = "ab".repeat(32);
+        let bios = std::fs::read(&w.core).unwrap();
+        launch
+            .core_options
+            .insert("bios-sha1".into(), hex(&Sha1::digest(&bios)));
+        let state = w.rom.with_file_name("start.state");
+        std::fs::write(&state, b"state").unwrap();
+        launch.state_sha256 = sha256_hex(b"state");
+        let mut wanted = request(&w, None);
+        wanted.launch = &launch;
+        wanted.state = Some(&state);
+        assert!(matches!(prepare(&wanted), Err(Refusal::Setting(_))));
+        wanted.runner = Runner::Flatpak {
+            program: "/usr/bin/flatpak".into(),
+            user_dir: "/home/x/.local/share/flatpak".into(),
+        };
+        let prepared = prepare(&wanted).unwrap();
+        let text = |a: &OsString| a.to_string_lossy().into_owned();
+        let args: Vec<String> = prepared.args.iter().map(text).collect();
+        let original = std::fs::canonicalize(&w.rom).unwrap();
+        assert!(args.contains(&format!("--filesystem={}:ro", original.display())));
+        assert!(args.contains(&"--nofilesystem=host:reset".to_string()));
+        assert!(args.contains(&"-statefile".to_string()));
+        let ini =
+            std::fs::read_to_string(prepared.scratch.join("pcsx2/PCSX2/inis/PCSX2.ini")).unwrap();
+        assert!(ini.contains(&format!(
+            "MemoryCards = {}/pcsx2/memcards",
+            prepared.scratch.display()
+        )));
+        std::fs::write(&state, b"other").unwrap();
+        let fallback = prepare(&wanted).unwrap();
+        assert!(!fallback.args.contains(&OsString::from("-statefile")));
         assert!(fallback.instructions[0].contains("Follow the steps"));
     }
 
