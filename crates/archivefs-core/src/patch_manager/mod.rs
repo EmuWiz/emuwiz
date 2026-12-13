@@ -41,6 +41,7 @@ mod cheat_consolidation_tests;
 pub(crate) use whdload_trainer_discovery::tests as whdload_trainer_discovery_fixtures;
 #[cfg(unix)]
 pub mod anchored_fs;
+mod cheat_behaviour;
 mod cheat_code_form;
 mod cheat_conversion;
 mod cheat_coverage;
@@ -293,6 +294,10 @@ pub use cheat_applicability::{
     CheatApplicabilityReport, CheatApplicabilityState, CheatApplicabilitySupport,
     CheatGameAssociation, CheatIdentityRequirement, CheatParseEvidence, CheatReleaseEvidence,
     CheatSelectedGame, CheatSupportState, assess_cheat_applicability,
+};
+pub use cheat_behaviour::{
+    CheatBehaviour, CheatQuestion, CheatSupport, CodeFormat, CodeKind, OffBehaviour, OffMethod,
+    ProbeAnswer, REVERSAL_NOTE, cheat_behaviour,
 };
 pub use cheat_cache_maintenance::{
     CHEAT_CACHE_MAINTENANCE_SCHEMA_VERSION, CachePruneDisposition, CachePruneEntryKind,
