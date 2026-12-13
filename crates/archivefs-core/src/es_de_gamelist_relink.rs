@@ -126,7 +126,7 @@ pub(crate) fn decode(text: &str) -> Option<String> {
     Some(out)
 }
 
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -147,6 +147,20 @@ struct EntrySpan {
 /// left out. `None` when the text is not well-formed XML.
 fn entry_spans(xml: &str) -> Option<Vec<EntrySpan>> {
     use quick_xml::events::Event;
+    // The reader skips a byte-order mark without counting it in its position.
+    if let Some(rest) = xml.strip_prefix('\u{feff}') {
+        let by = xml.len() - rest.len();
+        let shift = |(start, end): (usize, usize)| (start + by, end + by);
+        return entry_spans(rest).map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| EntrySpan {
+                    path: shift(entry.path),
+                    element: shift(entry.element),
+                })
+                .collect()
+        });
+    }
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut stack: Vec<Vec<u8>> = Vec::new();
     // Where the open `<path>`'s text starts, and whether it is plain text.
@@ -307,13 +321,13 @@ pub fn relink_text(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Seal {
-    bytes: Vec<u8>,
+pub(crate) struct Seal {
+    pub(crate) bytes: Vec<u8>,
     dev: u64,
     ino: u64,
 }
 
-fn seal(path: &Path) -> Result<Seal, String> {
+pub(crate) fn seal(path: &Path) -> Result<Seal, String> {
     use std::os::unix::fs::MetadataExt;
     let bytes = read_bounded_gamelist(path)?;
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -663,7 +677,12 @@ fn owned_by_me(file: &Path) -> bool {
 /// Replaces `file` (read as `first`) with `text`: only the user's own file,
 /// a backup kept first, and only if it is unchanged since it was read.
 /// Returns the backup.
-fn replace_checked(file: &Path, first: &Seal, text: &str, stamp: u64) -> Result<PathBuf, String> {
+pub(crate) fn replace_checked(
+    file: &Path,
+    first: &Seal,
+    text: &str,
+    stamp: u64,
+) -> Result<PathBuf, String> {
     if !owned_by_me(file) {
         return Err("belongs to another user, so it was not changed".into());
     }

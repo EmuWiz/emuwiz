@@ -2718,7 +2718,7 @@ pub(super) fn playlist_lines_with(
             FollowKind::Follow => "With the change",
             FollowKind::Undo => "With its Undo",
         };
-        if event.target == Target::EsDeMedia {
+        if matches!(event.target, Target::EsDeMedia | Target::RomMedia) {
             artwork_lines(event, with, &when, &mut lines);
             continue;
         }
@@ -2728,6 +2728,7 @@ pub(super) fn playlist_lines_with(
         }
         let (app, list) = match event.target {
             Target::RetroArch => ("RetroArch was open", "playlist"),
+            Target::RomGamelist => ("ES-DE may have been open", "gamelist.xml"),
             _ => ("ES-DE may have been open", "ES-DE gamelist"),
         };
         if event.retroarch_running {
@@ -2759,7 +2760,12 @@ pub(super) fn playlist_lines_with(
     let backups: usize = record
         .events
         .iter()
-        .filter(|e| !matches!(e.target, Target::EsDeMedia | Target::Romm))
+        .filter(|e| {
+            !matches!(
+                e.target,
+                Target::EsDeMedia | Target::RomMedia | Target::Romm
+            )
+        })
         .flat_map(|e| &e.rewritten)
         .filter(|(_, backup)| !backup.as_os_str().is_empty())
         .count();
@@ -2804,9 +2810,14 @@ fn romm_lines(
 /// History lines for one ES-DE artwork event: the renames planned (recorded
 /// before any was made), or made, and the files left with their name.
 fn artwork_lines(event: &PlaylistEvent, with: &str, when: &str, lines: &mut Vec<String>) {
+    let art = if event.target == Target::RomMedia {
+        "artwork or manual"
+    } else {
+        "ES-DE artwork"
+    };
     if event.planned {
         lines.push(format!(
-            "{with} ({when}): {} ES-DE artwork rename{} planned (recorded before any was made).",
+            "{with} ({when}): {} {art} rename{} planned (recorded before any was made).",
             event.rewritten.len(),
             if event.rewritten.len() == 1 { "" } else { "s" },
         ));
@@ -2819,7 +2830,7 @@ fn artwork_lines(event: &PlaylistEvent, with: &str, when: &str, lines: &mut Vec<
         return;
     }
     lines.push(format!(
-        "{with} ({when}): {} ES-DE artwork file{} renamed.",
+        "{with} ({when}): {} {art} file{} renamed.",
         event.items,
         if event.items == 1 { "" } else { "s" },
     ));

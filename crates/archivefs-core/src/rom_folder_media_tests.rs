@@ -1,0 +1,148 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::dat::rom_organisation::playlist_follow::{FollowKind, follow_folder_and_record};
+
+const LIST: &str = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./Old &amp; Bold.gg</path>\n\t\t<name>Old &amp; Bold</name>\n\t\t<image>./covers/Old &amp; Bold.png</image>\n\t\t<manual>./manuals/Old &amp; Bold.pdf</manual>\n\t\t<screenshot>assets/screenshots/Old &amp; Bold.jpg</screenshot>\n\t</game>\n\t<game>\n\t\t<path>./Other.gg</path>\n\t\t<image>./covers/Other.png</image>\n\t</game>\n</gameList>\n";
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+struct Folder {
+    temp: tempfile::TempDir,
+    moves: BTreeMap<PathBuf, PathBuf>,
+}
+
+/// The layout after the game itself has been renamed.
+fn renamed() -> Folder {
+    let temp = tempfile::tempdir().unwrap();
+    let games = temp.path().join("gamegear");
+    for file in [
+        "New.gg",
+        "Other.gg",
+        "covers/Old & Bold.png",
+        "covers/Other.png",
+        "manuals/Old & Bold.pdf",
+        "assets/screenshots/Old & Bold.jpg",
+    ] {
+        write(&games.join(file), file);
+    }
+    write(&games.join("gamelist.xml"), LIST);
+    let moves = BTreeMap::from([(games.join("Old & Bold.gg"), games.join("New.gg"))]);
+    Folder { temp, moves }
+}
+
+fn follow(folder: &Folder, kind: FollowKind, moves: &BTreeMap<PathBuf, PathBuf>) -> String {
+    let journal = folder.temp.path().join("journal");
+    follow_folder_and_record(false, &journal, &["one"], kind, moves).unwrap_or_default()
+}
+
+#[test]
+fn artwork_manuals_and_the_gamelist_follow_a_rename_and_its_undo() {
+    let folder = renamed();
+    let games = folder.temp.path().join("gamegear");
+    let line = follow(&folder, FollowKind::Follow, &folder.moves);
+    assert!(line.contains("3 artwork or manual files"), "{line}");
+    for file in [
+        "covers/New.png",
+        "manuals/New.pdf",
+        "assets/screenshots/New.jpg",
+    ] {
+        assert!(games.join(file).is_file(), "{file}");
+    }
+    assert!(games.join("covers/Other.png").is_file());
+    let list = std::fs::read_to_string(games.join("gamelist.xml")).unwrap();
+    assert_eq!(
+        list,
+        LIST.replace("<path>./Old &amp; Bold.gg", "<path>./New.gg")
+            .replace("covers/Old &amp; Bold.png", "covers/New.png")
+            .replace("manuals/Old &amp; Bold.pdf", "manuals/New.pdf")
+            .replace("screenshots/Old &amp; Bold.jpg", "screenshots/New.jpg")
+    );
+    let back = folder
+        .moves
+        .iter()
+        .map(|(old, new)| (new.clone(), old.clone()))
+        .collect();
+    follow(&folder, FollowKind::Undo, &back);
+    assert!(games.join("covers/Old & Bold.png").is_file());
+    assert!(games.join("manuals/Old & Bold.pdf").is_file());
+    assert!(!games.join("covers/New.png").exists());
+    assert_eq!(
+        std::fs::read_to_string(games.join("gamelist.xml")).unwrap(),
+        LIST
+    );
+}
+
+#[test]
+fn media_that_could_belong_to_another_file_or_would_replace_one_is_left() {
+    let folder = renamed();
+    let games = folder.temp.path().join("gamegear");
+    write(&games.join("Old & Bold.txt"), "another file of this name");
+    let line = follow(&folder, FollowKind::Follow, &folder.moves);
+    assert!(line.contains("shares the name"), "{line}");
+    assert!(games.join("covers/Old & Bold.png").is_file());
+
+    let folder = renamed();
+    let games = folder.temp.path().join("gamegear");
+    write(&games.join("covers/New.png"), "someone else's");
+    follow(&folder, FollowKind::Follow, &folder.moves);
+    assert!(games.join("covers/Old & Bold.png").is_file());
+    assert!(games.join("manuals/New.pdf").is_file());
+    assert_eq!(
+        std::fs::read_to_string(games.join("covers/New.png")).unwrap(),
+        "someone else's"
+    );
+    let list = std::fs::read_to_string(games.join("gamelist.xml")).unwrap();
+    assert!(list.contains("covers/Old &amp; Bold.png"), "{list}");
+}
+
+/// A byte-order mark shifts nothing, and is kept.
+#[test]
+fn a_gamelist_with_a_byte_order_mark_is_followed() {
+    let folder = Path::new("/games");
+    let list = "\u{feff}<gameList><game><name>\u{30bc}\u{30eb}\u{30c0}</name><path>./a.gg</path></game></gameList>";
+    let renames = BTreeMap::from([(folder.join("a.gg"), folder.join("b.gg"))]);
+    let (text, count) = super::gamelist_text(list, folder, &renames)
+        .unwrap()
+        .unwrap();
+    assert_eq!((text, count), (list.replace("./a.gg", "./b.gg"), 1));
+    let es_de = crate::es_de_gamelist_relink::relink_text(
+        list,
+        "gamegear",
+        &[PathBuf::from("/roms")],
+        &BTreeMap::from([(
+            PathBuf::from("/roms/gamegear/a.gg"),
+            PathBuf::from("/roms/gamegear/b.gg"),
+        )]),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(es_de.0, list.replace("./a.gg", "./b.gg"));
+}
+
+/// Only the games an Undo put back get their artwork back.
+#[test]
+fn a_partial_undo_leaves_the_artwork_of_games_still_renamed() {
+    let temp = tempfile::tempdir().unwrap();
+    let games = temp.path().join("gamegear");
+    for file in ["A.gg", "B.gg", "covers/a.png", "covers/b.png"] {
+        write(&games.join(file), file);
+    }
+    let folder = Folder {
+        temp,
+        moves: BTreeMap::from([
+            (games.join("a.gg"), games.join("A.gg")),
+            (games.join("b.gg"), games.join("B.gg")),
+        ]),
+    };
+    follow(&folder, FollowKind::Follow, &folder.moves);
+    // Only "a" came back.
+    let back = BTreeMap::from([(games.join("A.gg"), games.join("a.gg"))]);
+    follow(&folder, FollowKind::Undo, &back);
+    assert!(games.join("covers/a.png").is_file());
+    assert!(games.join("covers/B.png").is_file());
+    assert!(!games.join("covers/b.png").exists());
+}

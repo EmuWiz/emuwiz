@@ -112,6 +112,11 @@ pub enum Target {
     /// with each moved game's entry, for History to confirm after the next
     /// import of RomM's records.
     Romm,
+    /// Artwork and manuals kept beside the games: `rewritten` holds each file
+    /// renamed (from, to).
+    RomMedia,
+    /// A `gamelist.xml` beside the games: `rewritten` holds (file, backup).
+    RomGamelist,
 }
 
 /// Which way a playlist change went.
@@ -278,6 +283,8 @@ pub fn record_event_for(
                 Target::EsDe => "ES-DE gamelist",
                 Target::EsDeMedia => "ES-DE artwork",
                 Target::Romm => "RomM prediction",
+                Target::RomMedia => "artwork",
+                Target::RomGamelist => "gamelist.xml",
             },
             failed.join("; ")
         )
@@ -363,6 +370,7 @@ pub fn romm_cache() -> Option<crate::identity_source::cache::IdentityCache> {
 /// before any is made. `None` when recorded; otherwise why not (then nothing
 /// is renamed).
 pub fn record_planned(
+    target: Target,
     journal_dir: &Path,
     history_ids: &[&str],
     kind: FollowKind,
@@ -371,7 +379,7 @@ pub fn record_planned(
     identities: &[(u64, u64, u64)],
 ) -> Option<String> {
     let event = PlaylistEvent {
-        target: Target::EsDeMedia,
+        target,
         kind,
         at_unix: crate::dat::sources::now_unix(),
         moves: moves
@@ -481,7 +489,10 @@ pub fn follow_media_and_record(
     // from names.
     let plan = match kind {
         FollowKind::Follow => media::plan(media_root, gamelists, rom_roots, moves),
-        FollowKind::Undo => media::undo_plan(&recorded_artwork(journal_dir, history_ids)),
+        FollowKind::Undo => media::undo_plan(&of_games(
+            recorded_artwork(Target::EsDeMedia, journal_dir, history_ids),
+            moves,
+        )),
     };
     if plan.renames.is_empty() && plan.refused.is_empty() {
         return None;
@@ -494,6 +505,7 @@ pub fn follow_media_and_record(
     } else if plan.renames.is_empty() {
         media::apply(&plan)
     } else if let Some(why) = record_planned(
+        Target::EsDeMedia,
         journal_dir,
         history_ids,
         kind,
@@ -524,6 +536,7 @@ pub fn follow_media_and_record(
 /// Every artwork rename recorded for `history_ids` (planned or made, with
 /// the file's identity), newest first, once each.
 fn recorded_artwork(
+    target: Target,
     journal_dir: &Path,
     history_ids: &[&str],
 ) -> Vec<(PathBuf, PathBuf, (u64, u64, u64))> {
@@ -535,7 +548,7 @@ fn recorded_artwork(
             continue;
         };
         for event in record.events.iter().rev() {
-            if event.target != Target::EsDeMedia || event.kind != FollowKind::Follow {
+            if event.target != target || event.kind != FollowKind::Follow {
                 continue;
             }
             for (at, (from, to)) in event.rewritten.iter().enumerate() {
@@ -549,6 +562,231 @@ fn recorded_artwork(
         }
     }
     out
+}
+
+/// Renames the artwork and manuals kept beside the games, then re-points the
+/// `gamelist.xml` there, recording both under each History id (the planned
+/// renames before any is made). Nothing is changed while ES-DE may be open.
+/// Returns the line for the outcome message.
+pub fn follow_folder_and_record(
+    es_de_running: bool,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    use crate::es_de_media_follow as media;
+    let plan = match kind {
+        FollowKind::Follow => crate::rom_folder_media::plan(moves),
+        // Beside the games, the file must also be in that game's folder.
+        FollowKind::Undo => media::undo_plan(
+            &of_games(
+                recorded_artwork(Target::RomMedia, journal_dir, history_ids),
+                moves,
+            )
+            .into_iter()
+            .filter(|(_, to, _)| {
+                moves
+                    .keys()
+                    .filter_map(|new| new.parent())
+                    .any(|folder| to.starts_with(folder))
+            })
+            .collect::<Vec<_>>(),
+        ),
+    };
+    let folders: std::collections::BTreeSet<&Path> =
+        moves.keys().filter_map(|old| old.parent()).collect();
+    let lists: Vec<PathBuf> = folders
+        .iter()
+        .map(|folder| folder.join("gamelist.xml"))
+        .filter(|list| std::fs::symlink_metadata(list).is_ok())
+        .collect();
+    let has_media = !plan.renames.is_empty() || !plan.refused.is_empty();
+    if !has_media && lists.is_empty() {
+        return None;
+    }
+    if es_de_running {
+        let report = RelinkReport {
+            retroarch_running: true,
+            ..RelinkReport::default()
+        };
+        record_event_for(
+            Target::RomMedia,
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+            &report,
+        );
+        return Some(
+            "ES-DE may be open, so the artwork, manuals and gamelist beside the games were not changed."
+                .into(),
+        );
+    }
+    let mut lines = Vec::new();
+    let mut pointed = moves.clone();
+    if has_media {
+        if !plan.renames.is_empty()
+            && let Some(why) = record_planned(
+                Target::RomMedia,
+                journal_dir,
+                history_ids,
+                kind,
+                moves,
+                &plan.renames,
+                &plan.identities,
+            )
+        {
+            return Some(format!(
+                "The artwork and manuals beside the games were not renamed, because the change could not be recorded in History first ({why})."
+            ));
+        }
+        let report = media::apply(&plan);
+        pointed.extend(report.rewritten.iter().cloned());
+        if report.items > 0 {
+            lines.push(format!(
+                "{} artwork or manual file{} beside the games renamed.",
+                report.items,
+                if report.items == 1 { "" } else { "s" }
+            ));
+        }
+        if !report.skipped.is_empty() {
+            lines.push(format!(
+                "{} left with the previous name: {}.",
+                report.skipped.len(),
+                report
+                    .skipped
+                    .iter()
+                    .map(|(file, why)| format!("{} ({why})", file.display()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        lines.extend(record_event_for(
+            Target::RomMedia,
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+            &report,
+        ));
+    }
+    let report = relink_folder_gamelists(&lists, &pointed);
+    if report.items > 0 {
+        lines.push(format!(
+            "{} gamelist.xml entr{} beside the games re-pointed.",
+            report.items,
+            if report.items == 1 { "y" } else { "ies" }
+        ));
+    }
+    for (file, why) in &report.skipped {
+        lines.push(format!("Not changed {}: {why}.", file.display()));
+    }
+    if !report.rewritten.is_empty() || !report.skipped.is_empty() {
+        lines.extend(record_event_for(
+            Target::RomGamelist,
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+            &report,
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+fn relink_folder_gamelists(
+    lists: &[PathBuf],
+    renames: &BTreeMap<PathBuf, PathBuf>,
+) -> RelinkReport {
+    use crate::es_de_gamelist_relink as es_de;
+    let mut report = RelinkReport::default();
+    let stamp = crate::dat::sources::now_unix();
+    for file in lists {
+        let outcome = es_de::seal(file).and_then(|first| {
+            let text = std::str::from_utf8(&first.bytes).map_err(|_| "not UTF-8 text")?;
+            let folder = file.parent().unwrap_or(Path::new(""));
+            match crate::rom_folder_media::gamelist_text(text, folder, renames)? {
+                Some((new_text, count)) => es_de::replace_checked(file, &first, &new_text, stamp)
+                    .map(|backup| Some((backup, count))),
+                None => Ok(None),
+            }
+        });
+        match outcome {
+            Ok(Some((backup, count))) => {
+                report.items += count;
+                report.rewritten.push((file.clone(), backup));
+            }
+            Ok(None) => {}
+            Err(why) => report.skipped.push((file.clone(), why)),
+        }
+    }
+    report
+}
+
+/// Only the recorded renames belonging to a game in `moves` (new -> old, the
+/// games an Undo actually put back), so a partly failed Undo leaves the files
+/// of the games still renamed, and their record for a retry.
+fn of_games(
+    recorded: Vec<(PathBuf, PathBuf, (u64, u64, u64))>,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Vec<(PathBuf, PathBuf, (u64, u64, u64))> {
+    recorded
+        .into_iter()
+        .filter(|(from, to, _)| {
+            moves.iter().any(|(new, old)| {
+                new.file_stem() == to.file_stem() && old.file_stem() == from.file_stem()
+            })
+        })
+        .collect()
+}
+
+/// The journalled transactions of `ids`, plus every other step of the same
+/// bulk rename, which one group Undo also puts back.
+pub fn bulk_transactions(journal_dir: &Path, ids: &[String]) -> Vec<RenameTransaction> {
+    use super::game_rename::rename_group_of;
+    let (all, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let groups: std::collections::BTreeSet<String> = all
+        .iter()
+        .filter(|transaction| ids.contains(&transaction.transaction_id))
+        .filter_map(|transaction| rename_group_of(transaction).map(|group| group.id))
+        .collect();
+    all.into_iter()
+        .filter(|transaction| {
+            ids.contains(&transaction.transaction_id)
+                || rename_group_of(transaction).is_some_and(|group| groups.contains(&group.id))
+        })
+        .collect()
+}
+
+/// [`follow_in_home`] for the games an Undo put back, given the transactions
+/// as they were before it. Only renames count: removing a link or a copy the
+/// transaction made moved no game.
+pub fn follow_undone_in_home(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    before: &[RenameTransaction],
+) -> Option<String> {
+    let ids: Vec<String> = before.iter().map(|t| t.transaction_id.clone()).collect();
+    let after = bulk_transactions(journal_dir, &ids);
+    let mut back = BTreeMap::new();
+    for transaction in before {
+        let renames_only = transaction.entries.iter().all(|entry| {
+            matches!(
+                entry.operation,
+                crate::dat::rename_apply::model::TransactionOperation::RenameMove
+            )
+        });
+        if let Some(now) = after
+            .iter()
+            .find(|now| now.transaction_id == transaction.transaction_id)
+            && renames_only
+        {
+            back.extend(undone_moves(transaction, now));
+        }
+    }
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    follow_in_home(home, journal_dir, &ids, FollowKind::Undo, &back)
 }
 
 /// Every gamelist entry recorded as moved to another system for
@@ -573,8 +811,9 @@ fn recorded_entries(journal_dir: &Path, history_ids: &[&str]) -> BTreeMap<PathBu
 
 /// [`follow_and_record`] and [`follow_gamelists_and_record`] for the
 /// person's own RetroArch (native and Flatpak playlists under `home`) and
-/// ES-DE (`~/ES-DE`). `home` is `None` in tests, which never reach the
-/// person's own playlists or gamelists.
+/// ES-DE (`~/ES-DE`), and the artwork and gamelist kept beside the games.
+/// `home` is `None` when unknown, and in tests, which never reach the
+/// person's own playlists or gamelists; the games' own folders still follow.
 pub fn follow_in_home(
     home: Option<&Path>,
     journal_dir: &Path,
@@ -582,53 +821,75 @@ pub fn follow_in_home(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
-    use crate::es_de_gamelist_relink as es_de;
-    let home = home?;
     if moves.is_empty() {
         return None;
     }
-    let es_de_root = es_de::es_de_root(home);
-    let lines: Vec<String> =
-        follow_and_record(
-            &playlist_dirs(home),
-            retroarch_is_running(),
-            journal_dir,
-            history_ids,
-            kind,
-            moves,
-        )
+    let lines: Vec<String> = home
+        .and_then(|home| follow_home_lists(home, journal_dir, history_ids, kind, moves))
         .into_iter()
-        .chain(
-            es_de_root
-                .join("gamelists")
-                .is_dir()
-                .then(|| {
-                    follow_gamelists_and_record(
-                        &es_de_root,
-                        &es_de::rom_roots(home),
-                        es_de::es_de_may_be_running(),
-                        journal_dir,
-                        history_ids,
-                        kind,
-                        moves,
-                    )
-                })
-                .flatten(),
-        )
-        .chain(follow_media_and_record(
-            &crate::es_de_media_follow::media_root(home),
-            &es_de_root.join("gamelists"),
-            &es_de::rom_roots(home),
-            es_de::es_de_may_be_running(),
+        .chain(follow_folder_and_record(
+            crate::es_de_gamelist_relink::es_de_may_be_running(),
             journal_dir,
             history_ids,
             kind,
             moves,
         ))
-        .chain(romm_cache().and_then(|cache| {
-            record_romm_predictions(&cache, journal_dir, history_ids, kind, moves)
+        .chain(home.and_then(|_| {
+            romm_cache().and_then(|cache| {
+                record_romm_predictions(&cache, journal_dir, history_ids, kind, moves)
+            })
         }))
         .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// The person's own RetroArch playlists and ES-DE gamelists and artwork.
+fn follow_home_lists(
+    home: &Path,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    use crate::es_de_gamelist_relink as es_de;
+    let es_de_root = es_de::es_de_root(home);
+    let lines: Vec<String> = follow_and_record(
+        &playlist_dirs(home),
+        retroarch_is_running(),
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+    )
+    .into_iter()
+    .chain(
+        es_de_root
+            .join("gamelists")
+            .is_dir()
+            .then(|| {
+                follow_gamelists_and_record(
+                    &es_de_root,
+                    &es_de::rom_roots(home),
+                    es_de::es_de_may_be_running(),
+                    journal_dir,
+                    history_ids,
+                    kind,
+                    moves,
+                )
+            })
+            .flatten(),
+    )
+    .chain(follow_media_and_record(
+        &crate::es_de_media_follow::media_root(home),
+        &es_de_root.join("gamelists"),
+        &es_de::rom_roots(home),
+        es_de::es_de_may_be_running(),
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+    ))
+    .collect();
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 

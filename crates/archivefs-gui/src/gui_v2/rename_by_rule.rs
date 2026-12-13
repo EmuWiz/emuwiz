@@ -25,6 +25,35 @@ pub const APPLY_CHUNK: usize = 250;
 /// The result of a game whose batch the person stopped before it began.
 const NOT_STARTED: &str = "Stopped before this batch; left as it was.";
 
+/// The journalled transactions of `ids`, as they are now.
+fn journals_of(
+    journal_dir: &std::path::Path,
+    ids: &[String],
+) -> Vec<archivefs_core::dat::rename_apply::RenameTransaction> {
+    let (all, _) = archivefs_core::dat::rename_apply::journal::list_journals(journal_dir);
+    all.into_iter()
+        .filter(|transaction| ids.contains(&transaction.transaction_id))
+        .collect()
+}
+
+/// RetroArch playlists, gamelists, artwork and manuals follow the games that
+/// were renamed. Never part of the rename: a failure is only reported.
+fn follow_renamed(journal_dir: &std::path::Path, id: &str) -> Option<String> {
+    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+    let moves = journals_of(journal_dir, &[id.to_string()])
+        .iter()
+        .flat_map(follow::applied_moves)
+        .collect();
+    let home = (!cfg!(test)).then(follow::home_folder).flatten();
+    follow::follow_in_home(
+        home.as_deref(),
+        journal_dir,
+        &[id],
+        follow::FollowKind::Follow,
+        &moves,
+    )
+}
+
 /// What the person is told when an Apply ends: files, games, saves and sheet
 /// texts counted truthfully; a deliberate stop reads as a stop (never as a
 /// failure); real failures are summarised, not listed in full.
@@ -219,6 +248,9 @@ pub(super) struct RuleState {
     /// Games per Apply batch; 0 means [`APPLY_CHUNK`] (a test sets it small).
     pub apply_chunk: usize,
     apply_total: usize,
+    /// What followed the renamed games (playlists, gamelists, artwork),
+    /// set by the Apply worker before it reports.
+    apply_follow: std::sync::Arc<std::sync::OnceLock<String>>,
     /// The Activity job of the running Apply.
     activity: Option<u64>,
     /// How the last Apply ended, for Activity: (something failed, stopped).
@@ -417,6 +449,8 @@ impl RuleState {
             })
             .collect();
         let (sender, receiver) = std::sync::mpsc::channel();
+        self.apply_follow = Default::default();
+        let followed = self.apply_follow.clone();
         std::thread::spawn(move || {
             use archivefs_core::dat::rom_organisation::game_rename::{
                 ApprovalSurface, approve_preview,
@@ -428,6 +462,7 @@ impl RuleState {
                     let previews = rule_previews(&rows, keep_title);
                     let mut done = Vec::with_capacity(previews.len());
                     let mut applied = 0;
+                    let mut lines = Vec::new();
                     let steps = previews.len().div_ceil(chunk);
                     let group_id = format!(
                         "bulk-{}",
@@ -475,6 +510,25 @@ impl RuleState {
                             .store(applied, std::sync::atomic::Ordering::Relaxed);
                         for preview in batch {
                             done.push((preview.source.clone(), result.clone()));
+                        }
+                        // Followed batch by batch, so closing the app part way
+                        // leaves no finished batch without its artwork.
+                        if let Ok(id) = &result
+                            && let Some(line) = follow_renamed(&journal, id)
+                        {
+                            lines.push(line);
+                        }
+                    }
+                    match lines.as_slice() {
+                        [] => {}
+                        [line] => {
+                            let _ = followed.set(line.clone());
+                        }
+                        _ => {
+                            let _ = followed.set(
+                                "Playlists, gamelists and artwork were updated batch by batch; History shows anything left under its old name."
+                                    .to_string(),
+                            );
                         }
                     }
                     done
@@ -615,12 +669,12 @@ impl RuleState {
             }
         }
         self.apply_ended = (!failed.is_empty() || done.is_empty(), not_started_games > 0);
-        self.message = Some(apply_message(
-            &done_counts,
-            not_started_games,
-            not_started_files,
-            &failed,
-        ));
+        let mut message =
+            apply_message(&done_counts, not_started_games, not_started_files, &failed);
+        if let Some(line) = self.apply_follow.get() {
+            message = format!("{message} {line}");
+        }
+        self.message = Some(message);
         Some(renamed)
     }
 
@@ -694,6 +748,9 @@ impl RuleState {
         if self.last_transaction.is_empty() {
             return;
         }
+        let Some(id) = self.last_transaction.last().cloned() else {
+            return;
+        };
         let ids = self.last_transaction.clone();
         let journal = match self.locations() {
             Ok((_, journal, _)) => journal,
@@ -704,19 +761,26 @@ impl RuleState {
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            // Last batch first: one Undo puts every batch back.
-            let mut last = Ok(String::new());
-            for id in ids.iter().rev() {
-                last = archivefs_core::dat::rom_organisation::game_rename::undo_rename_by_id(
-                    &journal,
-                    id,
-                    &std::sync::atomic::AtomicBool::new(false),
-                );
-                if last.is_err() {
-                    break;
-                }
-            }
-            let _ = sender.send(last);
+            // The same Undo History uses: every batch, carrying on past one
+            // that fails.
+            let before = archivefs_core::dat::rom_organisation::playlist_follow::bulk_transactions(
+                &journal, &ids,
+            );
+            let result = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+                &journal,
+                &id,
+                &std::sync::atomic::AtomicBool::new(false),
+            );
+            let line = {
+                use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+                let home = (!cfg!(test)).then(follow::home_folder).flatten();
+                follow::follow_undone_in_home(home.as_deref(), &journal, &before)
+            };
+            let with_line = |message: String| match &line {
+                Some(line) => format!("{message} {line}"),
+                None => message,
+            };
+            let _ = sender.send(result.map(with_line).map_err(with_line));
         });
         self.undoing = Some(receiver);
     }
@@ -1460,6 +1524,65 @@ mod tests {
         wait(&mut state);
         assert!(games[0].path.exists() && games[1].path.exists());
         assert!(!f.root.join("nes").join("beta.nes").exists());
+    }
+
+    /// Covers, manuals and the folder's gamelist follow a bulk rename from
+    /// this page, and its Undo.
+    #[test]
+    fn artwork_beside_the_games_follows_the_bulk_rename_and_its_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("games");
+        let nes = root.join("nes");
+        std::fs::create_dir_all(nes.join("covers")).unwrap();
+        std::fs::create_dir_all(nes.join("manuals")).unwrap();
+        let game = nes.join("zelda_old.nes");
+        std::fs::write(&game, b"NES\x1a synthetic").unwrap();
+        std::fs::write(nes.join("covers/zelda_old.png"), b"cover").unwrap();
+        std::fs::write(nes.join("manuals/zelda_old.pdf"), b"manual").unwrap();
+        let list = "<gameList><game><path>./zelda_old.nes</path>\
+                    <image>./covers/zelda_old.png</image></game></gameList>";
+        std::fs::write(nes.join("gamelist.xml"), list).unwrap();
+        let database = temp.path().join("library.sqlite3");
+        let mut db = archivefs_core::Database::open_or_create(&database).unwrap();
+        db.register_source_folders(std::slice::from_ref(&root))
+            .unwrap();
+        let folder = db.list_source_folders().unwrap()[0].id;
+        let archive = archivefs_core::Archive::from_path_in_root(&game, &root).unwrap();
+        let id = db
+            .upsert_archive(folder, &root, &archive)
+            .unwrap()
+            .archive_id;
+        db.set_manual_platform(id, "nes").unwrap();
+        drop(db);
+        let mut state = RuleState {
+            kind: RuleKind::FindReplace,
+            find: "_old".into(),
+            replace: "".into(),
+            paths: Some((database, temp.path().join("journal"), Default::default())),
+            ..Default::default()
+        };
+        state.start_preview(vec![RuleGame {
+            path: game.clone(),
+            title: "zelda_old".into(),
+            platform: "NES".into(),
+        }]);
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        let message = state.message.clone().unwrap();
+        assert!(nes.join("covers/zelda.png").is_file(), "{message}");
+        assert!(nes.join("manuals/zelda.pdf").is_file(), "{message}");
+        let written = std::fs::read_to_string(nes.join("gamelist.xml")).unwrap();
+        assert!(written.contains("./zelda.nes") && written.contains("covers/zelda.png"));
+        state.start_undo();
+        wait(&mut state);
+        assert!(game.is_file());
+        assert!(nes.join("covers/zelda_old.png").is_file());
+        assert!(nes.join("manuals/zelda_old.pdf").is_file());
+        assert_eq!(
+            std::fs::read_to_string(nes.join("gamelist.xml")).unwrap(),
+            list
+        );
     }
 
     /// A multi-disc set is one row that says what else it renames and

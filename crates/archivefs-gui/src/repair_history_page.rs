@@ -411,6 +411,15 @@ impl RepairHistoryPageState {
         let cancel = AtomicBool::new(false);
 
         std::thread::spawn(move || {
+            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+            // As they were, so playlists, artwork and gamelists can follow
+            // what this Undo puts back (History records what they did).
+            let before =
+                follow::bulk_transactions(&journal_dir, std::slice::from_ref(&transaction_id));
+            let follow_back = || {
+                let home = (!cfg!(test)).then(follow::home_folder).flatten();
+                follow::follow_undone_in_home(home.as_deref(), &journal_dir, &before);
+            };
             let mut transaction = match read_journal(&path) {
                 Ok(transaction) => transaction,
                 Err(error) => {
@@ -437,6 +446,7 @@ impl RepairHistoryPageState {
                     },
                     Err(why) => UndoMessage::Failed(why),
                 };
+                follow_back();
                 let _ = sender.send(message);
                 return;
             }
@@ -449,6 +459,7 @@ impl RepairHistoryPageState {
                 Ok(outcome) => UndoMessage::Done(Box::new(outcome)),
                 Err(error) => UndoMessage::Failed(error),
             };
+            follow_back();
             let _ = sender.send(message);
         });
 
