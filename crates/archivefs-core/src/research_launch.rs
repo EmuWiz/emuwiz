@@ -313,7 +313,7 @@ fn prepare_pcsx2(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
 const MAX_BIOS_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A new, unused session folder name, `research-<pid>-<time>`.
-fn new_session_folder(parent: &Path) -> PathBuf {
+pub(crate) fn new_session_folder(parent: &Path) -> PathBuf {
     parent.join(format!(
         "research-{}-{}",
         std::process::id(),
@@ -1029,6 +1029,8 @@ mod tests {
             verified_with: "RetroArch 1.22.2".into(),
             steps: vec!["Hold L+R".into()],
             needs: vec![],
+            machine: String::new(),
+            methods: vec![],
         };
         World {
             _dir: dir,

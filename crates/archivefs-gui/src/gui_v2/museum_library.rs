@@ -52,10 +52,23 @@ pub(super) fn known_game(game: &Game) -> KnownGame {
         &[],
     )
     .verified_values(RELEASE_SERIAL_KINDS);
+    let mut catalogue_names = content.map(|c| c.names.clone()).unwrap_or_default();
+    // An arcade exhibit is named by its MAME set, which is the copy's own
+    // folder or archive name whatever title the library shows.
+    let arcade = archivefs_core::canonical_platform_for_alias("Arcade");
+    if archivefs_core::canonical_platform_for_alias(&game.platform) == arcade
+        && let Some(set) = game
+            .archive
+            .absolute_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+    {
+        catalogue_names.push(set.to_string());
+    }
     KnownGame {
         platform: game.platform.clone(),
         file_name: game.title.clone(),
-        catalogue_names: content.map(|c| c.names.clone()).unwrap_or_default(),
+        catalogue_names,
         content_hashed: verified.is_some() || (file.is_some() && !contained),
         sha1s: verified.into_iter().chain(file).collect(),
         serials: serials.iter().filter_map(|s| discovery_serial(s)).collect(),

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownGame, KnownGap,
-    KnownLoading, KnownRefreshReport, KnownTier, MuseumKind, PREVIOUS_LIST_NAME,
+    EXPLORE_MAME, KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownGame,
+    KnownGap, KnownLoading, KnownRefreshReport, KnownTier, MuseumKind, PREVIOUS_LIST_NAME,
     load_known_discoveries, refresh_known_discoveries, undo_refresh,
 };
 use eframe::egui;
@@ -509,8 +509,9 @@ impl KnownView {
                 ui.label(
                     egui::RichText::new(
                         "Verified for your version means the game's complete checksum is the one \
-                         the entry was made for. A possible match shares the title or serial only, \
-                         and EmuWiz never starts it or turns it on for you.",
+                         the entry was made for. A possible match shares the title or serial only. \
+                         Nothing is changed in your games or saves: an exhibit with an Explore \
+                         button opens in a disposable session after checking your copy.",
                     )
                     .size(kit::SMALL)
                     .color(blue::SECONDARY_TEXT),
@@ -772,6 +773,13 @@ fn explore_section(
     env: &mut RowEnv<'_>,
 ) {
     if !explorable(entry) {
+        if entry.tier() == Some(KnownTier::Verified) {
+            ui.label(
+                egui::RichText::new(entry.access().label())
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
         return;
     }
     let quiet = |ui: &mut egui::Ui, text: String| {
@@ -819,7 +827,9 @@ fn explore_section(
             .color(blue::SECONDARY_TEXT),
         );
     }
-    if entry.exploration_level() != KnownExploration::Verified {
+    if entry.exploration_level() != KnownExploration::Verified
+        && entry.verification != "emulator_verified"
+    {
         ui.label(
             egui::RichText::new("Only part of this has been explored, or none of it yet.")
                 .size(kit::SMALL)
@@ -875,7 +885,8 @@ fn explore_section(
             Explore::Preparing { .. } => {
                 ui.label(
                     egui::RichText::new(
-                        "Checking your game, then starting it… A disc can take a minute or two.",
+                        "Checking your game and emulator, then starting it… A disc can take a \
+                         minute or two.",
                     )
                     .size(kit::BODY),
                 );
@@ -999,7 +1010,10 @@ fn row(
         if entry.has_kind(MuseumKind::Playable) {
             // A complete recipe is not proof that activation worked in EmuWiz.
             ui.label(
-                egui::RichText::new(if entry.recipe_verified_in_retroarch() {
+                egui::RichText::new(if entry.launch.as_ref().is_some_and(|l| l.core == EXPLORE_MAME) {
+                    "Checked with the emulator version named below. Your copy is checked when \
+                     you press Explore."
+                } else if entry.recipe_verified_in_retroarch() {
                     "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
                 } else if entry.launch.as_ref().is_some_and(|l| l.core == "scummvm") {
                     "Recipe checked in ScummVM itself."
@@ -1066,10 +1080,14 @@ fn row(
         }
         if let Some(launch) = entry.launch.as_ref().filter(|l| !l.steps.is_empty()) {
             ui.label(
-                egui::RichText::new("Do it yourself, step by step")
-                    .size(kit::SMALL)
-                    .strong()
-                    .color(blue::SECONDARY_TEXT),
+                egui::RichText::new(if launch.activation().is_some() {
+                    "Once Explore has opened it"
+                } else {
+                    "Do it yourself, step by step"
+                })
+                .size(kit::SMALL)
+                .strong()
+                .color(blue::SECONDARY_TEXT),
             );
             for step in &launch.steps {
                 ui.label(egui::RichText::new(format!("• {step}")).size(kit::BODY));

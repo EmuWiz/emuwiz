@@ -7,13 +7,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use archivefs_core::patch_manager::{KnownDiscovery, KnownFit, KnownGap, KnownTier};
+use archivefs_core::patch_manager::{
+    EXPLORE_MAME, KnownAccess, KnownDiscovery, KnownFit, KnownGap, KnownTier,
+};
 
 use super::library::Game;
 
 /// Programs whose games are discs or folders. The library rarely has their
 /// checksum, so Explore works it out first and refuses any other version.
-const CHECKED_FIRST: [&str; 3] = ["pcsx_rearmed_libretro", "pcsx2", "scummvm"];
+const CHECKED_FIRST: [&str; 4] = ["pcsx_rearmed_libretro", "pcsx2", "scummvm", EXPLORE_MAME];
 
 /// How far one copy gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,10 +40,15 @@ pub(super) fn reach(entry: &KnownDiscovery, fit: KnownFit) -> Reach {
 
 /// Only a verified discovery with a recipe is offered; notes and leads that
 /// merely carry launch data stay cards to read.
+/// A recipe with its own steps, and every arcade one, is offered only when this
+/// build can carry all of them out.
 pub(super) fn explorable(entry: &KnownDiscovery) -> bool {
-    entry.launch.is_some()
+    entry.tier() == Some(KnownTier::Verified)
         && entry.compat_limit().is_none()
-        && entry.tier() == Some(KnownTier::Verified)
+        && entry.launch.as_ref().is_some_and(|launch| {
+            (launch.methods.is_empty() && launch.core != EXPLORE_MAME)
+                || entry.access() == KnownAccess::OpensByItself
+        })
 }
 
 /// The same for an exhibit, which is labelled before a copy is known: one
@@ -65,7 +72,8 @@ pub(super) enum Way {
 impl Way {
     pub(super) fn of(entry: &KnownDiscovery) -> Self {
         let starts_there = |launch: &archivefs_core::patch_manager::KnownLaunch| {
-            !launch.state_sha256.trim().is_empty()
+            launch.activation().is_some()
+                || !launch.state_sha256.trim().is_empty()
                 || launch.core_options.contains_key("start-number")
         };
         if entry.category == "restoration" {
