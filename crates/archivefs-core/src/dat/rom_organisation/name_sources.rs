@@ -1261,6 +1261,9 @@ mod tests {
         let why = rows.iter().find_map(|row| row.preview.as_ref().err());
         assert_eq!(previews.len(), files, "{why:?}");
         eprintln!("BENCH preview {:.1}s", t.elapsed().as_secs_f64());
+        if std::env::var("EMUWIZ_BENCH_PREVIEW_ONLY").is_ok() {
+            return;
+        }
 
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let steps = files.div_ceil(250);
