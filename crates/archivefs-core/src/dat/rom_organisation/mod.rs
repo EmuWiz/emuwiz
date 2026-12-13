@@ -74,5 +74,6 @@ pub use transaction::{
     build_organisation_transaction_cancellable, disc_sets_not_ready_to_undo,
     is_organisation_transaction, open_history_transaction_for_undo, prepare_organisation_catalogue,
     prepare_organisation_catalogue_with_platforms, revalidate_organisation_plan,
-    rollback_organisation_transaction, undo_blocker,
+    rollback_organisation_transaction, undo_blocker, undo_can_wait_in_history,
+    undo_overlap_refusal,
 };

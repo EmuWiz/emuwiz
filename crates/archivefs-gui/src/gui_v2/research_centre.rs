@@ -1,4 +1,4 @@
-//! ROSETTA Research Centre: pick games from the Wizzy library, choose how to investigate them,
+//! ROSETTA Research Centre: pick games from the library, choose how to investigate them,
 //! then Start, Pause, Resume or Stop. The research runs in a separate worker process, so it
 //! cannot freeze this window; the page only shows what the worker reports. Nothing starts until
 //! Start is pressed, and only Mega Drive has the disassembler and emulator tools so far: other
