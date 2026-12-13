@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{Receiver, channel};
 
-use archivefs_core::arcade_mame_routing::ArcadeReadiness;
+use archivefs_core::arcade_mame_routing::{ArcadeReadiness, probe_arcade_set};
 use archivefs_core::patch_manager::{
     EXPLORE_MAME, KnownDiscovery, KnownLaunch, session_state_name,
 };
@@ -447,21 +447,35 @@ fn prepare_mame(launch: &KnownLaunch, set: &Path, parent: &Path) -> Result<Prepa
     // MAME checks every file of the set itself: an incomplete or different
     // copy is explained here, not started.
     let cancel = std::sync::atomic::AtomicBool::new(false);
+    // The library's cached check knows where a corrected copy was prepared.
     let extra_rompaths = match with_blocking(&cancel, || lookup(&executable, set)) {
-        Some(Lookup::Done(probe)) => {
-            if probe.verdict.readiness == ArcadeReadiness::Blocked {
-                return Err(probe.verdict.blockers.first().cloned().unwrap_or_else(|| {
-                    "MAME says your copy of this game cannot be played.".to_string()
-                }));
-            }
-            probe.extra_rompaths.clone()
-        }
+        Some(Lookup::Done(probe)) => probe.extra_rompaths.clone(),
         Some(Lookup::Checking) => {
             return Err("MAME is still checking your copy. Try again in a moment.".into());
         }
-        // Not an unpacked set folder: MAME checks an archive when it starts.
+        // An archive rather than a set folder.
         None => configured_extra_rompaths().0,
     };
+    // Asked afresh, because a recipe needs the file-by-file answer.
+    let probe = probe_arcade_set(
+        &executable,
+        &launch.machine,
+        &set.with_file_name(&launch.machine),
+        &extra_rompaths,
+        std::time::Duration::from_secs(120),
+        &cancel,
+    );
+    if probe.verdict.readiness == ArcadeReadiness::Blocked {
+        return Err(probe
+            .verdict
+            .blockers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "MAME says your copy of this game cannot be played.".to_string()));
+    }
+    if let Some(why) = research_launch_mame::not_exact(&probe.verify) {
+        return Err(why);
+    }
     research_launch_mame::prepare(&MameExplore {
         launch,
         executable: &executable,

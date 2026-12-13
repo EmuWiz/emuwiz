@@ -18,6 +18,7 @@ _G.emuwiz_explore = true
 local folder = os.getenv("EMUWIZ_EXPLORE_FOLDER")
 local machine = manager.machine
 local frame, finished, steps, last = 0, false, {}, 0
+local checked = {}
 
 local function tell(word, text)
   local f = io.open(folder .. "/explore-result.txt", "w")
@@ -80,12 +81,22 @@ end
 local function write(step)
   if step.below and counter() >= step.below then return end
   local where = area(step)
-  if step.expect and not step.checked then
-    local found = where[READ[step.width]](where, step.address)
-    if found ~= step.expect then
-      error(string.format("at %x this copy has %x where the tested game has %x", step.address, found, step.expect))
+  -- A loaded program area is checked once per place, before its first change.
+  local program = step.area ~= "memory"
+  local place = step.area .. ":" .. step.address .. ":" .. step.width
+  local done = step.checked
+  if program then done = checked[place] end
+  if not done then
+    if step.expect then
+      local found = where[READ[step.width]](where, step.address)
+      if found ~= step.expect then
+        error(string.format("at %x this copy has %x where the tested game has %x", step.address, found, step.expect))
+      end
+      step.checked = true
+      checked[place] = true
+    elseif program then
+      error(string.format("a change at %x was not checked first", step.address))
     end
-    step.checked = true
   end
   where[WRITE[step.width]](where, step.address, step.value)
 end

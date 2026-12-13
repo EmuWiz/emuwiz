@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::arcade_mame_routing::rompath_argument;
+use crate::arcade_mame_routing::{VerifyProblemKind, VerifyReport, rompath_argument};
 use crate::patch_manager::{ActivationStep, EXPLORE_MAME, KnownLaunch};
 use crate::research_launch::{Prepared, Refusal, new_session_folder};
 
@@ -160,6 +160,8 @@ pub fn prepare(request: &MameExplore<'_>) -> Result<Prepared, Refusal> {
         "EmuWiz presses the buttons for you at first. Wait until the message says the controls \
          are yours."
             .to_string(),
+        "MAME may first show a warning about the game. Press any key and EmuWiz carries on."
+            .to_string(),
     ];
     // Another version may time things differently. Nothing of the player's is
     // at risk in a disposable session, and program changes are still checked,
@@ -182,6 +184,34 @@ pub fn prepare(request: &MameExplore<'_>) -> Result<Prepared, Refusal> {
         args,
         env,
         instructions,
+    })
+}
+
+/// Why MAME's own check says the copy is not exactly the tested one. MAME
+/// lets some wrong dumps play with a notice; a hidden feature's recipe is only
+/// used on the exact files. Files no dump exists for, or that only another
+/// BIOS version uses, are not a difference.
+#[must_use]
+pub fn not_exact(verify: &VerifyReport) -> Option<String> {
+    let differing: Vec<&str> = verify
+        .problems
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.kind,
+                VerifyProblemKind::IncorrectLength
+                    | VerifyProblemKind::IncorrectChecksum
+                    | VerifyProblemKind::Other(_)
+            )
+        })
+        .map(|p| p.file.as_str())
+        .collect();
+    (!differing.is_empty()).then(|| {
+        format!(
+            "MAME says these files in your copy differ from the exact set: {}. Explore will \
+             not switch a hidden feature on over them.",
+            differing.join(", ")
+        )
     })
 }
 
@@ -264,6 +294,27 @@ mod tests {
         assert!(newer.instructions.iter().any(|l| l.contains("0.270")));
         let same = explore(&set, "0.264", dir.path()).unwrap();
         assert!(!same.instructions.iter().any(|l| l.contains("0.264")));
+    }
+
+    #[test]
+    fn a_wrong_dump_is_not_exact_but_a_missing_dump_nobody_has_is() {
+        use crate::arcade_mame_routing::{VerifyProblem, VerifyState};
+        let report = |kind| VerifyReport {
+            state: VerifyState::Bad,
+            problems: vec![VerifyProblem {
+                file: "bm05.4k".into(),
+                is_disk: false,
+                size: Some(1),
+                kind,
+            }],
+        };
+        for wrong in [
+            VerifyProblemKind::IncorrectChecksum,
+            VerifyProblemKind::IncorrectLength,
+        ] {
+            assert!(not_exact(&report(wrong)).unwrap().contains("bm05.4k"));
+        }
+        assert!(not_exact(&report(VerifyProblemKind::NotFoundNoGoodDump)).is_none());
     }
 
     #[test]

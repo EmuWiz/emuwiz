@@ -158,27 +158,35 @@ fn step_problem(step: &ActivationStep) -> Option<&'static str> {
     (!fine).then_some("a step is out of range")
 }
 
-/// A loaded program area may only be changed over bytes that were checked:
-/// the first write to a place must say what it expects there.
+/// A loaded program area may only be changed over bytes that were checked. A
+/// write that does not say what it replaces is allowed only after one that
+/// does, at the same place: listed before it, starting no later, and not held
+/// back by a `below` condition the later one does not share.
 fn unchecked_program_write(steps: &[ActivationStep]) -> bool {
-    let mut checked = std::collections::BTreeSet::new();
-    let mut unchecked = false;
+    let mut checked = Vec::new();
     for step in steps {
         if let ActivationStep::Write {
+            first,
             area,
             address,
             width,
             expect,
+            below,
             ..
         } = step
             && area != "memory"
         {
             let place = (area, address, width);
-            unchecked |= expect.is_none() && !checked.contains(&place);
-            checked.insert(place);
+            if expect.is_some() {
+                checked.push((place, *first, *below));
+            } else if !checked.iter().any(|(at, from, only)| {
+                *at == place && from <= first && (only.is_none() || only == below)
+            }) {
+                return true;
+            }
         }
     }
-    unchecked
+    false
 }
 
 /// Why the methods cannot be accepted, or `None`.
@@ -267,6 +275,36 @@ mod tests {
                     Err(LaunchRefusal::Method(_))
                 ),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_listed_check_never_covers_an_earlier_write() {
+        let at = |first: u32, extra: &str| {
+            format!(
+                r#"{{"do":"write","first":{first},"last":{first},"area":":maincpu","address":112462,"width":2,"value":1{extra}}}"#
+            )
+        };
+        let checked = r#","expect":17004"#;
+        let covered = format!("{},{}", at(5, checked), at(9, ""));
+        assert_eq!(launch("mame", &covered).validate(), Ok(()));
+        for uncovered in [
+            // Checked at frame 100, but the unchecked write runs at frame 1.
+            format!("{},{}", at(100, checked), at(1, "")),
+            // The check may be skipped; the write after it is not.
+            format!(
+                "{},{}",
+                at(5, r#","expect":17004,"below":12582912"#),
+                at(9, "")
+            ),
+        ] {
+            assert!(
+                matches!(
+                    launch("mame", &uncovered).validate(),
+                    Err(LaunchRefusal::Method(_))
+                ),
+                "{uncovered}"
             );
         }
     }
