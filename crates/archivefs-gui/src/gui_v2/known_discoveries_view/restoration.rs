@@ -2,23 +2,36 @@
 //! brought back, what it fits, and what was and was not tested. Shown wherever
 //! the entry is shown. Nothing here starts or switches on anything.
 use archivefs_core::patch_manager::{
-    KnownDiscovery, KnownRestoration, RestorationOrigin, TrySaves,
+    KnownDiscovery, KnownFit, KnownRestoration, RestorationOrigin, TrySaves,
 };
 use eframe::egui;
 
-use super::wrap_chip;
+use super::{RowEnv, explore_section, long_text, wrap_chip};
+use crate::ui::neon;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
 
 /// Exactly one origin, always in words: colour alone never carries it.
 pub(super) fn origin_chip(ui: &mut egui::Ui, restoration: &KnownRestoration) {
     let origin = restoration.origin();
-    let tone = match origin {
-        RestorationOrigin::Original => Chip::Good,
-        RestorationOrigin::OurChange | RestorationOrigin::Community => Chip::Neutral,
-        RestorationOrigin::Unknown => Chip::Attention,
+    let colour = match origin {
+        RestorationOrigin::Original => neon::GOLD,
+        RestorationOrigin::OurChange => blue::CYAN,
+        RestorationOrigin::Community => blue::MAGENTA,
+        RestorationOrigin::Unknown => blue::SECONDARY_TEXT,
     };
-    wrap_chip(ui, origin.label(), tone);
+    egui::Frame::new()
+        .fill(colour.gamma_multiply(0.15))
+        .stroke(egui::Stroke::new(1.0_f32, colour))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            let text = egui::RichText::new(origin.label())
+                .size(kit::SMALL)
+                .strong()
+                .color(colour);
+            ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+        });
 }
 
 fn part(ui: &mut egui::Ui, title: &str, lines: &[String], missing: Option<&str>) {
@@ -44,67 +57,21 @@ fn part(ui: &mut egui::Ui, title: &str, lines: &[String], missing: Option<&str>)
     }
 }
 
-/// The facts of a restoration. Draws nothing for an ordinary discovery.
+/// The facts of a restoration, one under the other, for a list row. Draws
+/// nothing for an ordinary discovery.
 pub(super) fn facts(ui: &mut egui::Ui, entry: &KnownDiscovery) {
-    let Some(it) = &entry.restoration else {
-        return;
-    };
-    ui.label(
-        egui::RichText::new(if it.whole_game() {
-            "Made for playing the whole game."
-        } else {
-            "A quick look, not made for playing the whole game."
-        })
-        .size(kit::BODY)
-        .color(blue::PRIMARY_TEXT),
-    );
+    if let Some(it) = &entry.restoration {
+        told(ui, it);
+        checked(ui, entry, it);
+    }
+}
+
+/// What it is and how it came back.
+fn told(ui: &mut egui::Ui, it: &KnownRestoration) {
     part(ui, "Where it comes from", &it.origin_note, None);
-    part(
-        ui,
-        "How it was brought back",
-        &it.change,
-        Some("Not recorded."),
-    );
+    let change = &it.change;
+    part(ui, "How it was brought back", change, Some("Not recorded."));
     part(ui, "What you will notice", &it.notice, None);
-    part(ui, "Known issues", &it.known_issues, None);
-    part(ui, "Not tested", &it.not_tested, Some("Not stated."));
-    let saves = match it.try_saves() {
-        TrySaves::Separate => "Trying it uses its own save folder. Your saves are left alone.",
-        TrySaves::None => "This game has no saves. Nothing of yours is changed.",
-        TrySaves::NotStated => "What happens to saves is not recorded.",
-    };
-    part(ui, "Your saves", &[], Some(saves));
-    egui::CollapsingHeader::new(
-        egui::RichText::new("Versions, emulators and tests").size(kit::SMALL),
-    )
-    .id_salt((&entry.id, "restoration"))
-    .show(ui, |ui| {
-        let versions: Vec<String> = it
-            .versions
-            .iter()
-            .map(|version| {
-                let short: String = version.sha1.chars().take(8).collect();
-                format!("{} (checksum {short}…)", version.revision)
-                    .trim()
-                    .to_string()
-            })
-            .collect();
-        part(
-            ui,
-            "Fits exactly these versions",
-            &versions,
-            Some("Not stated."),
-        );
-        let needs: Vec<String> = it.needs.iter().map(|n| n.replace('_', " ")).collect();
-        part(ui, "The emulator must support", &needs, None);
-        part(
-            ui,
-            "Why it needs one exact emulator",
-            &it.pinned_build,
-            None,
-        );
-        part(ui, "Tested", &it.tested, Some("Not stated."));
-    });
     if it.origin() == RestorationOrigin::Community {
         // Each part is named even when missing, so it is clear what is needed.
         let line = |text: Option<&str>| [text.unwrap_or("Not recorded.").to_string()];
@@ -120,19 +87,140 @@ pub(super) fn facts(ui: &mut egui::Ui, entry: &KnownDiscovery) {
             None => part(ui, "The author's page", &line(None), None),
         }
     }
-    if let Some(reason) = it.blocked() {
+}
+
+/// What it fits, what was and was not tested, and what it does to saves.
+fn checked(ui: &mut egui::Ui, entry: &KnownDiscovery, it: &KnownRestoration) {
+    let versions: Vec<String> = it
+        .versions
+        .iter()
+        .map(|version| {
+            let short: String = version.sha1.chars().take(8).collect();
+            format!("{} {} (checksum {short}…)", entry.game, version.revision)
+        })
+        .collect();
+    part(ui, "Fits exactly", &versions, Some("Not stated."));
+    let needs: Vec<String> = it.needs.iter().map(|n| n.replace('_', " ")).collect();
+    part(ui, "The emulator must support", &needs, None);
+    part(
+        ui,
+        "Why it needs one exact emulator",
+        &it.pinned_build,
+        None,
+    );
+    part(ui, "Tested", &it.tested, Some("Not stated."));
+    part(ui, "Not tested", &it.not_tested, Some("Not stated."));
+    let issues = &it.known_issues;
+    part(ui, "Known issues", issues, Some("None recorded."));
+    let saves = match it.try_saves() {
+        TrySaves::Separate => "Trying it uses its own save folder. Your saves are left alone.",
+        TrySaves::None => "This game has no saves. Nothing of yours is changed.",
+        TrySaves::NotStated => "What happens to saves is not recorded.",
+    };
+    part(ui, "Your saves", &[], Some(saves));
+    if !it.may_keep_on() {
+        let why = if it.whole_game() {
+            "Not offered yet. Only restorations tested in full can be kept on."
+        } else {
+            "Not offered. This is a quick look, not made for playing the whole game."
+        };
+        part(ui, "Keep it on for this game", &[], Some(why));
+    }
+    let reason = it.blocked().or(entry
+        .launch
+        .is_none()
+        .then_some("You can read about this one, but EmuWiz can't start it yet."));
+    if let Some(reason) = reason {
+        ui.add_space(kit::GAP);
+        neon::panel(ui, Some(blue::MAGENTA), |ui| {
+            ui.label(
+                egui::RichText::new(reason)
+                    .size(kit::BODY)
+                    .color(blue::PRIMARY_TEXT),
+            );
+        });
+    }
+}
+
+/// One restoration's own page: the picture and its story beside the facts,
+/// with Try it under them. Narrow windows put one under the other.
+pub(super) fn page(
+    ui: &mut egui::Ui,
+    entry: &KnownDiscovery,
+    it: &KnownRestoration,
+    fit: Option<KnownFit>,
+    env: &mut RowEnv<'_>,
+) {
+    if ui.available_width() >= 640.0 {
+        ui.columns(2, |sides| {
+            story_side(&mut sides[0], entry, it, fit, env);
+            facts_side(&mut sides[1], entry, it, fit, env);
+        });
+    } else {
+        story_side(ui, entry, it, fit, env);
+        facts_side(ui, entry, it, fit, env);
+    }
+}
+
+fn story_side(
+    ui: &mut egui::Ui,
+    entry: &KnownDiscovery,
+    it: &KnownRestoration,
+    fit: Option<KnownFit>,
+    env: &mut RowEnv<'_>,
+) {
+    super::gallery::picture(ui, env.thumbs, env.folder, entry, 240.0);
+    let words = [&entry.unlocks, &entry.story, &entry.text]
+        .into_iter()
+        .find(|text| !text.trim().is_empty());
+    if let Some(words) = words {
         ui.label(
-            egui::RichText::new(reason)
-                .size(kit::BODY)
-                .color(ui.visuals().warn_fg_color),
-        );
-    } else if entry.launch.is_none() {
-        ui.label(
-            egui::RichText::new("You can read about this one, but EmuWiz can't start it yet.")
-                .size(kit::BODY)
+            egui::RichText::new("What it is")
+                .size(kit::SMALL)
+                .strong()
                 .color(blue::SECONDARY_TEXT),
         );
+        long_text(ui, &entry.id, "what", "What it is", words, kit::BODY, false);
     }
+    told(ui, it);
+    // A code for another version, or for uncredited work, is never handed out.
+    if fit != Some(KnownFit::Other)
+        && it.blocked().is_none()
+        && let Some(code) = entry.code()
+    {
+        part(ui, "The code", &[code.to_string()], None);
+        if kit::secondary_button(ui, "Copy code").clicked() {
+            ui.ctx().copy_text(code.to_string());
+        }
+    }
+}
+
+fn facts_side(
+    ui: &mut egui::Ui,
+    entry: &KnownDiscovery,
+    it: &KnownRestoration,
+    fit: Option<KnownFit>,
+    env: &mut RowEnv<'_>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        origin_chip(ui, it);
+        if fit == Some(KnownFit::Exact) {
+            wrap_chip(ui, "Your copy fits", Chip::Good);
+        }
+    });
+    ui.label(
+        egui::RichText::new(&entry.title)
+            .size(kit::H2)
+            .strong()
+            .color(blue::PRIMARY_TEXT),
+    );
+    ui.label(
+        egui::RichText::new(format!("{} · {}", entry.game, entry.system))
+            .size(kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+    );
+    explore_section(ui, entry, fit, env);
+    checked(ui, entry, it);
 }
 
 #[cfg(test)]
@@ -174,8 +262,8 @@ mod tests {
             "One byte stops the game skipping them.",
             "A full playthrough.",
             "Your saves are left alone",
-            "A quick look",
-            "Explore this in a disposable session",
+            "a quick look",
+            "Try it",
         ] {
             assert!(says(&texts, words), "{words}: {texts:?}");
         }
@@ -191,7 +279,7 @@ mod tests {
         let list = Arc::new(parse_known_discoveries(text.to_string().as_bytes()).unwrap());
         let texts = drawn(&list, &game("Zed (USA)", "SNES"));
         assert!(says(&texts, "can't start it yet"), "{texts:?}");
-        assert!(!says(&texts, "Explore this"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "Try it"), "{texts:?}");
     }
 
     #[test]
@@ -217,9 +305,9 @@ mod tests {
         for words in ["Lost scenes", "A. Maker", "Licence", "Not recorded."] {
             assert!(says(&texts, words), "{words}: {texts:?}");
         }
-        assert!(!says(&texts, "Explore this"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "Try it"), "{texts:?}");
         it["link"] = "https://example.org/p".into();
         it["licence"] = "MIT".into();
-        assert!(says(&shown(it), "Explore this in a disposable session"));
+        assert!(says(&shown(it), "Try it"));
     }
 }

@@ -147,7 +147,7 @@ impl Journey {
         }
         ui.small(format!("{} batches submitted for Apply. History confirms committed outcomes; a submitted or prepared batch is not a successful import.", self.submitted));
         ui.collapsing("How approval and resume work", |ui| {
-            ui.small("Mr Wiz · Review one prepared batch at a time. I choose the batches; you approve every database import. After interruption, select this folder and prepare again: fresh checks protect existing records, and History retains committed receipts. Cancelled or refused files need a fresh discovery before retrying.");
+            ui.small("Mr Wizzy · Review one prepared batch at a time. I choose the batches; you approve every database import. After interruption, select this folder and prepare again: fresh checks protect existing records, and History retains committed receipts. Cancelled or refused files need a fresh discovery before retrying.");
         });
         if let Some(job) = &self.job {
             match job.try_recv() {
