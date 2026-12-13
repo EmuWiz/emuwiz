@@ -276,13 +276,17 @@ pub(crate) struct BoundRoot {
 }
 impl BoundRoot {
     pub(crate) fn open(path: &Path) -> Option<Self> {
+        Self::try_open(path).ok()
+    }
+    /// [`Self::open`], saying why not.
+    pub(crate) fn try_open(path: &Path) -> io::Result<Self> {
         if !path.is_absolute() {
-            return None;
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let file = open(libc::AT_FDCWD, path, false, false).ok()?;
-        let binding = binding(&file).ok()?;
+        let file = open(libc::AT_FDCWD, path, false, false)?;
+        let binding = binding(&file)?;
         let id = (binding.device, binding.inode);
-        Some(Self {
+        Ok(Self {
             file,
             path: path.to_path_buf(),
             identity: id,

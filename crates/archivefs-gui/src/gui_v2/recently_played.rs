@@ -1,6 +1,6 @@
-//! Blue "Continue playing": the games RetroArch itself recorded playing.
+//! The games RetroArch itself recorded playing, for Home's Recently Played.
 //!
-//! EmuWiz keeps no play history of its own. RetroArch does: its History
+//! Beside EmuWiz's own sessions (`save_continuity_page`), RetroArch keeps a History
 //! playlist (`content_history_path` in `retroarch.cfg`, most recent first).
 //! This module reads that file read-only, through the core reader
 //! ([`read_native_content_history`]), and matches each entry to a Library game
@@ -39,9 +39,7 @@ use archivefs_core::launch::amiga_hdf_working_copy;
 use eframe::egui::{self, RichText};
 
 use super::library::{Library, SharedLibrary};
-use super::media_sources::Kind;
 use super::simple_shell::palette;
-use crate::ui::theme;
 
 /// History entries examined (and existence-checked when unmatched).
 pub(super) const MAX_ROWS: usize = 200;
@@ -49,9 +47,6 @@ pub(super) const MAX_ROWS: usize = 200;
 const REFRESH_AFTER: Duration = Duration::from_secs(30);
 /// Prefix of the private folder `zip_cartridge_stage` creates per launch.
 const ZIP_STAGE_PREFIX: &str = "emuwiz-zip-rom-";
-const TILE: egui::Vec2 = egui::vec2(132.0, 176.0);
-const TILE_GAP: f32 = 10.0;
-const MAX_COVERS: usize = 8;
 
 /// What one history entry is, as far as exact evidence goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,64 +429,27 @@ impl State {
             self.loaded_at = Some(Instant::now());
         }
     }
-
-    /// The most recently played Library game, if any.
-    pub(super) fn first_game(&self) -> Option<i64> {
-        self.snapshot.as_ref()?.games().first().copied()
-    }
 }
 
 impl super::App {
-    /// Home's "Continue playing" row: covers of matched games, then an honest
-    /// count of the entries that are not Library games.
-    pub(super) fn home_recently_played(&mut self, ui: &mut egui::Ui) {
+    /// RetroArch's play history for Home's Recently Played cards, read again
+    /// on a worker when it is stale. `None`: not read yet, or no RetroArch.
+    pub(super) fn home_play_history(&mut self, ctx: &egui::Context) -> Option<Arc<Snapshot>> {
         self.recently_played.poll();
-        self.recently_played.refresh_if_due(ui.ctx(), &self.library);
-        let Some(snapshot) = self.recently_played.snapshot.clone() else {
+        self.recently_played.refresh_if_due(ctx, &self.library);
+        self.recently_played
+            .snapshot
+            .clone()
+            .filter(|snapshot| !snapshot.hidden())
+    }
+
+    /// What the cards cannot show: why the history could not be read, and the
+    /// entries that are not Library games.
+    pub(super) fn home_history_notes(&mut self, ui: &mut egui::Ui) {
+        let Some(snapshot) = self.home_play_history(ui.ctx()) else {
             return;
         };
-        if snapshot.hidden() {
-            return;
-        }
-        let library = self.library.clone();
-        let fit = (((ui.available_width() + TILE_GAP) / (TILE.x + TILE_GAP)).floor() as usize)
-            .clamp(1, MAX_COVERS);
-        let games: Vec<_> = snapshot
-            .games()
-            .into_iter()
-            .filter_map(|id| library.game(id))
-            .take(fit)
-            .collect();
         ui.add_space(18.0);
-        ui.label(theme::section_title("Continue playing"));
-        ui.label(
-            RichText::new("Games RetroArch recorded playing, most recent first.")
-                .color(palette::SECONDARY_TEXT),
-        );
-        ui.add_space(6.0);
-        if !games.is_empty() {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = TILE_GAP;
-                for game in games {
-                    ui.push_id(("v2_recently_played", game.archive.id), |ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(TILE.x, TILE.y + 48.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(TILE.x);
-                                self.picture(ui, game, Kind::Cover, TILE);
-                                self.game_link(ui, game);
-                            },
-                        );
-                    });
-                }
-            });
-        } else if snapshot.notice().is_none() {
-            ui.label(
-                RichText::new("None of the games RetroArch played recently are in your Library.")
-                    .color(palette::SECONDARY_TEXT),
-            );
-        }
         if let Some(notice) = snapshot.notice() {
             ui.label(RichText::new(notice).color(palette::SECONDARY_TEXT));
         }
