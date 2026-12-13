@@ -476,7 +476,9 @@ impl App {
                 if neon::primary_button(ui, None, "Close").clicked() {
                     next = None;
                 }
-                ui.label(format!("Screenshot {} of {count}", ordinal + 1));
+                // Kept whole: at a large scale it takes the next row.
+                let place = format!("Screenshot {} of {count}", ordinal + 1);
+                ui.add(egui::Label::new(place).extend());
             });
         });
         // Escape closes the picture and nothing more: without the claim it is

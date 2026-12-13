@@ -35,7 +35,7 @@ pub(super) fn primary(ui: &mut egui::Ui, text: &str) -> bool {
 const COMPACT_BODY_HEIGHT: f32 = 260.0;
 /// Below this window height Game Details keeps Play in the first screen: no
 /// page heading, a small cover, and contextual guidance after the page.
-const SHORT_GAME_WINDOW: f32 = 760.0;
+pub(super) const SHORT_GAME_WINDOW: f32 = 760.0;
 /// A pinned notice can expand its technical details; the page keeps the rest.
 const MAX_PINNED_NOTICE_SHARE: f32 = 0.4;
 const ALL_TOOLS_SCROLL: &str = "v2_all_tools_scroll";
@@ -3480,11 +3480,12 @@ impl App {
         let button_width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0)
             .clamp(140.0, 240.0)
             .min(ui.available_width());
-        // Room for a label on two lines, so every button stays one height.
-        let button_height = if short_window(ui.ctx()) { 52.0 } else { 68.0 };
+        let button_height = if short_window(ui.ctx()) { 52.0 } else { 64.0 };
         let size = egui::vec2(button_width, button_height);
         let blue = self.simple.simple_navigation();
         ui.horizontal_wrapped(|ui| {
+            // Room for a label on two lines, so every button stays one height.
+            ui.spacing_mut().button_padding.y = 4.0;
             // This game only, through the existing one-game DAT check (or the
             // existing system choice when the game has no known system). That
             // page explains a missing catalogue and links DAT Management.
