@@ -154,6 +154,8 @@ fn adapter_name(adapter_id: &str) -> &'static str {
         "desmume" => "DeSmuME",
         "hatari" => "Hatari",
         "beebjit" => "beebjit",
+        "freej2me" => "FreeJ2ME-Plus",
+        "pumpkinos" => "PumpkinOS",
         "ryujinx" => "Ryujinx",
         "mgba" => "mGBA",
         "mesen" => "Mesen 2",
@@ -219,6 +221,24 @@ fn candidate_from_mapping(
             name,
             state: CandidateState::NotChecked,
             reason: "Choose a core executable here, then open a PS4 game's Launch details. The shared AUTO/PREFERRED/FORCED resolver selects its installation/profile; game compatibility remains unverified.".into(),
+            evidence: Vec::new(),
+        };
+    }
+    if let Some(reason) = match adapter_id {
+        "freej2me" => Some(
+            "Plays Java mobile phone games (.jar). Needs Java and your own download of FreeJ2ME-Plus; no firmware. Opening a phone game shows whether anything is still missing.",
+        ),
+        "pumpkinos" => Some(
+            "Plays Palm OS programs (.prc). Needs your own download of PumpkinOS; no Palm ROM. Opening a Palm game shows whether anything is still missing.",
+        ),
+        _ => None,
+    } {
+        return EmulatorSetupCandidate {
+            platform_id: mapping.platform_id,
+            adapter_id,
+            name,
+            state: CandidateState::NotChecked,
+            reason: reason.into(),
             evidence: Vec::new(),
         };
     }

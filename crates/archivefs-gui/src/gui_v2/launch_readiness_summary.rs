@@ -184,6 +184,22 @@ pub(crate) fn project(
             summary.details.extend(snapshot.details());
             summary
         }
+        LaunchReadinessInput::Pocket(snapshot) if snapshot.is_checking() => checking_summary(),
+        LaunchReadinessInput::Pocket(snapshot) => {
+            let mut summary = project_plan(&snapshot.plan(), true, true);
+            if snapshot.launch_request().is_none() {
+                summary.status = ReadinessPresentationState::Blocked;
+                summary.headline = if snapshot.emulator_missing() {
+                    format!("{} needs setup", snapshot.system().emulator())
+                } else {
+                    "This game cannot start yet".into()
+                };
+                summary.explanation = snapshot.reason();
+                summary.primary_action = None;
+            }
+            summary.details.extend(snapshot.details());
+            summary
+        }
         LaunchReadinessInput::Switch(snapshot) if snapshot.is_checking() => checking_summary(),
         LaunchReadinessInput::Switch(snapshot) => {
             use crate::emulator_setup::ryujinx::Blocked;

@@ -753,6 +753,10 @@ pub mod repair;
 pub mod safe_read;
 
 pub mod media_registry;
+/// Java mobile phone games (J2ME), recognised by the JAR manifest.
+pub mod midlet;
+/// Palm OS programs and data files, recognised by their database header.
+pub mod palm_database;
 pub mod platform;
 
 /// Explicit, offline management of user-owned platform artwork overrides.
@@ -5290,6 +5294,14 @@ impl Archive {
                         Err(problem) => identity.inspection_problems.push(problem.to_string()),
                     }
                 }
+                // The same inspectors accepted these in `archive_kind_in_root`.
+                if let Some((platform, name)) = pocket_program(path) {
+                    identity.platform = Some(platform.into());
+                    identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+                    identity.normalized_name =
+                        safe_mount_name(name.replace('/', " ")).to_lowercase();
+                    identity.display_name = name;
+                }
                 if path
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("rpx"))
@@ -5352,6 +5364,36 @@ pub fn archive_kind(path: impl AsRef<Path>) -> Option<ArchiveKind> {
     media_registry::kind_for_extension(extension)
 }
 
+/// The system and the title inside a phone game's JAR or a Palm OS program.
+fn pocket_program(path: &Path) -> Option<(&'static str, String)> {
+    if midlet::is_jar_name(path) {
+        let info = midlet::inspect_jar(path).ok()?;
+        return Some((midlet::PLATFORM_ID, info.name));
+    }
+    if palm_database::is_palm_name(path) {
+        let database = palm_database::inspect(path).ok()?;
+        return database
+            .is_program()
+            .then_some((palm_database::PLATFORM_ID, database.name));
+    }
+    None
+}
+
+/// Why a `.jar`, `.prc` or `.pdb` was not checked: its storage did not answer.
+/// That is never a verdict about the file.
+fn pocket_program_unavailable(path: &Path) -> Option<String> {
+    if midlet::is_jar_name(path) {
+        if let Err(midlet::JarProblem::Unavailable(why)) = midlet::inspect_jar(path) {
+            return Some(why);
+        }
+    } else if palm_database::is_palm_name(path)
+        && let Err(palm_database::PalmProblem::Unavailable(why)) = palm_database::inspect(path)
+    {
+        return Some(why);
+    }
+    None
+}
+
 pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<ArchiveKind> {
     let extension = path
         .extension()
@@ -5378,6 +5420,12 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
                 .is_some_and(|platform| {
                     ingestion::disc_sheet::inspect_disc_sheet(path, platform).is_ok()
                 })
+                .then_some(ArchiveKind::DirectGameImage),
+            "jar" => midlet::inspect_jar(path)
+                .is_ok()
+                .then_some(ArchiveKind::DirectGameImage),
+            "prc" | "pdb" => palm_database::inspect(path)
+                .is_ok_and(|database| database.is_program())
                 .then_some(ArchiveKind::DirectGameImage),
             _ => ingestion::discovery::inspect_spectrum_media(path, source_root).and_then(|item| {
                 let kind = if item.content == Some(ingestion::ContentKind::GameplayRecording) {
@@ -6885,6 +6933,26 @@ pub struct SkippedFile {
     pub reason: SkipReason,
 }
 
+impl SkippedFile {
+    /// A Palm OS data file: the one `.pdb`/`.prc` the scan skips as a variant.
+    pub fn is_palm_data(&self) -> bool {
+        self.reason == SkipReason::UnsupportedVariant && palm_database::is_palm_name(&self.path)
+    }
+
+    /// The reason in words for this file, more exact than its category where
+    /// the scan knows more.
+    pub fn label(&self) -> &'static str {
+        if self.is_palm_data() {
+            palm_database::DATA_FILE_TEXT
+        } else if self.reason == SkipReason::UnsupportedExtension && midlet::is_jar_name(&self.path)
+        {
+            "Java file, not a mobile phone game"
+        } else {
+            self.reason.label()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveScanDiscovery {
     pub archives: Vec<Archive>,
@@ -7734,7 +7802,13 @@ impl<'a> ArchiveScanner<'a> {
                                 .and_then(|item| item.skip_reason)
                         })
                         .flatten();
-                    let reason = if matches!(
+                    let reason = if palm_database::is_palm_name(&path)
+                        && palm_database::inspect(&path).is_ok()
+                    {
+                        // A real Palm file, but data for a program.
+                        discovery.skipped_unsupported_extension += 1;
+                        SkipReason::UnsupportedVariant
+                    } else if matches!(
                         spectrum_refusal,
                         Some(ingestion::SkipReason::AmbiguousPlatform)
                     ) {
@@ -8284,6 +8358,11 @@ impl<'a> ArchiveScanner<'a> {
                 "Amiga image inspection unavailable for {}: {error}",
                 path.display()
             ));
+        }
+        if archive.is_none()
+            && let Some(error) = pocket_program_unavailable(path)
+        {
+            *metadata_error = Some(format!("{} could not be checked: {error}", path.display()));
         }
         timings.classification_ns += classification_started.elapsed().as_nanos();
         archive
