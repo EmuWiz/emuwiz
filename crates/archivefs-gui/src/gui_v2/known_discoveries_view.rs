@@ -572,7 +572,8 @@ fn wrap_chip(ui: &mut egui::Ui, text: &str, tone: Chip) {
         .size()
         .x
         + 40.0;
-    if ui.available_width() < wanted.min(ui.max_rect().width()) {
+    // Before the wrap: `available_width` says a full line once nothing is left.
+    if ui.available_size_before_wrap().x < wanted.min(ui.max_rect().width()) {
         ui.end_row();
     }
     kit::status_chip(ui, text, tone);
@@ -776,6 +777,15 @@ fn row(
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
+            match fit {
+                Some(KnownFit::Exact) => {
+                    wrap_chip(ui, "Verified for your version", Chip::Good);
+                }
+                Some(_) => {
+                    wrap_chip(ui, "Possible match", Chip::Attention);
+                }
+                None => {}
+            }
             wrap_chip(ui, tier.label(), chip);
             for kind in entry.kinds() {
                 match kind {
@@ -801,15 +811,6 @@ fn row(
                     "publicly_documented" => wrap_chip(ui, "Public reference", Chip::Neutral),
                     _ => wrap_chip(ui, "Source not classified", Chip::Neutral),
                 };
-            }
-            match fit {
-                Some(KnownFit::Exact) => {
-                    wrap_chip(ui, "Verified for your version", Chip::Good);
-                }
-                Some(_) => {
-                    wrap_chip(ui, "Possible match", Chip::Attention);
-                }
-                None => {}
             }
         });
         ui.label(
@@ -1278,6 +1279,26 @@ mod tests {
         assert!(!says(&texts, "Explore this in a disposable session"));
         let texts = drawn(&list, &game("Zed (Europe)", "PSX"));
         assert!(!says(&texts, "then explore"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_full_line_of_chips_never_squeezes_the_next_one() {
+        let context = egui::Context::default();
+        for width in 300..460 {
+            let mut heights = Vec::new();
+            let _ = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    ui.set_max_width(width as f32);
+                    ui.horizontal_wrapped(|ui| {
+                        for text in ["Verified", "Public reference", "Verified for your version"] {
+                            wrap_chip(ui, text, Chip::Good);
+                            heights.push(ui.min_rect().height());
+                        }
+                    });
+                });
+            });
+            assert!(heights[2] < 120.0, "{width}: {heights:?}");
+        }
     }
 
     #[test]
