@@ -21,42 +21,110 @@ use crate::dat::model::DatGameEntry;
 /// MAME writes its whole catalogue in well under this.
 const LISTING_TIME: Duration = Duration::from_secs(600);
 
+/// What the files of a set amount to, from names, sizes and checksums.
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SetFiles {
+    Complete,
+    /// Older names; every file is in the set or the sets it belongs with.
+    Repairable,
+    /// Files of it are only in other sets of the collection.
+    Recoverable,
+    BiosOrDeviceMissing,
+    ParentMissing,
+    DiskMissing,
+    RomsMissing,
+    WrongVersion,
+    /// Files under other names that were never read.
+    Unread,
+    /// This MAME has no such game.
+    OtherMame,
+}
+
+impl SetFiles {
+    pub const ALL: [Self; 10] = [
+        Self::Complete,
+        Self::Repairable,
+        Self::Recoverable,
+        Self::BiosOrDeviceMissing,
+        Self::ParentMissing,
+        Self::DiskMissing,
+        Self::RomsMissing,
+        Self::WrongVersion,
+        Self::Unread,
+        Self::OtherMame,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "Complete set",
+            Self::Repairable => "Should be repairable",
+            Self::Recoverable => "Recoverable from your other sets",
+            Self::BiosOrDeviceMissing => "Missing BIOS or device files",
+            Self::ParentMissing => "Missing parent set files",
+            Self::DiskMissing => "Missing disk image (CHD)",
+            Self::RomsMissing => "Missing ROMs",
+            Self::WrongVersion => "Wrong version of a file",
+            Self::Unread => "Files not read yet",
+            Self::OtherMame => "Needs a different MAME",
+        }
+    }
+
+    /// Every file is there, as far as can be told without MAME.
+    pub fn all_there(self) -> bool {
+        matches!(self, Self::Complete | Self::Repairable | Self::Recoverable)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OverviewRow {
     pub set: String,
     pub title: String,
-    pub condition: Condition,
-    /// Names of files that are missing, for the conditions that miss some.
+    pub path: PathBuf,
+    /// The set's own folder or ZIP when it was judged.
+    stamp: String,
+    pub files: SetFiles,
+    /// Names of files that are missing, for the states that miss some.
     pub missing: Vec<String>,
     /// MAME itself calls the game's emulation preliminary: complete files do
     /// not make it a working game.
-    #[serde(default)]
     pub preliminary: bool,
+    /// What MAME answered when it was asked about this very set, and its
+    /// reason when that was no.
+    pub verified: Option<(Condition, String)>,
 }
 
 impl OverviewRow {
-    /// The files are all there and this MAME can run the game.
+    /// A row with nothing known about it yet.
+    pub fn named(set: &str, title: &str) -> Self {
+        Self {
+            set: set.to_string(),
+            title: title.to_string(),
+            path: PathBuf::new(),
+            stamp: String::new(),
+            files: SetFiles::Unread,
+            missing: Vec::new(),
+            preliminary: false,
+            verified: None,
+        }
+    }
+
+    /// MAME said it can be started.
+    pub fn verified_playable(&self) -> bool {
+        self.verified
+            .as_ref()
+            .is_some_and(|(condition, _)| condition.playable())
+    }
+
+    /// Started by MAME or expected to be, and a working game by its word.
     pub fn ready(&self) -> bool {
-        self.condition == Condition::Ready && !self.preliminary
-    }
-
-    /// Every file is there under another name. Only MAME, asked about the
-    /// prepared set when the game is opened, can call it corrected.
-    pub fn repairable(&self) -> bool {
-        self.condition == Condition::Corrected
-    }
-
-    pub fn label(&self) -> &'static str {
-        label(self.condition)
-    }
-}
-
-/// As [`Condition::label`], but nothing here was verified by MAME yet.
-pub fn label(condition: Condition) -> &'static str {
-    match condition {
-        Condition::Ready => "Files complete",
-        Condition::Corrected => "Should be repairable",
-        other => other.label(),
+        !self.preliminary
+            && match &self.verified {
+                Some((condition, _)) => condition.playable(),
+                None => self.files == SetFiles::Complete,
+            }
     }
 }
 
@@ -68,20 +136,29 @@ pub struct Overview {
 }
 
 impl Overview {
-    /// How many sets have each label, and how many of them MAME calls
-    /// preliminary.
-    pub fn counts(&self) -> BTreeMap<&'static str, (usize, usize)> {
-        let mut counts = BTreeMap::<_, (usize, usize)>::new();
-        for row in &self.rows {
-            let count = counts.entry(row.label()).or_default();
-            count.0 += 1;
-            count.1 += usize::from(row.preliminary);
+    /// Keeps MAME's answers of an earlier list for the sets that are as they
+    /// were then.
+    pub fn keep_answers_of(&mut self, earlier: &Overview) {
+        if self.mame != earlier.mame {
+            return;
         }
-        counts
+        let answers: HashMap<&Path, &OverviewRow> = earlier
+            .rows
+            .iter()
+            .filter(|row| row.verified.is_some())
+            .map(|row| (row.path.as_path(), row))
+            .collect();
+        for row in &mut self.rows {
+            if let Some(then) = answers.get(row.path.as_path())
+                && (&then.stamp, then.files, &then.missing) == (&row.stamp, row.files, &row.missing)
+            {
+                row.verified = then.verified.clone();
+            }
+        }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Rom {
     name: String,
     size: u64,
@@ -89,7 +166,7 @@ struct Rom {
     merged: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Machine {
     title: String,
     clone_of: Option<String>,
@@ -185,7 +262,7 @@ pub fn overview(
     let mut held = rom_index::held(request.folder, &roots);
     if let Some(library) = request.library {
         let known = MemberHashCache::open_beside(library).known_crc32();
-        for (container, files) in &mut held {
+        for (container, (_, files)) in &mut held {
             for file in files.iter_mut().filter(|file| file.crc32.is_none()) {
                 file.crc32 = known.get(&container.join(&file.name)).cloned();
             }
@@ -204,8 +281,58 @@ fn stopped(request: &OverviewRequest<'_>) -> Option<String> {
         .then(|| "Stopped.".to_string())
 }
 
-/// Runs `-listxml` into a private file and reads it one game at a time.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptNeeds {
+    program: PathBuf,
+    version: String,
+    mame: String,
+    machines: HashMap<String, Machine>,
+}
+
+/// What each game needs. MAME is asked once per version; `-version` costs
+/// next to nothing and also sees a new MAME behind a launcher script.
 fn machines(request: &OverviewRequest<'_>) -> Result<(String, HashMap<String, Machine>), String> {
+    let version = crate::arcade_mame_routing::mame_query(
+        request.executable,
+        &["-noreadconfig".into(), "-version".into()],
+        Duration::from_secs(20),
+        request.cancel,
+    )
+    .map(|text| text.trim().to_string())
+    .filter(|text| !text.is_empty());
+    let file = request.folder.join("mame-needs.json");
+    if let Some(kept) = std::fs::File::open(&file)
+        .ok()
+        .and_then(|file| {
+            serde_json::from_reader::<_, KeptNeeds>(std::io::BufReader::new(file)).ok()
+        })
+        .filter(|kept| {
+            kept.program == request.executable && Some(&kept.version) == version.as_ref()
+        })
+    {
+        return Ok((kept.mame, kept.machines));
+    }
+    let (mame, machines) = listed(request)?;
+    let Some(version) = version else {
+        return Ok((mame, machines));
+    };
+    let kept = KeptNeeds {
+        program: request.executable.to_path_buf(),
+        version,
+        mame,
+        machines,
+    };
+    // A cache: when it cannot be written MAME is asked again next time.
+    if let Ok(new) = tempfile::NamedTempFile::new_in(request.folder)
+        && serde_json::to_writer(std::io::BufWriter::new(&new), &kept).is_ok()
+    {
+        let _ = new.persist(&file);
+    }
+    Ok((kept.mame, kept.machines))
+}
+
+/// Runs `-listxml` into a private file and reads it one game at a time.
+fn listed(request: &OverviewRequest<'_>) -> Result<(String, HashMap<String, Machine>), String> {
     let failed = |what: &str| format!("Your MAME could not be asked what its games need: {what}");
     let file =
         tempfile::NamedTempFile::new_in(request.folder).map_err(|e| failed(&e.to_string()))?;
@@ -267,13 +394,13 @@ fn set_name(container: &Path) -> Option<&str> {
 /// The pure decision, from what MAME needs and what the folders hold.
 pub(super) fn judge(
     machines: &HashMap<String, Machine>,
-    held: &HashMap<PathBuf, Vec<Held>>,
+    held: &HashMap<PathBuf, (String, Vec<Held>)>,
     collections: &[PathBuf],
 ) -> Vec<OverviewRow> {
     let mut sets: HashMap<&str, Vec<&Held>> = HashMap::new();
     let mut content: HashSet<(u64, &str)> = HashSet::new();
-    let mut games: Vec<&str> = Vec::new();
-    for (container, files) in held {
+    let mut games: BTreeMap<&str, (&Path, &str)> = BTreeMap::new();
+    for (container, (stamp, files)) in held {
         let Some(name) = set_name(container) else {
             continue;
         };
@@ -287,23 +414,32 @@ pub(super) fn judge(
             .parent()
             .is_some_and(|parent| collections.iter().any(|root| root == parent));
         if in_collection && !files.is_empty() {
-            games.push(name);
+            // A set may be there as a folder and as a ZIP: one row.
+            let own = (container.as_path(), stamp.as_str());
+            games
+                .entry(name)
+                .and_modify(|kept| *kept = (*kept).min(own))
+                .or_insert(own);
         }
     }
-    games.sort_unstable();
-    games.dedup();
     games
         .into_iter()
-        .filter_map(|set| match machines.get(set) {
-            Some(machine) if !machine.game => None,
-            Some(machine) => Some(one(set, machine, machines, &sets, &content)),
-            None => Some(OverviewRow {
-                set: set.to_string(),
-                title: set.to_string(),
-                condition: Condition::NeedsOtherMame,
-                missing: Vec::new(),
-                preliminary: false,
-            }),
+        .filter_map(|(set, (path, stamp))| {
+            let machine = machines.get(set);
+            if machine.is_some_and(|machine| !machine.game) {
+                return None;
+            }
+            let (files, missing) = machine
+                .map(|machine| one(set, machine, machines, &sets, &content))
+                .unwrap_or((SetFiles::OtherMame, Vec::new()));
+            Some(OverviewRow {
+                path: path.to_path_buf(),
+                stamp: stamp.to_string(),
+                files,
+                missing,
+                preliminary: machine.is_some_and(|machine| machine.preliminary),
+                ..OverviewRow::named(set, machine.map_or(set, |machine| &machine.title))
+            })
         })
         .collect()
 }
@@ -332,15 +468,16 @@ fn one(
     machines: &HashMap<String, Machine>,
     sets: &HashMap<&str, Vec<&Held>>,
     content: &HashSet<(u64, &str)>,
-) -> OverviewRow {
+) -> (SetFiles, Vec<String>) {
     let chain = chain(set, machines);
     let mut renamed = false;
+    let mut elsewhere = false;
     let mut unread = false;
-    let mut missing: BTreeMap<u8, (Condition, Vec<String>)> = BTreeMap::new();
-    let mut lacks = |rank: u8, condition: Condition, name: &str| {
+    let mut missing: BTreeMap<u8, (SetFiles, Vec<String>)> = BTreeMap::new();
+    let mut lacks = |rank: u8, files: SetFiles, name: &str| {
         missing
             .entry(rank)
-            .or_insert_with(|| (condition, Vec::new()))
+            .or_insert_with(|| (files, Vec::new()))
             .1
             .push(name.to_string());
     };
@@ -384,7 +521,7 @@ fn one(
                 continue;
             }
             if content.contains(&(rom.size, rom.crc32.as_str())) {
-                renamed = true;
+                elsewhere = true;
                 continue;
             }
             if places
@@ -409,16 +546,16 @@ fn one(
                     .any(|machine| {
                         machine.bios && machine.roms.iter().any(|r| r.crc32 == rom.crc32)
                     });
-            let (rank, condition) = if from_bios {
-                (0, Condition::SharedBiosMissing)
-            } else if device || rom.merged {
-                (1, Condition::ParentOrDeviceMissing)
+            let (rank, files) = if from_bios || device {
+                (0, SetFiles::BiosOrDeviceMissing)
+            } else if rom.merged {
+                (1, SetFiles::ParentMissing)
             } else if other_version {
-                (4, Condition::WrongRevision)
+                (4, SetFiles::WrongVersion)
             } else {
-                (3, Condition::Incomplete)
+                (3, SetFiles::RomsMissing)
             };
-            lacks(rank, condition, &rom.name);
+            lacks(rank, files, &rom.name);
         }
     }
     for disk in &machine.disks {
@@ -432,22 +569,22 @@ fn one(
                     .is_some_and(|name| name == disk)
             });
         if !there {
-            lacks(2, Condition::ChdMissing, disk);
+            lacks(2, SetFiles::DiskMissing, disk);
         }
     }
-    let (condition, files) = match missing.into_values().next() {
-        Some(first) => first,
-        None if unread => (Condition::NotChecked, Vec::new()),
-        None if renamed => (Condition::Corrected, Vec::new()),
-        None => (Condition::Ready, Vec::new()),
-    };
-    OverviewRow {
-        set: set.to_string(),
-        title: machine.title.clone(),
-        condition,
-        missing: files,
-        preliminary: machine.preliminary,
+    if let Some(first) = missing.into_values().next() {
+        return first;
     }
+    let files = if unread {
+        SetFiles::Unread
+    } else if elsewhere {
+        SetFiles::Recoverable
+    } else if renamed {
+        SetFiles::Repairable
+    } else {
+        SetFiles::Complete
+    };
+    (files, Vec::new())
 }
 
 #[cfg(test)]
@@ -518,6 +655,10 @@ mod tests {
                     r#"name="early""#,
                     &(rom("e", b"early-e-data--", "") + r#"<driver status="preliminary"/>"#),
                 ),
+                machine(
+                    r#"name="lent""#,
+                    &(rom("l", b"lent-l-data-data-data", "") + &rom("x", b"older-a", "")),
+                ),
                 machine(r#"name="unread""#, &rom("u", b"unread-u-data-data", "")),
             ]
             .concat()
@@ -531,51 +672,81 @@ mod tests {
         loose("disc", &[("d", b"disc-d-data-")]);
         loose("early", &[("e", b"early-e-data--")]);
         loose("unread", &[("older.u", b"unread-u-data-data")]);
+        loose("lent", &[("l", b"lent-l-data-data-data")]);
         loose("renamed", &[("x", b"a set this MAME does not know")]);
         std::fs::write(root.path().join("list.xml"), &xml).unwrap();
         let mame = root.path().join("mame");
-        std::fs::write(&mame, "#!/bin/sh\nexec cat \"${0%/*}/list.xml\"\n").unwrap();
-        std::fs::set_permissions(&mame, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let result = overview(
-            &OverviewRequest {
-                executable: &mame,
-                folder: &folder,
-                library: None,
-                collections: std::slice::from_ref(&games),
-                extra_rompaths: &[],
-                cancel: &AtomicBool::new(false),
-            },
-            &mut |_| {},
+        std::fs::write(
+            &mame,
+            "#!/bin/sh\ncase \"$*\" in *-version*) echo 0.264 ; exit ;; esac\n\
+             echo x >> \"${0%/*}/lists\"\nexec cat \"${0%/*}/list.xml\"\n",
         )
         .unwrap();
+        std::fs::set_permissions(&mame, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let look = || {
+            overview(
+                &OverviewRequest {
+                    executable: &mame,
+                    folder: &folder,
+                    library: None,
+                    collections: std::slice::from_ref(&games),
+                    extra_rompaths: &[],
+                    cancel: &AtomicBool::new(false),
+                },
+                &mut |_| {},
+            )
+            .unwrap()
+        };
+        let mut result = look();
         assert_eq!(result.mame, "0.264");
-        let said: BTreeMap<&str, (Condition, Vec<&str>)> = result
+        let said: BTreeMap<&str, (SetFiles, Vec<&str>)> = result
             .rows
             .iter()
             .map(|row| {
                 let missing = row.missing.iter().map(String::as_str).collect();
-                (row.set.as_str(), (row.condition, missing))
+                (row.set.as_str(), (row.files, missing))
             })
             .collect();
         let expected = BTreeMap::from([
-            ("good", (Condition::Ready, vec![])),
+            ("good", (SetFiles::Complete, vec![])),
             // A ZIP under the right name needs no help with its members' names.
-            ("older", (Condition::Ready, vec![])),
+            ("older", (SetFiles::Complete, vec![])),
             // Its only file is `good`'s, by name and size but never read.
-            ("holes", (Condition::Incomplete, vec!["a"])),
-            ("short", (Condition::Incomplete, vec!["gone"])),
-            ("other", (Condition::WrongRevision, vec!["o"])),
-            ("cart", (Condition::SharedBiosMissing, vec!["bios.1"])),
-            ("disc", (Condition::ChdMissing, vec!["big"])),
-            ("early", (Condition::Ready, vec![])),
-            ("unread", (Condition::NotChecked, vec![])),
-            ("renamed", (Condition::NeedsOtherMame, vec![])),
+            ("holes", (SetFiles::RomsMissing, vec!["a"])),
+            ("short", (SetFiles::RomsMissing, vec!["gone"])),
+            ("other", (SetFiles::WrongVersion, vec!["o"])),
+            ("cart", (SetFiles::BiosOrDeviceMissing, vec!["bios.1"])),
+            ("disc", (SetFiles::DiskMissing, vec!["big"])),
+            ("early", (SetFiles::Complete, vec![])),
+            // `x` is in older.zip, by its checksum.
+            ("lent", (SetFiles::Recoverable, vec![])),
+            ("unread", (SetFiles::Unread, vec![])),
+            ("renamed", (SetFiles::OtherMame, vec![])),
         ]);
         assert_eq!(said, expected);
         let early = result.rows.iter().find(|row| row.set == "early").unwrap();
         assert!(early.preliminary && !early.ready(), "complete, not working");
         assert_eq!(result.rows.iter().filter(|row| row.ready()).count(), 2);
-        assert_eq!(result.counts()["Files complete"], (3, 1));
+
+        // MAME's answer is kept while the set is as it was, and its list of
+        // games is not asked for again.
+        let at = |result: &Overview, set: &str| {
+            result.rows.iter().position(|row| row.set == set).unwrap()
+        };
+        for set in ["good", "cart"] {
+            let row = at(&result, set);
+            result.rows[row].verified = Some((Condition::Ready, String::new()));
+        }
+        loose("cart", &[("bios.1", b"bios-data")]);
+        rom_index::forget_fresh(&rom_index::file(&folder));
+        let mut again = look();
+        again.keep_answers_of(&result);
+        let row = &again.rows[at(&again, "good")];
+        assert!(row.verified_playable());
+        let row = &again.rows[at(&again, "cart")];
+        assert_eq!((row.files, &row.verified), (SetFiles::Complete, &None));
+        let lists = std::fs::read_to_string(root.path().join("lists")).unwrap();
+        assert_eq!(lists.lines().count(), 1);
     }
 }

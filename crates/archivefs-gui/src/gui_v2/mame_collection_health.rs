@@ -25,7 +25,7 @@ pub(super) use worker::run as run_worker_for_test;
 pub(super) fn show_read_only(
     ui: &mut egui::Ui,
     page: &mut HealthPage,
-    setup: impl FnOnce() -> PlayableSetup,
+    setup: impl Fn() -> PlayableSetup,
 ) {
     page.playable.show(ui, setup);
     page.show(ui);

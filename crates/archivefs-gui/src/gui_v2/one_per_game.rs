@@ -526,15 +526,20 @@ fn mame_program() -> Option<PathBuf> {
 /// The folders that hold the library's arcade sets, and the MAME to ask.
 /// No game folder is looked at here.
 pub(super) fn arcade_folders(library: &Library) -> super::mame_collection_health::PlayableSetup {
-    let collections: std::collections::BTreeSet<PathBuf> = library
+    let games: HashMap<i64, PathBuf> = library
         .games
         .iter()
         .filter(|game| game.platform.eq_ignore_ascii_case("arcade"))
-        .filter_map(|game| Some(game.archive.absolute_path.parent()?.to_path_buf()))
+        .map(|game| (game.archive.id, game.archive.absolute_path.clone()))
+        .collect();
+    let collections: std::collections::BTreeSet<PathBuf> = games
+        .values()
+        .filter_map(|path| Some(path.parent()?.to_path_buf()))
         .collect();
     super::mame_collection_health::PlayableSetup {
         executable: mame_program(),
         collections: collections.into_iter().collect(),
+        games,
     }
 }
 

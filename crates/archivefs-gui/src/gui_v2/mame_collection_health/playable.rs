@@ -1,42 +1,56 @@
 //! "Which arcade games can I play?": every set in the library's arcade
 //! folders against the installed MAME, at the top of the MAME page.
 //!
-//! The work runs on a background worker; the last result is kept in the cache
-//! folder, so opening the page shows it without looking at any game again.
+//! The list is made without running MAME on any game: it says what the files
+//! amount to. "Check with MAME" then asks MAME about each game shown, one
+//! after another, through the same check Play uses, so a game checked here
+//! also starts without waiting. All of it runs on background workers, and the
+//! last result is kept in the cache folder.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use archivefs_core::arcade_set_correction::ArcadeSetCondition as Condition;
 use archivefs_core::arcade_set_correction::overview::{
-    Overview, OverviewRequest, OverviewRow, label, overview,
+    Overview, OverviewRequest, OverviewRow, SetFiles, overview,
 };
+use archivefs_core::save_continuity::play_history::{PlayHistory, PlayOutcome};
 use eframe::egui;
 
 use crate::ui::{components as widgets, theme};
 
 const PAGE_SIZE: usize = 50;
 const KEPT: &str = "overview.json";
+/// How often a running check with MAME is written down.
+const KEEP_EVERY: Duration = Duration::from_secs(30);
+/// A game open for less was started, not played.
+const PLAYED_SECONDS: i64 = 60;
 
-/// The order they are shown in: what can be played, then what needs help.
-const CONDITIONS: [Condition; 9] = [
-    Condition::Ready,
-    Condition::Corrected,
-    Condition::SharedBiosMissing,
-    Condition::ParentOrDeviceMissing,
-    Condition::WrongRevision,
-    Condition::ChdMissing,
-    Condition::Incomplete,
-    Condition::NeedsOtherMame,
-    Condition::NotChecked,
-];
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Filter {
+    Files(SetFiles),
+    /// MAME marks the emulation as unfinished.
+    Unfinished,
+    /// MAME was asked and can start it.
+    CheckedPlayable,
+    /// MAME was asked and cannot.
+    CheckedNot,
+    Played,
+}
+
+struct Shown {
+    list: Overview,
+    played: HashSet<PathBuf>,
+}
 
 enum Message {
-    Kept(Option<Overview>),
+    Kept(Option<Shown>),
     Doing(String),
-    Done(Result<Overview, String>),
+    Done(Result<Shown, String>),
 }
 
 /// Where the arcade games are and which MAME plays them.
@@ -44,18 +58,71 @@ enum Message {
 pub(in crate::gui_v2) struct Setup {
     pub(in crate::gui_v2) executable: Option<PathBuf>,
     pub(in crate::gui_v2) collections: Vec<PathBuf>,
+    /// The library's arcade games, for what the play history says of them.
+    pub(in crate::gui_v2) games: HashMap<i64, PathBuf>,
+}
+
+enum Answer {
+    Of(PathBuf, Condition, String),
+    Ended,
+}
+
+/// A running check with MAME.
+struct Check {
+    receive: Receiver<Answer>,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    done: usize,
+    total: usize,
+    kept: Instant,
 }
 
 #[derive(Default)]
 pub(in crate::gui_v2) struct Playable {
     job: Option<(Receiver<Message>, Arc<AtomicBool>)>,
+    check: Option<Check>,
     asked_for_kept: bool,
     doing: Option<String>,
     problem: Option<String>,
     result: Option<Arc<Overview>>,
-    filter: Option<Condition>,
+    by_path: HashMap<PathBuf, usize>,
+    played: HashSet<PathBuf>,
+    counts: Counts,
+    filter: Option<Filter>,
     query: String,
     offset: usize,
+    /// The rows the filter and the search leave, found again only when one of
+    /// them or the list changed: there can be thirty thousand.
+    view: Option<Vec<usize>>,
+}
+
+/// Counted when the list changes, not for every frame.
+#[derive(Default)]
+struct Counts {
+    /// Sets in this state, and how many of them have unfinished emulation.
+    files: BTreeMap<SetFiles, (usize, usize)>,
+    ready: usize,
+    unfinished: usize,
+    checked_playable: usize,
+    checked_not: usize,
+    played: usize,
+}
+
+impl Counts {
+    fn of(list: &Overview, played: &HashSet<PathBuf>) -> Self {
+        let mut counts = Self::default();
+        for row in &list.rows {
+            let files = counts.files.entry(row.files).or_default();
+            files.0 += 1;
+            files.1 += usize::from(row.preliminary);
+            counts.ready += usize::from(row.ready());
+            counts.unfinished += usize::from(row.preliminary);
+            counts.checked_playable += usize::from(row.verified_playable());
+            counts.checked_not += usize::from(row.verified.is_some() && !row.verified_playable());
+            counts.played += usize::from(played.contains(&row.path));
+        }
+        counts
+    }
 }
 
 impl Drop for Playable {
@@ -63,22 +130,72 @@ impl Drop for Playable {
         if let Some((_, cancel)) = &self.job {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(check) = &self.check {
+            check.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
-fn kept_file(folder: &Path) -> PathBuf {
-    folder.join(KEPT)
+fn read_kept(folder: &Path) -> Option<Overview> {
+    serde_json::from_slice(&std::fs::read(folder.join(KEPT)).ok()?).ok()
 }
 
 fn keep(folder: &Path, result: &Overview) {
-    let next = kept_file(folder).with_extension("json.new");
+    let next = folder.join(KEPT).with_extension("json.new");
     if serde_json::to_vec(result).is_ok_and(|bytes| std::fs::write(&next, bytes).is_ok()) {
-        let _ = std::fs::rename(&next, kept_file(folder));
+        let _ = std::fs::rename(&next, folder.join(KEPT));
     }
 }
 
+/// Games the play history shows as played to a normal end.
+fn played(games: &HashMap<i64, PathBuf>) -> HashSet<PathBuf> {
+    let Ok(history) = PlayHistory::open_default() else {
+        return HashSet::new();
+    };
+    history
+        .recently_played(usize::MAX)
+        .iter()
+        .filter(|entry| entry.outcome == PlayOutcome::Exited)
+        .filter(|entry| entry.duration_seconds.unwrap_or(0) >= PLAYED_SECONDS)
+        .filter_map(|entry| games.get(&entry.library_id?).cloned())
+        .collect()
+}
+
+fn make_list(
+    setup: &Setup,
+    cancel: &AtomicBool,
+    doing: &mut dyn FnMut(&str),
+) -> Result<Overview, String> {
+    let folder = archivefs_core::arcade_set_correction::play_folder()?;
+    let executable = setup
+        .executable
+        .as_deref()
+        .ok_or("Choose the MAME program in Emulator Setup first.")?;
+    let (extras, _) = crate::arcade_mame_probe::configured_extra_rompaths();
+    let library = archivefs_core::default_database_path()
+        .ok()
+        .filter(|path| path.is_file());
+    let mut result = overview(
+        &OverviewRequest {
+            executable,
+            folder: &folder,
+            library: library.as_deref(),
+            collections: &setup.collections,
+            extra_rompaths: &extras,
+            cancel,
+        },
+        doing,
+    )?;
+    if let Some(earlier) = read_kept(&folder) {
+        result.keep_answers_of(&earlier);
+    }
+    keep(&folder, &result);
+    Ok(result)
+}
+
 impl Playable {
-    fn start(&mut self, setup: Option<Setup>, context: &egui::Context) {
+    /// Makes the list anew, or only shows the one kept.
+    fn start(&mut self, setup: Setup, anew: bool, context: &egui::Context) {
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.job = Some((receive, cancel.clone()));
@@ -89,76 +206,161 @@ impl Playable {
                 let _ = send.send(message);
                 context.request_repaint();
             };
-            let folder = archivefs_core::arcade_set_correction::play_folder();
-            let Some(setup) = setup else {
-                let kept = folder
-                    .ok()
-                    .and_then(|folder| std::fs::read(kept_file(&folder)).ok())
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-                tell(Message::Kept(kept));
-                return;
+            let shown = |list| Shown {
+                list,
+                played: played(&setup.games),
             };
-            let result = folder.and_then(|folder| {
-                let executable = setup
-                    .executable
-                    .ok_or("Choose the MAME program in Emulator Setup first.")?;
-                let (extras, _) = crate::arcade_mame_probe::configured_extra_rompaths();
-                let library = archivefs_core::default_database_path()
+            if anew {
+                let result = make_list(&setup, &cancel, &mut |doing| {
+                    tell(Message::Doing(doing.to_string()));
+                });
+                tell(Message::Done(result.map(shown)));
+            } else {
+                let kept = archivefs_core::arcade_set_correction::play_folder()
                     .ok()
-                    .filter(|path| path.is_file());
-                let result = overview(
-                    &OverviewRequest {
-                        executable: &executable,
-                        folder: &folder,
-                        library: library.as_deref(),
-                        collections: &setup.collections,
-                        extra_rompaths: &extras,
-                        cancel: &cancel,
-                    },
-                    &mut |doing| tell(Message::Doing(doing.to_string())),
-                )?;
-                keep(&folder, &result);
-                Ok(result)
-            });
-            tell(Message::Done(result));
+                    .and_then(|folder| read_kept(&folder));
+                tell(Message::Kept(kept.map(shown)));
+            }
         });
+    }
+
+    /// Asks MAME about each of these sets, in this order.
+    fn check_with_mame(&mut self, executable: PathBuf, sets: Vec<PathBuf>, ctx: &egui::Context) {
+        let (send, receive) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        self.check = Some(Check {
+            receive,
+            cancel: cancel.clone(),
+            pause: pause.clone(),
+            done: 0,
+            total: sets.len(),
+            kept: Instant::now(),
+        });
+        let ctx = ctx.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let stopped = || cancel.load(Ordering::Relaxed);
+            for set in sets {
+                while pause.load(Ordering::Relaxed) && !stopped() {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                if stopped() {
+                    break;
+                }
+                let answer = crate::arcade_mame_probe::with_blocking(&cancel, || {
+                    crate::arcade_mame_probe::lookup(&executable, &set)
+                });
+                let (condition, said) = match answer {
+                    Some(crate::arcade_mame_probe::Lookup::Done(probe)) => {
+                        (probe.condition, probe.verdict.blockers.join(" "))
+                    }
+                    Some(crate::arcade_mame_probe::Lookup::Checking) => continue,
+                    None => (Condition::NotChecked, "This is not a plain set.".into()),
+                };
+                if send.send(Answer::Of(set, condition, said)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            let _ = send.send(Answer::Ended);
+            ctx.request_repaint();
+        });
+    }
+
+    fn set_result(&mut self, shown: Shown) {
+        self.by_path = shown
+            .list
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(at, row)| (row.path.clone(), at))
+            .collect();
+        self.counts = Counts::of(&shown.list, &shown.played);
+        self.view = None;
+        self.played = shown.played;
+        self.result = Some(Arc::new(shown.list));
+        self.offset = 0;
     }
 
     fn poll(&mut self) {
         while let Some((receive, _)) = &self.job {
-            match receive.try_recv() {
-                Ok(Message::Doing(doing)) => self.doing = Some(doing),
-                Ok(Message::Kept(kept)) => {
-                    self.result = kept.map(Arc::new);
-                    self.job = None;
+            let ended = match receive.try_recv() {
+                Ok(Message::Doing(doing)) => {
+                    self.doing = Some(doing);
+                    continue;
                 }
-                Ok(Message::Done(result)) => {
-                    match result {
-                        Ok(result) => {
-                            self.result = Some(Arc::new(result));
-                            self.offset = 0;
-                        }
-                        Err(problem) => self.problem = Some(problem),
-                    }
-                    self.doing = None;
-                    self.job = None;
-                }
+                Ok(Message::Kept(kept)) => kept.map(Ok),
+                Ok(Message::Done(result)) => Some(result),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.problem = Some("The check stopped unexpectedly. Try again.".into());
-                    self.doing = None;
-                    self.job = None;
+                    Some(Err("The check stopped unexpectedly. Try again.".into()))
+                }
+            };
+            match ended {
+                Some(Ok(shown)) => self.set_result(shown),
+                Some(Err(problem)) => self.problem = Some(problem),
+                None => {}
+            }
+            self.doing = None;
+            self.job = None;
+        }
+        self.poll_check();
+    }
+
+    fn poll_check(&mut self) {
+        let Some(check) = &mut self.check else { return };
+        let mut answers = Vec::new();
+        let mut ended = false;
+        loop {
+            match check.receive.try_recv() {
+                Ok(Answer::Of(path, condition, said)) => answers.push((path, condition, said)),
+                Ok(Answer::Ended) | Err(mpsc::TryRecvError::Disconnected) => {
+                    ended = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        check.done += answers.len();
+        let write = ended || check.kept.elapsed() >= KEEP_EVERY;
+        if write {
+            check.kept = Instant::now();
+        }
+        if let (false, Some(result)) = (answers.is_empty(), &mut self.result) {
+            let list = Arc::make_mut(result);
+            for (path, condition, said) in answers {
+                if let Some(row) = self
+                    .by_path
+                    .get(&path)
+                    .and_then(|at| list.rows.get_mut(*at))
+                {
+                    // "Could not be asked" is no answer.
+                    row.verified =
+                        (condition != Condition::NotChecked).then_some((condition, said));
                 }
             }
+            self.counts = Counts::of(list, &self.played);
+            self.view = None;
+        }
+        if let (true, Some(result)) = (write, &self.result) {
+            let result = result.clone();
+            crate::gui_v2::backend::spawn_worker(move || {
+                if let Ok(folder) = archivefs_core::arcade_set_correction::play_folder() {
+                    keep(&folder, &result);
+                }
+            });
+        }
+        if ended {
+            self.check = None;
         }
     }
 
-    /// `setup` is asked for only when the check is started.
-    pub(in crate::gui_v2) fn show(&mut self, ui: &mut egui::Ui, setup: impl FnOnce() -> Setup) {
+    /// `setup` is asked for only when something is started.
+    pub(in crate::gui_v2) fn show(&mut self, ui: &mut egui::Ui, setup: impl Fn() -> Setup) {
         self.poll();
         if !self.asked_for_kept {
             self.asked_for_kept = true;
-            self.start(None, ui.ctx());
+            self.start(setup(), false, ui.ctx());
         }
         widgets::section_header(
             ui,
@@ -167,20 +369,15 @@ impl Playable {
                 "Compares your arcade folders with what your own MAME needs. Games are never changed.",
             ),
         );
-        let running = self.job.is_some();
         ui.horizontal_wrapped(|ui| {
             let label = if self.result.is_some() {
-                "Check my arcade games again"
+                "Look at my arcade folders again"
             } else {
-                "Check my arcade games"
+                "Look at my arcade games"
             };
-            if ui
-                .add_enabled(
-                    !running,
-                    egui::Button::new(label).fill(theme::primary_action_fill(ui)),
-                )
-                .clicked()
-            {
+            let idle = self.job.is_none() && self.check.is_none();
+            let button = egui::Button::new(label).fill(theme::primary_action_fill(ui));
+            if ui.add_enabled(idle, button).clicked() {
                 let setup = setup();
                 if setup.collections.is_empty() {
                     self.problem = Some(
@@ -188,7 +385,7 @@ impl Playable {
                             .into(),
                     );
                 } else {
-                    self.start(Some(setup), ui.ctx());
+                    self.start(setup, true, ui.ctx());
                 }
             }
             if let (Some((_, cancel)), Some(doing)) = (&self.job, &self.doing) {
@@ -203,38 +400,125 @@ impl Playable {
             ui.colored_label(ui.visuals().warn_fg_color, problem);
         }
         if let Some(result) = self.result.clone() {
-            self.show_result(ui, &result);
+            self.show_result(ui, &result, &setup);
         }
         ui.separator();
     }
 
-    fn show_result(&mut self, ui: &mut egui::Ui, result: &Overview) {
-        let ready = result.rows.iter().filter(|row| row.ready()).count();
-        let repairable = result.rows.iter().filter(|row| row.repairable()).count();
-        ui.strong(format!(
-            "{ready} of {} games look ready to play with your MAME {}; {repairable} more should be repairable",
-            result.rows.len(),
-            result.mame
-        ));
-        ui.label("This is a forecast from file names, sizes and checksums. When you open a game, MAME checks it, and EmuWiz repairs what it can. A repaired game that MAME marks as not working yet still may not play.");
-        let counts = result.counts();
+    fn filters(&mut self, ui: &mut egui::Ui, sets: usize) {
+        let mut chosen = self.filter;
+        let mut choose = |ui: &mut egui::Ui, filter: Option<Filter>, label: String| {
+            if ui.selectable_label(chosen == filter, label).clicked() {
+                chosen = filter;
+            }
+        };
         ui.horizontal_wrapped(|ui| {
-            let mut choose = |ui: &mut egui::Ui, filter: Option<Condition>, label: String| {
-                if ui.selectable_label(self.filter == filter, label).clicked() {
-                    self.filter = filter;
-                    self.offset = 0;
-                }
-            };
-            choose(ui, None, format!("All {}", result.rows.len()));
-            for condition in CONDITIONS {
-                if let Some(count) = counts.get(label(condition)) {
-                    choose(ui, Some(condition), chip(label(condition), *count));
+            ui.label("Files:");
+            choose(ui, None, format!("All {sets}"));
+            for files in SetFiles::ALL {
+                if let Some(count) = self.counts.files.get(&files) {
+                    choose(ui, Some(Filter::Files(files)), chip(files.label(), *count));
                 }
             }
         });
-        if self.filter == Some(Condition::NotChecked) {
-            ui.label("These have files under other names that were never read. Open a game, or scan your library, and EmuWiz checks them.");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Game:");
+            for (filter, label, count) in [
+                (
+                    Filter::CheckedPlayable,
+                    "MAME can start it",
+                    self.counts.checked_playable,
+                ),
+                (
+                    Filter::CheckedNot,
+                    "MAME cannot start it",
+                    self.counts.checked_not,
+                ),
+                (
+                    Filter::Unfinished,
+                    "Not fully working in this MAME",
+                    self.counts.unfinished,
+                ),
+                (Filter::Played, "Played in EmuWiz", self.counts.played),
+            ] {
+                choose(ui, Some(filter), format!("{label} {count}"));
+            }
+        });
+        if chosen != self.filter {
+            self.filter = chosen;
+            self.offset = 0;
+            self.view = None;
         }
+    }
+
+    fn check_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        result: &Overview,
+        matching: &[usize],
+        setup: &dyn Fn() -> Setup,
+    ) {
+        if let Some(check) = &self.check {
+            let paused = check.pause.load(Ordering::Relaxed);
+            ui.horizontal_wrapped(|ui| {
+                let part = check.done as f32 / check.total.max(1) as f32;
+                let text = format!("{} of {} checked with MAME", check.done, check.total);
+                ui.add(egui::ProgressBar::new(part).desired_width(240.0).text(text));
+                if ui
+                    .button(if paused { "Continue" } else { "Pause" })
+                    .clicked()
+                {
+                    check.pause.store(!paused, Ordering::Relaxed);
+                }
+                if ui.button("Cancel").clicked() {
+                    check.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            return;
+        }
+        let unchecked = matching
+            .iter()
+            .map(|at| &result.rows[*at])
+            .filter(|row| row.verified.is_none());
+        let sets = unchecked.clone().count();
+        if sets == 0 {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let label = format!("Check these {sets} with MAME");
+            if ui
+                .add_enabled(self.job.is_none(), egui::Button::new(label))
+                .clicked()
+            {
+                match setup().executable {
+                    Some(executable) => {
+                        let sets = unchecked.map(|row| row.path.clone()).collect();
+                        self.check_with_mame(executable, sets, ui.ctx());
+                    }
+                    None => {
+                        self.problem =
+                            Some("Choose the MAME program in Emulator Setup first.".into());
+                    }
+                }
+            }
+            ui.weak("Runs in the background. You can pause it, and what was checked is kept.");
+        });
+    }
+
+    fn show_result(&mut self, ui: &mut egui::Ui, result: &Overview, setup: &dyn Fn() -> Setup) {
+        let ready = self.counts.ready;
+        let repairable = [SetFiles::Repairable, SetFiles::Recoverable]
+            .iter()
+            .filter_map(|files| self.counts.files.get(files))
+            .map(|(sets, _)| sets)
+            .sum::<usize>();
+        ui.strong(format!(
+            "{ready} of {} games look ready to play with your MAME {}; {repairable} sets should be repairable",
+            result.rows.len(),
+            result.mame
+        ));
+        ui.label("A complete set is not always a working game: the first line is about your files, the second about the game. File states come from names, sizes and checksums until MAME has checked the set.");
+        self.filters(ui, result.rows.len());
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Find an arcade game")
@@ -242,77 +526,104 @@ impl Playable {
         );
         if search.changed() {
             self.offset = 0;
+            self.view = None;
         }
-        let matching = matching(&result.rows, self.filter, &self.query);
+        let matching = self
+            .view
+            .take()
+            .unwrap_or_else(|| matching(&result.rows, &self.played, self.filter, &self.query));
+        self.check_controls(ui, result, &matching, setup);
         self.offset = self
             .offset
             .min(matching.len().saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
-        for row in matching.iter().skip(self.offset).take(PAGE_SIZE) {
+        for at in matching.iter().skip(self.offset).take(PAGE_SIZE) {
+            let row = &result.rows[*at];
             ui.horizontal_wrapped(|ui| {
                 ui.strong(super::view::text(&row.title));
                 ui.weak(&row.set);
-                ui.label(explain(row));
+                ui.label(explain(row, self.played.contains(&row.path)));
             });
         }
         if matching.len() > PAGE_SIZE {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(self.offset > 0, egui::Button::new("Previous games"))
-                    .clicked()
-                {
-                    self.offset = self.offset.saturating_sub(PAGE_SIZE);
-                }
-                let more = self.offset + PAGE_SIZE < matching.len();
-                if ui
-                    .add_enabled(more, egui::Button::new("Next games"))
-                    .clicked()
-                {
-                    self.offset += PAGE_SIZE;
-                }
-                ui.label(format!(
-                    "{}–{} of {}",
-                    self.offset + 1,
-                    (self.offset + PAGE_SIZE).min(matching.len()),
-                    matching.len()
-                ));
-            });
+            self.pages(ui, matching.len());
         }
+        self.view = Some(matching);
+    }
+
+    fn pages(&mut self, ui: &mut egui::Ui, sets: usize) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.offset > 0, egui::Button::new("Previous games"))
+                .clicked()
+            {
+                self.offset = self.offset.saturating_sub(PAGE_SIZE);
+            }
+            let more = self.offset + PAGE_SIZE < sets;
+            if ui
+                .add_enabled(more, egui::Button::new("Next games"))
+                .clicked()
+            {
+                self.offset += PAGE_SIZE;
+            }
+            let last = (self.offset + PAGE_SIZE).min(sets);
+            ui.label(format!("{}–{last} of {sets}", self.offset + 1));
+        });
     }
 }
 
-fn matching<'a>(
-    rows: &'a [OverviewRow],
-    filter: Option<Condition>,
+fn matching(
+    rows: &[OverviewRow],
+    played: &HashSet<PathBuf>,
+    filter: Option<Filter>,
     query: &str,
-) -> Vec<&'a OverviewRow> {
+) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     rows.iter()
-        .filter(|row| filter.is_none_or(|filter| row.condition == filter))
-        .filter(|row| {
+        .enumerate()
+        .filter(|(_, row)| match filter {
+            None => true,
+            Some(Filter::Files(files)) => row.files == files,
+            Some(Filter::Unfinished) => row.preliminary,
+            Some(Filter::CheckedPlayable) => row.verified_playable(),
+            Some(Filter::CheckedNot) => row.verified.is_some() && !row.verified_playable(),
+            Some(Filter::Played) => played.contains(&row.path),
+        })
+        .filter(|(_, row)| {
             query.is_empty()
                 || row.set.contains(&query)
                 || row.title.to_lowercase().contains(&query)
         })
+        .map(|(at, _)| at)
         .collect()
 }
 
 fn chip(label: &str, (sets, preliminary): (usize, usize)) -> String {
     match preliminary {
         0 => format!("{label} {sets}"),
-        _ => format!("{label} {sets} ({preliminary} not working in this MAME yet)"),
+        _ => format!("{label} {sets} ({preliminary} not fully working)"),
     }
 }
 
-fn explain(row: &OverviewRow) -> String {
-    let said = missing(row);
+/// The files, then the game: two facts, each in its own sentence.
+fn explain(row: &OverviewRow, played: bool) -> String {
+    let mut said = vec![match &row.verified {
+        Some((Condition::Ready, _)) => "Complete set, checked by MAME".to_string(),
+        Some((Condition::Corrected, _)) => "Repaired for MAME; your files are unchanged".into(),
+        Some((condition, why)) if why.is_empty() => condition.label().into(),
+        Some((_, why)) => why.trim_end_matches('.').into(),
+        None => files(row),
+    }];
     if row.preliminary {
-        return format!("{said}. Not working in this MAME yet");
+        said.push("MAME marks this game as not fully working".into());
     }
-    said
+    if played {
+        said.push("Played in EmuWiz".into());
+    }
+    said.join(". ")
 }
 
-fn missing(row: &OverviewRow) -> String {
-    let label = row.label();
+fn files(row: &OverviewRow) -> String {
+    let label = row.files.label();
     if row.missing.is_empty() {
         return label.to_string();
     }
@@ -325,76 +636,4 @@ fn missing(row: &OverviewRow) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(set: &str, title: &str, condition: Condition, missing: &[&str]) -> OverviewRow {
-        OverviewRow {
-            set: set.into(),
-            title: title.into(),
-            condition,
-            missing: missing.iter().map(|name| name.to_string()).collect(),
-            preliminary: false,
-        }
-    }
-
-    #[test]
-    fn games_are_found_by_condition_and_title_and_say_what_is_missing() {
-        let rows = [
-            row("mk2", "Mortal Kombat II", Condition::Corrected, &[]),
-            row(
-                "umk3",
-                "Ultimate Mortal Kombat 3",
-                Condition::Incomplete,
-                &["a", "b", "c", "d"],
-            ),
-        ];
-        assert_eq!(matching(&rows, None, "kombat").len(), 2);
-        assert_eq!(matching(&rows, Some(Condition::Corrected), "").len(), 1);
-        assert_eq!(explain(&rows[0]), "Should be repairable");
-        let early = OverviewRow {
-            preliminary: true,
-            ..rows[0].clone()
-        };
-        assert_eq!(
-            explain(&early),
-            "Should be repairable. Not working in this MAME yet"
-        );
-        assert_eq!(
-            chip("Should be repairable", (1642, 659)),
-            "Should be repairable 1642 (659 not working in this MAME yet)"
-        );
-        assert_eq!(explain(&rows[1]), "Files missing: a, b, c and 1 more");
-    }
-
-    #[test]
-    fn every_condition_has_a_place_and_the_page_shows_the_counts() {
-        let rows: Vec<_> = CONDITIONS
-            .iter()
-            .enumerate()
-            .map(|(at, condition)| row(&format!("g{at}"), "Game", *condition, &[]))
-            .collect();
-        let result = Overview {
-            mame: "0.264".into(),
-            rows,
-        };
-        assert_eq!(
-            result.counts().len(),
-            CONDITIONS.len(),
-            "labels are distinct"
-        );
-        let context = egui::Context::default();
-        let mut page = Playable {
-            asked_for_kept: true,
-            result: Some(Arc::new(result)),
-            ..Default::default()
-        };
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
-            page.show(ui, Setup::default);
-        });
-        let text = format!("{:?}", output.shapes);
-        assert!(text.contains(
-            "1 of 9 games look ready to play with your MAME 0.264; 1 more should be repairable"
-        ));
-    }
-}
+mod tests;

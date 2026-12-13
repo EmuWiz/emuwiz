@@ -114,14 +114,14 @@ pub(super) struct Held {
 pub(super) fn held(
     folder: &Path,
     roots: &[PathBuf],
-) -> std::collections::HashMap<PathBuf, Vec<Held>> {
-    let mut held = std::collections::HashMap::<PathBuf, Vec<Held>>::new();
+) -> std::collections::HashMap<PathBuf, (String, Vec<Held>)> {
+    let mut held = std::collections::HashMap::<PathBuf, (String, Vec<Held>)>::new();
     let Some(connection) = open(&file(folder)) else {
         return held;
     };
     for root in roots {
         let Ok(mut statement) = connection.prepare(
-            "SELECT c.path, f.name, f.size, f.crc32 FROM files f
+            "SELECT c.path, f.name, f.size, f.crc32, c.stamp FROM files f
              JOIN containers c ON c.id = f.container WHERE c.root = ?1",
         ) else {
             continue;
@@ -132,11 +132,13 @@ pub(super) fn held(
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
             ))
         });
-        for (path, name, size, crc32) in rows.into_iter().flatten().flatten() {
+        for (path, name, size, crc32, stamp) in rows.into_iter().flatten().flatten() {
             held.entry(PathBuf::from(std::ffi::OsString::from_vec(path)))
-                .or_default()
+                .or_insert_with(|| (stamp, Vec::new()))
+                .1
                 .push(Held {
                     name,
                     size: size.unsigned_abs(),
