@@ -8,9 +8,10 @@
 //! What goes in, checked again at every Play (never trusted from the page):
 //! - the game file is the one the cheats were saved for (its SHA-256, read
 //!   now, names the store file);
-//! - each cheat is on, was seen working, and is a freeze (RetroArch writes a
-//!   cheat every frame while it is on, so a set-once cheat would become an
-//!   untested freeze: it is left out and the page says why);
+//! - at least one cheat is on, and each was seen working. A freeze that is on
+//!   is held from the start. The game's other freezes go in turned off, and a
+//!   set-once cheat is never held: both can be switched or used once while the
+//!   game runs (`launch::cheat_runtime_retroarch::live`);
 //! - its machine's rule is for the core being launched, the game passes that
 //!   machine's content rule (a game with a save chip is never changed), the
 //!   place is in writable work RAM, and the cheat was verified on this exact
@@ -28,9 +29,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::cheat_store::{CheatStore, GameKey, KIND_FREEZE, SavedCheat, real_dir};
+use super::cheat_store::{CheatStore, GameKey, KIND_FREEZE, KIND_SET_ONCE, SavedCheat, real_dir};
 use super::native_export::{self, ExportRule};
-use super::{disc_key, pine, profiles};
+use super::{disc_key, pine, profiles, workshop};
+use crate::launch::cheat_runtime_retroarch::live::LiveCheat;
 
 /// What Play will do with this game's cheats.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,18 +43,30 @@ pub struct PlayCheats {
     pub source: Option<PathBuf>,
     /// Turned on and usable with this core: RetroArch applies them on load.
     pub included: Vec<SavedCheat>,
+    /// In the cheat file but not held at the start: set-once cheats, and
+    /// this game's other freezes. Switched or used while the game runs.
+    pub ready: Vec<SavedCheat>,
     /// Turned on but not used in this launch, with the reason in words.
     pub left_out: Vec<(SavedCheat, String)>,
     /// The `.cht` (handler-1) addresses of `included` cheats in an original
     /// Game Boy game's work RAM bank 1: the launch writes them turned off and
     /// turns them on only after its own memory-map check (owner 2026-12-03).
+    /// Those of `ready` cheats are in it too.
     pub gb_bank1_wires: Vec<u32>,
+    /// `included`, then `ready`, as the launch switches them.
+    pub live: Vec<LiveCheat>,
 }
 
 impl PlayCheats {
     /// One line for the Play button's caption.
     pub fn summary(&self) -> String {
         match (self.included.len(), self.left_out.len()) {
+            (0, 0) if !self.ready.is_empty() => {
+                "Plays with your cheats ready to use in the game.".into()
+            }
+            (0, n) if !self.ready.is_empty() => format!(
+                "Plays with your cheats ready to use in the game; {n} cannot be used with this emulator."
+            ),
             (0, 0) => "No cheats are on for this game.".into(),
             (0, n) => format!(
                 "{n} cheat{} on, but none can be used with this emulator.",
@@ -71,9 +85,9 @@ fn s(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// Why a set-once cheat is not part of a Play launch yet.
-pub const SET_ONCE_IN_PLAY: &str = "it changes the value once; during Play RetroArch can only \
-     hold a value, so use it from Cheat Finder for now";
+/// What a page says about a set-once cheat.
+pub const SET_ONCE_IN_PLAY: &str = "it changes the value once, so it is never held; \
+     use it once while the game runs";
 
 /// A file's SHA-256, hex (read only).
 pub fn file_sha256(path: &Path) -> Result<String, String> {
@@ -110,17 +124,20 @@ fn reason_left_out(
             rule.folder
         ));
     }
-    if c.kind != KIND_FREEZE {
-        return Some(SET_ONCE_IN_PLAY.into());
-    }
     if !rule.allows(content) {
         return Some(
             "this game file is one EmuWiz may only search (for example, it has a save chip)".into(),
         );
     }
+    // A set-once cheat is held by RetroArch for a few frames only, when the
+    // person asks for it; every other rule is the same.
+    let mut as_entry = c.clone();
+    if c.kind == KIND_SET_ONCE {
+        as_entry.kind = KIND_FREEZE.into();
+    }
     let chosen = native_export::choose_in(
         rule,
-        std::slice::from_ref(c),
+        std::slice::from_ref(&as_entry),
         Some(core_sha256),
         native_export::Use::Play,
     );
@@ -139,11 +156,8 @@ pub fn prepare(
     core_file: &Path,
 ) -> Result<Option<PlayCheats>, String> {
     let key = GameKey::of_file(content)?;
-    let on: Vec<SavedCheat> = store
-        .list(&key)?
-        .into_iter()
-        .filter(|c| c.enabled)
-        .collect();
+    let (on, off): (Vec<SavedCheat>, Vec<SavedCheat>) =
+        store.list(&key)?.into_iter().partition(|c| c.enabled);
     if on.is_empty() {
         return Ok(None);
     }
@@ -152,8 +166,10 @@ pub fn prepare(
         game_sha256: key.sha_hex(),
         source: None,
         included: Vec::new(),
+        ready: Vec::new(),
         left_out: Vec::new(),
         gb_bank1_wires: Vec::new(),
+        live: Vec::new(),
     };
     let mut rule_used: Option<&'static ExportRule> = None;
     for c in on {
@@ -168,7 +184,11 @@ pub fn prepare(
                         .push((c, "it was made for another machine on the same core".into())),
                     _ => {
                         rule_used = rule;
-                        play.included.push(c);
+                        if c.kind == KIND_SET_ONCE {
+                            play.ready.push(c);
+                        } else {
+                            play.included.push(c);
+                        }
                     }
                 }
             }
@@ -176,15 +196,36 @@ pub fn prepare(
         }
     }
     if let Some(rule) = rule_used {
-        for c in &play.included {
+        // The game's other cheats, off until asked for. One that cannot be
+        // used needs no words: the person did not turn it on.
+        play.ready.extend(off.into_iter().filter(|c| {
+            native_export::rule_for(&c.profile) == Some(rule)
+                && reason_left_out(c, core_stem, &core_sha256, content, Some(rule)).is_none()
+        }));
+        let all: Vec<SavedCheat> = play.included.iter().chain(&play.ready).cloned().collect();
+        for c in &all {
             let writes = native_export::cht_writes_in(rule, c, native_export::Use::Play)?;
             // A cheat is turned on whole: all its writes wait for the check
             // when any of them is in bank 1.
             if !native_export::gb_bank1_wires(rule, &writes).is_empty() {
                 play.gb_bank1_wires.extend(writes.iter().map(|w| w.address));
             }
+            let mut bytes = Vec::new();
+            for op in c.ops() {
+                let value = workshop::stored_value(&op.ty, op.value)
+                    .ok_or_else(|| format!("its type {} is not known", op.ty))?;
+                bytes.extend((op.address..).zip(value.bytes()));
+            }
+            play.live.push(LiveCheat {
+                name: c.name.clone(),
+                once: c.kind == KIND_SET_ONCE,
+                start_on: c.enabled && c.kind != KIND_SET_ONCE,
+                profile: c.profile.clone(),
+                writes,
+                bytes,
+            });
         }
-        play.source = Some(write_source(store_root, &key, rule, &play.included)?);
+        play.source = Some(write_source(store_root, &key, rule, &all)?);
     }
     Ok(Some(play))
 }

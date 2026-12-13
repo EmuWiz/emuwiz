@@ -131,6 +131,11 @@ struct Fake {
     replies: std::collections::VecDeque<String>,
     contentless: usize,
     dead_after_toggle: bool,
+    /// RetroArch's log of switches.
+    log: std::collections::VecDeque<(u32, String)>,
+    /// Commands since the last `GET_STATUS` round trips: RetroArch takes one
+    /// cheat command per frame (measured).
+    trips: usize,
 }
 
 impl Fake {
@@ -149,6 +154,8 @@ impl Fake {
             replies: Default::default(),
             contentless: 0,
             dead_after_toggle: false,
+            log: Default::default(),
+            trips: 2,
         }
     }
 }
@@ -165,7 +172,15 @@ impl Link for Fake {
             }
         }
         let mut words = command.split(' ');
-        match words.next().unwrap() {
+        let word = words.next().unwrap();
+        if word.starts_with("CHEAT_") {
+            if std::mem::take(&mut self.trips) < 2 {
+                return Ok(()); // lost: too soon after the last one
+            }
+        } else if word == "GET_STATUS" {
+            self.trips += 1;
+        }
+        match word {
             "GET_STATUS" if self.contentless > 0 => {
                 self.contentless -= 1;
                 self.replies.push_back(CONTENTLESS.into());
@@ -200,11 +215,23 @@ impl Link for Fake {
             "CHEAT_TOGGLE" => self.cheats[self.index].2 ^= true,
             other => return Err(format!("unexpected command {other}")),
         }
+        if word.starts_with("CHEAT_") {
+            let on = if self.cheats[self.index].2 {
+                "on"
+            } else {
+                "off"
+            };
+            self.log.push_back((self.index as u32, on.into()));
+        }
         Ok(())
     }
 
     fn line(&mut self, _: Instant) -> Result<Option<String>, String> {
         Ok(self.replies.pop_front())
+    }
+
+    fn switched(&mut self, _: Instant) -> Result<Option<(u32, String)>, String> {
+        Ok(self.log.pop_front())
     }
 }
 
@@ -216,7 +243,7 @@ fn toggles() -> Vec<Toggle> {
 fn the_cheats_are_turned_on_only_after_the_map_check_and_read_back() {
     let mut fake = Fake::new();
     fake.contentless = 2;
-    run(&mut fake, 0x1234, &toggles()).unwrap();
+    run(&mut fake, &mut Switches::default(), 0x1234, &toggles()).unwrap();
     assert_eq!(fake.wram[0x1348], 0x99);
     assert_eq!(fake.wram[0x1360], 99);
     let first_toggle = fake
@@ -250,7 +277,8 @@ fn the_cheats_are_turned_on_only_after_the_map_check_and_read_back() {
 }
 
 fn refused(mut fake: Fake, crc: u32) -> String {
-    let Failure::Off(why) = run(&mut fake, crc, &toggles()).unwrap_err() else {
+    let Failure::Off(why) = run(&mut fake, &mut Switches::default(), crc, &toggles()).unwrap_err()
+    else {
         panic!("nothing was turned on, so nothing may be on");
     };
     assert!(
@@ -277,7 +305,9 @@ fn another_game_or_map_turns_nothing_on() {
 fn a_toggle_that_does_not_read_back_is_reported() {
     let mut fake = Fake::new();
     fake.cheats[1].1 = 0x11; // RetroArch holds something else
-    let Failure::Off(why) = run(&mut fake, 0x1234, &toggles()).unwrap_err() else {
+    let Failure::Off(why) =
+        run(&mut fake, &mut Switches::default(), 0x1234, &toggles()).unwrap_err()
+    else {
         panic!("it was turned back off");
     };
     assert!(why.contains("Money"), "{why}");
@@ -290,7 +320,9 @@ fn a_toggle_that_does_not_read_back_is_reported() {
 fn a_later_failure_turns_the_earlier_cheats_back_off() {
     let mut fake = Fake::new();
     fake.cheats[2].1 = 0x11; // the second bank-1 entry never reads back
-    let Failure::Off(why) = run(&mut fake, 0x1234, &toggles()).unwrap_err() else {
+    let Failure::Off(why) =
+        run(&mut fake, &mut Switches::default(), 0x1234, &toggles()).unwrap_err()
+    else {
         panic!("both were turned back off");
     };
     assert!(why.contains("Balls"), "{why}");
@@ -302,7 +334,9 @@ fn a_later_failure_turns_the_earlier_cheats_back_off() {
 fn a_connection_lost_after_a_toggle_says_the_cheats_may_be_on() {
     let mut fake = Fake::new();
     fake.dead_after_toggle = true;
-    let Failure::MaybeOn(why) = run(&mut fake, 0x1234, &toggles()).unwrap_err() else {
+    let Failure::MaybeOn(why) =
+        run(&mut fake, &mut Switches::default(), 0x1234, &toggles()).unwrap_err()
+    else {
         panic!("its state is unknown, so it may be on");
     };
     assert!(why.contains("stopped"), "{why}");

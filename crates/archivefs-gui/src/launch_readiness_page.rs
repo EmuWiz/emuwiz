@@ -2756,6 +2756,8 @@ enum RetroArchLaunchStage {
             archivefs_core::launch::cheat_runtime::CheatRuntimeSession<LaunchedRetroArchProcess>,
         >,
         stop: retroarch_stop::StopControl,
+        /// The cheats that can be switched while the game runs.
+        live: Option<archivefs_core::launch::cheat_runtime_retroarch::live::LiveControls>,
     },
     ExitedCheats {
         session: Box<
@@ -3211,6 +3213,7 @@ impl RetroArchLaunchState {
                 Ok(Ok(
                     archivefs_core::launch::cheat_runtime_retroarch::RetroArchCheatLaunch::WithCheats {
                         session,
+                        live,
                         ..
                     },
                 )) => {
@@ -3219,6 +3222,7 @@ impl RetroArchLaunchState {
                         RetroArchLaunchStage::RunningCheats {
                             session,
                             stop: Default::default(),
+                            live,
                         },
                     ));
                     true
@@ -3241,7 +3245,11 @@ impl RetroArchLaunchState {
                     true
                 }
             },
-            RetroArchLaunchStage::RunningCheats { mut session, stop } => {
+            RetroArchLaunchStage::RunningCheats {
+                mut session,
+                stop,
+                live,
+            } => {
                 session.poll();
                 if session.is_finished() {
                     let report = session.process_mut().and_then(|p| p.poll());
@@ -3263,7 +3271,7 @@ impl RetroArchLaunchState {
                     true
                 } else {
                     self.tracked =
-                        Some((key, RetroArchLaunchStage::RunningCheats { session, stop }));
+                        Some((key, RetroArchLaunchStage::RunningCheats { session, stop, live }));
                     false
                 }
             }
@@ -3512,6 +3520,23 @@ impl RetroArchLaunchState {
             _ => return None,
         };
         cheat_tracking_warning(session.process()?.cheat_tracking.as_ref()?, running)
+    }
+
+    /// The cheats that can be switched in this game while it runs, for the
+    /// shared switches (`live_cheats`). `None` when it is not running with
+    /// cheats, or they cannot be switched.
+    pub(crate) fn live_cheats_for(
+        &self,
+        request: &RetroArchLaunchRequest,
+    ) -> Option<&archivefs_core::launch::cheat_runtime_retroarch::live::LiveControls> {
+        match self.tracked.as_ref()? {
+            (key, RetroArchLaunchStage::RunningCheats { live, .. })
+                if *key == RetroArchLaunchKey::from_request(request) =>
+            {
+                live.as_ref()
+            }
+            _ => None,
+        }
     }
 
     /// Stage B: which turned-on cheats this game's last Play with cheats

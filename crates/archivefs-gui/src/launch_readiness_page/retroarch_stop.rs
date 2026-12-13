@@ -155,7 +155,7 @@ impl RetroArchLaunchState {
             Some((_, RetroArchLaunchStage::Running { process, stop })) => {
                 return stop.show(ui, process);
             }
-            Some((_, RetroArchLaunchStage::RunningCheats { session, stop })) => {
+            Some((_, RetroArchLaunchStage::RunningCheats { session, stop, .. })) => {
                 if let Some(process) = session.process_mut() {
                     stop.show(ui, process);
                 }
@@ -219,7 +219,7 @@ impl RetroArchLaunchState {
     pub(crate) fn stop_for_test(&mut self) -> Option<GracefulStopOutcome> {
         let (process, stop) = match self.tracked.as_mut()? {
             (_, RetroArchLaunchStage::Running { process, stop }) => (process, stop),
-            (_, RetroArchLaunchStage::RunningCheats { session, stop }) => {
+            (_, RetroArchLaunchStage::RunningCheats { session, stop, .. }) => {
                 (session.process_mut()?, stop)
             }
             _ => return None,
@@ -233,7 +233,7 @@ impl RetroArchLaunchState {
     pub(crate) fn force_stop_for_test(&mut self) -> Option<GracefulStopOutcome> {
         let (process, stop) = match self.tracked.as_mut()? {
             (_, RetroArchLaunchStage::Running { process, stop }) => (process, stop),
-            (_, RetroArchLaunchStage::RunningCheats { session, stop }) => {
+            (_, RetroArchLaunchStage::RunningCheats { session, stop, .. }) => {
                 (session.process_mut()?, stop)
             }
             _ => return None,

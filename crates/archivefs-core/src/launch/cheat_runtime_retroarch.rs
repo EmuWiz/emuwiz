@@ -475,6 +475,10 @@ pub struct RetroArchCheatSelection {
     /// the memory map while the game runs and only then turns them on
     /// ([`gb_bank1`]). Empty for every other launch.
     pub gb_bank1_after_check: Vec<u32>,
+    /// EmuWiz's own cheat library only: every entry of this launch's cheat
+    /// file, by saved cheat, so each can be switched while the game runs
+    /// ([`live`]). Empty: the launch's cheats simply stay on.
+    pub live: Vec<live::LiveCheat>,
 }
 
 fn real_path(value: &Option<EncodedPath>) -> Option<PathBuf> {
@@ -706,6 +710,8 @@ pub enum RetroArchCheatLaunch {
         /// Number of the user's real settings copied into the scratch config.
         seeded_settings: usize,
         activation: RetroArchCheatActivation,
+        /// The cheats that can be switched while the game runs.
+        live: Option<live::LiveControls>,
     },
 }
 
@@ -966,6 +972,20 @@ pub fn launch_prepared_command(
             &launch_root,
         ));
     }
+    let mut live = None;
+    if !cheats.live.is_empty() {
+        // Refused before anything starts: entries whose cheat is unknown
+        // could otherwise start turned on.
+        live = Some(
+            prepare_live(
+                &mut plan,
+                &cheats.live,
+                &mut bank1,
+                &cheats.gb_bank1_after_check,
+            )
+            .map_err(RetroArchCheatLaunchError::Facts)?,
+        );
+    }
     let writeback = match (&seed_path, &seed_text, &plan.retroarch) {
         (Some(real), Some(seed), Some(settings)) if saves_on_exit => crate::app_dirs::data_dir()
             .ok()
@@ -1042,7 +1062,7 @@ pub fn launch_prepared_command(
                     })?;
                     true
                 }
-                _ => false,
+                _ => live.is_some(),
             };
             match cheat_run_attestation(
                 &command.arguments,
@@ -1075,9 +1095,7 @@ pub fn launch_prepared_command(
     if let Some(w) = writeback {
         session.after_exit(move || settings_writeback::write_back(&w).words());
     }
-    if let Some(bank1) = bank1 {
-        finish_gb_bank1(&mut session, bank1);
-    }
+    let live = finish_connection(&mut session, bank1, live);
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".
     match session.receipt().handoff.clone() {
@@ -1085,6 +1103,7 @@ pub fn launch_prepared_command(
             session: Box::new(session),
             seeded_settings: seeded,
             activation: RetroArchCheatActivation::PreparedActivationNotVerified,
+            live,
         }),
         HandoffOutcome::SpawnFailed { detail } => Err(RetroArchCheatLaunchError::HandoffFailed {
             failure: RetroArchHandoffFailure::SpawnFailed { detail },
@@ -1220,35 +1239,118 @@ fn prepare_gb_bank1(
     })
 }
 
-/// After the hand-off: the short connection, then the outcome in the
-/// receipt (the Play page reads [`gb_bank1::LEFT_OFF_NOTE`]).
-fn finish_gb_bank1(
+/// The launch's cheats that can be switched while the game runs.
+struct Live {
+    cheats: Vec<live::LiveCheat>,
+    /// Each cheat's entries in the launch's cheat file.
+    places: Vec<Vec<u32>>,
+    /// The entries in Game Boy work RAM bank 1.
+    bank1: Vec<u32>,
+}
+
+/// Writes which entries start on, and the settings the connection needs.
+/// The bank-1 check then turns on only those of cheats that start on.
+fn prepare_live(
+    plan: &mut super::cheat_launch_plan::CheatLaunchPlan,
+    cheats: &[live::LiveCheat],
+    bank1: &mut Option<Result<GbBank1, String>>,
+    bank1_wires: &[u32],
+) -> Result<Live, String> {
+    let derivative = plan
+        .derivative
+        .as_mut()
+        .ok_or("the launch has no cheat file of its own")?;
+    let text = std::str::from_utf8(&derivative.bytes)
+        .map_err(|_| "the launch's cheat file is not text")?;
+    let later: Vec<u32> = if bank1_wires.is_empty() {
+        Vec::new()
+    } else {
+        gb_bank1::switch_off(text, bank1_wires)?
+            .1
+            .iter()
+            .map(|t| t.index)
+            .collect()
+    };
+    let (text, places) = live::arrange(text, cheats, &later)?;
+    derivative.bytes = text.into_bytes();
+    derivative.sha256 = crate::cheat_finder::native_export::sha_hex(&derivative.bytes);
+    if let Some(Ok(bank1)) = bank1 {
+        bank1.toggles.retain(|t| {
+            cheats
+                .iter()
+                .zip(&places)
+                .any(|(c, at)| c.start_on && !c.once && at.contains(&t.index))
+        });
+    }
+    let settings = plan
+        .retroarch
+        .as_mut()
+        .ok_or("the launch has no settings of its own")?;
+    settings.base_config_contents = live::settings(&settings.base_config_contents);
+    Ok(Live {
+        cheats: cheats.to_vec(),
+        places,
+        bank1: later,
+    })
+}
+
+/// After RetroArch started: the bank-1 check (see [`gb_bank1`]), with its
+/// outcome in the receipt, then the connection is kept for switching cheats
+/// ([`live`]) or closed.
+fn finish_connection(
     session: &mut CheatRuntimeSession<LaunchedRetroArchProcess>,
-    bank1: Result<GbBank1, String>,
-) {
-    let outcome = bank1.map_err(gb_bank1::Failure::Off).and_then(|b| {
-        if b.options_copy.is_some() {
-            session.note(gb_bank1::OPTIONS_COPY_NOTE);
-        }
-        let channel = session
-            .process_mut()
-            .and_then(LaunchedRetroArchProcess::take_command_channel)
-            .ok_or_else(|| {
+    bank1: Option<Result<GbBank1, String>>,
+    live: Option<Live>,
+) -> Option<live::LiveControls> {
+    if bank1.is_none() && live.is_none() {
+        return None;
+    }
+    let mut conn = session
+        .process_mut()
+        .and_then(LaunchedRetroArchProcess::take_command_channel)
+        .map(gb_bank1::Conn::new);
+    let mut switches = live::Switches::default();
+    let mut left_off = None;
+    if let Some(bank1) = bank1 {
+        let outcome = bank1.map_err(gb_bank1::Failure::Off).and_then(|b| {
+            if b.options_copy.is_some() {
+                session.note(gb_bank1::OPTIONS_COPY_NOTE);
+            }
+            let conn = conn.as_mut().ok_or_else(|| {
                 gb_bank1::Failure::Off(
-                    "the short command connection to RetroArch could not be opened".into(),
+                    "the command connection to RetroArch could not be opened".into(),
                 )
             })?;
-        gb_bank1::check_and_enable(channel, b.crc32, &b.toggles)
-    });
-    match outcome {
-        Ok(()) => session.note(gb_bank1::ON_NOTE),
-        Err(gb_bank1::Failure::Off(why)) => {
-            session.note(format!("{}{why}", gb_bank1::LEFT_OFF_NOTE));
-        }
-        Err(gb_bank1::Failure::MaybeOn(why)) => {
-            session.note(format!("{}{why}", gb_bank1::MAYBE_ON_NOTE));
+            gb_bank1::run(conn, &mut switches, b.crc32, &b.toggles).map(|()| b.toggles.len())
+        });
+        match outcome {
+            Ok(0) => {}
+            Ok(_) => session.note(gb_bank1::ON_NOTE),
+            Err(gb_bank1::Failure::Off(why)) => {
+                let note = format!("{}{why}", gb_bank1::LEFT_OFF_NOTE);
+                session.note(&note);
+                left_off = Some(note);
+            }
+            Err(gb_bank1::Failure::MaybeOn(why)) => {
+                let note = format!("{}{why}", gb_bank1::MAYBE_ON_NOTE);
+                session.note(&note);
+                left_off = Some(note);
+            }
         }
     }
+    let conn = conn?;
+    let Some(live) = live else {
+        conn.close();
+        return None;
+    };
+    let worker = live::Worker::new(
+        live.cheats,
+        live.places,
+        switches,
+        &live.bank1,
+        left_off.as_deref(),
+    );
+    Some(worker.start(conn))
 }
 
 /// Convenience for callers that only want the receipt.
@@ -1265,6 +1367,9 @@ pub mod settings_writeback;
 
 #[path = "cheat_runtime_retroarch/gb_bank1.rs"]
 pub mod gb_bank1;
+
+#[path = "cheat_runtime_retroarch/live.rs"]
+pub mod live;
 
 #[cfg(test)]
 mod tests;

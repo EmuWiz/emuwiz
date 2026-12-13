@@ -187,6 +187,7 @@ pub(super) fn launch(
             start_from_snapshot: true,
             pre_cheat_snapshots: Vec::new(),
             gb_bank1_after_check: Vec::new(),
+            live: Vec::new(),
         },
         probe,
         environment,

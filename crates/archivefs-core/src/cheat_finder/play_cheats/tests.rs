@@ -79,7 +79,7 @@ fn nothing_on_is_a_plain_play_and_writes_nothing() {
 }
 
 #[test]
-fn a_turned_on_freeze_is_written_on_for_the_launch_and_only_it() {
+fn a_turned_on_freeze_starts_held_and_the_games_other_cheats_are_ready() {
     let f = fixture();
     let hold = clock(&f, "Clock hold", KIND_FREEZE);
     let once = clock(&f, "Clock once", KIND_SET_ONCE);
@@ -98,20 +98,31 @@ fn a_turned_on_freeze_is_written_on_for_the_launch_and_only_it() {
             h
         }]
     );
-    assert_eq!(p.left_out.len(), 1);
-    assert_eq!(p.left_out[0].1, SET_ONCE_IN_PLAY);
+    assert!(p.left_out.is_empty(), "{:?}", p.left_out);
+    assert_eq!(p.summary(), "Plays with 1 cheat on.");
+    // The others are ready, never held at the start.
+    let live: Vec<_> = p
+        .live
+        .iter()
+        .map(|c| (c.name.as_str(), c.start_on, c.once))
+        .collect();
     assert_eq!(
-        p.summary(),
-        "Plays with 1 cheat on; 1 cannot be used with this emulator."
+        live,
+        [
+            ("Clock hold", true, false),
+            ("Clock once", false, true),
+            ("Not chosen", false, false)
+        ]
     );
+    assert_eq!(p.live[0].bytes, [(0xfffe24, 5)]);
     let src = p.source.unwrap();
     assert_eq!(
         src,
         f.root.join("play").join(format!("{}.cht", p.game_sha256))
     );
     let text = fs::read_to_string(&src).unwrap();
-    assert!(text.starts_with("cheats = 1\n"), "{text}");
-    assert!(text.contains("Clock hold") && !text.contains("Not chosen"));
+    assert!(text.starts_with("cheats = 3\n"), "{text}");
+    assert!(!text.contains("enable = \"true\""), "the launch turns on");
     // Mega Drive work RAM through RetroArch: the READ_CORE_RAM offset, swapped.
     assert!(
         text.contains(&format!("cheat0_address = \"{}\"", 0xfe24 ^ 1)),

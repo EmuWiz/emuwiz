@@ -105,6 +105,8 @@ pub(super) struct Choice {
     /// EmuWiz library cheats only: see
     /// `RetroArchCheatSelection::gb_bank1_after_check`.
     pub(super) gb_bank1_wires: Vec<u32>,
+    /// Library cheats only: see `RetroArchCheatSelection::live`.
+    pub(super) live: Vec<archivefs_core::launch::cheat_runtime_retroarch::live::LiveCheat>,
 }
 
 impl Choice {
@@ -181,6 +183,7 @@ impl Choice {
                 .collect(),
             excluded: found.excluded,
             gb_bank1_wires: Vec::new(),
+            live: Vec::new(),
         })
     }
 
@@ -202,6 +205,7 @@ impl Choice {
             rows,
             excluded,
             gb_bank1_wires: Vec::new(),
+            live: Vec::new(),
         }
     }
 
@@ -395,6 +399,7 @@ pub(super) fn launch_protected(
             start_from_snapshot: false,
             pre_cheat_snapshots: Vec::new(),
             gb_bank1_after_check: choice.gb_bank1_wires.clone(),
+            live: choice.live.clone(),
         },
         probe,
         environment,
@@ -415,6 +420,7 @@ pub(super) fn empty_selection() -> RetroArchCheatSelection {
         start_from_snapshot: false,
         pre_cheat_snapshots: Vec::new(),
         gb_bank1_after_check: Vec::new(),
+        live: Vec::new(),
     }
 }
 

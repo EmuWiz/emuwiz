@@ -246,11 +246,11 @@ fn from_library(
         .first()
         .ok_or("RetroArch was not started: the cheats did not match this game")?;
     let found = retroarch_launch_candidates(&preview, &game.key.clone());
-    if found.candidates.len() != play.included.len() {
+    if found.candidates.len() != play.live.len() {
         return Err(format!(
             "RetroArch was not started: {} of {} cheats could be prepared",
             found.candidates.len(),
-            play.included.len()
+            play.live.len()
         ));
     }
     let mut choice = Choice::ticked(
@@ -278,6 +278,7 @@ fn from_library(
     );
     // Turned on by the launch only after its memory-map check.
     choice.gb_bank1_wires = play.gb_bank1_wires.clone();
+    choice.live = play.live.clone();
     Ok(choice)
 }
 
