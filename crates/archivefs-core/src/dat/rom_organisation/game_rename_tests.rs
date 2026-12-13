@@ -3260,3 +3260,23 @@ fn a_big_next_file_does_not_delay_the_record_of_the_one_before() {
     }
     assert_eq!(writes, 9);
 }
+
+/// A preview lists a folder once for all its games; a name that differs only by
+/// case is still refused for every one of them, and a fresh preview sees the
+/// folder as it then is.
+#[test]
+fn a_shared_folder_listing_still_refuses_a_case_only_clash() {
+    let (lib, games, _) = three_games();
+    let taken = lib.root.join("nes/TAKEN.nes");
+    std::fs::write(&taken, b"other").unwrap();
+    super::run_cache::scoped(|| {
+        for (old, _, _) in &games {
+            let refused = preview_game_rename(&lib.db, old, "taken", 1, &none()).unwrap_err();
+            assert!(refused.contains("only by case"), "{refused}");
+        }
+    });
+    std::fs::remove_file(&taken).unwrap();
+    super::run_cache::scoped(|| {
+        preview_game_rename(&lib.db, &games[0].0, "taken", 1, &none()).unwrap();
+    });
+}

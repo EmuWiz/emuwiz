@@ -23,8 +23,13 @@ type Journals = Rc<(
     Vec<String>,
 )>;
 
+/// A folder's names, lowercased name -> names as spelled; `None` when the
+/// folder could not be listed.
+pub(crate) type FolderListing = Option<Rc<HashMap<String, Vec<String>>>>;
+
 #[derive(Default)]
 struct RunCache {
+    names: HashMap<PathBuf, FolderListing>,
     folders: Option<Rc<Vec<crate::SourceFolderRecord>>>,
     sidecars: HashMap<PathBuf, Result<Sidecars, String>>,
     journals: HashMap<PathBuf, Journals>,
@@ -100,6 +105,35 @@ pub(crate) fn sidecars(folder: &Path) -> Result<Sidecars, String> {
         }
     });
     read
+}
+
+/// The names in `folder`, listed once per scope (and on every call outside
+/// one).
+pub(crate) fn folder_names(folder: &Path) -> FolderListing {
+    if let Some(found) = RUN.with(|run| {
+        run.borrow()
+            .as_ref()
+            .and_then(|run| run.names.get(folder).cloned())
+    }) {
+        return found;
+    }
+    let listed = std::fs::read_dir(folder).ok().map(|entries| {
+        let mut names: HashMap<String, Vec<String>> = HashMap::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            names
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(name);
+        }
+        Rc::new(names)
+    });
+    RUN.with(|run| {
+        if let Some(run) = run.borrow_mut().as_mut() {
+            run.names.insert(folder.to_path_buf(), listed.clone());
+        }
+    });
+    listed
 }
 
 /// The History journals of `dir`, read once per scope.
