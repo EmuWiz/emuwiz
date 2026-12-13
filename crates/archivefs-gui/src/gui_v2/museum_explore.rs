@@ -368,7 +368,7 @@ pub(super) fn run(
         Err(message) => return fail(message),
     };
     let parent = match archivefs_core::cheat_finder::finder::scratch_parent(None, || {
-        research_cache(home.as_deref()).ok_or("no cache folder")
+        research_cache(home.as_deref()).ok_or_else(|| "no cache folder".to_string())
     }) {
         Ok(parent) => parent,
         Err(why) => {
