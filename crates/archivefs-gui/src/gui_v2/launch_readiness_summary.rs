@@ -69,6 +69,8 @@ pub(crate) enum ReadinessAction {
     OpenActivity,
     /// A cheat launch was refused: start the same game with no cheats.
     PlayWithoutCheats,
+    /// A disc inside a ZIP: mount or unpack it for this play, then start it.
+    PlayFromZip,
     /// Game Details only: bring "Look up online" into view. Never reads a
     /// file or contacts Hasheous by itself.
     LookUpOnline,
@@ -1412,6 +1414,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::SetUpArcadeVerification => "Set up arcade verification",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
+        ReadinessAction::PlayFromZip => "Play from ZIP",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
     }
 }
