@@ -1587,6 +1587,7 @@ impl FinderRun {
             dbus_daemon: PathBuf::from(DBUS_DAEMON),
             core_options,
             progress: args.progress.clone(),
+            start_code: None,
         };
         let mut session = match FinderSession::start(launch) {
             Ok(s) => s,

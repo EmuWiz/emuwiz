@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use archivefs_memscan::MemoryBackend;
 
 use super::session::{
-    CoreOption, FinderEnvironment, FinderLaunch, FinderSession, seed_fingerprint,
+    CoreOption, FinderEnvironment, FinderLaunch, FinderSession, StartCode, seed_fingerprint,
 };
 use crate::cheat_finder::core_ram::{self, Binding};
 use crate::cheat_finder::finder;
@@ -42,6 +42,15 @@ use crate::cheat_finder::write_op::WriteOutcome;
 
 /// Raised when the check changes, so every answer is asked for again.
 pub const CHECK: u32 = 1;
+/// Spectrum trainers (`.pok` files), as codes Fuse applies itself.
+pub const POKE: Ability<'static> = Ability::LoadPatch("poke");
+/// A trainer for the test program, at memory it leaves alone.
+const POKE_CODE: StartCode = StartCode {
+    core_name: "Fuse",
+    code: "M 8 50000 90 0\\nZ 8 50000 90 0",
+};
+const POKE_MACHINE: &str = "spectrum-48k-fuse";
+const POKED: (u64, u8) = (50000, 90);
 /// How long the test program may take to start (a home computer loads it
 /// from its disk first), and then to show a sign of life.
 const START: Duration = Duration::from_secs(10);
@@ -139,12 +148,16 @@ fn remember(
     parts: [&str; 2],
     write: Verdict,
     addresses: Verdict,
+    code: Option<Verdict>,
 ) {
-    let found = [
+    let mut found = vec![
         (Ability::ReadMemory, Verdict::Works),
         (Ability::WriteMemory, write),
         (Ability::SameAddresses, addresses),
     ];
+    if let Some(code) = code {
+        found.push((POKE, code));
+    }
     if let Err(why) = builds.record_answers(profile_id, &parts, CHECK, &found) {
         log::warn!("cheat finder: the build check could not be remembered: {why}");
     }
@@ -163,11 +176,11 @@ pub fn can(
     let Some(machine) = machine(profile_id) else {
         return Verdict::NotChecked("EmuWiz has no check for this machine yet".into());
     };
-    let memory = matches!(
+    let known_good = matches!(
         ability,
         Ability::ReadMemory | Ability::WriteMemory | Ability::SameAddresses
-    );
-    if memory && measured(machine, exe, core) {
+    ) || (ability == POKE && profile_id == POKE_MACHINE);
+    if known_good && measured(machine, exe, core) {
         return Verdict::Works;
     }
     builds
@@ -227,7 +240,7 @@ pub(super) fn known(
         }
     };
     let layout = Verdict::NotChecked("there is no test program for this machine yet".into());
-    remember(&builds, binding.profile_id, parts, write, layout);
+    remember(&builds, binding.profile_id, parts, write, layout, None);
     reply
 }
 
@@ -350,9 +363,16 @@ pub fn before_start(
     );
     match result {
         // What ran is what is remembered, never what was expected to run.
-        Ok((exe, core)) => {
+        Ok(((exe, core), code)) => {
             let works = Verdict::Works;
-            remember(builds, profile.id, [&exe, &core], works.clone(), works);
+            remember(
+                builds,
+                profile.id,
+                [&exe, &core],
+                works.clone(),
+                works,
+                code,
+            );
             Some(
                 "This version of RetroArch or of the core was new here. EmuWiz checked it with a \
                  test program of its own: searching and changing values both work."
@@ -361,11 +381,42 @@ pub fn before_start(
         }
         Err((Some((exe, core)), n)) if n.found => {
             let no = Verdict::Fails(n.why.clone());
-            remember(builds, profile.id, [&exe, &core], no.clone(), no);
+            remember(builds, profile.id, [&exe, &core], no.clone(), no, None);
             Some(refusal(&n.why))
         }
         Err(_) => None,
     }
+}
+
+/// [`can`] for trainers, checking these programs now when nobody has. Starts
+/// the check's own session only; blocks for a few seconds then.
+pub fn trainers_work(
+    retroarch: &Path,
+    core: &Path,
+    exe_sha256: &str,
+    core_sha256: &str,
+    builds: &VerifiedBuilds,
+) -> Verdict {
+    let ask = || can(POKE_MACHINE, exe_sha256, core_sha256, POKE, builds);
+    let known = ask();
+    if !matches!(known, Verdict::NotChecked(_)) {
+        return known;
+    }
+    if let (Some(profile), Ok(parent)) = (
+        profiles::by_id(POKE_MACHINE),
+        finder::scratch_parent(None, finder::default_scratch_parent),
+    ) {
+        before_start(
+            profile,
+            retroarch,
+            core,
+            &[],
+            &parent,
+            &FinderEnvironment::from_process(),
+            builds,
+        );
+    }
+    ask()
 }
 
 /// Whether every address of `core` (a SHA-256) is known to mean what the
@@ -450,7 +501,7 @@ fn run(
     system: &[PathBuf],
     scratch_parent: &Path,
     environment: &FinderEnvironment,
-) -> Result<Parts, (Option<Parts>, NotPassed)> {
+) -> Result<(Parts, Option<Verdict>), (Option<Parts>, NotPassed)> {
     let early = |why: String| (None, not_tried(why));
     let files = ScratchFolder::create(scratch_parent).map_err(early)?;
     let home = match ScratchFolder::create(scratch_parent) {
@@ -484,6 +535,7 @@ fn run(
             dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
             core_options,
             progress: None,
+            start_code: (profile.id == POKE_MACHINE).then_some(POKE_CODE),
         })
         .map_err(|e| early(format!("{e:?}")))?;
         session.set_trust(Trust::Checking);
@@ -493,7 +545,10 @@ fn run(
                 let parts = session.programs().map_err(early);
                 parts.and_then(|parts| {
                     match with_program(&mut session, "build-check", machine, program) {
-                        Ok(()) => Ok(parts),
+                        Ok(()) => {
+                            let code = (profile.id == POKE_MACHINE).then(|| poked(&mut session));
+                            Ok((parts, code))
+                        }
                         Err(n) => Err((Some(parts), n)),
                     }
                 })
@@ -507,6 +562,15 @@ fn run(
         log::debug!("cheat finder: build check folder: {left:?}");
     }
     result
+}
+
+/// Whether the core applied [`POKE_CODE`] as the program started.
+fn poked(session: &mut FinderSession) -> Verdict {
+    match read(session, POKED.0, 1) {
+        Ok(b) if b == [POKED.1] => Verdict::Works,
+        Ok(_) => Verdict::Fails("the emulator did not apply a trainer".into()),
+        Err(n) => Verdict::NotChecked(n.why),
+    }
 }
 
 fn with_program(

@@ -166,6 +166,17 @@ pub struct FinderLaunch {
     /// The player's own progress to start from (owner 2026-12-02): copies
     /// only, placed in the session's scratch folder. `None`: a new game.
     pub progress: Option<FinderProgress>,
+    /// A code the core itself applies as the content starts: only for the
+    /// build check's own test program ([`super::build_check`]).
+    pub start_code: Option<StartCode>,
+}
+
+/// A code in the core's own format, and the name RetroArch files the core's
+/// cheats under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartCode {
+    pub core_name: &'static str,
+    pub code: &'static str,
 }
 
 /// Where a finder session starts (owner 2026-12-02). The player's files are
@@ -1656,6 +1667,22 @@ fn prepare_seeded(
         &launch.scratch.join("content"),
         &mut budget,
     )?;
+    if let Some(code) = &launch.start_code {
+        let folder = launch.scratch.join("cheats").join(code.core_name);
+        let name = Path::new(launch.content.file_stem().unwrap_or_default()).with_extension("cht");
+        fs::create_dir(&folder)
+            .and_then(|()| {
+                fs::write(
+                    folder.join(name),
+                    format!(
+                        "cheats = 1\ncheat0_desc = \"check\"\ncheat0_code = \"{}\"\n\
+                         cheat0_enable = true\ncheat0_handler = 0\n",
+                        code.code
+                    ),
+                )
+            })
+            .map_err(|e| FinderStartError::Scratch(format!("{}: {e}", folder.display())))?;
+    }
     for file in &launch.firmware {
         copy_in(file, &launch.scratch.join("system"), &mut budget)?;
     }

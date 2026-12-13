@@ -398,8 +398,12 @@ fn log_lines_are_read_only_in_retroarchs_form() {
     }
     // RetroArch 1.22 writes no colon after the tag.
     assert_eq!(
-        line("[INFO] [RCHEEVOS] Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)"),
-        line("[INFO] [RCHEEVOS]: Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)")
+        line(
+            "[INFO] [RCHEEVOS] Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)"
+        ),
+        line(
+            "[INFO] [RCHEEVOS]: Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)"
+        )
     );
     for unreadable in [
         // Split, prefixed or extended lines.

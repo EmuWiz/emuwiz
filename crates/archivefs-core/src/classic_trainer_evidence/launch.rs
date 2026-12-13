@@ -3,6 +3,7 @@
 //! loaded when RetroArch applies startup cheats. No generic memory handler.
 use super::pinning::{Observation, observe};
 use super::*;
+use crate::cheat_finder::verified_builds::Verdict;
 use crate::game_identity::{
     IdentityConfidence, IdentityEvidence, IdentityKind, IdentityProvenance, IdentityStatus,
 };
@@ -19,14 +20,11 @@ use crate::patch_manager::{
 use crate::safe_read::TrustedRoots;
 use serde::{Deserialize, Serialize};
 
-/// Empirically exercised installed native core, not a name-based assertion.
-/// An upgrade must be tested again before its digest can be added.
-pub const VERIFIED_FUSE_CORE_SHA256: &str =
-    "5d07fc75358a76be48ecf62e6c90a81efa285aa72aee164921be27b2552c4c15";
-/// Installed native RetroArch 1.21.0 used by the real backend probe.
-pub const VERIFIED_RETROARCH_SHA256: &str =
-    "07ecc7728586b3297c7b9101738a03d6f40fd6b6d87911ba051318eb7fdbd4e8";
-pub const LIMITATION: &str = "POKE launch supports only the tested native RetroArch/Fuse binary pair and an uncompressed v1 48K .z80 snapshot. Tapes, compressed/128K snapshots, other cores and Flatpak/AppImage are refused. Only bank 8 RAM writes with no overlapping addresses are supported.";
+pub const LIMITATION: &str = "POKE launch needs RetroArch's Fuse core, which EmuWiz checks by itself when it is new here, and an uncompressed v1 48K .z80 snapshot. Tapes, compressed/128K snapshots, other cores and AppImage are refused. Only bank 8 RAM writes with no overlapping addresses are supported.";
+
+/// Whether trainers work with these programs: (RetroArch, core, and the
+/// SHA-256 of each). Production: `build_check::trainers_work`.
+pub type TrainerCheck<'a> = dyn Fn(&Path, &Path, &str, &str) -> Verdict + 'a;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PokeLaunchPreview {
@@ -310,6 +308,7 @@ pub fn prepare(
     core: &Path,
     frontend: &Path,
     selected: &[usize],
+    works: &TrainerCheck<'_>,
 ) -> Result<PreparedPokes, String> {
     if selected.is_empty() {
         return Err("No POKE entries selected; use ordinary Play.".into());
@@ -321,37 +320,37 @@ pub fn prepare(
         );
     }
     let mut prepared = compose(&fresh, selected)?;
-    prepared.sources.push(verified_backend_file(
-        core,
-        VERIFIED_FUSE_CORE_SHA256,
-        "Fuse core",
-        8 * 1024 * 1024,
-    )?);
-    prepared.sources.push(verified_backend_file(
-        frontend,
-        VERIFIED_RETROARCH_SHA256,
-        "native RetroArch frontend",
-        32 * 1024 * 1024,
-    )?);
+    let core = backend_file(core, "Fuse core")?;
+    let frontend = backend_file(frontend, "RetroArch")?;
+    match works(
+        &frontend.path,
+        &core.path,
+        &frontend.expected_sha256,
+        &core.expected_sha256,
+    ) {
+        Verdict::Works => {}
+        Verdict::Fails(why) => {
+            return Err(format!(
+                "Trainers do not work with this version of RetroArch or of Fuse: {why}. Ordinary Play is still available."
+            ));
+        }
+        Verdict::NotChecked(why) => {
+            return Err(format!(
+                "Trainers could not be checked with this version of RetroArch and of Fuse: {why}. Ordinary Play is still available."
+            ));
+        }
+    }
+    // Checked again just before RetroArch starts.
+    prepared.sources.extend([core, frontend]);
     Ok(prepared)
 }
 
-fn verified_backend_file(
-    path: &Path,
-    expected: &str,
-    label: &str,
-    maximum: u64,
-) -> Result<SourceBinding, String> {
-    let roots = TrustedRoots::from_paths([path.parent().ok_or("Backend file has no parent.")?]);
-    let (_, file) = observe(path, &roots, maximum)?;
-    if file.sha256 != expected {
-        return Err(format!(
-            "This {label} build has not been verified for POK activation. Ordinary Play is still available."
-        ));
-    }
+fn backend_file(path: &Path, label: &str) -> Result<SourceBinding, String> {
+    let hash = crate::cheat_finder::retroarch_stdin::session::seed_fingerprint(path)?
+        .ok_or_else(|| format!("{label} was not found: {}", path.display()))?;
     Ok(SourceBinding {
         path: path.into(),
-        expected_sha256: file.sha256,
+        expected_sha256: hash.iter().map(|b| format!("{b:02x}")).collect(),
     })
 }
 
@@ -687,7 +686,8 @@ mod tests {
                     &roots,
                     Path::new("/missing/core"),
                     Path::new("/missing/frontend"),
-                    &[0]
+                    &[0],
+                    &|_, _, _, _| Verdict::Works
                 )
                 .is_err()
             );
@@ -701,7 +701,8 @@ mod tests {
                 &roots,
                 Path::new("/missing/core"),
                 Path::new("/missing/frontend"),
-                &[]
+                &[],
+                &|_, _, _, _| Verdict::Works
             )
             .unwrap_err()
             .contains("No POKE")
@@ -715,29 +716,38 @@ mod tests {
         let (dir, game, path, roots) = fixture();
         let old = preview(&game, &path, &roots).unwrap();
         let core = dir.path().join("fuse_libretro.so");
-        std::fs::write(&core, b"not a proven core").unwrap();
-        assert!(
+        std::fs::write(&core, b"a core").unwrap();
+        let frontend = dir.path().join("retroarch");
+        let ask = |answer: Verdict| {
             prepare(
                 &old,
                 &game,
                 &roots,
                 &core,
-                Path::new("/missing/frontend"),
-                &[0]
+                &frontend,
+                &[0],
+                &|_, _, exe, core| {
+                    assert_eq!(core, hex_sha256(b"a core"));
+                    assert_eq!(exe, hex_sha256(b"a retroarch"));
+                    answer.clone()
+                },
             )
-            .unwrap_err()
-            .contains("not been verified")
-        );
+        };
+        assert!(ask(Verdict::Works).unwrap_err().contains("not found"));
+        std::fs::write(&frontend, b"a retroarch").unwrap();
+        let prepared = ask(Verdict::Works).unwrap();
+        // What was checked is what is compared again before the start.
         assert!(
-            verified_backend_file(
-                &core,
-                VERIFIED_RETROARCH_SHA256,
-                "native RetroArch frontend",
-                32 * 1024 * 1024
-            )
-            .unwrap_err()
-            .contains("native RetroArch frontend")
+            [&core, &frontend]
+                .iter()
+                .all(|p| prepared.sources.iter().any(|s| s.path == **p))
         );
+        for answer in [
+            Verdict::Fails("no trainer arrived".into()),
+            Verdict::NotChecked("it did not start".into()),
+        ] {
+            assert!(ask(answer).unwrap_err().contains("Ordinary Play"));
+        }
         std::fs::write(path.with_extension("POK"), b"other").unwrap();
         assert!(
             preview(&game, &path, &roots)
@@ -793,7 +803,8 @@ mod tests {
                 &roots,
                 Path::new("/missing/core"),
                 Path::new("/missing/frontend"),
-                &[0]
+                &[0],
+                &|_, _, _, _| Verdict::Works
             )
             .is_err()
         );
@@ -848,7 +859,16 @@ mod installed_backend_probe {
         let trusted = TrustedRoots::from_paths([root]);
         let seen = preview(&game, &path, &trusted).unwrap();
         let frontend = std::fs::canonicalize(frontend).unwrap();
-        let prepared = prepare(&seen, &game, &trusted, &core, &frontend, &[0]).unwrap();
+        let prepared = prepare(
+            &seen,
+            &game,
+            &trusted,
+            &core,
+            &frontend,
+            &[0],
+            &|_, _, _, _| Verdict::Works,
+        )
+        .unwrap();
         let candidate = &prepared.candidates[0];
         let variant = &candidate.variants[0];
         let derivative = render_retroarch_selected_derivative(

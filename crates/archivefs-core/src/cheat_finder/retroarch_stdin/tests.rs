@@ -2079,6 +2079,7 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
         core_options: vec![],
         progress: None,
+        start_code: None,
     }
 }
 
@@ -2975,6 +2976,7 @@ fn live_launch() -> super::session::FinderLaunch {
             },
         )],
         progress: None,
+        start_code: None,
     }
 }
 

@@ -833,19 +833,21 @@ pub fn launch_prepared_command(
         ));
     }
     if cheats.start_from_snapshot {
-        // A PATH script can actually launch Flatpak, despite being discovered
-        // as a native profile. That is not the frontend verified for POKs.
+        // A PATH script can start anything, despite being discovered as a
+        // native profile. That is not the RetroArch that was checked.
         let mut magic = [0; 4];
         let native = super::process_spawn::open_regular_file_nonblocking(&command.executable)
             .and_then(|mut file| file.read_exact(&mut magic))
             .is_ok()
             && magic == *b"\x7fELF";
         if !native
-            || request.profile.profile_kind
-                != crate::emulator_environment::retroarch::ProfileKind::Native
+            || !matches!(
+                request.profile.profile_kind,
+                ProfileKind::Native | ProfileKind::Flatpak
+            )
         {
             return Err(RetroArchCheatLaunchError::Facts(
-                "POKE activation requires native RetroArch; a wrapper script, Flatpak or AppImage is not a verified backend. Ordinary Play remains available.".into()
+                "POKE activation requires RetroArch's own program or its Flatpak; a wrapper script or AppImage is not a verified backend. Ordinary Play remains available.".into()
             ));
         }
     }

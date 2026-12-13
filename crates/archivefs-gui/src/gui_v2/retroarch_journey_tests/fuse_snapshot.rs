@@ -7,6 +7,10 @@ use archivefs_core::launch::cheat_runtime::RuntimeEffect;
 use archivefs_core::launch::libretro_probe::{ProbeLauncher, run_probe_child};
 use sha2::{Digest, Sha256};
 
+/// The installed programs this recorded run was made with.
+const RETROARCH_SHA256: &str = "07ecc7728586b3297c7b9101738a03d6f40fd6b6d87911ba051318eb7fdbd4e8";
+const FUSE_CORE_SHA256: &str = "5d07fc75358a76be48ecf62e6c90a81efa285aa72aee164921be27b2552c4c15";
+
 struct RealProbe;
 impl ProbeLauncher for RealProbe {
     fn child(&self) -> std::io::Result<(PathBuf, Vec<String>, Vec<(String, String)>)> {
@@ -235,15 +239,12 @@ fn installed_fuse_activation_through_blue() {
             "private {key} required"
         );
     }
-    assert_eq!(
-        digest(Path::new("/usr/games/retroarch")),
-        archivefs_core::classic_trainer_evidence::launch::VERIFIED_RETROARCH_SHA256
-    );
+    assert_eq!(digest(Path::new("/usr/games/retroarch")), RETROARCH_SHA256);
     assert_eq!(
         digest(Path::new(
             "/usr/lib/x86_64-linux-gnu/libretro/fuse_libretro.so"
         )),
-        archivefs_core::classic_trainer_evidence::launch::VERIFIED_FUSE_CORE_SHA256
+        FUSE_CORE_SHA256
     );
     seed(&root);
     let context = eframe::egui::Context::default();
@@ -302,14 +303,8 @@ fn installed_fuse_activation_through_blue() {
         command.selection.core_library,
         root.join("cores/fuse_libretro.so")
     );
-    assert_eq!(
-        digest(&command.executable),
-        archivefs_core::classic_trainer_evidence::launch::VERIFIED_RETROARCH_SHA256
-    );
-    assert_eq!(
-        digest(&command.selection.core_library),
-        archivefs_core::classic_trainer_evidence::launch::VERIFIED_FUSE_CORE_SHA256
-    );
+    assert_eq!(digest(&command.executable), RETROARCH_SHA256);
+    assert_eq!(digest(&command.selection.core_library), FUSE_CORE_SHA256);
     blue.click(PLAY);
     finish_run(&mut blue, &request, &root, "baseline");
     blue.click("POKE trainers (optional, default OFF)");
