@@ -95,8 +95,8 @@ fn sizes_for(machine: HatariMachineModel) -> &'static [u16] {
 #[must_use]
 pub fn at(path: &Path) -> Option<EmuTos> {
     type Stamp = (u64, u64, u64, i64, i64);
-    static SEEN: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Option<&'static str>)>>> =
-        LazyLock::new(Default::default);
+    type Seen = HashMap<PathBuf, (Stamp, Option<&'static str>)>;
+    static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Default::default);
     // A package may install a link; what it leads to is what is started.
     let path = std::fs::canonicalize(path).ok()?;
     let file = std::fs::OpenOptions::new()

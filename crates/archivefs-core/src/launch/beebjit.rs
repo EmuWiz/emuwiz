@@ -489,7 +489,6 @@ fn command_with(
 /// and nowhere else. A symlink, a folder another user owns, or one others
 /// can read or write is refused: nothing is created in it or removed from it.
 struct SessionDir {
-    path: PathBuf,
     fd: std::os::fd::OwnedFd,
 }
 
@@ -533,10 +532,7 @@ fn session_dir(path: &Path) -> Result<SessionDir, String> {
     {
         return Err(refuse("is not private to this user"));
     }
-    Ok(SessionDir {
-        path: path.to_path_buf(),
-        fd,
-    })
+    Ok(SessionDir { fd })
 }
 
 /// Whether `name` is exactly the name an earlier EmuWiz gave a copy:
