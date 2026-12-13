@@ -27,7 +27,7 @@ def needs(tier: str | None = "full", event: str = "pull_request") -> dict:
     jobs["classify"]["outputs"] = {"tier": tier, "shards": "[]"}
     if event != "pull_request":
         jobs["repository-guardrails"]["result"] = "skipped"
-    if event == "pull_request" and tier in ("core", "gui"):
+    if event == "pull_request" and tier in ("core", "gui", "code"):
         for name in ci_gate.FULL_TIER:
             jobs[name]["result"] = "skipped"
     return jobs
@@ -52,6 +52,7 @@ class Decision(unittest.TestCase):
 
     def test_every_healthy_run_passes(self) -> None:
         for tier, event in (("full", "pull_request"), ("core", "pull_request"), ("gui", "pull_request"),
+                            ("code", "pull_request"),
                             ("full", "push"), ("full", "workflow_dispatch"), ("full", "merge_group")):
             with self.subTest(tier=tier, event=event):
                 self.assertEqual(ci_gate.problems(needs(tier, event), event), [])
@@ -75,7 +76,8 @@ class Decision(unittest.TestCase):
                         self.assertTrue(ci_gate.problems(jobs, "pull_request"))
 
     def test_a_skip_is_refused_on_the_full_tier_and_off_pull_requests(self) -> None:
-        for tier, event in (("full", "pull_request"), ("full", "push"), ("gui", "push"), ("core", "workflow_dispatch")):
+        for tier, event in (("full", "pull_request"), ("full", "push"), ("gui", "push"), ("core", "workflow_dispatch"),
+                            ("code", "push"), ("code", "workflow_dispatch"), ("code", "merge_group")):
             for name in ci_gate.FULL_TIER:
                 with self.subTest(tier=tier, event=event, job=name):
                     jobs = needs(tier, event)
@@ -88,6 +90,23 @@ class Decision(unittest.TestCase):
         jobs["verify-artifact"]["result"] = "skipped"
         self.assertEqual(ci_gate.problems(jobs, "pull_request"),
                          ["release-artifact: failure", "verify-artifact: skipped"])
+
+    def test_on_the_code_tier_only_the_packaging_jobs_may_skip(self) -> None:
+        for name in {*ci_gate.ALWAYS, *ci_gate.PULL_REQUEST_ONLY, *ci_gate.FULL_TIER}:
+            with self.subTest(job=name):
+                jobs = needs("code")
+                jobs[name]["result"] = "skipped"
+                expected = [] if name in ci_gate.FULL_TIER else [f"{name}: skipped"]
+                self.assertEqual(ci_gate.problems(jobs, "pull_request"), expected)
+
+    def test_on_the_code_tier_a_skip_caused_by_a_failed_dependency_fails(self) -> None:
+        # Each job some other job needs: its failure skips the dependants.
+        for failed in ("classify", "security", "validation", "release-artifact", "reproducibility-build"):
+            for result in ("failure", "cancelled"):
+                with self.subTest(failed=failed, result=result):
+                    jobs = needs("code")
+                    jobs[failed]["result"] = result
+                    self.assertIn(f"{failed}: {result}", ci_gate.problems(jobs, "pull_request"))
 
     def test_guardrails_may_only_skip_off_pull_requests(self) -> None:
         jobs = needs("full", "push")
@@ -120,6 +139,7 @@ class Decision(unittest.TestCase):
             "install-script-tests", "maintenance-script-tests", "release-artifact", "verify-artifact",
             "artifact-rejection", "reproducibility-build", "reproducibility"))
         self.assertEqual(ci_gate.FAST_TIERS, ("core", "gui"))
+        self.assertEqual(ci_gate.TIERS, ("core", "gui", "code", "full"))
 
 
 class Command(unittest.TestCase):
@@ -167,6 +187,12 @@ class Workflow(unittest.TestCase):
         needed = re.search(r"(?ms)^    needs:\n((?:      - \S+\n)+)", gate).group(1).split()[1::2]
         self.assertEqual(sorted(needed), sorted(jobs))
         self.assertEqual(sorted(needed), sorted({*ci_gate.ALWAYS, *ci_gate.PULL_REQUEST_ONLY, *ci_gate.FULL_TIER}))
+
+    def test_exactly_the_packaging_jobs_depend_on_the_full_tier(self) -> None:
+        # Nothing else may be conditional on the tier at job level.
+        gated = {name for name, body in self.jobs().items()
+                 if re.search(r"(?m)^    if:.*outputs\.tier", body)}
+        self.assertEqual(gated, set(ci_gate.FULL_TIER))
 
     def test_the_security_audit_is_required_on_every_tier_and_event(self) -> None:
         # Jobs may start without waiting for the audit; the gate never passes without it.

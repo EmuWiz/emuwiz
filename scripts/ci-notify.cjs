@@ -59,7 +59,8 @@ async function supersede({github, repo, comments, keep, core}) {
 function classify(files) {
   if (!files.length || files.length >= 3000) return 'full';
   return execFileSync('bash', [path.join(__dirname, 'classify-ci-changes.sh'),
-    ...files.map(f => f.filename)], {encoding: 'utf8'}).trim();
+    // A rename also changes the old path; ci.yml lists both with --no-renames.
+    ...files.flatMap(f => [f.filename, f.previous_filename].filter(Boolean))], {encoding: 'utf8'}).trim();
 }
 
 function decide({runs, jobs, tier, checks, statuses, mergeable, mergeStateStatus, draft}) {
@@ -70,7 +71,7 @@ function decide({runs, jobs, tier, checks, statuses, mergeable, mergeStateStatus
 
   const shards = tier === 'gui' ? ['gui-tier-v2', 'gui-tier-other'] : SHARDS;
   const ciJobs = jobs.filter(j => j.run_id === runs[0].id);
-  const classifiedFast = (tier === 'core' || tier === 'gui') && ciJobs.some(j =>
+  const classifiedFast = ['core', 'gui', 'code'].includes(tier) && ciJobs.some(j =>
     j.name === 'Classify change risk' && j.conclusion === 'success');
   // Accept a collapsed matrix only as that exact single skipped CI job on a
   // classified fast tier, never with any of its expanded jobs present.
@@ -99,7 +100,7 @@ function decide({runs, jobs, tier, checks, statuses, mergeable, mergeStateStatus
       problems.push({name: `${runs[i].name}: ${runs[i].conclusion}`, url: runs[i].html_url});
     }
   }
-  // Only the seven full-tier jobs may skip, only on core/gui PRs,
+  // Only the seven full-tier jobs may skip, only on core/gui/code PRs,
   // and only when classification itself succeeded. Never allowlist by name alone.
   // A CodeQL analysis may skip only in the CodeQL run, and only when that run's
   // relevance job succeeded; a failed relevance job skips them all and is refused.

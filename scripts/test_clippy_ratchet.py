@@ -183,6 +183,9 @@ class WorkflowConditionTests(unittest.TestCase):
         self.assertNotIn("tier", clippy)
         self.assertIn("run: scripts/clippy-ratchet.sh", clippy)
         self.assertIn("scripts/test_clippy_ratchet.py", clippy)
+        # Without test-support or debug assertions, on every pull request: not
+        # every tier builds a release.
+        self.assertIn("run: cargo check --workspace --release --locked", clippy)
 
     def test_full_workspace_tests_stay_tier_gated(self) -> None:
         validation = job_block(self.workflow, "validation")
@@ -203,6 +206,11 @@ class WorkflowConditionTests(unittest.TestCase):
         ext4 = re.search(r"(?ms)^      - name: Create qualified disposable ext4.*?(?=^      - )", validation).group(0)
         self.assertNotRegex(ext4, r"(?m)^        if:")
         self.assertIn('echo "TMPDIR=$mnt" >> "$GITHUB_ENV"', ext4)
+        # The packaged programs' identity is checked wherever the workspace is built.
+        identity = re.search(r"(?ms)^      - name: The built programs report.*?(?=^      - )", validation).group(0)
+        self.assertIn("if: matrix.shard == 'rest' && (needs.classify.outputs.tier == 'code' || "
+                      "needs.classify.outputs.tier == 'full')", identity)
+        self.assertIn("run: scripts/check-version-consistency.sh --binary-dir target/debug", identity)
         for job in ["install-script-tests", "maintenance-script-tests", "release-artifact", "verify-artifact", "reproducibility-build",
                     "reproducibility"]:
             with self.subTest(job=job):

@@ -72,7 +72,7 @@ class PartitionTests(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def test_real_enumeration_is_an_exact_partition(self) -> None:
-        for tier in ("full", "core", "gui"):
+        for tier in ("full", "core", "gui", "code"):
             with self.subTest(tier=tier):
                 for path in self.lists.iterdir():
                     path.unlink()
@@ -186,7 +186,7 @@ class WorkflowStepTests(unittest.TestCase):
             return [line.split("\x1f")[:-1] for line in log.read_text().splitlines()]
 
     def test_the_test_run_uses_exactly_the_enumerated_selection(self) -> None:
-        for tier in ("gui", "core", "full"):
+        for tier in ("gui", "core", "code", "full"):
             for shard in ci_test_shards.shards(tier):
                 with self.subTest(tier=tier, shard=shard):
                     packages = ci_test_shards.PACKAGES[tier]
@@ -226,9 +226,11 @@ class SelectionTests(unittest.TestCase):
         groups = ["gui_v2::tests::", "gui_v2::retroarch_journey_tests::", "gui_v2::vice_evidence::"]
         self.assertEqual(ci_test_shards.selection("gui-tier-v2"), groups)
         self.assertEqual(ci_test_shards.selection("gui-tier-other"), [a for g in groups for a in ("--skip", g)])
-        for tier in ("core", "full"):
+        for tier in ("core", "code", "full"):
             self.assertEqual(ci_test_shards.shards(tier), [name for name, _ in ci_test_shards.SHARDS])
         self.assertEqual(ci_test_shards.PACKAGES["full"], ["--workspace"])
+        # The code tier drops packaging jobs, never a test.
+        self.assertEqual(ci_test_shards.PACKAGES["code"], ci_test_shards.PACKAGES["full"])
 
     def test_unknown_tier_or_shard_is_refused(self) -> None:
         for args in (["shards", "other"], ["packages", "other"], ["selection", "other"], ["selection", "all"]):
@@ -239,7 +241,10 @@ class SelectionTests(unittest.TestCase):
 
 
 class ConcurrencyTests(unittest.TestCase):
-    """Pull requests cancel superseded runs; every other commit gets its own group and so its own run."""
+    """Pull requests cancel superseded runs. Pushes to main share one group whose
+    running run is never cancelled, so a newer merge replaces only a waiting
+    one. Manual and merge group runs have a group per commit, so nothing
+    replaces the run a release candidate needs."""
 
     def block(self) -> str:
         match = re.search(r"(?m)^concurrency:\n((?:  .*\n)+)", WORKFLOW.read_text(encoding="utf-8"))
@@ -249,11 +254,16 @@ class ConcurrencyTests(unittest.TestCase):
     def test_only_pull_requests_cancel_in_progress_runs(self) -> None:
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.block())
 
-    def test_group_is_per_pull_request_else_per_commit(self) -> None:
+    def test_group_is_per_pull_request_per_pushed_ref_else_per_commit(self) -> None:
         block = self.block()
-        self.assertIn("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}", block)
-        self.assertNotIn("github.ref", block)
+        self.assertIn("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || "
+                      "(github.event_name == 'push' && github.ref) || github.sha }}", block)
+        self.assertEqual(block.count("github.ref"), 1)
         self.assertNotIn("queue:", block)
+
+    def test_a_release_candidate_commit_can_still_be_validated_by_hand(self) -> None:
+        trigger = re.search(r"(?ms)^on:\n(.*?)(?=^\S)", WORKFLOW.read_text(encoding="utf-8")).group(1)
+        self.assertRegex(trigger, r"(?m)^  workflow_dispatch:")
 
 
 if __name__ == "__main__":
