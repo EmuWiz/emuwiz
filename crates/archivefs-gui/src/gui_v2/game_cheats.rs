@@ -14,8 +14,10 @@ use archivefs_core::cheat_finder::cheat_store::{
     self, CheatStore, Edit, GameKey, KIND_FREEZE, KIND_SET_ONCE, SavedCheat, Stage,
 };
 use archivefs_core::cheat_finder::play_cheats::SET_ONCE_IN_PLAY;
+use archivefs_core::launch::cheat_runtime_retroarch::live::LiveControls;
 use eframe::egui;
 
+use super::live_cheats::Shown;
 use crate::ui::{neon, page_kit, theme::blue};
 
 /// The largest game file looked at here (matches Play's limit).
@@ -249,7 +251,14 @@ impl GameCheats {
     ) -> Option<CardAction> {
         self.load(content);
         let mut action = None;
-        let switches = super::live_cheats::show_running(ui, running) != Shown::Nothing;
+        let mut switches = false;
+        if let Some(running) = running.filter(|r| !r.states().is_empty()) {
+            // `Shown::Restart` is never returned while RESTART_OFFERED is off;
+            // whoever offers it must call `restart_without` for it here.
+            neon::panel(ui, None, |ui| {
+                switches = super::live_cheats::show_running(ui, Some(running)) != Shown::Nothing;
+            });
+        }
         if switches {
             ui.add_space(6.0);
             ui.collapsing("Cheats for the next Play", |ui| {
