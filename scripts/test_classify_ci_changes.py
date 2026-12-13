@@ -106,6 +106,9 @@ class NavigationOnlyException(unittest.TestCase):
             self.assertEqual(tier(path), "code", path)
         self.assertEqual(tier("docs/ANYTHING.md"), "docs")
         self.assertEqual(tier("docs/research/install-notes.md", "AGENTS.md"), "docs")
+        self.assertEqual(tier("docs/qa/job41/before.png", "docs/qa/job41/after.jpg"), "docs")
+        self.assertEqual(tier("docs/qa/job41/before.png", f"{GUI}/pages.rs"), "code")
+        self.assertEqual(tier("docs/qa/job41/tool.sh"), "full")
         # A document a Rust source includes, and the files the version check reads, are not "docs".
         for path in ("docs/GAME_RECOVERY_ENGINE.md", "README.md", "CHANGELOG.md", "docs/../install.sh"):
             self.assertEqual(tier(path), "full", path)
