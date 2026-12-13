@@ -267,9 +267,17 @@ fn install(
         own_directory(folder)?;
     }
     let record = session.root.join("record.json");
-    let mut installed: Installed = read_small(&record)
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let known: Option<Installed> =
+        read_small(&record).and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    // Without a readable record, a folder PumpkinOS already used may hold
+    // progress in the very data files that would be installed over it. Then
+    // only the programs are installed again, which hold none.
+    let used_before = known.is_none()
+        && std::fs::read_dir(vfs.join("app_storage"))
+            .map_err(|error| format!("the saved games cannot be checked: {error}"))?
+            .next()
+            .is_some();
+    let mut installed = known.unwrap_or_default();
 
     let mut system = Vec::new();
     let folder = installation.folder.join("vfs/app_install");
@@ -303,8 +311,10 @@ fn install(
             continue;
         }
         let digest = sha256(&companion.bytes);
-        let file = inbox.join(format!("data-{}.pdb", &digest[..16]));
-        write_file(&file, &companion.bytes, 0o600)?;
+        if !used_before {
+            let file = inbox.join(format!("data-{}.pdb", &digest[..16]));
+            write_file(&file, &companion.bytes, 0o600)?;
+        }
         installed.data.insert(companion.name.clone(), digest);
     }
     let bytes = serde_json::to_vec_pretty(&installed).map_err(|error| error.to_string())?;

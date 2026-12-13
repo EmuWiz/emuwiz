@@ -195,7 +195,9 @@ fn the_screen_size_a_player_chose_for_a_phone_game_is_passed_back() {
     let installation = phone_installation(dir.path());
     let data = dir.path().join("phone-games");
     let (session, _) = freej2me::prepare(&data, &installation, &game, None).unwrap();
+    let root = session.root.clone();
     let config = session.data().join("config/Snake Deluxe");
+    drop(session);
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
         config.join("game.conf"),
@@ -203,7 +205,7 @@ fn the_screen_size_a_player_chose_for_a_phone_game_is_passed_back() {
     )
     .unwrap();
     let (again, run) = freej2me::prepare(&data, &installation, &game, Some(1080)).unwrap();
-    assert_eq!(again.root, session.root);
+    assert_eq!(again.root, root);
     let sizes: Vec<_> = run.arguments[6..].to_vec();
     assert_eq!(sizes, ["176", "208", "4"]);
 }
@@ -241,6 +243,7 @@ fn a_link_in_the_game_folder_is_never_followed() {
     std::fs::create_dir(&outside).unwrap();
     let vfs = session.data().join("vfs");
     std::fs::rename(&vfs, session.data().join("moved")).unwrap();
+    drop(session);
     std::os::unix::fs::symlink(&outside, &vfs).unwrap();
     let error = pumpkinos::prepare(&data, &installation, &program, &[], None).unwrap_err();
     assert!(error.contains("is not a folder EmuWiz made"), "{error}");
@@ -310,6 +313,19 @@ fn a_second_start_never_installs_the_players_data_over_their_progress() {
     // A newer program replaces the program, and still not the data.
     std::fs::write(&source, database("Golf", b"appl", b"GOLF", b"new")).unwrap();
     assert_eq!(start(), ["program.prc"]);
+    // A lost or damaged record is no reason to install the data again.
+    let folder = std::fs::read_dir(&data).unwrap().next().unwrap().unwrap();
+    let record = folder.path().join("record.json");
+    let storage = folder.path().join("data/vfs/app_storage");
+    std::fs::write(storage.join("Levels_4C6576656C73"), b"progress").unwrap();
+    for damage in [Some("{\"data\": "), None] {
+        match damage {
+            Some(text) => std::fs::write(&record, text).unwrap(),
+            None => std::fs::remove_file(&record).unwrap(),
+        }
+        assert_eq!(start(), ["program.prc", "system-0.prc"], "{damage:?}");
+        assert_eq!(start(), [""; 0], "{damage:?}");
+    }
 }
 
 #[test]
@@ -415,8 +431,11 @@ fn a_running_game_is_not_started_twice() {
     let dir = tempfile::tempdir().unwrap();
     let open = || Session::open(&dir.path().join("games"), "Golf", &["x"]);
     let session = open().unwrap();
+    // A second EmuWiz is refused before it can prepare anything.
+    assert!(open().unwrap_err().contains("already starting or running"));
     let file = std::fs::File::open(session.lock()).unwrap();
-    // Another process holds the sandbox's lock.
+    drop(session);
+    // The EmuWiz that started it is gone; the sandbox still holds its lock.
     // SAFETY: the child only locks, waits for its parent's pipe and exits.
     let mut pipe = [0; 2];
     let mut ready = [0; 2];
@@ -444,6 +463,6 @@ fn a_running_game_is_not_started_twice() {
             libc::close(fd);
         }
     }
-    assert!(refused.unwrap_err().contains("already running"));
+    assert!(refused.unwrap_err().contains("already starting or running"));
     open().unwrap();
 }

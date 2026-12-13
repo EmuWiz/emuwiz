@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use super::dosbox_sandbox::{BWRAP_PATH, DosBoxHostAccess, base_arguments, probe_sandbox};
 use super::process_spawn::{
-    PreparedProcessCommand, WatchedProcess, spawn_watched_process_closing_fds,
+    PreparedProcessCommand, WatchedProcess, spawn_watched_process_closing_fds_until_exit,
 };
 
 pub mod freej2me;
@@ -33,6 +33,7 @@ pub mod pumpkinos;
 mod tests;
 
 const SETUP_FILE: &str = "pocket_emulators.json";
+const LOCK_FILE: &str = "running.lock";
 const MAX_SMALL_FILE: u64 = 64 * 1024;
 const MAX_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_MEMBERS: usize = 512;
@@ -179,7 +180,9 @@ pub fn launch(
             pumpkinos::prepare(&root, &installation, &program, &companions, screen_height)?
         }
     };
-    spawn_watched_process_closing_fds(&sandboxed(&session, &run, &access))
+    let command = sandboxed(&session, &run, &access);
+    // The folder stays this game's until the game has ended.
+    spawn_watched_process_closing_fds_until_exit(&command, move |_| drop(session))
         .map_err(|error| format!("{} could not start: {error}", system.emulator()))
 }
 
@@ -280,6 +283,22 @@ fn usual_places(names: &[&str]) -> Vec<PathBuf> {
 #[derive(Debug)]
 struct Session {
     root: PathBuf,
+    /// Held from before the first write until the game has ended.
+    _lease: Lease,
+}
+
+/// An exclusive lock on a game's folder among EmuWiz windows.
+#[derive(Debug)]
+struct Lease(std::fs::File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // Closing alone would leave the lock with a child process that was
+        // just forked and has not started its program yet.
+        // SAFETY: an owned descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl Session {
@@ -301,10 +320,10 @@ impl Session {
         own_directory(root)?;
         let root = root.join(format!("{slug}-{}", &hex(&digest.finalize())[..12]));
         own_directory(&root)?;
-        let session = Self { root };
+        let _lease = lease(&root.join(LOCK_FILE))?;
+        let session = Self { root, _lease };
         own_directory(&session.game())?;
         own_directory(&session.data())?;
-        session.refuse_if_running()?;
         Ok(session)
     }
 
@@ -317,31 +336,39 @@ impl Session {
     }
 
     fn lock(&self) -> PathBuf {
-        self.root.join("running.lock")
+        self.root.join(LOCK_FILE)
     }
+}
 
-    /// The sandbox holds a read lock on this file for as long as it runs.
-    fn refuse_if_running(&self) -> Result<(), String> {
-        use std::os::fd::AsRawFd;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.lock())
-            .map_err(|error| format!("{} cannot be opened: {error}", self.lock().display()))?;
-        // SAFETY: zeroed is a valid flock: the whole file, from the start.
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_WRLCK as libc::c_short;
-        // SAFETY: valid descriptor and pointer. F_GETLK only asks.
-        let asked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
-        if asked != 0 || lock.l_type != libc::F_UNLCK as libc::c_short {
-            return Err("this game is already running; close it first".into());
-        }
-        Ok(())
+/// Takes the folder of `path` for one start. Two locks guard it: EmuWiz's own
+/// (`flock`), kept until the game has ended, and the sandbox's (`fcntl`),
+/// which still stands when the EmuWiz that started the game was closed first.
+fn lease(path: &Path) -> Result<Lease, String> {
+    use std::os::fd::AsRawFd;
+    const RUNNING: &str = "this game is already starting or running; close it first";
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("{} cannot be opened: {error}", path.display()))?;
+    // SAFETY: a valid, owned descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(RUNNING.into());
     }
+    let lease = Lease(file);
+    // SAFETY: zeroed is a valid flock: the whole file, from the start.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    // SAFETY: valid descriptor and pointer. F_GETLK only asks.
+    let asked = unsafe { libc::fcntl(lease.0.as_raw_fd(), libc::F_GETLK, &mut lock) };
+    if asked != 0 || lock.l_type != libc::F_UNLCK as libc::c_short {
+        return Err(RUNNING.into());
+    }
+    Ok(lease)
 }
 
 /// Makes `path` if it is missing, private to this user. Anything there that is
