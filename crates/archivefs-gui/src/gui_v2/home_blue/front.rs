@@ -559,24 +559,30 @@ impl App {
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
-            for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
+            ui.horizontal_wrapped(|ui| {
+                open = neon::outline_button(ui, None, "Review game folders").clicked();
                 ui.label(
-                    RichText::new(storage_line(finding, *games))
-                        .size(page_kit::BODY)
-                        .color(blue::BODY_TEXT),
+                    RichText::new("Nothing has been removed from your library.")
+                        .size(page_kit::SMALL)
+                        .color(blue::SECONDARY_TEXT),
                 );
-            }
-            let more = found.len().saturating_sub(MAX_STORAGE_LINES);
-            if more > 0 {
-                let folders = if more == 1 { "folder" } else { "folders" };
-                ui.label(RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY));
-            }
-            ui.label(
-                RichText::new("Nothing has been removed from your library.")
-                    .size(page_kit::SMALL)
-                    .color(blue::SECONDARY_TEXT),
-            );
-            open = neon::outline_button(ui, None, "Review game folders").clicked();
+            });
+            ui.collapsing("Show folders", |ui| {
+                for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
+                    ui.label(
+                        RichText::new(storage_line(finding, *games))
+                            .size(page_kit::BODY)
+                            .color(blue::BODY_TEXT),
+                    );
+                }
+                let more = found.len().saturating_sub(MAX_STORAGE_LINES);
+                if more > 0 {
+                    let folders = if more == 1 { "folder" } else { "folders" };
+                    ui.label(
+                        RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY),
+                    );
+                }
+            });
         });
         ui.add_space(GAP);
         if open {

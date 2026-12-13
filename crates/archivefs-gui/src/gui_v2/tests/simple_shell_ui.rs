@@ -484,19 +484,25 @@ fn click_at(context: &egui::Context, app: &mut App, size: [f32; 2], point: egui:
 
 #[test]
 fn every_location_highlights_its_approved_row_and_activity_none() {
-    // A selected row is the blue-to-purple pill over its whole row
+    // A selected row is painted as the primary-blue pill over its whole row
     // (the clickable part plus the pin star at its right end).
     let selected_rows = |context: &egui::Context, output: &egui::FullOutput| -> Vec<String> {
         ENTRIES
             .iter()
             .filter(|entry| {
                 let row = row_rect(context, entry);
+                // The pill is one shaded mesh from primary blue to violet.
                 output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Mesh(pill)
-                        if pill.vertices.iter().any(|v| v.color == palette::PRIMARY_ACTION)
-                            && (pill.calc_bounds().min - row.min).length() < 1.0
-                            && (pill.calc_bounds().max.y - row.max.y).abs() < 1.0
-                            && pill.calc_bounds().max.x >= row.max.x - 1.0)
+                    let egui::Shape::Mesh(pill) = &shape.shape else {
+                        return false;
+                    };
+                    let bounds = pill.calc_bounds();
+                    pill.vertices
+                        .iter()
+                        .any(|vertex| vertex.color == palette::PRIMARY_ACTION)
+                        && (bounds.min - row.min).length() < 1.0
+                        && (bounds.max.y - row.max.y).abs() < 1.0
+                        && bounds.max.x >= row.max.x - 1.0
                 })
             })
             .map(|entry| entry.label().to_owned())
