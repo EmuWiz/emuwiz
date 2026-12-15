@@ -99,6 +99,12 @@ pub const XENIA: KnownEmulator = KnownEmulator {
     flatpak_ids: &[],
     portable_markers: &[],
 };
+pub const AMIBERRY: KnownEmulator = KnownEmulator {
+    id: "Amiberry",
+    appimage_stems: &["amiberry"],
+    flatpak_ids: &["com.blitterstudio.amiberry"],
+    portable_markers: &[],
+};
 pub const EDEN: KnownEmulator = KnownEmulator {
     id: "Eden",
     appimage_stems: &["eden"],
@@ -108,7 +114,8 @@ pub const EDEN: KnownEmulator = KnownEmulator {
 
 /// Emulators EmuWiz shows and launches through their own adapters; their
 /// installs are only listed here, never assessed for launch readiness.
-pub const LISTED_ONLY: [&KnownEmulator; 6] = [&AZAHAR, &CEMU, &MGBA, &VITA3K, &XENIA, &EDEN];
+pub const LISTED_ONLY: [&KnownEmulator; 7] =
+    [&AZAHAR, &CEMU, &MGBA, &VITA3K, &XENIA, &EDEN, &AMIBERRY];
 
 #[must_use]
 pub fn known_emulator(id: &str) -> Option<&'static KnownEmulator> {

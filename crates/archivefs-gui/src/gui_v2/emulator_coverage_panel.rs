@@ -1,0 +1,182 @@
+//! "What your emulators cover": one line per game system in the library
+//! (ready, plays through a lesser option, can be set up, unsupported) and a
+//! preview of the missing emulators EmuWiz could add. Read-only: the actual
+//! download keeps its existing confirmation on the Emulator Setup page.
+
+use std::collections::BTreeMap;
+
+use archivefs_core::emulator_coverage::{
+    BulkSetupItem, CoverageState, InstalledSet, SystemCoverage, bulk_setup_plan, coverage,
+    describe, manual_suggestions,
+};
+use eframe::egui;
+
+use super::App;
+use super::environment::EnvironmentSnapshot;
+use super::routes::{Route, Section};
+use crate::ui::components::collapsible_section;
+use crate::ui::page_kit::{self, Chip, status_chip};
+
+/// What is installed, from the lifecycle view the Emulators page already uses.
+pub(super) fn installed_set(environment: &EnvironmentSnapshot) -> InstalledSet {
+    let standalone = environment
+        .lifecycle
+        .iter()
+        .filter(|projection| !projection.installations.is_empty())
+        .map(|projection| projection.emulator_id.clone())
+        .collect();
+    let retroarch = environment.lifecycle.iter().any(|projection| {
+        projection.emulator_id == "RetroArch" && !projection.installations.is_empty()
+    });
+    InstalledSet {
+        standalone,
+        retroarch,
+        cores: environment.retroarch_cores.clone(),
+    }
+}
+
+/// Games per system, from what the library already holds in memory.
+pub(super) fn library_counts<'a>(
+    platforms: impl Iterator<Item = &'a str>,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for platform in platforms.filter(|p| !p.is_empty()) {
+        *counts.entry(platform.to_string()).or_default() += 1;
+    }
+    counts
+}
+
+fn chip(state: &CoverageState) -> (&'static str, Chip) {
+    match state {
+        CoverageState::Working { .. } => ("Ready", Chip::Good),
+        CoverageState::Alternative { .. } => ("Plays", Chip::Neutral),
+        CoverageState::Available { .. } => ("Not set up", Chip::Attention),
+        CoverageState::Unsupported => ("Not supported", Chip::Neutral),
+    }
+}
+
+fn summary(rows: &[SystemCoverage]) -> String {
+    let ready = rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.state,
+                CoverageState::Working { .. } | CoverageState::Alternative { .. }
+            )
+        })
+        .count();
+    format!("{ready} of {} game systems can be played now.", rows.len())
+}
+
+fn plan_line(item: &BulkSetupItem) -> String {
+    let games: usize = item.systems.iter().map(|s| s.1).sum();
+    let names: Vec<&str> = item.systems.iter().map(|s| s.0.as_str()).collect();
+    format!("{} for {} ({games} games)", item.emulator, names.join(", "))
+}
+
+impl App {
+    /// Returns the route to open when the player asks to set things up.
+    pub(super) fn emulator_coverage_section(&self, ui: &mut egui::Ui) -> Option<Route> {
+        let environment = self.environment.as_ref()?;
+        if self.library.games.is_empty() {
+            return None;
+        }
+        let installed = installed_set(environment);
+        let counts = library_counts(self.library.games.iter().map(|g| g.platform.as_str()));
+        let rows = coverage(&counts, &installed);
+        let plan = bulk_setup_plan(&rows, &installed);
+        let manual = manual_suggestions(&rows, &installed);
+        let mut go = None;
+        ui.add_space(page_kit::GAP);
+        collapsible_section(
+            ui,
+            "emulator_centre_coverage",
+            "What your emulators cover",
+            !plan.is_empty(),
+            |ui| {
+                ui.label(egui::RichText::new(summary(&rows)).size(page_kit::BODY));
+                if !plan.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("EmuWiz can set these up for you:")
+                            .size(page_kit::BODY)
+                            .strong(),
+                    );
+                    for item in &plan {
+                        ui.label(
+                            egui::RichText::new(format!("- {}", plan_line(item)))
+                                .size(page_kit::SMALL),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Only emulators you do not have yet. Nothing already installed is replaced and your settings are not touched. You confirm each download first.",
+                        )
+                        .size(page_kit::SMALL),
+                    );
+                    if page_kit::primary_button(ui, "Review missing emulators").clicked() {
+                        go = Some(Route::Section(Section::Emulators));
+                    }
+                }
+                if !manual.is_empty() {
+                    ui.add_space(4.0);
+                    let list: Vec<String> = manual
+                        .iter()
+                        .map(|(name, games)| format!("{name} ({games} games)"))
+                        .collect();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Optional upgrades you can download yourself: {}.",
+                            list.join(", ")
+                        ))
+                        .size(page_kit::SMALL),
+                    );
+                }
+                ui.add_space(6.0);
+                collapsible_section(
+                    ui,
+                    "emulator_centre_coverage_all",
+                    "Every game system",
+                    false,
+                    |ui| {
+                        for row in &rows {
+                            ui.horizontal_wrapped(|ui| {
+                                let (label, kind) = chip(&row.state);
+                                status_chip(ui, label, kind);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} ({}): {}",
+                                        row.system,
+                                        row.items,
+                                        describe(&row.state)
+                                    ))
+                                    .size(page_kit::SMALL),
+                                );
+                            });
+                        }
+                    },
+                );
+            },
+        );
+        go
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_group_games_by_system_and_skip_blanks() {
+        let counts = library_counts(["SNES", "SNES", "", "PSX"].into_iter());
+        assert_eq!(counts.get("SNES"), Some(&2));
+        assert_eq!(counts.get("PSX"), Some(&1));
+        assert_eq!(counts.len(), 2);
+    }
+
+    #[test]
+    fn nothing_known_to_be_installed_gives_an_empty_set() {
+        let set = installed_set(&EnvironmentSnapshot::default());
+        assert!(set.standalone.is_empty() && !set.retroarch);
+    }
+}

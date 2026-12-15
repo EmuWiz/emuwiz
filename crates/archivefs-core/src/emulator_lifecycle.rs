@@ -56,6 +56,7 @@ pub const SUPPORTED_EMULATOR_IDS: &[&str] = &[
     "Xenia",
     "Azahar",
     "mGBA",
+    "Amiberry",
     "Eden",
     "shadPS4",
     "VICE",
@@ -446,6 +447,7 @@ fn flatpak_emulator_id(app_id: &str) -> Option<&'static str> {
         "com.xenia_project.Xenia" => Some("Xenia"),
         "org.azahar_emu.Azahar" => Some("Azahar"),
         "io.mgba.mGBA" => Some("mGBA"),
+        "com.blitterstudio.amiberry" => Some("Amiberry"),
         "net.retrodeck.retrodeck" => Some("RetroDECK"),
         _ => None,
     }

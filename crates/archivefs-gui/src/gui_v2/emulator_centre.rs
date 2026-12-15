@@ -208,6 +208,9 @@ impl App {
                 },
             );
         }
+        if let Some(route) = self.emulator_coverage_section(ui) {
+            go = Some(route);
+        }
         // Every shortcut the old overview offered stays reachable.
         ui.add_space(page_kit::GAP);
         collapsible_section(
