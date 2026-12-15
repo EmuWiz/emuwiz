@@ -290,6 +290,11 @@ impl RuleState {
         }
     }
 
+    /// A rename or its Undo is saving changes to the library.
+    pub fn writing(&self) -> bool {
+        self.applying.is_some() || self.undoing.is_some()
+    }
+
     pub fn busy(&self) -> bool {
         self.previewing.is_some()
             || self.applying.is_some()

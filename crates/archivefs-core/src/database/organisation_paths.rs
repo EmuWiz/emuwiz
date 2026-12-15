@@ -1151,9 +1151,7 @@ impl CatalogueMove {
             return run("RELEASE one_move");
         }
         self.record()?;
-        self.connection
-            .execute_batch("COMMIT")
-            .map_err(|e| format!("catalogue commit failed; recovery required: {e}"))?;
+        commit_waiting(&self.connection)?;
         self.binding.verify_storage()
     }
     fn record(&self) -> std::result::Result<(), String> {
@@ -1474,9 +1472,52 @@ impl UndoHold {
     /// Keeps every recorded move. After a refusal the library is still
     /// reserved and nothing is kept.
     pub(crate) fn commit(&self) -> std::result::Result<(), String> {
-        self.connection
-            .execute_batch("COMMIT")
-            .map_err(|e| format!("catalogue commit failed; recovery required: {e}"))
+        commit_waiting(&self.connection)
+    }
+}
+
+/// How long a commit waits for readers (such as the library load that follows
+/// a rename) to finish. In the library's rollback-journal mode a commit needs
+/// every reader gone, and a load of a large library reads for far longer than
+/// the 5 seconds one attempt waits. Waiting is safe: the transaction stays
+/// open and, once the commit is pending, no new reader can start.
+const COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COMMIT_WAIT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn commit_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(wait) = COMMIT_WAIT_OVERRIDE.with(|w| w.get()) {
+        return wait;
+    }
+    COMMIT_WAIT
+}
+
+/// `COMMIT`, retried while only a reader holds the library, for a bounded
+/// time. Any other failure, or a library still held after the wait, is
+/// reported as before and the caller's recovery applies unchanged.
+fn commit_waiting(connection: &Connection) -> std::result::Result<(), String> {
+    let deadline = std::time::Instant::now() + commit_wait();
+    loop {
+        match connection.execute_batch("COMMIT") {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let reason = error.to_string();
+                if is_busy(&reason)
+                    && !connection.is_autocommit()
+                    && std::time::Instant::now() < deadline
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "catalogue commit failed; recovery required: {reason}"
+                ));
+            }
+        }
     }
 }
 
