@@ -380,8 +380,11 @@ pub fn folder_to_start(folder: &Path, executable: &Path) -> Result<StartFolder, 
     // starts as it always did, never refused for want of the cache.
     let place = match prepared::play_folder() {
         Ok(place) => place,
-        Err(error) => {
-            log::warn!("{}: {error}", folder.display());
+        Err(_) => {
+            // A fixed message: the error can carry paths from the settings.
+            log::warn!(
+                "the repair cache folder is unavailable; the game starts from its own folder"
+            );
             return Ok(own);
         }
     };
