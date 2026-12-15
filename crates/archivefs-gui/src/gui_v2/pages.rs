@@ -1297,15 +1297,32 @@ impl App {
     fn page_notices(&mut self, ui: &mut egui::Ui) {
         if let Some(notice) = &self.notice {
             let mut dismiss = false;
+            let mut upgrade = false;
+            let ready = self.library_upgrade_ready();
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong("Needs attention");
-                ui.label(&notice.message);
-                ui.collapsing("Technical details", |ui| {
-                    ui.label(&notice.technical);
+                ui.strong(if notice.done {
+                    "Done"
+                } else {
+                    "Needs attention"
                 });
+                ui.label(&notice.message);
+                // The notice's own words come first; a raw refusal behind it
+                // that is really "upgrade the library" gets its button.
+                let plain = super::error_summary::plain_error(&notice.technical);
+                if plain.needs_upgrade
+                    && ui
+                        .add_enabled(ready, egui::Button::new("Upgrade library"))
+                        .clicked()
+                {
+                    upgrade = true;
+                }
+                super::error_summary::details(ui, "notice_technical", &notice.technical);
                 dismiss = ui.button("Dismiss message").clicked();
             });
-            if dismiss {
+            if upgrade {
+                self.notice = None;
+                self.begin_library_upgrade();
+            } else if dismiss {
                 self.notice = None;
             }
         }
@@ -2316,39 +2333,40 @@ impl App {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let count = |n: usize| super::job_card::count(n as u64);
-            ui.strong(format!("{} verified", count(summary.verified)));
-            if summary.matched > 0 {
-                ui.label(format!("{} matched to reference data", count(summary.matched)));
+            ui.label(
+                egui::RichText::new(super::identify_games_page::plain_result(
+                    summary.verified + summary.matched,
+                    summary.need_choice + summary.no_match,
+                    summary.not_checked + summary.no_data,
+                ))
+                .size(theme::BODY_SIZE)
+                .strong(),
+            );
+            // One big action. Whether the games still need checking or the
+            // identification data must be set up first, the next page walks
+            // through it; the person never has to pick a catalogue here.
+            if (summary.not_checked > 0 || summary.no_data > 0)
+                && primary(ui, super::identify_games_page::IDENTIFY)
+            {
+                self.go(Route::PlatformCheck(platform.clone()));
             }
-            for (n, text) in [
-                (summary.not_checked, "ready to verify (not checked yet)"),
-                (summary.no_data, "waiting for identification data"),
-                (summary.no_match, "no match found"),
-                (summary.need_choice, "need your choice"),
-            ] {
-                if n > 0 {
-                    ui.label(format!("{} {text}", count(n)));
+            ui.label(format!("{} verified", count(summary.verified)));
+            crate::ui::page_kit::advanced_section(ui, ("identify-counts", &platform), |ui| {
+                if summary.matched > 0 {
+                    ui.label(format!("{} matched to reference data", count(summary.matched)));
                 }
-            }
-            ui.label("Verified requires an exact content fingerprint match in trusted catalogue data. Preview and confirm to check this platform.");
-            // The next step, in plain words. Both land in the existing
-            // platform-first Check My Games flow, already on this platform.
-            if summary.not_checked > 0 {
-                if primary(ui, &format!("Verify {platform} games")) {
-                    self.go(Route::PlatformCheck(platform.clone()));
+                for (n, text) in [
+                    (summary.not_checked, "ready to verify (not checked yet)"),
+                    (summary.no_data, "waiting for identification data"),
+                    (summary.no_match, "no match found"),
+                    (summary.need_choice, "need your choice"),
+                ] {
+                    if n > 0 {
+                        ui.label(format!("{} {text}", count(n)));
+                    }
                 }
-            }
-            if summary.no_data > 0 {
-                let label = format!("Set up {platform} identification data");
-                let clicked = if summary.not_checked > 0 {
-                    ui.button(label).clicked()
-                } else {
-                    primary(ui, &label)
-                };
-                if clicked {
-                    self.go(Route::PlatformCheck(platform.clone()));
-                }
-            }
+                ui.label("Verified requires an exact content fingerprint match in trusted catalogue data.");
+            });
         });
         let help = summary.rows.len();
         if help == 0 {
@@ -4420,6 +4438,8 @@ impl App {
             self.go(Route::Section(Section::Games));
         }
         let mut destination = None;
+        let mut upgrade = false;
+        let upgrade_ready = self.library_upgrade_ready();
         if self.activity_attention_only {
             let needing = self.activity.failed();
             ui.horizontal(|ui| {
@@ -4458,13 +4478,32 @@ impl App {
                         {
                             destination = Some(job.result.clone());
                         }
-                        ui.collapsing("Technical details", |ui| {
-                            ui.label(&job.technical);
-                        });
+                        if job.phase == Phase::Failed && !job.technical.is_empty() {
+                            let plain = super::error_summary::plain_error(&job.technical);
+                            ui.label(&plain.summary);
+                            if plain.needs_upgrade
+                                && ui
+                                    .add_enabled(
+                                        upgrade_ready,
+                                        egui::Button::new("Upgrade library"),
+                                    )
+                                    .clicked()
+                            {
+                                upgrade = true;
+                            }
+                        }
+                        super::error_summary::details(
+                            ui,
+                            ("activity_technical", id),
+                            &job.technical,
+                        );
                     });
                 });
             }
         });
+        if upgrade {
+            self.begin_library_upgrade();
+        }
         if let Some(route) = destination {
             self.go(route);
         }
@@ -4473,6 +4512,7 @@ impl App {
     fn settings(&mut self, ui: &mut egui::Ui) {
         use crate::ui::page_kit;
         let mut go = None;
+        let mut prompt_upgrade = false;
         ui.checkbox(
             &mut self.settings_expand_all,
             "Show every setting (open all the collapsed sections below)",
@@ -4539,6 +4579,11 @@ impl App {
                 }
                 if page_kit::secondary_button(ui, "Database status").clicked() {
                     go = Some(Route::Tool(super::routes::ToolPage::DatabaseStatus));
+                }
+                if self.library.upgrade.is_some()
+                    && page_kit::primary_button(ui, "Upgrade library").clicked()
+                {
+                    prompt_upgrade = true;
                 }
             });
         });
@@ -4676,7 +4721,9 @@ impl App {
                 self.legacy(Section::Settings);
             }
         });
-        if let Some(route) = go {
+        if prompt_upgrade {
+            self.show_library_upgrade_prompt();
+        } else if let Some(route) = go {
             self.go(route);
         }
     }

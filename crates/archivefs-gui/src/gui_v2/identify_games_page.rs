@@ -14,6 +14,9 @@ use crate::ui::page_kit::{self, Chip};
 /// What this page is for, under its heading.
 pub(super) const PURPOSE: &str = "Check your games against trusted catalogues, system by system.";
 
+/// The one big action on a system's card.
+pub(super) const IDENTIFY: &str = "Identify these games";
+
 /// The per-system tally, kept until the library is read again.
 #[derive(Default)]
 pub(super) struct State {
@@ -31,6 +34,30 @@ impl Card {
     /// Games that need a person: a choice to make, or no match found.
     fn to_review(&self) -> usize {
         self.summary.need_choice + self.summary.no_match
+    }
+}
+
+/// The plain-words result for one system, in a sentence a player can read
+/// without knowing what a catalogue is.
+pub(super) fn plain_result(identified: usize, to_review: usize, not_checked: usize) -> String {
+    let games = |n: usize| format!("{n} game{}", if n == 1 { "" } else { "s" });
+    match (identified, to_review, not_checked) {
+        (0, 0, 0) => "No games here yet.".into(),
+        (_, 0, 0) => format!("All {} identified.", games(identified)),
+        (0, 0, n) => format!(
+            "Not identified yet: {} waiting. Press Identify these games.",
+            games(n)
+        ),
+        (i, r, n) => {
+            let mut parts = vec![format!("{} identified", games(i))];
+            if r > 0 {
+                parts.push(format!("{} need your decision", games(r)));
+            }
+            if n > 0 {
+                parts.push(format!("{} not checked yet", games(n)));
+            }
+            format!("{}.", parts.join(", "))
+        }
     }
 }
 
@@ -160,9 +187,9 @@ impl App {
             ui.add_space(6.0);
             let secondary = card.to_review() > 0;
             let actions: &[&str] = if secondary {
-                &["Identify", "Review"]
+                &[IDENTIFY, "Review the ones that need me"]
             } else {
-                &["Identify"]
+                &[IDENTIFY]
             };
             ui.horizontal_wrapped(|ui| {
                 for (i, label) in actions.iter().enumerate() {
@@ -243,5 +270,26 @@ fn arcade_chip(state: ArcadeSetupState) -> Option<&'static str> {
         ArcadeSetupState::NeedsSystem => Some("MAME catalogue needs the Arcade system"),
         ArcadeSetupState::NeedsCheck => Some("MAME catalogue needs checking"),
         ArcadeSetupState::NoCatalogue => Some("Needs a MAME catalogue"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn results_read_as_plain_sentences() {
+        assert_eq!(plain_result(0, 0, 0), "No games here yet.");
+        assert_eq!(plain_result(1, 0, 0), "All 1 game identified.");
+        assert_eq!(
+            plain_result(40, 3, 5),
+            "40 games identified, 3 games need your decision, 5 games not checked yet."
+        );
+        assert!(plain_result(0, 0, 7).contains("Identify these games"));
+    }
+
+    #[test]
+    fn the_card_has_one_primary_action_named_for_what_it_does() {
+        assert_eq!(IDENTIFY, "Identify these games");
     }
 }

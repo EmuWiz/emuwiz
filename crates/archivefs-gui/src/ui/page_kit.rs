@@ -399,7 +399,69 @@ pub(crate) enum Chip {
     Neutral,
 }
 
-/// A rounded status chip: always a word, never colour alone.
+/// Where a chip of natural width `needed` goes on a wrapping row that has
+/// `remaining` left on this line and `row` in total.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChipFit {
+    /// Start a new line first, so the chip is never squeezed into the scrap
+    /// of space left at the end of the current one.
+    pub new_row: bool,
+    /// The width the chip may take; shorter than `needed` only when it is
+    /// wider than a whole row (its text is then shortened, full text on hover).
+    pub width: f32,
+}
+
+/// The narrowest a chip is ever made, so a tiny row cannot make it a sliver.
+const CHIP_FLOOR: f32 = 64.0;
+
+pub(crate) fn fit_chip(needed: f32, remaining: f32, row: f32) -> ChipFit {
+    let row = row.max(CHIP_FLOOR);
+    if needed <= remaining {
+        ChipFit {
+            new_row: false,
+            width: needed,
+        }
+    } else if needed <= row {
+        ChipFit {
+            new_row: true,
+            width: needed,
+        }
+    } else {
+        ChipFit {
+            new_row: true,
+            width: row,
+        }
+    }
+}
+
+/// Applies [`fit_chip`] to the current wrapping row and returns the width
+/// the chip may take (`None` outside a wrapping row: no limit is imposed).
+pub(crate) fn place_chip(ui: &mut egui::Ui, needed: f32) -> Option<f32> {
+    if !(ui.layout().main_wrap && ui.layout().is_horizontal()) {
+        return None;
+    }
+    let fit = fit_chip(needed, ui.available_width(), ui.max_rect().width());
+    if fit.new_row {
+        ui.end_row();
+    }
+    Some(fit.width)
+}
+
+/// The natural width of one line of chip text.
+pub(crate) fn chip_text_width(ui: &egui::Ui, text: &egui::RichText) -> f32 {
+    let galley = egui::WidgetText::from(text.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    galley.size().x
+}
+
+/// A rounded status chip: always a word, never colour alone. On a wrapping
+/// row it moves to the next line when it does not fit, and a chip wider than
+/// the whole row is shortened with the full text on hover, so a long word
+/// never turns into a narrow vertical column of letters.
 pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Response {
     let colour = match tone {
         Chip::Good => blue::OK,
@@ -407,20 +469,67 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Re
         Chip::Problem => blue::BAD,
         Chip::Neutral => blue::SECONDARY_TEXT,
     };
-    egui::Frame::new()
+    const SIDE_MARGIN: f32 = 12.0;
+    let rich = egui::RichText::new(text).size(SMALL).strong().color(colour);
+    let needed = chip_text_width(ui, &rich) + 2.0 * SIDE_MARGIN + 2.0;
+    let limit = place_chip(ui, needed);
+    let response = egui::Frame::new()
         .fill(colour.gamma_multiply(0.18))
         .stroke(egui::Stroke::new(1.0_f32, colour.gamma_multiply(0.7)))
         .corner_radius(14)
-        .inner_margin(egui::Margin::symmetric(12, 5))
+        .inner_margin(egui::Margin::symmetric(SIDE_MARGIN as i8, 5))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(SMALL).strong().color(colour));
+            if let Some(limit) = limit {
+                ui.set_max_width((limit - 2.0 * SIDE_MARGIN - 2.0).max(1.0));
+            }
+            ui.add(egui::Label::new(rich).truncate());
         })
-        .response
+        .response;
+    if limit.is_some_and(|limit| needed > limit) {
+        return response.on_hover_text(text);
+    }
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chip_that_fits_stays_on_the_line() {
+        assert_eq!(
+            fit_chip(120.0, 200.0, 320.0),
+            ChipFit {
+                new_row: false,
+                width: 120.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_chip_that_does_not_fit_the_line_moves_down_instead_of_squeezing() {
+        // 260 wide with 90 left on a 320 row: next line, whole text kept.
+        assert_eq!(
+            fit_chip(260.0, 90.0, 320.0),
+            ChipFit {
+                new_row: true,
+                width: 260.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_chip_wider_than_a_whole_row_is_limited_to_the_row() {
+        assert_eq!(
+            fit_chip(500.0, 90.0, 320.0),
+            ChipFit {
+                new_row: true,
+                width: 320.0
+            }
+        );
+        // A tiny row still leaves a usable chip.
+        assert_eq!(fit_chip(500.0, 10.0, 20.0).width, CHIP_FLOOR);
+    }
 
     #[test]
     fn columns_wrap_to_one_at_large_scale() {

@@ -279,6 +279,30 @@ impl Activity {
                 error.unwrap_or_default()
             };
             job.finished = Some(Instant::now());
+            if job.phase == Phase::Complete {
+                self.clear_retried(id);
+            }
+        }
+    }
+
+    /// A job that finished well settles the earlier failed tries of the same
+    /// task (same title, same result page): they were retried and worked, so
+    /// they no longer "need attention". Their record stays in Activity as
+    /// "Superseded"; nothing is deleted.
+    fn clear_retried(&mut self, done: u64) {
+        let Some(job) = self.jobs.get(&done) else {
+            return;
+        };
+        let (title, result) = (job.title.clone(), job.result.clone());
+        for (id, earlier) in self.jobs.iter_mut() {
+            if *id < done
+                && earlier.phase == Phase::Failed
+                && earlier.title == title
+                && earlier.result == result
+            {
+                earlier.phase = Phase::Superseded;
+                earlier.summary = "Tried again later and it finished.".into();
+            }
         }
     }
 
@@ -317,6 +341,9 @@ impl Activity {
                 _ => String::new(),
             };
             job.finished = Some(Instant::now());
+            if job.phase == Phase::Complete {
+                self.clear_retried(id);
+            }
         }
     }
 
@@ -351,6 +378,7 @@ impl Activity {
             job.technical = technical;
             job.progress = None;
             job.finished = Some(Instant::now());
+            self.clear_retried(id);
         }
     }
 
@@ -457,5 +485,68 @@ mod grouped_artwork_tests {
         assert!(job.summary.contains("3 could not load"), "{}", job.summary);
         assert!(job.summary.contains("retry"), "{}", job.summary);
         assert!(!job.technical.is_empty(), "failure detail is kept");
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn run(activity: &mut Activity, title: &str, route: Route, error: Option<&str>) -> u64 {
+        let id = activity.queue_with(title, route, CancelPolicy::NotCancellable);
+        activity.start(id);
+        match error {
+            Some(error) => activity.settle(id, "No.".into(), Settled::Failed(error.into())),
+            None => activity.settle(id, "Done.".into(), Settled::Done),
+        }
+        id
+    }
+
+    #[test]
+    fn a_retry_that_works_clears_the_failed_try_from_needs_attention() {
+        let mut activity = Activity::default();
+        let failed = run(
+            &mut activity,
+            "Reading folder systems",
+            Route::FolderSystems,
+            Some("boom"),
+        );
+        assert_eq!(activity.failed(), 1);
+        run(
+            &mut activity,
+            "Reading folder systems",
+            Route::FolderSystems,
+            None,
+        );
+        assert_eq!(
+            activity.failed(),
+            0,
+            "the retried failure no longer needs attention"
+        );
+        assert_eq!(activity.jobs[&failed].phase, Phase::Superseded);
+        assert_eq!(
+            activity.jobs[&failed].technical, "boom",
+            "its record is kept"
+        );
+    }
+
+    #[test]
+    fn a_different_task_or_a_failed_retry_leaves_attention_alone() {
+        let mut activity = Activity::default();
+        run(
+            &mut activity,
+            "Reading folder systems",
+            Route::FolderSystems,
+            Some("a"),
+        );
+        run(&mut activity, "Loading artwork", Route::BrowsePlay, None);
+        assert_eq!(activity.failed(), 1);
+        run(
+            &mut activity,
+            "Reading folder systems",
+            Route::FolderSystems,
+            Some("b"),
+        );
+        assert_eq!(activity.failed(), 2);
     }
 }

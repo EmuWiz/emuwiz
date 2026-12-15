@@ -87,8 +87,15 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             ))
         }
     };
-    let database =
-        archivefs_core::Database::open_or_create(database_path).map_err(|e| e.to_string())?;
+    // Reading the folders' systems never writes. A library that still waits
+    // for its upgrade (or was only just made) is read as it is, instead of
+    // failing the whole activity; only Confirm and Undo above need to write.
+    let database = if matches!(action, FolderAction::Load) {
+        archivefs_core::Database::open_read_only(database_path)
+    } else {
+        archivefs_core::Database::open_or_create(database_path)
+    }
+    .map_err(|e| e.to_string())?;
     let rules = folders::load(&store)
         .map_err(|e| e.to_string())?
         .rules
@@ -248,6 +255,8 @@ impl App {
             self.start_folder_action(FolderAction::Load);
         }
         let busy = self.folder_systems.job.is_some();
+        let upgrade_ready = self.library_upgrade_ready();
+        let mut upgrade = false;
         let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt("v2_folder_systems")
@@ -262,8 +271,14 @@ impl App {
                 if let Some(result) = &state.result {
                     ui.label(result);
                 }
-                if let Some(error) = &state.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                if let Some(error) = state.error.clone() {
+                    let shown = super::error_summary::show(
+                        ui,
+                        "folder_systems_error",
+                        &error,
+                        upgrade_ready,
+                    );
+                    upgrade |= shown.upgrade;
                 }
                 if busy {
                     ui.horizontal(|ui| {
@@ -418,6 +433,9 @@ impl App {
                     ui.label("Confirm once that a folder holds games for one system. Its games, and games added to it later, then play without asking. A file whose own content or a catalogue shows another system still asks. These folders' systems were taken from their names or from a game folder's saved system; the counts show what confirming would do.");
                 });
             });
+        if upgrade {
+            self.begin_library_upgrade();
+        }
         if let Some(action) = action {
             self.start_folder_action(action);
         }

@@ -9844,9 +9844,13 @@ fn check_games_leads_with_what_verified_automatically_and_lists_only_the_rest() 
     app.check_platform = Some("SNES".into());
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(shows(&strings, "1 verified"), "{strings:?}");
-    assert!(shows(&strings, "1 ready to verify (not checked yet)"));
-    assert!(shows(&strings, "Verify SNES games"), "a real next action");
+    assert!(shows(&strings, "1 game identified"), "{strings:?}");
+    assert!(
+        shows(&strings, "Identify these games"),
+        "one real next action, in plain words"
+    );
+    // The counts and the verification rule are one click away, not in the way.
+    assert!(!shows(&strings, "1 ready to verify (not checked yet)"));
     assert!(!shows(&strings, "Can be matched"));
     assert!(shows(&strings, "Review 1 game"));
     assert!(

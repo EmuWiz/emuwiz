@@ -121,7 +121,10 @@ fn library_verify_games_without_a_system_opens_the_platform_choice() {
             .any(|line| line == "Super Nintendo Entertainment System"),
         "{strings:?}"
     );
-    assert!(strings.iter().any(|line| line == "Identify"), "{strings:?}");
+    assert!(
+        strings.iter().any(|line| line == "Identify these games"),
+        "{strings:?}"
+    );
     assert!(app.verification_job.is_none());
 }
 
