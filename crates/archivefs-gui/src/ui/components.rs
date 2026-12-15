@@ -328,18 +328,34 @@ pub(crate) fn status_badge(ui: &mut egui::Ui, label: impl Into<String>, tone: St
     };
     let text = format!("{cue}{}", label.into());
     let blue = theme::blue_profile(ui);
-    egui::Frame::new()
+    // On a wrapping row a badge that does not fit moves to the next line, and
+    // one wider than the whole row is shortened (full text on hover), so it is
+    // never squeezed into a narrow vertical column.
+    let needed = super::page_kit::chip_text_width(ui, &egui::RichText::new(text.clone()).strong())
+        + 16.0
+        + 2.0
+        + if painted.is_some() { 16.0 } else { 0.0 };
+    let limit = super::page_kit::place_chip(ui, needed);
+    let shortened = limit.is_some_and(|limit| needed > limit);
+    let full_text = text.clone();
+    let inner = egui::Frame::new()
         .fill(color.gamma_multiply(if blue { 0.14 } else { 0.18 }))
         .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.7)))
         .corner_radius(if blue { 7 } else { 5 })
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
+            if let Some(limit) = limit {
+                ui.set_max_width((limit - 18.0).max(1.0));
+            }
             // Blue's 44-point minimum row height must not stretch a chip.
             if blue {
                 ui.spacing_mut().interact_size.y = 0.0;
             }
             if painted.is_none() && !blue {
-                ui.label(egui::RichText::new(text.clone()).color(color).strong());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text.clone()).color(color).strong())
+                        .truncate(),
+                );
                 return;
             }
             ui.horizontal(|ui| {
@@ -351,9 +367,12 @@ pub(crate) fn status_badge(ui: &mut egui::Ui, label: impl Into<String>, tone: St
                     paint_cue(ui.painter(), rect.center(), cue, color);
                 }
                 let text = egui::RichText::new(text).color(color).strong();
-                ui.label(if blue { text.size(12.5) } else { text });
+                ui.add(egui::Label::new(if blue { text.size(12.5) } else { text }).truncate());
             });
         });
+    if shortened {
+        inner.response.on_hover_text(full_text);
+    }
 }
 
 /// Small status marks painted with lines, so they never depend on a font

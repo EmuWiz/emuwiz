@@ -42,6 +42,7 @@ mod electron_preview;
 mod emulator_centre;
 mod environment;
 mod equivalent_duplicates;
+mod error_summary;
 mod folder_check;
 mod game_cheats;
 mod game_dat_check;
@@ -436,6 +437,8 @@ pub(super) fn readable_style(context: &egui::Context) {
 
 struct Notice {
     message: String,
+    /// A completed action (shown as "Done"), not a problem.
+    done: bool,
     technical: String,
 }
 
@@ -445,6 +448,7 @@ fn notice_for_background_error(title: Option<&str>, error: &str) -> Option<Notic
         message: format!(
             "{title} could not finish. You can keep browsing the last loaded games. Retry it from this page; your game files were not changed."
         ),
+        done: false,
         technical: error.to_string(),
     })
 }
@@ -881,6 +885,7 @@ impl App {
             );
             self.notice = Some(Notice {
                 message: error,
+                done: false,
                 technical: String::new(),
             });
             false
@@ -1040,6 +1045,7 @@ impl App {
                     .finish(id, format!("{warning} {loaded}"), Some(warning.clone()));
                 self.notice = Some(Notice {
                     message: warning.clone(),
+                    done: false,
                     technical: String::new(),
                 });
             }
@@ -1133,6 +1139,7 @@ impl App {
         if self.library_repair.working() {
             self.notice = Some(Notice {
                 message: "Your library is being checked or repaired. It loads by itself when that has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: the library repair worker holds the catalogue.".into(),
             });
             return;
@@ -1140,6 +1147,7 @@ impl App {
         if self.database_recovery.working() {
             self.notice = Some(Notice {
                 message: "A database recovery action is running. Load or scan again when it has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: History's database restore/rollback worker holds the catalogue.".into(),
             });
             return;
@@ -1149,6 +1157,7 @@ impl App {
             self.notice = Some(Notice {
                 message: "Upgrade the library database before scanning; nothing was started."
                     .into(),
+                done: false,
                 technical: library_upgrade::UNTIL_THEN.into(),
             });
             return;
@@ -1157,6 +1166,7 @@ impl App {
         if scan && self.tools.database.upgrading() {
             self.notice = Some(Notice {
                 message: "A library database upgrade is running. Scan again when it has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: Database status is scanning to upgrade the catalogue.".into(),
             });
             return;
@@ -1165,6 +1175,7 @@ impl App {
         if scan && self.tools.homebrew_browser.changing_library() {
             self.notice = Some(Notice {
                 message: "A homebrew game is being added or taken out. Scan again when it has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: the Homebrew page holds the catalogue writer.".into(),
             });
             return;
@@ -1173,6 +1184,7 @@ impl App {
         if scan && self.native_catalogue_writer_busy() {
             self.notice = Some(Notice {
                 message: "A Sources action is still running. Scan again when it has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: the native Sources page holds the catalogue writer.".into(),
             });
             return;
@@ -1867,6 +1879,7 @@ impl App {
             Err(error) => {
                 self.notice = Some(Notice {
                     message: "The existing workflow could not be opened.".into(),
+                    done: false,
                     technical: error,
                 });
             }
@@ -2434,6 +2447,7 @@ impl App {
                     );
                     self.notice = Some(Notice {
                         message: "The playing-library preview needs attention.".into(),
+                        done: false,
                         technical: error,
                     });
                 } else {

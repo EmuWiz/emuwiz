@@ -425,6 +425,7 @@ fn a_notice_stays_in_view_while_the_page_is_scrolled() {
     wheel_down(&context, &mut app, COMPACT);
     app.notice = Some(super::Notice {
         message: "Pinned notice".into(),
+        done: false,
         technical: String::new(),
     });
     let output = settled(&context, &mut app, COMPACT);

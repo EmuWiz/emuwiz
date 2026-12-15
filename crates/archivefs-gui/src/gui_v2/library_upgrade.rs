@@ -8,8 +8,11 @@ use std::time::Duration;
 use eframe::egui;
 
 use super::{App, Notice, pages::primary};
+use crate::ui::theme;
 
 pub(super) const QUESTION: &str = "Upgrade your library database?";
+/// The one-line reason shown on the prominent card.
+pub(super) const REASON: &str = "Your library was saved by an older EmuWiz. Until it is upgraded you can browse your games, but EmuWiz cannot save changes.";
 pub(super) const WHAT_HAPPENS: &str = "EmuWiz keeps a verified backup first. No folders are scanned and your game files are not changed. Older EmuWiz versions can still show the upgraded library, but not change it.";
 pub(super) const UNTIL_THEN: &str = "Until the library is upgraded EmuWiz can show your games, but cannot save changes to the library.";
 pub(super) const FAILED: &str = "The library upgrade did not finish. Your games are still listed and your game files were not changed.";
@@ -36,7 +39,7 @@ enum Choice {
 impl App {
     /// The person agreed: upgrade off the GUI thread. The core takes the
     /// verified backup and holds back a closing EmuWiz until it has finished.
-    fn start_library_upgrade(&mut self, path: PathBuf) {
+    pub(super) fn start_library_upgrade(&mut self, path: PathBuf) {
         let (answer, running) = std::sync::mpsc::channel();
         self.library_upgrade.failed = None;
         let spawned = std::thread::Builder::new()
@@ -52,6 +55,33 @@ impl App {
             Ok(_) => self.library_upgrade.running = Some(running),
             Err(error) => self.library_upgrade.failed = Some(error.to_string()),
         }
+    }
+
+    /// Whether the upgrade may start now (nothing else holds the library).
+    pub(super) fn library_upgrade_ready(&self) -> bool {
+        self.load_job.is_none()
+            && !self.tools.database.upgrading()
+            && !self.library_repair.working()
+            && !self.database_recovery.working()
+            && !self.library_upgrade.running()
+    }
+
+    /// The person pressed an "Upgrade library" button: start it when the
+    /// library really waits for it.
+    pub(super) fn begin_library_upgrade(&mut self) {
+        if let Some((path, _)) = self.library.upgrade.clone()
+            && self.library_upgrade_ready()
+        {
+            self.start_library_upgrade(path);
+        }
+    }
+
+    /// A short entry from settings and maintenance: bring the full question
+    /// back (even after "Not now" or a failure) on the Home page.
+    pub(super) fn show_library_upgrade_prompt(&mut self) {
+        self.library_upgrade.declined = false;
+        self.library_upgrade.failed = None;
+        self.go(super::Route::Section(super::Section::Home));
     }
 
     pub(super) fn poll_library_upgrade(&mut self, context: &egui::Context) {
@@ -72,9 +102,13 @@ impl App {
                 self.notice = Some(Notice {
                     message: "Your library database was upgraded. A verified backup was kept."
                         .into(),
+                    done: true,
                     technical: String::new(),
                 });
                 self.library_reload_wanted = true;
+                // Pages that stopped on "needs the upgrade" read again.
+                self.folder_systems.error = None;
+                self.folder_systems.loaded = false;
             }
             Err(error) => self.library_upgrade.failed = Some(error),
         }
@@ -91,50 +125,73 @@ impl App {
             && !self.library_repair.working()
             && !self.database_recovery.working();
         let mut choice = None;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            if self.library_upgrade.running() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Upgrading your library database…");
-                });
-            } else if let Some(error) = &self.library_upgrade.failed {
-                ui.strong(FAILED);
-                ui.add(egui::Label::new(error).wrap());
-                if ui
-                    .add_enabled(ready, egui::Button::new("Try the upgrade again"))
-                    .clicked()
-                {
-                    choice = Some(Choice::Upgrade);
-                }
-            } else if self.library_upgrade.declined {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(UNTIL_THEN);
+        let blue = theme::blue_profile(ui);
+        let accent = theme::accent(ui);
+        let prominent = !self.library_upgrade.running()
+            && self.library_upgrade.failed.is_none()
+            && !self.library_upgrade.declined;
+        egui::Frame::new()
+            .fill(if prominent {
+                accent.gamma_multiply(0.22)
+            } else {
+                theme::card_fill(ui)
+            })
+            .stroke(egui::Stroke::new(if prominent { 2.0 } else { 1.0 }, accent))
+            .corner_radius(if blue { 10 } else { 6 })
+            .inner_margin(egui::Margin::same(if prominent { 16 } else { 10 }))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.library_upgrade.running() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Upgrading your library database…");
+                    });
+                } else if let Some(error) = &self.library_upgrade.failed {
+                    ui.strong(FAILED);
+                    ui.add(
+                        egui::Label::new(super::error_summary::plain_error(error).summary).wrap(),
+                    );
+                    super::error_summary::details(ui, "library_upgrade_failed", error);
                     if ui
-                        .add_enabled(ready, egui::Button::new("Upgrade now"))
+                        .add_enabled(ready, egui::Button::new("Try the upgrade again"))
                         .clicked()
                     {
                         choice = Some(Choice::Upgrade);
                     }
-                });
-            } else {
-                ui.strong(QUESTION);
-                ui.label(WHAT_HAPPENS);
-                ui.label(format!(
-                    "Library format: {from} · this version uses: {}",
-                    archivefs_core::latest_schema_version()
-                ));
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(ready, |ui| {
-                        if primary(ui, "Upgrade library") {
+                } else if self.library_upgrade.declined {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(UNTIL_THEN);
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Upgrade now"))
+                            .clicked()
+                        {
                             choice = Some(Choice::Upgrade);
                         }
                     });
-                    if ui.button("Not now").clicked() {
-                        choice = Some(Choice::NotNow);
-                    }
-                });
-            }
-        });
+                } else {
+                    ui.label(
+                        egui::RichText::new(QUESTION)
+                            .size(theme::SECTION_TITLE_SIZE)
+                            .strong(),
+                    );
+                    ui.label(egui::RichText::new(REASON).size(theme::BODY_SIZE));
+                    ui.label(WHAT_HAPPENS);
+                    ui.label(format!(
+                        "Library format: {from} · this version uses: {}",
+                        archivefs_core::latest_schema_version()
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(ready, |ui| {
+                            if primary(ui, "Upgrade library") {
+                                choice = Some(Choice::Upgrade);
+                            }
+                        });
+                        if ui.button("Not now").clicked() {
+                            choice = Some(Choice::NotNow);
+                        }
+                    });
+                }
+            });
         match choice {
             Some(Choice::Upgrade) => self.start_library_upgrade(path),
             Some(Choice::NotNow) => self.library_upgrade.declined = true,
@@ -258,6 +315,34 @@ mod tests {
         assert!(after.contains("Try the upgrade again"));
         assert!(!app.library_upgrade.running());
         assert_eq!(version(&path), Some(31));
+    }
+
+    /// Reading each folder's system is read-only: a library waiting for its
+    /// upgrade must be read as it is, not fail the "Reading folder systems"
+    /// activity with a technical schema error.
+    #[test]
+    fn reading_folder_systems_works_while_the_library_waits_for_its_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = older_library(temp.path());
+        let read = super::super::confirmed_folders_page::run(
+            &path,
+            &super::super::confirmed_folders_page::FolderAction::Load,
+        );
+        assert!(read.is_ok(), "{:?}", read.err());
+        assert_eq!(version(&path), Some(31), "reading changes nothing");
+    }
+
+    #[test]
+    fn the_upgrade_success_notice_is_done_not_needs_attention() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = older_library(temp.path());
+        let context = egui::Context::default();
+        let mut app = waiting_app(&context, &path);
+        click(&context, &mut app, "Upgrade library");
+        finish(&context, &mut app);
+        let notice = app.notice.as_ref().expect("a success notice");
+        assert!(notice.done, "success is not a problem");
+        assert!(notice.technical.is_empty());
     }
 
     /// A library from the version before (schema 31) must open in Blue with
