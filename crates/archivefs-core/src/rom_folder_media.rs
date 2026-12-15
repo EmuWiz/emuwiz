@@ -4,8 +4,13 @@
 //! `covers/<name>.png`, `manuals/<name>.pdf`, `assets/screenshots/<name>.jpg`
 //! and so on, found by the game's name, with a `gamelist.xml` pointing at
 //! them by relative path. When a game is renamed in place, each such file is
-//! renamed to the new name (never replacing one) and the gamelist entries
-//! that name the game or a renamed file are re-pointed, keeping a backup.
+//! renamed to the new name (never replacing one) and the `gamelist.xml` and
+//! `metadata.pegasus.txt` entries that name the game or a renamed file are
+//! re-pointed, keeping a backup.
+//!
+//! With a game in a folder of its own (`<system>/<Game>/`), the covers and
+//! lists of the system folder above it are followed too, also when the
+//! game's folder is renamed with it.
 //!
 //! Nothing is guessed. Media is left, with why, when another file beside the
 //! game shares the old or new name, when two renamed games share it, or when
@@ -13,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::es_de_media_follow::{MediaPlan, identity};
@@ -79,34 +85,108 @@ fn stem(path: &Path) -> Option<OsString> {
     path.file_stem().map(OsString::from)
 }
 
+/// The game lists kept beside the games.
+pub const LISTS: [&str; 2] = ["gamelist.xml", "metadata.pegasus.txt"];
+
+/// A folder that holds a system's lists or media.
+fn is_system(folder: &Path) -> bool {
+    LISTS
+        .iter()
+        .any(|list| std::fs::symlink_metadata(folder.join(list)).is_ok())
+        || !media_folders(folder).is_empty()
+}
+
+/// The folders whose media and lists may name a game moved from `old` to
+/// `new`: the game's own folder, and the system folder above a folder that
+/// is only the game's (also when that folder is what was renamed). None for a
+/// game that left its folder.
+pub fn bases(old: &Path, new: &Path) -> Vec<PathBuf> {
+    let (Some(from), Some(to)) = (old.parent(), new.parent()) else {
+        return Vec::new();
+    };
+    let system_above = from.parent().filter(|above| is_system(above));
+    if from == to {
+        let mut bases = vec![from.to_path_buf()];
+        if !is_system(from) {
+            bases.extend(system_above.map(Path::to_path_buf));
+        }
+        bases
+    } else if from.parent() == to.parent() && !is_system(from) && !is_system(to) {
+        system_above.map(Path::to_path_buf).into_iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Game folders renamed with their game, for list entries naming the folder.
+pub fn folder_moves(moves: &BTreeMap<PathBuf, PathBuf>) -> BTreeMap<PathBuf, PathBuf> {
+    moves
+        .iter()
+        .filter(|(old, new)| !bases(old, new).is_empty())
+        .filter_map(|(old, new)| {
+            let (from, to) = (old.parent()?, new.parent()?);
+            (from != to).then(|| (from.to_path_buf(), to.to_path_buf()))
+        })
+        .collect()
+}
+
 /// The renames the media beside the games needs for `moves`. Read only.
 /// Games that left their folder are not followed.
 pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
     let mut plan = MediaPlan::default();
-    // folder -> old name -> every new name its moved files took.
-    let mut folders: BTreeMap<&Path, BTreeMap<OsString, BTreeSet<OsString>>> = BTreeMap::new();
+    // folder with media -> old name -> every new name its moved files took.
+    let mut folders: BTreeMap<PathBuf, BTreeMap<OsString, BTreeSet<OsString>>> = BTreeMap::new();
+    // Folders above a game's own folder: other games sit in subfolders.
+    let mut above = BTreeSet::new();
     for (old, new) in moves {
-        let (Some(folder), Some(from), Some(to)) = (old.parent(), stem(old), stem(new)) else {
+        let (Some(from), Some(to)) = (stem(old), stem(new)) else {
             continue;
         };
-        if new.parent() == Some(folder) && from != to {
+        if from == to {
+            continue;
+        }
+        for base in bases(old, new) {
+            if Some(base.as_path()) != old.parent() {
+                above.insert(base.clone());
+            }
             folders
-                .entry(folder)
+                .entry(base)
                 .or_default()
-                .entry(from)
+                .entry(from.clone())
                 .or_default()
-                .insert(to);
+                .insert(to.clone());
         }
     }
     let mut taken = BTreeSet::new();
     for (folder, names) in folders {
-        let media = media_folders(folder);
+        let media = media_folders(&folder);
         if media.is_empty() {
             continue;
         }
+        // The subfolders that can hold another game of the same name: all of
+        // them above game folders, else only one named like a renamed game.
+        // Never across a mount.
+        let device = |path: &Path| std::fs::symlink_metadata(path).map(|meta| meta.dev()).ok();
+        let game_folders: Vec<PathBuf> = if above.contains(&folder) {
+            entries(&folder)
+                .into_iter()
+                .filter(|path| !media.contains(path))
+                .filter(|path| {
+                    !path.file_name().is_some_and(|name| {
+                        name.eq_ignore_ascii_case("assets") || name.eq_ignore_ascii_case("media")
+                    })
+                })
+                .collect()
+        } else {
+            names.keys().map(|name| folder.join(name)).collect()
+        };
         // Files (never folders) beside the games, by name, read once.
         let mut beside: BTreeMap<OsString, Vec<PathBuf>> = BTreeMap::new();
-        for path in entries(folder) {
+        let inside = game_folders
+            .iter()
+            .filter(|path| is_dir(path) && device(path) == device(&folder))
+            .flat_map(|path| entries(path));
+        for path in entries(&folder).into_iter().chain(inside) {
             if let Some(name) = stem(&path)
                 && !is_dir(&path)
             {
@@ -267,6 +347,63 @@ pub fn gamelist_text(
         return Err("the updated text would not be well-formed XML, so it was not changed".into());
     }
     Ok(Some((out, changed)))
+}
+
+/// [`gamelist_text`] for a `metadata.pegasus.txt`: the values of `file`,
+/// `files` and `assets.*` lines (and their indented continuations) that name
+/// a renamed file. Every other byte stays as it was.
+pub fn pegasus_text(
+    text: &str,
+    folder: &Path,
+    renames: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<Option<(String, usize)>, String> {
+    let mut out = String::with_capacity(text.len());
+    let (mut names_files, mut changed) = (false, 0);
+    for line in text.split_inclusive('\n') {
+        let continued = line.starts_with([' ', '\t']);
+        let value = if continued {
+            names_files.then_some(line)
+        } else {
+            names_files = false;
+            line.split_once(':').and_then(|(key, value)| {
+                let key = key
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    .to_ascii_lowercase();
+                names_files = matches!(key.as_str(), "file" | "files")
+                    || key.starts_with("assets.")
+                    || key.starts_with("asset.");
+                names_files.then_some(value)
+            })
+        };
+        let written = value.map(str::trim).and_then(|value| {
+            let (prefix, rest) = match value.strip_prefix("./") {
+                Some(rest) => ("./", rest),
+                None => ("", value),
+            };
+            if rest.is_empty() {
+                return None;
+            }
+            let new = renames.get(&folder.join(rest))?;
+            let new = if Path::new(rest).is_absolute() {
+                new.to_string_lossy().into_owned()
+            } else {
+                format!("{prefix}{}", new.strip_prefix(folder).ok()?.to_str()?)
+            };
+            Some((value, new))
+        });
+        match written {
+            Some((value, new)) if !new.contains(['\n', '\r']) => {
+                let at = line.rfind(value).unwrap_or(0);
+                out.push_str(&line[..at]);
+                out.push_str(&new);
+                out.push_str(&line[at + value.len()..]);
+                changed += 1;
+            }
+            _ => out.push_str(line),
+        }
+    }
+    Ok((changed > 0).then_some((out, changed)))
 }
 
 #[cfg(test)]

@@ -522,14 +522,24 @@ impl RuleState {
                             lines.push(line);
                         }
                     }
-                    if !lines.is_empty() {
-                        let more = lines.len().saturating_sub(3);
-                        let mut text = lines[..lines.len() - more].join(" ");
-                        if more > 0 {
-                            text.push_str(&format!(
-                                " History lists what followed the other {more} batches."
-                            ));
+                    // One batch says its own line; more give one account of
+                    // the whole, with everything left behind counted.
+                    let said = match lines.as_slice() {
+                        [line] if steps == 1 => Some(line.clone()),
+                        _ => {
+                            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+                            let mut ids: Vec<&String> =
+                                done.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
+                            ids.sort();
+                            ids.dedup();
+                            let events: Vec<_> = ids
+                                .iter()
+                                .flat_map(|id| follow::events_of(&journal, id))
+                                .collect();
+                            follow::summarise(&events, &lines)
                         }
+                    };
+                    if let Some(text) = said {
                         let _ = followed.set(text);
                     }
                     done
@@ -2591,5 +2601,450 @@ mod tests {
     #[test]
     fn blue_history_retries_an_unfinished_single_undo() {
         retry_an_unfinished_undo(250);
+    }
+
+    /// Every file under `root`, with its bytes.
+    fn tree(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    out.insert(path.strip_prefix(root).unwrap().to_path_buf(), bytes);
+                }
+            }
+        }
+        out
+    }
+
+    /// Every file a `gamelist.xml` or `metadata.pegasus.txt` under `root`
+    /// names that is not there.
+    fn dangling(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for (path, bytes) in tree(root) {
+            let folder = root.join(path.parent().unwrap());
+            let text = String::from_utf8_lossy(&bytes);
+            let named: Vec<String> = match path.file_name().unwrap().to_str() {
+                Some("gamelist.xml") => ["path", "image", "thumbnail", "screenshot", "manual"]
+                    .iter()
+                    .flat_map(|tag| {
+                        text.split(&format!("<{tag}>"))
+                            .skip(1)
+                            .filter_map(|rest| rest.split_once("</"))
+                            .map(|(value, _)| value.replace("&amp;", "&").replace("&apos;", "'"))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+                Some("metadata.pegasus.txt") => text
+                    .lines()
+                    .filter_map(|line| line.split_once(": "))
+                    .filter(|(key, _)| *key == "file" || key.starts_with("assets."))
+                    .map(|(_, value)| value.to_string())
+                    .collect(),
+                _ => continue,
+            };
+            for value in named {
+                if !folder.join(&value).exists() {
+                    out.insert(format!("{}: {value}", path.display()));
+                }
+            }
+        }
+        out
+    }
+
+    fn write(root: &std::path::Path, file: &str, text: &str) -> std::path::PathBuf {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// A library in `temp/games` with these files, `games` of them catalogued.
+    fn library_with(files: &[(&str, &str)], games: &[&str]) -> (Fixture, Vec<RuleGame>) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("games");
+        for (file, text) in files {
+            write(&root, file, text);
+        }
+        let database = temp.path().join("library.sqlite3");
+        let out = catalogue(&root, &database, games);
+        (
+            Fixture {
+                temp,
+                root,
+                database,
+            },
+            out,
+        )
+    }
+
+    fn catalogue(
+        root: &std::path::Path,
+        database: &std::path::Path,
+        games: &[&str],
+    ) -> Vec<RuleGame> {
+        let mut db = archivefs_core::Database::open_or_create(database).unwrap();
+        db.register_source_folders(std::slice::from_ref(&root.to_path_buf()))
+            .unwrap();
+        let folder = db.list_source_folders().unwrap()[0].id;
+        games
+            .iter()
+            .map(|file| {
+                let path = root.join(file);
+                let system = file.split('/').next().unwrap().to_string();
+                let archive = archivefs_core::Archive::from_path_in_root(&path, root)
+                    .unwrap_or_else(|| {
+                        let metadata = std::fs::symlink_metadata(&path).unwrap();
+                        archivefs_core::Archive {
+                            path: path.clone(),
+                            kind: archivefs_core::ArchiveKind::DirectGameImage,
+                            identity: archivefs_core::ArchiveIdentity::from_path(
+                                &path,
+                                root,
+                                Some(&metadata),
+                            ),
+                            health: archivefs_core::ArchiveHealth::Pending,
+                        }
+                    });
+                let id = db
+                    .upsert_archive(folder, root, &archive)
+                    .unwrap()
+                    .archive_id;
+                db.set_manual_platform(id, &system).unwrap();
+                RuleGame {
+                    title: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                    path,
+                    platform: system,
+                }
+            })
+            .collect()
+    }
+
+    fn apply(
+        f: &Fixture,
+        games: Vec<RuleGame>,
+        find: &str,
+        replace: &str,
+        chunk: usize,
+    ) -> RuleState {
+        let mut state = state_for(f);
+        state.kind = RuleKind::FindReplace;
+        state.find = find.into();
+        state.replace = replace.into();
+        state.apply_chunk = chunk;
+        state.with_folder = games
+            .iter()
+            .any(|game| game.path.parent().and_then(|p| p.file_name()) == game.path.file_stem());
+        state.start_preview(games);
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        state
+    }
+
+    /// `<system>/<Game>/` with the covers and both lists in the system
+    /// folder: a renamed game and folder keep them, and Undo restores every
+    /// byte and leaves no copies of the lists behind.
+    #[test]
+    fn a_renamed_game_folder_keeps_the_system_covers_and_lists() {
+        let (f, games) = library_with(
+            &[
+                ("nes/Alpha_old/Alpha_old.nes", "alpha"),
+                ("nes/covers/Alpha_old.png", "cover"),
+                ("nes/assets/covers/Alpha_old.png", "cover 2"),
+                ("nes/manuals/Alpha_old.pdf", "manual"),
+                (
+                    "nes/gamelist.xml",
+                    "<gameList><game><path>./Alpha_old/Alpha_old.nes</path>\
+                     <thumbnail>./covers/Alpha_old.png</thumbnail>\
+                     <manual>./manuals/Alpha_old.pdf</manual></game></gameList>",
+                ),
+                (
+                    "nes/metadata.pegasus.txt",
+                    "collection: NES\r\n\r\ngame: Alpha_old\r\nfile: Alpha_old/Alpha_old.nes\r\n\
+                     assets.box_front: assets/covers/Alpha_old.png\r\n",
+                ),
+            ],
+            &["nes/Alpha_old/Alpha_old.nes"],
+        );
+        let before = tree(&f.root);
+        let mut state = apply(&f, games, "_old", "", 250);
+        let message = state.message.clone().unwrap();
+        for file in [
+            "nes/Alpha/Alpha.nes",
+            "nes/covers/Alpha.png",
+            "nes/assets/covers/Alpha.png",
+            "nes/manuals/Alpha.pdf",
+        ] {
+            assert!(f.root.join(file).is_file(), "{file}: {message}");
+        }
+        assert!(dangling(&f.root).is_empty(), "{:?}", dangling(&f.root));
+        let pegasus = std::fs::read_to_string(f.root.join("nes/metadata.pegasus.txt")).unwrap();
+        assert!(pegasus.contains("file: Alpha/Alpha.nes\r\n"), "{pegasus:?}");
+        assert!(pegasus.contains("game: Alpha_old\r\n"), "titles are left");
+        state.start_undo();
+        wait(&mut state);
+        assert_eq!(tree(&f.root), before, "{:?}", state.message);
+    }
+
+    /// The app stopped after the artwork was renamed but before the lists
+    /// were: finishing later re-points them.
+    #[test]
+    fn lists_catch_up_when_only_the_artwork_was_renamed() {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        let list = "<gameList><game><path>./a_old.nes</path>\
+                    <image>./covers/a_old.png</image></game></gameList>";
+        let (f, games) = library_with(
+            &[
+                ("nes/a_old.nes", "a"),
+                ("nes/covers/a_old.png", "cover"),
+                ("nes/gamelist.xml", list),
+            ],
+            &["nes/a_old.nes"],
+        );
+        let mut state = apply(&f, games, "_old", "", 250);
+        // As it was after the artwork and before the list.
+        std::fs::write(f.root.join("nes/gamelist.xml"), list).unwrap();
+        let journal = f.temp.path().join("journal");
+        let id = state.last_transaction[0].clone();
+        follow::mark_follow_pending(&journal, &id);
+        follow::finish_follows(None, &journal, None);
+        assert!(dangling(&f.root).is_empty(), "{:?}", dangling(&f.root));
+        state.start_undo();
+        wait(&mut state);
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("nes/gamelist.xml")).unwrap(),
+            list
+        );
+    }
+
+    /// Several batches: one account that counts what was left behind, History
+    /// shows the follow lines on the one row, and its Undo question names the
+    /// artwork and lists.
+    #[test]
+    fn a_batched_rename_says_what_was_left_and_history_shows_it() {
+        let (f, games) = library_with(
+            &[
+                ("nes/a_X.nes", "a"),
+                ("nes/b_X.nes", "b"),
+                ("nes/covers/a_X.png", "a"),
+                ("nes/covers/b_X.png", "b"),
+                // Taken: the cover of `b_X` keeps its name.
+                ("nes/covers/b.png", "other"),
+            ],
+            &["nes/a_X.nes", "nes/b_X.nes"],
+        );
+        let state = apply(&f, games, "_X", "", 1);
+        let message = state.message.clone().unwrap();
+        assert!(message.contains("1 artwork or manual file(s)"), "{message}");
+        assert!(
+            message.contains("1 left with the previous name"),
+            "{message}"
+        );
+        assert!(message.contains("already exists"), "{message}");
+        let journal = f.temp.path().join("journal");
+        let context = egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.canonical_organisation
+            .configure_for_test(f.root.join("nes"), journal.clone());
+        match super::super::backend::load_repair_history(&journal, &[]) {
+            super::super::backend::Payload::RepairHistory { organisations, .. } => {
+                app.canonical_organisation_history = organisations;
+            }
+            _ => unreachable!("load_repair_history returns the history payload"),
+        }
+        app.refresh_history_model();
+        assert_eq!(app.history_view.entries.len(), 1, "one row");
+        let record = app.history_view.entries[0]
+            .playlists
+            .as_ref()
+            .expect("the follow record");
+        let lines = super::super::history_view::playlist_lines(record).join("\n");
+        for name in ["a.png", "Left ", "b_X.png"] {
+            assert!(lines.contains(name), "{name}: {lines}");
+        }
+    }
+
+    /// Real layouts: a one-line playlist beside its same-named image, numbered
+    /// discs under one playlist, and "(Disk N of M)" files.
+    #[test]
+    fn multi_disc_layouts_keep_their_media_and_undo_restores_every_byte() {
+        let entry = |file: &str, art: &str| {
+            format!(
+                "<game><path>./{file}</path><thumbnail>./covers/{art}.png</thumbnail>\
+                 <manual>./manuals/{art}.pdf</manual></game>"
+            )
+        };
+        let one = "Solo (USA)";
+        let two = "Pair (USA)";
+        let disk = "Tape (Japan)(Disk 1 of 2)";
+        let list = format!(
+            "<gameList>{}{}{}{}{}</gameList>",
+            entry("Solo (USA).chd", one),
+            entry("Solo (USA).m3u", one),
+            entry("Pair (USA).m3u", two),
+            entry("Pair (USA) (Disc 1).chd", two),
+            entry("Tape (Japan)(Disk 1 of 2).dsk", disk),
+        );
+        let pegasus = "game: Solo\nfile: Solo (USA).m3u\nassets.box_front: assets/covers/Solo (USA).png\n\n\
+                       game: Pair\nfiles:\n  Pair (USA).m3u\n  Pair (USA) (Disc 2).chd\n";
+        let mut files = vec![
+            ("psx/Solo (USA).m3u", "Solo (USA).chd\n"),
+            ("psx/Solo (USA).chd", "solo"),
+            (
+                "psx/Pair (USA).m3u",
+                "Pair (USA) (Disc 1).chd\nPair (USA) (Disc 2).chd\n",
+            ),
+            ("psx/Pair (USA) (Disc 1).chd", "one"),
+            ("psx/Pair (USA) (Disc 2).chd", "two"),
+            ("psx/Tape (Japan)(Disk 1 of 2).dsk", "tape"),
+            ("psx/gamelist.xml", list.as_str()),
+            ("psx/metadata.pegasus.txt", pegasus),
+            ("psx/assets/covers/Solo (USA).png", "art"),
+        ];
+        let art: Vec<String> = [one, two, disk]
+            .iter()
+            .flat_map(|name| {
+                [
+                    format!("psx/covers/{name}.png"),
+                    format!("psx/manuals/{name}.pdf"),
+                ]
+            })
+            .collect();
+        files.extend(art.iter().map(|file| (file.as_str(), "art")));
+        let (f, games) = library_with(
+            &files,
+            &[
+                "psx/Solo (USA).chd",
+                "psx/Solo (USA).m3u",
+                "psx/Pair (USA).m3u",
+                "psx/Pair (USA) (Disc 1).chd",
+                "psx/Pair (USA) (Disc 2).chd",
+                "psx/Tape (Japan)(Disk 1 of 2).dsk",
+            ],
+        );
+        let before = tree(&f.root);
+        let mut state = apply(&f, games, " (", " [r] (", 250);
+        let message = state.message.clone().unwrap();
+        for file in [
+            "psx/Solo [r] (USA).chd",
+            "psx/Solo [r] (USA).m3u",
+            "psx/Pair [r] (USA) (Disc 2).chd",
+            "psx/covers/Solo [r] (USA).png",
+            "psx/assets/covers/Solo [r] (USA).png",
+            "psx/manuals/Pair [r] (USA).pdf",
+        ] {
+            assert!(f.root.join(file).is_file(), "{file}: {message}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("psx/Solo [r] (USA).m3u")).unwrap(),
+            "Solo [r] (USA).chd\n"
+        );
+        assert!(dangling(&f.root).is_empty(), "{:?}", dangling(&f.root));
+        state.start_undo();
+        wait(&mut state);
+        assert_eq!(tree(&f.root), before, "{:?}", state.message);
+    }
+
+    /// Run by hand on a disposable copy of real library folders (never the
+    /// library): every game is renamed in batches, checked, and undone.
+    #[test]
+    #[ignore = "needs EMUWIZ_RENAME_COPY, a disposable copy under /tmp"]
+    fn a_copy_of_the_real_library_is_renamed_and_put_back() {
+        let root = std::path::PathBuf::from(std::env::var_os("EMUWIZ_RENAME_COPY").unwrap());
+        let root = std::fs::canonicalize(root).unwrap();
+        assert!(root.starts_with("/tmp"), "only a disposable copy");
+        let before = tree(&root);
+        let games: Vec<String> = before
+            .keys()
+            .filter(|path| {
+                path.extension().is_some_and(|x| {
+                    ["chd", "zip", "m3u", "dsk", "hdf", "cue"]
+                        .iter()
+                        .any(|known| x.eq_ignore_ascii_case(known))
+                })
+            })
+            .map(|path| path.to_str().unwrap().to_string())
+            .collect();
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("library.sqlite3");
+        let names: Vec<&str> = games.iter().map(String::as_str).collect();
+        let rows = catalogue(&root, &database, &names);
+        let f = Fixture {
+            temp,
+            root: root.clone(),
+            database,
+        };
+        let missing_before = dangling(&root);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = " (".into();
+        state.replace = " [r] (".into();
+        state.with_folder = true;
+        let started = std::time::Instant::now();
+        let finish = |state: &mut RuleState| {
+            loop {
+                state.poll();
+                if !state.busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        };
+        state.start_preview(rows);
+        finish(&mut state);
+        println!(
+            "preview: {} games, {} ready, {:?}",
+            games.len(),
+            state.ready_count(),
+            started.elapsed()
+        );
+        state.start_apply();
+        finish(&mut state);
+        println!("apply {:?}: {:?}", started.elapsed(), state.message);
+        let after = tree(&root);
+        let missing: Vec<_> = dangling(&root)
+            .into_iter()
+            .map(|line| line.replace(" [r] (", " ("))
+            .filter(|line| !missing_before.contains(line))
+            .collect();
+        println!(
+            "references broken by the rename: {} {:?}",
+            missing.len(),
+            &missing[..missing.len().min(10)]
+        );
+        let renamed = |folder: &str| {
+            after
+                .keys()
+                .filter(|path| path.to_string_lossy().contains(folder))
+                .filter(|path| path.to_string_lossy().contains(" [r] ("))
+                .count()
+        };
+        println!(
+            "renamed covers {} screenshots {} manuals {}",
+            renamed("covers/"),
+            renamed("screenshots/"),
+            renamed("manuals/")
+        );
+        state.start_undo();
+        finish(&mut state);
+        println!("undo {:?}: {:?}", started.elapsed(), state.message);
+        let restored = tree(&root);
+        let differs: Vec<_> = before
+            .keys()
+            .chain(restored.keys())
+            .filter(|path| before.get(*path) != restored.get(*path))
+            .collect();
+        assert!(
+            differs.is_empty(),
+            "{} differ: {:?}",
+            differs.len(),
+            &differs[..differs.len().min(10)]
+        );
+        assert!(missing.is_empty());
     }
 }

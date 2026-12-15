@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use crate::emulator_environment::es_de_metadata::{
     MAX_SYSTEM_DIRECTORIES, canonical_game_path, configured_rom_directory, read_bounded_gamelist,
+    read_bounded_list,
 };
 use crate::retroarch_playlist_relink::RelinkReport;
 
@@ -323,16 +324,23 @@ pub fn relink_text(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Seal {
     pub(crate) bytes: Vec<u8>,
+    limit: usize,
     dev: u64,
     ino: u64,
 }
 
 pub(crate) fn seal(path: &Path) -> Result<Seal, String> {
+    seal_within(path, 8 * 1024 * 1024)
+}
+
+/// [`seal`] for a list allowed to be larger than ES-DE's own.
+pub(crate) fn seal_within(path: &Path, limit: usize) -> Result<Seal, String> {
     use std::os::unix::fs::MetadataExt;
-    let bytes = read_bounded_gamelist(path)?;
+    let bytes = read_bounded_list(path, limit)?;
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     Ok(Seal {
         bytes,
+        limit,
         dev: meta.dev(),
         ino: meta.ino(),
     })
@@ -689,7 +697,7 @@ pub(crate) fn replace_checked(
     let backup = keep_backup(file, &first.bytes, stamp)?;
     // Read again just before replacing: ES-DE or an editor may have
     // written it since.
-    if seal(file).ok().as_ref() != Some(first) {
+    if seal_within(file, first.limit).ok().as_ref() != Some(first) {
         return Err(format!(
             "changed while it was being updated, so it was left as it is (the earlier version is kept as {})",
             backup.display()
