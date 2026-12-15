@@ -831,6 +831,79 @@ fn the_path_index_is_added_and_the_build_before_it_can_still_read_the_library() 
     assert!(write.contains("can show it"), "{write}");
 }
 
+/// The library the version before made: everything but the path index.
+fn without_the_path_index(path: &Path) {
+    drop(open(path));
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.execute_batch(
+        "DROP INDEX archives_absolute_path; DELETE FROM schema_migrations WHERE version=32; \
+         PRAGMA user_version=31;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_library_missing_only_an_index_is_read_as_it_is_until_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    without_the_path_index(&path);
+    let before = std::fs::read(&path).unwrap();
+    Database::open_read_only(&path)
+        .unwrap()
+        .load_library_archives()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "reading changes nothing"
+    );
+    assert!(
+        Database::open_existing(&path).is_err(),
+        "not written as it is"
+    );
+
+    assert_eq!(crate::pending_index_only_upgrade(&path), Some(31));
+    crate::upgrade_library_database(&path).unwrap();
+    Database::open_existing(&path).unwrap();
+    assert_eq!(crate::pending_index_only_upgrade(&path), None);
+    assert!(
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .contains("schema-31-before-32")),
+        "the usual backup is kept"
+    );
+}
+
+/// The list of index-only migrations is checked against what they really do.
+#[test]
+fn index_only_migrations_only_create_indexes() {
+    for migration in MIGRATIONS
+        .iter()
+        .filter(|migration| super::super::INDEX_ONLY_MIGRATIONS.contains(&migration.version))
+    {
+        let statements: Vec<String> = migration
+            .sql
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split(';')
+            .map(|statement| statement.trim().to_uppercase())
+            .filter(|statement| !statement.is_empty())
+            .collect();
+        assert!(
+            statements
+                .iter()
+                .all(|statement| statement.starts_with("CREATE INDEX")),
+            "{statements:?}"
+        );
+    }
+}
+
 /// Upgrades a COPY of a library an older EmuWiz really made (not a fixture
 /// taken backwards), and says what happened. `EMUWIZ_UPGRADE_COPY` names a
 /// scratch directory holding `library.sqlite3`; it is never run by default.
@@ -850,4 +923,27 @@ fn upgrade_a_library_made_by_an_older_build() {
         report.backup_path.display()
     );
     assert_eq!(report.to_version, crate::latest_schema_version());
+}
+
+/// Trying a failing upgrade again and again keeps one copy, not one each time.
+#[test]
+fn a_repeated_failed_upgrade_keeps_one_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    drop(open(&path));
+    // Marked as the version before, but the index is already there, so the
+    // migration that creates it fails.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;")
+        .unwrap();
+    for _ in 0..3 {
+        let error = crate::upgrade_library_database(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("recoverable from"), "{error}");
+    }
+    let backups = crate::database::inspect_upgrade_backups(&path).unwrap();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert!(Path::new(&backups[0].backup_path).is_file());
 }

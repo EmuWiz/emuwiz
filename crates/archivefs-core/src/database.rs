@@ -566,6 +566,28 @@ fn latest_known_version(migrations: &[Migration]) -> i64 {
         .unwrap_or(0)
 }
 
+/// Migrations that only add an index. A library missing nothing else holds
+/// exactly the same data in the same tables, so it is read as it is. It is
+/// upgraded (with the usual verified backup) only when the person agrees.
+const INDEX_ONLY_MIGRATIONS: [i64; 1] = [32];
+
+fn only_indexes_pending(migrations: &[Migration], current_version: i64) -> bool {
+    let pending = pending_migration_versions(migrations, current_version);
+    !pending.is_empty()
+        && pending
+            .iter()
+            .all(|version| INDEX_ONLY_MIGRATIONS.contains(version))
+}
+
+/// The version of a library that can be shown as it is but still waits for an
+/// upgrade that only adds indexes; `None` for any other library. Reads only.
+pub fn pending_index_only_upgrade(path: impl AsRef<Path>) -> Option<i64> {
+    let health = check_database_health(path);
+    health
+        .schema_version
+        .filter(|version| health.error.is_none() && only_indexes_pending(MIGRATIONS, *version))
+}
+
 fn pending_migration_versions(migrations: &[Migration], current_version: i64) -> Vec<i64> {
     migrations
         .iter()
@@ -1687,7 +1709,8 @@ impl Database {
                 path_lookup: Default::default(),
             });
         }
-        if current_version != expected_version {
+        if current_version != expected_version && !only_indexes_pending(MIGRATIONS, current_version)
+        {
             return Err(ArchiveFsError::Database(format!(
                 "library database schema version {current_version} is not the required current version {expected_version}; refusing to migrate or repair it during a read-only operation"
             )));
@@ -2393,7 +2416,7 @@ fn upgrade_library_database_with_migrations(
         to_version,
         &source_identity,
     )?;
-    let backup_path = reservation.backup_path.clone();
+    let mut backup_path = reservation.backup_path.clone();
     if let Err(error) = source.backup(
         MAIN_DB,
         &backup_path,
@@ -2431,6 +2454,28 @@ fn upgrade_library_database_with_migrations(
             "The pre-upgrade backup could not be bound to an ownership receipt. The library \
              database was not changed: {error}"
         )));
+    }
+    // An upgrade that failed before and is tried again must not pile up whole
+    // copies: an earlier verified backup with these exact bytes serves, and
+    // the one just made is removed.
+    if let Some(earlier) = backup_ownership::inspect_upgrade_backups(path)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|other| {
+            other.backup_path != backup_path
+                && matches!(
+                    &other.state,
+                    backup_ownership::UpgradeBackupState::Verified {
+                        from_version: from,
+                        to_version: to,
+                        sha256,
+                        ..
+                    } if (*from, *to, sha256) == (from_version, to_version, &backup_sha256)
+                )
+        })
+    {
+        reservation.discard();
+        backup_path = earlier.backup_path;
     }
     // The player's confirmed disc orders travel with the finished backup.
     if let Err(reason) =

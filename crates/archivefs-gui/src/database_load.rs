@@ -284,7 +284,11 @@ pub(crate) fn load_database_snapshot_at(
             database_path: database_path.to_path_buf(),
         });
     }
-    if !health.migrations_current {
+    // A library lacking only an index is shown as it is; the app asks before
+    // upgrading it.
+    if !health.migrations_current
+        && archivefs_core::pending_index_only_upgrade(database_path).is_none()
+    {
         // A library made by a newer EmuWiz that says this one can read it
         // is shown read-only; the core refuses every write-capable open of
         // it. Otherwise the core's own words say why it cannot be read.

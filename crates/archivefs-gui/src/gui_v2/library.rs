@@ -653,6 +653,9 @@ pub(super) struct Library {
     /// Why the player's confirmed disc orders could not be read, if so.
     /// While set, none is shown and none can be saved.
     pub confirmed_orders_problem: Option<String>,
+    /// The library file and its format when it waits for an upgrade the
+    /// person has not yet agreed to.
+    pub upgrade: Option<(std::path::PathBuf, i64)>,
 }
 
 /// Reference-data facts used to explain unconfirmed identities. Filled when the
