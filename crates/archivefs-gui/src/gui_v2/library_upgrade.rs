@@ -132,11 +132,14 @@ impl App {
             && !self.library_upgrade.declined;
         egui::Frame::new()
             .fill(if prominent {
-                accent.gamma_multiply(0.22)
+                accent.gamma_multiply(0.22_f32)
             } else {
                 theme::card_fill(ui)
             })
-            .stroke(egui::Stroke::new(if prominent { 2.0 } else { 1.0 }, accent))
+            .stroke(egui::Stroke::new(
+                if prominent { 2.0_f32 } else { 1.0_f32 },
+                accent,
+            ))
             .corner_radius(if blue { 10 } else { 6 })
             .inner_margin(egui::Margin::same(if prominent { 16 } else { 10 }))
             .show(ui, |ui| {
