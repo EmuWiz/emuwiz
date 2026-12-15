@@ -11,6 +11,46 @@ user-facing effect could not be confirmed from its message and diff alone,
 this file describes only what the code and history actually show, rather than
 guessing at intent, dates, or scope.
 
+## v0.10.1 (unreleased)
+
+Changes merged to `main` since the 0.10.0 test build (`918e05fe`). Linux-only and
+pre-1.0.
+
+- Bulk Rename takes the game's covers, screenshots, manuals, `assets/` pictures
+  and its `gamelist.xml` entry along with it, and keeps `metadata.pegasus.txt`
+  and playlist references in step. A picture or manual keeps its old name only
+  when another file already uses the new name; the result says which ones and
+  why. The Rename button now asks "Rename N files?" first, and the tick box at
+  the top of the list selects every listed game on every page. A rename is one
+  History entry, and one Undo puts the games, their pictures and manuals and the
+  game lists back. If a rename or Undo is cut short before the pictures and
+  lists have followed, starting EmuWiz or pressing Undo again finishes it.
+- Renaming, Undo and the rename preview are faster on large libraries: a game
+  is looked up through a stored-path index instead of reading the whole library,
+  each folder is listed once per preview, each file is read once per operation,
+  and consecutive small files share one journal write.
+- **Library schema 32 (one new index, nothing else changes).** EmuWiz now asks
+  before upgrading a library from 0.10.0: "Upgrade your library database?",
+  with "Upgrade library" and "Not now". If you choose "Not now", the library
+  stays visible and usable for browsing and an "Upgrade now" button stays
+  available. If you upgrade, EmuWiz first makes and verifies one backup
+  (`library.sqlite3.schema-31-before-32.backup`, beside the library), then adds
+  the index. If the upgrade fails, the games still show, the failure is
+  explained, and "Try the upgrade again" is offered; repeated failures keep one
+  backup, not one per try. 0.10.0 can still read an upgraded library but will
+  not write to it.
+- Dreamcast VMU memory cards are found, and each save is shown with its
+  picture.
+- Save Centre suggests which game an unmatched save belongs to, from the save's
+  own contents, with how sure it is and why. Nothing is assigned until you
+  choose.
+- The update check and all links point at the project's new home,
+  `github.com/EmuWiz/emuwiz`, so the check works again after the move.
+- Releases and installs now need the full security scan (all five CodeQL
+  languages) to have passed on the exact commit, and any new serious finding
+  beyond the recorded baseline stops a release. Ordinary changes are checked as
+  before, and no extra approval step is added.
+
 ## v0.10.0 (unreleased)
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
