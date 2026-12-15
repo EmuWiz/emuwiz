@@ -124,14 +124,7 @@ fn a_system_name_never_maps_to_two_platforms_or_to_a_neighbour() {
 
 #[test]
 fn only_platforms_that_expect_tosec_have_a_projection() {
-    for platform in [
-        "NES",
-        "Game Boy",
-        "PSX",
-        "Arcade",
-        "ScummVM",
-        "PC",
-    ] {
+    for platform in ["NES", "Game Boy", "PSX", "Arcade", "ScummVM", "PC"] {
         assert_eq!(
             tosec_systems_for_platform(Some(platform)),
             TosecSystemsForPlatform::NotMapped,
