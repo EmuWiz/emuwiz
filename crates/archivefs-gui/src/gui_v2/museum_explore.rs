@@ -133,22 +133,22 @@ impl Explore {
     }
 }
 
-/// Where a libretro core file may be installed.
-fn core_folders(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut folders = vec![
+/// Where each RetroArch keeps its cores: the Flatpak's own folder, and the
+/// folders a system installation uses.
+fn core_folders(home: Option<&Path>) -> [Vec<PathBuf>; 2] {
+    let mut system = vec![
         PathBuf::from("/usr/lib/x86_64-linux-gnu/libretro"),
         PathBuf::from("/usr/lib64/libretro"),
         PathBuf::from("/usr/lib/libretro"),
         PathBuf::from("/usr/local/lib/libretro"),
     ];
+    let mut flatpak = Vec::new();
     if let Some(home) = home {
-        folders.push(home.join(".config/retroarch/cores"));
-        folders.push(home.join(".local/share/libretro/cores"));
-        // The Flatpak RetroArch keeps its cores here (the build the discoveries
-        // were verified with).
-        folders.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
+        system.push(home.join(".config/retroarch/cores"));
+        system.push(home.join(".local/share/libretro/cores"));
+        flatpak.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
     }
-    folders
+    [flatpak, system]
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -167,34 +167,41 @@ fn sha256_of(path: &Path) -> Option<String> {
     Some(hex(&Sha256::digest(&bytes)))
 }
 
-/// The installed core file whose complete SHA-256 is the tested one, or what
-/// was found instead.
-fn find_core(name: &str, want: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let mut other = None;
-    for folder in core_folders(home) {
-        let path = folder.join(format!("{name}.so"));
-        if !path.is_file() {
+/// The core to explore with and the RetroArch it belongs to. A core of the
+/// tested build comes first, wherever it is; otherwise another build is tried
+/// (the session says so). The other installation's program is used only when
+/// the core's own RetroArch is not installed.
+fn choose(
+    name: &str,
+    want: &str,
+    folders: [Vec<PathBuf>; 2],
+    runners: [Option<Runner>; 2],
+) -> Result<(PathBuf, Runner), String> {
+    if runners.iter().all(Option::is_none) {
+        return Err(
+            "RetroArch was not found. Install RetroArch (the Flatpak or your system's own), then \
+             try again."
+                .into(),
+        );
+    }
+    let want = want.to_ascii_lowercase();
+    let mut best: Option<((bool, bool), PathBuf, Runner)> = None;
+    for (at, folders) in folders.into_iter().enumerate() {
+        let Some(runner) = runners[at].as_ref().or(runners[1 - at].as_ref()) else {
             continue;
-        }
-        match sha256_of(&path) {
-            Some(found) if found == want.to_ascii_lowercase() => return Ok(path),
-            Some(found) => other = Some((path, found)),
-            None => {}
+        };
+        for path in folders.iter().map(|f| f.join(format!("{name}.so"))) {
+            let Some(found) = sha256_of(&path) else {
+                continue;
+            };
+            let rank = (found == want, runners[at].is_some());
+            if best.as_ref().is_none_or(|(best, ..)| rank > *best) {
+                best = Some((rank, path, runner.clone()));
+            }
         }
     }
-    let tested = want.get(..12).unwrap_or(want);
-    Err(match other {
-        Some((path, found)) => format!(
-            "The core installed at {} is a different build from the one this was verified with \
-             (installed {}…, tested {tested}…), so Explore will not use it. Install the tested \
-             build of {name}, then try again.",
-            path.display(),
-            found.get(..12).unwrap_or(&found)
-        ),
-        None => format!(
-            "No {name} core is installed. Install it in RetroArch (the tested build \
-             has SHA-256 {tested}…), then try again."
-        ),
+    best.map(|(_, path, runner)| (path, runner)).ok_or_else(|| {
+        format!("No {name} core is installed. Install it in RetroArch, then try again.")
     })
 }
 
@@ -209,8 +216,6 @@ fn is_elf(path: &Path) -> bool {
         && magic == *b"\x7fELF"
 }
 
-/// The Flatpak RetroArch (the build the discoveries were verified with),
-/// else RetroArch's own program.
 /// The player's own BIOS with the wanted SHA-1 and the installed PCSX2
 /// Flatpak, which must be exactly the build the recipe was verified on. Their
 /// settings are only read, to learn where the BIOS folder is.
@@ -281,39 +286,33 @@ fn find_scummvm() -> Result<(PathBuf, Runner), String> {
     Ok((program.clone(), Runner::Native { program }))
 }
 
-fn find_runner(home: Option<&Path>) -> Result<Runner, String> {
-    let user_dir = home.map(|h| h.join(".local/share/flatpak"));
+/// The installed RetroArch programs: the Flatpak, and the system's own.
+fn runners(home: Option<&Path>) -> [Option<Runner>; 2] {
     let flatpak = Path::new("/usr/bin/flatpak");
     let installed = |dir: &Path| dir.join("app/org.libretro.RetroArch").is_dir();
-    if flatpak.is_file()
-        && let Some(user_dir) = user_dir
-        && (installed(&user_dir) || installed(Path::new("/var/lib/flatpak")))
-    {
-        return Ok(Runner::Flatpak {
+    let flatpak = home
+        .map(|h| h.join(".local/share/flatpak"))
+        .filter(|user| {
+            flatpak.is_file() && (installed(user) || installed(Path::new("/var/lib/flatpak")))
+        })
+        .map(|user_dir| Runner::Flatpak {
             program: flatpak.to_path_buf(),
             user_dir,
         });
-    }
-    let mut native = vec![
+    let mut system = vec![
         PathBuf::from("/usr/games/retroarch"),
         PathBuf::from("/usr/bin/retroarch"),
         PathBuf::from("/usr/local/bin/retroarch"),
     ];
     if let Some(home) = home {
-        native.insert(0, home.join(".local/bin/retroarch"));
+        system.insert(0, home.join(".local/bin/retroarch"));
     }
-    if let Some(program) = native
+    let system = system
         .into_iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .find(|p| is_elf(p))
-    {
-        return Ok(Runner::Native { program });
-    }
-    Err(
-        "RetroArch was not found. Install RetroArch (the Flatpak org.libretro.RetroArch is the \
-         tested build), then try again."
-            .into(),
-    )
+        .map(|program| Runner::Native { program });
+    [flatpak, system]
 }
 
 fn passthrough_env() -> Vec<(OsString, OsString)> {
@@ -435,8 +434,12 @@ pub(super) fn run(
     } else if launch.core == "scummvm" {
         find_scummvm()
     } else {
-        find_core(&launch.core, &launch.core_sha256, home.as_deref())
-            .and_then(|core| Ok((core, find_runner(home.as_deref())?)))
+        choose(
+            &launch.core,
+            &launch.core_sha256,
+            core_folders(home.as_deref()),
+            runners(home.as_deref()),
+        )
     };
     let (core, runner) = match found {
         Ok(found) => found,
@@ -767,35 +770,52 @@ mod tests {
     }
 
     #[test]
-    fn a_core_is_found_only_by_its_complete_hash_and_a_wrong_one_is_explained() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join(".config/retroarch/cores");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("parallel_n64_libretro.so"), b"core").unwrap();
-        let good = hex(&Sha256::digest(b"core"));
-        assert!(find_core("parallel_n64_libretro", &good, Some(dir.path())).is_ok());
-        let wrong = "0".repeat(64);
-        let message = find_core("parallel_n64_libretro", &wrong, Some(dir.path())).unwrap_err();
-        assert!(
-            message.contains("different build") && message.contains("Install the tested"),
-            "{message}"
-        );
-        let none = find_core("other_libretro", &good, Some(dir.path())).unwrap_err();
-        assert!(none.contains("Install it in RetroArch"), "{none}");
-    }
-
-    #[test]
-    fn a_core_in_the_flatpak_cores_folder_is_found_by_its_hash() {
+    fn each_core_runs_in_its_own_retroarch_and_the_tested_build_comes_first() {
         let home = tempfile::tempdir().unwrap();
-        let cores = home
-            .path()
-            .join(".var/app/org.libretro.RetroArch/config/retroarch/cores");
-        std::fs::create_dir_all(&cores).unwrap();
-        std::fs::write(cores.join("x_libretro.so"), b"core bytes").unwrap();
-        let want = hex(&Sha256::digest(b"core bytes"));
-        let found = find_core("x_libretro", &want, Some(home.path())).unwrap();
-        assert!(found.starts_with(&cores));
-        assert!(find_core("x_libretro", &"0".repeat(64), Some(home.path())).is_err());
+        let folders = || {
+            [
+                vec![home.path().join("flatpak")],
+                vec![home.path().join("system")],
+            ]
+        };
+        let put = |at: &str, bytes: &[u8]| {
+            let path = home.path().join(at);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let flatpak = || {
+            Some(Runner::Flatpak {
+                program: "/usr/bin/flatpak".into(),
+                user_dir: "/u".into(),
+            })
+        };
+        let system = || {
+            Some(Runner::Native {
+                program: "/usr/bin/retroarch".into(),
+            })
+        };
+        let want = hex(&Sha256::digest(b"tested"));
+        let pick = |runners| {
+            choose("x_libretro", &want, folders(), runners).map(|(core, runner)| {
+                (
+                    core.starts_with(home.path().join("flatpak")),
+                    matches!(runner, Runner::Flatpak { .. }),
+                )
+            })
+        };
+        let none = pick([flatpak(), system()]).unwrap_err();
+        assert!(none.contains("Install it in RetroArch"), "{none}");
+        // Only there, and another build: still used, with its own program.
+        put("system/x_libretro.so", b"newer");
+        assert_eq!(pick([flatpak(), system()]), Ok((false, false)));
+        put("flatpak/x_libretro.so", b"newer still");
+        assert_eq!(pick([flatpak(), system()]), Ok((true, true)));
+        // The tested build wins, whichever installation has it.
+        put("system/x_libretro.so", b"tested");
+        assert_eq!(pick([flatpak(), system()]), Ok((false, false)));
+        // Its own program is gone: the other one tries it.
+        assert_eq!(pick([flatpak(), None]), Ok((false, true)));
+        assert!(pick([None, None]).unwrap_err().contains("not found"));
     }
 
     #[test]
