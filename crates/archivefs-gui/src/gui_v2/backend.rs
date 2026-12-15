@@ -1660,11 +1660,10 @@ pub(super) fn load_library_with_catalogues(
         return Ok(Library::default());
     }
     use archivefs_core::catalogue_health::{FolderFinding, FolderState};
-    // A library from the version before needs only an index: add it now,
-    // with the usual backup. If that cannot be done it is still shown.
-    if let Err(error) = archivefs_core::upgrade_library_database_if_index_only(path) {
-        eprintln!("The library index could not be added yet: {error}");
-    }
+    // A library from the version before is read as it is; the app asks
+    // before upgrading it.
+    let upgrade =
+        archivefs_core::pending_index_only_upgrade(path).map(|from| (path.to_path_buf(), from));
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
     // The Library asks for installed games explicitly; every file tool reads
     // through loaders that never return them.
@@ -1819,6 +1818,7 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].screenscraper = Some(enrichment);
         }
     }
+    library.upgrade = upgrade;
     library.verification = super::library::VerificationCounts::of(&library.games);
     library.load_ms = start.elapsed().as_millis();
     log::debug!(
@@ -1999,41 +1999,5 @@ pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -
         organisations,
         mame_reconstructions,
         evidence,
-    }
-}
-
-#[cfg(test)]
-mod older_library_tests {
-    /// A library from the version before (schema 31) must open in Blue with
-    /// its games, not as an empty library.
-    #[test]
-    fn a_library_from_the_version_before_shows_its_games() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("games");
-        std::fs::create_dir_all(root.join("nes")).unwrap();
-        let game = root.join("nes").join("zelda.nes");
-        std::fs::write(&game, b"NES\x1a synthetic").unwrap();
-        let path = temp.path().join("library.sqlite3");
-        let mut db = archivefs_core::Database::open_or_create(&path).unwrap();
-        db.register_source_folders(std::slice::from_ref(&root))
-            .unwrap();
-        let folder = db.list_source_folders().unwrap()[0].id;
-        let archive = archivefs_core::Archive::from_path_in_root(&game, &root).unwrap();
-        db.upsert_archive(folder, &root, &archive).unwrap();
-        drop(db);
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute_batch(
-                "DROP INDEX archives_absolute_path; \
-                 DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
-            )
-            .unwrap();
-
-        let library = super::load_library_with_catalogues(&path, &Default::default()).unwrap();
-        assert_eq!(library.games.len(), 1);
-        assert_eq!(
-            archivefs_core::check_database_health(&path).schema_version,
-            Some(32)
-        );
     }
 }

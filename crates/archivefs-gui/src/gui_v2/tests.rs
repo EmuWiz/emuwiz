@@ -140,6 +140,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         interacted: false,
         loaded: true,
         library_failure: None,
+        library_upgrade: Default::default(),
         library_repair: Default::default(),
         notice: None,
         handoff_status: None,

@@ -321,6 +321,7 @@ impl App {
         self.simple.sync_style(context);
         // Database status's upgrade may finish while another page is shown.
         self.tools.database.settle(context);
+        self.poll_library_upgrade(context);
         // Blue's folder scan and database upgrade write the catalogue; the
         // native Sources page must not start its own writer meanwhile. Set
         // here, on the one path every frame takes (eframe and tests alike).
@@ -638,6 +639,7 @@ impl App {
                     ui.add_space(theme::SPACE_SM);
                 }
             }
+            self.show_library_upgrade(ui);
             // A failed library load is shown as a failure, never as a loading
             // spinner or an empty catalogue.
             if super::library_failure::needs_library(&route) {

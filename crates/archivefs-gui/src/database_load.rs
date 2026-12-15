@@ -278,17 +278,17 @@ pub(crate) fn load_database_snapshot_at(
         });
     }
 
-    // As Blue's library loader: an index-only upgrade needs no question.
-    if let Err(error) = archivefs_core::upgrade_library_database_if_index_only(database_path) {
-        eprintln!("The library index could not be added yet: {error}");
-    }
     let health = check_database_health(database_path);
     if !health.database_exists {
         return Err(DatabaseLoadError::NotCreated {
             database_path: database_path.to_path_buf(),
         });
     }
-    if !health.migrations_current {
+    // A library lacking only an index is shown as it is; the app asks before
+    // upgrading it.
+    if !health.migrations_current
+        && archivefs_core::pending_index_only_upgrade(database_path).is_none()
+    {
         // A library made by a newer EmuWiz that says this one can read it
         // is shown read-only; the core refuses every write-capable open of
         // it. Otherwise the core's own words say why it cannot be read.

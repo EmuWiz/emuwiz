@@ -228,10 +228,10 @@ pub use database::{
     default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
     journal_recoveries, latest_schema_version, library_database_open_by,
-    pending_schema_migration_versions, persisted_archive_has_unknown_platform,
-    platform_source_words, prepare_database_restore, prepare_journal_recovery,
-    read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
-    undo_journal_recovery, upgrade_library_database, upgrade_library_database_if_index_only,
+    pending_index_only_upgrade, pending_schema_migration_versions,
+    persisted_archive_has_unknown_platform, platform_source_words, prepare_database_restore,
+    prepare_journal_recovery, read_journal_recovery_receipt, restore_database,
+    rollback_database_restore, scan_and_persist, undo_journal_recovery, upgrade_library_database,
 };
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,

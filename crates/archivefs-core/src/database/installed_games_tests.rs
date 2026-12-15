@@ -843,7 +843,7 @@ fn without_the_path_index(path: &Path) {
 }
 
 #[test]
-fn a_library_missing_only_an_index_is_read_as_it_is_and_upgraded_when_loaded() {
+fn a_library_missing_only_an_index_is_read_as_it_is_until_upgraded() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("library.sqlite3");
     without_the_path_index(&path);
@@ -862,9 +862,10 @@ fn a_library_missing_only_an_index_is_read_as_it_is_and_upgraded_when_loaded() {
         "not written as it is"
     );
 
-    assert!(crate::upgrade_library_database_if_index_only(&path).unwrap());
+    assert_eq!(crate::pending_index_only_upgrade(&path), Some(31));
+    crate::upgrade_library_database(&path).unwrap();
     Database::open_existing(&path).unwrap();
-    assert!(!crate::upgrade_library_database_if_index_only(&path).unwrap());
+    assert_eq!(crate::pending_index_only_upgrade(&path), None);
     assert!(
         std::fs::read_dir(dir.path())
             .unwrap()
@@ -922,4 +923,27 @@ fn upgrade_a_library_made_by_an_older_build() {
         report.backup_path.display()
     );
     assert_eq!(report.to_version, crate::latest_schema_version());
+}
+
+/// Trying a failing upgrade again and again keeps one copy, not one each time.
+#[test]
+fn a_repeated_failed_upgrade_keeps_one_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    drop(open(&path));
+    // Marked as the version before, but the index is already there, so the
+    // migration that creates it fails.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;")
+        .unwrap();
+    for _ in 0..3 {
+        let error = crate::upgrade_library_database(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("recoverable from"), "{error}");
+    }
+    let backups = crate::database::inspect_upgrade_backups(&path).unwrap();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert!(Path::new(&backups[0].backup_path).is_file());
 }

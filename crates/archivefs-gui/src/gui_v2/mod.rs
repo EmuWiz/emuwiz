@@ -87,6 +87,7 @@ mod library_folders_page;
 mod library_reconciliation;
 mod library_repair;
 mod library_selection;
+mod library_upgrade;
 mod library_views_page;
 mod link_repair_section;
 mod local_artwork_folders;
@@ -528,6 +529,7 @@ pub(super) struct App {
     loaded: bool,
     /// Why the library could not load; `None` once a load succeeds.
     library_failure: Option<library_failure::LibraryLoadFailure>,
+    library_upgrade: library_upgrade::LibraryUpgrade,
     /// Guided repair of a library left with an unfinished change.
     library_repair: library_repair::LibraryRepair,
     /// The current game a navigation was redirected to because the requested
@@ -726,6 +728,7 @@ impl App {
             interacted: false,
             loaded: false,
             library_failure: None,
+            library_upgrade: Default::default(),
             library_repair,
             moved_game: None,
             library_reload_wanted: false,
@@ -1106,6 +1109,15 @@ impl App {
             self.notice = Some(Notice {
                 message: "A database recovery action is running. Load or scan again when it has finished; nothing was started.".into(),
                 technical: "Refused: History's database restore/rollback worker holds the catalogue.".into(),
+            });
+            return;
+        }
+        // A scan saves into the library, which waits for its upgrade.
+        if scan && (self.library.upgrade.is_some() || self.library_upgrade.running()) {
+            self.notice = Some(Notice {
+                message: "Upgrade the library database before scanning; nothing was started."
+                    .into(),
+                technical: library_upgrade::UNTIL_THEN.into(),
             });
             return;
         }
