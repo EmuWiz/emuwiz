@@ -370,7 +370,14 @@ mod tests {
             ecosystems: vec![DatEcosystem::Tosec],
             ..ReferenceInventory::default()
         };
-        for platform in ["Acorn Archimedes", "MSX", "MSX2", "DOS", "Oric", "Macintosh"] {
+        for platform in [
+            "Acorn Archimedes",
+            "MSX",
+            "MSX2",
+            "DOS",
+            "Oric",
+            "Macintosh",
+        ] {
             let game = facts(Some(platform), "x/Game.adf");
             assert_eq!(
                 classify_identity(&game, Some(&tosec)),

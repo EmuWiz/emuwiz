@@ -642,7 +642,11 @@ mod tests {
             );
         }
         for (platform, first, second) in [
-            ("Acorn Archimedes", DatEcosystem::Tosec, DatEcosystem::NoIntro),
+            (
+                "Acorn Archimedes",
+                DatEcosystem::Tosec,
+                DatEcosystem::NoIntro,
+            ),
             ("AmigaCD32", DatEcosystem::Redump, DatEcosystem::Tosec),
             ("Commodore CDTV", DatEcosystem::Redump, DatEcosystem::Tosec),
         ] {

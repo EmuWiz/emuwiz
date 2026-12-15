@@ -2513,12 +2513,10 @@ fn normalise_downloads_page_text(value: &str) -> String {
 
 fn looks_like_redump_bios_static_candidate(href: &str) -> bool {
     let base = Url::parse(REDUMP_DOWNLOADS_URL).expect("fixed downloads URL must parse");
-    base.join(href)
-        .ok()
-        .is_some_and(|url| {
-            url.path().starts_with(REDUMP_BIOS_STATIC_PATH)
-                || url.path().starts_with(REDUMP_BIOS_ROUTE_PATH)
-        })
+    base.join(href).ok().is_some_and(|url| {
+        url.path().starts_with(REDUMP_BIOS_STATIC_PATH)
+            || url.path().starts_with(REDUMP_BIOS_ROUTE_PATH)
+    })
 }
 
 fn validate_redump_bios_download_candidate(
@@ -5892,10 +5890,19 @@ kind = "file"
             None,
         )
         .unwrap();
-        assert_eq!(outcomes.len(), 2, "disabled source is skipped: {outcomes:?}");
+        assert_eq!(
+            outcomes.len(),
+            2,
+            "disabled source is skipped: {outcomes:?}"
+        );
         let of = |system| {
             let id = redump_descriptor(system).source_id().clone();
-            outcomes.iter().find(|(source, _)| *source == id).unwrap().1.as_ref()
+            outcomes
+                .iter()
+                .find(|(source, _)| *source == id)
+                .unwrap()
+                .1
+                .as_ref()
         };
         assert!(matches!(
             of(RedumpBiosSystem::PlayStation),
@@ -5911,13 +5918,18 @@ kind = "file"
         );
         // Nothing was installed for the failed source.
         assert!(
-            load_optional_managed_dat_state(root.path(), &redump_descriptor(RedumpBiosSystem::Xbox))
-                .unwrap()
-                .is_none()
+            load_optional_managed_dat_state(
+                root.path(),
+                &redump_descriptor(RedumpBiosSystem::Xbox)
+            )
+            .unwrap()
+            .is_none()
         );
 
         // Retry of just that source touches only that source.
-        let only = redump_descriptor(RedumpBiosSystem::Xbox).source_id().clone();
+        let only = redump_descriptor(RedumpBiosSystem::Xbox)
+            .source_id()
+            .clone();
         transport.calls.borrow_mut().clear();
         let retry = update_all_managed_dats(
             &sources,
@@ -5927,7 +5939,13 @@ kind = "file"
         )
         .unwrap();
         assert_eq!(retry.len(), 1);
-        assert!(!transport.calls.borrow().iter().any(|url| url.contains("PSX")));
+        assert!(
+            !transport
+                .calls
+                .borrow()
+                .iter()
+                .any(|url| url.contains("PSX"))
+        );
     }
 
     /// FBNeo is imported from a local file: it is never automatic.
