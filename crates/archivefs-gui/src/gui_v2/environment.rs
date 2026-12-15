@@ -27,6 +27,21 @@ const LIFECYCLE_DISPLAY_IDS: &[&str] = &[
     "FS-UAE",
     "melonDS",
     "Stella",
+    "Azahar",
+    "Cemu",
+    "mGBA",
+    "Vita3K",
+    "Xenia",
+    "Ryujinx",
+    "Eden",
+    "shadPS4",
+    "VICE",
+    "Atari800",
+    "ScummVM",
+    "DOSBox",
+    "Caprice32",
+    "beebjit",
+    "RetroDECK",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

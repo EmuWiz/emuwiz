@@ -64,6 +64,8 @@ pub(super) struct EmulatorTile {
     /// through a shared adapter such as RetroArch cores).
     pub systems: Vec<String>,
     pub installs: usize,
+    /// Which install is used, in plain words (shown when several exist).
+    pub active: Option<String>,
     pub primary: TileAction,
     /// Picture styles (APOLLO) exist for this emulator.
     pub has_presets: bool,
@@ -111,10 +113,11 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
     };
     ui.label(egui::RichText::new(plays).size(page_kit::BODY));
     if tile.installs > 1 {
-        ui.label(
-            egui::RichText::new(format!("{} installations found", tile.installs))
-                .size(page_kit::SMALL),
-        );
+        let note = match &tile.active {
+            Some(active) => format!("{} installations found. {active}.", tile.installs),
+            None => format!("{} installations found", tile.installs),
+        };
+        ui.label(egui::RichText::new(note).size(page_kit::SMALL));
     }
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
@@ -256,6 +259,9 @@ pub(super) fn systems_for(id: &str) -> Vec<String> {
         "hatari" => &["Atari ST"],
         "mame" | "fbneo" => &["Arcade"],
         "retroarch" => &["Many classic systems"],
+        "dosbox" => &["DOS"],
+        "eden" => &["Switch"],
+        "retrodeck" => &["Many classic systems"],
         _ => &[],
     };
     known.iter().map(|s| s.to_string()).collect()
@@ -272,6 +278,14 @@ pub(super) fn display_name(id: &str) -> String {
         "mame" => "MAME".into(),
         "dolphin" => "Dolphin".into(),
         "xemu" => "xemu".into(),
+        "mgba" => "mGBA".into(),
+        "vita3k" => "Vita3K".into(),
+        "scummvm" => "ScummVM".into(),
+        "dosbox" => "DOSBox".into(),
+        "vice" => "VICE".into(),
+        "shadps4" => "shadPS4".into(),
+        "beebjit" => "beebjit".into(),
+        "retrodeck" => "RetroDECK".into(),
         _ => {
             let mut chars = id.chars();
             chars.next().map_or_else(String::new, |first| {
@@ -302,6 +316,17 @@ pub(super) fn tile_status(
         }
         LifecycleState::InstalledUpdateAvailable => TileStatus::UpdateAvailable,
         _ => TileStatus::Ready,
+    }
+}
+
+fn install_kind_label(kind: archivefs_core::emulator_inventory::InstallationType) -> &'static str {
+    use archivefs_core::emulator_inventory::InstallationType as T;
+    match kind {
+        T::Flatpak => "Flatpak install",
+        T::AppImage | T::Portable => "AppImage",
+        T::SystemPackage => "system package",
+        T::Managed => "EmuWiz-managed install",
+        T::Manual | T::Unknown => "program found on this computer",
     }
 }
 
@@ -340,6 +365,9 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                 status,
                 systems: systems_for(&p.emulator_id),
                 installs: p.installations.len(),
+                active: chosen.filter(|i| i.selected && p.installations.len() > 1).map(|i| {
+                    format!("Using the {}", install_kind_label(i.installation_type))
+                }),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
                 } else {
@@ -398,6 +426,16 @@ mod tests {
         assert_eq!(systems_text(&many).unwrap(), "S1, S2, S3, S4 +2 more");
         assert_eq!(systems_text(&many[..2]).unwrap(), "S1, S2");
         assert!(systems_text(&[]).is_none());
+    }
+
+    #[test]
+    fn newly_listed_emulators_have_names_and_systems() {
+        assert_eq!(display_name("ScummVM"), "ScummVM");
+        assert_eq!(display_name("DOSBox"), "DOSBox");
+        assert_eq!(display_name("mGBA"), "mGBA");
+        assert_eq!(systems_for("DOSBox"), vec!["DOS".to_string()]);
+        assert!(!systems_for("Azahar").is_empty());
+        assert!(!systems_for("VICE").is_empty());
     }
 
     #[test]
