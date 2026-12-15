@@ -125,13 +125,6 @@ impl RuleState {
     }
 }
 
-/// What the person chose in the question.
-#[derive(Default)]
-pub(super) struct Answer {
-    pub proceed: bool,
-    pub cancel: bool,
-}
-
 /// The part of the "Rename N files?" question about permissions. Returns the
 /// label of the proceed button and whether it may be pressed.
 pub(super) fn show_check(ui: &mut egui::Ui, state: &mut RuleState, files: &str) -> (String, bool) {

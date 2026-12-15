@@ -181,7 +181,7 @@ fn an_archived_backup_is_listed_and_restores_byte_identical() {
 fn a_failed_archive_never_loses_the_original() {
     use std::os::unix::fs::PermissionsExt;
     // An archive folder that cannot be written to.
-    let (dir, db, backups) = library_with_backups(4);
+    let (_dir, db, backups) = library_with_backups(4);
     let before = snapshot(&backups);
     let archive = archive_folder_for(&db);
     fs::create_dir(&archive).unwrap();
@@ -192,7 +192,6 @@ fn a_failed_archive_never_loses_the_original() {
         assert!(denied.is_err());
     }
     assert_eq!(snapshot(&backups), before, "unchanged after a refused move");
-    drop(dir);
 
     // A same-named file already in the archive: nothing is replaced.
     let (_dir, db, backups) = library_with_backups(4);
