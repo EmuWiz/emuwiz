@@ -252,6 +252,11 @@ pub use database::{
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
+pub use database::{
+    ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
+    archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
+    restore_archived, verify_backup,
+};
 
 mod inspector;
 pub use inspector::{

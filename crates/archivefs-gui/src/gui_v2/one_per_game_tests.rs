@@ -986,3 +986,35 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
 fn built_index(app: &App) -> EditionIndex {
     EditionIndex::clone(&app.one_per_game.built.as_ref().unwrap().index)
 }
+
+#[test]
+fn the_discs_of_one_game_and_its_playlist_are_one_row() {
+    let mut files = vec![
+        archive(1, "In Cold Blood (USA) (Disc 1)", Some("PSX")),
+        archive(2, "In Cold Blood (USA) (Disc 2)", Some("PSX")),
+        archive(3, "In Cold Blood (USA)", Some("PSX")),
+        archive(4, "Alpha (USA)", Some("PSX")),
+        // The same disc names in another folder are another game.
+        archive(5, "In Cold Blood (USA) (Disc 1)", Some("PSX")),
+    ];
+    files[2].absolute_path = "/fixture/In Cold Blood (USA).m3u".into();
+    files[4].absolute_path = "/elsewhere/In Cold Blood (USA) (Disc 1).iso".into();
+    let library = Library::new(files);
+    let sources = Sources::default();
+    let index = build_index(
+        &inputs(&library, &sources),
+        &Evidence::default(),
+        Options::default(),
+        &[],
+    );
+    let base = library.filter(&Filter::default());
+    let (rows, _) = project(&base, &library, &index, &HashSet::new());
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|at| library.games[*at].archive.id)
+        .collect();
+    // The playlist stands for the set; Alpha and the lone disc elsewhere stay.
+    assert_eq!(ids, [3, 4, 5], "{ids:?}");
+    // Nothing is lost: with every game listed they are all still there.
+    assert_eq!(base.len(), 5);
+}

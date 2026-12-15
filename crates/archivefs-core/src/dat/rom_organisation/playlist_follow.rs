@@ -732,8 +732,13 @@ fn base_folders(moves: &BTreeMap<PathBuf, PathBuf>) -> std::collections::BTreeSe
         .collect()
 }
 
+/// The artwork and manual renames a rename of `moves` needs beside the games.
+pub(super) fn media_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+    crate::rom_folder_media::plan(moves).renames
+}
+
 /// The game lists in those folders.
-fn lists_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
+pub(super) fn lists_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
     base_folders(moves)
         .iter()
         .flat_map(|folder| crate::rom_folder_media::LISTS.map(|list| folder.join(list)))
@@ -906,6 +911,11 @@ fn clear_follow_pending(journal_dir: &Path, history_id: &str) {
     if let Some(path) = record_path(&record_folder(journal_dir), history_id) {
         let _ = std::fs::remove_file(path.with_extension("pending"));
     }
+}
+
+/// How many renames still owe their artwork, game lists or playlists.
+pub fn pending_follow_count(journal_dir: &Path) -> usize {
+    pending_follows(journal_dir).len()
 }
 
 fn pending_follows(journal_dir: &Path) -> Vec<String> {
@@ -1408,4 +1418,102 @@ mod tests {
             BTreeMap::from([(path("retried-new"), path("retried-old"))])
         );
     }
+}
+
+/// A copy EmuWiz kept of a game list or playlist before a rename changed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListBackup {
+    pub backup: PathBuf,
+    /// The list it is a copy of.
+    pub list: PathBuf,
+    pub history_id: String,
+    pub size: u64,
+    pub modified_unix: i64,
+    /// Its rename is not fully undone, so Undo may still need this copy.
+    pub needed_for_undo: bool,
+}
+
+/// Every kept copy of a list made by a recorded rename, newest first. Read
+/// only. A copy is "needed for Undo" until its rename is fully undone (or no
+/// longer in History).
+pub fn list_backups(journal_dir: &Path) -> Vec<ListBackup> {
+    use std::os::unix::fs::MetadataExt;
+    let folder = record_folder(journal_dir);
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Ok(Some(record)) = load_record(&folder, &id) else {
+            continue;
+        };
+        let needed = journals
+            .iter()
+            .find(|t| t.transaction_id == id)
+            .is_some_and(|t| {
+                t.state != crate::dat::rename_apply::model::TransactionState::RolledBack
+            });
+        for event in record.events {
+            if !matches!(
+                event.target,
+                Target::RomGamelist | Target::EsDe | Target::RetroArch
+            ) {
+                continue;
+            }
+            for (list, backup) in event.rewritten {
+                let Ok(meta) = std::fs::symlink_metadata(&backup) else {
+                    continue;
+                };
+                if meta.file_type().is_file() && seen.insert(backup.clone()) {
+                    out.push(ListBackup {
+                        size: meta.len(),
+                        modified_unix: meta.mtime(),
+                        backup,
+                        list,
+                        history_id: id.clone(),
+                        needed_for_undo: needed,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then(a.backup.cmp(&b.backup))
+    });
+    out
+}
+
+/// Deletes one kept list copy: only one that [`list_backups`] lists, that
+/// Undo no longer needs, and only when `typed_name` is exactly its file name.
+pub fn delete_list_backup(
+    journal_dir: &Path,
+    backup: &Path,
+    typed_name: &str,
+) -> Result<(), String> {
+    let all = list_backups(journal_dir);
+    let Some(found) = all.iter().find(|b| b.backup == backup) else {
+        return Err("That file is not a copy EmuWiz kept for a rename.".into());
+    };
+    if found.needed_for_undo {
+        return Err("Undo for that rename may still need this copy, so it was kept.".into());
+    }
+    if backup.file_name().map(|n| n.to_string_lossy()) != Some(typed_name.into()) {
+        return Err("The name did not match, so nothing was deleted.".into());
+    }
+    std::fs::remove_file(backup).map_err(|e| format!("could not delete it: {e}"))
 }

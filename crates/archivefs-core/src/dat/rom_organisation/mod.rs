@@ -38,6 +38,7 @@ pub mod link_target;
 pub mod model;
 pub mod name_sources;
 pub mod plan;
+pub mod permission_preflight;
 pub mod playlist_follow;
 pub mod protected_catalogue;
 pub mod rename_guard;

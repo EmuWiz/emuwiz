@@ -239,6 +239,8 @@ pub(super) struct RuleState {
     mascot: Option<egui::TextureId>,
     control: Option<std::sync::Arc<PreviewControl>>,
     total: usize,
+    /// The permission check before a rename, and pending follow-ups.
+    permissions: permissions::PermissionCheck,
     rechecking: Option<Receiver<(std::path::PathBuf, Result<CandidateName, String>)>>,
     repreview: bool,
     /// When the rows on show were previewed: Apply refuses an older preview.
@@ -300,6 +302,7 @@ impl RuleState {
             || self.applying.is_some()
             || self.undoing.is_some()
             || self.rechecking.is_some()
+            || self.permissions.busy()
     }
 
     fn locations(
@@ -562,6 +565,9 @@ impl RuleState {
     /// Collects a finished worker. Returns the renamed paths when an apply
     /// finished (the caller reloads the library).
     pub fn poll(&mut self) -> Option<Vec<std::path::PathBuf>> {
+        if let Some(line) = self.poll_permissions() {
+            self.message = Some(line);
+        }
         if let Some(receiver) = &self.previewing {
             let mut finished = false;
             loop {
@@ -691,6 +697,9 @@ impl RuleState {
             message = format!("{message} {line}");
         }
         self.message = Some(message);
+        if let Ok((_, journal, _)) = self.locations() {
+            self.permissions.refresh_pending(&journal);
+        }
         Some(renamed)
     }
 
@@ -1001,9 +1010,35 @@ impl App {
         }
     }
 
+    /// A rename undone from History is no longer this page's to Undo: the
+    /// button and its "One Undo puts them all back" line go with it.
+    pub(super) fn drop_undone_from_history(&mut self) {
+        use archivefs_core::dat::rename_apply::model::TransactionState;
+        let held = &self.rename_rule.last_transaction;
+        if held.is_empty() || self.rename_rule.busy() {
+            return;
+        }
+        let undone = |id: &String| {
+            self.canonical_organisation_history.iter().any(|item| {
+                &item.transaction_id == id && item.state == TransactionState::RolledBack
+            })
+        };
+        if held.iter().all(undone) {
+            self.rename_rule.last_transaction.clear();
+            self.rename_rule.message = Some("This rename was undone from History.".into());
+        }
+    }
+
     pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
         let has_games = self.has_rule_games();
         let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
+        self.drop_undone_from_history();
+        if !self.rename_rule.permissions.checked {
+            self.rename_rule.permissions.checked = true;
+            if let Ok((_, journal, _)) = self.rename_rule.locations() {
+                self.rename_rule.permissions.refresh_pending(&journal);
+            }
+        }
         if !self.rename_rule.rows.is_empty() {
             self.ensure_artwork_index();
         }
@@ -1036,6 +1071,9 @@ impl App {
         }
         if actions.undo {
             self.rename_rule.start_undo();
+        }
+        if actions.finish_pending {
+            self.rename_rule.start_finish_pending();
         }
     }
 }
@@ -1095,6 +1133,8 @@ pub(super) struct CardActions {
     pub apply: bool,
     pub undo: bool,
     pub rechoose: bool,
+    /// "Finish pending artwork and game list updates".
+    pub finish_pending: bool,
 }
 
 /// The rule leaves this name alone: nothing to do and nothing to look at.
@@ -1109,6 +1149,7 @@ fn needs_review(row: &RuleRow) -> bool {
     row.preview.is_err() && !unchanged(row)
 }
 
+mod permissions;
 mod view;
 pub(super) use view::{setup_open, show_rule_card};
 

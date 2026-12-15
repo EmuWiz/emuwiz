@@ -687,6 +687,80 @@ fn with_choices(index: &EditionIndex, pins: &[Pin], session: &HashSet<i64>) -> A
     Arc::new(index)
 }
 
+/// Games no catalogue placed whose file names say they are discs of one
+/// game (`Name (Disc 1)`, `Name (Disc 2)`, with or without `Name.m3u`) in
+/// one folder of one system: each maps to the row that stands for the set,
+/// the playlist when there is one, else the first disc. A name is only a
+/// hint: this folds rows in the list and never makes the discs verified.
+fn disc_folds(base: &[usize], library: &Library, index: &EditionIndex) -> HashMap<usize, usize> {
+    use archivefs_core::editions::tokens::edition_tokens;
+    // (system, folder, game name without its disc) -> (disc number or 0 for a playlist, position)
+    let mut sets: HashMap<(String, PathBuf, String), Vec<(u32, usize)>> = HashMap::new();
+    let mut placed_sets: HashSet<(String, PathBuf, String)> = HashSet::new();
+    for at in base {
+        let game = &library.games[*at];
+        let placed = index.work_index(game.archive.id).is_some();
+        let path = &game.archive.absolute_path;
+        let (Some(stem), Some(folder)) = (path.file_stem(), path.parent()) else {
+            continue;
+        };
+        let stem = stem.to_string_lossy();
+        let playlist = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u") || ext.eq_ignore_ascii_case("m3u8"));
+        let lower = stem.to_ascii_lowercase();
+        if !playlist
+            && !(lower.contains("(disc") || lower.contains("(disk") || lower.contains("(cd"))
+        {
+            continue;
+        }
+        let tokens = edition_tokens(&stem);
+        let key = (
+            game.platform.clone(),
+            folder.to_path_buf(),
+            tokens.edition_key.to_lowercase(),
+        );
+        if placed {
+            // Catalogue-placed discs already make one row of their own.
+            if tokens.disc.is_some() {
+                placed_sets.insert(key);
+            }
+            continue;
+        }
+        let number = match (&tokens.disc, playlist) {
+            (Some(disc), _) => disc.number.max(1),
+            (None, true) => 0,
+            (None, false) => continue,
+        };
+        sets.entry(key).or_default().push((number, *at));
+    }
+    let mut folds = HashMap::new();
+    for (key, mut members) in sets {
+        // A playlist beside discs a catalogue placed is not a game of its own.
+        if placed_sets.contains(&key) {
+            for (number, at) in &members {
+                if *number == 0 {
+                    folds.insert(*at, usize::MAX);
+                }
+            }
+            continue;
+        }
+        let mut numbers: Vec<u32> = members.iter().map(|(n, _)| *n).filter(|n| *n > 0).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        if numbers.len() < 2 {
+            continue;
+        }
+        // The playlist (0) leads, else the lowest disc.
+        members.sort();
+        let lead = members[0].1;
+        for (_, at) in members {
+            folds.insert(at, lead);
+        }
+    }
+    folds
+}
+
 /// One row per game from the games that match the view, keeping its order.
 /// A game whose shown version does not match, but another version does, is
 /// listed by the version that matches. Expanded games list every file.
@@ -703,10 +777,15 @@ fn project(
     let mut leads_of: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut rows = Vec::with_capacity(base.len());
     let mut leads = HashSet::new();
+    let folded = disc_folds(base, library, index);
     for at in base {
         let id = library.games[*at].archive.id;
         let Some(work_at) = index.work_index(id) else {
-            rows.push(*at);
+            // The discs of one multi-disc game, and its playlist, are one
+            // row; every file is still there under All Games.
+            if folded.get(at).is_none_or(|lead| lead == at) {
+                rows.push(*at);
+            }
             continue;
         };
         let work = &index.works[work_at];

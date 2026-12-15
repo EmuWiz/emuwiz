@@ -374,7 +374,7 @@ fn recognised_backup_name(database_name: &OsStr, candidate: &OsStr) -> bool {
     }
 }
 
-fn recognised_backups(database_path: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn recognised_backups(database_path: &Path) -> Result<Vec<PathBuf>> {
     let database_name = file_name_of(database_path)?;
     let parent = parent_of(database_path);
     let mut found = Vec::new();
@@ -409,8 +409,8 @@ pub(super) fn preflight(database_path: &Path, source_bytes: u64) -> Result<()> {
     if retained >= MAX_RETAINED_UPGRADE_BACKUPS {
         return Err(db_error(format!(
             "{retained} upgrade backups are already retained beside {} (limit \
-             {MAX_RETAINED_UPGRADE_BACKUPS}). Review them with the backup inspection and remove \
-             old ones yourself; EmuWiz never deletes a backup. Nothing was changed.",
+             {MAX_RETAINED_UPGRADE_BACKUPS}). EmuWiz can move the older verified ones to an \
+             archive folder beside them and carry on; nothing is deleted. Nothing was changed.",
             database_path.display()
         )));
     }
