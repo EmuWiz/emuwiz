@@ -28,11 +28,13 @@ thread_local! {
 
 pub(super) fn play_folder() -> Result<PathBuf, String> {
     #[cfg(test)]
-    if let Some(place) = TEST_PLACE.with_borrow(Clone::clone) {
-        return Ok(place);
-    }
-    let discs = crate::disc_zip_stage::disc_play_folder()?;
-    let folder = discs.with_file_name("scummvm-play");
+    let test_place = TEST_PLACE.with_borrow(Clone::clone);
+    #[cfg(not(test))]
+    let test_place = None;
+    let folder = match test_place {
+        Some(place) => place,
+        None => crate::disc_zip_stage::disc_play_folder()?.with_file_name("scummvm-play"),
+    };
     std::fs::create_dir_all(&folder)
         .and_then(|()| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)))
         .map_err(|error| format!("the cache folder could not be made: {error}"))?;

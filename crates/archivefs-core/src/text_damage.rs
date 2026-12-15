@@ -372,7 +372,20 @@ pub const PLAYS_GUESS: &str = "Some of this game's files were damaged by an old 
 /// as they are now. Reads files and may run ScummVM's detector: never call it
 /// on the drawing thread.
 pub fn folder_to_start(folder: &Path, executable: &Path) -> Result<StartFolder, String> {
-    let mut start = folder_to_start_in(&prepared::play_folder()?, &real(folder)?, executable)?;
+    let own = StartFolder {
+        folder: folder.to_path_buf(),
+        repaired: None,
+    };
+    // Without a cache folder nothing can be checked or repaired: the game
+    // starts as it always did, never refused for want of the cache.
+    let place = match prepared::play_folder() {
+        Ok(place) => place,
+        Err(error) => {
+            log::warn!("{}: {error}", folder.display());
+            return Ok(own);
+        }
+    };
+    let mut start = folder_to_start_in(&place, &real(folder)?, executable)?;
     if start.repaired.is_none() {
         start.folder = folder.to_path_buf();
     }

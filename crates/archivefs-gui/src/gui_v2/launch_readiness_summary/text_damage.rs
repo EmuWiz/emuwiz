@@ -42,6 +42,23 @@ struct Held {
     /// about an uncertain copy if one was made.
     wanted: bool,
     choice: Option<bool>,
+    /// The choice the running check was started with. A choice made while a
+    /// check runs stays in `choice` until a check is started with it.
+    sent: Option<bool>,
+}
+
+impl Held {
+    fn choosing(&self) -> bool {
+        self.choice.is_some() || self.sent.is_some()
+    }
+
+    /// Keeps the reply of the check that ran. True when that check carried a
+    /// choice; a choice made meanwhile waits for the next check.
+    fn finish(&mut self, reply: Reply) -> bool {
+        self.doing = None;
+        self.reply = Some(reply);
+        self.sent.take().is_some()
+    }
 }
 
 thread_local! {
@@ -74,9 +91,7 @@ pub(in crate::gui_v2) fn poll(app: &mut App, context: &egui::Context) {
                 Err(TryRecvError::Empty) => continue,
                 Err(TryRecvError::Disconnected) => Err("the check stopped unexpectedly".into()),
             };
-            decided |= held.choice.take().is_some();
-            held.doing = None;
-            held.reply = Some(reply);
+            decided |= held.finish(reply);
         }
         let mut doing = held.values().filter(|held| held.doing.is_some()).count();
         let mut others = None;
@@ -88,7 +103,9 @@ pub(in crate::gui_v2) fn poll(app: &mut App, context: &egui::Context) {
             }
             let others = others.get_or_insert_with(|| scummvm_folders(app)).clone();
             let (sender, receiver) = channel();
-            let (folder, choice, context) = (folder.clone(), held.choice, context.clone());
+            let choice = held.choice.take();
+            held.sent = choice;
+            let (folder, context) = (folder.clone(), context.clone());
             let started = std::thread::Builder::new()
                 .name("text-damage".into())
                 .spawn(move || {
@@ -218,7 +235,7 @@ pub(in crate::gui_v2) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     let Some(reply) = answer(path) else {
         return;
     };
-    let waiting = HELD.with_borrow(|held| held.get(path).is_some_and(|h| h.choice.is_some()));
+    let waiting = HELD.with_borrow(|held| held.get(path).is_some_and(Held::choosing));
     let answer = match reply {
         Ok(answer) => answer,
         Err(why) => {
@@ -350,6 +367,22 @@ mod tests {
         let summary = card(State::Ready, &extra, false);
         assert!(summary.primary_action.is_some());
         assert_eq!(summary.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_choice_made_while_a_check_runs_is_kept_for_the_next_check() {
+        let mut held = Held::default();
+        // A periodic check runs without a choice; the player then clicks.
+        held.choice = Some(true);
+        assert!(!held.finish(Err("checked".into())));
+        assert_eq!(held.choice, Some(true));
+        assert!(held.choosing());
+        // The next check carries the choice and acknowledges only it.
+        held.sent = held.choice.take();
+        held.choice = Some(false);
+        assert!(held.finish(Err("checked".into())));
+        assert_eq!(held.choice, Some(false));
+        assert_eq!(held.sent, None);
     }
 
     #[test]

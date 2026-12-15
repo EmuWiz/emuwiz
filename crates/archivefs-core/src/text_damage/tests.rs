@@ -136,6 +136,18 @@ fn play_is_handed_the_repaired_copy() {
 }
 
 #[test]
+fn play_starts_the_game_itself_when_the_cache_cannot_be_made() {
+    let lab = Lab::new(&separate());
+    let blocked = lab.root.path().join("not-a-folder");
+    std::fs::write(&blocked, b"").unwrap();
+    prepared::TEST_PLACE.with_borrow_mut(|held| *held = Some(blocked.join("cache")));
+    assert!(prepared::play_folder().is_err());
+    let start = folder_to_start(&lab.game, &lab.scummvm).unwrap();
+    assert_eq!(start.folder, lab.game);
+    assert_eq!(start.repaired, None);
+}
+
+#[test]
 fn a_guess_waits_for_the_player() {
     let mut healthy = separate();
     // Nothing in the game says whether it is "Orb-" or "Orb*".
