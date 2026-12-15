@@ -1099,14 +1099,33 @@ impl App {
         self.database_recovery.poll();
         self.library_reload_wanted |= asked;
         self.load_job.is_none()
+            && !self.catalogue_being_changed()
             && !self.database_recovery.working()
             && !self.library_repair.working()
             && std::mem::take(&mut self.library_reload_wanted)
     }
 
+    /// Whether a rename, Undo or organisation is applying changes to the
+    /// library right now. A load reads the whole library for a minute or more
+    /// and, in the library's journal mode, would keep that operation from
+    /// saving, so none starts until it has finished.
+    fn catalogue_being_changed(&self) -> bool {
+        self.rename_rule.writing()
+            || self.canonical_organisation_job.as_ref().is_some_and(|job| {
+                matches!(
+                    job.kind,
+                    CanonicalOrganisationJobKind::Apply | CanonicalOrganisationJobKind::Rollback
+                )
+            })
+    }
+
     /// `resume`: scan only what a paused scan left (see `scan_pause`).
     fn load_from(&mut self, scan: bool, resume: Option<archivefs_core::ScanStoppedAt>) {
         if self.load_job.is_some() {
+            return;
+        }
+        if self.catalogue_being_changed() {
+            self.library_reload_wanted = true;
             return;
         }
         // A database rollback or reconciliation holds the catalogue's
@@ -2057,6 +2076,11 @@ impl App {
                     }
                     CanonicalOrganisationJobKind::Rollback if previous_transaction_id.is_none() => {
                         "There was nothing to undo. Nothing was changed."
+                    }
+                    CanonicalOrganisationJobKind::Rollback
+                        if crate::library_busy::is_busy(&error) =>
+                    {
+                        "Undo paused because your library was busy loading and could not note every change yet. Your game files are safe and nothing is lost. Open History and press Undo on this entry again to finish it."
                     }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."

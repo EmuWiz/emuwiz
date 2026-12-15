@@ -1832,6 +1832,56 @@ mod put_right_by_hand {
         assert!(set.sources.iter().all(|path| path.exists()));
     }
 
+    /// A library load still reading when the Undo commits (the load that
+    /// follows every rename) must not fail the Undo: the commit waits for it.
+    #[test]
+    fn a_library_load_still_reading_does_not_fail_the_undo_commit() {
+        let mut set = moved_set();
+        let path = set.lib.db.path().to_path_buf();
+        let (ready, started) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let reading = Connection::open(&path).unwrap();
+            reading.execute_batch("BEGIN").unwrap();
+            let _: i64 = reading
+                .query_row("SELECT count(*) FROM archives", [], |r| r.get(0))
+                .unwrap();
+            ready.send(()).unwrap();
+            // Longer than the 5 seconds one commit attempt waits.
+            std::thread::sleep(std::time::Duration::from_secs(7));
+            reading.execute_batch("ROLLBACK").unwrap();
+        });
+        started.recv().unwrap();
+        let result = undo(&mut set);
+        reader.join().unwrap();
+        assert_eq!(result.unwrap(), RollbackResult::FullyRolledBack);
+        assert!(set.sources.iter().all(|path| path.exists()));
+    }
+
+    /// If a reader outlasts the wait, nothing is lost: the files stay
+    /// consistent and pressing Undo again finishes it.
+    #[test]
+    fn an_undo_commit_a_reader_outlasts_finishes_when_pressed_again() {
+        let mut set = moved_set();
+        let reading = Connection::open(set.lib.db.path()).unwrap();
+        reading.execute_batch("BEGIN").unwrap();
+        let _: i64 = reading
+            .query_row("SELECT count(*) FROM archives", [], |r| r.get(0))
+            .unwrap();
+        crate::database::organisation_paths::COMMIT_WAIT_OVERRIDE
+            .with(|w| w.set(Some(std::time::Duration::ZERO)));
+        let first = undo(&mut set);
+        crate::database::organisation_paths::COMMIT_WAIT_OVERRIDE.with(|w| w.set(None));
+        assert!(
+            !matches!(first, Ok(RollbackResult::FullyRolledBack)),
+            "{first:?}"
+        );
+        let moved_on = set.sources.iter().filter(|path| path.exists()).count();
+        assert!(moved_on == 0 || moved_on == set.sources.len(), "{moved_on}");
+        reading.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(undo(&mut set).unwrap(), RollbackResult::FullyRolledBack);
+        assert!(set.sources.iter().all(|path| path.exists()));
+    }
+
     /// After the first disc went back no other program can take the library,
     /// so the set goes back whole; one that tries is told it is busy.
     #[test]
