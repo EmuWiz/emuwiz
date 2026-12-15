@@ -3098,7 +3098,7 @@ mod tests {
                 .filter(|e| e.file_name().to_string_lossy().contains(".emuwiz-before-"))
                 .count()
         };
-        assert_eq!(copies(), 2, "one copy per step");
+        assert_eq!(copies(), 1, "one copy for the whole rename");
         // The games are all back; only the second step's list follows.
         archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
             &journal,
