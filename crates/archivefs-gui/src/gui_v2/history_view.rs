@@ -1038,6 +1038,72 @@ pub(super) fn build_entries(
     entries
 }
 
+/// What followed each rename (artwork, manuals, game lists, playlists) from
+/// the records beside its journals: every step's for a bulk rename's one row.
+fn attach_follow_records(
+    entries: &mut [HistoryEntry],
+    renames: &[RenameTransaction],
+    journal_dir: &Path,
+) {
+    use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
+    let folder = playlist_follow::record_folder(journal_dir);
+    let mut groups: BTreeMap<String, Vec<&RenameTransaction>> = BTreeMap::new();
+    for transaction in renames {
+        if let Some(group) = rename_group_of(transaction) {
+            groups.entry(group.id).or_default().push(transaction);
+        }
+    }
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.source == Source::CanonicalOrganisation && entry.playlists.is_none())
+    {
+        let Some(own) = renames
+            .iter()
+            .find(|t| t.transaction_id == entry.transaction_id)
+        else {
+            continue;
+        };
+        // The bulk row carries every step's files; a step listed on its own
+        // carries only its own.
+        let steps = rename_group_of(own)
+            .filter(|_| entry.transaction.entries.len() > own.entries.len())
+            .and_then(|group| groups.get(&group.id).cloned())
+            .unwrap_or_else(|| vec![own]);
+        let mut events = Vec::new();
+        let mut problem = None;
+        for step in steps {
+            match playlist_follow::load_record(&folder, &step.transaction_id) {
+                Ok(Some(record)) => events.extend(record.events),
+                Ok(None) => {}
+                Err(why) => problem = Some(why),
+            }
+        }
+        events.sort_by_key(|event| event.at_unix);
+        entry.playlists = match problem {
+            Some(why) => Some(Err(why)),
+            None => (!events.is_empty()).then(|| {
+                Ok(PlaylistRecord {
+                    version: 1,
+                    history_id: entry.transaction_id.clone(),
+                    events,
+                })
+            }),
+        };
+    }
+}
+
+/// What Undo also puts back, said before it is confirmed.
+fn undo_followers(record: Option<&Result<PlaylistRecord, String>>) -> Option<&'static str> {
+    let record = record?.as_ref().ok()?;
+    record
+        .events
+        .iter()
+        .any(|event| event.target != Target::Romm)
+        .then_some(
+            "The artwork, manuals, game lists (gamelist.xml and metadata.pegasus.txt) and playlist entries that followed the new names are put back too.",
+        )
+}
+
 /// The journals of bulk renames that were applied in several steps: each
 /// bulk rename is ONE History row with one Undo, after a restart too. A step
 /// that did not finish normally keeps its own row, so its recovery is not
@@ -1525,6 +1591,8 @@ fn check_entry(entry: &TransactionEntry, blockers: &mut Vec<Blocker>) {
         }
     }
 }
+
+const FOLLOW_LINES_SHOWN: usize = 200;
 
 /// Said by the preview and the confirmation of a bulk rename's Undo.
 const STAY_RENAMED: &str = "cannot be put back now and will stay renamed";
@@ -2261,6 +2329,14 @@ impl super::App {
                     {
                         ui.label(line);
                     }
+                    if let Some(line) = undo_followers(
+                        view.entries
+                            .iter()
+                            .find(|entry| entry.transaction_id == id)
+                            .and_then(|entry| entry.playlists.as_ref()),
+                    ) {
+                        ui.label(line);
+                    }
                     for warning in view
                         .previews
                         .get(&id)
@@ -2402,7 +2478,20 @@ impl super::App {
         {
             return;
         }
-        let entries = build_entries(&sources, Some(&self.library));
+        let mut entries = build_entries(&sources, Some(&self.library));
+        let journals = self.canonical_organisation.journal_dir();
+        let journals = if journals.as_os_str().is_empty() && !cfg!(test) {
+            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir().ok()
+        } else {
+            (!journals.as_os_str().is_empty()).then(|| journals.to_path_buf())
+        };
+        if let Some(journals) = journals {
+            attach_follow_records(
+                &mut entries,
+                &self.canonical_organisation_history,
+                &journals,
+            );
+        }
         let previous = std::mem::replace(&mut self.history_view.entries, entries);
         self.history_view.built_library = Some(LibrarySnapshot(self.library.clone()));
         self.history_view.built_for = Some(key);
@@ -2638,9 +2727,32 @@ fn show_row(
             }
 
             if let Some(record) = &entry.playlists {
-                ui.collapsing("RetroArch playlists, ES-DE and RomM", |ui| {
-                    for line in playlist_lines(record) {
-                        ui.label(line);
+                ui.collapsing("Artwork, game lists, playlists and RomM", |ui| {
+                    let lines = playlist_lines(record);
+                    if let Ok(record) = record
+                        && record.events.len() > 1
+                        && let Some(whole) = playlist_follow::summarise(&record.events, &[])
+                    {
+                        ui.label(whole);
+                    }
+                    // Thousands of renamed files are not all drawn: what was
+                    // not changed comes first and is always shown.
+                    let problem = |line: &&String| {
+                        line.starts_with("Left ") || line.starts_with("Not changed ")
+                    };
+                    let (problems, rest): (Vec<&String>, Vec<&String>) =
+                        lines.iter().partition(problem);
+                    for line in problems
+                        .iter()
+                        .chain(rest.iter().take(FOLLOW_LINES_SHOWN))
+                    {
+                        ui.label(line.as_str());
+                    }
+                    if rest.len() > FOLLOW_LINES_SHOWN {
+                        ui.label(format!(
+                            "{} further lines are not shown.",
+                            rest.len() - FOLLOW_LINES_SHOWN
+                        ));
                     }
                 });
             }
@@ -2718,7 +2830,7 @@ pub(super) fn playlist_lines_with(
             FollowKind::Follow => "With the change",
             FollowKind::Undo => "With its Undo",
         };
-        if event.target == Target::EsDeMedia {
+        if matches!(event.target, Target::EsDeMedia | Target::RomMedia) {
             artwork_lines(event, with, &when, &mut lines);
             continue;
         }
@@ -2728,6 +2840,7 @@ pub(super) fn playlist_lines_with(
         }
         let (app, list) = match event.target {
             Target::RetroArch => ("RetroArch was open", "playlist"),
+            Target::RomGamelist => ("ES-DE may have been open", "game list"),
             _ => ("ES-DE may have been open", "ES-DE gamelist"),
         };
         if event.retroarch_running {
@@ -2759,7 +2872,12 @@ pub(super) fn playlist_lines_with(
     let backups: usize = record
         .events
         .iter()
-        .filter(|e| !matches!(e.target, Target::EsDeMedia | Target::Romm))
+        .filter(|e| {
+            !matches!(
+                e.target,
+                Target::EsDeMedia | Target::RomMedia | Target::Romm
+            )
+        })
         .flat_map(|e| &e.rewritten)
         .filter(|(_, backup)| !backup.as_os_str().is_empty())
         .count();
@@ -2768,6 +2886,16 @@ pub(super) fn playlist_lines_with(
             "{backups} backup{} kept beside the files (EmuWiz never removes them).",
             if backups == 1 { "" } else { "s" }
         ));
+        if record
+            .events
+            .iter()
+            .any(|e| matches!(e.target, Target::RomGamelist))
+        {
+            lines.push(
+                "Exception: a gamelist.xml or metadata.pegasus.txt copy is removed once an Undo has restored that file exactly; it is kept whenever the file differs in any way."
+                    .into(),
+            );
+        }
     }
     lines
 }
@@ -2804,9 +2932,14 @@ fn romm_lines(
 /// History lines for one ES-DE artwork event: the renames planned (recorded
 /// before any was made), or made, and the files left with their name.
 fn artwork_lines(event: &PlaylistEvent, with: &str, when: &str, lines: &mut Vec<String>) {
+    let art = if event.target == Target::RomMedia {
+        "artwork or manual"
+    } else {
+        "ES-DE artwork"
+    };
     if event.planned {
         lines.push(format!(
-            "{with} ({when}): {} ES-DE artwork rename{} planned (recorded before any was made).",
+            "{with} ({when}): {} {art} rename{} planned (recorded before any was made).",
             event.rewritten.len(),
             if event.rewritten.len() == 1 { "" } else { "s" },
         ));
@@ -2819,7 +2952,7 @@ fn artwork_lines(event: &PlaylistEvent, with: &str, when: &str, lines: &mut Vec<
         return;
     }
     lines.push(format!(
-        "{with} ({when}): {} ES-DE artwork file{} renamed.",
+        "{with} ({when}): {} {art} file{} renamed.",
         event.items,
         if event.items == 1 { "" } else { "s" },
     ));

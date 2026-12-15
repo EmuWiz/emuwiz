@@ -1,0 +1,411 @@
+//! Artwork, manuals and a `gamelist.xml` kept beside the games follow a rename.
+//!
+//! Skraper and ES-DE's older layout keep them in the game's own folder:
+//! `covers/<name>.png`, `manuals/<name>.pdf`, `assets/screenshots/<name>.jpg`
+//! and so on, found by the game's name, with a `gamelist.xml` pointing at
+//! them by relative path. When a game is renamed in place, each such file is
+//! renamed to the new name (never replacing one) and the `gamelist.xml` and
+//! `metadata.pegasus.txt` entries that name the game or a renamed file are
+//! re-pointed, keeping a backup.
+//!
+//! With a game in a folder of its own (`<system>/<Game>/`), the covers and
+//! lists of the system folder above it are followed too, also when the
+//! game's folder is renamed with it.
+//!
+//! Nothing is guessed. Media is left, with why, when another file beside the
+//! game shares the old or new name, when two renamed games share it, or when
+//! the new media name is taken.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use crate::es_de_media_follow::{MediaPlan, identity};
+
+/// Folder names that hold per-game files, directly beside the games or one
+/// level down under `assets` or `media`.
+const KINDS: [&str; 20] = [
+    "3dboxes",
+    "backcovers",
+    "boxart",
+    "boxfront",
+    "boxback",
+    "covers",
+    "fanart",
+    "images",
+    "manuals",
+    "marquees",
+    "miximages",
+    "physicalmedia",
+    "screenshots",
+    "snap",
+    "thumbnails",
+    "titles",
+    "titlescreens",
+    "videos",
+    "wheel",
+    "wheels",
+];
+
+fn is_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+fn entries(folder: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    paths
+}
+
+fn media_folders(folder: &Path) -> Vec<PathBuf> {
+    let named_kind = |path: &Path| {
+        path.file_name().is_some_and(|name| {
+            KINDS
+                .iter()
+                .any(|kind| name.to_string_lossy().eq_ignore_ascii_case(kind))
+        })
+    };
+    [
+        folder.to_path_buf(),
+        folder.join("assets"),
+        folder.join("media"),
+    ]
+    .iter()
+    .filter(|base| is_dir(base))
+    .flat_map(|base| entries(base))
+    .filter(|path| named_kind(path) && is_dir(path))
+    .collect()
+}
+
+fn stem(path: &Path) -> Option<OsString> {
+    path.file_stem().map(OsString::from)
+}
+
+/// The game lists kept beside the games.
+pub const LISTS: [&str; 2] = ["gamelist.xml", "metadata.pegasus.txt"];
+
+/// A folder that holds a system's lists or media.
+fn is_system(folder: &Path) -> bool {
+    LISTS
+        .iter()
+        .any(|list| std::fs::symlink_metadata(folder.join(list)).is_ok())
+        || !media_folders(folder).is_empty()
+}
+
+/// The folders whose media and lists may name a game moved from `old` to
+/// `new`: the game's own folder, and the system folder above a folder that
+/// is only the game's (also when that folder is what was renamed). None for a
+/// game that left its folder.
+pub fn bases(old: &Path, new: &Path) -> Vec<PathBuf> {
+    let (Some(from), Some(to)) = (old.parent(), new.parent()) else {
+        return Vec::new();
+    };
+    let system_above = from.parent().filter(|above| is_system(above));
+    if from == to {
+        let mut bases = vec![from.to_path_buf()];
+        if !is_system(from) {
+            bases.extend(system_above.map(Path::to_path_buf));
+        }
+        bases
+    } else if from.parent() == to.parent() && !is_system(from) && !is_system(to) {
+        system_above.map(Path::to_path_buf).into_iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Game folders renamed with their game, for list entries naming the folder.
+pub fn folder_moves(moves: &BTreeMap<PathBuf, PathBuf>) -> BTreeMap<PathBuf, PathBuf> {
+    moves
+        .iter()
+        .filter(|(old, new)| !bases(old, new).is_empty())
+        .filter_map(|(old, new)| {
+            let (from, to) = (old.parent()?, new.parent()?);
+            (from != to).then(|| (from.to_path_buf(), to.to_path_buf()))
+        })
+        .collect()
+}
+
+/// The renames the media beside the games needs for `moves`. Read only.
+/// Games that left their folder are not followed.
+pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
+    let mut plan = MediaPlan::default();
+    // folder with media -> old name -> every new name its moved files took.
+    let mut folders: BTreeMap<PathBuf, BTreeMap<OsString, BTreeSet<OsString>>> = BTreeMap::new();
+    // Folders above a game's own folder: other games sit in subfolders.
+    let mut above = BTreeSet::new();
+    for (old, new) in moves {
+        let (Some(from), Some(to)) = (stem(old), stem(new)) else {
+            continue;
+        };
+        if from == to {
+            continue;
+        }
+        for base in bases(old, new) {
+            if Some(base.as_path()) != old.parent() {
+                above.insert(base.clone());
+            }
+            folders
+                .entry(base)
+                .or_default()
+                .entry(from.clone())
+                .or_default()
+                .insert(to.clone());
+        }
+    }
+    let mut taken = BTreeSet::new();
+    for (folder, names) in folders {
+        let media = media_folders(&folder);
+        if media.is_empty() {
+            continue;
+        }
+        // The subfolders that can hold another game of the same name: all of
+        // them above game folders, else only one named like a renamed game.
+        // Never across a mount.
+        let device = |path: &Path| std::fs::symlink_metadata(path).map(|meta| meta.dev()).ok();
+        let game_folders: Vec<PathBuf> = if above.contains(&folder) {
+            entries(&folder)
+                .into_iter()
+                .filter(|path| !media.contains(path))
+                .filter(|path| {
+                    !path.file_name().is_some_and(|name| {
+                        name.eq_ignore_ascii_case("assets") || name.eq_ignore_ascii_case("media")
+                    })
+                })
+                .collect()
+        } else {
+            names.keys().map(|name| folder.join(name)).collect()
+        };
+        // Files (never folders) beside the games, by name, read once.
+        let mut beside: BTreeMap<OsString, Vec<PathBuf>> = BTreeMap::new();
+        let inside = game_folders
+            .iter()
+            .filter(|path| is_dir(path) && device(path) == device(&folder))
+            .flat_map(|path| entries(path));
+        for path in entries(&folder).into_iter().chain(inside) {
+            if let Some(name) = stem(&path)
+                && !is_dir(&path)
+            {
+                beside.entry(name).or_default().push(path);
+            }
+        }
+        // A file under `name` that no move accounts for.
+        let stranger = |name: &OsString| {
+            beside.get(name).and_then(|paths| {
+                paths.iter().find(|path| {
+                    !moves.contains_key(*path) && !moves.values().any(|new| new == *path)
+                })
+            })
+        };
+        let mut files_named: BTreeMap<OsString, Vec<PathBuf>> = BTreeMap::new();
+        for directory in &media {
+            for path in entries(directory) {
+                if let Some(name) = stem(&path)
+                    && names.contains_key(&name)
+                {
+                    files_named.entry(name).or_default().push(path);
+                }
+            }
+        }
+        for (old_name, files) in files_named {
+            let new_names = &names[&old_name];
+            let new_name = new_names.first().cloned().unwrap_or_default();
+            let why = if new_names.len() > 1 {
+                Some("two renamed games share this name".to_string())
+            } else {
+                stranger(&old_name)
+                    .or_else(|| stranger(&new_name))
+                    .map(|other| format!("{} shares the name", other.display()))
+            };
+            for file in files {
+                let mut name = new_name.clone();
+                if let Some(extension) = file.extension() {
+                    name.push(".");
+                    name.push(extension);
+                }
+                let to = file.with_file_name(name);
+                let why = why.clone().or_else(|| {
+                    (std::fs::symlink_metadata(&to).is_ok() || taken.contains(&to))
+                        .then(|| format!("{} already exists and was kept", to.display()))
+                });
+                match (why, identity(&file)) {
+                    (None, Some(id)) => {
+                        taken.insert(to.clone());
+                        plan.identities.push(id);
+                        plan.renames.push((file, to));
+                    }
+                    (why, _) => plan.refused.push((
+                        file,
+                        why.unwrap_or_else(|| "not a regular file".to_string()),
+                    )),
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// The text spans of every element directly inside a `<game>` or `<folder>`
+/// of the root. `None` when the text is not well-formed XML.
+fn field_spans(xml: &str) -> Option<Vec<(usize, usize)>> {
+    use quick_xml::events::Event;
+    // The reader skips a byte-order mark without counting it in its position.
+    if let Some(rest) = xml.strip_prefix('\u{feff}') {
+        let skipped = xml.len() - rest.len();
+        return field_spans(rest).map(|spans| {
+            spans
+                .into_iter()
+                .map(|(start, end)| (start + skipped, end + skipped))
+                .collect()
+        });
+    }
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut open: Option<(usize, bool)> = None;
+    let mut spans = Vec::new();
+    loop {
+        let before = usize::try_from(reader.buffer_position()).ok()?;
+        match reader.read_event().ok()? {
+            Event::Start(start) => {
+                if let Some((_, plain)) = &mut open {
+                    *plain = false;
+                }
+                if open.is_none()
+                    && stack.len() == 2
+                    && matches!(stack[1].as_slice(), b"game" | b"folder")
+                {
+                    open = Some((usize::try_from(reader.buffer_position()).ok()?, true));
+                }
+                stack.push(start.name().as_ref().to_vec());
+            }
+            Event::End(_) => {
+                stack.pop()?;
+                if stack.len() == 2
+                    && let Some((start, true)) = open.take()
+                {
+                    spans.push((start, before));
+                }
+            }
+            Event::Text(_) | Event::GeneralRef(_) => {}
+            Event::Eof => break,
+            _ => {
+                if let Some((_, plain)) = &mut open {
+                    *plain = false;
+                }
+            }
+        }
+    }
+    stack.is_empty().then_some(spans)
+}
+
+/// The gamelist text with every field naming a renamed file in `folder`
+/// re-pointed, and how many were. `Ok(None)` when none does.
+pub fn gamelist_text(
+    xml: &str,
+    folder: &Path,
+    renames: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<Option<(String, usize)>, String> {
+    let spans = field_spans(xml).ok_or("not well-formed XML, so it was not changed")?;
+    let mut out = String::with_capacity(xml.len());
+    let (mut last, mut changed) = (0, 0);
+    for (start, end) in spans {
+        let Some(value) = crate::es_de_gamelist_relink::decode(&xml[start..end]) else {
+            continue;
+        };
+        let (prefix, rest) = match value.strip_prefix("./") {
+            Some(rest) => ("./", rest),
+            None => ("", value.as_str()),
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let Some(new) = renames.get(&folder.join(rest)) else {
+            continue;
+        };
+        let written = if Path::new(rest).is_absolute() {
+            new.to_string_lossy().into_owned()
+        } else {
+            let Ok(relative) = new.strip_prefix(folder) else {
+                continue;
+            };
+            format!("{prefix}{}", relative.to_string_lossy())
+        };
+        out.push_str(&xml[last..start]);
+        out.push_str(&crate::es_de_gamelist_relink::encode(&written));
+        last = end;
+        changed += 1;
+    }
+    if changed == 0 {
+        return Ok(None);
+    }
+    out.push_str(&xml[last..]);
+    if field_spans(&out).is_none() {
+        return Err("the updated text would not be well-formed XML, so it was not changed".into());
+    }
+    Ok(Some((out, changed)))
+}
+
+/// [`gamelist_text`] for a `metadata.pegasus.txt`: the values of `file`,
+/// `files` and `assets.*` lines (and their indented continuations) that name
+/// a renamed file. Every other byte stays as it was.
+pub fn pegasus_text(
+    text: &str,
+    folder: &Path,
+    renames: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<Option<(String, usize)>, String> {
+    let mut out = String::with_capacity(text.len());
+    let (mut names_files, mut changed) = (false, 0);
+    for line in text.split_inclusive('\n') {
+        let continued = line.starts_with([' ', '\t']);
+        let value = if continued {
+            names_files.then_some(line)
+        } else {
+            names_files = false;
+            line.split_once(':').and_then(|(key, value)| {
+                let key = key
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    .to_ascii_lowercase();
+                names_files = matches!(key.as_str(), "file" | "files")
+                    || key.starts_with("assets.")
+                    || key.starts_with("asset.");
+                names_files.then_some(value)
+            })
+        };
+        let written = value.map(str::trim).and_then(|value| {
+            let (prefix, rest) = match value.strip_prefix("./") {
+                Some(rest) => ("./", rest),
+                None => ("", value),
+            };
+            if rest.is_empty() {
+                return None;
+            }
+            let new = renames.get(&folder.join(rest))?;
+            let new = if Path::new(rest).is_absolute() {
+                new.to_string_lossy().into_owned()
+            } else {
+                format!("{prefix}{}", new.strip_prefix(folder).ok()?.to_str()?)
+            };
+            Some((value, new))
+        });
+        match written {
+            Some((value, new)) if !new.contains(['\n', '\r']) => {
+                let at = line.rfind(value).unwrap_or(0);
+                out.push_str(&line[..at]);
+                out.push_str(&new);
+                out.push_str(&line[at + value.len()..]);
+                changed += 1;
+            }
+            _ => out.push_str(line),
+        }
+    }
+    Ok((changed > 0).then_some((out, changed)))
+}
+
+#[cfg(test)]
+#[path = "rom_folder_media_tests.rs"]
+mod tests;

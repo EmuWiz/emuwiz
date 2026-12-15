@@ -521,9 +521,42 @@ fn rename_button(ui: &mut egui::Ui, ready: usize, busy: bool, actions: &mut Card
     ui.add_enabled_ui(!busy && ready > 0, |ui| {
         let label = format!("Rename {ready} file{}", if ready == 1 { "" } else { "s" });
         if neon::primary_button(ui, None, &label).clicked() {
-            actions.apply = true;
+            actions.confirm = true;
         }
     });
+}
+
+/// Nothing is renamed until this is answered.
+fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
+    let ready = state.ready_count();
+    if !state.confirming || busy || ready == 0 {
+        state.confirming = false;
+        return;
+    }
+    let files = format!("{ready} file{}", if ready == 1 { "" } else { "s" });
+    let modal = egui::Modal::new(egui::Id::new("confirm-bulk-rename")).show(ui.ctx(), |ui| {
+        ui.label(
+            egui::RichText::new(format!("Rename {files}?"))
+                .size(page_kit::H3)
+                .strong()
+                .color(blue::PRIMARY_TEXT),
+        );
+        ui.label(
+            "Their saves, artwork, manuals and lists follow the new names. You can Undo afterwards.",
+        );
+        ui.horizontal(|ui| {
+            let yes = neon::primary_button(ui, None, &format!("Yes, rename {files}")).clicked();
+            (yes, ui.button("Cancel").clicked())
+        })
+        .inner
+    });
+    let (yes, no) = modal.inner;
+    if yes {
+        actions.apply = true;
+    }
+    if yes || no || modal.should_close() {
+        state.confirming = false;
+    }
 }
 
 /// How many are ready, bulk selection, and the one Rename button.
@@ -577,6 +610,10 @@ fn table(
     actions: &mut CardActions,
 ) {
     header_line(ui, state, busy, actions);
+    if std::mem::take(&mut actions.confirm) {
+        state.confirming = true;
+    }
+    confirm_rename(ui, state, busy, actions);
     let listed = state.listed();
     let ready = state.ready_count();
     let shown_ready = listed
@@ -794,8 +831,7 @@ fn middle<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R
 }
 
 fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
-    let page = on_page(state, listed);
-    let renamable: Vec<&std::path::PathBuf> = page
+    let renamable: Vec<&std::path::PathBuf> = listed
         .iter()
         .map(|index| &state.rows[*index])
         .filter(|row| row.preview.is_ok())
@@ -819,9 +855,11 @@ fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
                 egui::WidgetType::Checkbox,
                 true,
                 all,
-                "Select all on this page",
+                "Select all listed games",
             )
         });
+        let response = response
+            .on_hover_text("Ticks every listed game, on every page. Bulk actions can do one page.");
         if response.changed() {
             change = Some(all);
         }
@@ -844,7 +882,7 @@ fn column_headings(ui: &mut egui::Ui, state: &mut RuleState, listed: &[usize]) {
         }
     });
     if let Some(include) = change {
-        include_rows(state, &page, include);
+        include_rows(state, listed, include);
     }
 }
 

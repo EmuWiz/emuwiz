@@ -393,6 +393,11 @@ impl RomOrganisationPageState {
     }
 
     /// Test seam: disposable roots for Apply/Undo in rename-in-place mode.
+    /// Where this page's rename journals (and their follow records) live.
+    pub(crate) fn journal_dir(&self) -> &Path {
+        &self.applied_journal
+    }
+
     #[cfg(test)]
     pub(crate) fn configure_for_test(&mut self, root: PathBuf, journal: PathBuf) {
         self.mode = OrganisationMode::RenameInPlace;

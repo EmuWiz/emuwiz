@@ -774,6 +774,10 @@ fn same_entry(left: &EsDeGameEntry, right: &EsDeGameEntry) -> bool {
 }
 
 pub(crate) fn read_bounded_gamelist(path: &Path) -> Result<Vec<u8>, String> {
+    read_bounded_list(path, MAX_GAMELIST_BYTES)
+}
+
+pub(crate) fn read_bounded_list(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() {
         return Err("gamelist symlink refused".into());
@@ -781,15 +785,15 @@ pub(crate) fn read_bounded_gamelist(path: &Path) -> Result<Vec<u8>, String> {
     if !metadata.file_type().is_file() {
         return Err("gamelist is not a regular file".into());
     }
-    if metadata.len() > MAX_GAMELIST_BYTES as u64 {
+    if metadata.len() > limit as u64 {
         return Err("gamelist exceeds the bounded size limit".into());
     }
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut bytes = Vec::with_capacity(metadata.len().min(MAX_GAMELIST_BYTES as u64) as usize);
-    file.take(MAX_GAMELIST_BYTES as u64 + 1)
+    let mut bytes = Vec::with_capacity(metadata.len().min(limit as u64) as usize);
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_GAMELIST_BYTES {
+    if bytes.len() > limit {
         return Err("gamelist grew beyond the bounded size limit".into());
     }
     Ok(bytes)
