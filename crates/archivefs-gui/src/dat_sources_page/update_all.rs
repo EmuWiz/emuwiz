@@ -9,7 +9,14 @@
 use super::*;
 use archivefs_core::dat::updates::update_all_managed_dats;
 
-type RunResult = Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome, String>)>, String>;
+type RunResult = Result<
+    Vec<(
+        ManagedDatSourceId,
+        Result<ManagedDatUpdateOutcome, String>,
+        Option<String>,
+    )>,
+    String,
+>;
 
 use archivefs_core::dat::catalogue_support::{
     CatalogueSupport, PlatformCatalogueSupport, platform_catalogue_support,
@@ -135,15 +142,18 @@ impl DatSourcesPageState {
                 Ok(outcomes) => Ok(outcomes
                     .into_iter()
                     .map(|(id, result)| {
-                        if let Some(path) = &database_path
-                            && let Err(error) = mark_stale_after_managed_update(path, &id, &result)
-                        {
-                            return (
-                                id,
-                                Err(format!("updated, but old results could not be marked out of date: {error}")),
-                            );
-                        }
-                        (id, result.map_err(|error| error.to_string()))
+                        // A failure to mark old results stale must never turn a
+                        // successful update into a failed source: warn instead.
+                        let warning = database_path.as_ref().and_then(|path| {
+                            mark_stale_after_managed_update(path, &id, &result)
+                                .err()
+                                .map(|error| {
+                                    format!(
+                                        "Note: older check results could not be marked out of date ({error}); recheck your games."
+                                    )
+                                })
+                        });
+                        (id, result.map_err(|error| error.to_string()), warning)
                     })
                     .collect()),
                 Err(error) => Err(error.to_string()),
@@ -234,11 +244,14 @@ impl DatSourcesPageState {
                     .update_all
                     .report
                     .drain(..)
-                    .filter(|old| !results.iter().any(|(id, _)| *id == old.source_id))
+                    .filter(|old| !results.iter().any(|(id, _, _)| *id == old.source_id))
                     .collect();
-                for (id, result) in results {
+                for (id, result, warning) in results {
                     let key = managed_source_key(&id);
-                    let (text, failed) = plain_result(&result);
+                    let (mut text, failed) = plain_result(&result);
+                    if let Some(warning) = warning {
+                        text = format!("{text} {warning}");
+                    }
                     let status = match &result {
                         Ok(outcome) => managed_dat_status_from_outcome(outcome.clone()),
                         Err(_) => ManagedDatStatusView::Failed {
@@ -276,30 +289,43 @@ impl DatSourcesPageState {
     /// ("suggested for your library") and staged. Activation, and anything
     /// that touches a game, stays an explicit later step.
     pub(super) fn import_pack_one_step(&mut self, source: PathBuf) {
-        let root = if source.is_file() {
-            let parent =
-                match archivefs_core::app_dirs::data_path("tosec_pack_zips").and_then(|dir| {
-                    std::fs::create_dir_all(&dir)
-                        .map(|_| dir)
-                        .map_err(Into::into)
-                }) {
-                    Ok(parent) => parent,
-                    Err(error) => {
-                        self.tosec_action_error = Some(error.to_string());
-                        return;
-                    }
-                };
-            match archivefs_core::dat::tosec_release_pack::suggest::extract_pack_zip(
-                &source, &parent,
-            ) {
-                Ok(root) => root,
+        let parent = if source.is_file() {
+            match archivefs_core::app_dirs::data_path("tosec_pack_zips").and_then(|dir| {
+                std::fs::create_dir_all(&dir)
+                    .map(|_| dir)
+                    .map_err(Into::into)
+            }) {
+                Ok(parent) => Some(parent),
                 Err(error) => {
                     self.tosec_action_error = Some(error.to_string());
                     return;
                 }
             }
         } else {
-            source
+            None
+        };
+        self.import_pack_one_step_in(source, parent.as_deref());
+    }
+
+    /// `unpack_into` is where a ZIP is unpacked (`None` for a folder).
+    fn import_pack_one_step_in(&mut self, source: PathBuf, unpack_into: Option<&Path>) {
+        let mut extracted: Option<PathBuf> = None;
+        let root = match unpack_into {
+            Some(parent) => {
+                match archivefs_core::dat::tosec_release_pack::suggest::extract_pack_zip(
+                    &source, parent,
+                ) {
+                    Ok(root) => {
+                        extracted = Some(root.clone());
+                        root
+                    }
+                    Err(error) => {
+                        self.tosec_action_error = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
+            None => source,
         };
         let before: BTreeSet<String> = self.tosec_packs.iter().map(|p| p.pack_id.clone()).collect();
         self.import_tosec_pack(root);
@@ -309,6 +335,11 @@ impl DatSourcesPageState {
             .map(|p| p.pack_id.clone())
             .find(|id| !before.contains(id))
         else {
+            // Nothing was imported: remove the folder this step just unpacked
+            // so a retry is not refused as "already imported".
+            if let Some(folder) = extracted {
+                let _ = std::fs::remove_dir_all(folder);
+            }
             return;
         };
         let owned: BTreeSet<String> = self
@@ -333,19 +364,29 @@ impl DatSourcesPageState {
             return;
         }
         self.tosec_packs = next;
+        let dirty = self.is_dirty();
         self.update_all.pack_notice = Some(if suggested.is_empty() {
             format!(
                 "Imported {total} TOSEC catalogues. None match the systems in your library, so none are ticked; tick any you want below."
             )
         } else {
             format!(
-                "Imported {total} TOSEC catalogues. Ticked the {} groups suggested for your library ({}). Untick any you do not want, then activate.",
+                "Imported {total} TOSEC catalogues. Ticked the {} groups suggested for your library ({}). Untick any you do not want.",
                 suggested.len(),
                 systems.into_iter().collect::<Vec<_>>().join(", ")
             )
         });
         if !suggested.is_empty() {
             self.stage_tosec_selection(&pack_id);
+            // Say honestly whether staging happened.
+            let staged = !dirty && self.tosec_action_error.is_none();
+            if let Some(notice) = self.update_all.pack_notice.as_mut() {
+                notice.push_str(if staged {
+                    " They are staged and ready to activate."
+                } else {
+                    " Not staged yet: save or discard your local DAT edits (or see the message above), then press Stage."
+                });
+            }
         }
     }
 
@@ -439,7 +480,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             if ui
                 .add_enabled(
                     can_run,
-                    egui::Checkbox::new(&mut weekly, "Update all automatically every week"),
+                    egui::Checkbox::new(&mut weekly, "Update all automatically every week (also sources not installed yet: they download at the next weekly run)"),
                 )
                 .changed()
             {

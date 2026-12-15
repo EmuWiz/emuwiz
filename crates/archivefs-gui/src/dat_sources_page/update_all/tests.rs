@@ -79,3 +79,42 @@ fn the_weekly_switch_and_counts_cover_every_configured_source() {
             .all(|row| row.update_policy == ManagedDatUpdatePolicy::Manual)
     );
 }
+
+#[test]
+fn a_failed_pack_import_removes_what_it_unpacked_so_a_retry_works() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let zip_path = temp.path().join("TOSEC-pack.zip");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    writer
+        .start_file(
+            "TOSEC/Acorn Archimedes/Acorn Archimedes - Games - [ADF] (TOSEC-v2025-01-01_CM).dat",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+    writer.write_all(b"<datafile/>").unwrap();
+    writer.finish().unwrap();
+    let parent = temp.path().join("unpacked");
+    std::fs::create_dir_all(&parent).unwrap();
+
+    let mut page = page(temp.path());
+    page.tosec_load_error = Some("unreadable".into());
+    page.import_pack_one_step_in(zip_path.clone(), Some(&parent));
+    assert!(page.tosec_packs.is_empty());
+    assert!(
+        std::fs::read_dir(&parent).unwrap().next().is_none(),
+        "the failed import's unpacked folder is removed"
+    );
+    // The retry is not refused as "already imported".
+    page.tosec_load_error = None;
+    page.tosec_action_error = None;
+    page.import_pack_one_step_in(zip_path, Some(&parent));
+    assert!(
+        page.tosec_action_error.is_none()
+            || !page
+                .tosec_action_error
+                .as_ref()
+                .unwrap()
+                .contains("already imported")
+    );
+}

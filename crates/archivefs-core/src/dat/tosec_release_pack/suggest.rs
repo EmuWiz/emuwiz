@@ -69,6 +69,17 @@ pub fn extract_pack_zip(
     zip_path: &Path,
     destination_parent: &Path,
 ) -> Result<PathBuf, TosecPackError> {
+    extract_pack_zip_capped(zip_path, destination_parent, MAX_TOTAL_BYTES)
+}
+
+/// [`extract_pack_zip`] with an explicit cap on the bytes actually written.
+/// The cap counts what is really copied out, never the sizes a ZIP header
+/// declares, so a header that understates its entry cannot defeat it.
+fn extract_pack_zip_capped(
+    zip_path: &Path,
+    destination_parent: &Path,
+    max_total_bytes: u64,
+) -> Result<PathBuf, TosecPackError> {
     let unreadable = |detail: String| TosecPackError::Unreadable(detail);
     let stem = zip_path
         .file_stem()
@@ -127,17 +138,22 @@ pub fn extract_pack_zip(
             {
                 continue;
             }
-            total = total.saturating_add(entry.size());
-            if total > MAX_TOTAL_BYTES {
-                return Err("The DATs in this ZIP are larger than EmuWiz will unpack.".into());
-            }
             let out_path = target.join(&relative);
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut (&mut entry).take(MAX_DAT_BYTES), &mut out)
-                .map_err(|e| e.to_string())?;
+            let remaining = max_total_bytes.saturating_sub(total);
+            // One byte beyond what is allowed proves the cap was exceeded.
+            let copied = std::io::copy(
+                &mut (&mut entry).take(MAX_DAT_BYTES.min(remaining.saturating_add(1))),
+                &mut out,
+            )
+            .map_err(|e| e.to_string())?;
+            total = total.saturating_add(copied);
+            if total > max_total_bytes {
+                return Err("The DATs in this ZIP are larger than EmuWiz will unpack.".into());
+            }
             written += 1;
         }
         Ok(written)
@@ -218,6 +234,23 @@ mod tests {
         assert!(suggest_selection(&inventory.dats, &BTreeSet::new()).is_empty());
         // Importing the same ZIP twice is refused, not merged.
         assert!(extract_pack_zip(&zip_path, &parent).is_err());
+    }
+
+    #[test]
+    fn the_total_cap_counts_bytes_actually_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("big.zip");
+        let body = vec![b'x'; 4096];
+        write_zip(&zip_path, &[("a/one.dat", &body), ("a/two.dat", &body)]);
+        let parent = temp.path().join("packs");
+        std::fs::create_dir_all(&parent).unwrap();
+        let error = extract_pack_zip_capped(&zip_path, &parent, 5000)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("larger than EmuWiz will unpack"), "{error}");
+        assert!(!parent.join("tosec-big").exists(), "cleaned up");
+        // Within the cap it still works.
+        assert!(extract_pack_zip_capped(&zip_path, &parent, 10_000).is_ok());
     }
 
     #[test]
