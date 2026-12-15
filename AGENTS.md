@@ -16,6 +16,35 @@ feature against three questions: does it make games easier to access and play, d
 reduce unnecessary storage or technical work, and does it preserve the user's freedom
 and control?
 
+## Product principle: easy to use, powerful underneath (owner 2026-12-15, permanent)
+
+These are core product requirements for every agent and every change, not optional design
+preferences. EmuWiz must not feel like command-line tools with graphical buttons attached.
+
+- **Easy to use, powerful underneath.** The engine keeps its full power; ordinary use never needs it.
+- **GUI-first, not terminal-first.** The main GUI must be enough for normal operation; terminal
+  commands are the exception.
+- **One integrated workflow instead of many manual steps.** Where ten steps can safely become
+  one operation, combine them. Everyday operations take as few clicks as reasonably possible.
+- **Plain English.** No unexplained jargon. Say what is wrong, why it matters and what the user
+  can do about it. Never show a bare message such as "verification required".
+- **Automatic preparation and verification** (identification, verification, readiness checks,
+  setup) wherever it can safely be done, without sending the user through a technical workflow.
+- **Actionable solutions, not unexplained refusals.** Give a button that fixes the problem directly
+  wherever possible.
+- **Advanced detail available, never forced.** Hashes, logs, provenance and advanced options live
+  in expandable details or Advanced mode.
+- **Safety without user-facing bureaucracy.** Keep every protection underneath (backups, journals,
+  Undo, read-only originals) but do not turn each into another obstacle. Ask the user only for a real
+  choice or a consequential approval.
+- **Consistent workflows** across the whole application. Mr Wizzy and AI features should help the
+  user understand problems, find features and complete tasks.
+
+Judge GUI completion by whether an ordinary person can complete the task, not by whether a button
+exists or an automated test passes. A beginner should be able to play, organise, rename, enhance,
+repair and manage games without a manual; an experienced user keeps full access to the engine.
+Apply this directly to existing and future work: it is not a separate project, audit or framework.
+
 ## Worktree safety
 
 - Run `git status --short` before editing.
