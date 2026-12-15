@@ -527,7 +527,8 @@ rules; efficiency never overrides those guarantees.
     compile, Clippy or test run is required before a push, owner 2026-12-11), push
     (low-risk work is pre-authorised; see "Proportionate risk policy"), open/update the PR, and verify CI targets the exact reviewed head. Then
     (owner policy 2026-11-17):
-    - Prefer GitHub's completion notification (`docs/ci-notifications.md`).
+    - Arm the pinned auto-merge when you open an eligible PR (form below); GitHub merges it
+      when the required checks pass, so nothing needs to watch it.
     - For an authorised long-running job, monitor with sensible cadence: first check
       after about 10 minutes, then every 5 minutes, until it finishes or a defined
       timeout. On the maintainer's machine this is exactly one

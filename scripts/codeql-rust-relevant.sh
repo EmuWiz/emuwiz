@@ -15,6 +15,8 @@ relevant() {
   for path in "$@"; do
     lower=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')
     case "$lower" in
+      # Pictures cannot hold Rust, and cannot be include_str!'d.
+      crates/*/assets/*.png|crates/*/assets/*.jpg|crates/*/assets/*.jpeg) continue ;;
       crates/*|.github/*|.cargo/*|scripts/*|cargo.*|*/cargo.*|rust-toolchain*|*.rs|build.rs|*/build.rs) echo true; return ;;
       *.toml|*.lock) echo true; return ;;
     esac
@@ -38,6 +40,9 @@ false|docs/SOME_UNREFERENCED_NOTE_FOR_SELF_TEST.md
 false|research/atlas/ORACLE_SELF_TEST_UNREFERENCED.md
 true|docs/GAME_RECOVERY_ENGINE.md
 true|crates/archivefs-core/README.md
+false|crates/archivefs-gui/assets/hero.jpg
+true|crates/archivefs-gui/assets/hero.jpg crates/archivefs-gui/src/lib.rs
+true|crates/archivefs-gui/assets/thing.svg
 true|Cargo.lock
 true|crates/archivefs-core/src/lib.rs
 true|.github/workflows/ci.yml
