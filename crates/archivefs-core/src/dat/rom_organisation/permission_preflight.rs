@@ -296,6 +296,21 @@ impl Checker {
     }
 }
 
+/// The games folder (usually the system) a media file or list belongs to:
+/// the folder of a renamed game, or the folder above it, that holds `path`.
+/// Falls back to the file's own folder name.
+fn system_for(path: &Path, moves: &BTreeMap<PathBuf, PathBuf>) -> String {
+    let folders: Vec<&Path> = moves.keys().filter_map(|old| old.parent()).collect();
+    let above = folders.iter().filter_map(|folder| folder.parent());
+    // The game's own folder first, then the folder above it.
+    for home in folders.iter().copied().chain(above) {
+        if path.starts_with(home) {
+            return system_of(home);
+        }
+    }
+    path.parent().map(system_of).unwrap_or_default()
+}
+
 fn system_of(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -342,13 +357,13 @@ pub fn check(moves: &BTreeMap<PathBuf, PathBuf>, home: Option<&Path>) -> Preflig
     }
     // Artwork and manuals beside the games.
     for (from, to) in super::playlist_follow::media_beside(moves) {
-        let system = from.parent().map(system_of).unwrap_or_default();
+        let system = system_for(&from, moves);
         for dir in [from.parent(), to.parent()].into_iter().flatten() {
             c.folder(Part::Artwork, dir, &system);
         }
     }
     for list in super::playlist_follow::lists_beside(moves) {
-        let system = list.parent().map(system_of).unwrap_or_default();
+        let system = system_for(&list, moves);
         c.file(Part::GameList, &list, &system);
     }
     if let Some(home) = home {

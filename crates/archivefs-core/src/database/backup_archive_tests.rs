@@ -18,7 +18,10 @@ const STEP_EIGHT: [Migration; 1] = [Migration {
     sql: "CREATE TABLE step_eight (id INTEGER PRIMARY KEY);",
 }];
 
-fn make_schema_seven(path: &Path) {
+/// A schema-7 library whose content differs with `n`: an upgrade that finds
+/// an earlier verified backup with identical bytes reuses it instead of
+/// keeping a second copy, so each fixture backup needs its own bytes.
+fn make_schema_seven(path: &Path, n: usize) {
     let _ = fs::remove_file(path);
     let connection = Connection::open(path).unwrap();
     connection
@@ -30,6 +33,12 @@ fn make_schema_seven(path: &Path) {
              PRAGMA user_version = 7;",
         )
         .unwrap();
+    connection
+        .execute(
+            "INSERT INTO items (name) VALUES (?1)",
+            [format!("copy {n}")],
+        )
+        .unwrap();
 }
 
 /// A folder holding the database and `count` verified backups, the Nth
@@ -38,8 +47,8 @@ fn library_with_backups(count: usize) -> (tempfile::TempDir, PathBuf, Vec<PathBu
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("library.sqlite3");
     let mut backups = Vec::new();
-    for _ in 0..count {
-        make_schema_seven(&db);
+    for n in 0..count {
+        make_schema_seven(&db, n);
         let report = upgrade_library_database_with_migrations(&db, &STEP_EIGHT).unwrap();
         backups.push(report.backup_path);
     }
@@ -48,7 +57,7 @@ fn library_with_backups(count: usize) -> (tempfile::TempDir, PathBuf, Vec<PathBu
         let file = fs::File::options().write(true).open(backup).unwrap();
         file.set_modified(SystemTime::now() - age).unwrap();
     }
-    make_schema_seven(&db);
+    make_schema_seven(&db, count);
     (dir, db, backups)
 }
 
@@ -113,7 +122,7 @@ fn restoring_moves_the_file_back_and_below_the_cap_nothing_moves() {
 fn unverified_backups_are_never_moved_and_a_full_cap_of_them_says_why() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("library.sqlite3");
-    make_schema_seven(&db);
+    make_schema_seven(&db, 0);
     for index in 0..MAX_RETAINED_UPGRADE_BACKUPS {
         let suffix = if index == 0 {
             String::new()
@@ -179,18 +188,12 @@ fn an_archived_backup_is_listed_and_restores_byte_identical() {
 
 #[test]
 fn a_failed_archive_never_loses_the_original() {
-    use std::os::unix::fs::PermissionsExt;
-    // An archive folder that cannot be written to.
+    // An archive folder that cannot be made (a plain file is in its place;
+    // unlike permission bits this also fails for root).
     let (_dir, db, backups) = library_with_backups(4);
     let before = snapshot(&backups);
-    let archive = archive_folder_for(&db);
-    fs::create_dir(&archive).unwrap();
-    fs::set_permissions(&archive, fs::Permissions::from_mode(0o555)).unwrap();
-    let denied = super::archive_older_backups(&db, 3);
-    fs::set_permissions(&archive, fs::Permissions::from_mode(0o755)).unwrap();
-    if unsafe { libc::geteuid() } != 0 {
-        assert!(denied.is_err());
-    }
+    fs::write(archive_folder_for(&db), b"not a folder").unwrap();
+    assert!(super::archive_older_backups(&db, 3).is_err());
     assert_eq!(snapshot(&backups), before, "unchanged after a refused move");
 
     // A same-named file already in the archive: nothing is replaced.
