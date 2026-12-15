@@ -871,7 +871,15 @@ fn badge_text(work: &Work, expanded: bool) -> String {
         work.missing_count(),
         work.unavailable_count(),
     );
+    // One game on several discs reads "2 discs", not "2 files".
+    let disc_count = match work.editions.as_slice() {
+        [only] if only.files.len() > 1 && only.files.iter().all(|file| file.disc.is_some()) => {
+            Some(only.files.len())
+        }
+        _ => None,
+    };
     let mut what = match work.available_editions() {
+        1 if disc_count.is_some() && here > 0 => count(disc_count.unwrap_or(0), "disc", "discs"),
         0 if unavailable > 0 => "Not available now".to_string(),
         0 => "Missing".to_string(),
         1 => count(here, "file", "files"),
@@ -893,11 +901,11 @@ fn badge_text(work: &Work, expanded: bool) -> String {
         "Tie · "
     } else if work.chosen.is_some() {
         "Chosen · "
-    } else if work.kind == WorkKind::Suggested {
+    } else if work.kind == WorkKind::Suggested && disc_count.is_none() {
         "Suggested · "
     } else if work.kind == WorkKind::SameSerial {
         ""
-    } else if work.by_name() > 0 {
+    } else if work.by_name() > 0 && disc_count.is_none() {
         "Some by name · "
     } else {
         ""

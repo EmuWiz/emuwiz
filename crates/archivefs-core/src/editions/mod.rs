@@ -704,6 +704,17 @@ pub fn build_index(
     unplaced = place_same_serial(unplaced, &mut drafts);
     if options.suggested {
         unplaced = place_suggested(unplaced, evidence, &mut drafts);
+    } else {
+        // The discs of one game are one game whatever the Suggested switch
+        // says: files that name their disc ("(Disc 1)", "(Disc 2)") and the
+        // same title are shown as one card with their discs in order. Only
+        // files that name a disc are taken; every other unverified file stays
+        // on its own.
+        let (discs, others): (Vec<_>, Vec<_>) = unplaced
+            .into_iter()
+            .partition(|(game, _)| is_multi_disc(game));
+        unplaced = others;
+        unplaced.extend(place_suggested(discs, evidence, &mut drafts));
     }
     for (game, reason) in unplaced {
         let system = game.platform.as_deref().unwrap_or(NO_PLATFORM);
