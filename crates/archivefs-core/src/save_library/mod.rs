@@ -587,7 +587,7 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
         }
     }
     if let Some((home, config, data)) = &roots.standard {
-        let folders = discovery::StandardFolders::of(home, config, data);
+        let folders = discovery::StandardFolders::of(home, config, data, &allowed);
         library.save_folders.extend(folders.all());
         found.extend(
             discovery::find_cards_in_standard_folders_where(home, config, data, &allowed)

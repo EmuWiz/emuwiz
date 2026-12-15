@@ -246,7 +246,8 @@ pub(crate) struct StandardFolders {
 }
 
 impl StandardFolders {
-    pub fn of(home: &Path, config: &Path, data: &Path) -> Self {
+    /// `allowed` is asked before Flycast's settings file is touched.
+    pub fn of(home: &Path, config: &Path, data: &Path, allowed: &dyn Fn(&Path) -> bool) -> Self {
         let flatpak = |app: &str, rest: &str| home.join(".var/app").join(app).join(rest);
         Self {
             pcsx2: [
@@ -279,6 +280,7 @@ impl StandardFolders {
                     config.join("retroarch/system/dc"),
                     flatpak("org.libretro.RetroArch", "config/retroarch/system/dc"),
                 ],
+                allowed,
             ),
         }
     }
@@ -296,10 +298,23 @@ impl StandardFolders {
 /// Flycast's card folders for each install given as (settings, data): the
 /// folder `Dreamcast.VMUPath` names, else the data folder. Then the given
 /// RetroArch core folders.
-fn flycast_folders(installs: [(PathBuf, PathBuf); 2], core: [PathBuf; 2]) -> Vec<PathBuf> {
+fn flycast_folders(
+    installs: [(PathBuf, PathBuf); 2],
+    core: [PathBuf; 2],
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     installs
         .into_iter()
-        .map(|(config, data)| flycast_vmu_path(&config.join("emu.cfg")).unwrap_or(data))
+        .map(|(config, data)| {
+            let settings = config.join("emu.cfg");
+            // Settings on refused (remote or linked-to) storage are never read.
+            if allowed(&settings) {
+                flycast_vmu_path(&settings)
+            } else {
+                None
+            }
+            .unwrap_or(data)
+        })
         .chain(core)
         .collect()
 }
@@ -335,7 +350,7 @@ pub(crate) fn find_cards_in_standard_folders_where(
 ) -> Vec<FoundCard> {
     let find_cards_in =
         |folder: &Path, emulator: Option<&str>| find_cards_in_where(folder, emulator, allowed);
-    let folders = StandardFolders::of(home, config, data);
+    let folders = StandardFolders::of(home, config, data, allowed);
     let mut cards = Vec::new();
     for folder in folders.pcsx2 {
         cards.extend(find_cards_in(&folder, Some("PCSX2")));
@@ -499,5 +514,29 @@ mod vmu_tests {
         assert_eq!(flycast_vmu_path(&settings), None);
         fs::write(&settings, "[config]\n").unwrap();
         assert_eq!(flycast_vmu_path(&settings), None);
+    }
+
+    #[test]
+    fn flycast_settings_on_refused_storage_are_not_read() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config");
+        let data = home.path().join("data");
+        fs::create_dir_all(config.join("flycast")).unwrap();
+        fs::write(
+            config.join("flycast/emu.cfg"),
+            "[config]\nDreamcast.VMUPath = /srv/cards\n",
+        )
+        .unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let refuse_settings = |path: &Path| {
+            asked.borrow_mut().push(path.to_path_buf());
+            path.file_name().is_none_or(|name| name != "emu.cfg")
+        };
+        let folders = StandardFolders::of(home.path(), &config, &data, &refuse_settings);
+        assert!(asked.borrow().contains(&config.join("flycast/emu.cfg")));
+        assert!(!folders.flycast.contains(&PathBuf::from("/srv/cards")));
+        assert!(folders.flycast.contains(&data.join("flycast")));
+        let folders = StandardFolders::of(home.path(), &config, &data, &|_| true);
+        assert!(folders.flycast.contains(&PathBuf::from("/srv/cards")));
     }
 }
