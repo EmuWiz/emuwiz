@@ -1165,7 +1165,7 @@ pub fn apply_game_rename_batch_in_group(
                     )
                 }
                 other => format!(
-                    "The set's sheets could not be rewritten ({reason}) and putting everything back did not finish ({other:?}). Open History and press Undo for this rename."
+                    "The set's sheets could not be rewritten ({reason}) and putting everything back did not finish ({other:?}). Open History, choose Open Undo in Rename Games on this entry, then press Undo this rename."
                 ),
             });
         }

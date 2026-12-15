@@ -2080,7 +2080,7 @@ impl App {
                     CanonicalOrganisationJobKind::Rollback
                         if crate::library_busy::is_busy(&error) =>
                     {
-                        "Undo paused because your library was busy loading and could not note every change yet. Your game files are safe and nothing is lost. Open History and press Undo on this entry again to finish it."
+                        "Undo paused because your library was busy loading and could not note every change yet. Your game files are safe and nothing is lost. Open History, choose Open Undo in Rename Games on this entry, then press Undo this rename to finish it."
                     }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."
