@@ -105,6 +105,12 @@ pub const AMIBERRY: KnownEmulator = KnownEmulator {
     flatpak_ids: &["com.blitterstudio.amiberry"],
     portable_markers: &[],
 };
+pub const RMG: KnownEmulator = KnownEmulator {
+    id: "RMG",
+    appimage_stems: &["rmg"],
+    flatpak_ids: &["com.github.Rosalie241.RMG"],
+    portable_markers: &[],
+};
 pub const EDEN: KnownEmulator = KnownEmulator {
     id: "Eden",
     appimage_stems: &["eden"],
@@ -114,8 +120,9 @@ pub const EDEN: KnownEmulator = KnownEmulator {
 
 /// Emulators EmuWiz shows and launches through their own adapters; their
 /// installs are only listed here, never assessed for launch readiness.
-pub const LISTED_ONLY: [&KnownEmulator; 7] =
-    [&AZAHAR, &CEMU, &MGBA, &VITA3K, &XENIA, &EDEN, &AMIBERRY];
+pub const LISTED_ONLY: [&KnownEmulator; 8] = [
+    &AZAHAR, &CEMU, &MGBA, &VITA3K, &XENIA, &EDEN, &AMIBERRY, &RMG,
+];
 
 #[must_use]
 pub fn known_emulator(id: &str) -> Option<&'static KnownEmulator> {
@@ -201,6 +208,25 @@ fn matches_appimage(name: &str, def: &KnownEmulator) -> bool {
 /// `~/Applications/<name>` or `~/Applications/emulators/<name>` folder whose
 /// name starts with a known stem. Non-recursive beyond that; symlinks and
 /// non-regular files are ignored.
+/// Emulators shipped as a plain program in their own `~/Applications` folder
+/// (not an AppImage): `(emulator id, folder name, program name)`.
+pub const FOLDER_PROGRAMS: [(&str, &str, &str); 2] = [
+    ("Mesen", "Mesen", "Mesen"),
+    ("shadPS4", "shadPS4", "shadps4"),
+];
+
+/// The plain program for one [`FOLDER_PROGRAMS`] row, if it is a regular
+/// executable file (symlinks are ignored; nothing is run).
+#[must_use]
+pub fn discover_folder_program(
+    folder: &str,
+    program: &str,
+    roots: &KnownInstallRoots,
+) -> Option<PathBuf> {
+    let path = roots.home.join("Applications").join(folder).join(program);
+    is_executable_file(&path).then_some(path)
+}
+
 #[must_use]
 pub fn discover_appimages(def: &KnownEmulator, roots: &KnownInstallRoots) -> Vec<FoundAppImage> {
     let applications = roots.home.join("Applications");

@@ -282,6 +282,8 @@ pub(super) fn display_name(id: &str) -> String {
         "dolphin" => "Dolphin".into(),
         "xemu" => "xemu".into(),
         "mgba" => "mGBA".into(),
+        "rmg" => "RMG".into(),
+        "openmsx" => "openMSX".into(),
         "vita3k" => "Vita3K".into(),
         "scummvm" => "ScummVM".into(),
         "dosbox" => "DOSBox".into(),
