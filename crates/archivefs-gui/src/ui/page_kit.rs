@@ -415,10 +415,7 @@ pub(crate) struct ChipFit {
 const CHIP_FLOOR: f32 = 64.0;
 
 pub(crate) fn fit_chip(needed: f32, remaining: f32, row: f32) -> ChipFit {
-    // A hair of slack so rounding in the measured text never pushes a chip
-    // past its column.
-    let row = (row - 2.0).max(CHIP_FLOOR);
-    let remaining = remaining - 1.0;
+    let row = row.max(CHIP_FLOOR);
     if needed <= remaining {
         ChipFit {
             new_row: false,
