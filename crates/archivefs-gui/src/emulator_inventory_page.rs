@@ -631,6 +631,8 @@ fn update_artifact(
         InventoryEmulator::ShadPs4 => "shadps4",
         InventoryEmulator::Flycast => "flycast",
         InventoryEmulator::Stella => "stella",
+        InventoryEmulator::Hatari => "hatari",
+        InventoryEmulator::FsUae => "fs-uae",
     };
     let spec = emulator_download_spec(id).ok_or_else(|| {
         "No official artifact resolver is configured for this emulator.".to_string()

@@ -62,11 +62,26 @@ pub const RPCS3: KnownEmulator = KnownEmulator {
     portable_markers: &[],
 };
 
+pub const FLYCAST: KnownEmulator = KnownEmulator {
+    id: "Flycast",
+    appimage_stems: &["flycast"],
+    flatpak_ids: &["org.flycast.Flycast"],
+    portable_markers: &[],
+};
+
 #[must_use]
 pub fn known_emulator(id: &str) -> Option<&'static KnownEmulator> {
-    [&PCSX2, &DUCKSTATION, &PPSSPP, &MELONDS, &DOLPHIN, &RPCS3]
-        .into_iter()
-        .find(|e| e.id.eq_ignore_ascii_case(id))
+    [
+        &PCSX2,
+        &DUCKSTATION,
+        &PPSSPP,
+        &MELONDS,
+        &DOLPHIN,
+        &RPCS3,
+        &FLYCAST,
+    ]
+    .into_iter()
+    .find(|e| e.id.eq_ignore_ascii_case(id))
 }
 
 /// Where to look. Built from the environment in production and from a temp
