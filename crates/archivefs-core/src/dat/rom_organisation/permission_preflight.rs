@@ -40,16 +40,33 @@ impl Part {
     }
 }
 
+/// Why the current user cannot change it. Only a folder or file that
+/// belongs to another account is fixed by giving it to the current user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cause {
+    /// Owned by another account.
+    OtherOwner,
+    /// On a drive mounted read-only.
+    ReadOnlyDrive,
+    /// Owned by the current user but its permissions forbid writing.
+    LockedMode,
+    /// A shortcut (symlink): changing it would change somewhere else.
+    Shortcut,
+}
+
 /// One folder or file the current user may not change.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Problem {
     pub part: Part,
     pub path: PathBuf,
     pub is_dir: bool,
+    pub cause: Cause,
     /// Account that owns it ("root"), or its number when it has no name.
     pub owner: String,
     /// The games folder (usually the system) it belongs to.
     pub system: String,
+    /// Inside the folders the rename works in (never a distant ancestor).
+    pub in_scope: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,35 +96,16 @@ impl PreflightReport {
             .collect()
     }
 
-    fn owners(&self) -> Vec<String> {
-        self.problems
-            .iter()
-            .map(|p| p.owner.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
     /// Plain-language account of what is wrong and what will happen.
     pub fn explanation(&self) -> String {
         if self.is_clear() {
             return String::new();
         }
-        let owners = self
-            .owners()
-            .iter()
-            .map(|o| format!("'{o}'"))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        let mut parts: Vec<&str> = self.problems.iter().map(|p| p.part.words()).collect();
-        parts.sort();
-        parts.dedup();
         let systems = self.systems();
         let shown: Vec<&str> = systems.iter().take(6).map(String::as_str).collect();
         let more = systems.len().saturating_sub(shown.len());
-        let mut text = format!(
-            "Some folders and files belong to another user (the {owners} account), so EmuWiz cannot change {} in: {}{}. ",
-            parts.join(", "),
+        let where_ = format!(
+            "{}{}",
             shown.join(", "),
             if more > 0 {
                 format!(" and {more} more")
@@ -115,6 +113,33 @@ impl PreflightReport {
                 String::new()
             }
         );
+        let mut text = String::new();
+        let has = |cause: Cause| self.problems.iter().any(|p| p.cause == cause);
+        if has(Cause::OtherOwner) {
+            let owners: BTreeSet<String> = self
+                .problems
+                .iter()
+                .filter(|p| p.cause == Cause::OtherOwner)
+                .map(|p| format!("'{}'", p.owner))
+                .collect();
+            text.push_str(&format!(
+                "Some folders and files belong to another user (the {} account), so EmuWiz cannot change them. ",
+                owners.into_iter().collect::<Vec<_>>().join(" and ")
+            ));
+        }
+        if has(Cause::ReadOnlyDrive) {
+            text.push_str("Some folders are on a drive that is mounted read-only, so nothing there can be changed until it is mounted for writing. ");
+        }
+        if has(Cause::LockedMode) {
+            text.push_str("Some folders are yours but set to read-only, so they need their permissions changed, not their owner. ");
+        }
+        if has(Cause::Shortcut) {
+            text.push_str("Some folders are shortcuts (symbolic links); EmuWiz will not change what they point to. ");
+        }
+        let mut parts: Vec<&str> = self.problems.iter().map(|p| p.part.words()).collect();
+        parts.sort();
+        parts.dedup();
+        text.push_str(&format!("Affected: {} in {where_}. ", parts.join(", ")));
         if self.blocks_games() {
             text.push_str(
                 "Games in those folders cannot be renamed until this is fixed. Nothing has been changed.",
@@ -127,25 +152,36 @@ impl PreflightReport {
         text
     }
 
-    /// One command that gives the listed folders and files to the current
-    /// user. Exact paths only, never recursive.
+    /// One command that gives the folders and files owned by another account
+    /// to the current user. Exact paths only, never recursive. `None` unless
+    /// every problem is of that kind, inside the rename's own folders, and
+    /// every path can be written without guessing at its bytes.
     pub fn fix_command(&self) -> Option<String> {
         if self.is_clear() || self.user.is_empty() {
             return None;
         }
+        if self
+            .problems
+            .iter()
+            .any(|p| p.cause != Cause::OtherOwner || !p.in_scope)
+        {
+            return None;
+        }
         let paths: BTreeSet<&Path> = self.problems.iter().map(|p| p.path.as_path()).collect();
-        let quoted: Vec<String> = paths.iter().map(|p| shell_quote(p)).collect();
+        let quoted: Option<Vec<String>> = paths.iter().map(|p| shell_quote(p)).collect();
         Some(format!(
             "sudo chown {} -- {}",
-            shell_quote(Path::new(&self.user)),
-            quoted.join(" ")
+            shell_quote(Path::new(&self.user))?,
+            quoted?.join(" ")
         ))
     }
 }
 
-fn shell_quote(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    format!("'{}'", text.replace('\'', "'\\''"))
+/// `None` for a path that is not valid UTF-8: no command is better than one
+/// that names a different file.
+fn shell_quote(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    Some(format!("'{}'", text.replace('\'', "'\\''")))
 }
 
 fn may(path: &Path, mode: libc::c_int) -> bool {
@@ -195,6 +231,21 @@ fn existing(path: &Path) -> Option<&Path> {
 struct Checker {
     report: PreflightReport,
     seen: BTreeSet<PathBuf>,
+    /// Folders the rename works in; a problem outside them gets no command.
+    scope: Vec<PathBuf>,
+    euid: u32,
+}
+
+fn read_only_drive(path: &Path) -> bool {
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: zeroed statvfs is a valid out-parameter; `c_path` is valid and
+    // statvfs(2) does not retain the pointer.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call.
+    let result = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    result == 0 && (stat.f_flag & libc::ST_RDONLY) != 0
 }
 
 impl Checker {
@@ -221,15 +272,26 @@ impl Checker {
     }
 
     fn push(&mut self, part: Part, path: &Path, is_dir: bool, system: &str) {
-        let owner = std::fs::symlink_metadata(path)
-            .map(|m| account_name(m.uid()))
-            .unwrap_or_default();
+        let meta = std::fs::symlink_metadata(path).ok();
+        let uid = meta.as_ref().map_or(0, MetadataExt::uid);
+        let cause = if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+            Cause::Shortcut
+        } else if read_only_drive(path) {
+            Cause::ReadOnlyDrive
+        } else if uid == self.euid {
+            Cause::LockedMode
+        } else {
+            Cause::OtherOwner
+        };
+        let in_scope = self.scope.iter().any(|root| path.starts_with(root));
         self.report.problems.push(Problem {
             part,
             path: path.to_path_buf(),
             is_dir,
-            owner,
+            cause,
+            owner: account_name(uid),
             system: system.to_string(),
+            in_scope,
         });
     }
 }
@@ -238,6 +300,24 @@ fn system_of(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// The folders a rename works in: each game's folder and the system folder
+/// above it (where `covers/` and `gamelist.xml` live), never the drive root.
+fn scope_of(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
+    let mut scope = BTreeSet::new();
+    for old in moves.keys() {
+        for dir in old
+            .parent()
+            .into_iter()
+            .chain(old.parent().and_then(Path::parent))
+        {
+            if dir.components().count() > 2 {
+                scope.insert(dir.to_path_buf());
+            }
+        }
+    }
+    scope.into_iter().collect()
 }
 
 /// Checks everything a rename of `moves` (old path to new path) and its
@@ -250,6 +330,9 @@ pub fn check(moves: &BTreeMap<PathBuf, PathBuf>, home: Option<&Path>) -> Preflig
             ..PreflightReport::default()
         },
         seen: BTreeSet::new(),
+        scope: scope_of(moves),
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        euid: unsafe { libc::geteuid() },
     };
     for (old, new) in moves {
         let system = old.parent().map(system_of).unwrap_or_default();
@@ -354,13 +437,12 @@ mod tests {
         assert_eq!(report.systems(), vec!["acorn".to_string()]);
         let text = report.explanation();
         assert!(
-            text.contains("another user") && text.contains("pending"),
+            text.contains("permissions") && text.contains("pending"),
             "{text}"
         );
-        let command = report.fix_command().unwrap();
-        assert!(command.starts_with("sudo chown "), "{command}");
-        assert!(command.contains(&covers.display().to_string()));
-        assert!(!command.contains(" -R"), "never recursive: {command}");
+        // Owned by the current user, so a chown would be the wrong advice.
+        assert_eq!(report.problems[0].cause, Cause::LockedMode);
+        assert_eq!(report.fix_command(), None);
     }
 
     #[test]
@@ -395,6 +477,134 @@ mod tests {
 
     #[test]
     fn quotes_in_paths_cannot_break_out_of_the_command() {
-        assert_eq!(shell_quote(Path::new("/a/b'c")), "'/a/b'\\''c'");
+        assert_eq!(
+            shell_quote(Path::new("/a/b'c")).as_deref(),
+            Some("'/a/b'\\''c'")
+        );
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/a/\xff"));
+        assert_eq!(
+            shell_quote(odd),
+            None,
+            "no command for a path it cannot spell"
+        );
+    }
+
+    fn problem(path: &str, cause: Cause, in_scope: bool) -> Problem {
+        Problem {
+            part: Part::Artwork,
+            path: PathBuf::from(path),
+            is_dir: true,
+            cause,
+            owner: "root".into(),
+            system: "acorn".into(),
+            in_scope,
+        }
+    }
+
+    fn report(problems: Vec<Problem>) -> PreflightReport {
+        PreflightReport {
+            problems,
+            user: "me".into(),
+        }
+    }
+
+    #[test]
+    fn the_command_is_only_for_other_owners_inside_the_rename_folders() {
+        let ok = report(vec![problem(
+            "/games/acorn/covers",
+            Cause::OtherOwner,
+            true,
+        )]);
+        assert_eq!(
+            ok.fix_command().as_deref(),
+            Some("sudo chown 'me' -- '/games/acorn/covers'")
+        );
+        // A distant ancestor (a new destination folder under /mnt) gets none.
+        assert_eq!(
+            report(vec![problem("/mnt", Cause::OtherOwner, false)]).fix_command(),
+            None
+        );
+        // Read-only drive, own locked folder and shortcut: chown would be wrong.
+        for cause in [Cause::ReadOnlyDrive, Cause::LockedMode, Cause::Shortcut] {
+            let r = report(vec![problem("/games/acorn/covers", cause, true)]);
+            assert_eq!(r.fix_command(), None, "{cause:?}");
+        }
+        // One bad path withholds the whole command.
+        let mixed = report(vec![
+            problem("/games/acorn/covers", Cause::OtherOwner, true),
+            problem("/games/acorn/manuals", Cause::ReadOnlyDrive, true),
+        ]);
+        assert_eq!(mixed.fix_command(), None);
+    }
+
+    #[test]
+    fn the_words_match_the_cause() {
+        let ro = report(vec![problem("/g/a/covers", Cause::ReadOnlyDrive, true)]).explanation();
+        assert!(
+            ro.contains("read-only") && !ro.contains("another user"),
+            "{ro}"
+        );
+        let own = report(vec![problem("/g/a/covers", Cause::LockedMode, true)]).explanation();
+        assert!(
+            own.contains("permissions") && !own.contains("another user"),
+            "{own}"
+        );
+        let other = report(vec![problem("/g/a/covers", Cause::OtherOwner, true)]).explanation();
+        assert!(
+            other.contains("another user") && other.contains("'root'"),
+            "{other}"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_not_yours_to_change_but_is_yours_is_called_locked_not_foreign() {
+        if running_as_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let moves = game_in(dir.path());
+        let covers = dir.path().join("acorn").join("covers");
+        std::fs::set_permissions(&covers, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let report = check(&moves, None);
+        std::fs::set_permissions(&covers, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(report.problems[0].cause, Cause::LockedMode);
+        assert_eq!(report.fix_command(), None);
+    }
+
+    #[test]
+    fn a_new_destination_under_an_unwritable_far_ancestor_gets_no_command() {
+        if running_as_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let games = dir.path().join("lib").join("acorn");
+        std::fs::create_dir_all(&games).unwrap();
+        std::fs::write(games.join("Old.ssd"), b"x").unwrap();
+        let moves = BTreeMap::from([(
+            games.join("Old.ssd"),
+            dir.path().join("elsewhere").join("New.ssd"),
+        )]);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let report = check(&moves, None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(report.problems.iter().any(|p| !p.in_scope));
+        assert_eq!(report.fix_command(), None);
+    }
+
+    #[test]
+    fn a_shortcut_is_flagged_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut c = Checker {
+            report: PreflightReport::default(),
+            seen: BTreeSet::new(),
+            scope: vec![dir.path().to_path_buf()],
+            euid: 0,
+        };
+        c.push(Part::Artwork, &link, true, "x");
+        assert_eq!(c.report.problems[0].cause, Cause::Shortcut);
     }
 }

@@ -747,8 +747,14 @@ fn disc_folds(base: &[usize], library: &Library, index: &EditionIndex) -> HashMa
         }
         let mut numbers: Vec<u32> = members.iter().map(|(n, _)| *n).filter(|n| *n > 0).collect();
         numbers.sort_unstable();
-        numbers.dedup();
-        if numbers.len() < 2 {
+        let distinct = {
+            let mut once = numbers.clone();
+            once.dedup();
+            once.len()
+        };
+        // Two files claiming one disc is a question for the person, not a
+        // set to fold: every file stays listed.
+        if distinct < 2 || distinct != numbers.len() {
             continue;
         }
         // The playlist (0) leads, else the lowest disc.
