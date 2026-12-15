@@ -3082,7 +3082,7 @@ mod tests {
         .unwrap();
         let second = state.last_transaction.last().unwrap().clone();
         let back: std::collections::BTreeMap<_, _> =
-            follow::bulk_transactions(&journal, &[second.clone()])
+            follow::bulk_transactions(&journal, std::slice::from_ref(&second))
                 .iter()
                 .filter(|t| t.transaction_id == second)
                 .flat_map(|t| &t.entries)
