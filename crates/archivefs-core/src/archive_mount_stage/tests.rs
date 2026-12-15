@@ -168,6 +168,21 @@ fn a_mount_an_emulator_was_started_with_is_not_swept() {
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // Until the child has exec'd, /proc/<pid>/cmdline is still the forked
+    // parent's: wait until the sweep can see the game path in it.
+    let cmdline = format!("/proc/{}/cmdline", emulator.id());
+    let wanted = gone.join("g.md");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !fs::read(&cmdline)
+        .map(|bytes| String::from_utf8_lossy(&bytes).contains(wanted.to_str().unwrap()))
+        .unwrap_or(false)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the emulator child never showed its command line"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     sweep_unused_mounts(base.path());
     let kept = gone.exists();
     drop(emulator.stdin.take());

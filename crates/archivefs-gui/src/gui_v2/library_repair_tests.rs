@@ -147,6 +147,16 @@ fn a_library_left_by_a_killed_writer_is_repaired_undone_and_repaired_again_in_bl
     // The writer is still running: nothing to repair, and who it is is said.
     let mut writer = start_writer(&database);
     let writer_pid = writer.id();
+    // The marker only says the child started: wait until the writer's lock is
+    // visible in /proc/locks, which is how the holder is identified.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while crate::library_busy::write_lock_holder(&database) != Some(writer_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the writer's lock never became visible in /proc/locks"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let held = library_files(&database);
     repair.library_unavailable();
     settle(&mut repair);
