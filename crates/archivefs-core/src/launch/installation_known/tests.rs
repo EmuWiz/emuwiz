@@ -184,3 +184,21 @@ fn an_appimage_in_a_home_folder_named_for_the_emulator_is_found() {
         "only the named folders are searched: {found:?}"
     );
 }
+
+#[test]
+fn a_flycast_appimage_in_its_own_applications_folder_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = roots(dir.path());
+    // The owner's real layout: a versioned name inside ~/Applications/Flycast.
+    let real = r
+        .home
+        .join("Applications/Flycast/flycast-x86_64-2.7.AppImage");
+    exe(&real);
+    exe(&r.home.join("Applications/Other.AppImage"));
+    let found: Vec<_> = discover_appimages(&FLYCAST, &r)
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    assert_eq!(found, vec![real]);
+    assert!(known_emulator("flycast").is_some());
+}
