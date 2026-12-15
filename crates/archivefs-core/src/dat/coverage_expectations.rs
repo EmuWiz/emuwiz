@@ -157,6 +157,15 @@ pub(crate) const TOSEC_PRIMARY_PLATFORMS: &[&str] = &[
     "Commodore Plus-4",
     "VIC-20",
     "ZX Spectrum",
+    // Reviewed 2026-12 (0.10.2 catalogue manager): each has a real TOSEC
+    // system group and exact-hash disk/tape/disc matching through the shared
+    // DAT path. Without these an unmatched game wrongly read "Needs
+    // catalogue data" even when the person's catalogues were installed.
+    "DOS",
+    "Macintosh",
+    "MSX",
+    "MSX2",
+    "Oric",
 ];
 
 fn tosec_primary_platform(platform: &str) -> bool {
@@ -274,6 +283,46 @@ pub fn expected_authoritative_coverage(platform_hint: Option<&str>) -> PlatformC
             ],
             rationale: CoverageRationale::MultipleSupportedEvidenceSources,
         }),
+
+        // Acorn Archimedes: TOSEC primary (disc and disk images) with the
+        // No-Intro "Acorn - Archimedes" list as a secondary source.
+        "Acorn Archimedes" => Some(PlatformCoverageExpectation::MultipleCandidateSources {
+            platform: platform.to_string(),
+            sources: vec![
+                source(
+                    ExpectedAuthoritativeSource::Dat(DatEcosystem::Tosec),
+                    CoverageSourceRole::Primary,
+                    CoverageRationale::ExplicitTosecClassicMediaSupport,
+                ),
+                source(
+                    ExpectedAuthoritativeSource::Dat(DatEcosystem::NoIntro),
+                    CoverageSourceRole::Secondary,
+                    CoverageRationale::MultipleSupportedEvidenceSources,
+                ),
+            ],
+            rationale: CoverageRationale::MultipleSupportedEvidenceSources,
+        }),
+
+        // Amiga CD32 and CDTV are optical systems: Redump is primary and the
+        // TOSEC disc lists are a secondary source.
+        "AmigaCD32" | "Commodore CDTV" => {
+            Some(PlatformCoverageExpectation::MultipleCandidateSources {
+                platform: platform.to_string(),
+                sources: vec![
+                    source(
+                        ExpectedAuthoritativeSource::Dat(DatEcosystem::Redump),
+                        CoverageSourceRole::Primary,
+                        CoverageRationale::SupportedOpticalDat,
+                    ),
+                    source(
+                        ExpectedAuthoritativeSource::Dat(DatEcosystem::Tosec),
+                        CoverageSourceRole::Secondary,
+                        CoverageRationale::ExplicitTosecClassicMediaSupport,
+                    ),
+                ],
+                rationale: CoverageRationale::MultipleSupportedEvidenceSources,
+            })
+        }
 
         // Classic computer platforms whose disk/tape/cartridge-file media are
         // catalogued by a TOSEC system group and verified through the shared
@@ -553,24 +602,16 @@ mod tests {
         // TOSEC publishes systems for several of these; availability is not
         // authority, so each needs its own review before it can be mapped.
         for platform in [
-            "MSX",
-            "MSX2",
-            "DOS",
             "PC",
-            "Macintosh",
             "Dragon / Tandy CoCo",
-            "Oric",
             "Thomson MO",
             "Thomson TO",
             "Enterprise",
-            "Acorn Archimedes",
             "NEC PC-8801",
             "PC-98",
             "NEC PC-9801",
             "Sharp X68000",
             "FM Towns",
-            "Commodore CDTV",
-            "AmigaCD32",
         ] {
             assert!(
                 matches!(
@@ -579,6 +620,31 @@ mod tests {
                 ),
                 "{platform}"
             );
+        }
+    }
+
+    /// 0.10.2: the older computers that used to read "Needs catalogue data"
+    /// now have a reviewed expectation (Archimedes also names No-Intro).
+    #[test]
+    fn older_computers_have_reviewed_expectations() {
+        for platform in ["DOS", "Macintosh", "MSX", "MSX2", "Oric"] {
+            single_source(
+                Some(platform),
+                ExpectedAuthoritativeSource::Dat(DatEcosystem::Tosec),
+            );
+        }
+        for (platform, first, second) in [
+            ("Acorn Archimedes", DatEcosystem::Tosec, DatEcosystem::NoIntro),
+            ("AmigaCD32", DatEcosystem::Redump, DatEcosystem::Tosec),
+            ("Commodore CDTV", DatEcosystem::Redump, DatEcosystem::Tosec),
+        ] {
+            let PlatformCoverageExpectation::MultipleCandidateSources { sources, .. } =
+                expected_authoritative_coverage(Some(platform))
+            else {
+                panic!("{platform}");
+            };
+            assert_eq!(sources[0].source, ExpectedAuthoritativeSource::Dat(first));
+            assert_eq!(sources[1].source, ExpectedAuthoritativeSource::Dat(second));
         }
     }
 

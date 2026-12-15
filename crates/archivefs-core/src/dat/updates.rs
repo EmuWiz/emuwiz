@@ -38,6 +38,10 @@ const GITHUB_RAW_HOST: &str = "raw.githubusercontent.com";
 const REDUMP_HOST: &str = "redump.info";
 const REDUMP_DOWNLOADS_URL: &str = "https://redump.info/downloads";
 const REDUMP_BIOS_STATIC_PATH: &str = "/static/bios/";
+/// Redump's current BIOS download route (observed 2026-12: the BIOS table on
+/// the downloads page links `/bios/<SLUG>` with the text "Datfile"; the older
+/// `/static/bios/*.dat` + "Dat" form is still accepted).
+const REDUMP_BIOS_ROUTE_PATH: &str = "/bios/";
 const REDUMP_DOWNLOADS_MAX_PAYLOAD: u64 = 1024 * 1024;
 /// Redump BIOS DATs are a handful of records at most - a few KiB. This cap
 /// is generous while still being a real, enforced bound rather than reusing
@@ -2469,7 +2473,8 @@ fn resolve_redump_bios_download_link(
             continue;
         }
         for link in row.select(&link_selector) {
-            if normalise_downloads_page_text(&link.text().collect::<String>()) != "Dat" {
+            let link_text = normalise_downloads_page_text(&link.text().collect::<String>());
+            if link_text != "Dat" && link_text != "Datfile" {
                 continue;
             }
             let href = link.value().attr("href").expect("a[href] always has href");
@@ -2488,14 +2493,14 @@ fn resolve_redump_bios_download_link(
         0 => Err(ManagedDatUpdateOutcome::Failed {
             kind: ManagedDatUpdateFailureKind::InvalidResponse,
             detail: format!(
-                "Redump downloads page exposed no BIOS DAT link for {}",
+                "the Redump download page does not list a BIOS catalogue for {} (Redump may have changed its site)",
                 system.downloads_page_label()
             ),
         }),
         _ => Err(ManagedDatUpdateOutcome::Failed {
             kind: ManagedDatUpdateFailureKind::InvalidResponse,
             detail: format!(
-                "Redump downloads page exposed multiple BIOS DAT links for {}",
+                "the Redump download page lists more than one BIOS catalogue for {}, so EmuWiz will not guess",
                 system.downloads_page_label()
             ),
         }),
@@ -2510,7 +2515,10 @@ fn looks_like_redump_bios_static_candidate(href: &str) -> bool {
     let base = Url::parse(REDUMP_DOWNLOADS_URL).expect("fixed downloads URL must parse");
     base.join(href)
         .ok()
-        .is_some_and(|url| url.path().starts_with(REDUMP_BIOS_STATIC_PATH))
+        .is_some_and(|url| {
+            url.path().starts_with(REDUMP_BIOS_STATIC_PATH)
+                || url.path().starts_with(REDUMP_BIOS_ROUTE_PATH)
+        })
 }
 
 fn validate_redump_bios_download_candidate(
@@ -2523,7 +2531,7 @@ fn validate_redump_bios_download_candidate(
             kind: ManagedDatUpdateFailureKind::InvalidResponse,
             detail: "Redump downloads page contained an invalid BIOS DAT link".to_string(),
         })?;
-    let valid_path = url
+    let valid_static = url
         .path()
         .strip_prefix(REDUMP_BIOS_STATIC_PATH)
         .is_some_and(|name| {
@@ -2535,6 +2543,16 @@ fn validate_redump_bios_download_candidate(
                 && !lower.contains("%2e")
                 && lower.ends_with(".dat")
         });
+    // `/bios/<SLUG>`: a single plain alphanumeric system slug, nothing else.
+    let valid_route = url
+        .path()
+        .strip_prefix(REDUMP_BIOS_ROUTE_PATH)
+        .is_some_and(|slug| {
+            !slug.is_empty()
+                && slug.len() <= 32
+                && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    let valid_path = valid_static || valid_route;
     if url.scheme() != "https"
         || url.host_str() != Some(REDUMP_HOST)
         || url.port().is_some()
@@ -3371,19 +3389,58 @@ pub fn run_due_automatic_updates(
             if !automatic_update_due(&descriptor, state.as_ref(), options.now_unix_seconds) {
                 return Ok(None);
             }
-            Ok(Some(match state {
-                None => update_managed_dat(&descriptor, options, transport)?,
-                Some(_) => match check_managed_dat_update(&descriptor, options, transport)? {
-                    ManagedDatUpdateOutcome::UpdateAvailable { .. } => {
-                        update_managed_dat(&descriptor, options, transport)?
-                    }
-                    other => other,
-                },
-            }))
+            check_then_update(&descriptor, state, options, transport).map(Some)
         })();
         if let Some(outcome) = outcome.transpose() {
             outcomes.push((descriptor.source_id().clone(), outcome));
         }
+    }
+    Ok(outcomes)
+}
+
+/// Not installed: install it. Installed: check, and update only when a newer
+/// revision exists. The same verified, rollback-preserving path every
+/// update uses.
+fn check_then_update(
+    descriptor: &ManagedDatSourceDescriptor,
+    state: Option<ManagedDatState>,
+    options: &ManagedDatUpdateOptions,
+    transport: &dyn ManagedDatTransport,
+) -> Result<ManagedDatUpdateOutcome> {
+    match state {
+        None => update_managed_dat(descriptor, options, transport),
+        Some(_) => match check_managed_dat_update(descriptor, options, transport)? {
+            ManagedDatUpdateOutcome::UpdateAvailable { .. } => {
+                update_managed_dat(descriptor, options, transport)
+            }
+            other => Ok(other),
+        },
+    }
+}
+
+/// The person's "Update All": every configured source EmuWiz can fetch
+/// (automatic or manual policy; disabled and import-only sources are left
+/// alone), checked and updated now, whatever its weekly schedule says.
+/// `only` limits the run to one source (a per-source Retry). Each source has
+/// its own result: a failing source (an unavailable download link, say)
+/// never stops the others, and a failure never touches the installed copy.
+pub fn update_all_managed_dats(
+    sources: &crate::dat::managed_sources::ManagedDatSources,
+    options: &ManagedDatUpdateOptions,
+    transport: &dyn ManagedDatTransport,
+    only: Option<&ManagedDatSourceId>,
+) -> Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome>)>> {
+    let mut outcomes = Vec::new();
+    for descriptor in sources.descriptors()? {
+        if descriptor.update_policy() == ManagedDatUpdatePolicy::Disabled
+            || !ManagedDatUpdatePolicy::automatic_possible(descriptor.source_id().provider)
+            || only.is_some_and(|id| id != descriptor.source_id())
+        {
+            continue;
+        }
+        let outcome = load_optional_managed_dat_state(&options.managed_root, &descriptor)
+            .and_then(|state| check_then_update(&descriptor, state, options, transport));
+        outcomes.push((descriptor.source_id().clone(), outcome));
     }
     Ok(outcomes)
 }
@@ -3734,6 +3791,25 @@ mod tests {
         assert!(
             resolve_redump_bios_download_link(RedumpBiosSystem::PlayStation, &only_ps2).is_err()
         );
+    }
+
+    /// Regression (owner's "Xbox Redump BIOS" update failure, 2026-12): Redump
+    /// moved BIOS downloads to `/bios/<SLUG>` with the link text "Datfile".
+    #[test]
+    fn redump_bios_resolves_current_bios_route_with_datfile_text() {
+        let page = r#"<h4>BIOS</h4><table><tbody>
+            <tr><td>Microsoft Xbox</td><td>2026-06-16</td><td><a href="/bios/XBOX">Datfile</a></td></tr>
+            <tr><td>Sony PlayStation</td><td>2026-06-16</td><td><a href="/bios/PSX">Datfile</a></td></tr>
+            </tbody></table>
+            <table><tr><td>Microsoft Xbox</td><td><a href="/datfile/XBOX">Datfile</a></td></tr></table>"#;
+        assert_eq!(
+            resolve_redump_bios_download_link(RedumpBiosSystem::Xbox, page).unwrap(),
+            "https://redump.info/bios/XBOX"
+        );
+        for bad in ["/bios/../x", "/bios/XB/OX", "/bios/", "/bios/X%2fY"] {
+            let page = redump_downloads_page_with_rows(&[("Microsoft Xbox", bad)]);
+            assert!(resolve_redump_bios_download_link(RedumpBiosSystem::Xbox, &page).is_err());
+        }
     }
 
     #[test]
@@ -5734,6 +5810,124 @@ kind = "file"
         ));
         assert!(matches!(of(RedumpBiosSystem::Xbox), Some(Err(_))));
         assert!(of(RedumpBiosSystem::PlayStation2).is_none());
+    }
+
+    /// Answers by URL, so the order sources are visited in never matters.
+    struct RoutedTransport {
+        page: Vec<u8>,
+        dats: Vec<(String, Vec<u8>)>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl ManagedDatTransport for RoutedTransport {
+        fn get(
+            &self,
+            request: &ManagedDatHttpRequest,
+            _maximum_bytes: u64,
+            destination: &mut dyn Write,
+        ) -> std::result::Result<ManagedDatHttpResponse, ManagedDatTransportError> {
+            self.calls.borrow_mut().push(request.url.clone());
+            let body: Vec<u8> = if request.url == REDUMP_DOWNLOADS_URL {
+                self.page.clone()
+            } else if let Some((_, body)) = self.dats.iter().find(|(url, _)| *url == request.url) {
+                body.clone()
+            } else {
+                return Err(ManagedDatTransportError::new(
+                    ManagedDatTransportFailureKind::Network,
+                    "unexpected URL",
+                ));
+            };
+            destination.write_all(&body).unwrap();
+            Ok(ManagedDatHttpResponse {
+                status: 200,
+                content_length: Some(body.len() as u64),
+                etag: None,
+                last_modified: None,
+                retry_after_seconds: None,
+                downloaded_bytes: body.len() as u64,
+            })
+        }
+    }
+
+    /// "Update All": a source whose download link has gone (Redump's Xbox
+    /// BIOS row here) fails on its own with a plain message, and the other
+    /// sources still update. Manual sources are included; disabled are not.
+    /// The page uses Redump's current `/bios/<SLUG>` + "Datfile" form.
+    #[test]
+    fn update_all_continues_after_one_source_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = crate::dat::managed_sources::ManagedDatSources::new();
+        sources
+            .add_redump_bios(
+                RedumpBiosSystem::PlayStation,
+                ManagedDatUpdatePolicy::Manual,
+            )
+            .unwrap();
+        sources
+            .add_redump_bios(RedumpBiosSystem::Xbox, ManagedDatUpdatePolicy::Manual)
+            .unwrap();
+        sources
+            .add_redump_bios(
+                RedumpBiosSystem::PlayStation2,
+                ManagedDatUpdatePolicy::Disabled,
+            )
+            .unwrap();
+        let transport = RoutedTransport {
+            // No Xbox row at all: the link "is unavailable".
+            page: br#"<table><tr><td>Sony PlayStation</td><td>2026-06-16</td><td><a href="/bios/PSX">Datfile</a></td></tr></table>"#.to_vec(),
+            dats: vec![(
+                "https://redump.info/bios/PSX".to_string(),
+                redump_bios_dat(
+                    RedumpBiosSystem::PlayStation,
+                    "BIOS",
+                    &redump_bios_bytes("a"),
+                ),
+            )],
+            calls: RefCell::new(Vec::new()),
+        };
+        let outcomes = update_all_managed_dats(
+            &sources,
+            &update_options(root.path().to_path_buf()),
+            &transport,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 2, "disabled source is skipped: {outcomes:?}");
+        let of = |system| {
+            let id = redump_descriptor(system).source_id().clone();
+            outcomes.iter().find(|(source, _)| *source == id).unwrap().1.as_ref()
+        };
+        assert!(matches!(
+            of(RedumpBiosSystem::PlayStation),
+            Ok(ManagedDatUpdateOutcome::Updated { .. })
+        ));
+        assert!(
+            matches!(
+                of(RedumpBiosSystem::Xbox),
+                Ok(ManagedDatUpdateOutcome::Failed { .. })
+            ),
+            "{:?}",
+            of(RedumpBiosSystem::Xbox)
+        );
+        // Nothing was installed for the failed source.
+        assert!(
+            load_optional_managed_dat_state(root.path(), &redump_descriptor(RedumpBiosSystem::Xbox))
+                .unwrap()
+                .is_none()
+        );
+
+        // Retry of just that source touches only that source.
+        let only = redump_descriptor(RedumpBiosSystem::Xbox).source_id().clone();
+        transport.calls.borrow_mut().clear();
+        let retry = update_all_managed_dats(
+            &sources,
+            &update_options(root.path().to_path_buf()),
+            &transport,
+            Some(&only),
+        )
+        .unwrap();
+        assert_eq!(retry.len(), 1);
+        assert!(!transport.calls.borrow().iter().any(|url| url.contains("PSX")));
     }
 
     /// FBNeo is imported from a local file: it is never automatic.

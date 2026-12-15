@@ -58,6 +58,7 @@ use crate::{
 };
 
 mod attention;
+mod library_platforms;
 #[cfg(test)]
 #[path = "database/attention_tests.rs"]
 mod attention_tests;

@@ -1,0 +1,551 @@
+//! One-press "Update All" for every managed catalogue, a plain summary of
+//! what is installed / up to date / outdated / missing / failed, one switch
+//! for the weekly automatic updates, and a Retry for any source that failed.
+//!
+//! Everything runs through the existing verified update path
+//! ([`update_all_managed_dats`]): the previous snapshot is kept for rollback,
+//! a failing source never stops the others and never touches its installed
+//! copy, and no game file is read, renamed or moved.
+use super::*;
+use archivefs_core::dat::updates::update_all_managed_dats;
+
+type RunResult = Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome, String>)>, String>;
+
+use archivefs_core::dat::catalogue_support::{
+    CatalogueSupport, PlatformCatalogueSupport, platform_catalogue_support,
+};
+
+/// One system in the person's library and what its catalogue situation is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoverageRow {
+    pub(crate) games: usize,
+    pub(crate) support: PlatformCatalogueSupport,
+}
+
+#[derive(Default)]
+pub(super) struct Coordinator {
+    /// What the last one-step pack import did, in plain English.
+    pub(super) pack_notice: Option<String>,
+    pub(super) coverage: Vec<CoverageRow>,
+    pub(super) coverage_loaded: bool,
+    pub(super) job: Option<Receiver<RunResult>>,
+    /// What the last run said for each source, in plain English.
+    pub(super) report: Vec<ReportLine>,
+}
+
+/// One source's plain-English result from the last Update All / Retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReportLine {
+    pub(crate) source_id: ManagedDatSourceId,
+    pub(crate) label: String,
+    pub(crate) text: String,
+    pub(crate) failed: bool,
+}
+
+/// The at-a-glance numbers over every configured catalogue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CatalogueCounts {
+    pub(crate) installed: usize,
+    pub(crate) up_to_date: usize,
+    pub(crate) outdated: usize,
+    pub(crate) missing: usize,
+    pub(crate) failed: usize,
+}
+
+pub(crate) fn count_catalogues<'a>(
+    rows: impl IntoIterator<Item = &'a ManagedDatSourceRowView>,
+) -> CatalogueCounts {
+    let mut counts = CatalogueCounts::default();
+    for row in rows.into_iter().filter(|row| row.configured) {
+        if row.installed {
+            counts.installed += 1;
+        } else {
+            counts.missing += 1;
+        }
+        match row.status {
+            ManagedDatStatusView::UpToDate | ManagedDatStatusView::Updated => {
+                counts.up_to_date += 1
+            }
+            ManagedDatStatusView::UpdateAvailable { .. } => counts.outdated += 1,
+            ManagedDatStatusView::Failed { .. }
+            | ManagedDatStatusView::Offline
+            | ManagedDatStatusView::RateLimited { .. } => counts.failed += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+/// A person-facing sentence for one source's result, and whether it failed.
+pub(crate) fn plain_result(result: &Result<ManagedDatUpdateOutcome, String>) -> (String, bool) {
+    match result {
+        Ok(ManagedDatUpdateOutcome::Updated {
+            upstream_revision, ..
+        }) => (format!("Updated to {upstream_revision}."), false),
+        Ok(ManagedDatUpdateOutcome::UpToDate { .. }) => ("Already up to date.".into(), false),
+        Ok(ManagedDatUpdateOutcome::Disabled) => ("Skipped: updates are switched off.".into(), false),
+        Ok(ManagedDatUpdateOutcome::UpdateAvailable { upstream_revision }) => (
+            format!("A newer version ({upstream_revision}) exists but was not installed. Press Retry."),
+            true,
+        ),
+        Ok(ManagedDatUpdateOutcome::Offline) => (
+            "No internet connection, so nothing changed. Press Retry when you are online.".into(),
+            true,
+        ),
+        Ok(ManagedDatUpdateOutcome::RateLimited { .. }) => (
+            "The provider asked EmuWiz to wait. Your catalogue is unchanged; press Retry in a few minutes."
+                .into(),
+            true,
+        ),
+        Ok(ManagedDatUpdateOutcome::Failed { kind, detail }) => {
+            (managed_dat_failure_message(*kind, detail), true)
+        }
+        Err(error) => (
+            format!("Could not update this catalogue; your current copy was kept. Press Retry. ({error})"),
+            true,
+        ),
+    }
+}
+
+impl DatSourcesPageState {
+    /// Update every managed catalogue (`only` = a single source's Retry) on a
+    /// background worker. Never touches the GUI thread with the network.
+    pub(super) fn start_update_all(&mut self, only: Option<ManagedDatSourceId>) {
+        if self.is_busy() || self.managed_load_error.is_some() {
+            return;
+        }
+        self.managed_action_error = None;
+        let sources = self.managed_sources.clone();
+        let root = self.managed_root.clone();
+        let database_path = self.database_path.clone();
+        let (sender, receiver) = sync_channel(1);
+        std::thread::spawn(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let options = ManagedDatUpdateOptions::new(root, now);
+            let outcomes = update_all_managed_dats(
+                &sources,
+                &options,
+                &HttpsManagedDatTransport::default(),
+                only.as_ref(),
+            );
+            let result: RunResult = match outcomes {
+                Ok(outcomes) => Ok(outcomes
+                    .into_iter()
+                    .map(|(id, result)| {
+                        if let Some(path) = &database_path
+                            && let Err(error) = mark_stale_after_managed_update(path, &id, &result)
+                        {
+                            return (
+                                id,
+                                Err(format!("updated, but old results could not be marked out of date: {error}")),
+                            );
+                        }
+                        (id, result.map_err(|error| error.to_string()))
+                    })
+                    .collect()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = sender.send(result);
+        });
+        self.update_all.job = Some(receiver);
+    }
+
+    /// Reads which systems the library holds (a bounded local summary query)
+    /// and classifies each one's catalogue situation. Never touches the
+    /// network or any game file.
+    pub(super) fn refresh_catalogue_coverage(&mut self) {
+        self.update_all.coverage_loaded = true;
+        let Some(path) = self.database_path.clone() else {
+            return;
+        };
+        let Ok(database) = archivefs_core::Database::open_read_only(&path) else {
+            return;
+        };
+        let Ok(counts) = database.library_platform_counts() else {
+            return;
+        };
+        let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
+        let failed: BTreeSet<String> = counts
+            .keys()
+            .filter(|platform| {
+                let wanted =
+                    archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(platform));
+                self.update_all.report.iter().any(|line| {
+                    line.failed
+                        && archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(
+                            &line.source_id.source_key,
+                        )) == wanted
+                })
+            })
+            .cloned()
+            .collect();
+        let mut rows: Vec<CoverageRow> = counts
+            .into_iter()
+            .map(|(platform, games)| CoverageRow {
+                games,
+                support: platform_catalogue_support(&platform, &inventory, &failed),
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (
+                a.support.state,
+                std::cmp::Reverse(a.games),
+                &a.support.platform,
+            )
+                .cmp(&(
+                    b.support.state,
+                    std::cmp::Reverse(b.games),
+                    &b.support.platform,
+                ))
+        });
+        self.update_all.coverage = rows;
+    }
+
+    pub(super) fn poll_update_all(&mut self) -> bool {
+        if !self.update_all.coverage_loaded && self.update_all.job.is_none() {
+            self.refresh_catalogue_coverage();
+        }
+        let Some(receiver) = &self.update_all.job else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(Err(error)) => {
+                self.managed_action_error = Some(format!(
+                    "Catalogues could not be updated: {error}. Nothing was changed."
+                ));
+                self.update_all.job = None;
+                true
+            }
+            Ok(Ok(results)) => {
+                let labels: BTreeMap<String, String> = {
+                    let view = self.view();
+                    view.managed_rows
+                        .iter()
+                        .chain(&view.redump_bios_rows)
+                        .chain(&view.redump_game_rows)
+                        .chain(&view.fbneo_rows)
+                        .map(|row| (managed_source_key(&row.source_id), row.source_label.clone()))
+                        .collect()
+                };
+                let mut lines: Vec<ReportLine> = self
+                    .update_all
+                    .report
+                    .drain(..)
+                    .filter(|old| !results.iter().any(|(id, _)| *id == old.source_id))
+                    .collect();
+                for (id, result) in results {
+                    let key = managed_source_key(&id);
+                    let (text, failed) = plain_result(&result);
+                    let status = match &result {
+                        Ok(outcome) => managed_dat_status_from_outcome(outcome.clone()),
+                        Err(_) => ManagedDatStatusView::Failed {
+                            detail: text.clone(),
+                        },
+                    };
+                    self.managed_statuses.insert(key.clone(), status);
+                    lines.push(ReportLine {
+                        label: labels.get(&key).cloned().unwrap_or_else(|| id.to_string()),
+                        source_id: id,
+                        text,
+                        failed,
+                    });
+                }
+                lines.sort_by(|a, b| a.label.cmp(&b.label));
+                self.update_all.report = lines;
+                self.update_all.job = None;
+                self.refresh_catalogue_coverage();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.managed_action_error = Some(
+                    "The catalogue update stopped unexpectedly. Nothing was changed; try again."
+                        .into(),
+                );
+                self.update_all.job = None;
+                true
+            }
+        }
+    }
+
+    /// One-step pack import: a downloaded TOSEC ZIP (or an extracted folder)
+    /// is inventoried, the groups for the systems in the library are ticked
+    /// ("suggested for your library") and staged. Activation, and anything
+    /// that touches a game, stays an explicit later step.
+    pub(super) fn import_pack_one_step(&mut self, source: PathBuf) {
+        let root = if source.is_file() {
+            let parent =
+                match archivefs_core::app_dirs::data_path("tosec_pack_zips").and_then(|dir| {
+                    std::fs::create_dir_all(&dir)
+                        .map(|_| dir)
+                        .map_err(Into::into)
+                }) {
+                    Ok(parent) => parent,
+                    Err(error) => {
+                        self.tosec_action_error = Some(error.to_string());
+                        return;
+                    }
+                };
+            match archivefs_core::dat::tosec_release_pack::suggest::extract_pack_zip(
+                &source, &parent,
+            ) {
+                Ok(root) => root,
+                Err(error) => {
+                    self.tosec_action_error = Some(error.to_string());
+                    return;
+                }
+            }
+        } else {
+            source
+        };
+        let before: BTreeSet<String> = self.tosec_packs.iter().map(|p| p.pack_id.clone()).collect();
+        self.import_tosec_pack(root);
+        let Some(pack_id) = self
+            .tosec_packs
+            .iter()
+            .map(|p| p.pack_id.clone())
+            .find(|id| !before.contains(id))
+        else {
+            return;
+        };
+        let owned: BTreeSet<String> = self
+            .database_path
+            .as_deref()
+            .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+            .and_then(|db| db.library_platform_counts().ok())
+            .map(|counts| counts.into_keys().collect())
+            .unwrap_or_default();
+        let mut next = self.tosec_packs.clone();
+        let Some(pack) = next.iter_mut().find(|p| p.pack_id == pack_id) else {
+            return;
+        };
+        let suggested =
+            archivefs_core::dat::tosec_release_pack::suggest::suggest_selection(&pack.dats, &owned);
+        let total = pack.dats.len();
+        let systems: BTreeSet<String> = suggested.iter().map(|k| k.system.clone()).collect();
+        pack.selections = suggested.clone();
+        if archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
+            .is_err()
+        {
+            return;
+        }
+        self.tosec_packs = next;
+        self.update_all.pack_notice = Some(if suggested.is_empty() {
+            format!(
+                "Imported {total} TOSEC catalogues. None match the systems in your library, so none are ticked; tick any you want below."
+            )
+        } else {
+            format!(
+                "Imported {total} TOSEC catalogues. Ticked the {} groups suggested for your library ({}). Untick any you do not want, then activate.",
+                suggested.len(),
+                systems.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        });
+        if !suggested.is_empty() {
+            self.stage_tosec_selection(&pack_id);
+        }
+    }
+
+    /// The one weekly-updates switch: every source EmuWiz can fetch goes
+    /// automatic (or manual). Sources switched off entirely stay off.
+    pub(super) fn set_all_update_policy(&mut self, automatic: bool) {
+        if !self.can_change_managed_sources() {
+            return;
+        }
+        let policy = if automatic {
+            ManagedDatUpdatePolicy::Automatic
+        } else {
+            ManagedDatUpdatePolicy::Manual
+        };
+        let descriptors = match self.managed_sources.descriptors() {
+            Ok(descriptors) => descriptors,
+            Err(error) => {
+                self.managed_action_error = Some(error.to_string());
+                return;
+            }
+        };
+        let mut next = self.managed_sources.clone();
+        let mut changed = false;
+        for descriptor in descriptors {
+            if descriptor.update_policy() == ManagedDatUpdatePolicy::Disabled
+                || !ManagedDatUpdatePolicy::automatic_possible(descriptor.source_id().provider)
+            {
+                continue;
+            }
+            match next.set_update_policy(descriptor.source_id(), policy) {
+                Ok(did) => changed |= did,
+                Err(error) => {
+                    self.managed_action_error = Some(error.to_string());
+                    return;
+                }
+            }
+        }
+        if changed {
+            self.save_managed_sources(next);
+        }
+    }
+}
+
+/// The compact catalogue overview at the top of the page.
+pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+    let mut action = None;
+    let rows = || {
+        view.managed_rows
+            .iter()
+            .chain(&view.redump_bios_rows)
+            .chain(&view.redump_game_rows)
+            .chain(&view.fbneo_rows)
+    };
+    let counts = count_catalogues(rows());
+    let fetchable: Vec<_> = rows()
+        .filter(|row| {
+            row.configured
+                && row.update_policy != ManagedDatUpdatePolicy::Disabled
+                && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+        })
+        .collect();
+    let automatic = fetchable
+        .iter()
+        .filter(|row| row.update_policy == ManagedDatUpdatePolicy::Automatic)
+        .count();
+    widgets::full_width_card(ui, |ui| {
+        ui.strong("Catalogues");
+        ui.horizontal_wrapped(|ui| {
+            for (label, value) in [
+                ("installed", counts.installed),
+                ("up to date", counts.up_to_date),
+                ("outdated", counts.outdated),
+                ("missing", counts.missing),
+                ("failed", counts.failed),
+            ] {
+                ui.label(format!("{value} {label}"));
+                ui.separator();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let can_run = !view.background_busy
+                && view.managed_load_error.is_none()
+                && !fetchable.is_empty();
+            if widgets::action_button(ui, "Update All", widgets::ActionStyle::Primary, can_run)
+                .on_hover_text("Checks every catalogue EmuWiz can download and installs newer versions. Your games are never touched, and the previous version is kept so you can roll back.")
+                .clicked()
+            {
+                action = Some(DatSourcesPageAction::UpdateAllManagedDats);
+            }
+            let mut weekly = !fetchable.is_empty() && automatic == fetchable.len();
+            if ui
+                .add_enabled(
+                    can_run,
+                    egui::Checkbox::new(&mut weekly, "Update all automatically every week"),
+                )
+                .changed()
+            {
+                action = Some(DatSourcesPageAction::SetAllManagedUpdatePolicy { automatic: weekly });
+            }
+            ui.weak(format!(
+                "{automatic} of {} sources automatic. Each source also has its own switch below.",
+                fetchable.len()
+            ));
+        });
+        if view.update_all_running {
+            ui.label("Updating catalogues…");
+        }
+        for line in &view.update_all_report {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&line.label);
+                ui.label(&line.text);
+                if line.failed
+                    && widgets::action_button(
+                        ui,
+                        "Retry",
+                        widgets::ActionStyle::Secondary,
+                        !view.background_busy,
+                    )
+                    .clicked()
+                {
+                    action = Some(DatSourcesPageAction::RetryManagedDat {
+                        source_id: line.source_id.clone(),
+                    });
+                }
+            });
+        }
+        if view.update_all_report.iter().any(|line| line.failed) {
+            ui.weak("Other catalogues were not affected. No Internet route? Download the catalogue from the provider's site and use Import below.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            let can_import = !view.background_busy && view.tosec_load_error.is_none();
+            if widgets::action_button(ui, "Import TOSEC pack (ZIP)…", widgets::ActionStyle::Secondary, can_import)
+                .on_hover_text("Choose the TOSEC release ZIP you downloaded. EmuWiz unpacks only its DAT files and ticks the catalogues for the systems you own.")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choose the TOSEC release pack ZIP")
+                    .add_filter("ZIP", &["zip"])
+                    .pick_file()
+            {
+                action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
+            }
+            if widgets::action_button(ui, "Import TOSEC pack (folder)…", widgets::ActionStyle::Secondary, can_import).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choose an extracted TOSEC release pack")
+                    .pick_folder()
+            {
+                action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
+            }
+        });
+        if let Some(notice) = &view.pack_notice {
+            ui.label(notice);
+        }
+        show_coverage(ui, view);
+        ui.weak("No-Intro and TOSEC are downloaded by you in a browser (they do not allow automatic downloads); import the pack below and EmuWiz keeps the rest up to date. Check the provider's site now and then for a newer pack.");
+    });
+    action
+}
+
+/// Every system in the library, grouped by its honest catalogue state.
+fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
+    if view.catalogue_coverage.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.strong("Your systems");
+    for state in [
+        CatalogueSupport::InstalledWorking,
+        CatalogueSupport::AvailableNotInstalled,
+        CatalogueSupport::FailedSource,
+        CatalogueSupport::ManualImportOnly,
+        CatalogueSupport::NoKnownCatalogue,
+    ] {
+        let rows: Vec<_> = view
+            .catalogue_coverage
+            .iter()
+            .filter(|row| row.support.state == state)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        egui::CollapsingHeader::new(format!("{} ({})", state.label(), rows.len()))
+            .id_salt(("catalogue-coverage", state.label()))
+            .default_open(matches!(
+                state,
+                CatalogueSupport::FailedSource | CatalogueSupport::AvailableNotInstalled
+            ))
+            .show(ui, |ui| {
+                for row in rows {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&row.support.platform);
+                        ui.weak(format!("{} games", row.games));
+                        ui.label(&row.support.explanation);
+                        if let Some(link) = row.support.source_link {
+                            ui.hyperlink_to("Open the provider's page", link);
+                        }
+                    });
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests;

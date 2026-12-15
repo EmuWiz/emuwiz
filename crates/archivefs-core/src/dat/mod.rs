@@ -44,6 +44,7 @@ pub mod catalogue_selection;
 pub mod chd_track_audit;
 pub mod classification;
 pub mod coverage;
+pub mod catalogue_support;
 pub mod coverage_expectations;
 pub mod custom_dat;
 pub mod custom_sources;

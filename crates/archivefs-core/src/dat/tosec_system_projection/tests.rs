@@ -77,13 +77,11 @@ fn unknown_neighbouring_and_decorated_system_text_fails_closed() {
         "Sinclair ZX81",
         "Sinclair ZX80",
         "Acorn Atom",
-        "Acorn Archimedes",
         "Atari ST - Compilations", // a classifier quirk string, not a system
         "Amstrad PCW",
         "Apple III",
         "MSX MSX",
         "MSX MSX2",
-        "IBM PC Compatibles",
         "TOSEC - Commodore C64 - Games - [D64]",
         "Commodore C64 - Games - [D64] (TOSEC-v2025-02-16_CM)",
     ] {
@@ -132,10 +130,7 @@ fn only_platforms_that_expect_tosec_have_a_projection() {
         "PSX",
         "Arcade",
         "ScummVM",
-        "MSX",
-        "DOS",
         "PC",
-        "Macintosh",
     ] {
         assert_eq!(
             tosec_systems_for_platform(Some(platform)),
@@ -151,6 +146,30 @@ fn only_platforms_that_expect_tosec_have_a_projection() {
         tosec_systems_for_platform(Some("not-a-platform")),
         TosecSystemsForPlatform::NotMapped
     );
+}
+
+#[test]
+fn older_computers_project_to_their_reviewed_tosec_systems() {
+    for (platform, system) in [
+        ("Acorn Archimedes", "Acorn Archimedes"),
+        ("AmigaCD32", "Commodore Amiga CD32"),
+        ("Commodore CDTV", "Commodore Amiga CDTV"),
+        ("DOS", "IBM PC Compatibles"),
+        ("Macintosh", "Apple Macintosh"),
+        ("MSX", "Microsoft MSX"),
+        ("Oric", "Tangerine Oric"),
+    ] {
+        assert_eq!(
+            tosec_systems_for_platform(Some(platform)),
+            TosecSystemsForPlatform::Systems(&[system]),
+            "{platform}"
+        );
+        assert_eq!(
+            platform_for_tosec_system(system),
+            PlatformForTosecSystem::Platform(platform),
+            "{system}"
+        );
+    }
 }
 
 #[test]
