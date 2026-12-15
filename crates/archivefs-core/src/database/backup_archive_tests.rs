@@ -54,7 +54,7 @@ fn library_with_backups(count: usize) -> (tempfile::TempDir, PathBuf, Vec<PathBu
 
 #[test]
 fn at_the_cap_the_older_backups_are_archived_the_latest_kept_and_the_upgrade_proceeds() {
-    let (dir, db, backups) = library_with_backups(MAX_RETAINED_UPGRADE_BACKUPS);
+    let (_dir, db, backups) = library_with_backups(MAX_RETAINED_UPGRADE_BACKUPS);
     let bytes: Vec<Vec<u8>> = backups.iter().map(|b| fs::read(b).unwrap()).collect();
     // Before: the cap refuses.
     let refused = upgrade_library_database_with_migrations(&db, &STEP_EIGHT)
