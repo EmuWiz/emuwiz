@@ -2,7 +2,7 @@
 //! on. One small data table plus one family-neutral header; the platform cards
 //! themselves are the existing ones. A family says only what EmuWiz really does
 //! for its members today, and each line links to the page that does it.
-use super::routes::Route;
+use super::routes::{Route, ToolPage};
 use crate::ui::{platform_artwork::canonical_platform_for_artwork, theme};
 use eframe::egui::{self, Color32, RichText};
 
@@ -23,7 +23,7 @@ pub(super) struct Family {
 
 const MEMORY_CARDS: Feature = Feature {
     label: "Memory cards",
-    route: || Route::MemoryCards,
+    route: || Route::Tool(ToolPage::MemoryCards),
 };
 
 pub(super) const FAMILIES: &[Family] = &[
