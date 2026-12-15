@@ -151,7 +151,7 @@ fn targets(section: Section) -> Vec<&'static str> {
             "Compare two DAT files (DAT Duel)",
         ],
         // Identify Games lists one card per system (title, counts, Identify).
-        Section::Check => vec!["Identify", "Platform 00", "Platform 11"],
+        Section::Check => vec!["Identify these games", "Platform 00", "Platform 11"],
         _ => unreachable!(),
     }
 }
@@ -249,7 +249,7 @@ fn native_primary_actions_receive_visible_tab_and_reverse_tab_focus() {
                         Section::Sources => "Add source",
                         Section::Dat => "Import DAT…",
                         // One Identify button per system card.
-                        Section::Check => "Identify",
+                        Section::Check => "Identify these games",
                         _ => unreachable!(),
                     };
                     // Check has twelve identical buttons: the keyboard must
@@ -371,9 +371,9 @@ fn check_home_and_end_reveal_actual_viewport_content() {
             // window the optional online step follows the systems, so its
             // button is the last one there.
             let last = if size[1] < crate::gui_v2::pages::SHORT_GAME_WINDOW {
-                ["Identify", "Identify unknown games online"]
+                ["Identify these games", "Identify unknown games online"]
             } else {
-                ["Identify"; 2]
+                ["Identify these games"; 2]
             };
             key(&context, &mut app, size, egui::Key::End, false);
             let end = readable_texts(&settled(&context, &mut app, size));

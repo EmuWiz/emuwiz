@@ -2350,8 +2350,8 @@ impl App {
             {
                 self.go(Route::PlatformCheck(platform.clone()));
             }
+            ui.label(format!("{} verified", count(summary.verified)));
             crate::ui::page_kit::advanced_section(ui, ("identify-counts", &platform), |ui| {
-                ui.strong(format!("{} verified", count(summary.verified)));
                 if summary.matched > 0 {
                     ui.label(format!("{} matched to reference data", count(summary.matched)));
                 }
