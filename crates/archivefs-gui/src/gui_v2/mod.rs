@@ -2586,6 +2586,7 @@ impl App {
 
     fn poll(&mut self, context: &egui::Context) {
         kept_copies::poll(self);
+        launch_readiness_summary::text_damage::poll(self, context);
         self.installed_twins_poll(context);
         self.reload_after_disc_order_change(context);
         snes9x_settings_notices(

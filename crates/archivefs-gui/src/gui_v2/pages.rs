@@ -3218,6 +3218,7 @@ impl App {
         {
             self.hasheous_check.reveal(id);
         }
+        super::launch_readiness_summary::text_damage::show(self, ui, game);
     }
 
     /// Everything else "Can I play it?" holds: saves, discs, verification and
@@ -3892,6 +3893,7 @@ impl App {
         self.nkit_guidance(ui, &game, true);
         super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
+        super::launch_readiness_summary::text_damage::show(self, ui, &game);
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),

@@ -1707,6 +1707,11 @@ impl NativeWorkflows {
             path,
             self.filed_system(path),
         );
+        launch_readiness_summary::text_damage::note(
+            &mut summary,
+            path,
+            self.app.catalogued_scummvm_folder.as_ref(),
+        );
         self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
@@ -2123,6 +2128,11 @@ impl NativeWorkflows {
             &mut summary,
             path,
             self.filed_system(path),
+        );
+        launch_readiness_summary::text_damage::note(
+            &mut summary,
+            path,
+            self.app.catalogued_scummvm_folder.as_ref(),
         );
         self.note_source_availability(&mut summary, path, repaint);
         Some(summary)

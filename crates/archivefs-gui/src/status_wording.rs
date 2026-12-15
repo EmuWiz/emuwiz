@@ -63,6 +63,13 @@ pub(crate) fn scummvm_scan_lines(report: &ScummVmScanReport) -> Vec<String> {
             folder_names(&report.unknown_variants)
         ));
     }
+    if !report.damaged_games.is_empty() {
+        lines.push(format!(
+            "Damaged by an old copy that treated their files as text (listed; open one to see \
+             whether it can still be played): {}.",
+            folder_names(&report.damaged_games)
+        ));
+    }
     if !report.identical_copies.is_empty() {
         lines.push(format!(
             "Not added as separate games because each is a byte-for-byte copy of another folder \
@@ -259,6 +266,7 @@ mod scummvm_wording_tests {
             ambiguous: vec![PathBuf::from("/g/Mixed")],
             rejected: vec![PathBuf::from("/g/Odd")],
             unknown_variants: vec![PathBuf::from("/g/Tapes")],
+            damaged_games: vec![PathBuf::from("/g/kq2")],
             contained_media: vec![PathBuf::from("/g/Queen/bonus.gba")],
             identical_copies: vec![(PathBuf::from("/g/sq4"), PathBuf::from("/g/Space Quest 4"))],
             same_game: vec![(
@@ -278,6 +286,7 @@ mod scummvm_wording_tests {
         assert!(text.contains("more than one game") && text.contains("Mixed"));
         assert!(text.contains("own folder check") && text.contains("Odd"));
         assert!(text.contains("only guessed these folders") && text.contains("Tapes"));
+        assert!(text.contains("treated their files as text") && text.contains("kq2"));
         assert!(text.contains("1 recognised game file(s) sit inside"));
         assert!(
             text.contains("byte-for-byte copy") && text.contains("sq4 (same as Space Quest 4)"),
