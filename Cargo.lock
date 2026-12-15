@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "archivefs-cli"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "archivefs-core",
  "libc",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "archivefs-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "affs-read",
  "archivefs-core",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "archivefs-gui"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "arboard",
  "archivefs-core",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "archivefs-memscan"
-version = "0.10.0"
+version = "0.10.1"
 
 [[package]]
 name = "arrayvec"

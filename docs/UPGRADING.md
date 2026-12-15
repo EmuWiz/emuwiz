@@ -1,7 +1,7 @@
 # Upgrading EmuWiz
 
 > **Version note.** This guide describes the current development
-> version of EmuWiz (the workspace version is 0.10.0). Several features it
+> version of EmuWiz (the workspace version is 0.10.1). Several features it
 > mentions (for example the GUI v2 interface, the Wii U conversion queue and
 > the preflight tool) were added after the `v0.9.0` git tag of 2026-09-13.
 
