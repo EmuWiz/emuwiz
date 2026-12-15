@@ -154,3 +154,68 @@ fn delete_needs_the_exact_name_and_never_takes_the_newest_verified_backup() {
     delete_backup(&db, oldest, &oldest.file_name().unwrap().to_string_lossy()).unwrap();
     assert!(!oldest.exists());
 }
+
+fn snapshot(paths: &[PathBuf]) -> Vec<Vec<u8>> {
+    paths.iter().map(|p| fs::read(p).unwrap()).collect()
+}
+
+#[test]
+fn an_archived_backup_is_listed_and_restores_byte_identical() {
+    let (_dir, db, backups) = library_with_backups(4);
+    let before = snapshot(&backups);
+    let report = super::archive_older_backups(&db, 3).unwrap();
+    let name = report.moved[0].clone();
+    let rows = list_backups(&db).unwrap();
+    assert!(rows.iter().any(|r| r.archived && r.name() == name));
+    restore_archived(&db, &name).unwrap();
+    assert_eq!(snapshot(&backups), before);
+    assert!(
+        fs::read_dir(archive_folder_for(&db))
+            .unwrap()
+            .flatten()
+            .all(|e| e.file_name() != name.as_str())
+    );
+}
+
+#[test]
+fn a_failed_archive_never_loses_the_original() {
+    use std::os::unix::fs::PermissionsExt;
+    // An archive folder that cannot be written to.
+    let (dir, db, backups) = library_with_backups(4);
+    let before = snapshot(&backups);
+    let archive = archive_folder_for(&db);
+    fs::create_dir(&archive).unwrap();
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o555)).unwrap();
+    let denied = super::archive_older_backups(&db, 3);
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o755)).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(denied.is_err());
+    }
+    assert_eq!(snapshot(&backups), before, "unchanged after a refused move");
+    drop(dir);
+
+    // A same-named file already in the archive: nothing is replaced.
+    let (_dir, db, backups) = library_with_backups(4);
+    let before = snapshot(&backups);
+    let archive = archive_folder_for(&db);
+    fs::create_dir(&archive).unwrap();
+    fs::write(archive.join(backups[0].file_name().unwrap()), b"other").unwrap();
+    assert!(super::archive_older_backups(&db, 3).is_err());
+    assert_eq!(snapshot(&backups), before);
+    assert_eq!(
+        fs::read(archive.join(backups[0].file_name().unwrap())).unwrap(),
+        b"other"
+    );
+
+    // A manifest that cannot be written: the move is rolled back.
+    let (_dir, db, backups) = library_with_backups(4);
+    let before = snapshot(&backups);
+    let archive = archive_folder_for(&db);
+    fs::create_dir_all(archive.join("MANIFEST.txt")).unwrap();
+    assert!(super::archive_older_backups(&db, 3).is_err());
+    assert_eq!(snapshot(&backups), before, "put back beside the library");
+    assert!(matches!(
+        verify_backup(&db, &backups[0]),
+        UpgradeBackupState::Verified { .. }
+    ));
+}

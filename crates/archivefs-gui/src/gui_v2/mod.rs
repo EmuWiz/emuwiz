@@ -11,6 +11,7 @@ mod artwork;
 mod artwork_fallback;
 mod auto_identify;
 pub(crate) mod backend;
+mod backups_panel;
 mod bezel;
 mod bezel_history;
 mod bg_readiness;
@@ -28,7 +29,6 @@ mod dat_auto_update;
 #[cfg(test)]
 mod dat_exact_tests;
 mod database_recovery;
-mod backups_panel;
 mod database_status_page;
 mod detail_identity;
 mod doctor_launch_check;

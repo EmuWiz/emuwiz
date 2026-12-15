@@ -1010,29 +1010,9 @@ impl App {
         }
     }
 
-    /// A rename undone from History is no longer this page's to Undo: the
-    /// button and its "One Undo puts them all back" line go with it.
-    pub(super) fn drop_undone_from_history(&mut self) {
-        use archivefs_core::dat::rename_apply::model::TransactionState;
-        let held = &self.rename_rule.last_transaction;
-        if held.is_empty() || self.rename_rule.busy() {
-            return;
-        }
-        let undone = |id: &String| {
-            self.canonical_organisation_history.iter().any(|item| {
-                &item.transaction_id == id && item.state == TransactionState::RolledBack
-            })
-        };
-        if held.iter().all(undone) {
-            self.rename_rule.last_transaction.clear();
-            self.rename_rule.message = Some("This rename was undone from History.".into());
-        }
-    }
-
     pub(super) fn rename_rule_card(&mut self, ui: &mut egui::Ui) {
         let has_games = self.has_rule_games();
         let busy = self.rename_rule.busy() || self.canonical_organisation_job.is_some();
-        self.drop_undone_from_history();
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {

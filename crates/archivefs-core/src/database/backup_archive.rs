@@ -153,11 +153,24 @@ fn move_one(from: &Path, to_folder: &Path) -> Result<()> {
             target.display()
         )));
     }
-    if fs::symlink_metadata(&receipt_from).is_ok() {
-        fs::rename(&receipt_from, &receipt_to)
-            .map_err(|e| err(format!("could not move {}: {e}", receipt_from.display())))?;
+    if fs::symlink_metadata(&receipt_from).is_ok()
+        && let Err(e) = fs::rename(&receipt_from, &receipt_to)
+    {
+        // Never leave a backup without its receipt: put it back.
+        let _ = fs::rename(&target, from);
+        return Err(err(format!(
+            "could not move {}: {e}. The backup was left where it was.",
+            receipt_from.display()
+        )));
     }
     Ok(())
+}
+
+/// Puts a backup just moved into `folder` back where it came from.
+fn undo_move(folder: &Path, name: &std::ffi::OsStr, parent: &Path) {
+    let (moved, home) = (folder.join(name), parent.join(name));
+    let _ = fs::rename(&moved, &home);
+    let _ = fs::rename(receipt_path_for(&moved), receipt_path_for(&home));
 }
 
 fn append_manifest(folder: &Path, line: &str) -> Result<()> {
@@ -211,7 +224,7 @@ pub fn archive_older_backups(database_path: &Path, keep_latest: usize) -> Result
     candidates.reverse(); // oldest first
     for (row, state) in candidates {
         move_one(&row.path, &folder)?;
-        if let UpgradeBackupState::Verified {
+        let written = if let UpgradeBackupState::Verified {
             from_version,
             to_version,
             len,
@@ -227,7 +240,16 @@ pub fn archive_older_backups(database_path: &Path, keep_latest: usize) -> Result
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs())
                 ),
-            )?;
+            )
+        } else {
+            Ok(())
+        };
+        if let Err(error) = written {
+            // Without its manifest line the move is not trusted: put it back.
+            if let (Some(name), Some(parent)) = (row.path.file_name(), row.path.parent()) {
+                undo_move(&folder, name, parent);
+            }
+            return Err(error);
         }
         report.moved.push(row.name());
     }

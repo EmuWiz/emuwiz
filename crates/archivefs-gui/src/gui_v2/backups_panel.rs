@@ -226,10 +226,8 @@ fn body(ui: &mut egui::Ui, panel: &mut BackupsPanel) {
                 if ui.button("Verify").clicked() {
                     verify = Some(row.path.clone());
                 }
-                if row.archived {
-                    if ui.button("Restore").clicked() {
-                        restore = Some(row.name());
-                    }
+                if row.archived && ui.button("Restore").clicked() {
+                    restore = Some(row.name());
                 }
                 if Some(at) != newest_beside && ui.button("Delete…").clicked() {
                     ask = Some(Ask::Upgrade(row.path.clone()));

@@ -1015,51 +1015,18 @@ fn built_index(app: &App) -> EditionIndex {
 }
 
 #[test]
-fn the_discs_of_one_game_and_its_playlist_are_one_row() {
+fn a_playlist_beside_its_discs_is_not_a_card_of_its_own() {
     let mut files = vec![
         archive(1, "In Cold Blood (USA) (Disc 1)", Some("PSX")),
         archive(2, "In Cold Blood (USA) (Disc 2)", Some("PSX")),
         archive(3, "In Cold Blood (USA)", Some("PSX")),
-        archive(4, "Alpha (USA)", Some("PSX")),
-        // The same disc names in another folder are another game.
-        archive(5, "In Cold Blood (USA) (Disc 1)", Some("PSX")),
+        // A playlist of another region, or in another folder, is its own game.
+        archive(4, "In Cold Blood (Europe)", Some("PSX")),
+        archive(5, "In Cold Blood (USA)", Some("PSX")),
     ];
     files[2].absolute_path = "/fixture/In Cold Blood (USA).m3u".into();
-    files[4].absolute_path = "/elsewhere/In Cold Blood (USA) (Disc 1).iso".into();
-    let library = Library::new(files);
-    let sources = Sources::default();
-    let index = build_index(
-        &inputs(&library, &sources),
-        &Evidence::default(),
-        Options::default(),
-        &[],
-    );
-    let base = library.filter(&Filter::default());
-    let (rows, _) = project(&base, &library, &index, &HashSet::new());
-    let ids: Vec<i64> = rows
-        .iter()
-        .map(|at| library.games[*at].archive.id)
-        .collect();
-    // The playlist stands for the set; Alpha and the lone disc elsewhere stay.
-    assert_eq!(ids, [3, 4, 5], "{ids:?}");
-    // Nothing is lost: with every game listed they are all still there.
-    assert_eq!(base.len(), 5);
-}
-
-#[test]
-fn discs_of_other_regions_and_duplicate_disc_numbers_are_never_folded() {
-    let mut files = vec![
-        // Two regions of one game in one folder: two games.
-        archive(1, "Zed (USA) (Disc 1)", Some("PSX")),
-        archive(2, "Zed (USA) (Disc 2)", Some("PSX")),
-        archive(3, "Zed (Europe) (Disc 1)", Some("PSX")),
-        // Two files claiming Disc 1 of one game: nothing folds.
-        archive(4, "Yak (USA) (Disc 1)", Some("PSX")),
-        archive(5, "Yak (USA) (Disc 1) (Alt)", Some("PSX")),
-        archive(6, "Yak (USA) (Disc 2)", Some("PSX")),
-    ];
-    files[4].absolute_path = "/fixture/Yak (USA) (Disc 1).chd".into();
-    files[3].absolute_path = "/fixture/Yak (USA) (Disc 1).iso".into();
+    files[3].absolute_path = "/fixture/In Cold Blood (Europe).m3u".into();
+    files[4].absolute_path = "/elsewhere/In Cold Blood (USA).m3u".into();
     let library = Library::new(files);
     let index = build_index(
         &inputs(&library, &Sources::default()),
@@ -1074,6 +1041,10 @@ fn discs_of_other_regions_and_duplicate_disc_numbers_are_never_folded() {
         .map(|at| library.games[*at].archive.id)
         .collect();
     ids.sort();
-    // Zed (USA) folds to disc 1; Zed (Europe) stays; the Yak files all stay.
-    assert_eq!(ids, [1, 3, 4, 5, 6], "{ids:?}");
+    assert!(
+        !ids.contains(&3),
+        "the playlist beside its discs is hidden: {ids:?}"
+    );
+    assert!(ids.contains(&4) && ids.contains(&5), "{ids:?}");
+    assert_eq!(base.len(), 5, "every file is still in the library");
 }

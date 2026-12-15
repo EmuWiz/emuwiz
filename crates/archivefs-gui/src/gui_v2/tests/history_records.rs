@@ -282,27 +282,3 @@ fn legacy_records_keep_their_facts_are_searchable_and_never_offer_undo() {
     );
     assert_eq!(undoable.len(), 2);
 }
-
-#[test]
-fn the_rename_page_drops_its_undo_once_history_undid_the_rename() {
-    let context = egui::Context::default();
-    let mut app = fixture(&context);
-    app.rename_rule.last_transaction = vec!["t1".into()];
-    app.canonical_organisation_history = vec![record("t1", 5, TransactionState::Applied, "a.nes")];
-    app.drop_undone_from_history();
-    assert_eq!(
-        app.rename_rule.last_transaction,
-        ["t1"],
-        "still undoable here"
-    );
-    app.canonical_organisation_history =
-        vec![record("t1", 5, TransactionState::RolledBack, "a.nes")];
-    app.drop_undone_from_history();
-    assert!(app.rename_rule.last_transaction.is_empty());
-    assert!(
-        app.rename_rule
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("undone"))
-    );
-}
