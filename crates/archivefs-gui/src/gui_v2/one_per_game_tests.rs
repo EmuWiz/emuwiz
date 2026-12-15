@@ -785,6 +785,33 @@ fn neither_a_search_nor_a_session_choice_puts_a_missing_file_first() {
     assert!(rows(&mut app, &context).contains(&6));
 }
 
+/// One game on two discs is one card that says so: "2 discs", not
+/// "Suggested" or "2 files".
+#[test]
+fn a_disc_set_card_says_how_many_discs_it_has() {
+    use archivefs_core::editions::{Evidence, GameInput, Options, build_index};
+    let disc = |id: i64, stem: &str| GameInput {
+        id,
+        file_stem: stem.into(),
+        path: format!("/games/{stem}.chd").into(),
+        platform: Some("PSX".into()),
+        missing: false,
+        unavailable: false,
+        size: None,
+        virtual_path: false,
+        verified: Vec::new(),
+        verified_serials: Vec::new(),
+        release_qualifiers: Vec::new(),
+    };
+    let games = [
+        disc(2, "In Cold Blood (USA) (Disc 2)"),
+        disc(1, "In Cold Blood (USA) (Disc 1)"),
+    ];
+    let index = build_index(&games, &Evidence::default(), Options::default(), &[]);
+    assert_eq!(index.works.len(), 1);
+    assert_eq!(badge_text(&index.works[0], false), "2 discs +");
+}
+
 #[test]
 fn same_serial_wording_never_claims_a_revision_or_completeness() {
     use archivefs_core::editions::Work;
