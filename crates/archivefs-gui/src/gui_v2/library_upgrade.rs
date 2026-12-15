@@ -10,7 +10,7 @@ use eframe::egui;
 use super::{App, Notice, pages::primary};
 
 pub(super) const QUESTION: &str = "Upgrade your library database?";
-pub(super) const WHAT_HAPPENS: &str = "EmuWiz keeps a verified backup first. No folders are scanned and your game files are not changed. Older EmuWiz versions can still show the upgraded library, but not change it.";
+pub(super) const WHAT_HAPPENS: &str = "EmuWiz keeps a verified backup first (if you already have many, the oldest are moved to an archive folder, never deleted). No folders are scanned and your game files are not changed. Older EmuWiz versions can still show the upgraded library, but not change it.";
 pub(super) const UNTIL_THEN: &str = "Until the library is upgraded EmuWiz can show your games, but cannot save changes to the library.";
 pub(super) const FAILED: &str = "The library upgrade did not finish. Your games are still listed and your game files were not changed.";
 
@@ -42,11 +42,13 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("library-upgrade".into())
             .spawn(move || {
-                let _ = answer.send(
-                    archivefs_core::upgrade_library_database(&path)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string()),
-                );
+                // Many older backups never leave the upgrade stuck: the oldest
+                // verified ones are moved aside (never deleted) first.
+                let result = archivefs_core::make_room_for_upgrade_backup(&path)
+                    .and_then(|_| archivefs_core::upgrade_library_database(&path))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+                let _ = answer.send(result);
             });
         match spawned {
             Ok(_) => self.library_upgrade.running = Some(running),

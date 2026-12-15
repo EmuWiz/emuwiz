@@ -234,6 +234,11 @@ pub use database::{
     rollback_database_restore, scan_and_persist, undo_journal_recovery, upgrade_library_database,
 };
 pub use database::{
+    ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
+    archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
+    restore_archived, verify_backup,
+};
+pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
     GameCollection, GameCollectionItem, GameCollectionKind, JournalledMoves,

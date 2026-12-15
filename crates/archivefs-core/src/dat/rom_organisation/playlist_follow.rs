@@ -732,8 +732,13 @@ fn base_folders(moves: &BTreeMap<PathBuf, PathBuf>) -> std::collections::BTreeSe
         .collect()
 }
 
+/// The artwork and manual renames a rename of `moves` needs beside the games.
+pub(super) fn media_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+    crate::rom_folder_media::plan(moves).renames
+}
+
 /// The game lists in those folders.
-fn lists_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
+pub(super) fn lists_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
     base_folders(moves)
         .iter()
         .flat_map(|folder| crate::rom_folder_media::LISTS.map(|list| folder.join(list)))
@@ -906,6 +911,11 @@ fn clear_follow_pending(journal_dir: &Path, history_id: &str) {
     if let Some(path) = record_path(&record_folder(journal_dir), history_id) {
         let _ = std::fs::remove_file(path.with_extension("pending"));
     }
+}
+
+/// How many renames still owe their artwork, game lists or playlists.
+pub fn pending_follow_count(journal_dir: &Path) -> usize {
+    pending_follows(journal_dir).len()
 }
 
 fn pending_follows(journal_dir: &Path) -> Vec<String> {
@@ -1407,5 +1417,195 @@ mod tests {
             back,
             BTreeMap::from([(path("retried-new"), path("retried-old"))])
         );
+    }
+}
+
+/// Whether `backup` is where and how EmuWiz names the copy it keeps beside
+/// `list`: the record's paths are data, never trusted to point anywhere.
+fn is_kept_copy(list: &Path, backup: &Path) -> bool {
+    let (Some(name), Some(copy)) = (list.file_name(), backup.file_name()) else {
+        return false;
+    };
+    backup.parent() == list.parent()
+        && copy
+            .to_string_lossy()
+            .starts_with(&format!("{}.emuwiz-before-", name.to_string_lossy()))
+}
+
+/// A copy EmuWiz kept of a game list or playlist before a rename changed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListBackup {
+    pub backup: PathBuf,
+    /// The list it is a copy of.
+    pub list: PathBuf,
+    pub history_id: String,
+    pub size: u64,
+    pub modified_unix: i64,
+    /// Its rename is not fully undone, so Undo may still need this copy.
+    pub needed_for_undo: bool,
+}
+
+/// Every kept copy of a list made by a recorded rename, newest first. Read
+/// only. A copy is "needed for Undo" until its rename is fully undone (or no
+/// longer in History).
+pub fn list_backups(journal_dir: &Path) -> Vec<ListBackup> {
+    use std::os::unix::fs::MetadataExt;
+    let folder = record_folder(journal_dir);
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let pending = pending_follows(journal_dir);
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Ok(Some(record)) = load_record(&folder, &id) else {
+            continue;
+        };
+        // Needed unless its rename is fully undone with nothing left to
+        // follow. A journal that cannot be found or read is never proof.
+        let needed = pending.contains(&id)
+            || journals
+                .iter()
+                .find(|t| t.transaction_id == id)
+                .is_none_or(|t| {
+                    t.state != crate::dat::rename_apply::model::TransactionState::RolledBack
+                });
+        for event in record.events {
+            if !matches!(
+                event.target,
+                Target::RomGamelist | Target::EsDe | Target::RetroArch
+            ) {
+                continue;
+            }
+            for (list, backup) in event.rewritten {
+                let Ok(meta) = std::fs::symlink_metadata(&backup) else {
+                    continue;
+                };
+                if meta.file_type().is_file()
+                    && is_kept_copy(&list, &backup)
+                    && seen.insert(backup.clone())
+                {
+                    out.push(ListBackup {
+                        size: meta.len(),
+                        modified_unix: meta.mtime(),
+                        backup,
+                        list,
+                        history_id: id.clone(),
+                        needed_for_undo: needed,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then(a.backup.cmp(&b.backup))
+    });
+    out
+}
+
+/// Deletes one kept list copy: only one that [`list_backups`] lists, that
+/// Undo no longer needs, and only when `typed_name` is exactly its file name.
+pub fn delete_list_backup(
+    journal_dir: &Path,
+    backup: &Path,
+    typed_name: &str,
+) -> Result<(), String> {
+    let all = list_backups(journal_dir);
+    let Some(found) = all.iter().find(|b| b.backup == backup) else {
+        return Err("That file is not a copy EmuWiz kept for a rename.".into());
+    };
+    if !is_kept_copy(&found.list, &found.backup) {
+        return Err("That file is not where EmuWiz keeps its copies, so it was kept.".into());
+    }
+    if found.needed_for_undo {
+        return Err("Undo for that rename may still need this copy, so it was kept.".into());
+    }
+    if backup.file_name().map(|n| n.to_string_lossy()) != Some(typed_name.into()) {
+        return Err("The name did not match, so nothing was deleted.".into());
+    }
+    std::fs::remove_file(backup).map_err(|e| format!("could not delete it: {e}"))
+}
+
+#[cfg(test)]
+mod list_backup_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_copy_beside_its_list_with_the_expected_name_is_one() {
+        let list = Path::new("/g/acorn/gamelist.xml");
+        assert!(is_kept_copy(
+            list,
+            Path::new("/g/acorn/gamelist.xml.emuwiz-before-17")
+        ));
+        assert!(!is_kept_copy(list, Path::new("/etc/passwd")));
+        assert!(!is_kept_copy(
+            list,
+            Path::new("/g/other/gamelist.xml.emuwiz-before-17")
+        ));
+        assert!(!is_kept_copy(list, Path::new("/g/acorn/notes.txt")));
+    }
+
+    fn record(journal: &Path, id: &str, list: &Path, backup: &Path) {
+        let folder = record_folder(journal);
+        std::fs::create_dir_all(&folder).unwrap();
+        let event = PlaylistEvent {
+            target: Target::RomGamelist,
+            kind: FollowKind::Follow,
+            at_unix: 1,
+            moves: Vec::new(),
+            retroarch_running: false,
+            items: 1,
+            rewritten: vec![(list.to_path_buf(), backup.to_path_buf())],
+            skipped: Vec::new(),
+            planned: false,
+            identities: Vec::new(),
+            moved_entries: Vec::new(),
+            romm: Vec::new(),
+        };
+        append_event(&folder, id, &event).unwrap();
+    }
+
+    #[test]
+    fn a_copy_is_needed_when_its_journal_cannot_be_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+        let list = dir.path().join("gamelist.xml");
+        let backup = dir.path().join("gamelist.xml.emuwiz-before-1");
+        std::fs::write(&backup, b"old").unwrap();
+        record(&journal, "gone", &list, &backup);
+        let found = list_backups(&journal);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].needed_for_undo, "no journal is never proof");
+        let refused = delete_list_backup(&journal, &backup, "gamelist.xml.emuwiz-before-1");
+        assert!(refused.is_err() && backup.exists());
+    }
+
+    #[test]
+    fn a_record_pointing_outside_its_folder_is_never_listed_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+        let list = dir.path().join("gamelist.xml");
+        let stranger = dir.path().join("precious.txt");
+        std::fs::write(&stranger, b"keep").unwrap();
+        record(&journal, "evil", &list, &stranger);
+        assert!(list_backups(&journal).is_empty());
+        assert!(delete_list_backup(&journal, &stranger, "precious.txt").is_err());
+        assert!(stranger.exists());
     }
 }

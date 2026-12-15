@@ -62,6 +62,10 @@ mod attention;
 #[path = "database/attention_tests.rs"]
 mod attention_tests;
 mod authority;
+mod backup_archive;
+#[cfg(test)]
+#[path = "database/backup_archive_tests.rs"]
+mod backup_archive_tests;
 mod backup_ownership;
 #[cfg(test)]
 #[path = "database/backup_ownership_tests.rs"]
@@ -816,6 +820,11 @@ fn trusted_persistable_topology(set: &MediaSet) -> bool {
         })
 }
 
+pub use backup_archive::{
+    ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
+    archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
+    restore_archived, verify_backup,
+};
 pub use backup_ownership::{
     BACKUP_CAPACITY_HEADROOM_BYTES, BACKUP_RECEIPT_SUFFIX, MAX_RETAINED_UPGRADE_BACKUPS,
     UpgradeBackupInspection, UpgradeBackupState, inspect_upgrade_backup_evidence,

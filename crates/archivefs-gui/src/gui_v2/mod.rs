@@ -11,6 +11,7 @@ mod artwork;
 mod artwork_fallback;
 mod auto_identify;
 pub(crate) mod backend;
+mod backups_panel;
 mod bezel;
 mod bezel_history;
 mod bg_readiness;

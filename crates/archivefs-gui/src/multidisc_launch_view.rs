@@ -860,6 +860,19 @@ pub(crate) fn guidance(
     if !order_usable && conflicts.is_empty() && projection.missing_media.is_empty() {
         conflicts.push(projection.explanation.clone());
     }
+    // Engine wording stays under Advanced; the player reads plain words.
+    let mut technical = Vec::new();
+    let mut plain = Vec::new();
+    for conflict in conflicts {
+        match plain_conflict(&conflict) {
+            Some(words) => {
+                technical.push(conflict);
+                plain.push(words);
+            }
+            None => plain.push(conflict),
+        }
+    }
+    let mut conflicts = plain;
     conflicts.sort();
     conflicts.dedup();
     let mut problems = Vec::new();
@@ -914,6 +927,7 @@ pub(crate) fn guidance(
             label
         })
         .collect::<Vec<_>>();
+    provenance.extend(technical);
     provenance.sort();
     provenance.dedup();
     DiscGuidance {
@@ -928,6 +942,22 @@ pub(crate) fn guidance(
         selected_launch_disc,
         problems,
         launch: decision.and_then(launch_note),
+    }
+}
+
+/// Plain words for the engine's own wording about a set it could not prove.
+fn plain_conflict(engine: &str) -> Option<String> {
+    const NOT_CONFIRMED: &str = "These discs are put together by their names, so EmuWiz has not confirmed the set is complete.";
+    if engine.starts_with("Topology state is ")
+        || engine.starts_with("Release grouping has supporting evidence only")
+    {
+        Some(NOT_CONFIRMED.into())
+    } else if engine.starts_with("No expected media inventory/count is known") {
+        Some("EmuWiz does not know how many discs this game has.".into())
+    } else if engine.starts_with("Count or media positions rely on supporting evidence") {
+        Some("The number of discs is not confirmed by a catalogue.".into())
+    } else {
+        None
     }
 }
 
@@ -958,7 +988,7 @@ pub(crate) fn show_guidance(ui: &mut egui::Ui, guidance: &DiscGuidance) {
         ui.colored_label(ui.visuals().warn_fg_color, format!("Missing: {missing}"));
     }
     for conflict in &guidance.conflicts {
-        ui.colored_label(ui.visuals().warn_fg_color, format!("Conflict: {conflict}"));
+        ui.colored_label(ui.visuals().warn_fg_color, conflict);
     }
     // Players see what the order rests on, never internal evidence labels.
     if guidance.order_confirmed {
@@ -971,6 +1001,13 @@ pub(crate) fn show_guidance(ui: &mut egui::Ui, guidance: &DiscGuidance) {
     }
     if let Some(launch) = &guidance.launch {
         ui.label(launch);
+    }
+    if !guidance.provenance.is_empty() {
+        ui.collapsing("Advanced details", |ui| {
+            for line in &guidance.provenance {
+                ui.weak(line);
+            }
+        });
     }
 }
 
