@@ -11,6 +11,50 @@ user-facing effect could not be confirmed from its message and diff alone,
 this file describes only what the code and history actually show, rather than
 guessing at intent, dates, or scope.
 
+## v0.10.2 (unreleased)
+
+Changes merged to `main` since v0.10.1. Linux-only and pre-1.0.
+
+- **Library schema 32 on first upgrade.** If your library is still on schema 31,
+  EmuWiz offers the upgrade in the app (a prominent notice on Home with an
+  "Upgrade" button), makes and verifies a backup first, then upgrades. Old
+  upgrade backups are archived, never deleted: when the folder holds too many,
+  the oldest are moved into an archive instead of blocking the upgrade.
+- Home shows a clear upgrade notice with an Upgrade button. Identify Games and
+  Check My Games read more simply, the Arcade card's badge no longer wraps, and
+  errors show a short plain-English summary with the details expandable.
+- Bulk Rename checks permissions before it starts. If a folder or file cannot be
+  changed, it says so in plain English, writes nothing, and says how to fix it.
+- A new Backups panel lists the backups EmuWiz made, including archived ones,
+  and restores one exactly as it was.
+- Undo and History say what really happened: a rename that History already
+  undid is no longer offered Undo again, an Undo that finished no longer says
+  it needs attention, and the Undo wording matches the buttons you see.
+- A game with several discs shows as one card with its discs in order, and discs
+  group only within one release.
+- Cheat Finder now covers the Spectrum 128K (it searches and changes every RAM
+  bank), Commodore 64, Amstrad CPC, MSX and Atari 8-bit, and tells you which
+  places can be changed and which can only be read.
+- Play with cheats: switch cheats on and off while the game runs, use one-time
+  cheats, and switch on saved cheats in a game started without any. The running
+  game's cheat switches appear on Game Details and in the Cheats Centre. EmuWiz
+  says when switching a cheat on ends hardcore achievements, and when a cheat's
+  state is not known. Cheats work with the Flatpak RetroArch exactly as with the
+  system one.
+- New RetroArch and core builds are checked automatically for the Cheat Finder,
+  and trainers, Explore and restorations use whichever RetroArch and core builds
+  you have rather than two fixed ones.
+- Museum Explore works with either RetroArch (system or Flatpak) and any build
+  of the core.
+- The catalogue manager has an "Update All" button that reports a result for each
+  source, so one failing source does not stop the others, and a weekly update
+  switch. Each system shows its own catalogue state, and the older-computer
+  expectations include NEC PC-8801 and Sharp X68000.
+- A TOSEC pack can be imported in one step: only the DAT files are staged, and
+  activating them stays your choice.
+- Redump BIOS links are fixed.
+- A Flatpak launch refusal now says Play is supported with or without cheats.
+
 ## v0.10.1 (unreleased)
 
 Changes merged to `main` since the 0.10.0 test build (`918e05fe`). Linux-only and
