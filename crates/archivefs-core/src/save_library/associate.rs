@@ -343,6 +343,9 @@ fn check_disc_on(
     let (hint, kind) = match platform {
         CardPlatform::PlayStation => ("PSX", IdentityKind::Ps1Serial),
         CardPlatform::PlayStation2 => ("PS2", IdentityKind::Ps2Serial),
+        CardPlatform::Dreamcast => {
+            return Err("Dreamcast saves carry no disc code to check".into());
+        }
     };
     let report = inspect_game_identity(path, Some(hint));
     let code = report

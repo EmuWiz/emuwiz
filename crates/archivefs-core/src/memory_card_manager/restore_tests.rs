@@ -322,7 +322,7 @@ fn only_a_card_of_the_same_kind_and_size_is_replaced() {
     fs::write(&other, &file).unwrap();
     refused(
         preview(&record, Some(&other), &Guard::default()),
-        "Not a PlayStation memory card",
+        "Not a memory card EmuWiz reads",
     );
     fs::write(&world.card, &file).unwrap();
     let shown = world.preview().unwrap();

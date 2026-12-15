@@ -36,7 +36,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
                 state
                     .games
                     .iter()
-                    .filter(|game| game.product_code.is_some())
+                    .filter(|game| game.product_code.is_some() || game.vmu_file.is_some())
                     .count(),
                 state.library.entries.len() - states,
                 state.library.cards.len(),
@@ -275,9 +275,10 @@ fn games(ui: &mut egui::Ui, state: &mut State, idle: bool) -> Option<Request> {
                 .desired_width(240.0),
         );
         for (value, label) in [
-            (PlatformFilter::All, "PS1 and PS2"),
+            (PlatformFilter::All, "All consoles"),
             (PlatformFilter::Ps1, "PS1"),
             (PlatformFilter::Ps2, "PS2"),
+            (PlatformFilter::Dreamcast, "Dreamcast"),
         ] {
             ui.selectable_value(&mut state.platform, value, label);
         }
@@ -295,8 +296,8 @@ fn games(ui: &mut egui::Ui, state: &mut State, idle: bool) -> Option<Request> {
             card(ui, |ui| {
                 ui.strong("No saves yet");
                 ui.label(
-                    "No PS1 or PS2 saves were found in the save folders of DuckStation, PCSX2, \
-                     RetroArch or RPCS3. Save in a game, then use “Look again”.",
+                    "No saves were found in the save folders of DuckStation, PCSX2, RetroArch, \
+                     RPCS3 or Flycast. Save in a game, then use “Look again”.",
                 );
             });
         }
@@ -368,7 +369,10 @@ fn list(ui: &mut egui::Ui, state: &State, visible: &[usize], height: f32) -> Opt
                                     egui::Label::new(
                                         egui::RichText::new(format!(
                                             "{}  ·  {}",
-                                            game.product_code.as_deref().unwrap_or("no game code"),
+                                            game.product_code
+                                                .as_deref()
+                                                .or(game.vmu_file.as_deref())
+                                                .unwrap_or("no game code"),
                                             counts(&state.library, game)
                                         ))
                                         .small(),
@@ -382,6 +386,7 @@ fn list(ui: &mut egui::Ui, state: &State, visible: &[usize], height: f32) -> Opt
                                         match game.platform {
                                             CardPlatform::PlayStation => "PS1",
                                             CardPlatform::PlayStation2 => "PS2",
+                                            CardPlatform::Dreamcast => "Dreamcast",
                                         },
                                         StatusTone::Pending,
                                     );
@@ -444,10 +449,18 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
         ui.label(format!(
             "{}  ·  {}  ·  {}",
             game.platform.label(),
-            game.product_code.as_deref().unwrap_or("no game code"),
+            game.product_code
+                .as_deref()
+                .or(game.vmu_file.as_deref())
+                .unwrap_or("no game code"),
             counts(&state.library, &game)
         ));
-        if game.product_code.is_some() {
+        if game.platform == CardPlatform::Dreamcast {
+            ui.label(
+                "Dreamcast saves carry no disc code, so they are listed by the name each game \
+                 gives its save and are not tied to a game in your library.",
+            );
+        } else if game.product_code.is_some() {
             request = association(ui, state, at, &game);
         } else {
             ui.label(
@@ -486,6 +499,7 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
             ui.strong(format!("On memory cards ({})", saves.len()));
             for index in &saves {
                 ui.separator();
+                save_picture(ui, state, *index);
                 card_save(
                     ui,
                     state,
@@ -538,6 +552,19 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
         request = None;
     }
     request
+}
+
+/// The picture a Dreamcast save carries, above its details.
+fn save_picture(ui: &mut egui::Ui, state: &mut State, index: usize) {
+    let library = state.library.clone();
+    let entry = &library.entries[index];
+    let EntryKind::CardSave { name, .. } = &entry.kind else {
+        return;
+    };
+    if let Some(icon) = library.icons.get(&(entry.source.clone(), name.clone())) {
+        let key = format!("{}:{name}", entry.source.display());
+        state.icons.show(ui, &key, icon);
+    }
 }
 
 /// Which library game these saves belong to, and how that is known.
@@ -890,7 +917,7 @@ fn cards_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) -> Option<Request
     let mut request = None;
     let mut act = None;
     if state.library.cards.is_empty() && idle {
-        ui.label("No PS1 or PS2 memory cards were found.");
+        ui.label("No memory cards were found.");
     }
     for found in &state.library.cards {
         card(ui, |ui| {
@@ -1009,17 +1036,25 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 if action_button(ui, "Check", ActionStyle::Quiet, idle).clicked() {
                     check_card = Some(backup.clone());
                 }
-                if action_button(ui, "Restore…", ActionStyle::Quiet, idle)
-                    .on_hover_text("Shows what would change first")
-                    .clicked()
+                if backup.card_kind
+                    == archivefs_core::memory_card_manager::CardFormat::DreamcastVmu.label()
                 {
-                    restore_card = Some(backup.clone());
-                }
-                if action_button(ui, "Restore to…", ActionStyle::Quiet, idle)
-                    .on_hover_text("Puts the card in a place you choose")
-                    .clicked()
-                {
-                    restore_to = Some(backup.clone());
+                    ui.label(
+                        egui::RichText::new("Putting a VMU card back is not available yet").small(),
+                    );
+                } else {
+                    if action_button(ui, "Restore…", ActionStyle::Quiet, idle)
+                        .on_hover_text("Shows what would change first")
+                        .clicked()
+                    {
+                        restore_card = Some(backup.clone());
+                    }
+                    if action_button(ui, "Restore to…", ActionStyle::Quiet, idle)
+                        .on_hover_text("Puts the card in a place you choose")
+                        .clicked()
+                    {
+                        restore_to = Some(backup.clone());
+                    }
                 }
             });
             if let Some(preview) = &state.restoring

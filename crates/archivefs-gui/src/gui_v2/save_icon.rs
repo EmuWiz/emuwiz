@@ -1,0 +1,84 @@
+//! The little picture a Dreamcast save carries: 32 by 32, still or animated,
+//! drawn as the console shows it. The pixels are read with the card, off the
+//! drawing thread; this only turns them into textures.
+
+use archivefs_core::memory_card_manager::vmu::{ICON_SIDE, VmuIcon};
+use eframe::egui;
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// How big an icon is drawn: a whole multiple of 32, so dots stay square.
+const SHOWN: f32 = 64.0;
+
+/// Textures of the icons on screen, made once each.
+#[derive(Default)]
+pub(super) struct SaveIcons {
+    textures: HashMap<String, Vec<egui::TextureHandle>>,
+}
+
+impl SaveIcons {
+    /// Forgets every texture: the cards have been read again.
+    pub(super) fn clear(&mut self) {
+        self.textures.clear();
+    }
+
+    /// Draws `icon`. `key` names this save among every card listed.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, key: &str, icon: &VmuIcon) {
+        let frames = self.textures.entry(key.to_string()).or_insert_with(|| {
+            icon.frames
+                .iter()
+                .enumerate()
+                .map(|(at, rgba)| {
+                    ui.ctx().load_texture(
+                        format!("save-icon:{key}:{at}"),
+                        egui::ColorImage::from_rgba_unmultiplied([ICON_SIDE, ICON_SIDE], rgba),
+                        egui::TextureOptions::NEAREST,
+                    )
+                })
+                .collect()
+        });
+        if frames.is_empty() {
+            return;
+        }
+        let each = frame_seconds(icon.speed);
+        let now = ui.input(|input| input.time);
+        let at = frame_at(now, each, frames.len());
+        let response = ui.add(
+            egui::Image::from_texture(&frames[at]).fit_to_exact_size(egui::Vec2::splat(SHOWN)),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "Picture of this save")
+        });
+        // Only an animated icon that is on screen asks to be drawn again.
+        if frames.len() > 1 && ui.is_rect_visible(response.rect) {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(each));
+        }
+    }
+}
+
+/// The header counts in thirtieths of a second. A card saying zero is shown
+/// at the slowest common rate rather than flickering.
+fn frame_seconds(speed: u16) -> f64 {
+    let ticks = if speed == 0 { 8 } else { speed.min(300) };
+    f64::from(ticks) / 30.0
+}
+
+fn frame_at(now: f64, each: f64, frames: usize) -> usize {
+    ((now / each) as usize) % frames.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_follow_the_card_speed_and_wrap() {
+        let each = frame_seconds(15);
+        assert_eq!(each, 0.5);
+        assert_eq!(frame_at(0.0, each, 3), 0);
+        assert_eq!(frame_at(0.6, each, 3), 1);
+        assert_eq!(frame_at(1.6, each, 3), 0);
+        assert_eq!(frame_seconds(0), 8.0 / 30.0);
+    }
+}
