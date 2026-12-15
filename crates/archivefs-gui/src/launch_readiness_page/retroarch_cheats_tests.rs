@@ -379,9 +379,8 @@ fn a_choice_for_another_game_is_never_applied_and_unsupported_cases_are_explaine
     let mut flatpak = world.request.clone();
     flatpak.profile.profile_kind = ProfileKind::Flatpak;
     assert!(
-        unavailable_reason(&flatpak, false)
-            .unwrap()
-            .contains("Flatpak")
+        unavailable_reason(&flatpak, false).is_none(),
+        "a Flatpak RetroArch takes cheats like any other"
     );
     assert!(unavailable_reason(&world.request, false).is_none());
 }

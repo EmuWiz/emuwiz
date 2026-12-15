@@ -3230,7 +3230,12 @@ impl App {
     /// game add-ons (after the facts, so Play and the facts come first).
     pub(super) fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
         let id = game.archive.id;
-        match self.game_cheats.show(ui, &game.archive.absolute_path) {
+        let path = &game.archive.absolute_path;
+        let running = self
+            .native_workflows
+            .as_ref()
+            .and_then(|workflows| workflows.live_cheats(path));
+        match self.game_cheats.show(ui, path, running) {
             Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
                 section: Section::Mods,
                 game: id,

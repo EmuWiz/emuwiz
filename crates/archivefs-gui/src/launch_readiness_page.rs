@@ -2831,6 +2831,8 @@ enum RetroArchLaunchStage {
             archivefs_core::launch::cheat_runtime::CheatRuntimeSession<LaunchedRetroArchProcess>,
         >,
         stop: retroarch_stop::StopControl,
+        /// The cheats that can be switched while the game runs.
+        live: Option<archivefs_core::launch::cheat_runtime_retroarch::live::LiveControls>,
     },
     ExitedCheats {
         session: Box<
@@ -2840,6 +2842,8 @@ enum RetroArchLaunchStage {
         saves: SaveCheck,
         /// Why Daedalus says the launch failed, when it does. Read-only.
         failure: Option<failure_notice::FailureNotice>,
+        /// Whether a cheat was on at any time.
+        used: bool,
     },
     FailedCheats {
         message: String,
@@ -3068,6 +3072,8 @@ pub(crate) struct RetroArchLaunchState {
     /// out and why, for that launch only (Codex P2, #626: never silently).
     cheats_left_out: Option<(RetroArchLaunchKey, CheatsLeftOut)>,
     cheats_message: Option<String>,
+    /// Asked for and waiting for RetroArch to close normally.
+    restart: Option<(RetroArchLaunchRequest, library_cheats::RestartWithout)>,
     /// The read-only lookup of cheat sets already on this computer.
     cheat_sets: retroarch_cheat_sets::Lookup,
     /// The cheat cache the lookup reads; `None` is EmuWiz's default cache.
@@ -3155,15 +3161,16 @@ impl RetroArchLaunchState {
         let Some((game_key, launched)) = self.run_note.take() else {
             return;
         };
-        // For a Flatpak launch the program EmuWiz started is `flatpak`, not
-        // RetroArch, so there is no RetroArch build to fingerprint: nothing
-        // is recorded and the states it wrote stay Unknown, never Verified
-        // against the wrong program.
-        if facts.profile.profile_kind == ProfileKind::Flatpak {
+        // For a Flatpak launch the program EmuWiz started is `flatpak`; what
+        // made the states is the RetroArch inside it. Not found: nothing is
+        // recorded and they stay Unknown.
+        let Ok(executable) =
+            archivefs_core::cheat_finder::retroarch_stdin::flatpak::own_program(&facts.executable)
+        else {
             return;
-        }
+        };
         let run = archivefs_core::save_library::state_origin::RetroArchRun {
-            executable: facts.executable.clone(),
+            executable,
             arguments: facts.arguments.clone(),
             content: facts.content_path.clone(),
             game_key: Some(game_key),
@@ -3286,6 +3293,7 @@ impl RetroArchLaunchState {
                 Ok(Ok(
                     archivefs_core::launch::cheat_runtime_retroarch::RetroArchCheatLaunch::WithCheats {
                         session,
+                        live,
                         ..
                     },
                 )) => {
@@ -3294,6 +3302,7 @@ impl RetroArchLaunchState {
                         RetroArchLaunchStage::RunningCheats {
                             session,
                             stop: Default::default(),
+                            live,
                         },
                     ));
                     true
@@ -3316,15 +3325,20 @@ impl RetroArchLaunchState {
                     true
                 }
             },
-            RetroArchLaunchStage::RunningCheats { mut session, stop } => {
+            RetroArchLaunchStage::RunningCheats {
+                mut session,
+                stop,
+                live,
+            } => {
                 session.poll();
                 if session.is_finished() {
+                    // Ready but never switched on is a run without cheats.
+                    let used = live.as_ref().is_none_or(|live| live.used());
                     let report = session.process_mut().and_then(|p| p.poll());
                     let saves = SaveCheck::of_exit(report);
                     let failure = failure_notice::FailureNotice::of_exit(report);
                     if let Some(facts) = session.process_mut().map(|p| p.command_facts.clone()) {
-                        // Only a launch that started with cheats gets here.
-                        self.record_run(&facts, true);
+                        self.record_run(&facts, used);
                     }
                     self.tracked = Some((
                         key,
@@ -3333,12 +3347,14 @@ impl RetroArchLaunchState {
                             stop,
                             saves,
                             failure,
+                            used,
                         },
                     ));
+                    self.finish_restart();
                     true
                 } else {
                     self.tracked =
-                        Some((key, RetroArchLaunchStage::RunningCheats { session, stop }));
+                        Some((key, RetroArchLaunchStage::RunningCheats { session, stop, live }));
                     false
                 }
             }
@@ -3434,25 +3450,82 @@ impl RetroArchLaunchState {
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
     }
 
-    /// Says, where a Play with cheats says which cheats it left out, why the
-    /// launch just started for `request` did not apply the game's cheats at
-    /// all. Call after [`Self::start`]; nothing is said for another launch.
-    pub(crate) fn note_cheats_not_applied(&mut self, request: &RetroArchLaunchRequest, note: &str) {
-        let key = RetroArchLaunchKey::from_request(request);
-        if self
-            .tracked
-            .as_ref()
-            .is_some_and(|(tracked, _)| *tracked == key)
-        {
-            self.cheats_left_out = Some((key, CheatsLeftOut::Known(note.to_string())));
-        }
-    }
-
-    /// Stage B: Play with the cheats turned on for this game in EmuWiz's
-    /// cheat library, through the canonical cheat launch (the person's own
+    /// Stage B: Play with the cheats saved for this game in EmuWiz's cheat
+    /// library, those turned on already on and the others ready, through the canonical cheat launch (the person's own
     /// RetroArch settings, saves backed up first). Every refusal happens in
     /// the worker before RetroArch starts.
     pub(crate) fn start_library_cheats(&mut self, request: RetroArchLaunchRequest) {
+        self.start_library(request, None);
+    }
+
+    /// Closes the running game normally, as Stop does, so it writes its own
+    /// save, and starts it again without the cheat `off` (a library id). No
+    /// save state is loaded or written. It is not started again when it did
+    /// not close by itself. `false`: this game is not running with cheats,
+    /// or is already being closed.
+    pub(crate) fn restart_without(&mut self, request: &RetroArchLaunchRequest, off: &str) -> bool {
+        let Some((
+            key,
+            RetroArchLaunchStage::RunningCheats {
+                session,
+                stop,
+                live,
+            },
+        )) = self.tracked.as_mut()
+        else {
+            return false;
+        };
+        if *key != RetroArchLaunchKey::from_request(request) {
+            return false;
+        }
+        let keep = live.as_ref().map_or_else(Vec::new, |live| {
+            live.states()
+                .into_iter()
+                .filter(|s| s.on && !s.once && s.id != off)
+                .map(|s| s.id)
+                .collect()
+        });
+        let Some(process) = session.process_mut() else {
+            return false;
+        };
+        if !stop.close_for_restart(process) {
+            return false;
+        }
+        let off = off.to_string();
+        self.restart = Some((
+            request.clone(),
+            library_cheats::RestartWithout { off, keep },
+        ));
+        true
+    }
+
+    /// After the game of a [`Self::restart_without`] has closed.
+    fn finish_restart(&mut self) {
+        let closed = match &self.tracked {
+            Some((_, RetroArchLaunchStage::ExitedCheats { session, stop, .. })) => Some(
+                !stop.forced()
+                    && session
+                        .receipt()
+                        .process
+                        .as_ref()
+                        .and_then(|process| process.exit.as_ref())
+                        .is_some_and(|exit| exit.success),
+            ),
+            _ => None,
+        };
+        if let Some(closed) = closed
+            && let Some((request, restart)) = self.restart.take()
+            && closed
+        {
+            self.start_library(request, Some(restart));
+        }
+    }
+
+    fn start_library(
+        &mut self,
+        request: RetroArchLaunchRequest,
+        restart: Option<library_cheats::RestartWithout>,
+    ) {
         if self.is_active() {
             return;
         }
@@ -3469,9 +3542,11 @@ impl RetroArchLaunchState {
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
             // The storage answers first, whichever page's button this was.
             let result = crate::storage_gate::before_launch(&request.selected_content_path)
-                .and_then(|()| library_cheats::launch(&request, probe.as_ref(), &environment))
-                .map(|(launched, play)| {
-                    if let Some(note) = library_cheats::left_out_note(&play) {
+                .and_then(|()| {
+                    library_cheats::launch(&request, probe.as_ref(), &environment, restart.as_ref())
+                })
+                .map(|(launched, note)| {
+                    if let Some(note) = note {
                         let _ = note_sender.send(note);
                     }
                     launched
@@ -3582,11 +3657,37 @@ impl RetroArchLaunchState {
     pub(crate) fn tracked_cheat_tracking_warning(&self) -> Option<CheatTrackingNote> {
         let (_, stage) = self.tracked.as_ref()?;
         let (session, running) = match stage {
-            RetroArchLaunchStage::RunningCheats { session, .. } => (session, true),
-            RetroArchLaunchStage::ExitedCheats { session, .. } => (session, false),
+            // Nothing to say about cheats nobody has used.
+            RetroArchLaunchStage::RunningCheats { session, live, .. }
+                if live.as_ref().is_none_or(|live| live.used()) =>
+            {
+                (session, true)
+            }
+            RetroArchLaunchStage::ExitedCheats {
+                session,
+                used: true,
+                ..
+            } => (session, false),
             _ => return None,
         };
         cheat_tracking_warning(session.process()?.cheat_tracking.as_ref()?, running)
+    }
+
+    /// The cheats that can be switched in this game while it runs, for the
+    /// shared switches (`live_cheats`). `None` when it is not running with
+    /// cheats, or they cannot be switched.
+    pub(crate) fn live_cheats_for_content(
+        &self,
+        content: &Path,
+    ) -> Option<&archivefs_core::launch::cheat_runtime_retroarch::live::LiveControls> {
+        match self.tracked.as_ref()? {
+            (key, RetroArchLaunchStage::RunningCheats { live, .. })
+                if key.content_path == content =>
+            {
+                live.as_ref()
+            }
+            _ => None,
+        }
     }
 
     /// Stage B: which turned-on cheats this game's last Play with cheats
@@ -3743,6 +3844,7 @@ impl RetroArchLaunchState {
                     stop,
                     saves,
                     failure,
+                    ..
                 } => {
                     // `poll` on an exited process returns its cached report, so
                     // calling it every frame is cheap and idempotent.
@@ -4972,7 +5074,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's identity changed since it was last checked."
                 }
                 LaunchPreflightErrorKind::UnsupportedProfileKind => {
-                    "The Flatpak RetroArch is supported for plain Play only; this kind of launch needs a native or AppImage RetroArch. Nothing was started."
+                    "This kind of launch needs RetroArch's own program on this computer; the Flatpak RetroArch is supported for Play, with or without cheats. Nothing was started."
                 }
                 LaunchPreflightErrorKind::AppImageMissing => {
                     "The selected RetroArch AppImage is no longer available."

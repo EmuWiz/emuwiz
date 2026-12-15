@@ -184,6 +184,7 @@ fn selection() -> RetroArchCheatSelection {
         start_from_snapshot: false,
         pre_cheat_snapshots: Vec::new(),
         gb_bank1_after_check: Vec::new(),
+        live: Vec::new(),
         expected_core: None,
         expected_executable: None,
         candidates: vec![candidate("lives", 0), candidate("ammo", 1)],
@@ -203,9 +204,12 @@ fn picture_styles_need_no_save_folders_but_save_protection_still_does() {
     // save protection needs are unresolved, but a picture style only needs the
     // settings file, so it must still be found (review thread on #783).
     let world = World::new("display-only", false);
-    let command =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     assert!(real_retroarch_folders(&command, &HostReadOnlyFilesystem, &world.environment).is_err());
     let (config, _shaders) =
         real_retroarch_display_folders(&command, &HostReadOnlyFilesystem, &world.environment)
@@ -244,9 +248,12 @@ fn selected_installation_drives_plain_and_cheat_launches_and_protected_save_path
         crate::launch::execution::RetroArchExecutableBinding::capture(second.clone()).unwrap(),
     );
     let config_before = fs::read(world.real_config()).unwrap();
-    let command =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     assert_eq!(command.executable, second);
     let facts = retroarch_facts(
         &command,
@@ -291,9 +298,12 @@ fn selected_shared_settings_appimage_uses_one_temporary_config_for_cheats() {
     world.request.profile.profile_kind = ProfileKind::AppImage;
     world.request.expected_appimage_executable = Some(appimage.clone());
     let config_before = fs::read(world.real_config()).unwrap();
-    let plain =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let plain = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     assert_eq!(plain.executable, appimage);
     assert_eq!(
         &plain.arguments[..2],
@@ -329,9 +339,13 @@ fn selected_shared_settings_appimage_uses_one_temporary_config_for_cheats() {
     );
     world.request.expected_configuration_file = Some(world.real_config());
     assert_eq!(
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap_err()
-            .kind,
+        preflight_retroarch_cheat_launch(
+            &world.request,
+            &HostReadOnlyFilesystem,
+            &world.environment
+        )
+        .unwrap_err()
+        .kind,
         crate::launch::LaunchPreflightErrorKind::ExecutableSelectionStale
     );
     fs::write(desktop, desktop_before).unwrap();
@@ -602,9 +616,12 @@ impl FlatpakWorld {
     fn new(label: &str, sandbox_line: &str) -> Self {
         let world = World::new(label, true);
         let script = world.root.join("bin/retroarch");
-        let prepared =
-            preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-                .unwrap();
+        let prepared = preflight_retroarch_cheat_launch(
+            &world.request,
+            &HostReadOnlyFilesystem,
+            &world.environment,
+        )
+        .unwrap();
         let body = fs::read_to_string(world.root.join("fixture-retroarch-body.sh")).unwrap();
         let body = body.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n# {sandbox_line}\n"), 1);
         fs::write(&script, body).unwrap();
@@ -786,7 +803,7 @@ fn a_flatpak_launch_without_cheats_is_unchanged_and_needs_no_proof() {
     let f = FlatpakWorld::new("fp-plain", FLATPAK_RUN);
     // No Flatpak metadata at all: a plain launch never consults it.
     assert!(
-        preflight_retroarch_launch(
+        preflight_retroarch_cheat_launch(
             &f.world.request,
             &HostReadOnlyFilesystem,
             &f.world.environment
@@ -1161,9 +1178,12 @@ fn snapshot_trainer_mode_refuses_a_script_frontend_before_materialising() {
     let world = World::new("snapshot-wrapper", true);
     let mut cheats = selection();
     cheats.start_from_snapshot = true;
-    let command =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     // Current preflight rejects scripts itself. Replace the native fixture
     // after preflight to retain coverage of the trainer's final wrapper gate.
     fs::write(&command.executable, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1193,9 +1213,12 @@ fn snapshot_trainer_mode_overrides_auto_state_loading_only_in_scratch() {
     fs::write(world.real_config(), &original).unwrap();
     let mut cheats = selection();
     cheats.start_from_snapshot = true;
-    let mut command =
-        preflight_retroarch_launch(&world.request, &HostReadOnlyFilesystem, &world.environment)
-            .unwrap();
+    let mut command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
     // A harmless real ELF process replaces the fake shell emulator, so the
     // native-frontend gate and full planner/seeding/runtime path are exercised.
     command.executable = fs::canonicalize("/usr/bin/true").unwrap();
@@ -1314,7 +1337,9 @@ fn a_cheat_run_attests_its_own_config_folder_game_and_pre_cheat_snapshots() {
             config.as_os_str().into(),
         ]
     };
-    let attested = cheat_run_attestation(&argv(&config), &root, content, &ids).unwrap();
+    let attested =
+        cheat_run_attestation(&argv(&config), &root, content, &ids, &CheatsUsed::new(true))
+            .unwrap();
     assert_eq!(attested.composed_config, config);
     assert_eq!(attested.launch_root, root);
     assert_eq!(attested.pre_cheat_snapshots, ids);
@@ -1324,14 +1349,36 @@ fn a_cheat_run_attests_its_own_config_folder_game_and_pre_cheat_snapshots() {
     );
     // A config outside the launch folder, or none at all, is not attested.
     let outside = world.root.join("elsewhere/retroarch.cfg");
-    assert!(cheat_run_attestation(&argv(&outside), &root, content, &ids).is_err());
-    assert!(cheat_run_attestation(&argv(&root), &root, content, &ids).is_err());
+    assert!(
+        cheat_run_attestation(
+            &argv(&outside),
+            &root,
+            content,
+            &ids,
+            &CheatsUsed::new(true)
+        )
+        .is_err()
+    );
+    assert!(
+        cheat_run_attestation(&argv(&root), &root, content, &ids, &CheatsUsed::new(true)).is_err()
+    );
     let mut no_config = argv(&config);
     no_config.truncate(4);
-    assert!(cheat_run_attestation(&no_config, &root, content, &ids).is_err());
+    assert!(
+        cheat_run_attestation(&no_config, &root, content, &ids, &CheatsUsed::new(true)).is_err()
+    );
     // A game file that cannot be read is not attested either.
     let missing = world.root.join("content/missing.md");
-    assert!(cheat_run_attestation(&argv(&config), &root, &missing, &ids).is_err());
+    assert!(
+        cheat_run_attestation(
+            &argv(&config),
+            &root,
+            &missing,
+            &ids,
+            &CheatsUsed::new(true)
+        )
+        .is_err()
+    );
 }
 
 /// Owner 2026-12-03: a cheat launch that cannot be witnessed still plays,
@@ -1342,13 +1389,15 @@ fn an_unwitnessed_cheat_launch_says_which_detail_was_missing() {
     let missing = root.path().join("gone.gb");
     let config = root.path().join("cheats-1").join("retroarch.cfg");
     let ids = vec!["pre-cheat-1".to_string()];
-    let why = cheat_run_attestation(&[], root.path(), &missing, &ids).unwrap_err();
+    let why = cheat_run_attestation(&[], root.path(), &missing, &ids, &CheatsUsed::new(true))
+        .unwrap_err();
     assert_eq!(why, "the launch has no settings file of its own");
     let args = vec![
         std::ffi::OsString::from("--config"),
         config.into_os_string(),
     ];
-    let why = cheat_run_attestation(&args, root.path(), &missing, &ids).unwrap_err();
+    let why = cheat_run_attestation(&args, root.path(), &missing, &ids, &CheatsUsed::new(true))
+        .unwrap_err();
     assert_eq!(why, "the game file's fingerprint could not be read");
     let crate::sram_provenance::CheatTracking::Failed(shown) =
         crate::sram_provenance::not_observed(true, &format!("{why}."))
@@ -1363,4 +1412,42 @@ fn an_unwitnessed_cheat_launch_says_which_detail_was_missing() {
         shown.ends_with("the game file's fingerprint could not be read."),
         "{shown}"
     );
+}
+
+#[test]
+fn a_launch_with_cheats_shows_the_remembered_picture_style() {
+    let mut settings = super::super::cheat_launch_plan::RetroArchCheatLaunchSettings {
+        base_config_path: "/l/retroarch.cfg".into(),
+        base_config_contents: "config_save_on_exit = \"true\"\n".into(),
+        cheats_directory: "/l/cheats".into(),
+        extra_arguments: Vec::new(),
+    };
+    let mut arguments: Vec<OsString> = vec!["-L".into(), "/c.so".into(), "/g.md".into()];
+    add_style(
+        std::path::Path::new("/shaders/nearest.slangp"),
+        &mut settings,
+        &mut arguments,
+    );
+    assert_eq!(arguments[3..], ["--set-shader", "/shaders/nearest.slangp"]);
+    // The person's own shape gives way for this launch, and is not saved over:
+    // a key of the launch's own is never written back.
+    let (text, _) = compose_base_config(
+        Some("aspect_ratio_index = \"0\"\nvideo_smooth = \"true\"\n"),
+        &settings.base_config_contents,
+    );
+    assert!(!text.contains("aspect_ratio_index = \"0\""));
+    assert!(text.contains("aspect_ratio_index = \"22\"") && text.contains("video_smooth"));
+}
+
+#[test]
+fn hardcore_is_announced_only_when_achievements_are_on() {
+    let on = "cheevos_enable = \"true\"\n";
+    assert!(asks_for_hardcore(Some(on)));
+    assert!(!asks_for_hardcore(Some(&format!(
+        "{on}cheevos_hardcore_mode_enable = \"false\"\n"
+    ))));
+    assert!(!asks_for_hardcore(Some(
+        "cheevos_hardcore_mode_enable = \"true\"\n"
+    )));
+    assert!(!asks_for_hardcore(None));
 }

@@ -78,12 +78,12 @@ pub enum OutputCapture {
     /// ahead and its output is handled exactly as
     /// [`OutputCapture::StderrStart`].
     Diagnostic,
-    /// A short command connection (Play with cheats, Game Boy work RAM
-    /// bank 1 only): standard input and standard output are each a pipe the
+    /// A command connection (Play with cheats on RetroArch): standard input and standard output are each a pipe the
     /// caller takes once ([`WatchedProcess::take_command_channel`]), for
     /// RetroArch's stdin commands and their replies; standard error is kept
-    /// as with [`OutputCapture::StderrStart`]. The child ignores `SIGPIPE`,
-    /// so a caller that closes its ends early never stops it.
+    /// as with [`OutputCapture::Diagnostic`] (start and end), and its lines
+    /// about switched cheats are handed to the caller as they come. The child
+    /// ignores `SIGPIPE`, so a caller that closes its ends early never stops it.
     CommandChannel,
 }
 
@@ -92,6 +92,37 @@ pub enum OutputCapture {
 pub struct CommandChannel {
     pub stdin: std::process::ChildStdin,
     pub stdout: std::process::ChildStdout,
+    /// Standard error's lines holding `: #` (RetroArch: `Cheat: #0 [on]: ..`).
+    pub switches: Receiver<String>,
+}
+
+/// Passes standard error through unchanged, and sends a copy of each short
+/// line that names a numbered entry. Never waits for the receiver.
+struct SwitchLines<R> {
+    inner: R,
+    line: Vec<u8>,
+    to: mpsc::SyncSender<String>,
+}
+
+impl<R: Read> Read for SwitchLines<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        for &byte in &buffer[..read] {
+            if byte != b'\n' {
+                if self.line.len() < 512 {
+                    self.line.push(byte);
+                }
+                continue;
+            }
+            if self.line.windows(3).any(|w| w == b": #") {
+                let _ = self
+                    .to
+                    .try_send(String::from_utf8_lossy(&self.line).into_owned());
+            }
+            self.line.clear();
+        }
+        Ok(read)
+    }
 }
 
 /// Opens `path` for reading without ever blocking or following a link, and
@@ -1002,8 +1033,17 @@ fn spawn_watched_process_inner(
         on_start(pid);
     }
     let stderr = child.stderr.take();
+    let mut switch_lines = None;
     let command_channel = match (child.stdin.take(), child.stdout.take()) {
-        (Some(stdin), Some(stdout)) => Some(CommandChannel { stdin, stdout }),
+        (Some(stdin), Some(stdout)) => {
+            let (to, switches) = mpsc::sync_channel(256);
+            switch_lines = Some(to);
+            Some(CommandChannel {
+                stdin,
+                stdout,
+                switches,
+            })
+        }
         _ => None,
     };
 
@@ -1018,7 +1058,18 @@ fn spawn_watched_process_inner(
                 PROCESS_STDERR_CAPTURE_LIMIT,
                 DIAGNOSTIC_TAIL_CAPTURE_LIMIT,
             ),
-            None => stderr.map(read_bounded_stderr).unwrap_or_default(),
+            None => match (stderr, switch_lines) {
+                (Some(inner), Some(to)) => read_start_and_end(
+                    SwitchLines {
+                        inner,
+                        line: Vec::new(),
+                        to,
+                    },
+                    PROCESS_STDERR_CAPTURE_LIMIT,
+                    DIAGNOSTIC_TAIL_CAPTURE_LIMIT,
+                ),
+                (stderr, _) => stderr.map(read_bounded_stderr).unwrap_or_default(),
+            },
         };
         let status = child.wait();
         super::process_log::record_exit(log_sequence, &status);

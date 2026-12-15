@@ -1,4 +1,7 @@
 //! Explicit POKE choices at the existing RetroArch launch boundary.
+use archivefs_core::cheat_finder::cheat_store::CheatStore;
+use archivefs_core::cheat_finder::retroarch_stdin::{build_check, flatpak::own_program};
+use archivefs_core::cheat_finder::verified_builds::VerifiedBuilds;
 use archivefs_core::classic_trainer_evidence::launch::{self, PokeLaunchPreview};
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::{DiscoveryEnvironment, ProfileKind};
@@ -6,7 +9,7 @@ use archivefs_core::launch::cheat_runtime_retroarch::{
     RetroArchCheatLaunch, RetroArchCheatSelection,
 };
 use archivefs_core::launch::libretro_probe::ProbeLauncher;
-use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
+use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_cheat_launch};
 use eframe::egui;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -70,8 +73,8 @@ impl Chooser {
                 ui.label(format!("Last requested POKEs: {}", self.requested.join(", ")));
             }
             ui.label("Verified association does not prove gameplay compatibility. Prepared cheat files and a started emulator do not confirm activation. Ordinary Play remains available.");
-            if request.profile.profile_kind != ProfileKind::Native || request.core_stem != "fuse" {
-                ui.label("Trainer activation is blocked for this emulator configuration. Select native RetroArch with the verified Fuse core.");
+            if !takes_trainers(request) {
+                ui.label("Trainer activation is blocked for this emulator configuration. Select RetroArch (not an AppImage) with the Fuse core.");
                 return;
             }
             ui.add_enabled_ui(!busy, |ui| {
@@ -141,6 +144,13 @@ impl Chooser {
     }
 }
 
+fn takes_trainers(request: &RetroArchLaunchRequest) -> bool {
+    matches!(
+        request.profile.profile_kind,
+        ProfileKind::Native | ProfileKind::Flatpak
+    ) && request.core_stem == "fuse"
+}
+
 pub(super) fn launch(
     request: &RetroArchLaunchRequest,
     selected: &Selection,
@@ -150,24 +160,27 @@ pub(super) fn launch(
     if !selected.acknowledged || &selected.request != request {
         return Err("Trainer review approval is absent or stale; select and review again.".into());
     }
-    if request.profile.profile_kind != ProfileKind::Native
-        || request.core_stem != "fuse"
+    if !takes_trainers(request)
         || request.expected_platform_id != "ZX Spectrum"
         || request.selected_content_path != selected.preview.game_path()
     {
         return Err("Trainer activation refused: game or emulator selection changed. Ordinary Play is available.".into());
     }
-    let command = preflight_retroarch_launch(request, &HostReadOnlyFilesystem, environment)
+    let command = preflight_retroarch_cheat_launch(request, &HostReadOnlyFilesystem, environment)
         .map_err(|e| format!("Trainer launch preflight refused: {e:?}"))?;
     let (game, roots) =
         crate::gui_v2::classic_trainers::current_launch_evidence(&request.selected_content_path)?;
+    let builds = VerifiedBuilds::at(&CheatStore::default_root()?);
     let mut prepared = launch::prepare(
         &selected.preview,
         &game,
         &roots,
         &command.selection.core_library,
-        &command.executable,
+        &own_program(&command.executable)?,
         &selected.entries,
+        &|retroarch, core, exe_sha, core_sha| {
+            build_check::trainers_work(retroarch, core, exe_sha, core_sha, &builds)
+        },
     )?;
     // Preserve the assessor's NeedsReview state. Only this explicit, scoped
     // user acknowledgement authorizes the existing planner's review gate.
@@ -187,6 +200,7 @@ pub(super) fn launch(
             start_from_snapshot: true,
             pre_cheat_snapshots: Vec::new(),
             gb_bank1_after_check: Vec::new(),
+            live: Vec::new(),
         },
         probe,
         environment,
@@ -421,7 +435,7 @@ mod tests {
     #[test]
     fn unsupported_profile_never_offers_an_activation_button() {
         let (_dir, mut request, _) = fixture();
-        request.profile.profile_kind = ProfileKind::Flatpak;
+        request.profile.profile_kind = ProfileKind::AppImage;
         let ctx = egui::Context::default();
         let mut chooser = Chooser::default();
         frame(&mut chooser, &ctx, &request, vec![]);

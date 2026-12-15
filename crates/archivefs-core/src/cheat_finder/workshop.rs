@@ -1539,9 +1539,10 @@ impl Workshop {
             format!(
                 "Stopped holding {address:#06x} (held {} s; put back {} times after the game \
                  changed it). It holds {now} now, and the game may change it again. Restore \
-                 original puts back {original}.",
+                 original puts back {original}.{}",
                 f.since.elapsed().as_secs(),
-                f.corrected
+                f.corrected,
+                copy_hint(f.corrected, f.since.elapsed())
             ),
             json!({"event": "unfreeze", "released": 1, "address": format!("{address:#06x}"),
                    "value": now, "ticks": f.ticks, "corrected": f.corrected,
@@ -2155,7 +2156,12 @@ impl Workshop {
         let text = match seen {
             Seen::Yes => format!(
                 "Noted: the value stayed fixed when the game tried to change it (put back \
-                 {tried} times). You can save this as a cheat."
+                 {}). You can save this as a cheat.",
+                if tried == 1 {
+                    "once".to_owned()
+                } else {
+                    format!("{tried} times")
+                }
             ),
             Seen::No => "Noted: the value did not stay fixed. It is not saved as a cheat: \
                          unfreeze it, then try another place or restore the original."
@@ -2609,9 +2615,21 @@ impl Workshop {
     }
 
     /// §9.3: recorded with the running core, or one measured compatible,
-    /// or (W6) re-verified here on it, for this cheat only.
+    /// or (W6) re-verified here on it, for this cheat only; or both cores'
+    /// addresses were proved the same.
     fn offered(&self, c: &SavedCheat) -> bool {
-        c.verified_for(self.running_core.as_deref())
+        let Some(running) = self.running_core.as_deref() else {
+            return false;
+        };
+        c.verified_for(Some(running))
+            || self.store_root.as_ref().is_ok_and(|root| {
+                super::retroarch_stdin::build_check::carries_over(
+                    &c.profile,
+                    &c.core_sha256,
+                    running,
+                    &super::verified_builds::VerifiedBuilds::at(root),
+                )
+            })
     }
 
     /// W6: may this cheat be chosen for play here? Verified, this machine,
@@ -3723,9 +3741,31 @@ fn prove_first(
     set().map(Some)
 }
 
+/// A place the game rewrites all the time is mostly a copy of the real
+/// value (measured: Bombfusion on the CPC, 1782 times in 149 s while the
+/// lives went on falling), so holding it does not hold what is on screen.
+fn copy_hint(corrected: u64, held: Duration) -> &'static str {
+    if corrected >= 30 && corrected >= held.as_secs().saturating_mul(4) {
+        " The game writes this place again all the time, so it may be only a copy: if what you \
+         see still changes, try another place from the list."
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_rewritten_all_the_time_is_called_a_possible_copy() {
+        let after = |n, secs| copy_hint(n, Duration::from_secs(secs));
+        assert!(after(1782, 149).contains("only a copy"));
+        // Lives put back once per death, and a timer once per second.
+        assert_eq!(after(3, 87), "");
+        assert_eq!(after(60, 60), "");
+        assert_eq!(after(10, 1), "");
+    }
 
     fn no_library() -> Result<Vec<PathBuf>, String> {
         Ok(Vec::new())
