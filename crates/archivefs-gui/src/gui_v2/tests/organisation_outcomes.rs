@@ -1356,3 +1356,126 @@ fn history_describes_a_rename_with_folder_and_saves_in_plain_words() {
         Some("Renamed 2 games with 1 folder and 1 save (approved in Mr Wizzy's chat)")
     );
 }
+
+/// An Undo that paused (library busy) and was then finished from Rename Games
+/// must not leave History saying "Latest Undo attempt - Needs attention" or
+/// Activity counting a job that needs attention: the Undo did finish.
+#[test]
+fn an_undo_finished_from_rename_games_settles_the_paused_attempt() {
+    use super::super::activity::{CancelPolicy, Phase};
+    let context = egui::Context::default();
+    let mut app = super::fixture(&context);
+    let paused = app.activity.queue_with(
+        "Undoing game organisation",
+        Route::Section(Section::History),
+        CancelPolicy::NotCancellable,
+    );
+    app.activity.start(paused);
+    app.activity.finish(
+        paused,
+        "Undo paused because your library was busy loading.".into(),
+        Some("database is locked".into()),
+    );
+    app.history_view.undo_attempts.insert("tx-1".into(), paused);
+    app.history_view
+        .undo_attempts
+        .insert("tx-other".into(), paused + 1000);
+    assert_eq!(
+        app.activity.failed(),
+        1,
+        "the paused attempt needs attention"
+    );
+
+    // Finishing the Undo from Rename Games records which transaction it undid.
+    app.rename_rule.undone_transactions.push("tx-1".into());
+    app.settle_earlier_undo_attempts();
+
+    assert_eq!(
+        app.activity.failed(),
+        0,
+        "nothing is left needing attention"
+    );
+    assert_eq!(app.activity.jobs[&paused].phase, Phase::Superseded);
+    assert!(
+        app.activity.jobs[&paused]
+            .summary
+            .contains("finished from Rename Games"),
+        "{}",
+        app.activity.jobs[&paused].summary
+    );
+    assert!(!app.history_view.undo_attempts.contains_key("tx-1"));
+    assert!(
+        app.history_view.undo_attempts.contains_key("tx-other"),
+        "another entry's attempt is untouched"
+    );
+    assert!(app.rename_rule.undone_transactions.is_empty());
+}
+
+/// A job that is still running, or that failed for another reason on a
+/// different transaction, is never settled by an unrelated Undo.
+#[test]
+fn settling_only_resolves_failed_attempts() {
+    use super::super::activity::{CancelPolicy, Phase};
+    let context = egui::Context::default();
+    let mut app = super::fixture(&context);
+    let running = app.activity.queue_with(
+        "Undoing game organisation",
+        Route::Section(Section::History),
+        CancelPolicy::NotCancellable,
+    );
+    app.activity.start(running);
+    app.history_view
+        .undo_attempts
+        .insert("tx-1".into(), running);
+    app.rename_rule.undone_transactions.push("tx-1".into());
+    app.settle_earlier_undo_attempts();
+    assert_eq!(
+        app.activity.jobs[&running].phase,
+        Phase::Running,
+        "a running Undo is left alone"
+    );
+}
+
+/// Another entry's Undo that really failed keeps needing attention, with its
+/// own text, when an unrelated Undo finishes from Rename Games.
+#[test]
+fn finishing_one_undo_leaves_another_entrys_failed_attempt_needing_attention() {
+    use super::super::activity::{CancelPolicy, Phase};
+    let context = egui::Context::default();
+    let mut app = super::fixture(&context);
+    let failed_attempt = |app: &mut super::super::App, transaction: &str, reason: &str| {
+        let job = app.activity.queue_with(
+            "Undoing game organisation",
+            Route::Section(Section::History),
+            CancelPolicy::NotCancellable,
+        );
+        app.activity.start(job);
+        app.activity
+            .finish(job, reason.into(), Some("technical detail".into()));
+        app.history_view
+            .undo_attempts
+            .insert(transaction.into(), job);
+        job
+    };
+    let finished_later = failed_attempt(&mut app, "tx-1", "Undo paused: library busy.");
+    let unrelated = failed_attempt(&mut app, "tx-2", "Undo could not finish safely.");
+    assert_eq!(app.activity.failed(), 2);
+
+    app.rename_rule.undone_transactions.push("tx-1".into());
+    app.settle_earlier_undo_attempts();
+
+    assert_eq!(app.activity.jobs[&finished_later].phase, Phase::Superseded);
+    assert_eq!(app.activity.jobs[&unrelated].phase, Phase::Failed);
+    assert_eq!(
+        app.activity.jobs[&unrelated].summary,
+        "Undo could not finish safely."
+    );
+    assert_eq!(app.activity.jobs[&unrelated].technical, "technical detail");
+    assert_eq!(
+        app.activity.failed(),
+        1,
+        "only the unrelated one still counts"
+    );
+    assert_eq!(app.history_view.undo_attempts.get("tx-2"), Some(&unrelated));
+    assert!(!app.history_view.undo_attempts.contains_key("tx-1"));
+}

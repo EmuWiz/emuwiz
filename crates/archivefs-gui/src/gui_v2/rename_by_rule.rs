@@ -245,6 +245,9 @@ pub(super) struct RuleState {
     pub previewed_at: Option<std::time::Instant>,
     last_paths: Vec<std::path::PathBuf>,
     undoing: Option<Receiver<Result<String, String>>>,
+    /// Transactions an Undo from this page has just finished; the app settles
+    /// any earlier failed or paused Undo attempt History still shows for them.
+    pub(super) undone_transactions: Vec<String>,
     previewing: Option<Receiver<PreviewMsg>>,
     apply_control: Option<std::sync::Arc<PreviewControl>>,
     /// Games per Apply batch; 0 means [`APPLY_CHUNK`] (a test sets it small).
@@ -628,6 +631,8 @@ impl RuleState {
                 match result {
                     Ok(message) => {
                         self.message = Some(message);
+                        self.undone_transactions
+                            .extend(self.last_transaction.iter().cloned());
                         self.last_transaction.clear();
                         self.rows.clear();
                         return Some(std::mem::take(&mut self.last_paths));
@@ -760,6 +765,16 @@ impl RuleState {
     }
 
     /// Starts the one Undo of the last Apply on a worker.
+    /// Drops the transactions History reports as undone. They were undone
+    /// from History, so this page must stop offering "Undo this rename" for
+    /// them. Others stay. Returns whether anything was dropped.
+    pub(super) fn forget_undone(&mut self, undone: &std::collections::BTreeSet<&str>) -> bool {
+        let before = self.last_transaction.len();
+        self.last_transaction
+            .retain(|id| !undone.contains(id.as_str()));
+        self.last_transaction.len() != before
+    }
+
     pub fn start_undo(&mut self) {
         if self.last_transaction.is_empty() {
             return;
@@ -948,6 +963,19 @@ impl App {
     /// keeps Activity saying that an Apply is running.
     pub(super) fn poll_rename_rule(&mut self, ctx: &egui::Context) {
         let finished = self.rename_rule.poll();
+        self.settle_earlier_undo_attempts();
+        if !self.rename_rule.last_transaction.is_empty() {
+            let undone: std::collections::BTreeSet<&str> = self
+                .history_view
+                .entries
+                .iter()
+                .filter(|entry| entry.outcome == super::history_view::Outcome::Undone)
+                .map(|entry| entry.transaction_id.as_str())
+                .collect();
+            if !undone.is_empty() && self.rename_rule.forget_undone(&undone) {
+                ctx.request_repaint();
+            }
+        }
         self.track_rename_activity();
         if let Some(renamed) = finished {
             if !renamed.is_empty() {
@@ -958,6 +986,20 @@ impl App {
         }
         if self.rename_rule.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// An Undo that paused (library busy) and was finished from Rename Games
+    /// leaves History pointing at the paused attempt and Activity counting it
+    /// as needing attention. Once the Undo has really finished, say so there.
+    pub(super) fn settle_earlier_undo_attempts(&mut self) {
+        for transaction in std::mem::take(&mut self.rename_rule.undone_transactions) {
+            if let Some(job) = self.history_view.undo_attempts.remove(&transaction) {
+                self.activity.resolve_failed(
+                    job,
+                    "This Undo paused earlier and was finished from Rename Games. Nothing is left to do.".into(),
+                );
+            }
         }
     }
 
@@ -3120,5 +3162,38 @@ mod tests {
             archivefs_core::dat::rom_organisation::playlist_follow::natural_key(id)
         });
         assert_eq!(ids, ["bulk-1", "bulk-9", "bulk-10", "bulk-100"]);
+    }
+}
+
+#[cfg(test)]
+mod forget_undone_tests {
+    use super::RuleState;
+    use std::collections::BTreeSet;
+
+    fn state(ids: &[&str]) -> RuleState {
+        RuleState {
+            last_transaction: ids.iter().map(|id| id.to_string()).collect(),
+            ..RuleState::default()
+        }
+    }
+
+    /// Undone from History: the Rename page stops offering Undo for that
+    /// rename, and keeps offering it for renames History did not undo.
+    #[test]
+    fn a_rename_undone_in_history_is_no_longer_offered_for_undo_here() {
+        let mut page = state(&["a", "b", "c"]);
+        assert!(page.forget_undone(&BTreeSet::from(["b", "zzz"])));
+        assert_eq!(page.last_transaction, ["a", "c"], "unrelated ones stay");
+        assert!(!page.forget_undone(&BTreeSet::from(["other"])));
+        assert_eq!(page.last_transaction, ["a", "c"]);
+        assert!(page.forget_undone(&BTreeSet::from(["a", "c"])));
+        assert!(page.last_transaction.is_empty(), "no Undo button is left");
+    }
+
+    #[test]
+    fn nothing_undone_changes_nothing() {
+        let mut page = state(&["a"]);
+        assert!(!page.forget_undone(&BTreeSet::new()));
+        assert_eq!(page.last_transaction, ["a"]);
     }
 }
