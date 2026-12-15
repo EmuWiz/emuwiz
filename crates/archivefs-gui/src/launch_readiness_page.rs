@@ -5047,7 +5047,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's identity changed since it was last checked."
                 }
                 LaunchPreflightErrorKind::UnsupportedProfileKind => {
-                    "The Flatpak RetroArch is supported for plain Play only; this kind of launch needs a native or AppImage RetroArch. Nothing was started."
+                    "This kind of launch needs RetroArch's own program on this computer; the Flatpak RetroArch is supported for Play, with or without cheats. Nothing was started."
                 }
                 LaunchPreflightErrorKind::AppImageMissing => {
                     "The selected RetroArch AppImage is no longer available."
