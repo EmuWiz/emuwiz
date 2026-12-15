@@ -1443,7 +1443,7 @@ fn finishing_one_undo_leaves_another_entrys_failed_attempt_needing_attention() {
     use super::super::activity::{CancelPolicy, Phase};
     let context = egui::Context::default();
     let mut app = super::fixture(&context);
-    let mut failed_attempt = |app: &mut super::super::App, transaction: &str, reason: &str| {
+    let failed_attempt = |app: &mut super::super::App, transaction: &str, reason: &str| {
         let job = app.activity.queue_with(
             "Undoing game organisation",
             Route::Section(Section::History),
