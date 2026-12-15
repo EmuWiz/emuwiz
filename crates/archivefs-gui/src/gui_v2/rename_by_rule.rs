@@ -245,6 +245,9 @@ pub(super) struct RuleState {
     pub previewed_at: Option<std::time::Instant>,
     last_paths: Vec<std::path::PathBuf>,
     undoing: Option<Receiver<Result<String, String>>>,
+    /// Transactions an Undo from this page has just finished; the app settles
+    /// any earlier failed or paused Undo attempt History still shows for them.
+    pub(super) undone_transactions: Vec<String>,
     previewing: Option<Receiver<PreviewMsg>>,
     apply_control: Option<std::sync::Arc<PreviewControl>>,
     /// Games per Apply batch; 0 means [`APPLY_CHUNK`] (a test sets it small).
@@ -628,6 +631,8 @@ impl RuleState {
                 match result {
                     Ok(message) => {
                         self.message = Some(message);
+                        self.undone_transactions
+                            .extend(self.last_transaction.iter().cloned());
                         self.last_transaction.clear();
                         self.rows.clear();
                         return Some(std::mem::take(&mut self.last_paths));
@@ -948,6 +953,7 @@ impl App {
     /// keeps Activity saying that an Apply is running.
     pub(super) fn poll_rename_rule(&mut self, ctx: &egui::Context) {
         let finished = self.rename_rule.poll();
+        self.settle_earlier_undo_attempts();
         self.track_rename_activity();
         if let Some(renamed) = finished {
             if !renamed.is_empty() {
@@ -958,6 +964,20 @@ impl App {
         }
         if self.rename_rule.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// An Undo that paused (library busy) and was finished from Rename Games
+    /// leaves History pointing at the paused attempt and Activity counting it
+    /// as needing attention. Once the Undo has really finished, say so there.
+    pub(super) fn settle_earlier_undo_attempts(&mut self) {
+        for transaction in std::mem::take(&mut self.rename_rule.undone_transactions) {
+            if let Some(job) = self.history_view.undo_attempts.remove(&transaction) {
+                self.activity.resolve_failed(
+                    job,
+                    "This Undo paused earlier and was finished from Rename Games. Nothing is left to do.".into(),
+                );
+            }
         }
     }
 
