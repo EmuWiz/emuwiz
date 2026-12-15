@@ -2170,6 +2170,8 @@ pub fn official_metadata_url(
         InventoryEmulator::Mame
         | InventoryEmulator::ShadPs4
         | InventoryEmulator::Flycast
+        | InventoryEmulator::Hatari
+        | InventoryEmulator::FsUae
         | InventoryEmulator::Stella => None,
         InventoryEmulator::Dolphin => {
             Some("https://api.github.com/repos/dolphin-emu/dolphin/releases/latest")
