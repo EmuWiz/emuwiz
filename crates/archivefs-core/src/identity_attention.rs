@@ -356,8 +356,41 @@ mod tests {
     #[test]
     fn a_system_without_a_reference_source_is_information() {
         assert_eq!(
-            classify_identity(&facts(Some("MSX"), "msx/Game.rom"), None),
+            classify_identity(&facts(Some("Thomson MO"), "mo/Game.k7"), None),
             IdentityAttention::Informational(InformationalReason::NoReferenceSource)
+        );
+    }
+
+    /// 0.10.2: Archimedes (and the other reviewed older computers) with a
+    /// TOSEC or No-Intro catalogue installed is an ordinary "can be matched"
+    /// system, so an unmatched game reads "no match", not "no reference source".
+    #[test]
+    fn archimedes_and_older_computers_are_matched_not_reference_less() {
+        let tosec = ReferenceInventory {
+            ecosystems: vec![DatEcosystem::Tosec],
+            ..ReferenceInventory::default()
+        };
+        for platform in [
+            "Acorn Archimedes",
+            "MSX",
+            "MSX2",
+            "DOS",
+            "Oric",
+            "Macintosh",
+        ] {
+            let game = facts(Some(platform), "x/Game.adf");
+            assert_eq!(
+                classify_identity(&game, Some(&tosec)),
+                IdentityAttention::ActionAvailable,
+                "{platform}"
+            );
+        }
+        assert_eq!(
+            classify_identity(
+                &facts(Some("Acorn Archimedes"), "arc/Game.adf"),
+                Some(&ReferenceInventory::default())
+            ),
+            IdentityAttention::SetupRequired(DatEcosystem::Tosec)
         );
     }
 

@@ -1,0 +1,21 @@
+# Catalogue manager (0.10.2) - acceptance criteria
+
+From an ordinary person's point of view, on the one Catalogues page (DATs & Verification):
+
+1. At a glance: counts of installed / up to date / outdated / missing / failed catalogues.
+2. One "Update All" checks and updates every downloadable catalogue. A source that fails
+   (for example Redump's Xbox BIOS link) shows a plain sentence with Retry and an Import
+   alternative; every other source still updates; the installed copy is never touched by a failure.
+3. One switch "Update all automatically every week" plus each source's own switch. Manual import stays.
+4. "Import TOSEC pack (ZIP)" or "(folder)" in one step: only DAT files are unpacked, groups for the
+   systems in the library are pre-ticked as "suggested for your library" (untick any), and staged.
+   Activation stays explicit. No-Intro ZIP import is unchanged.
+5. "Your systems": every system in the library is listed as installed and working / available to
+   install / download failed / manual import only (with the provider link) / no suitable catalogue known.
+   Recognising a platform alone is not support.
+6. An unmatched game on Acorn Archimedes, MSX, MSX2, DOS, Macintosh, Oric, CD32 or CDTV reads "no match",
+   not "Needs catalogue data", once a suitable catalogue is installed.
+
+Never changed: revision history, rollback, verification protections, existing evidence, game files.
+Limits: No-Intro and TOSEC only allow browser downloads (no scraping); a "newer pack may exist"
+notice needs pack age, shown as a reminder to check the provider's page.

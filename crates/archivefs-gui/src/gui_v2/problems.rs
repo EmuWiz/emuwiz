@@ -1107,7 +1107,7 @@ pub(in crate::gui_v2) mod tests {
     fn informational_identity_rows_do_not_count_as_attention() {
         let summary = identity_summary(
             vec![
-                platform_game(1, "Mystery", "MSX"),
+                platform_game(1, "Mystery", "Thomson MO"),
                 platform_game(2, "Cool Demo (Homebrew)", "NES"),
                 platform_game(3, "pacman", "Arcade"),
             ],
@@ -1118,6 +1118,18 @@ pub(in crate::gui_v2) mod tests {
         assert_eq!(summary.actionable_count(), 0);
         assert_eq!(summary.count(Severity::NeedsAttention), 0);
         assert_eq!(summary.count(Severity::Informational), 3);
+    }
+
+    /// MSX (reviewed in 0.10.2) behaves like any other system with a
+    /// reference catalogue: many unmatched games are ONE grouped action, not
+    /// one attention item per game.
+    #[test]
+    fn a_reviewed_older_computer_groups_its_unmatched_games_into_one_action() {
+        let games: Vec<_> = (1..=40)
+            .map(|id| platform_game(id, &format!("Game {id}"), "MSX"))
+            .collect();
+        let summary = identity_summary(games, None, &[]);
+        assert_eq!(summary.problems.len(), 1);
     }
 
     #[test]

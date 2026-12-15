@@ -500,7 +500,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         if view.update_health.is_empty() {
             ui.label("No installed catalogues.");
         }
-        egui::CollapsingHeader::new("Read-only update-all plan").default_open(true).show(ui, |ui| {
+        egui::CollapsingHeader::new("Details for each catalogue").default_open(false).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("dat-health-overview").max_height(340.0).show(ui, |ui| {
                 for (index, row) in view.update_health.iter().enumerate() {
                     ui.push_id(index, |ui| {

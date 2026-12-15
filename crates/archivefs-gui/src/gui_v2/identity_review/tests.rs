@@ -949,7 +949,8 @@ fn not_found_from_another_systems_catalogue_is_not_shown_as_evidence() {
         known(State::NoMatch, None),
         &["Nintendo - Game Boy Advance"],
     );
-    let pc88 = game(1, "x.zip", "NEC PC-8801");
+    // A system with no reviewed catalogue source (still fail-closed).
+    let pc88 = game(1, "x.zip", "Thomson MO");
     let shown = review_for(&pc88, &ctx(), Some(&gba));
     assert_eq!(
         shown.state,
@@ -1119,7 +1120,7 @@ mod platform_fit_through_review {
     #[test]
     fn mismatched_negative_is_ignored_and_probable_stays_visible() {
         let gba_names = ["Nintendo - Game Boy Advance"];
-        let pc88 = game(1, "x.zip", "NEC PC-8801");
+        let pc88 = game(1, "x.zip", "Thomson MO");
         let no_match = header(known(State::NoMatch, None), &gba_names);
         assert_eq!(
             review_for(&pc88, &ctx(), Some(&no_match)).state,

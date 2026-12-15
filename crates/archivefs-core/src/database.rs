@@ -77,6 +77,7 @@ mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
 mod installed_games;
+mod library_platforms;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
