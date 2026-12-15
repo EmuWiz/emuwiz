@@ -728,9 +728,20 @@ mod tests {
                 ..
             }
         ));
+        // Known to the registry but still without a reviewed source.
+        for platform in ["Thomson MO", "PC-98", "FM Towns", "Enterprise"] {
+            assert!(
+                matches!(
+                    expected_authoritative_coverage(Some(platform)),
+                    PlatformCoverageExpectation::NoKnownAuthoritativeSource { .. }
+                ),
+                "{platform}"
+            );
+        }
+        // MSX was reviewed in 0.10.2 and now has its TOSEC expectation.
         assert!(matches!(
             expected_authoritative_coverage(Some("MSX")),
-            PlatformCoverageExpectation::NoKnownAuthoritativeSource { .. }
+            PlatformCoverageExpectation::ExpectedAuthoritativeSource { .. }
         ));
     }
 
