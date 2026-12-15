@@ -436,6 +436,31 @@ pub fn follow_gamelists_and_record(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
+    follow_gamelists_stage(
+        es_de_root,
+        rom_roots,
+        es_de_running,
+        journal_dir,
+        history_ids,
+        history_ids,
+        kind,
+        moves,
+    )
+}
+
+/// [`follow_gamelists_and_record`] reading what was recorded under
+/// `history_ids` and recording the outcome under `record_ids`.
+#[allow(clippy::too_many_arguments)]
+fn follow_gamelists_stage(
+    es_de_root: &Path,
+    rom_roots: &[PathBuf],
+    es_de_running: bool,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    record_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
     use crate::es_de_gamelist_relink as es_de;
     if moves.is_empty() || !es_de_root.join("gamelists").is_dir() {
         return None;
@@ -455,7 +480,7 @@ pub fn follow_gamelists_and_record(
         .chain(record_event_for(
             Target::EsDe,
             journal_dir,
-            history_ids,
+            record_ids,
             kind,
             moves,
             &report,
@@ -575,27 +600,53 @@ pub fn follow_folder_and_record(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
+    follow_folder_stage(
+        FollowStage::All,
+        es_de_running,
+        journal_dir,
+        history_ids,
+        history_ids,
+        kind,
+        moves,
+    )
+}
+
+/// [`follow_folder_and_record`] for one [`FollowStage`].
+fn follow_folder_stage(
+    stage: FollowStage,
+    es_de_running: bool,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    record_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
     use crate::es_de_media_follow as media;
     let plan = match kind {
+        // The lists are re-pointed by their own stage, after the artwork.
+        _ if stage == FollowStage::Lists => media::MediaPlan::default(),
         FollowKind::Follow => crate::rom_folder_media::plan(moves),
         // Beside the games, the file must also be in that game's folder.
-        FollowKind::Undo => media::undo_plan(
-            &of_games(
-                recorded_artwork(Target::RomMedia, journal_dir, history_ids),
-                moves,
+        FollowKind::Undo => {
+            let folders = base_folders(moves);
+            media::undo_plan(
+                &of_games(
+                    recorded_artwork(Target::RomMedia, journal_dir, history_ids),
+                    moves,
+                )
+                .into_iter()
+                .filter(|(_, to, _)| folders.iter().any(|folder| to.starts_with(folder)))
+                .collect::<Vec<_>>(),
             )
-            .into_iter()
-            .filter(|(_, to, _)| {
-                base_folders(moves)
-                    .iter()
-                    .any(|folder| to.starts_with(folder))
-            })
-            .collect::<Vec<_>>(),
-        ),
+        }
     };
     let lists = lists_beside(moves);
     let has_media = !plan.renames.is_empty() || !plan.refused.is_empty();
     if !has_media && lists.is_empty() {
+        return None;
+    }
+    if es_de_running && stage == FollowStage::Lists {
+        // The artwork stage said so, and recorded it.
         return None;
     }
     if es_de_running {
@@ -667,6 +718,9 @@ pub fn follow_folder_and_record(
             &report,
         ));
     }
+    if stage == FollowStage::Artwork {
+        return (!lines.is_empty()).then(|| lines.join(" "));
+    }
     let report = relink_folder_gamelists(&lists, &pointed);
     if report.items > 0 {
         lines.push(format!(
@@ -682,7 +736,7 @@ pub fn follow_folder_and_record(
         lines.extend(record_event_for(
             Target::RomGamelist,
             journal_dir,
-            history_ids,
+            record_ids,
             kind,
             moves,
             &report,
@@ -764,15 +818,14 @@ fn renamed_before(
 ) -> BTreeMap<PathBuf, PathBuf> {
     let recorded = recorded_artwork(Target::RomMedia, journal_dir, history_ids);
     let recorded: Vec<(PathBuf, PathBuf)> = match kind {
-        FollowKind::Follow => recorded
-            .into_iter()
-            .filter(|(from, to, _)| {
-                moves.iter().any(|(old, new)| {
-                    old.file_stem() == from.file_stem() && new.file_stem() == to.file_stem()
-                })
-            })
-            .map(|(from, to, _)| (from, to))
-            .collect(),
+        FollowKind::Follow => {
+            let pairs = stem_pairs(moves.iter());
+            recorded
+                .into_iter()
+                .filter(|(from, to, _)| pairs.contains(&(stem_of(from), stem_of(to))))
+                .map(|(from, to, _)| (from, to))
+                .collect()
+        }
         FollowKind::Undo => of_games(recorded, moves)
             .into_iter()
             .map(|(from, to, _)| (to, from))
@@ -861,13 +914,25 @@ fn of_games(
     recorded: Vec<(PathBuf, PathBuf, (u64, u64, u64))>,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Vec<(PathBuf, PathBuf, (u64, u64, u64))> {
+    // Each recorded file against every move would be quadratic in a bulk
+    // rename of thousands of games: look the stems up in a set instead.
+    let pairs = stem_pairs(moves.iter().map(|(new, old)| (old, new)));
     recorded
         .into_iter()
-        .filter(|(from, to, _)| {
-            moves.iter().any(|(new, old)| {
-                new.file_stem() == to.file_stem() && old.file_stem() == from.file_stem()
-            })
-        })
+        .filter(|(from, to, _)| pairs.contains(&(stem_of(from), stem_of(to))))
+        .collect()
+}
+
+fn stem_of(path: &Path) -> Option<std::ffi::OsString> {
+    path.file_stem().map(std::ffi::OsString::from)
+}
+
+/// The (old stem, new stem) of each move, for a quick look-up.
+fn stem_pairs<'a>(
+    moves: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)>,
+) -> std::collections::HashSet<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)> {
+    moves
+        .map(|(old, new)| (stem_of(old), stem_of(new)))
         .collect()
 }
 
@@ -991,6 +1056,11 @@ pub fn finish_follows(
         .map(|id| events_of(journal_dir, id).len())
         .collect();
     let mut lines = Vec::new();
+    // Many batches: the artwork follows batch by batch, then each list is
+    // re-pointed once for all of them (see [`FollowStage`]).
+    let staged = ids.len() > 1;
+    // (history id, moves) of the batches whose lists are still to follow.
+    let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             clear_follow_pending(journal_dir, id);
@@ -1001,15 +1071,50 @@ pub fn finish_follows(
         if forward.is_empty() && back.is_empty() {
             clear_follow_pending(journal_dir, id);
         }
-        for (kind, moves) in [(FollowKind::Undo, back), (FollowKind::Follow, forward)] {
-            lines.extend(follow_in_home_locked(
-                home,
-                journal_dir,
-                &[id.as_str()],
-                kind,
-                &moves,
-            ));
+        for (slot, (kind, moves)) in [(FollowKind::Undo, back), (FollowKind::Follow, forward)]
+            .into_iter()
+            .enumerate()
+        {
+            if staged && !moves.is_empty() {
+                lines.extend(follow_in_home_locked(
+                    FollowStage::Artwork,
+                    home,
+                    journal_dir,
+                    &[id.as_str()],
+                    kind,
+                    &moves,
+                ));
+                later[slot].push((id.as_str(), moves));
+            } else {
+                lines.extend(follow_in_home_locked(
+                    FollowStage::All,
+                    home,
+                    journal_dir,
+                    &[id.as_str()],
+                    kind,
+                    &moves,
+                ));
+            }
         }
+    }
+    for (kind, batches) in [FollowKind::Undo, FollowKind::Follow]
+        .into_iter()
+        .zip(later)
+    {
+        if batches.is_empty() {
+            continue;
+        }
+        let history_ids: Vec<&str> = batches.iter().map(|(id, _)| *id).collect();
+        let moves: BTreeMap<PathBuf, PathBuf> =
+            batches.into_iter().flat_map(|(_, moves)| moves).collect();
+        lines.extend(follow_in_home_locked(
+            FollowStage::Lists,
+            home,
+            journal_dir,
+            &history_ids,
+            kind,
+            &moves,
+        ));
     }
     // Many batches: one account of the whole, not each batch's lines.
     if ids.len() > 1 {
@@ -1151,6 +1256,21 @@ fn recorded_entries(journal_dir: &Path, history_ids: &[&str]) -> BTreeMap<PathBu
     out
 }
 
+/// Which part of a follow runs. A bulk rename in many batches renames the
+/// artwork batch by batch, then re-points every game list once, so a list of
+/// many megabytes is read, backed up and rewritten once for the whole rename
+/// instead of once per batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowStage {
+    /// Artwork and lists, in one go.
+    All,
+    /// Only the artwork and manuals: nothing is marked complete.
+    Artwork,
+    /// Only the lists and playlists (after the artwork stage of the same
+    /// moves), then the follow is complete.
+    Lists,
+}
+
 /// [`follow_and_record`] and [`follow_gamelists_and_record`] for the
 /// person's own RetroArch (native and Flatpak playlists under `home`) and
 /// ES-DE (`~/ES-DE`), and the artwork and gamelist kept beside the games.
@@ -1164,7 +1284,30 @@ pub fn follow_in_home(
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
     let _one_at_a_time = follow_turn();
-    follow_in_home_locked(home, journal_dir, history_ids, kind, moves)
+    follow_in_home_locked(
+        FollowStage::All,
+        home,
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+    )
+}
+
+/// [`follow_in_home`] for one [`FollowStage`]. The `Lists` stage takes the
+/// moves of every batch at once and every one of their History ids; the
+/// outcome is recorded under the first id only, so that adding up the events
+/// of all the ids counts each entry once.
+pub fn follow_in_home_stage(
+    stage: FollowStage,
+    home: Option<&Path>,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    let _one_at_a_time = follow_turn();
+    follow_in_home_locked(stage, home, journal_dir, history_ids, kind, moves)
 }
 
 /// Following changes the records, the artwork and the lists beside the games.
@@ -1180,6 +1323,7 @@ fn follow_turn() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn follow_in_home_locked(
+    stage: FollowStage,
     home: Option<&Path>,
     journal_dir: &Path,
     history_ids: &[&str],
@@ -1189,40 +1333,74 @@ fn follow_in_home_locked(
     if moves.is_empty() {
         return None;
     }
-    let lines: Vec<String> = home
-        .and_then(|home| follow_home_lists(home, journal_dir, history_ids, kind, moves))
-        .into_iter()
-        .chain(follow_folder_and_record(
-            // Without a home folder (tests) no ES-DE of the person's is in
-            // play, so whatever else runs on this computer is not looked at.
-            home.is_some() && crate::es_de_gamelist_relink::es_de_may_be_running(),
+    let es_de_open = home.is_some() && crate::es_de_gamelist_relink::es_de_may_be_running();
+    // Without a home folder (tests) no ES-DE of the person's is in play, so
+    // whatever else runs on this computer is not looked at.
+    let recorded_under = if stage == FollowStage::Lists {
+        &history_ids[..history_ids.len().min(1)]
+    } else {
+        history_ids
+    };
+    let mut lines: Vec<String> = Vec::new();
+    // The old order: playlists and ES-DE's gamelists, ES-DE's artwork, then
+    // the artwork and lists beside the games.
+    if let Some(home) = home
+        && stage != FollowStage::Artwork
+    {
+        lines.extend(follow_home_lists(
+            home,
+            journal_dir,
+            history_ids,
+            recorded_under,
+            kind,
+            moves,
+        ));
+    }
+    if let Some(home) = home
+        && stage != FollowStage::Lists
+    {
+        lines.extend(follow_home_artwork(
+            home,
             journal_dir,
             history_ids,
             kind,
             moves,
-        ))
-        .chain(home.and_then(|_| {
-            romm_cache().and_then(|cache| {
-                record_romm_predictions(&cache, journal_dir, history_ids, kind, moves)
-            })
-        }))
-        .collect();
-    if follow_is_complete(home, journal_dir, history_ids, kind, moves) {
-        for id in history_ids {
-            clear_follow_pending(journal_dir, id);
-        }
+        ));
     }
-    if kind == FollowKind::Undo {
-        retire_list_backups(journal_dir, history_ids);
+    lines.extend(follow_folder_stage(
+        stage,
+        es_de_open,
+        journal_dir,
+        history_ids,
+        recorded_under,
+        kind,
+        moves,
+    ));
+    if stage != FollowStage::Artwork {
+        lines.extend(home.and_then(|_| {
+            romm_cache().and_then(|cache| {
+                record_romm_predictions(&cache, journal_dir, recorded_under, kind, moves)
+            })
+        }));
+        let complete = follow_is_complete(home, journal_dir, history_ids, kind, moves);
+        if complete {
+            for id in history_ids {
+                clear_follow_pending(journal_dir, id);
+            }
+        }
+        if kind == FollowKind::Undo {
+            retire_list_backups(journal_dir, history_ids);
+        }
     }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
-/// The person's own RetroArch playlists and ES-DE gamelists and artwork.
+/// The person's own RetroArch playlists and ES-DE gamelists.
 fn follow_home_lists(
     home: &Path,
     journal_dir: &Path,
     history_ids: &[&str],
+    record_ids: &[&str],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
@@ -1232,7 +1410,7 @@ fn follow_home_lists(
         &playlist_dirs(home),
         retroarch_is_running(),
         journal_dir,
-        history_ids,
+        record_ids,
         kind,
         moves,
     )
@@ -1242,19 +1420,34 @@ fn follow_home_lists(
             .join("gamelists")
             .is_dir()
             .then(|| {
-                follow_gamelists_and_record(
+                follow_gamelists_stage(
                     &es_de_root,
                     &es_de::rom_roots(home),
                     es_de::es_de_may_be_running(),
                     journal_dir,
                     history_ids,
+                    record_ids,
                     kind,
                     moves,
                 )
             })
             .flatten(),
     )
-    .chain(follow_media_and_record(
+    .collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// The person's own ES-DE artwork.
+fn follow_home_artwork(
+    home: &Path,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    use crate::es_de_gamelist_relink as es_de;
+    let es_de_root = es_de::es_de_root(home);
+    follow_media_and_record(
         &crate::es_de_media_follow::media_root(home),
         &es_de_root.join("gamelists"),
         &es_de::rom_roots(home),
@@ -1263,9 +1456,7 @@ fn follow_home_lists(
         history_ids,
         kind,
         moves,
-    ))
-    .collect();
-    (!lines.is_empty()).then(|| lines.join(" "))
+    )
 }
 
 /// The person's home folder for [`follow_in_home`]; `None` when unknown.
