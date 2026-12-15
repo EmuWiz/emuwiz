@@ -131,8 +131,10 @@ fn play_names_every_turned_on_cheat_it_left_out_and_why() {
         game_sha256: SHA.into(),
         source: None,
         included: Vec::new(),
+        ready: Vec::new(),
         left_out: Vec::new(),
         gb_bank1_wires: Vec::new(),
+        live: Vec::new(),
     };
     assert_eq!(left_out_note(&play), None);
     play.left_out = vec![

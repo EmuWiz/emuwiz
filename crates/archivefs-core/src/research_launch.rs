@@ -8,9 +8,11 @@
 //!   file types it takes.
 //! - The game file must be the discovery's exact ROM: its COMPLETE SHA-1 (N64
 //!   files are first put in z64 byte order, all others are hashed exactly as
-//!   they are, headers included) must equal `rom_sha1`; the core
-//!   file's COMPLETE SHA-256 must equal `core_sha256`. Any difference, or a
+//!   they are, headers included) must equal `rom_sha1`. Any difference, or a
 //!   missing or partial hash, refuses to start.
+//! - The core may be another build than the tested one (`core_sha256`): the
+//!   session is disposable, so trying it risks nothing, and the person is
+//!   told. A saved starting point is loaded only in the tested build.
 //! - Everything the session writes lives in one new `0700` folder: a copy of
 //!   the game, a copy of the core, its own settings, core options, saves,
 //!   states, cheat file and `HOME`. The player's own files are only read.
@@ -425,10 +427,8 @@ pub enum Refusal {
         found: String,
     },
     CoreUnreadable(String),
-    /// The core file is not the tested one.
-    CoreMismatch {
-        found: String,
-    },
+    /// The core copied into the session is not the one that was read.
+    CoreChanged,
     BadCheat,
     /// A core that is not on the fixed list.
     UnsupportedCore(String),
@@ -461,11 +461,11 @@ impl Refusal {
             Self::CoreUnreadable(why) => format!(
                 "The emulator core could not be read ({why}). Install the tested core, then try again."
             ),
-            Self::CoreMismatch { found } => format!(
-                "The installed emulator core is not the tested one (its SHA-256 is {found}). \
-                 Install the tested core version named on the entry, then try again. The steps \
-                 on this entry still work in your own RetroArch."
-            ),
+            Self::CoreChanged => {
+                "The emulator core changed while it was being read (perhaps RetroArch is updating \
+                 it). Try again in a moment."
+                    .into()
+            }
             Self::BadCheat => "The cheat in this entry is not in a form Explore accepts.".into(),
             Self::UnsupportedCore(core) => format!(
                 "Explore cannot start {core} games yet. Read the steps and try it yourself."
@@ -701,19 +701,18 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     if found != request.launch.rom_sha1.trim().to_ascii_lowercase() {
         return Err(Refusal::RomMismatch { found });
     }
-    // The exact core, by its complete SHA-256.
+    // Another build of the core may be tried: the session is disposable and
+    // the player is told. Only a saved starting point needs the very build.
     let core = read_capped(request.core, MAX_CORE_BYTES).map_err(Refusal::CoreUnreadable)?;
     let core_found = sha256_hex(&core);
-    if core_found != want_core {
-        return Err(Refusal::CoreMismatch { found: core_found });
-    }
+    let tested_core = core_found == want_core;
 
     // A saved starting point is only loaded if it is exactly the named one;
     // otherwise the game starts from the beginning and the steps say how.
     let want_state = request.launch.state_sha256.trim().to_ascii_lowercase();
     let state = request
         .state
-        .filter(|_| !want_state.is_empty())
+        .filter(|_| !want_state.is_empty() && tested_core)
         .and_then(|path| read_capped(path, crate::patch_manager::MAX_SESSION_STATE_BYTES).ok())
         .filter(|bytes| sha256_hex(bytes) == want_state);
 
@@ -773,11 +772,9 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     write(core_copy.clone(), &core)?;
     // The copy is what runs, so the copy is what was checked.
     if sha256_hex(&read_capped(&core_copy, MAX_CORE_BYTES).map_err(Refusal::CoreUnreadable)?)
-        != want_core
+        != core_found
     {
-        return Err(Refusal::CoreMismatch {
-            found: "changed while copying".into(),
-        });
+        return Err(Refusal::CoreChanged);
     }
     write(scratch.join("cfg/core-options.opt"), options.as_bytes())?;
     if let Some(text) = &cheat_text {
@@ -891,10 +888,21 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         instructions.insert(0, note.into());
     }
     if state.is_none() && !want_state.is_empty() {
+        let why = if tested_core {
+            "The saved starting point is missing or does not match"
+        } else {
+            "The saved starting point only loads in the core build it was made with"
+        };
         instructions.insert(
             0,
-            "The saved starting point is missing or does not match, so the game starts from the \
-             beginning. Follow the steps below."
+            format!("{why}, so the game starts from the beginning. Follow the steps below."),
+        );
+    }
+    if !tested_core {
+        instructions.insert(
+            0,
+            "Your RetroArch core is a different build from the one this was tested with, so it may \
+             not work exactly as described."
                 .into(),
         );
     }
@@ -1165,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn another_version_of_the_game_or_core_never_starts_and_creates_nothing() {
+    fn another_version_of_the_game_never_starts_and_creates_nothing() {
         let mut w = world();
         let mut other = w.z64.clone();
         other[100] ^= 1;
@@ -1175,12 +1183,6 @@ mod tests {
             Err(Refusal::RomMismatch { .. })
         ));
         std::fs::write(&w.rom, &w.z64).unwrap();
-        std::fs::write(&w.core, b"another core").unwrap();
-        assert!(matches!(
-            prepare(&request(&w, None)),
-            Err(Refusal::CoreMismatch { .. })
-        ));
-        std::fs::write(&w.core, b"a pretend core").unwrap();
         // A partial or missing hash is never enough.
         w.launch.rom_sha1 = w.launch.rom_sha1[..8].to_string();
         assert_eq!(
@@ -1423,6 +1425,24 @@ mod tests {
         let fallback = prepare(&wanted).unwrap();
         assert!(!fallback.scratch.join("states/Zone.state.auto").exists());
         assert!(fallback.instructions[0].contains("Follow the steps"));
+    }
+
+    #[test]
+    fn another_core_build_starts_with_a_notice_and_without_the_saved_start() {
+        let mut w = world_for("genesis_plus_gx_libretro", "Zone.md");
+        let file = w.rom.with_file_name("session.state");
+        std::fs::write(&file, b"a starting point").unwrap();
+        w.launch.state_sha256 = sha256_hex(b"a starting point");
+        std::fs::write(&w.core, b"an updated core").unwrap();
+        let mut wanted = request(&w, None);
+        wanted.state = Some(&file);
+        let prepared = prepare(&wanted).unwrap();
+        assert!(prepared.instructions[0].contains("different build"));
+        assert!(prepared.instructions[1].contains("only loads in the core build"));
+        assert!(!prepared.scratch.join("states/Zone.state.auto").exists());
+        let cores = prepared.scratch.join("cores");
+        let copied = std::fs::read_dir(cores).unwrap().next().unwrap().unwrap();
+        assert_eq!(std::fs::read(copied.path()).unwrap(), b"an updated core");
     }
 
     #[test]

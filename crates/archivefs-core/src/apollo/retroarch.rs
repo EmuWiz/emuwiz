@@ -296,7 +296,7 @@ pub struct PendingStyleWriteback {
 }
 
 /// Keys the style sets itself: never written back to the person's file.
-const STYLE_OWNED_KEYS: &[&str] = &[
+pub(crate) const STYLE_OWNED_KEYS: &[&str] = &[
     "aspect_ratio_index",
     "core_options_path",
     "rgui_config_directory",
@@ -516,21 +516,16 @@ impl PendingStyleWriteback {
     }
 }
 
-/// Adds the remembered style for this game (else the system default) to a
-/// plain RetroArch Play command. Never blocks a launch: anything that cannot
-/// be read, shown or written is logged and the launch uses RetroArch's own
-/// settings.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_remembered_retroarch_style(
+/// The remembered style for this game (else the system default) and its
+/// shader preset in this installation. `None`: none is remembered, or it
+/// cannot be shown here (logged).
+pub fn remembered_retroarch_shader(
     store: &Path,
-    output_dir: &Path,
-    backup_dir: &Path,
     platform_id: &str,
     game_key: Option<&str>,
     real_config: &Path,
     configured_shader_dir: Option<&Path>,
-    arguments: &mut Vec<OsString>,
-) -> Option<AppliedStyle> {
+) -> Option<(VisualPreset, PathBuf)> {
     let file = match super::store::load_display_presets_at(store) {
         Ok(file) => file,
         Err(error) => {
@@ -556,6 +551,31 @@ pub fn apply_remembered_retroarch_style(
             return None;
         }
     };
+    Some((preset, shader))
+}
+
+/// Adds the remembered style for this game (else the system default) to a
+/// plain RetroArch Play command. Never blocks a launch: anything that cannot
+/// be read, shown or written is logged and the launch uses RetroArch's own
+/// settings.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_remembered_retroarch_style(
+    store: &Path,
+    output_dir: &Path,
+    backup_dir: &Path,
+    platform_id: &str,
+    game_key: Option<&str>,
+    real_config: &Path,
+    configured_shader_dir: Option<&Path>,
+    arguments: &mut Vec<OsString>,
+) -> Option<AppliedStyle> {
+    let (preset, shader) = remembered_retroarch_shader(
+        store,
+        platform_id,
+        game_key,
+        real_config,
+        configured_shader_dir,
+    )?;
     let (seed, _) = crate::launch::cheat_runtime_retroarch::read_seed_config(real_config);
     // Their settings are saved on exit: run on a copy and keep what they
     // change. A settings file with `#include`/`#reference` lines cannot be

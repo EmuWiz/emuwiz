@@ -11,6 +11,7 @@ mod artwork;
 mod artwork_fallback;
 mod auto_identify;
 pub(crate) mod backend;
+mod backups_panel;
 mod bezel;
 mod bezel_history;
 mod bg_readiness;
@@ -80,6 +81,7 @@ mod imagery;
 mod installed_look;
 mod job_card;
 mod known_discoveries_view;
+// Placed on the cheats card by that page's own change (agreed with WIZZY).
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
@@ -91,6 +93,8 @@ mod library_selection;
 mod library_upgrade;
 mod library_views_page;
 mod link_repair_section;
+#[allow(dead_code)]
+pub(crate) mod live_cheats;
 mod local_artwork_folders;
 mod mame_collection_health;
 mod mame_reconstruction;

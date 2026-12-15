@@ -251,6 +251,9 @@ pub(crate) fn load_database_snapshot_at(
             if health.migrations_current {
                 None
             } else {
+                // Older backups are moved aside, never deleted, so a full
+                // set of them cannot stop the upgrade.
+                let _ = archivefs_core::make_room_for_upgrade_backup(database_path);
                 Some(upgrade_library_database(database_path).map_err(|error| {
                     DatabaseLoadError::Failed {
                         message: error.to_string(),

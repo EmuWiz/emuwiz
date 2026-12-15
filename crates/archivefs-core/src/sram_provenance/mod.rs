@@ -356,7 +356,38 @@ pub struct CheatRunAttestation {
     /// the run (`play_protect::Protection::snapshot_ids`); empty when the
     /// game had no save yet.
     pub pre_cheat_snapshots: Vec<String>,
+    /// Whether a cheat was used: a launch can have its cheats ready and all
+    /// off, and its saves are then as good as plain Play's.
+    pub used: CheatsUsed,
 }
+
+/// Whether any cheat was used in a run, shared between what switches them
+/// and what records the saves. It is set before a cheat is asked for and
+/// never taken back.
+#[derive(Clone, Debug, Default)]
+pub struct CheatsUsed(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl CheatsUsed {
+    pub fn new(used: bool) -> Self {
+        Self(std::sync::Arc::new(used.into()))
+    }
+
+    pub fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl PartialEq for CheatsUsed {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for CheatsUsed {}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Receipt {
     version: u32,

@@ -112,7 +112,8 @@ pub struct Binding {
     /// RAM at 0 with `system_len`); rows after it may only be save RAM, of
     /// any size (a game's save chip), and are never written.
     pub rows: &'static [Row],
-    /// SHA-256 of the emulator and core the calibration ran on (writes).
+    /// SHA-256 of the emulator and core the calibration ran on: known good,
+    /// so the automatic check is not needed. Never the only way in.
     pub exe_sha256: &'static str,
     pub core_sha256: &'static str,
     pub content: ContentRule,
@@ -128,14 +129,16 @@ pub enum ContentRule {
     GameGear,
     Nintendo64,
     NintendoDs,
+    Commodore64,
+    AmstradCpc,
+    Msx,
+    Atari8Bit,
 }
 
-/// The RetroArch version all bindings were measured on. The log and reply
-/// formats below are this version's; any other version is refused, also for
-/// searching.
-pub const RETROARCH_VERSION: &str = "1.21.0";
-
-const EXE: &str = "07ecc7728586b3297c7b9101738a03d6f40fd6b6d87911ba051318eb7fdbd4e8";
+/// The RetroArch (1.21.0) the measured cores below ran on. Any other version
+/// is held to the same live proof of the memory; changing values then needs
+/// the automatic check ([`super::retroarch_stdin::build_check`]).
+pub(super) const EXE: &str = "07ecc7728586b3297c7b9101738a03d6f40fd6b6d87911ba051318eb7fdbd4e8";
 const GENESIS_PLUS_GX: &str = "6c2d445e98cbc35456980eb20f8051ee7bd904ae5f9bb986b4f620802afa169a";
 const PICODRIVE: &str = "7ae16ad3744f22e81b9bc57cf45e1ec336656aab4897412855ce4a4c93e920ed";
 const SNES9X: &str = "9d3106f176219204e13e354980b6d58913738326827aa0a6f591e0e6abfdd14c";
@@ -147,6 +150,15 @@ const PARALLEL_N64: &str = "500680aacf4b5ee00b6c6846b9f7da7be00c57b95460b609b88b
 const MELONDS: &str = "769708f23993cf5c514f8b76331a4c84dafdf9455be25612cd056033dfadd554";
 const NOODS: &str = "608eecf1c2df44b5fb4ac2eade7eaf24ea6bf0a020cc1be7b4f9cf9f9ed696a4";
 const DESMUME2015: &str = "84803c79a42d4c83a8a43de09f04857a8417ac90862ad4ff0bf89f84d750b2e1";
+
+// EXCALIBUR 2026-12-13 (ledger 2026-12-13-excalibur-classic/home-computers):
+// Dropzone, Bombfusion, 1942 and Donkey Kong. Each: one registration, the
+// first, last and bank-edge bytes written, read back and restored while
+// paused, the game running on, and a cheat entry held and let go.
+const VICE_X64SC: &str = "7c2c863379f9513c9595ad7c7d422fcd9943585e43bfa0d3fc73e2fcc4ed4822";
+const CAP32: &str = "f306c22e8b197af48f2d5e8394bdf9cccf696e1d2e4d6717edda802048ebf7b6";
+const FMSX: &str = "ac70a618fcefbcbb549e5b954baf094d25e1606380926e50faccbbd2176b2477";
+const ATARI800: &str = "187e10a74022d19c08604bd0e0168be4483634e1dcab0b561b6ee21ccac8fa30";
 
 /// Every binding: the seven native rows of the 2026-12-01 calibration
 /// (stage-a-evidence/rev3/r4.jsonl), then CALIBURN's rows measured on real
@@ -265,7 +277,68 @@ pub const BINDINGS: &[Binding] = &[
     nds("nintendo-ds-melonds", MELONDS),
     nds("nintendo-ds-noods", NOODS),
     nds("nintendo-ds-desmume2015", DESMUME2015),
+    // The computer's whole RAM by RAM address, also where the processor sees
+    // a ROM or a chip instead.
+    computer(
+        "commodore-64-vice-x64sc",
+        "commodore_c64",
+        &[system(0x1_0000)],
+        &[span(0, 0x1_0000)],
+        VICE_X64SC,
+        ContentRule::Commodore64,
+    ),
+    // 128 KiB: the first 64 KiB, then the four extra 16 KiB banks.
+    computer(
+        "amstrad-cpc-cap32",
+        "cpc",
+        &[system(0x2_0000)],
+        &[span(0, 0x2_0000)],
+        CAP32,
+        ContentRule::AmstradCpc,
+    ),
+    // The 256 KiB memory mapper, by place in the mapper.
+    computer(
+        "msx-fmsx",
+        "msx",
+        &[system(0x4_0000)],
+        &[span(0, 0x4_0000)],
+        FMSX,
+        ContentRule::Msx,
+    ),
+    // RetroArch names this core's games after its first machine.
+    computer(
+        "atari-8bit-atari800",
+        "atari_5200",
+        &[system(0x1_0000)],
+        &[span(0, 0x1_0000)],
+        ATARI800,
+        ContentRule::Atari8Bit,
+    ),
 ];
+
+/// A home computer whose whole RAM is registered as one region from 0.
+const fn computer(
+    profile_id: &'static str,
+    system: &'static str,
+    rows: &'static [Row],
+    writable: &'static [Span; 1],
+    core_sha256: &'static str,
+    content: ContentRule,
+) -> Binding {
+    Binding {
+        profile_id,
+        system,
+        base: 0,
+        system_len: rows[0].len,
+        proved_len: rows[0].len,
+        writable: *writable,
+        layout: Layout::Identity,
+        rows,
+        exe_sha256: EXE,
+        core_sha256,
+        content,
+    }
+}
 
 const NDS_ROWS: &[Row] = &[system(0x40_0000)];
 
@@ -736,7 +809,8 @@ pub enum LogLine {
 }
 
 /// Reads one log line (without its newline). Anything that mentions a
-/// registration counts; only RetroArch 1.21.0's exact form is a row:
+/// registration counts; only RetroArch's exact form is a row (from 1.22 on
+/// without the first colon):
 /// `[INFO] [RCHEEVOS]: Registered 0x2000 bytes of SRAM at $002000 (offset 0x000000)`.
 pub fn read_log_line(line: &[u8]) -> LogLine {
     let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
@@ -755,7 +829,10 @@ pub fn read_log_line(line: &[u8]) -> LogLine {
 }
 
 fn exact_row(line: &str) -> Option<Row> {
-    let rest = line.strip_prefix("[INFO] [RCHEEVOS]: Registered 0x")?;
+    // 1.21 writes `[RCHEEVOS]: `, 1.22 `[RCHEEVOS] ` (both measured).
+    let rest = line.strip_prefix("[INFO] [RCHEEVOS]")?;
+    let rest = rest.strip_prefix(':').unwrap_or(rest);
+    let rest = rest.strip_prefix(" Registered 0x")?;
     let (len, rest) = rest.split_once(" bytes of ")?;
     let (kind, rest) = rest.split_once(" at $")?;
     let (start, rest) = rest.split_once(' ')?;
@@ -795,6 +872,10 @@ impl ContentRule {
             Self::GameGear => sega_8bit_region(bytes).is_some_and(|r| matches!(r, 5..=7)),
             Self::Nintendo64 => is_n64(bytes),
             Self::NintendoDs => is_plain_nds(bytes),
+            Self::Commodore64 => is_c64(name, bytes),
+            Self::AmstradCpc => is_cpc(name, bytes),
+            Self::Msx => is_msx(name, bytes),
+            Self::Atari8Bit => is_atari_8bit(name, bytes),
         }
     }
 
@@ -900,6 +981,52 @@ pub fn is_plain_snes(bytes: &[u8]) -> bool {
     };
     // Exactly one of the two places: a file that fits both is not plain.
     header(0x7FC0, [0x20, 0x30]) != header(0xFFC0, [0x21, 0x31])
+}
+
+fn has_type(name: &std::path::Path, types: &[&str]) -> bool {
+    name.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| types.iter().any(|t| e.eq_ignore_ascii_case(t)))
+}
+
+/// One Commodore 64 cartridge, program, tape or 1541 disk image, by its own
+/// header, or by type and exact size where the format has none.
+pub fn is_c64(name: &std::path::Path, bytes: &[u8]) -> bool {
+    // 35 and 40 tracks, each also with its error bytes.
+    const D64: [usize; 4] = [174_848, 175_531, 196_608, 197_376];
+    (has_type(name, &["crt"]) && bytes.starts_with(b"C64 CARTRIDGE"))
+        || (has_type(name, &["tap"]) && bytes.starts_with(b"C64-TAPE-RAW"))
+        || (has_type(name, &["t64"]) && bytes.starts_with(b"C64"))
+        || (has_type(name, &["prg"]) && (3..=0x1_0002).contains(&bytes.len()))
+        || (has_type(name, &["d64"]) && D64.contains(&bytes.len()))
+}
+
+/// One Amstrad CPC disk or tape image, by its header.
+pub fn is_cpc(name: &std::path::Path, bytes: &[u8]) -> bool {
+    (has_type(name, &["dsk"])
+        && (bytes.starts_with(b"MV - CPC") || bytes.starts_with(b"EXTENDED CPC DSK")))
+        || (has_type(name, &["cdt"]) && bytes.starts_with(b"ZXTape!\x1a"))
+}
+
+/// One MSX cartridge (its "AB" header in the first or second 16 KiB), disk
+/// (360 or 720 KiB) or tape image.
+pub fn is_msx(name: &std::path::Path, bytes: &[u8]) -> bool {
+    const TAPE: &[u8] = &[0x1F, 0xA6, 0xDE, 0xBA, 0xCC, 0x13, 0x7D, 0x74];
+    (has_type(name, &["rom", "mx1", "mx2"])
+        && bytes.len() <= 0x40_0000
+        && [0, 0x4000]
+            .iter()
+            .any(|at| bytes.get(*at..at + 2) == Some(b"AB")))
+        || (has_type(name, &["dsk"]) && [368_640, 737_280].contains(&bytes.len()))
+        || (has_type(name, &["cas"]) && bytes.starts_with(TAPE))
+}
+
+/// One Atari 8-bit disk, program or headed cartridge image. A bare `.rom` or
+/// `.bin` may also be an Atari 5200 cartridge, so it is only searched.
+pub fn is_atari_8bit(name: &std::path::Path, bytes: &[u8]) -> bool {
+    (has_type(name, &["atr"]) && bytes.starts_with(&[0x96, 0x02]))
+        || (has_type(name, &["xex"]) && bytes.starts_with(&[0xFF, 0xFF]))
+        || (has_type(name, &["car"]) && bytes.starts_with(b"CART"))
 }
 
 /// A HuCard has no header: the file type, a plain HuCard size and a reset

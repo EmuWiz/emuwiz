@@ -818,11 +818,16 @@ fn flatpak_plain_play_preflights_to_the_exact_flatpak_run_command() {
     );
     assert_eq!(plain_play_preflight(&ready).unwrap().arguments, expected);
 
-    // Every route that would treat the command's program as RetroArch itself
-    // (cheats, trainers, the Cheat Finder, bezels) still refuses a Flatpak.
+    // A route that would treat the command's program as RetroArch itself still
+    // refuses a Flatpak here and says Play, with or without cheats, is supported.
     let error = preflight(&ready).unwrap_err();
     assert_eq!(error.kind, LaunchPreflightErrorKind::UnsupportedProfileKind);
-    assert!(error.detail.contains("plain Play only"), "{}", error.detail);
+    assert!(
+        error.detail.contains("RetroArch's own program")
+            && error.detail.contains("with or without cheats"),
+        "{}",
+        error.detail
+    );
     assert!(matches!(
         preflight_and_launch_retroarch(&ready.request, &HostReadOnlyFilesystem, &ready.environment),
         Err(LaunchExecutionError::Preflight(LaunchPreflightError {

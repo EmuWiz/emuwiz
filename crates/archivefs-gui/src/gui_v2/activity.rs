@@ -389,6 +389,20 @@ impl Activity {
             .count()
     }
 
+    /// A failed job whose work was later finished another way (an Undo that
+    /// paused, then completed from Rename Games). It stops counting as needing
+    /// attention and says what happened; the record stays in Activity.
+    pub fn resolve_failed(&mut self, id: u64, summary: String) {
+        if let Some(job) = self.jobs.get_mut(&id)
+            && job.phase == Phase::Failed
+        {
+            job.phase = Phase::Superseded;
+            job.summary = summary;
+            job.technical.clear();
+            job.finished = Some(Instant::now());
+        }
+    }
+
     pub fn supersede(&mut self, id: u64, summary: String) {
         if let Some(job) = self.jobs.get_mut(&id)
             && job.active()

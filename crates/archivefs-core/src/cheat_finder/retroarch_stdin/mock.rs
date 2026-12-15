@@ -106,6 +106,11 @@ pub struct MockRetroArch {
     old_quit: bool,
     last_quit: Option<std::time::Instant>,
     paused_once: bool,
+    /// Where `SAVE_STATE` writes a Spectrum 128K state (bank 0 paged in).
+    state_file: Option<std::path::PathBuf>,
+    old_save: bool,
+    /// A frame was stepped since the game last ran.
+    stepped: bool,
 }
 
 pub struct MockHandle {
@@ -145,6 +150,9 @@ impl MockRetroArch {
             old_quit: false,
             last_quit: None,
             paused_once: false,
+            state_file: None,
+            old_save: false,
+            stepped: false,
         }
     }
 
@@ -172,6 +180,35 @@ impl MockRetroArch {
         // RetroArch answers "no descriptor for address".
         m.unresolved = vec![(0xE000, 0x1_2000)];
         m
+    }
+
+    pub fn with_state_file(mut self, path: std::path::PathBuf) -> Self {
+        self.state_file = Some(path);
+        self
+    }
+
+    /// The windows as they are now; every hidden bank holds its own number.
+    fn save_state(&self) {
+        use crate::cheat_finder::banked::{BANK_LEN, SZX_128K, tests::state_with};
+        let Some(path) = &self.state_file else {
+            return;
+        };
+        let window = |start: u32| -> Vec<u8> {
+            self.descriptors
+                .iter()
+                .filter(|(s, _)| (start..start + BANK_LEN as u32).contains(s))
+                .flat_map(|(_, b)| b.clone())
+                .collect()
+        };
+        let banks: Vec<Vec<u8>> = (0..8u8)
+            .map(|b| match b {
+                5 => window(0x4000),
+                2 => window(0x8000),
+                0 => window(0xC000),
+                _ => vec![b; BANK_LEN],
+            })
+            .collect();
+        std::fs::write(path, state_with(SZX_128K, 0x10, &banks, &[])).unwrap();
     }
 
     pub fn with_faults(mut self, faults: MockFaults) -> Self {
@@ -418,6 +455,7 @@ impl MockRetroArch {
             let mut pause_pressed = false;
             let mut advance_pressed = false;
             let mut quit_pressed = false;
+            let mut save_pressed = false;
             while let Some(i) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=i).collect();
                 let line = String::from_utf8_lossy(&line[..line.len() - 1]).to_string();
@@ -437,6 +475,10 @@ impl MockRetroArch {
                     }
                     "FRAMEADVANCE" => {
                         advance_pressed = true;
+                        None
+                    }
+                    "SAVE_STATE" => {
+                        save_pressed = true;
                         None
                     }
                     "QUIT" => {
@@ -506,6 +548,16 @@ impl MockRetroArch {
             }
             if step {
                 self.steps += 1;
+            }
+            // Measured 2026-12-13: after a step, the save key is looked at
+            // only in frames that run, and only as a new press. The state is
+            // the game before that frame.
+            self.stepped = self.paused && (self.stepped || step);
+            if !self.stepped || step {
+                if save_pressed && !self.old_save {
+                    self.save_state();
+                }
+                self.old_save = save_pressed;
             }
             if !self.paused || step {
                 self.run_frame();

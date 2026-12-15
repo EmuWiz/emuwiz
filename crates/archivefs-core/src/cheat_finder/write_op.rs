@@ -25,7 +25,7 @@ use crate::cheat_finder::retroarch_stdin::registrations::ErrorLog;
 use crate::cheat_finder::write::{
     ActiveEntry, Batch, BatchOk, Canary, CoreCheck, Evidence, MachineFact, Order, Refusal,
     SeriousFailure, SessionIdentity, SessionState, Span, WriteGate, WriteKind, WriteLock,
-    WriteRequest, game_boy_wram1_refusal, profile_content_header, profile_ram_fact,
+    WriteRequest, fact_is_profiles, game_boy_wram1_refusal,
 };
 
 /// What the gate needs besides the lock (which [`write_once`] borrows and,
@@ -176,16 +176,7 @@ pub(crate) fn identity_check(
     need_pause: bool,
     timeout: Duration,
 ) -> Result<(), (String, Vec<String>)> {
-    let profiles_own = match profile_content_header(profile_id) {
-        Some(span) => {
-            span.start == fact.address
-                && u64::from(span.start) + fact.bytes.len() as u64 == span.end
-                && !fact.may_differ
-        }
-        None => profile_ram_fact(profile_id)
-            .is_some_and(|(at, bytes)| at == fact.address && bytes == fact.bytes.as_slice()),
-    };
-    if !profiles_own || fact.bytes.is_empty() {
+    if !fact_is_profiles(profile_id, canary, fact) {
         return Err((
             "this profile has no machine fact like this one, so nothing is written".into(),
             vec![],

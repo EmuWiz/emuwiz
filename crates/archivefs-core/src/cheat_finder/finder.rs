@@ -28,6 +28,7 @@ use serde_json::{Value as Json, json};
 use super::cheat_store::CheatStore;
 use super::kept_log::{self, KEPT_LOG_LINES};
 use super::profiles::{Area, Basis, Profile, core_stem};
+use super::retroarch_stdin::build_check;
 use super::retroarch_stdin::bus::DBUS_DAEMON;
 use super::retroarch_stdin::{
     CLOSED_NOTICE, CoreOption, FinderEnvironment, FinderLaunch, FinderSession, FinderStartError,
@@ -35,7 +36,9 @@ use super::retroarch_stdin::{
 };
 use super::scratch_cleanup::{Discard, ScratchFolder};
 use super::script::{Command, Compare, HELP, Start};
+use super::verified_builds::VerifiedBuilds;
 use super::workshop::Workshop;
+use super::write::Span;
 
 /// What the run is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +417,59 @@ pub fn apply_profile(
     Ok(regions)
 }
 
+/// Adds banks without a window to the regions searched, numbered after the
+/// others, and records which bank the 0xC000 window is.
+fn add_banks(regions: &mut Vec<Region>, high: u8, hidden: Vec<Region>) {
+    for r in regions.iter_mut().filter(|r| r.start == 0xC000) {
+        r.bank = Attr::new(
+            BankIdentity::Banked {
+                selector_known: true,
+                bank: Some(high.into()),
+            },
+            Provenance::VerifiedProfile,
+        );
+    }
+    for mut r in hidden {
+        r.id = RegionId(regions.len() as u32);
+        regions.push(r);
+    }
+}
+
+/// How much of the searched memory can be changed and how much can only be
+/// read, in words; `None` when all of it can be changed.
+fn read_only_part(regions: &[Region], changeable: &[Span]) -> Option<String> {
+    let (mut change, mut read) = (0u64, 0u64);
+    for r in regions.iter().filter(|r| searched(r)) {
+        let end = r.start + r.len;
+        let here: u64 = changeable
+            .iter()
+            .map(|s| {
+                end.min(s.end)
+                    .saturating_sub(r.start.max(u64::from(s.start)))
+            })
+            .sum();
+        change += here;
+        read += r.len.saturating_sub(here);
+    }
+    (read > 0).then(|| {
+        format!(
+            "Of the memory searched, {} can be changed and {} can only be read. Each place \
+             found says which it is.",
+            size_text(change),
+            size_text(read)
+        )
+    })
+}
+
+/// For people: what the memory at `address` is.
+fn place_name(profile: &Profile, address: u64) -> &'static str {
+    profile
+        .area_at(address)
+        .map(|a| a.name)
+        .or_else(|| super::banked::hidden_name(address))
+        .unwrap_or("memory")
+}
+
 fn region_for(id: RegionId, area: &Area, byte_order: Attr<ByteOrder>, host: &Region) -> Region {
     let p = provenance(area.labels);
     Region {
@@ -652,6 +708,9 @@ pub struct Search {
     undo: Option<UndoPoint>,
     /// [`KEPT_ROUND_SNAPSHOT_BYTES`]; smaller in tests.
     round_bytes_limit: u64,
+    /// The memory this session can change. `None`: not known, or nothing can
+    /// be changed (the start of the session says which).
+    pub(super) changeable: Option<Vec<Span>>,
 }
 
 fn engine_error(e: impl std::fmt::Debug) -> String {
@@ -671,7 +730,17 @@ impl Search {
             rounds: Vec::new(),
             undo: None,
             round_bytes_limit: KEPT_ROUND_SNAPSHOT_BYTES,
+            changeable: None,
         }
+    }
+
+    /// Whether the value at `address` can be changed, or only read.
+    fn can_change(&self, address: u64, width: usize) -> Option<bool> {
+        let spans = self.changeable.as_ref()?;
+        Some(u32::try_from(address).is_ok_and(|address| {
+            let place = Span::of(address, width as u32);
+            spans.iter().any(|span| span.contains(&place))
+        }))
     }
 
     /// Adds a round, then drops the oldest round snapshots until at most
@@ -1042,11 +1111,7 @@ impl Search {
             let Some(region) = regions.iter().find(|r| r.id == c.region) else {
                 continue;
             };
-            let area = self
-                .profile
-                .area_at(c.address)
-                .map(|a| a.name)
-                .unwrap_or("memory");
+            let area = place_name(self.profile, c.address);
             let known = bank_known(region);
             all_banks_known &= known;
             let now = Self::value_in(self.last.as_deref(), region, c.address, &spec);
@@ -1076,15 +1141,21 @@ impl Search {
             } else {
                 String::new()
             };
+            let can_change = self.can_change(c.address, spec.value_type.width());
             let _ = writeln!(
                 lines,
-                "  {} ({}, {}){}: now {}{}{}",
+                "  {} ({}, {}{}){}: now {}{}{}",
                 u32::try_from(c.address).map_or_else(
                     |_| format!("{:#06x}", c.address),
                     |a| super::published::label(self.profile.id, a)
                 ),
                 plural(spec.value_type.width() as u64, "byte", "bytes"),
                 area,
+                match can_change {
+                    Some(true) => ", can be changed",
+                    Some(false) => ", can only be read",
+                    None => "",
+                },
                 if known { "" } else { ", bank unknown" },
                 now.map(value_text).unwrap_or_else(|| "?".into()),
                 before
@@ -1101,6 +1172,7 @@ impl Search {
                 "region": area,
                 "domain": domain_name(region.domain.value),
                 "bank_known": known,
+                "can_change": can_change,
                 "type": type_name(spec.value_type),
                 "value": now.map(value_json).unwrap_or(Json::Null),
                 "previous": before.map(value_json).unwrap_or(Json::Null),
@@ -1181,7 +1253,7 @@ pub fn describe(
     let mut searched_ranges = Vec::new();
     let mut skipped = Vec::new();
     for r in regions {
-        let name = profile.area_at(r.start).map(|a| a.name).unwrap_or("memory");
+        let name = place_name(profile, r.start);
         let range = format!("{:#06x}-{:#06x}", r.start, r.start + r.len - 1);
         if searched(r) {
             searched_bytes += r.len;
@@ -1448,6 +1520,38 @@ pub fn started_from_line(from: &[super::retroarch_stdin::session::SeededFile]) -
     )
 }
 
+/// The machine's system files from the player's own RetroArch, to be copied
+/// into the session (they are only read), without those already `given`. An
+/// error when the machine cannot start without any and none is there.
+pub(super) fn own_system_files(
+    profile: &Profile,
+    config: Option<&Path>,
+    home: Option<&Path>,
+    given: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let Some(wanted) = super::profiles::system_files(profile.id) else {
+        return Ok(Vec::new());
+    };
+    let is_given = |name: &str| given.iter().any(|g| g.file_name() == Some(name.as_ref()));
+    let folder = config.and_then(|c| super::retroarch_stdin::session::system_folder(c, home));
+    let found: Vec<PathBuf> = folder
+        .iter()
+        .flat_map(|f| wanted.names.iter().map(move |n| (n, f.join(n))))
+        .filter(|(name, path)| !is_given(name) && path.is_file())
+        .map(|(_, path)| path)
+        .collect();
+    if wanted.needed && found.is_empty() && !wanted.names.iter().any(|n| is_given(n)) {
+        return Err(format!(
+            "{} games need this computer's own system files (such as {}), and there are none in \
+             RetroArch's system folder{}. Nothing was started.",
+            profile.title,
+            wanted.names[0],
+            folder.map_or(String::new(), |f| format!(" ({})", f.display())),
+        ));
+    }
+    Ok(found)
+}
+
 /// Why a run did not start, with what happened to its scratch folder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartFailure {
@@ -1486,6 +1590,33 @@ impl FinderRun {
         }
         let core = resolve_core(args.profile, &args.core).map_err(fail)?;
         let core_options = core_options(args.profile).map_err(fail)?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut firmware = args.firmware.clone();
+        firmware.extend(
+            own_system_files(
+                args.profile,
+                args.seed_config.as_deref(),
+                home.as_deref(),
+                &args.firmware,
+            )
+            .map_err(fail)?,
+        );
+        // A RetroArch or core that is new here is checked first, by itself.
+        let builds = CheatStore::default_root()
+            .ok()
+            .filter(|_| args.mode == Mode::Find)
+            .map(|root| VerifiedBuilds::at(&root));
+        let build_note = builds.as_ref().and_then(|builds| {
+            build_check::before_start(
+                args.profile,
+                &args.retroarch,
+                &core,
+                &firmware,
+                &args.scratch_parent,
+                &args.environment,
+                builds,
+            )
+        });
         let scratch = ScratchFolder::create(&args.scratch_parent)
             .map_err(|e| fail(format!("scratch folder: {e}")))?;
         let launch = FinderLaunch {
@@ -1494,7 +1625,7 @@ impl FinderRun {
             core,
             content: args.content.clone(),
             seed_config: args.seed_config.clone(),
-            firmware: args.firmware.clone(),
+            firmware,
             scratch: scratch.scratch(),
             environment: args.environment.clone(),
             options: stdin_options(args.profile, args.blind),
@@ -1503,6 +1634,7 @@ impl FinderRun {
             dbus_daemon: PathBuf::from(DBUS_DAEMON),
             core_options,
             progress: args.progress.clone(),
+            start_code: None,
         };
         let mut session = match FinderSession::start(launch) {
             Ok(s) => s,
@@ -1547,9 +1679,12 @@ impl FinderRun {
                 });
             }
         };
+        if let Some(builds) = builds {
+            session.set_trust(build_check::Trust::Checked(builds));
+        }
         let blind = args.blind;
         let applied = apply_profile(args.profile, session.backend());
-        let regions = match applied {
+        let mut regions = match applied {
             Ok(r) => r,
             Err(reason) => {
                 let reason = kept_log::redact_credentials(&reason);
@@ -1567,13 +1702,43 @@ impl FinderRun {
                 });
             }
         };
+        // The Spectrum 128K's other RAM banks (searched from states). Without
+        // them the search still covers the memory RetroArch shows.
+        let banks_note = (args.profile.id == super::write::SPECTRUM_128K
+            && args.mode == Mode::Find)
+            .then(|| match session.enable_banks() {
+                Ok((high, hidden)) => {
+                    add_banks(&mut regions, high, hidden);
+                    format!(
+                        "All eight RAM banks are searched. 0x4000 is bank 5, 0x8000 bank 2 and \
+                         0xC000 bank {high}; the other five are listed as 0x10000 and up, and \
+                         can be searched but not changed yet."
+                    )
+                }
+                Err(why) => format!(
+                    "Only the three RAM banks RetroArch shows are searched: {}.",
+                    kept_log::redact_credentials(&why)
+                ),
+            });
         let backend = session.backend();
         let report = backend.report().clone();
         let witness = backend.witness();
         let count = MemoryBackend::frame_count(backend).ok().flatten();
         let frames = frames_reply(count, Some(witness), blind);
         let mut started = describe(args.profile, &regions, &report, frames);
-        let search = Search::new(args.profile, report.identity.clone(), blind);
+        if let Some(note) = banks_note {
+            let _ = write!(started.text, "\nNote: {note}");
+            if let Some(map) = started.json.as_object_mut() {
+                map.insert("banks".into(), json!(note));
+            }
+        }
+        if let Some(note) = build_note {
+            let _ = write!(started.text, "\nNote: {note}");
+            if let Some(map) = started.json.as_object_mut() {
+                map.insert("build_check".into(), json!(note));
+            }
+        }
+        let mut search = Search::new(args.profile, report.identity.clone(), blind);
         // W2: bind writing (Fuse 48K find sessions only; reads only).
         let session_id = scratch
             .folder()
@@ -1608,6 +1773,19 @@ impl FinderRun {
         started.text = format!("{}\n{}", started.text, workshop.availability_line());
         if let Some(map) = started.json.as_object_mut() {
             map.insert("writing".into(), workshop.availability());
+        }
+        if workshop.availability()["available"] == true {
+            let spans = match session.backend().ram_map() {
+                Some(map) => vec![map.binding().proved_span()],
+                None => super::write::write_allowlist(args.profile.id).to_vec(),
+            };
+            if let Some(words) = read_only_part(&regions, &spans) {
+                let _ = write!(started.text, "\n{words}");
+                if let Some(map) = started.json.as_object_mut() {
+                    map.insert("read_only_part".into(), json!(words));
+                }
+            }
+            search.changeable = Some(spans);
         }
         // Evidence only, never part of a cheat's key (CALIBURN 2026-12-02).
         let from = session.started_from();
@@ -1709,6 +1887,50 @@ mod tests {
     use archivefs_memscan::testing::{FakeBackend, FrameCounter};
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
+
+    /// Live 2026-12-13: an MSX game stayed black, because the session's
+    /// system folder was empty.
+    #[test]
+    fn a_machine_gets_its_system_files_from_the_players_retroarch() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("retroarch.cfg");
+        let beside = dir.path().join("system");
+        let named = dir.path().join("bios");
+        for d in [&beside, &named] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(&config, "video_driver = \"gl\"\n").unwrap();
+        let msx = by_id("msx-fmsx").unwrap();
+        let of = |p, given: &[PathBuf]| own_system_files(p, Some(&config), None, given);
+        let why = of(msx, &[]).unwrap_err();
+        assert!(
+            why.contains("MSX.ROM") && why.contains("Nothing was started"),
+            "{why}"
+        );
+        assert!(
+            of(by_id("atari-8bit-atari800").unwrap(), &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            of(by_id("commodore-64-vice-x64sc").unwrap(), &[])
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(beside.join("MSX.ROM"), b"a").unwrap();
+        std::fs::write(beside.join("OTHER.ROM"), b"a").unwrap();
+        assert_eq!(of(msx, &[]).unwrap(), [beside.join("MSX.ROM")]);
+        // One given by hand is not copied twice.
+        assert!(of(msx, &["/x/MSX.ROM".into()]).unwrap().is_empty());
+        // The folder the settings name comes first.
+        std::fs::write(
+            &config,
+            format!("system_directory = \"{}\"\n", named.display()),
+        )
+        .unwrap();
+        std::fs::write(named.join("MSX2.ROM"), b"a").unwrap();
+        assert_eq!(of(msx, &[]).unwrap(), [named.join("MSX2.ROM")]);
+    }
 
     #[test]
     fn a_failed_start_keeps_the_folder_unless_retroarch_and_the_bus_are_both_stopped() {
@@ -1931,6 +2153,41 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn each_place_says_whether_it_can_be_changed_or_only_read() {
+        let (p, mut fake, mut search) = lives_search();
+        let first = step_on(&mut search, p, &mut fake, "start u8 exact 3").unwrap();
+        // Not known: nothing is claimed.
+        assert!(first.json["candidates"][0]["can_change"].is_null());
+        assert!(!first.text.contains("can only be read"), "{}", first.text);
+        search.changeable = Some(vec![Span {
+            start: 0x8001,
+            end: 0xC000,
+        }]);
+        let marked = step_on(&mut search, p, &mut fake, "exact 3").unwrap();
+        assert_eq!(marked.json["candidates"][0]["can_change"], false);
+        assert_eq!(marked.json["candidates"][1]["can_change"], true);
+        assert!(marked.text.contains("can only be read"), "{}", marked.text);
+        assert!(marked.text.contains("can be changed"), "{}", marked.text);
+        // The amounts for the whole search, and nothing when all can change.
+        let region = |id, start, len| {
+            let mut r = Region::unknown(RegionId(id), start, len);
+            r.kind = Attr::new(MemoryKind::Ram, Provenance::VerifiedProfile);
+            r
+        };
+        let regions = [region(0, 0x4000, 0xC000), region(1, 0x1_0000, 0x1_4000)];
+        let shown = [Span {
+            start: 0x4000,
+            end: 0x1_0000,
+        }];
+        let words = read_only_part(&regions, &shown).unwrap();
+        assert!(
+            words.contains("48 KiB can be changed and 80 KiB can only be read"),
+            "{words}"
+        );
+        assert_eq!(read_only_part(&regions[..1], &shown), None);
     }
 
     #[test]

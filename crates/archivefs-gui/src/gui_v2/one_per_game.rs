@@ -687,6 +687,57 @@ fn with_choices(index: &EditionIndex, pins: &[Pin], session: &HashSet<i64>) -> A
     Arc::new(index)
 }
 
+/// A `.m3u` playlist that sits beside the discs of its own game (same
+/// system, same folder, same name and region once the disc is left out) is
+/// part of that card, not a game of its own: it maps to `usize::MAX`, which
+/// hides its row. The discs themselves are grouped by the edition index; the
+/// playlist stays reachable under All Games and in the card's files.
+fn playlist_folds(
+    base: &[usize],
+    library: &Library,
+    index: &EditionIndex,
+) -> HashMap<usize, usize> {
+    use archivefs_core::editions::tokens::edition_tokens;
+    type Key = (String, PathBuf, String);
+    let mut disc_sets: HashSet<Key> = HashSet::new();
+    let mut playlists: Vec<(Key, usize)> = Vec::new();
+    for at in base {
+        let game = &library.games[*at];
+        let path = &game.archive.absolute_path;
+        let (Some(stem), Some(folder)) = (path.file_stem(), path.parent()) else {
+            continue;
+        };
+        let stem = stem.to_string_lossy();
+        let playlist = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u") || ext.eq_ignore_ascii_case("m3u8"));
+        let lower = stem.to_ascii_lowercase();
+        if !playlist
+            && !(lower.contains("(disc") || lower.contains("(disk") || lower.contains("(cd"))
+        {
+            continue;
+        }
+        let tokens = edition_tokens(&stem);
+        let key = (
+            game.platform.clone(),
+            folder.to_path_buf(),
+            tokens.edition_key.to_lowercase(),
+        );
+        if playlist {
+            if tokens.disc.is_none() && index.work_index(game.archive.id).is_none() {
+                playlists.push((key, *at));
+            }
+        } else if tokens.disc.is_some() && index.work_index(game.archive.id).is_some() {
+            disc_sets.insert(key);
+        }
+    }
+    playlists
+        .into_iter()
+        .filter(|(key, _)| disc_sets.contains(key))
+        .map(|(_, at)| (at, usize::MAX))
+        .collect()
+}
+
 /// One row per game from the games that match the view, keeping its order.
 /// A game whose shown version does not match, but another version does, is
 /// listed by the version that matches. Expanded games list every file.
@@ -703,10 +754,15 @@ fn project(
     let mut leads_of: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut rows = Vec::with_capacity(base.len());
     let mut leads = HashSet::new();
+    let folded = playlist_folds(base, library, index);
     for at in base {
         let id = library.games[*at].archive.id;
         let Some(work_at) = index.work_index(id) else {
-            rows.push(*at);
+            // A playlist of discs shown as one card is not a card of its
+            // own; every file is still there under All Games.
+            if !folded.contains_key(at) {
+                rows.push(*at);
+            }
             continue;
         };
         let work = &index.works[work_at];
@@ -786,7 +842,15 @@ fn badge_text(work: &Work, expanded: bool) -> String {
         work.missing_count(),
         work.unavailable_count(),
     );
+    // One game on several discs reads "2 discs", not "2 files".
+    let disc_count = match work.editions.as_slice() {
+        [only] if only.files.len() > 1 && only.files.iter().all(|file| file.disc.is_some()) => {
+            Some(only.files.len())
+        }
+        _ => None,
+    };
     let mut what = match work.available_editions() {
+        1 if disc_count.is_some() && here > 0 => count(disc_count.unwrap_or(0), "disc", "discs"),
         0 if unavailable > 0 => "Not available now".to_string(),
         0 => "Missing".to_string(),
         1 => count(here, "file", "files"),
@@ -808,11 +872,11 @@ fn badge_text(work: &Work, expanded: bool) -> String {
         "Tie · "
     } else if work.chosen.is_some() {
         "Chosen · "
-    } else if work.kind == WorkKind::Suggested {
+    } else if work.kind == WorkKind::Suggested && disc_count.is_none() {
         "Suggested · "
     } else if work.kind == WorkKind::SameSerial {
         ""
-    } else if work.by_name() > 0 {
+    } else if work.by_name() > 0 && disc_count.is_none() {
         "Some by name · "
     } else {
         ""

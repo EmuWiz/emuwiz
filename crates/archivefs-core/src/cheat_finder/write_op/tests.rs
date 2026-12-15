@@ -136,7 +136,7 @@ fn a_good_write_is_sent_once_and_verified() {
 
 #[test]
 fn every_other_profile_and_a_wrong_canary_are_refused_and_nothing_is_sent() {
-    // spectrum-48k-fuse: the test canary is not its measured one.
+    // The Spectrums: the test canary is not a measured one.
     for profile in [
         "spectrum-48k-fuse",
         "spectrum-128k-fuse",

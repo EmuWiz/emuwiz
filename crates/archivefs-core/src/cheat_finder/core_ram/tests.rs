@@ -396,9 +396,16 @@ fn log_lines_are_read_only_in_retroarchs_form() {
     ] {
         assert_eq!(line(other), LogLine::Other, "{other}");
     }
+    // RetroArch 1.22 writes no colon after the tag.
+    assert_eq!(
+        line(
+            "[INFO] [RCHEEVOS] Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)"
+        ),
+        line(
+            "[INFO] [RCHEEVOS]: Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)"
+        )
+    );
     for unreadable in [
-        // 1.22's form (Flatpak): not bound here.
-        "[INFO] [RCHEEVOS] Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)",
         // Split, prefixed or extended lines.
         "[RCHEEVOS]: Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)",
         "[INFO] [INFO] [RCHEEVOS]: Registered 0x10000 bytes of SYSTEM RAM at $000000 (offset 0x000000)",
@@ -621,4 +628,32 @@ fn a_wide_value_is_one_aligned_run_or_refused() {
         ]
     );
     check_batch_text(b.text(), &nds, &w).unwrap();
+}
+
+#[test]
+fn home_computer_files_are_known_by_their_own_header() {
+    let ok = |rule: ContentRule, name: &str, bytes: &[u8]| rule.allows(Path::new(name), bytes);
+    use ContentRule::{AmstradCpc, Atari8Bit, Commodore64, Msx};
+    assert!(ok(Commodore64, "a.crt", b"C64 CARTRIDGE   "));
+    assert!(ok(Commodore64, "a.D64", &vec![0; 174_848]));
+    assert!(!ok(Commodore64, "a.d64", &vec![0; 174_849]));
+    assert!(ok(Commodore64, "a.prg", &[1, 8, 0]));
+    assert!(!ok(Commodore64, "a.m3u", b"a.d64"));
+    assert!(ok(AmstradCpc, "a.dsk", b"EXTENDED CPC DSK File"));
+    assert!(ok(AmstradCpc, "a.cdt", b"ZXTape!\x1a"));
+    assert!(!ok(AmstradCpc, "a.dsk", &vec![0; 737_280]));
+    let mut rom = vec![0xFF; 0x8000];
+    assert!(!ok(Msx, "a.rom", &rom));
+    rom[..2].copy_from_slice(b"AB");
+    assert!(ok(Msx, "a.rom", &rom));
+    assert!(ok(Msx, "a.dsk", &vec![0; 737_280]));
+    assert!(!ok(Msx, "a.dsk", b"EXTENDED CPC DSK File"));
+    assert!(ok(Atari8Bit, "a.atr", &[0x96, 0x02, 0]));
+    assert!(ok(Atari8Bit, "a.xex", &[0xFF, 0xFF, 0]));
+    assert!(!ok(Atari8Bit, "a.bin", &vec![0; 0x4000]));
+    for rule in [Commodore64, AmstradCpc, Msx, Atari8Bit] {
+        for name in ["", "a", "a.rom", "a.crt", "a.dsk", "a.atr"] {
+            assert!(!ok(rule, name, &[]));
+        }
+    }
 }

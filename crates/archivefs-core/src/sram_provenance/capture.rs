@@ -238,11 +238,6 @@ impl Prepared {
             );
         }
         let flatpak = command.selection.profile.profile_kind == ProfileKind::Flatpak;
-        // Play with cheats needs a native RetroArch (refused before this for
-        // a Flatpak); never observed through a sandbox.
-        if flatpak && cheats.is_some() {
-            return Err(UNSUPPORTED_LAUNCH.into());
-        }
         // A launch may measure the installation's own settings values.
         let (scope, defaults) = discover_scope(
             command.selection.profile,
@@ -275,7 +270,13 @@ impl Prepared {
             );
         }
         if flatpak {
-            sandbox_sees_the_same_paths(&scope, &command.arguments)?;
+            sandbox_sees_the_same_paths(
+                &scope,
+                launch_config
+                    .as_ref()
+                    .map(|(config, _)| config.path.as_path()),
+                &command.arguments,
+            )?;
         }
         let ctx = Context {
             cartridge,
@@ -424,6 +425,8 @@ impl Prepared {
         })
     }
     fn finish(self, report: &ProcessExitReport, transcript: Result<protocol::Transcript, String>) {
+        // The run is over, so this can no longer change.
+        let cheats_used = self.cheats.as_ref().is_some_and(|c| c.used.get());
         let mut reason = None;
         let mut origins = Vec::new();
         let mut candidates = Vec::new();
@@ -527,7 +530,7 @@ impl Prepared {
                             .into(),
                     );
                 }
-                let explanation = match (self.cheats.is_some(), continues.is_some()) {
+                let explanation = match (cheats_used, continues.is_some()) {
                     (true, _) => {
                         "Blue observed this confirmed game file's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."
                     }
@@ -543,7 +546,7 @@ impl Prepared {
                     session: self.session.clone(),
                     context: self.ctx.clone(),
                     explanation: explanation.into(),
-                    made_with_cheats: self.cheats.is_some(),
+                    made_with_cheats: cheats_used,
                     adopted: None,
                     continues_adopted: continues,
                     artifact,
@@ -560,7 +563,7 @@ impl Prepared {
         if let Err(e) = result {
             // A Play with cheats session says so: its saves are not recorded
             // as made with cheats, and nothing implies they were.
-            reason = Some(session_failure(self.cheats.is_some(), e));
+            reason = Some(session_failure(cheats_used, e));
             origins.clear();
         }
         let receipt = Receipt {
@@ -948,10 +951,12 @@ fn flatpak_options(arguments: &[OsString]) -> Result<(Vec<&str>, &[OsString]), S
 /// one holding its settings) and the folders its command grants at the same
 /// paths as the host. The observer compares the paths RetroArch opens with
 /// the settings file, save folder and core proved here, so each must be one
-/// of those: the settings inside the data folder, the core inside it or a
+/// of those: the settings inside the data folder (a launch with cheats has its
+/// own, in a folder granted read-write), the core inside it or a
 /// granted folder, the save folder inside it or a folder granted read-write.
 pub(super) fn sandbox_sees_the_same_paths(
     scope: &Scope,
+    launch_config: Option<&Path>,
     arguments: &[OsString],
 ) -> Result<(), String> {
     let settings = &scope.configuration.path;
@@ -979,6 +984,12 @@ pub(super) fn sandbox_sees_the_same_paths(
     if !scope.selected_core.starts_with(data) && !granted(&scope.selected_core, false) {
         return Err(
             "The Flatpak RetroArch's core is not at the same place inside its sandbox".into(),
+        );
+    }
+    if launch_config.is_some_and(|config| !granted(config, true)) {
+        return Err(
+            "The launch's own settings are not at the same place inside the Flatpak RetroArch's sandbox"
+                .into(),
         );
     }
     if !scope.saves.starts_with(data) && !granted(&scope.saves, true) {

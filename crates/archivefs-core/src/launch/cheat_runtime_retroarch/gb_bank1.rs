@@ -13,9 +13,11 @@
 //!    (`GET_STATUS`: Game Boy, the file's CRC-32), work RAM is mapped as
 //!    measured (0xC000 and 0xD000 each exactly one 0x1000 descriptor, no
 //!    descriptor at 0xE000), and only then each entry is turned on
-//!    (`CHEAT_INDEX_PLUS` to its index, `CHEAT_TOGGLE`) and read back at its
+//!    (`CHEAT_INDEX_PLUS` to its index, `CHEAT_TOGGLE`, one at a time and
+//!    each seen in RetroArch's log: [`super::live`]) and read back at its
 //!    real address;
-//! 4. the connection is closed; RetroArch keeps holding the cheats.
+//! 4. the connection goes on to [`super::live`], or is closed; RetroArch
+//!    keeps holding the cheats.
 //!
 //! Anything not confirmed leaves those cheats off, with the reason; the
 //! launch and every other cheat are unaffected. Only `GET_STATUS`,
@@ -36,6 +38,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::live::{Switches, parse_switch};
 use crate::cheat_finder::retroarch_stdin::protocol::{
     CONTENTLESS, MemoryReply, Parsed, Status, parse_memory, parse_status,
 };
@@ -277,11 +280,14 @@ pub(crate) trait Link {
     fn send(&mut self, command: &str) -> Result<(), String>;
     /// The next reply line (without its newline), or `None` at `deadline`.
     fn line(&mut self, deadline: Instant) -> Result<Option<String>, String>;
+    /// The next cheat switch RetroArch logged, or `None` at `deadline`.
+    fn switched(&mut self, deadline: Instant) -> Result<Option<(u32, String)>, String>;
 }
 
-struct Conn {
+pub(crate) struct Conn {
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
+    switches: std::sync::mpsc::Receiver<String>,
     pending: Vec<u8>,
 }
 
@@ -332,9 +338,23 @@ impl Link for Conn {
             self.pending.extend_from_slice(&buf[..n]);
         }
     }
+
+    fn switched(&mut self, deadline: Instant) -> Result<Option<(u32, String)>, String> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.switches.recv_timeout(left) {
+                Ok(line) => {
+                    if let Some(switch) = parse_switch(&line) {
+                        return Ok(Some(switch));
+                    }
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
 }
 
-fn ask<T>(
+pub(crate) fn ask<T>(
     link: &mut impl Link,
     command: &str,
     parse: impl Fn(&str) -> Parsed<T>,
@@ -363,33 +383,35 @@ fn read(link: &mut impl Link, address: u32, len: u32) -> Result<MemoryReply, Str
     )
 }
 
-/// Step 3 of the module: the check, then each cheat turned on and read
-/// back. Closes the connection in every case (stdin first; standard output
-/// is then read to its end on a background thread, so RetroArch is never
-/// left writing into a full pipe). `Ok`: every toggle confirmed.
-pub fn check_and_enable(
-    channel: CommandChannel,
-    content_crc32: u32,
-    toggles: &[Toggle],
-) -> Result<(), Failure> {
-    let mut conn = Conn {
-        stdin: channel.stdin,
-        stdout: channel.stdout,
-        pending: Vec::new(),
-    };
-    let result = run(&mut conn, content_crc32, toggles);
-    let Conn {
-        stdin, mut stdout, ..
-    } = conn;
-    drop(stdin);
-    std::thread::spawn(move || {
-        let _ = std::io::copy(&mut stdout, &mut std::io::sink());
-    });
-    result
+impl Conn {
+    pub(crate) fn new(channel: CommandChannel) -> Self {
+        Conn {
+            stdin: channel.stdin,
+            stdout: channel.stdout,
+            switches: channel.switches,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Closes the connection (stdin first; standard output is then read to
+    /// its end on a background thread, so RetroArch is never left writing
+    /// into a full pipe). RetroArch keeps what it holds.
+    pub(crate) fn close(self) {
+        let Conn {
+            stdin, mut stdout, ..
+        } = self;
+        drop(stdin);
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+        });
+    }
 }
 
+/// Step 3 of the module: the check, then each cheat turned on and read
+/// back. `Ok`: every toggle confirmed.
 pub(crate) fn run(
     link: &mut impl Link,
+    switches: &mut Switches,
     content_crc32: u32,
     toggles: &[Toggle],
 ) -> Result<(), Failure> {
@@ -424,20 +446,16 @@ pub(crate) fn run(
     if !matches!(read(link, 0xE000, 1)?, MemoryReply::Refused { .. }) {
         return Err(not_measured().into());
     }
-    let mut at = 0u32;
-    // Entries a CHEAT_TOGGLE was sent for: on (or possibly on) in RetroArch.
-    let mut toggled: Vec<u32> = Vec::new();
+    // Entries RetroArch switched on.
+    let mut on: Vec<u32> = Vec::new();
     let result = (|| {
         for t in toggles {
-            if t.index < at {
-                return Err("the cheats are not in the launch file's order".to_string());
+            // Counted first: a connection lost here leaves it unknown.
+            on.push(t.index);
+            if !switches.set(link, t.index, false, true)? {
+                on.pop();
+                return Err("RetroArch did not take the switch".to_string());
             }
-            for _ in at..t.index {
-                link.send("CHEAT_INDEX_PLUS")?;
-            }
-            at = t.index;
-            toggled.push(t.index);
-            link.send("CHEAT_TOGGLE")?;
             // RetroArch applies a cheat on its next frame.
             let end = Instant::now() + Duration::from_secs(2);
             loop {
@@ -459,15 +477,11 @@ pub(crate) fn run(
         return Ok(());
     };
     // Never leave part of a cheat running while saying it is off: every
-    // entry already toggled is toggled back (Codex, #734).
-    for index in toggled.into_iter().rev() {
-        let back = (index..at)
-            .try_for_each(|_| link.send("CHEAT_INDEX_MINUS"))
-            .and_then(|()| link.send("CHEAT_TOGGLE"));
-        if back.is_err() {
+    // entry switched on is switched back (Codex, #734).
+    for index in on.into_iter().rev() {
+        if switches.set(link, index, true, false) != Ok(true) {
             return Err(Failure::MaybeOn(why));
         }
-        at = index;
     }
     Err(Failure::Off(why))
 }

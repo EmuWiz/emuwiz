@@ -785,6 +785,33 @@ fn neither_a_search_nor_a_session_choice_puts_a_missing_file_first() {
     assert!(rows(&mut app, &context).contains(&6));
 }
 
+/// One game on two discs is one card that says so: "2 discs", not
+/// "Suggested" or "2 files".
+#[test]
+fn a_disc_set_card_says_how_many_discs_it_has() {
+    use archivefs_core::editions::{Evidence, GameInput, Options, build_index};
+    let disc = |id: i64, stem: &str| GameInput {
+        id,
+        file_stem: stem.into(),
+        path: format!("/games/{stem}.chd").into(),
+        platform: Some("PSX".into()),
+        missing: false,
+        unavailable: false,
+        size: None,
+        virtual_path: false,
+        verified: Vec::new(),
+        verified_serials: Vec::new(),
+        release_qualifiers: Vec::new(),
+    };
+    let games = [
+        disc(2, "In Cold Blood (USA) (Disc 2)"),
+        disc(1, "In Cold Blood (USA) (Disc 1)"),
+    ];
+    let index = build_index(&games, &Evidence::default(), Options::default(), &[]);
+    assert_eq!(index.works.len(), 1);
+    assert_eq!(badge_text(&index.works[0], false), "2 discs +");
+}
+
 #[test]
 fn same_serial_wording_never_claims_a_revision_or_completeness() {
     use archivefs_core::editions::Work;
@@ -985,4 +1012,39 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
 
 fn built_index(app: &App) -> EditionIndex {
     EditionIndex::clone(&app.one_per_game.built.as_ref().unwrap().index)
+}
+
+#[test]
+fn a_playlist_beside_its_discs_is_not_a_card_of_its_own() {
+    let mut files = vec![
+        archive(1, "In Cold Blood (USA) (Disc 1)", Some("PSX")),
+        archive(2, "In Cold Blood (USA) (Disc 2)", Some("PSX")),
+        archive(3, "In Cold Blood (USA)", Some("PSX")),
+        // A playlist of another region, or in another folder, is its own game.
+        archive(4, "In Cold Blood (Europe)", Some("PSX")),
+        archive(5, "In Cold Blood (USA)", Some("PSX")),
+    ];
+    files[2].absolute_path = "/fixture/In Cold Blood (USA).m3u".into();
+    files[3].absolute_path = "/fixture/In Cold Blood (Europe).m3u".into();
+    files[4].absolute_path = "/elsewhere/In Cold Blood (USA).m3u".into();
+    let library = Library::new(files);
+    let index = build_index(
+        &inputs(&library, &Sources::default()),
+        &Evidence::default(),
+        Options::default(),
+        &[],
+    );
+    let base = library.filter(&Filter::default());
+    let (rows, _) = project(&base, &library, &index, &HashSet::new());
+    let mut ids: Vec<i64> = rows
+        .iter()
+        .map(|at| library.games[*at].archive.id)
+        .collect();
+    ids.sort();
+    assert!(
+        !ids.contains(&3),
+        "the playlist beside its discs is hidden: {ids:?}"
+    );
+    assert!(ids.contains(&4) && ids.contains(&5), "{ids:?}");
+    assert_eq!(base.len(), 5, "every file is still in the library");
 }
