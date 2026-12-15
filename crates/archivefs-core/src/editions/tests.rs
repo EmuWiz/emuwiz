@@ -2633,3 +2633,18 @@ fn discs_of_different_games_or_systems_are_never_joined() {
     let index = index_with(&games, &evidence(&[]), Options::default());
     assert!(index.works.is_empty(), "{:?}", index.works.len());
 }
+
+#[test]
+fn the_same_title_in_another_region_is_never_joined_as_one_disc_set() {
+    let games = [
+        file(1, "PSX", "Zed (USA) (Disc 1)"),
+        file(2, "PSX", "Zed (Europe) (Disc 2)"),
+        file(3, "PSX", "Zed (USA) (Disc 2)"),
+    ];
+    let index = index_with(&games, &evidence(&[]), Options::default());
+    assert_eq!(index.works.len(), 1, "only the USA discs join");
+    let work = &index.works[0];
+    assert_eq!(work.editions.len(), 1);
+    assert!(index.work_index(1).is_some() && index.work_index(3).is_some());
+    assert!(index.work_index(2).is_none(), "the Europe disc stays alone");
+}

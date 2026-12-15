@@ -710,11 +710,7 @@ pub fn build_index(
         // same title are shown as one card with their discs in order. Only
         // files that name a disc are taken; every other unverified file stays
         // on its own.
-        let (discs, others): (Vec<_>, Vec<_>) = unplaced
-            .into_iter()
-            .partition(|(game, _)| is_multi_disc(game));
-        unplaced = others;
-        unplaced.extend(place_suggested(discs, evidence, &mut drafts));
+        unplaced = place_disc_sets(unplaced, &mut drafts);
     }
     for (game, reason) in unplaced {
         let system = game.platform.as_deref().unwrap_or(NO_PLATFORM);
@@ -1062,6 +1058,50 @@ fn named_entry(evidence: &Evidence, platform: &str, stem: &str) -> NamedEntry {
 /// catalogue entry's name, with that catalogue's own links; a title; and last
 /// the whole name. A name the catalogues split between games joins none of
 /// them; files of that one name are still copies of each other by name.
+/// Files that name their disc and only differ in which disc they are: one
+/// release (same system, same name apart from the disc), at least two
+/// different discs. The same title in another region or edition is another
+/// release and is never joined. Everything else is handed back untouched.
+fn place_disc_sets<'a>(
+    unplaced: Vec<(&'a GameInput, Alone)>,
+    drafts: &mut BTreeMap<String, Draft<'a>>,
+) -> Vec<(&'a GameInput, Alone)> {
+    let mut releases: BTreeMap<(String, String), Vec<(&'a GameInput, Alone)>> = BTreeMap::new();
+    let mut left = Vec::new();
+    for (game, reason) in unplaced {
+        match game.platform.as_deref() {
+            Some(platform)
+                if is_multi_disc(game)
+                    && matches!(reason, Alone::NotVerified | Alone::NoLinks)
+                    && !no_suggestions(platform) =>
+            {
+                let key = fold(&edition_tokens(&game.file_stem).edition_key);
+                releases
+                    .entry((platform.to_string(), key))
+                    .or_default()
+                    .push((game, reason));
+            }
+            _ => left.push((game, reason)),
+        }
+    }
+    for ((platform, key), files) in releases {
+        let numbers: std::collections::BTreeSet<u32> = files
+            .iter()
+            .filter_map(|(game, _)| edition_tokens(&game.file_stem).disc.map(|d| d.number))
+            .collect();
+        if numbers.len() < 2 {
+            left.extend(files);
+            continue;
+        }
+        let group = format!("s\u{0}{platform}\u{0}d\u{0}{key}");
+        for (game, _) in files {
+            let hint = names::name_hint(game, &platform);
+            add_by_name(drafts, group.clone(), None, game, &platform, hint, None);
+        }
+    }
+    left
+}
+
 fn place_suggested<'a>(
     unplaced: Vec<(&'a GameInput, Alone)>,
     evidence: &Evidence,
