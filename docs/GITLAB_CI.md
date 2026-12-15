@@ -95,3 +95,11 @@ copy outside the checkout. While `main` does not yet contain the adoption step, 
 - Tests: `python3 -B scripts/test_gitlab_route.py` (no network).
 - GitLab CI definition: branch `gitlab-ci-config` on GitLab. Token and its renewal:
   `~/.config/emuwiz-gitlab-token`, `gl-rotate`; never print it.
+
+## Which pull requests reach this
+
+Rust CodeQL no longer runs per pull request: main scans every push and a release needs that
+scan. Only a pull request that already carries `gitlab-codeql` when it is pushed or opened runs
+`Analyze (rust)` (adding the label later takes effect on the next push). Use it for a change
+that should be Rust-scanned before merge, such as a release branch. Main pushes are not sent to
+GitLab: GitHub's own main scan is the reference GitLab results are compared with.

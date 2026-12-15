@@ -205,6 +205,7 @@ class PackagingSources(unittest.TestCase):
     NOT_PACKAGING = {
         "scripts/classify-ci-changes.sh", "scripts/test_classify_ci_changes.py",  # this tier itself
         "scripts/codeql-rust-relevant.sh", "scripts/codeql-pr-languages.sh",  # self-test cases
+        "scripts/codeql_release_baseline.json",  # names source files only as CodeQL result locations
         "scripts/ci-notify.test.cjs",  # classifier examples
         "scripts/check-main-rs-boundary.sh",  # runs on every pull request
         "scripts/task-preflight.sh", "scripts/qa/gui_shots.py",  # developer tools, not in CI

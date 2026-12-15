@@ -3,9 +3,11 @@ name: CodeQL
 # Repository-managed replacement for CodeQL default setup, with the same
 # languages, the default query suite and the "remote" threat model, uploading
 # under the same categories (/language:<name>) so existing alerts carry over.
-# Difference: on pull requests the Rust analysis (about 43 minutes, no
-# incremental database) runs only when the change can affect the Rust build;
-# scripts/codeql-rust-relevant.sh decides and scans whenever unsure. C/C++,
+# Difference: pull requests get no Rust analysis (about an hour, no
+# incremental database). Rust is scanned on every push to main, and a release
+# needs that scan of the exact commit (scripts/require-validated-commit.sh).
+# A pull request labelled gitlab-codeql before its push is the exception:
+# it is analysed on GitLab's runners (docs/GITLAB_CI.md). C/C++,
 # JavaScript/TypeScript and Python run on a pull request only when a changed
 # path could hold their source (scripts/codeql-pr-languages.sh, also
 # scanning whenever unsure). A skipped job reports success under its usual
@@ -57,6 +59,7 @@ jobs:
           scripts/codeql-rust-relevant.sh --self-test
           scripts/codeql-pr-languages.sh --self-test
           python3 -B scripts/test_gitlab_route.py
+          python3 -B scripts/test_codeql_release_gate.py
       - id: decide
         name: Does this change reach the Rust build?
         env:
@@ -72,7 +75,9 @@ jobs:
             printf 'changed: %s\n' "${changed[@]}"
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          if [[ "$rust" == true ]]; then
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            echo "Rust analysis runs on main and on releases, not per pull request (unless labelled gitlab-codeql)."
+          elif [[ "$rust" == true ]]; then
             echo "Rust analysis: required"
           else
             echo "::notice::Rust analysis skipped: no changed file can reach the Rust build. main is fully scanned on every push."
@@ -180,10 +185,13 @@ jobs:
   analyze-rust:
     name: Analyze (rust)
     needs: rust-relevance
-    # Not on a draft: a draft cannot be merged, and ready_for_review runs it.
+    # On a pull request only when it opts in to GitLab analysis, and not on a
+    # draft: ready_for_review runs it then.
     if: >-
       needs.rust-relevance.outputs.rust == 'true' &&
-      !(github.event_name == 'pull_request' && github.event.pull_request.draft)
+      (github.event_name != 'pull_request' ||
+       (contains(github.event.pull_request.labels.*.name, 'gitlab-codeql') &&
+        !github.event.pull_request.draft))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
