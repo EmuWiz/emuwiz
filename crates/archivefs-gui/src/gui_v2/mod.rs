@@ -151,7 +151,6 @@ mod pages;
 mod patch_composition;
 mod patch_package_preview;
 mod platform_aliases_page;
-mod platform_families;
 mod played_page;
 mod problem_actions;
 mod problems;
