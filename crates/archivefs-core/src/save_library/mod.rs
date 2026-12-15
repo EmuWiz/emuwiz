@@ -795,17 +795,15 @@ fn read_card(card: &FoundCard, library: &mut SaveLibrary) {
     let modified_unix = fs::symlink_metadata(&card.path)
         .ok()
         .map(|meta| meta.mtime());
-    if report.format == CardFormat::DreamcastVmu {
-        match vmu::read_icons(&card.path) {
-            Ok(icons) => library.icons.extend(
-                icons
-                    .into_iter()
-                    .map(|icon| ((card.path.clone(), icon.save_name.clone()), icon)),
-            ),
-            Err(error) => library
-                .problems
-                .push(format!("{}: {error}", card.path.display())),
-        }
+    match crate::memory_card_manager::read_icons(&card.path, report.format) {
+        Ok(icons) => library.icons.extend(
+            icons
+                .into_iter()
+                .map(|icon| ((card.path.clone(), icon.save_name.clone()), icon)),
+        ),
+        Err(error) => library
+            .problems
+            .push(format!("{}: {error}", card.path.display())),
     }
     for save in &report.saves {
         library.entries.push(SaveEntry {
