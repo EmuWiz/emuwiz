@@ -794,9 +794,18 @@ fn retire_list_backups(journal_dir: &Path, history_ids: &[&str]) {
         return;
     }
     let folder = record_folder(journal_dir);
-    // list -> (backup, made by the rename rather than by the Undo)
+    // list -> (backup, made by the rename rather than by the Undo), the
+    // steps in the order they were applied.
     let mut lists: BTreeMap<PathBuf, Vec<(PathBuf, bool)>> = BTreeMap::new();
-    for transaction in &transactions {
+    let mut ordered: Vec<&RenameTransaction> = transactions.iter().collect();
+    ordered.sort_by_key(|t| {
+        (
+            super::game_rename::rename_group_of(t).map_or(0, |group| group.step),
+            t.created_at_unix,
+            natural_key(&t.transaction_id),
+        )
+    });
+    for transaction in ordered {
         let Ok(Some(record)) = load_record(&folder, &transaction.transaction_id) else {
             continue;
         };
@@ -826,9 +835,14 @@ fn retire_list_backups(journal_dir: &Path, history_ids: &[&str]) {
                     .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
                 && std::fs::symlink_metadata(backup).is_ok_and(|meta| meta.is_file())
         };
-        let restored = backups.iter().any(|(backup, of_rename)| {
-            *of_rename && ours(backup) && std::fs::read(backup).is_ok_and(|was| was == now)
-        });
+        // Only the first copy taken by the rename is the list as it was
+        // before it; a later one holds some steps already renamed.
+        let restored = backups
+            .iter()
+            .find(|(_, of_rename)| *of_rename)
+            .is_some_and(|(backup, _)| {
+                ours(backup) && std::fs::read(backup).is_ok_and(|was| was == now)
+            });
         if restored {
             for (backup, _) in &backups {
                 if ours(backup) {
@@ -903,8 +917,37 @@ fn pending_follows(journal_dir: &Path) -> Vec<String> {
         .filter(|entry| entry.path().extension().is_some_and(|x| x == "pending"))
         .filter_map(|entry| Some(entry.path().file_stem()?.to_str()?.to_string()))
         .collect();
-    ids.sort();
+    ids.sort_by_key(|id| natural_key(id));
     ids
+}
+
+/// A sort key that puts "step-9" before "step-10".
+pub fn natural_key(text: &str) -> Vec<(bool, u64, String)> {
+    let mut parts: Vec<(bool, u64, String)> = Vec::new();
+    for ch in text.chars() {
+        let digit = ch.is_ascii_digit();
+        match parts.last_mut() {
+            Some((is_number, number, word)) if *is_number == digit => {
+                if digit {
+                    *number = number
+                        .saturating_mul(10)
+                        .saturating_add(u64::from(ch.to_digit(10).unwrap_or(0)));
+                } else {
+                    word.push(ch);
+                }
+            }
+            _ => parts.push((
+                digit,
+                if digit {
+                    u64::from(ch.to_digit(10).unwrap_or(0))
+                } else {
+                    0
+                },
+                if digit { String::new() } else { ch.to_string() },
+            )),
+        }
+    }
+    parts
 }
 
 /// New path to old path for every rename of `transaction` that is undone now,
@@ -934,6 +977,7 @@ pub fn finish_follows(
     journal_dir: &Path,
     only: Option<&[String]>,
 ) -> Option<String> {
+    let _one_at_a_time = follow_turn();
     let ids = match only {
         Some(ids) => ids.to_vec(),
         None => pending_follows(journal_dir),
@@ -958,7 +1002,7 @@ pub fn finish_follows(
             clear_follow_pending(journal_dir, id);
         }
         for (kind, moves) in [(FollowKind::Undo, back), (FollowKind::Follow, forward)] {
-            lines.extend(follow_in_home(
+            lines.extend(follow_in_home_locked(
                 home,
                 journal_dir,
                 &[id.as_str()],
@@ -1113,6 +1157,29 @@ fn recorded_entries(journal_dir: &Path, history_ids: &[&str]) -> BTreeMap<PathBu
 /// `home` is `None` when unknown, and in tests, which never reach the
 /// person's own playlists or gamelists; the games' own folders still follow.
 pub fn follow_in_home(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    let _one_at_a_time = follow_turn();
+    follow_in_home_locked(home, journal_dir, history_ids, kind, moves)
+}
+
+/// Following changes the records, the artwork and the lists beside the games.
+/// The start-up catch-up and a rename or Undo started meanwhile would
+/// otherwise plan the same renames and append to the same record at once, so
+/// one follows at a time in this process; the later one waits its turn.
+static FOLLOWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn follow_turn() -> std::sync::MutexGuard<'static, ()> {
+    FOLLOWING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn follow_in_home_locked(
     home: Option<&Path>,
     journal_dir: &Path,
     history_ids: &[&str],

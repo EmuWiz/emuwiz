@@ -3047,4 +3047,73 @@ mod tests {
         );
         assert!(missing.is_empty());
     }
+
+    /// With only the second step's list follow-back done, the list is not
+    /// yet as it was before the rename, so no copy of it may be removed.
+    #[test]
+    fn list_copies_stay_until_the_list_is_as_it_was_before_the_rename() {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        let list = "<gameList><game><path>./a_X.nes</path></game>\
+                    <game><path>./b_X.nes</path></game></gameList>";
+        let (f, games) = library_with(
+            &[
+                ("nes/a_X.nes", "a"),
+                ("nes/b_X.nes", "b"),
+                ("nes/gamelist.xml", list),
+            ],
+            &["nes/a_X.nes", "nes/b_X.nes"],
+        );
+        let state = apply(&f, games, "_X", "", 1);
+        let journal = f.temp.path().join("journal");
+        let copies = || {
+            std::fs::read_dir(f.root.join("nes"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".emuwiz-before-"))
+                .count()
+        };
+        assert_eq!(copies(), 2, "one copy per step");
+        // The games are all back; only the second step's list follows.
+        archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+            &journal,
+            state.last_transaction.last().unwrap(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let second = state.last_transaction.last().unwrap().clone();
+        let back: std::collections::BTreeMap<_, _> =
+            follow::bulk_transactions(&journal, &[second.clone()])
+                .iter()
+                .filter(|t| t.transaction_id == second)
+                .flat_map(|t| &t.entries)
+                .map(|e| (e.destination_path.clone(), e.source_path.clone()))
+                .collect();
+        follow::follow_in_home(
+            None,
+            &journal,
+            &[second.as_str()],
+            follow::FollowKind::Undo,
+            &back,
+        );
+        assert!(
+            copies() >= 2,
+            "the list is not the original yet: every copy stays"
+        );
+        // Every step followed back: the list is the original and the copies go.
+        follow::finish_follows(None, &journal, Some(&state.last_transaction));
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("nes/gamelist.xml")).unwrap(),
+            list
+        );
+        assert_eq!(copies(), 0);
+    }
+
+    #[test]
+    fn step_ids_sort_numerically() {
+        let mut ids = vec!["bulk-10", "bulk-9", "bulk-100", "bulk-1"];
+        ids.sort_by_key(|id| {
+            archivefs_core::dat::rom_organisation::playlist_follow::natural_key(id)
+        });
+        assert_eq!(ids, ["bulk-1", "bulk-9", "bulk-10", "bulk-100"]);
+    }
 }
