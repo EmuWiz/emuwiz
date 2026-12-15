@@ -3525,6 +3525,16 @@ fn gui_v2_library_search_platform_filter_attention_and_empty_platform() {
 }
 
 #[test]
+fn gui_v2_mods_say_a_catalogue_verified_game_has_no_mod_id_not_that_it_is_unverified() {
+    use crate::gui_v2::mods::{GameScope, game_scope};
+    let mut verified = Game::from_archive(archive(1, "Verified", Some("SNES")));
+    assert_eq!(game_scope(Some(&verified)), GameScope::IdentityUnavailable);
+    verified.dat_exact = Some(None);
+    assert_eq!(game_scope(Some(&verified)), GameScope::VerifiedWithoutModId);
+    assert_eq!(game_scope(None), GameScope::NoGame);
+}
+
+#[test]
 fn gui_v2_unknown_review_filter_excludes_verified_games() {
     let mut verified = Game::from_archive(archive(1, "Verified", Some("SNES")));
     verified.identified = true;

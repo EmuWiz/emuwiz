@@ -837,15 +837,19 @@ fn show_cheatbase(
 
 /// Which part of the history can be attributed to the selected game.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum GameScope {
+pub(super) enum GameScope {
     NoGame,
     IdentityUnavailable,
+    /// The catalogue verifies this game's file, but recorded changes are matched
+    /// by a game ID or serial that this kind of game does not have.
+    VerifiedWithoutModId,
     Identified(String),
 }
 
-fn game_scope(game: Option<&crate::gui_v2::library::Game>) -> GameScope {
+pub(super) fn game_scope(game: Option<&crate::gui_v2::library::Game>) -> GameScope {
     match (game, selected_identity(game)) {
         (None, _) => GameScope::NoGame,
+        (Some(game), None) if game.dat_exact.is_some() => GameScope::VerifiedWithoutModId,
         (Some(_), None) => GameScope::IdentityUnavailable,
         (Some(_), Some(identity)) => GameScope::Identified(identity),
     }
@@ -863,6 +867,8 @@ enum GlanceCaveat {
 enum Glance {
     NeedGame,
     NeedIdentity,
+    /// Verified by the catalogue, but with no game ID or serial to match changes to.
+    NoModId,
     Loading,
     Unavailable,
     Counts {
@@ -885,6 +891,7 @@ fn glance(
     let identity = match scope {
         GameScope::NoGame => return Glance::NeedGame,
         GameScope::IdentityUnavailable => return Glance::NeedIdentity,
+        GameScope::VerifiedWithoutModId => return Glance::NoModId,
         GameScope::Identified(identity) => identity,
     };
     let Some(history) = history else {
@@ -934,6 +941,9 @@ fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
             }
             Glance::NeedIdentity => {
                 ui.label("This game's identity is unavailable, so recorded changes cannot be matched to it. No counts are shown.");
+            }
+            Glance::NoModId => {
+                ui.label("This game is verified, but changes are recorded against a game ID or serial that this kind of game does not have, so none are recorded for it.");
             }
             Glance::Loading => {
                 ui.label("Reading change history… counts will appear when it has loaded.");
@@ -1576,6 +1586,10 @@ mod tests {
             glance(Some(&empty), &GameScope::IdentityUnavailable, false, false),
             Glance::NeedIdentity
         );
+        assert_eq!(
+            glance(Some(&empty), &GameScope::VerifiedWithoutModId, false, false),
+            Glance::NoModId
+        );
         assert_eq!(glance(None, &scope(), true, false), Glance::Loading);
         assert_eq!(glance(None, &scope(), false, true), Glance::Unavailable);
         assert!(matches!(
@@ -1650,6 +1664,7 @@ mod tests {
         for g in [
             glance(Some(&history), &scope(), false, false),
             Glance::NeedIdentity,
+            Glance::NoModId,
             Glance::Loading,
         ] {
             let context = egui::Context::default();
