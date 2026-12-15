@@ -69,6 +69,8 @@ pub(super) struct EmulatorTile {
     pub primary: TileAction,
     /// Picture styles (APOLLO) exist for this emulator.
     pub has_presets: bool,
+    /// How the install in use was put on this computer, in plain words.
+    pub method: Option<&'static str>,
 }
 
 /// Where "Set up", "Check" and "Settings" lead: the existing emulator page,
@@ -192,6 +194,32 @@ impl App {
         if installed.iter().any(|t| t.name == display_name("mame")) {
             ui.add_space(page_kit::GAP);
             crate::mame_folders::show(ui);
+        }
+        if !installed.is_empty() {
+            ui.add_space(page_kit::GAP);
+            collapsible_section(
+                ui,
+                "emulator_centre_versions",
+                "Installed emulators and versions",
+                false,
+                |ui| {
+                    egui::Grid::new("emulator_centre_versions_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for head in ["Emulator", "Version", "Installed as", ""] {
+                                ui.label(egui::RichText::new(head).strong().size(page_kit::SMALL));
+                            }
+                            ui.end_row();
+                            for row in version_rows(&all) {
+                                for cell in row {
+                                    ui.label(egui::RichText::new(cell).size(page_kit::SMALL));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
         }
         if !rest.is_empty() {
             collapsible_section(
@@ -335,6 +363,32 @@ fn install_kind_label(kind: archivefs_core::emulator_inventory::InstallationType
     }
 }
 
+/// One line per installed emulator for the compact versions list:
+/// name, version (or why there is none), how it was installed and whether
+/// an update is waiting. Sorted by name; read from the tiles, no new data.
+pub(super) fn version_rows(tiles: &[EmulatorTile]) -> Vec<[String; 4]> {
+    let mut rows: Vec<[String; 4]> = tiles
+        .iter()
+        .filter(|t| t.status.is_installed())
+        .map(|t| {
+            [
+                t.name.clone(),
+                t.version
+                    .clone()
+                    .unwrap_or_else(|| "not reported by the program".to_string()),
+                t.method.unwrap_or("found on this computer").to_string(),
+                if t.status == TileStatus::UpdateAvailable {
+                    "Update available".to_string()
+                } else {
+                    String::new()
+                },
+            ]
+        })
+        .collect();
+    rows.sort_by_key(|r| r[0].to_lowercase());
+    rows
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
 pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<EmulatorTile> {
     let mut out: Vec<EmulatorTile> = projections
@@ -378,6 +432,7 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                 } else {
                     TileAction::SetUp
                 },
+                method: chosen.map(|i| install_kind_label(i.installation_type)),
                 has_presets: status.is_installed()
                     && PRESET_EMULATORS.contains(&p.emulator_id.to_lowercase().as_str()),
             }
@@ -431,6 +486,32 @@ mod tests {
         assert_eq!(systems_text(&many).unwrap(), "S1, S2, S3, S4 +2 more");
         assert_eq!(systems_text(&many[..2]).unwrap(), "S1, S2");
         assert!(systems_text(&[]).is_none());
+    }
+
+    #[test]
+    fn the_versions_list_shows_only_installed_emulators_sorted_with_plain_words() {
+        let tile = |name: &str, status, version: Option<&str>| EmulatorTile {
+            id: name.to_lowercase(),
+            name: name.to_string(),
+            version: version.map(str::to_string),
+            status,
+            systems: Vec::new(),
+            installs: 1,
+            active: None,
+            primary: TileAction::Check,
+            method: Some("Flatpak install"),
+            has_presets: false,
+        };
+        let tiles = vec![
+            tile("xemu", TileStatus::UpdateAvailable, Some("0.8.136")),
+            tile("Dolphin", TileStatus::Ready, None),
+            tile("Cemu", TileStatus::NotInstalled, None),
+        ];
+        let rows = version_rows(&tiles);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], "Dolphin");
+        assert_eq!(rows[0][1], "not reported by the program");
+        assert_eq!(rows[1][3], "Update available");
     }
 
     #[test]
