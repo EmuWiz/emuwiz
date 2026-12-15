@@ -159,11 +159,12 @@ fn older_computers_project_to_their_reviewed_tosec_systems() {
         ("MSX", "Microsoft MSX"),
         ("Oric", "Tangerine Oric"),
     ] {
-        assert_eq!(
-            tosec_systems_for_platform(Some(platform)),
-            TosecSystemsForPlatform::Systems(&[system]),
-            "{platform}"
-        );
+        match tosec_systems_for_platform(Some(platform)) {
+            TosecSystemsForPlatform::Systems(systems) => {
+                assert_eq!(systems, [system], "{platform}")
+            }
+            other => panic!("{platform}: {other:?}"),
+        }
         assert_eq!(
             platform_for_tosec_system(system),
             PlatformForTosecSystem::Platform(platform),

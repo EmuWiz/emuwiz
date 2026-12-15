@@ -166,6 +166,8 @@ pub(crate) const TOSEC_PRIMARY_PLATFORMS: &[&str] = &[
     "MSX",
     "MSX2",
     "Oric",
+    "NEC PC-8801",
+    "Sharp X68000",
 ];
 
 fn tosec_primary_platform(platform: &str) -> bool {
@@ -607,10 +609,8 @@ mod tests {
             "Thomson MO",
             "Thomson TO",
             "Enterprise",
-            "NEC PC-8801",
             "PC-98",
             "NEC PC-9801",
-            "Sharp X68000",
             "FM Towns",
         ] {
             assert!(
@@ -627,7 +627,15 @@ mod tests {
     /// now have a reviewed expectation (Archimedes also names No-Intro).
     #[test]
     fn older_computers_have_reviewed_expectations() {
-        for platform in ["DOS", "Macintosh", "MSX", "MSX2", "Oric"] {
+        for platform in [
+            "DOS",
+            "Macintosh",
+            "MSX",
+            "MSX2",
+            "Oric",
+            "NEC PC-8801",
+            "Sharp X68000",
+        ] {
             single_source(
                 Some(platform),
                 ExpectedAuthoritativeSource::Dat(DatEcosystem::Tosec),
