@@ -371,9 +371,11 @@ mod tests {
 
     #[test]
     fn a_choice_made_while_a_check_runs_is_kept_for_the_next_check() {
-        let mut held = Held::default();
         // A periodic check runs without a choice; the player then clicks.
-        held.choice = Some(true);
+        let mut held = Held {
+            choice: Some(true),
+            ..Held::default()
+        };
         assert!(!held.finish(Err("checked".into())));
         assert_eq!(held.choice, Some(true));
         assert!(held.choosing());
