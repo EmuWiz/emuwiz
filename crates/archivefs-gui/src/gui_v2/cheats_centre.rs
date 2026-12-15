@@ -207,20 +207,98 @@ impl CheatsCentre {
         {
             return games.clone();
         }
-        let games: Vec<i64> = library
+        let strict = |game: &&super::library::Game| {
+            wanted
+                .split_whitespace()
+                .all(|word| game.search.contains(word))
+        };
+        let mut games: Vec<i64> = library
             .games
             .iter()
-            .filter(|game| {
-                wanted
-                    .split_whitespace()
-                    .all(|word| game.search.contains(word))
-            })
+            .filter(strict)
             .take(MAX_TILES)
             .map(|game| game.archive.id)
             .collect();
+        if games.is_empty() {
+            // Nothing holds the words exactly: look again ignoring punctuation
+            // and the "1" or "I" people add for the first game of a series.
+            let words = relaxed_words(&wanted);
+            games = library
+                .games
+                .iter()
+                .filter(|game| matches_relaxed(&game.search, &words))
+                .take(MAX_TILES)
+                .map(|game| game.archive.id)
+                .collect();
+        }
         self.found = Some((wanted, at, games.clone()));
         games
     }
+}
+
+/// The words of a search with punctuation as spaces, and without a lone "1" or
+/// "i": the first game of a series is often filed without its number.
+fn relaxed_words(wanted: &str) -> Vec<String> {
+    let words = plain_words(wanted);
+    let kept: Vec<String> = words
+        .iter()
+        .filter(|word| !matches!(word.as_str(), "1" | "i"))
+        .cloned()
+        .collect();
+    if kept.is_empty() { words } else { kept }
+}
+
+fn plain_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn matches_relaxed(search: &str, words: &[String]) -> bool {
+    let have = plain_words(search);
+    !words.is_empty() && words.iter().all(|word| have.iter().any(|h| h == word))
+}
+
+/// What sets one tile apart from another that shows the same name: the
+/// version and region tags of its file name ("USA", "Rev 1"). Games whose
+/// names are not shared keep only their system.
+fn tile_details(games: &[(String, String, String)]) -> Vec<String> {
+    games
+        .iter()
+        .map(|(shown, platform, raw)| {
+            let shared = games
+                .iter()
+                .filter(|(other, other_platform, _)| other == shown && other_platform == platform)
+                .count()
+                > 1;
+            match (shared, tags_of(raw)) {
+                (true, tags) if !tags.is_empty() => format!("{platform} · {tags}"),
+                (true, _) => format!("{platform} · another copy"),
+                _ => platform.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The words inside the trailing ( ) and [ ] groups of a file name.
+fn tags_of(name: &str) -> String {
+    let mut tags = Vec::new();
+    let mut rest = name.trim();
+    while let Some(open) = rest.chars().last().and_then(|c| match c {
+        ')' => Some('('),
+        ']' => Some('['),
+        _ => None,
+    }) {
+        let Some(at) = rest.rfind(open) else { break };
+        let inner = rest[at + 1..rest.len() - 1].trim();
+        if !inner.is_empty() {
+            tags.insert(0, inner.to_owned());
+        }
+        rest = rest[..at].trim_end();
+    }
+    tags.join(" · ")
 }
 
 /// Library games whose file has the name and size of one with saved cheats,
@@ -569,16 +647,28 @@ impl App {
             ui.add_space(kit::GAP);
             return;
         }
+        let details = tile_details(
+            &games
+                .iter()
+                .map(|game| {
+                    (
+                        game.shown_title(),
+                        game.platform.clone(),
+                        game.title.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
         let mut chosen = None;
         let width = ui.available_width();
         let columns = kit::columns_for(width, TILE_WIDTH).clamp(1, MAX_TILES);
         let each = ((width - kit::GAP * (columns as f32 - 1.0)) / columns as f32).min(230.0);
-        for row in games.chunks(columns) {
+        for (row, row_details) in games.chunks(columns).zip(details.chunks(columns)) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = kit::GAP;
-                for game in row {
+                for (game, detail) in row.iter().zip(row_details) {
                     let title = game.shown_title();
-                    if self.home_game_card(ui, game, (&title, &game.platform), each, false) {
+                    if self.home_game_card(ui, game, (&title, detail), each, false) {
                         chosen = Some(game.archive.id);
                     }
                 }
@@ -742,6 +832,46 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_still_finds_the_first_game_of_a_series_filed_without_its_number() {
+        let search = "simon the sorcerer (disk 1 of 6) amiga";
+        let plain = "simon the sorcerer amiga";
+        assert!(matches_relaxed(
+            search,
+            &relaxed_words("simon the sorcerer 1")
+        ));
+        assert!(matches_relaxed(
+            plain,
+            &relaxed_words("simon the sorcerer 1")
+        ));
+        assert!(matches_relaxed("dr. mario nes", &relaxed_words("dr mario")));
+        assert!(!matches_relaxed(
+            plain,
+            &relaxed_words("simon the sorcerer 2")
+        ));
+        // A search of only "1" still means something.
+        assert!(matches_relaxed("1942 arcade 1", &relaxed_words("1")));
+        assert!(!matches_relaxed(plain, &[]));
+    }
+
+    #[test]
+    fn tiles_with_the_same_name_say_which_version_or_region_each_is() {
+        let game = |shown: &str, platform: &str, raw: &str| {
+            (shown.to_owned(), platform.to_owned(), raw.to_owned())
+        };
+        let details = tile_details(&[
+            game("Sonic", "Game Gear", "Sonic (USA) (Rev 1)"),
+            game("Sonic", "Game Gear", "Sonic (Europe)"),
+            game("Sonic", "Game Gear", "Sonic"),
+            game("Columns", "Game Gear", "Columns (Japan)"),
+        ]);
+        assert_eq!(details[0], "Game Gear · USA · Rev 1");
+        assert_eq!(details[1], "Game Gear · Europe");
+        assert_eq!(details[2], "Game Gear · another copy");
+        assert_eq!(details[3], "Game Gear");
+        assert_eq!(tags_of("Game [!] (USA)"), "! · USA");
+    }
 
     #[test]
     fn every_action_opens_the_existing_page_for_the_picked_game() {
