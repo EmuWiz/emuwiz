@@ -9,6 +9,7 @@ mod arcade_input_details;
 mod archive_inspector;
 mod artwork;
 mod artwork_fallback;
+mod ask_wizzy;
 mod auto_identify;
 pub(crate) mod backend;
 mod backups_panel;
@@ -41,6 +42,7 @@ mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
 mod emulator_centre;
+mod emulator_coverage_panel;
 mod environment;
 mod equivalent_duplicates;
 mod error_summary;
@@ -3456,6 +3458,7 @@ impl eframe::App for App {
         self.note_window_resize(ui.ctx());
         self.show_with_shortcuts(ui.ctx());
         self.simple.paint_focus_ring(ui.ctx());
+        self.ask_wizzy(ui.ctx());
         self.finish_frame();
     }
 }

@@ -37,6 +37,13 @@ pub enum InventoryEmulator {
     Stella,
     Hatari,
     FsUae,
+    Azahar,
+    Vice,
+    Atari800,
+    ScummVm,
+    DosBox,
+    Caprice32,
+    Beebjit,
 }
 
 impl InventoryEmulator {
@@ -54,6 +61,13 @@ impl InventoryEmulator {
             Self::Stella => "Stella",
             Self::Hatari => "Hatari",
             Self::FsUae => "FS-UAE",
+            Self::Azahar => "Azahar",
+            Self::Vice => "VICE",
+            Self::Atari800 => "Atari800",
+            Self::ScummVm => "ScummVM",
+            Self::DosBox => "DOSBox",
+            Self::Caprice32 => "Caprice32",
+            Self::Beebjit => "beebjit",
         }
     }
 
@@ -73,6 +87,13 @@ impl InventoryEmulator {
             Self::Stella => &["stella"],
             Self::Hatari => &["hatari"],
             Self::FsUae => &["fs-uae"],
+            Self::Azahar => &["azahar"],
+            Self::Vice => &["x64sc", "x128", "xvic", "x64"],
+            Self::Atari800 => &["atari800"],
+            Self::ScummVm => &["scummvm"],
+            Self::DosBox => &["dosbox", "dosbox-staging"],
+            Self::Caprice32 => &["caprice32", "cap32"],
+            Self::Beebjit => &["beebjit"],
         }
     }
 }
@@ -349,7 +370,8 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
     // before argument parsing. Its adapter uses static recognition instead.
     // Stella is recognised by name and never executed for discovery: its
     // command line is not a documented version query and it opens a window.
-    // Hatari and FS-UAE (distro packages) are recognised by name; their
+    // Hatari, FS-UAE, VICE, Atari800, ScummVM, DOSBox, Caprice32, beebjit
+    // and Azahar are recognised by name; their
     // version comes from package metadata, never from starting them.
     // Flycast has no version CLI; its cheat installer uses pinned artifact hashes.
     // PCSX2-Qt rejects `--version` with a modal "Unknown parameter" dialog and
@@ -365,6 +387,13 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
             | InventoryEmulator::Stella
             | InventoryEmulator::Hatari
             | InventoryEmulator::FsUae
+            | InventoryEmulator::Azahar
+            | InventoryEmulator::Vice
+            | InventoryEmulator::Atari800
+            | InventoryEmulator::ScummVm
+            | InventoryEmulator::DosBox
+            | InventoryEmulator::Caprice32
+            | InventoryEmulator::Beebjit
             | InventoryEmulator::Pcsx2
             | InventoryEmulator::Xemu
     ) {
@@ -475,6 +504,14 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
             InventoryEmulator::Hatari,
             InventoryEmulator::FsUae,
             InventoryEmulator::Flycast,
+            InventoryEmulator::ShadPs4,
+            InventoryEmulator::Azahar,
+            InventoryEmulator::Vice,
+            InventoryEmulator::Atari800,
+            InventoryEmulator::ScummVm,
+            InventoryEmulator::DosBox,
+            InventoryEmulator::Caprice32,
+            InventoryEmulator::Beebjit,
         ] {
             for name in emulator.executable_names() {
                 let path = directory.join(name);

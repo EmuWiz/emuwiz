@@ -202,3 +202,29 @@ fn a_flycast_appimage_in_its_own_applications_folder_is_found() {
     assert_eq!(found, vec![real]);
     assert!(known_emulator("flycast").is_some());
 }
+
+#[test]
+fn rmg_amiberry_appimages_and_the_mesen_folder_program_are_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = roots(dir.path());
+    let rmg = r
+        .home
+        .join("Applications/RMG/RMG-Portable-Linux64-v0.9.1.AppImage");
+    let amiberry = r
+        .home
+        .join("Applications/Amiberry/Amiberry-8.5.0-x86_64.AppImage");
+    let mesen = r.home.join("Applications/Mesen/Mesen");
+    exe(&rmg);
+    exe(&amiberry);
+    exe(&mesen);
+    // The downloaded archive beside the program is not a program.
+    fs::write(
+        r.home.join("Applications/Mesen/Mesen_2.1.1_Linux_x64.zip"),
+        b"zip",
+    )
+    .unwrap();
+    assert_eq!(discover_appimages(&RMG, &r)[0].path, rmg);
+    assert_eq!(discover_appimages(&AMIBERRY, &r)[0].path, amiberry);
+    assert_eq!(discover_folder_program("Mesen", "Mesen", &r), Some(mesen));
+    assert_eq!(discover_folder_program("shadPS4", "shadps4", &r), None);
+}
