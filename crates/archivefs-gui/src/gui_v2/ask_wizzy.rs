@@ -30,6 +30,36 @@ fn nav(id: &str) -> Route {
 
 pub(super) const ANSWERS: &[Answer] = &[
     Answer {
+        pages: &["home"],
+        question: "Where do I start?",
+        answer: "Press Launch Game Library to browse and play. Identify Games checks your games against trusted catalogues, and Rename Games tidies names. Nothing changes until you preview and apply it.",
+        button: Some(("Open Identify Games", || nav("identify-games"))),
+    },
+    Answer {
+        pages: &["game-library", "recently-played"],
+        question: "How do I play a game?",
+        answer: "Select a game and press Play. If it will not start, the launch check says what is missing, such as an emulator or a BIOS, and offers a fix.",
+        button: Some(("Open Emulators", || nav("emulators"))),
+    },
+    Answer {
+        pages: &["rosetta-museum"],
+        question: "What is the Museum?",
+        answer: "The Museum lists hidden menus, debug features and unused content found in games. Browsing is read-only. You can load your own discoveries list with Choose discoveries file.",
+        button: None,
+    },
+    Answer {
+        pages: &["duplicates"],
+        question: "What is a duplicate?",
+        answer: "Duplicates finds more than one copy of the same game. You review them first, so you decide what to keep.",
+        button: None,
+    },
+    Answer {
+        pages: &["collections"],
+        question: "What are collections?",
+        answer: "Collections group games your way, such as favourites or a theme. Your game files stay where they are.",
+        button: Some(("Open Game Library", || nav("game-library"))),
+    },
+    Answer {
         pages: &["rename-games"],
         question: "Will renaming break my game?",
         answer: "Renaming only changes file names. You see a preview first, nothing changes until you apply it, and every rename can be undone from History & Undo.",
@@ -149,6 +179,7 @@ impl App {
     pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
         let open: bool = ctx.data(|data| data.get_temp(open_id())).unwrap_or(false);
         let page = nav_groups::entry_for(&self.router.current).map(|entry| entry.id);
+        let current = self.router.current.clone();
         let mut go = None;
         let mut now_open = open;
         egui::Area::new(egui::Id::new("ask_wizzy_button"))
@@ -196,7 +227,9 @@ impl App {
                     if let Some(answer) = list.get(chosen) {
                         ui.separator();
                         ui.label(answer.answer);
+                        // Never offer a button to the page you are already on.
                         if let Some((label, route)) = answer.button
+                            && route() != current
                             && ui.button(label).clicked()
                         {
                             go = Some(route());
