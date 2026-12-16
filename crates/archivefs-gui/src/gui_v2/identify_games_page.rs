@@ -228,6 +228,20 @@ impl App {
         }
     }
 
+    /// Mr Wizzy at the top of the page: what to do next, with the button.
+    pub(super) fn identify_wizzy(&mut self, ui: &mut egui::Ui) {
+        let cards = self.identify_cards();
+        let Some(advice) = advice(&cards) else {
+            return;
+        };
+        let label = advice.platform.as_ref().map(|_| advice.button.as_str());
+        let clicked = super::home_blue::front::wizzy_strip(ui, false, &advice.words, label);
+        if clicked && let Some(platform) = advice.platform {
+            self.check_platform(platform);
+        }
+        ui.add_space(8.0);
+    }
+
     /// The read-only promise, kept one click away rather than above the cards.
     pub(super) fn identify_read_only_note(&mut self, ui: &mut egui::Ui) {
         page_kit::advanced_section(ui, "identify-read-only", |ui| {
@@ -273,9 +287,92 @@ fn arcade_chip(state: ArcadeSetupState) -> Option<&'static str> {
     }
 }
 
+/// What Mr Wizzy suggests next, and the system its button opens.
+struct Advice {
+    words: String,
+    button: String,
+    platform: Option<String>,
+}
+
+/// One next step across every system: decisions first, then unchecked games.
+/// Never just "games need attention": it names the system and the action.
+fn advice(cards: &[Card]) -> Option<Advice> {
+    let name = |card: &Card| archivefs_core::platform::display_name_for(&card.platform);
+    let games = |n: usize| format!("{n} game{}", if n == 1 { "" } else { "s" });
+    let total_review: usize = cards.iter().map(Card::to_review).sum();
+    if let Some(card) = cards.iter().max_by_key(|card| card.to_review())
+        && total_review > 0
+    {
+        return Some(Advice {
+            words: format!(
+                "{} {} your decision. Start with {}: I will show each one and what I found, \
+                 and you pick the right match.",
+                games(total_review),
+                if total_review == 1 { "needs" } else { "need" },
+                name(card)
+            ),
+            button: format!("Review {}", name(card)),
+            platform: Some(card.platform.clone()),
+        });
+    }
+    let total_unchecked: usize = cards.iter().map(|card| card.summary.not_checked).sum();
+    if let Some(card) = cards.iter().max_by_key(|card| card.summary.not_checked)
+        && total_unchecked > 0
+    {
+        return Some(Advice {
+            words: format!(
+                "{} {} not been checked against a catalogue yet. Start with {}; it only \
+                 reads your files.",
+                games(total_unchecked),
+                if total_unchecked == 1 { "has" } else { "have" },
+                name(card)
+            ),
+            button: format!("Identify {}", name(card)),
+            platform: Some(card.platform.clone()),
+        });
+    }
+    (!cards.is_empty()).then(|| Advice {
+        words: "Everything I can check is identified. Nothing needs you here.".into(),
+        button: String::new(),
+        platform: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card(platform: &str, need_choice: usize, not_checked: usize) -> Card {
+        Card {
+            platform: platform.into(),
+            games: 10,
+            summary: CheckSummary {
+                need_choice,
+                not_checked,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn wizzy_names_the_system_and_the_action() {
+        let cards = [card("PSX", 0, 4), card("Dreamcast", 3, 0)];
+        let advice = advice(&cards).unwrap();
+        assert!(advice.words.starts_with("3 games need your decision"));
+        assert!(advice.words.contains("Dreamcast"), "{}", advice.words);
+        assert_eq!(advice.platform.as_deref(), Some("Dreamcast"));
+        assert!(advice.button.starts_with("Review"));
+    }
+
+    #[test]
+    fn unchecked_games_come_after_decisions_and_nothing_left_has_no_button() {
+        let advice_unchecked = advice(&[card("PSX", 0, 1)]).unwrap();
+        assert!(advice_unchecked.words.starts_with("1 game has"));
+        assert!(advice_unchecked.button.starts_with("Identify"));
+        let done = advice(&[card("PSX", 0, 0)]).unwrap();
+        assert!(done.platform.is_none());
+        assert!(advice(&[]).is_none());
+    }
 
     #[test]
     fn results_read_as_plain_sentences() {
