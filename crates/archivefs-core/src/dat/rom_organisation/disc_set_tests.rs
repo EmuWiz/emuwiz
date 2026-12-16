@@ -1075,6 +1075,7 @@ mod never_split {
     /// every file from the disk and Undo puts the set and the game back.
     #[test]
     fn a_window_with_a_set_stopped_after_any_rename_recovers_and_undoes() {
+        let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
         for after in 1..=4 {
             let s = setup(false);
             test_hook::after_applied(move |count, _| {
@@ -1111,6 +1112,7 @@ mod never_split {
     /// the disk and a second Undo finishes, the set whole.
     #[test]
     fn an_undo_window_with_a_set_stopped_after_any_rename_recovers_and_finishes() {
+        let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
         for after in 1..=4 {
             let s = setup(false);
             let mut tx = s.lib.apply(&s.plan, &all_of(&s.plan)).unwrap();
@@ -1151,6 +1153,7 @@ mod never_split {
     /// left recorded in flight) and their files are where they were.
     #[test]
     fn cancel_in_a_window_after_a_set_leaves_the_unreached_planned() {
+        let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
         let mut lib = Lib::new();
         let (cue, one, two) = cue_set(&mut lib);
         let others: Vec<PathBuf> = ["Zed1.iso", "Zed2.iso", "Zed3.iso"]
