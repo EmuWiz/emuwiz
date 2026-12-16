@@ -1464,6 +1464,10 @@ impl App {
             ui.label("Check just this game against a trusted catalogue. You see a preview first.");
         } else if matches!(self.router.current, Route::ReviewIdentity(_)) {
             ui.label("See how this game was identified and what you can do next.");
+        } else if let Route::Task { section, .. } = &self.router.current {
+            // A task page (Mods & Patches for one game, ...) says what the task
+            // is; the game's own details page has the readiness line below.
+            ui.label(section.purpose());
         } else if self.router.current.game().is_some() {
             ui.label("Your game's information, readiness and next actions, in one place.");
         } else if let Some(family) = family {
