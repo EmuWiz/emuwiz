@@ -2786,7 +2786,7 @@ fn gui_v2_family_children_preserve_canonical_workflows() {
     use routes::FeatureFamily;
 
     let dat = routes::family_children(FeatureFamily::DatsVerification);
-    assert!(dat.iter().any(|action| action.label == "Check Games"));
+    assert!(dat.iter().any(|action| action.label == "Identify Games"));
     assert!(dat.iter().any(|action| action.label == "Quick Rename"));
     assert!(dat.iter().any(|action| action.label == "Advanced Rename"));
     assert!(dat.iter().any(|action| action.label == "DAT Management"));
