@@ -10025,9 +10025,9 @@ fn show_single_catalogue_verify_section(
     widgets::full_width_card(ui, |ui| {
         widgets::section_header(
             ui,
-            "Verify Games",
+            "Verify with one catalogue",
             Some(
-                "Choose an installed DAT, then select the game folder to check. Originals are not changed.",
+                "Pick one installed catalogue, then the game folder to check. Originals are not changed.",
             ),
         );
         if widgets::action_button(

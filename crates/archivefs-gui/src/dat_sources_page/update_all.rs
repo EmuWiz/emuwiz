@@ -548,6 +548,9 @@ impl DatSourcesPageState {
         for descriptor in descriptors {
             if descriptor.update_policy() == ManagedDatUpdatePolicy::Disabled
                 || !ManagedDatUpdatePolicy::automatic_possible(descriptor.source_id().provider)
+                || descriptor.redump_games_system().is_some_and(|system| {
+                    !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
+                })
             {
                 continue;
             }
@@ -563,6 +566,15 @@ impl DatSourcesPageState {
             self.save_managed_sources(next);
         }
     }
+}
+
+/// Redump game lists are never downloaded automatically (Redump does not
+/// allow it), so they are not counted as automatic sources.
+fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
+    row.provider == ManagedDatProvider::RedumpGames
+        && redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
+            !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
+        })
 }
 
 /// The compact catalogue overview at the top of the page.
@@ -581,6 +593,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             row.configured
                 && row.update_policy != ManagedDatUpdatePolicy::Disabled
                 && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+                && !is_manual_redump_games(row)
         })
         .collect();
     let automatic = fetchable
@@ -615,7 +628,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             if ui
                 .add_enabled(
                     can_run,
-                    egui::Checkbox::new(&mut weekly, "Update all automatically every week (also sources not installed yet: they download at the next weekly run)"),
+                    egui::Checkbox::new(&mut weekly, "Update all automatically every week (catalogues you add later join the weekly run; Redump lists are added by hand)"),
                 )
                 .changed()
             {
@@ -769,7 +782,11 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
                 for row in rows {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&row.support.platform);
-                        ui.weak(format!("{} games", row.games));
+                        ui.weak(if row.games == 1 {
+                            "1 game".to_owned()
+                        } else {
+                            format!("{} games", row.games)
+                        });
                         ui.label(&row.support.explanation);
                         if let Some(link) = row.support.source_link {
                             ui.hyperlink_to("Open the provider's page", link);
