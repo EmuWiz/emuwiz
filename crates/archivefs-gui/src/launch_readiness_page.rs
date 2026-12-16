@@ -42,9 +42,9 @@ mod dolphin_profile_guidance;
 mod dolphin_stop;
 mod failure_notice;
 mod fbneo;
+mod mame_software;
 mod native_cd_feedback;
 mod native_cd_identity;
-mod mame_software;
 mod tsugaru;
 
 #[path = "launch_readiness_page/cemu.rs"]
