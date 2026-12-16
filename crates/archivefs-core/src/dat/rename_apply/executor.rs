@@ -630,8 +630,11 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     // Entries before this index were journalled `Applying` together with an
     // earlier one (one write for the window) and are already checked.
     let mut window_end = 0usize;
-    let windows_ok =
-        !super::compact_recovery::is_enrolled(&execution.journal_dir, &transaction.transaction_id);
+    let windows_ok = windows_enabled()
+        && !super::compact_recovery::is_enrolled(
+            &execution.journal_dir,
+            &transaction.transaction_id,
+        );
     for index in 0..transaction.entries.len() {
         if finishing.is_none() && cancelled(execution.cancel) {
             let started: std::collections::BTreeSet<String> = transaction
@@ -719,9 +722,9 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         }
 
         // Preflight (before entering the mutation window).
-        if index >= window_end
-            && let Err(failures) = run_preflight(&transaction.entries[index], &preflight_options)
-        {
+        // Every entry is checked again just before it moves, window or not: a
+        // rename earlier in the batch may have changed what this one meets.
+        if let Err(failures) = run_preflight(&transaction.entries[index], &preflight_options) {
             transaction.entries[index].preflight_passed = false;
             transaction.entries[index].preflight_failures =
                 failures.iter().map(|f| f.reason()).collect();
@@ -956,6 +959,34 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
 /// Rejects plans whose classification provenance is missing or differs from
 /// the current classifier. This check is intentionally performed before any
 /// journal write or filesystem mutation.
+thread_local! {
+    static WINDOWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Held by the game-rename Apply and Undo (see `game_rename`): while it is,
+/// the renames of this thread are journalled in windows. Every other caller of
+/// the executor (organiser moves, conversions, repairs, projections) keeps its
+/// checkpoint before each entry, so what they promise about a failure between
+/// two entries is unchanged.
+pub struct WindowGuard(());
+
+impl WindowGuard {
+    pub fn enter() -> Self {
+        WINDOWS.with(|depth| depth.set(depth.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        WINDOWS.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn windows_enabled() -> bool {
+    WINDOWS.with(|depth| depth.get() > 0)
+}
+
 /// How many plain renames one journal write may put in flight together. Each
 /// is recorded `Applying` before any of them moves, which is what recovery
 /// already settles from the disk, one entry at a time.

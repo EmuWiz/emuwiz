@@ -918,6 +918,7 @@ fn rollback_transaction_inner(
     // one write, and not reached yet.
     let mut windowed = std::collections::BTreeSet::<usize>::new();
     let windows_ok = !coordinated
+        && super::executor::windows_enabled()
         && !super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id);
     for (position, index) in order.iter().copied().map(Some).chain([None]).enumerate() {
         // The group before this entry is complete: the library keeps it now.
