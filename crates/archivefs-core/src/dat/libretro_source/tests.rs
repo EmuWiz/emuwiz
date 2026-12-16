@@ -140,7 +140,7 @@ fn preview_names_systems_sizes_and_licence_and_touches_nothing() {
     let preview = preview(&[threedo(), systems()[0]]);
     assert_eq!(
         preview.systems,
-        ["Atari - Jaguar CD", "The 3DO Company - 3DO"]
+        ["The 3DO Company - 3DO", "Atari - Jaguar CD"]
     );
     assert_eq!(preview.approx_total_bytes, 8_073 + 183_976);
     assert!(preview.licence_text.contains(ATTRIBUTION));
