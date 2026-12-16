@@ -297,7 +297,9 @@ struct Advice {
 /// One next step across every system: decisions first, then unchecked games.
 /// Never just "games need attention": it names the system and the action.
 fn advice(cards: &[Card]) -> Option<Advice> {
-    let name = |card: &Card| archivefs_core::platform::display_name_for(&card.platform);
+    fn name(card: &Card) -> &str {
+        archivefs_core::platform::display_name_for(&card.platform)
+    }
     let games = |n: usize| format!("{n} game{}", if n == 1 { "" } else { "s" });
     let total_review: usize = cards.iter().map(Card::to_review).sum();
     if let Some(card) = cards.iter().max_by_key(|card| card.to_review())
