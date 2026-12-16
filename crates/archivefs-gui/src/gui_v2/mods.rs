@@ -53,6 +53,9 @@ pub(super) struct ModsPageState {
     history_error: Option<String>,
     history_loaded: bool,
     history_worker: Option<Receiver<Result<ModHistory, String>>>,
+    /// The hash of the selected cartridge game's file, worked out here only
+    /// for a game the library holds no SHA-256 for.
+    file_hash: Option<FileHash>,
     activity_id: Option<u64>,
     /// The Cheat Finder slot: at most one session, running or closing.
     /// Only the slot functions below put a session in or take it out.
@@ -515,6 +518,42 @@ impl ModsPageState {
         true
     }
 
+    /// The selected game's scope, with the hash of its file worked out once, off
+    /// the GUI thread, when it is needed and the library holds none. Only the
+    /// selected game's one file is read, never the library.
+    fn scope(
+        &mut self,
+        context: &egui::Context,
+        game: Option<&crate::gui_v2::library::Game>,
+    ) -> GameScope {
+        let scope = game_scope(game);
+        let (Some(game), GameScope::FileHashNeeded { path }) = (game, &scope) else {
+            return scope;
+        };
+        let key = (
+            game.archive.id,
+            path.clone(),
+            game.archive.size_bytes,
+            game.archive.modified_time_unix_seconds,
+        );
+        if self.file_hash.as_ref().is_none_or(|known| known.key != key) {
+            self.file_hash = Some(FileHash::start(context, key.clone()));
+        }
+        let known = self.file_hash.as_mut().expect("just set");
+        known.poll();
+        match &known.state {
+            FileHashState::Working(_) => scope,
+            FileHashState::Known(sha256) => GameScope::VerifiedFile {
+                path: key.1,
+                sha256: sha256.clone(),
+            },
+            FileHashState::Failed(reason) => GameScope::FileUnavailable {
+                path: key.1,
+                reason: reason.clone(),
+            },
+        }
+    }
+
     fn refresh_history(&mut self, context: &egui::Context) {
         if self.history_worker.is_some() {
             return;
@@ -685,7 +724,7 @@ pub(super) fn show_mods_page(
                     if game.dat_exact.is_some() {
                         // Verified by its saved exact match, but mod/cheat matching keys on
                         // the game's own identity data, which this file does not provide.
-                        ui.label("This game is verified. Matching its mods and cheats also needs the game's own identity data (such as a title ID), which EmuWiz could not read from this file.");
+                        ui.label("This game is verified. Changes made to this exact file are listed above; matching other mods and cheats also needs the game's own identity data (such as a title ID), which EmuWiz could not read from this file.");
                         if ui.button("View evidence").clicked() { destination = Some(Route::ReviewIdentity(game.archive.id)); }
                     } else {
                         ui.label("We need to identify this game before cheats or mods can be matched safely.");
@@ -704,18 +743,30 @@ pub(super) fn show_mods_page(
                 show_cheatbase(ui, &mut state.cheatbase, selected_game);
             } else {
                 selected_game_strip(ui, selected_game);
+                let scope = state.scope(ui.ctx(), selected_game);
                 glance_card(
                     ui,
                     &glance(
                         state.history.as_ref(),
-                        &game_scope(selected_game),
+                        &scope,
                         state.history_worker.is_some(),
                         state.history_error.is_some(),
                     ),
                 );
+                if let Some(history) = &state.history {
+                    let other = changes_for_other_file_here(history, &scope);
+                    if other > 0 {
+                        ui.label(format!(
+                            "{other} earlier {} at this location {} made for a different file (another version or region, or a replaced ROM), so {} not listed for this game.",
+                            if other == 1 { "change" } else { "changes" },
+                            if other == 1 { "was" } else { "were" },
+                            if other == 1 { "it is" } else { "they are" },
+                        ));
+                    }
+                }
                 workshop_lanes(ui, &mut state.tab);
                 match state.tab {
-                    Tab::Installed => installed(ui, state.history.as_ref(), selected_game),
+                    Tab::Installed => installed(ui, state.history.as_ref(), &scope),
                     Tab::Add => {
                         super::mod_discovery::show(
                             ui,
@@ -729,8 +780,8 @@ pub(super) fn show_mods_page(
                             selected_game,
                         );
                     }
-                    Tab::Stack => stack(ui, state.history.as_ref(), selected_game),
-                    Tab::Conflicts => conflicts(ui, state.history.as_ref(), selected_game),
+                    Tab::Stack => stack(ui, state.history.as_ref(), &scope),
+                    Tab::Conflicts => conflicts(ui, state.history.as_ref(), &scope),
                     Tab::Activation => {
                         destination = workflows.show_mod_activation(ui, selected_game, activity).or(destination.take());
                     }
@@ -837,15 +888,48 @@ fn show_cheatbase(
 
 /// Which part of the history can be attributed to the selected game.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum GameScope {
+pub(super) enum GameScope {
     NoGame,
     IdentityUnavailable,
+    /// The catalogue verifies this game's file but it has no serial or game ID,
+    /// and the library holds no SHA-256 for it yet: it is worked out for this
+    /// one file, off the GUI thread, before any change is matched to it.
+    FileHashNeeded {
+        path: String,
+    },
+    /// That hash could not be worked out; nothing is matched meanwhile.
+    FileUnavailable {
+        path: String,
+        reason: String,
+    },
+    /// The catalogue verifies this game's file but it has no serial or game ID:
+    /// its recorded changes are the ones made for this file's content, which
+    /// survives renames and moves. The path is only where the file is now, and
+    /// never decides which changes belong to it.
+    VerifiedFile {
+        path: String,
+        sha256: String,
+    },
     Identified(String),
 }
 
-fn game_scope(game: Option<&crate::gui_v2::library::Game>) -> GameScope {
+pub(super) fn game_scope(game: Option<&crate::gui_v2::library::Game>) -> GameScope {
     match (game, selected_identity(game)) {
         (None, _) => GameScope::NoGame,
+        (Some(game), None) if game.dat_exact.is_some() => {
+            let path = game.archive.absolute_path.to_string_lossy().into_owned();
+            match game
+                .dat_exact_hashes
+                .as_ref()
+                .and_then(|hashes| hashes.sha256.as_deref())
+            {
+                Some(sha256) => GameScope::VerifiedFile {
+                    path,
+                    sha256: sha256.to_ascii_lowercase(),
+                },
+                None => GameScope::FileHashNeeded { path },
+            }
+        }
         (Some(_), None) => GameScope::IdentityUnavailable,
         (Some(_), Some(identity)) => GameScope::Identified(identity),
     }
@@ -863,6 +947,10 @@ enum GlanceCaveat {
 enum Glance {
     NeedGame,
     NeedIdentity,
+    /// The selected game's file is being hashed, once, to find its changes.
+    CheckingFile,
+    /// The selected game's file could not be hashed.
+    FileUnavailable(String),
     Loading,
     Unavailable,
     Counts {
@@ -882,11 +970,15 @@ fn glance(
     loading: bool,
     refresh_failed: bool,
 ) -> Glance {
-    let identity = match scope {
+    match scope {
         GameScope::NoGame => return Glance::NeedGame,
         GameScope::IdentityUnavailable => return Glance::NeedIdentity,
-        GameScope::Identified(identity) => identity,
-    };
+        GameScope::FileHashNeeded { .. } => return Glance::CheckingFile,
+        GameScope::FileUnavailable { reason, .. } => {
+            return Glance::FileUnavailable(reason.clone());
+        }
+        GameScope::VerifiedFile { .. } | GameScope::Identified(_) => {}
+    }
     let Some(history) = history else {
         return if loading {
             Glance::Loading
@@ -897,7 +989,7 @@ fn glance(
     let receipts: Vec<&ModReceiptSummary> = history
         .receipts
         .iter()
-        .filter(|receipt| receipt.verified_identity.as_deref() == Some(identity.as_str()))
+        .filter(|receipt| receipt_is_for(receipt, scope))
         .collect();
     let caveat = if !history.complete {
         Some(GlanceCaveat::Incomplete)
@@ -925,6 +1017,84 @@ fn glance(
     }
 }
 
+/// What a hash is for: the game, the file's path, and the size and time the
+/// library recorded for it, so a file that changed since is never hashed as if
+/// it were the verified one.
+type FileHashKey = (i64, String, Option<u64>, Option<i64>);
+
+struct FileHash {
+    key: FileHashKey,
+    state: FileHashState,
+}
+
+enum FileHashState {
+    Working(Receiver<Result<String, String>>),
+    Known(String),
+    Failed(String),
+}
+
+impl FileHash {
+    fn start(context: &egui::Context, key: FileHashKey) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let (path, size, modified) = (key.1.clone(), key.2, key.3);
+        let context = context.clone();
+        let started = std::thread::Builder::new()
+            .name("emuwiz-game-hash".into())
+            .spawn(move || {
+                let _ = sender.send(hash_selected_file(Path::new(&path), size, modified));
+                context.request_repaint();
+            });
+        let state = match started {
+            Ok(_) => FileHashState::Working(receiver),
+            Err(error) => FileHashState::Failed(format!("could not start the check: {error}")),
+        };
+        Self { key, state }
+    }
+
+    fn poll(&mut self) {
+        let FileHashState::Working(receiver) = &self.state else {
+            return;
+        };
+        self.state = match receiver.try_recv() {
+            Ok(Ok(sha256)) => FileHashState::Known(sha256),
+            Ok(Err(reason)) => FileHashState::Failed(reason),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                FileHashState::Failed("the check stopped before finishing".into())
+            }
+        };
+    }
+}
+
+/// SHA-256 of one game file, only if it is still the file the library
+/// recorded (same size and time) and no larger than a patch can be applied to.
+fn hash_selected_file(
+    path: &Path,
+    size: Option<u64>,
+    modified: Option<i64>,
+) -> Result<String, String> {
+    let metadata = std::fs::metadata(path).map_err(|_| "the file is not available".to_string())?;
+    if !metadata.is_file() {
+        return Err("it is not a single file".into());
+    }
+    if metadata.len() > archivefs_core::standalone_patch::MAX_APPLY_BYTES {
+        return Err("the file is too large to check here".into());
+    }
+    let seconds = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_secs() as i64);
+    if size.is_some_and(|recorded| recorded != metadata.len())
+        || modified
+            .zip(seconds)
+            .is_some_and(|(recorded, now)| recorded != now)
+    {
+        return Err("the file has changed since the library last read it; rescan it".into());
+    }
+    archivefs_core::cheat_finder::play_cheats::file_sha256(path)
+}
+
 fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
     widgets::card(ui, |ui| {
         ui.strong("Mods at a glance");
@@ -934,6 +1104,12 @@ fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
             }
             Glance::NeedIdentity => {
                 ui.label("This game's identity is unavailable, so recorded changes cannot be matched to it. No counts are shown.");
+            }
+            Glance::CheckingFile => {
+                ui.label("Checking this game's file once, so its recorded changes can be matched to exactly this game. No counts are shown yet.");
+            }
+            Glance::FileUnavailable(reason) => {
+                ui.label(format!("This game's file could not be checked ({reason}), so recorded changes cannot be matched to it. No counts are shown."));
             }
             Glance::Loading => {
                 ui.label("Reading change history… counts will appear when it has loaded.");
@@ -1147,33 +1323,68 @@ fn selected_identity(game: Option<&crate::gui_v2::library::Game>) -> Option<Stri
     })
 }
 
-fn for_game<'a>(
-    history: &'a ModHistory,
-    game: Option<&crate::gui_v2::library::Game>,
-) -> Vec<&'a ModReceiptSummary> {
-    match selected_identity(game) {
-        Some(identity) => history
+fn for_scope<'a>(history: &'a ModHistory, scope: &GameScope) -> Vec<&'a ModReceiptSummary> {
+    match scope {
+        GameScope::NoGame => history.receipts.iter().collect(),
+        GameScope::IdentityUnavailable
+        | GameScope::FileHashNeeded { .. }
+        | GameScope::FileUnavailable { .. } => Vec::new(),
+        scope => history
             .receipts
             .iter()
-            .filter(|receipt| receipt.verified_identity.as_deref() == Some(identity.as_str()))
+            .filter(|receipt| receipt_is_for(receipt, scope))
             .collect(),
-        None if game.is_some() => Vec::new(),
-        None => history.receipts.iter().collect(),
     }
 }
 
-fn installed(
-    ui: &mut egui::Ui,
-    history: Option<&ModHistory>,
-    game: Option<&crate::gui_v2::library::Game>,
-) {
+/// How many recorded changes were made for a different file at this game's
+/// path (another version or region, or a replaced ROM). They are never listed
+/// for this game: a path is where a file is, not which game it is.
+fn changes_for_other_file_here(history: &ModHistory, scope: &GameScope) -> usize {
+    let GameScope::VerifiedFile { path, sha256 } = scope else {
+        return 0;
+    };
+    history
+        .receipts
+        .iter()
+        .filter(|receipt| {
+            receipt.selected_archive.as_deref() == Some(path.as_str())
+                && receipt
+                    .base_sha256
+                    .as_deref()
+                    .is_some_and(|made_for| !made_for.eq_ignore_ascii_case(sha256))
+        })
+        .count()
+}
+
+/// Whether a recorded change was made for this game: by its serial or game ID,
+/// or, for a game the catalogue verified without one, for exactly its file.
+fn receipt_is_for(receipt: &ModReceiptSummary, scope: &GameScope) -> bool {
+    match scope {
+        GameScope::Identified(identity) => {
+            receipt.verified_identity.as_deref() == Some(identity.as_str())
+        }
+        // The same content is the same game, wherever the file is now. A path
+        // alone never is.
+        GameScope::VerifiedFile { sha256, .. } => receipt
+            .base_sha256
+            .as_deref()
+            .is_some_and(|made_for| made_for.eq_ignore_ascii_case(sha256)),
+        GameScope::NoGame
+        | GameScope::IdentityUnavailable
+        | GameScope::FileHashNeeded { .. }
+        | GameScope::FileUnavailable { .. } => false,
+    }
+}
+
+fn installed(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {
     ui.heading("Installed mods");
     ui.label("For supported local RPCS3 runtime patches, use Enable / disable to inspect installed definitions and preview their configuration. File-package installation records below do not establish an enabled state.");
     let Some(history) = history else {
         ui.label("Installed mod history is not available yet.");
         return;
     };
-    let receipts = for_game(history, game);
+    let receipts = for_scope(history, scope);
     if receipts.is_empty() {
         ui.label("No matching installation records are available in this view. Mods installed outside EmuWiz may not be recorded here.");
         ui.label("Choose Available packages to inspect a local mod safely.");
@@ -1278,16 +1489,12 @@ fn add_package(
     );
 }
 
-fn stack(
-    ui: &mut egui::Ui,
-    history: Option<&ModHistory>,
-    game: Option<&crate::gui_v2::library::Game>,
-) {
+fn stack(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {
     ui.heading("Recorded changes");
     ui.label("These are installation and undo records, not a live list of enabled mods or emulator load order. Already-undone changes remain visible in history.");
     ui.label("Changing the order of these records would not change emulator precedence. Load-order editing is unavailable for these adapters.");
     let Some(history) = history else { return };
-    let receipts = for_game(history, game);
+    let receipts = for_scope(history, scope);
     if receipts.is_empty() {
         ui.label("No matching mod changes are recorded in this view.");
     }
@@ -1301,15 +1508,11 @@ fn stack(
     }
 }
 
-fn conflicts(
-    ui: &mut egui::Ui,
-    history: Option<&ModHistory>,
-    game: Option<&crate::gui_v2::library::Game>,
-) {
+fn conflicts(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {
     ui.heading("Conflicts");
     let Some(history) = history else { return };
     let mut found = false;
-    for receipt in for_game(history, game) {
+    for receipt in for_scope(history, scope) {
         for conflict in &receipt.conflicts {
             found = true;
             ui.label("Two recorded changes affect the same destination. Review their history before replacing either file.");
@@ -1610,6 +1813,97 @@ mod tests {
                 caveat: None
             }
         );
+    }
+
+    #[test]
+    fn a_catalogue_verified_game_counts_the_changes_made_for_its_own_file() {
+        use archivefs_core::mod_history::ModRollbackStatus as R;
+        let hash = |c: char| c.to_string().repeat(64);
+        // Made for this file where it is now, with no hash recorded.
+        let mut by_path = receipt("1", "hackhash:x:y", R::ReadyToUndo, false);
+        by_path.selected_archive = Some("/roms/Game.sfc".into());
+        // Made for the same content when the file lived elsewhere.
+        let mut moved = receipt("4", "hackhash:x:y", R::ReadyToUndo, false);
+        moved.selected_archive = Some("/old/Game (USA).sfc".into());
+        moved.base_sha256 = Some(hash('a').to_uppercase());
+        // Made for another region's file at the same path: other content.
+        let mut other_region = receipt("2", "hackhash:x:y", R::ReadyToUndo, false);
+        other_region.selected_archive = Some("/roms/Game.sfc".into());
+        other_region.base_sha256 = Some(hash('b'));
+        let mut other_file = receipt("5", "hackhash:x:y", R::ReadyToUndo, false);
+        other_file.selected_archive = Some("/roms/Other.sfc".into());
+        let older = receipt("3", "hackhash:x:y", R::ReadyToUndo, false);
+        let history = ModHistory {
+            complete: true,
+            receipts: vec![by_path, moved, other_region, other_file, older],
+            problems: vec![],
+        };
+        let scope = GameScope::VerifiedFile {
+            path: "/roms/Game.sfc".into(),
+            sha256: hash('a'),
+        };
+        // Only the change made for this content: not the one with no hash
+        // that merely sits at this path, nor the other region's at the same path.
+        assert_eq!(
+            glance(Some(&history), &scope, false, false),
+            Glance::Counts {
+                recorded: 1,
+                undo_candidates: 1,
+                with_conflicts: 0,
+                caveat: None
+            }
+        );
+        // The other region's change is reported as such, never attached.
+        assert_eq!(changes_for_other_file_here(&history, &scope), 1);
+        // Until the file is hashed, or if it cannot be, nothing is counted.
+        let waiting = GameScope::FileHashNeeded {
+            path: "/roms/Game.sfc".into(),
+        };
+        assert_eq!(
+            glance(Some(&history), &waiting, false, false),
+            Glance::CheckingFile
+        );
+        assert!(for_scope(&history, &waiting).is_empty());
+        // A game with a game ID is never matched by file alone.
+        assert_eq!(
+            glance(
+                Some(&history),
+                &GameScope::Identified("hackhash:x:y".into()),
+                false,
+                false
+            ),
+            Glance::Counts {
+                recorded: 5,
+                undo_candidates: 5,
+                with_conflicts: 0,
+                caveat: None
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_selected_file_is_hashed_and_only_if_it_is_the_one_the_library_read() {
+        let dir = std::env::temp_dir().join(format!("emuwiz-mods-hash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("g.sfc");
+        std::fs::write(&file, b"abc").unwrap();
+        let modified = std::fs::metadata(&file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(
+            hash_selected_file(&file, Some(3), Some(modified)).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // A file that is not the size the library recorded is another file.
+        assert!(hash_selected_file(&file, Some(4), Some(modified)).is_err());
+        assert!(hash_selected_file(&dir.join("gone.sfc"), None, None).is_err());
+        assert!(hash_selected_file(&dir, None, None).is_err());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
