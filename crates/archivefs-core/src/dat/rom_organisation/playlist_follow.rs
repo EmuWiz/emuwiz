@@ -1636,6 +1636,27 @@ pub struct ListBackup {
     pub needed_for_undo: bool,
 }
 
+/// Whether the kept copy recorded under `id` is still needed for Undo. A
+/// multi-batch rename keeps one copy of each list, recorded under its first
+/// step, so it stays needed while any step of the same group is not undone,
+/// not only that first step. A journal that cannot be found is never proof.
+fn copy_needed(id: &str, journals: &[RenameTransaction]) -> bool {
+    use crate::dat::rename_apply::model::TransactionState::RolledBack;
+    let Some(own) = journals.iter().find(|t| t.transaction_id == id) else {
+        return true;
+    };
+    if own.state != RolledBack {
+        return true;
+    }
+    let Some(group) = super::game_rename::rename_group_of(own) else {
+        return false;
+    };
+    journals.iter().any(|other| {
+        other.state != RolledBack
+            && super::game_rename::rename_group_of(other).is_some_and(|g| g.id == group.id)
+    })
+}
+
 /// Every kept copy of a list made by a recorded rename, newest first. Read
 /// only. A copy is "needed for Undo" until its rename is fully undone (or no
 /// longer in History).
@@ -1666,13 +1687,7 @@ pub fn list_backups(journal_dir: &Path) -> Vec<ListBackup> {
         };
         // Needed unless its rename is fully undone with nothing left to
         // follow. A journal that cannot be found or read is never proof.
-        let needed = pending.contains(&id)
-            || journals
-                .iter()
-                .find(|t| t.transaction_id == id)
-                .is_none_or(|t| {
-                    t.state != crate::dat::rename_apply::model::TransactionState::RolledBack
-                });
+        let needed = pending.contains(&id) || copy_needed(&id, &journals);
         for event in record.events {
             if !matches!(
                 event.target,
@@ -1798,5 +1813,81 @@ mod list_backup_tests {
         assert!(list_backups(&journal).is_empty());
         assert!(delete_list_backup(&journal, &stranger, "precious.txt").is_err());
         assert!(stranger.exists());
+    }
+
+    fn step(
+        root: &Path,
+        id: &str,
+        group: &str,
+        n: usize,
+        state: crate::dat::rename_apply::model::TransactionState,
+    ) -> RenameTransaction {
+        use crate::dat::rename_apply::model::{EntryState, TransactionEntry, TransactionOperation};
+        let source = root.join(format!("{id}.bin"));
+        std::fs::write(&source, id).unwrap();
+        let mut entry = TransactionEntry {
+            identity: crate::dat::rename_apply::identity::capture_identity(&source).unwrap(),
+            original_basename: format!("{id}.bin"),
+            proposed_basename: format!("{id}-new.bin"),
+            destination_path: root.join(format!("{id}-new.bin")),
+            source_path: source,
+            operation: TransactionOperation::RenameMove,
+            preflight_passed: false,
+            preflight_failures: Vec::new(),
+            state: EntryState::Planned,
+            failure_reason: None,
+            applied_at_unix: None,
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        };
+        let marker = super::super::game_rename::RenameGroup {
+            id: group.into(),
+            step: n,
+            of: 3,
+            games: 3,
+        };
+        entry.unknown.insert(
+            super::super::game_rename::RENAME_GROUP_KEY.into(),
+            serde_json::to_value(marker).unwrap(),
+        );
+        RenameTransaction {
+            transaction_id: id.into(),
+            plan_generation: 1,
+            classifier_version: None,
+            created_at_unix: n as u64,
+            source_scan_root: root.to_string_lossy().into_owned(),
+            state,
+            entries: vec![entry],
+            created_directories: Vec::new(),
+            recovery_resolution: None,
+            recovery_resolved_at_unix: None,
+            unknown: Default::default(),
+        }
+    }
+
+    /// The one pre-rename list copy of a multi-batch rename is recorded under
+    /// its first step. Undoing only that step must not make it deletable
+    /// while later steps are still applied.
+    #[test]
+    fn the_shared_copy_stays_needed_while_any_step_of_its_rename_is_not_undone() {
+        use crate::dat::rename_apply::model::TransactionState::{Applied, RolledBack};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let journals = vec![
+            step(root, "one", "g", 1, RolledBack),
+            step(root, "two", "g", 2, Applied),
+            step(root, "other", "h", 1, RolledBack),
+        ];
+        assert!(copy_needed("one", &journals), "step 2 is still applied");
+        assert!(
+            !copy_needed("other", &journals),
+            "a finished, separate rename"
+        );
+        let all_back = vec![
+            step(root, "one", "g", 1, RolledBack),
+            step(root, "two", "g", 2, RolledBack),
+        ];
+        assert!(!copy_needed("one", &all_back));
+        assert!(copy_needed("missing", &journals));
     }
 }
