@@ -160,3 +160,13 @@ fn the_libretro_route_is_a_labelled_browser_download_never_an_automatic_source()
     assert!(LIBRETRO_NOTE.contains("Download"));
     assert!(LIBRETRO_REDUMP_LINK.starts_with("https://github.com/libretro/libretro-database/"));
 }
+
+#[test]
+fn recommended_setup_never_adds_the_optional_libretro_lists() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.set_up_recommended();
+    let managed = format!("{:?}", page.managed_sources.descriptors().unwrap());
+    assert!(!managed.to_lowercase().contains("libretro"), "{managed}");
+    assert!(!temp.path().join("custom_dat_sources.json").exists());
+}

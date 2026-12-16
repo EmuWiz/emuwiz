@@ -48,6 +48,7 @@ pub mod coverage;
 pub mod coverage_expectations;
 pub mod custom_dat;
 pub mod custom_sources;
+pub mod libretro_source;
 pub mod dependency;
 pub mod disk_audit;
 pub mod divergence;
