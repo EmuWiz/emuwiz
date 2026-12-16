@@ -202,9 +202,13 @@ fn ai_id() -> egui::Id {
 
 /// The first saved provider that needs no key (keys are kept by the research
 /// tools and never read back here).
-fn usable(profiles: &[archivefs_core::rosetta_bridge::Profile]) -> Option<Provider> {
+fn usable(
+    profiles: &[archivefs_core::rosetta_bridge::Profile],
+    local_only: bool,
+) -> Option<Provider> {
     profiles
         .iter()
+        .filter(|p| !local_only || ask_ai::is_local_address(&p.base_url))
         .find(|p| !p.has_key && !p.model.trim().is_empty() && !p.base_url.trim().is_empty())
         .map(|p| Provider {
             base_url: p.base_url.clone(),
@@ -323,7 +327,8 @@ impl App {
         let page_label = nav_groups::entry_for(&self.router.current)
             .map(|entry| entry.label)
             .unwrap_or("EmuWiz");
-        let provider = usable(&self.rosetta.profiles);
+        let provider = usable(&self.rosetta.profiles, true);
+        let not_local = provider.is_none() && usable(&self.rosetta.profiles, false).is_some();
         let ai_known_missing = provider.is_none() && self.rosetta.profiles_loaded;
         let ai_box: AiBox =
             ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
@@ -392,9 +397,11 @@ impl App {
                     } else if ai_known_missing {
                         ui.add_enabled(
                             false,
-                            egui::Label::new(
-                                "Local AI is not set up. Add one under Settings > AI Providers.",
-                            ),
+                            egui::Label::new(if not_local {
+                                ask_ai::NOT_LOCAL
+                            } else {
+                                "Local AI is not set up. Add one under Settings > AI Providers."
+                            }),
                         );
                     }
                 });

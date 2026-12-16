@@ -32,6 +32,32 @@ pub struct Provider {
     pub model: String,
 }
 
+/// The message shown for a provider that is not on the person's own network.
+pub const NOT_LOCAL: &str = "This provider is not on your network: not used for Ask Wizzy";
+
+/// True when `base_url` names this computer or a private/LAN address:
+/// 127.0.0.0/8, ::1, 10/8, 172.16/12, 192.168/16, fc00::/7, `localhost` or a
+/// `*.local` name. Any other host is not local; Ask Wizzy never sends to it.
+pub fn is_local_address(base_url: &str) -> bool {
+    use std::net::IpAddr;
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            // A bare name that happens to be an address is handled above.
+            name.parse::<IpAddr>().is_err() && (name == "localhost" || name.ends_with(".local"))
+        }
+        None => false,
+    }
+}
+
 /// Anything that can answer one question. The real one is [`OpenAiChat`]; tests
 /// use a fake so no model is needed.
 pub trait Ask: Send + Sync {
@@ -74,6 +100,9 @@ impl Ask for OpenAiChat {
         let base = self.0.base_url.trim().trim_end_matches('/');
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err("The AI address must start with http:// or https://".into());
+        }
+        if !is_local_address(base) {
+            return Err(NOT_LOCAL.into());
         }
         let body = serde_json::json!({
             "model": self.0.model,
@@ -173,6 +202,43 @@ mod tests {
         assert_eq!(parse_reply(good).unwrap(), "hello");
         assert!(parse_reply(br#"{"choices":[]}"#).is_err());
         assert!(parse_reply(b"not json").is_err());
+    }
+
+    #[test]
+    fn only_loopback_and_lan_addresses_are_local() {
+        for ok in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:8080/v1",
+            "http://10.1.2.3/v1",
+            "http://172.16.0.5/v1",
+            "http://172.31.255.1/v1",
+            "http://192.168.1.22:8080/v1",
+            "https://bigbrain.local/v1",
+        ] {
+            assert!(is_local_address(ok), "{ok}");
+        }
+        for bad in [
+            "https://api.example.com/v1",
+            "http://8.8.8.8/v1",
+            "http://172.32.0.1/v1",
+            "http://192.169.1.1/v1",
+            "http://localhost.example.com/v1",
+            "http://[2001:db8::1]/v1",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(!is_local_address(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_public_provider_is_refused_without_any_request() {
+        let provider = OpenAiChat(Provider {
+            base_url: "https://api.example.com/v1".into(),
+            model: "m".into(),
+        });
+        assert_eq!(provider.ask("s", "p").unwrap_err(), NOT_LOCAL);
     }
 
     #[test]
