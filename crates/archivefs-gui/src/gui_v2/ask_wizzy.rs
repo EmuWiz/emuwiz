@@ -277,7 +277,7 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
         }
         Phase::Review(text) => {
             ui.label("This is exactly what will be sent to your AI:");
-            ui.group(|ui| ui.label(text));
+            // Buttons first, so Send and Edit never need a scroll to reach.
             ui.horizontal(|ui| {
                 if ui.button("Send").clicked() {
                     let cancel = Arc::new(AtomicBool::new(false));
@@ -309,6 +309,7 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
                     next = Some(Phase::Idle);
                 }
             });
+            ui.group(|ui| ui.label(text));
         }
         Phase::Waiting(cancel) => {
             ui.horizontal(|ui| {
