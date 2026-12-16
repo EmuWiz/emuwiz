@@ -1582,6 +1582,24 @@ pub trait ManagedDatTransport {
         maximum_bytes: u64,
         destination: &mut dyn Write,
     ) -> std::result::Result<ManagedDatHttpResponse, ManagedDatTransportError>;
+
+    /// True only for the transport that really reaches the internet. Test
+    /// doubles keep the default so the install pipeline stays testable.
+    fn reaches_the_internet(&self) -> bool {
+        false
+    }
+}
+
+/// Redump's robots.txt (checked 2026-12) asks generic automated clients not to
+/// fetch `/datfile/`. Until Redump gives written permission, EmuWiz never
+/// downloads a Redump game list by itself: it guides the person to download
+/// it in a browser and import it. Flip this only with that permission.
+pub const REDUMP_GAME_DATFILE_AUTOMATIC_FETCH_PERMITTED: bool = false;
+
+/// Whether EmuWiz may fetch this system's Redump game list automatically.
+pub fn redump_games_automatic_download_permitted(system: RedumpGameSystem) -> bool {
+    REDUMP_GAME_DATFILE_AUTOMATIC_FETCH_PERMITTED
+        && system.acquisition_mode() == RedumpAcquisitionMode::RemoteManaged
 }
 
 /// Rustls-backed HTTPS transport.  It has no redirect policy because both
@@ -1617,6 +1635,10 @@ impl Default for HttpsManagedDatTransport {
 }
 
 impl ManagedDatTransport for HttpsManagedDatTransport {
+    fn reaches_the_internet(&self) -> bool {
+        true
+    }
+
     fn get(
         &self,
         request: &ManagedDatHttpRequest,
@@ -1800,12 +1822,14 @@ pub fn check_managed_dat_update(
         return Ok(ManagedDatUpdateOutcome::Offline);
     }
     if let Some(system) = descriptor.redump_games_system()
-        && system.acquisition_mode() != RedumpAcquisitionMode::RemoteManaged
+        && (system.acquisition_mode() != RedumpAcquisitionMode::RemoteManaged
+            || (transport.reaches_the_internet()
+                && !redump_games_automatic_download_permitted(system)))
     {
         return Ok(ManagedDatUpdateOutcome::Failed {
             kind: ManagedDatUpdateFailureKind::UnsupportedAcquisition,
             detail: format!(
-                "Redump {} acquisition is unavailable or unverified; use an explicit local import",
+                "Redump {} is downloaded in your browser, then imported: Redump does not allow automatic downloads",
                 system.dataset_label()
             ),
         });
@@ -1872,12 +1896,14 @@ pub fn update_managed_dat(
         return Ok(ManagedDatUpdateOutcome::Offline);
     }
     if let Some(system) = descriptor.redump_games_system()
-        && system.acquisition_mode() != RedumpAcquisitionMode::RemoteManaged
+        && (system.acquisition_mode() != RedumpAcquisitionMode::RemoteManaged
+            || (transport.reaches_the_internet()
+                && !redump_games_automatic_download_permitted(system)))
     {
         return Ok(ManagedDatUpdateOutcome::Failed {
             kind: ManagedDatUpdateFailureKind::UnsupportedAcquisition,
             detail: format!(
-                "Redump {} acquisition is unavailable or unverified; use an explicit local import",
+                "Redump {} is downloaded in your browser, then imported: Redump does not allow automatic downloads",
                 system.dataset_label()
             ),
         });
@@ -3261,6 +3287,14 @@ fn validate_managed_dat_http_url(value: &str) -> std::result::Result<(), Managed
             error.to_string(),
         )
     })?;
+    if url.host_str() == Some(REDUMP_HOST)
+        && url.path().to_ascii_lowercase().starts_with("/datfile")
+    {
+        return Err(ManagedDatTransportError::new(
+            ManagedDatTransportFailureKind::InvalidResponse,
+            "Redump does not allow automatic downloads of its game lists; download in a browser and import",
+        ));
+    }
     if url.scheme() != "https"
         || !matches!(
             url.host_str(),
@@ -4411,9 +4445,67 @@ mod tests {
             (RedumpGameSystem::Xbox, "https://redump.info/datfile/xbox"),
         ] {
             assert_eq!(system.fixed_url(), expected);
-            validate_managed_dat_http_url(system.fixed_url()).unwrap();
+            // Redump disallows automatic /datfile/ fetches: the live
+            // transport must refuse every configured game-list URL.
+            assert!(validate_managed_dat_http_url(system.fixed_url()).is_err());
+            assert!(!redump_games_automatic_download_permitted(system));
         }
         assert!(validate_managed_dat_http_url("https://redump.org/datfile/psx").is_err());
+    }
+
+    /// A transport that claims to reach the internet but fails the test if
+    /// it is ever asked for anything.
+    struct LiveButMustNotBeCalled;
+
+    impl ManagedDatTransport for LiveButMustNotBeCalled {
+        fn get(
+            &self,
+            request: &ManagedDatHttpRequest,
+            _maximum_bytes: u64,
+            _destination: &mut dyn Write,
+        ) -> std::result::Result<ManagedDatHttpResponse, ManagedDatTransportError> {
+            panic!(
+                "a Redump game list must never be fetched automatically: {}",
+                request.url
+            );
+        }
+
+        fn reaches_the_internet(&self) -> bool {
+            true
+        }
+    }
+
+    /// Redump disallows automatic /datfile/ fetches: whatever is configured
+    /// (manually, by Update All or by the weekly run), no request is made and
+    /// the result is the guided "download in a browser, then import" state.
+    #[test]
+    fn no_redump_game_list_is_ever_fetched_automatically() {
+        for definition in REDUMP_GAME_SYSTEM_DEFINITIONS {
+            assert!(
+                definition.system.fixed_url().contains("/datfile/"),
+                "{:?}",
+                definition.system
+            );
+            assert!(validate_managed_dat_http_url(definition.system.fixed_url()).is_err());
+            let root = tempfile::tempdir().unwrap().path().to_path_buf();
+            let outcome = check_managed_dat_update(
+                &redump_games_descriptor(definition.system),
+                &update_options(root),
+                &LiveButMustNotBeCalled,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    ManagedDatUpdateOutcome::Failed {
+                        kind: ManagedDatUpdateFailureKind::UnsupportedAcquisition,
+                        ..
+                    }
+                ),
+                "{:?}: {outcome:?}",
+                definition.system
+            );
+        }
     }
 
     /// Compile-time proof: the only way to build a Redump game-DAT
