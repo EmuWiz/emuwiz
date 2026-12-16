@@ -281,8 +281,24 @@ impl App {
     /// The right-click menu of a Library game row/card.
     pub(super) fn rename_game_menu(&mut self, response: &egui::Response, game: i64) {
         let mut chosen = false;
+        let mut favourite = false;
         let mut go = None;
+        // Same one-step toggle as the star; not offered while picking games
+        // for artwork (owner decision 2026-11-15).
+        let can_favourite = self.collections.ready() && !self.batch_selecting;
+        let is_favourite = self.collections.is_favourite(game);
         response.context_menu(|ui| {
+            if can_favourite {
+                let text = if is_favourite {
+                    "Remove from Favourites"
+                } else {
+                    "Add to Favourites"
+                };
+                if ui.button(text).clicked() {
+                    favourite = true;
+                    ui.close();
+                }
+            }
             // The game is already chosen: go straight to its cheats, patches
             // and enhancements, no picking it again.
             if ui
@@ -301,6 +317,10 @@ impl App {
                 ui.close();
             }
         });
+        if favourite {
+            let library = self.library.clone();
+            self.collections.toggle_favourite(game, &library);
+        }
         if let Some(route) = go {
             self.go(route);
         }

@@ -129,7 +129,12 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) {
         }
         ui.add_space(theme::SECTION_GAP / 2.0);
         ui.columns(4, |columns| {
-            metric(&mut columns[0], "Catalogues", health.catalogue_count, None);
+            metric(
+                &mut columns[0],
+                "Catalogue lists known",
+                health.catalogue_count,
+                None,
+            );
             metric(
                 &mut columns[1],
                 "Checked",
@@ -240,9 +245,7 @@ fn show_catalogue_status(ui: &mut egui::Ui, view: &DatSourcesPageView) {
     widgets::section_header(
         ui,
         "Collection coverage",
-        Some(
-            "Platform totals appear after the core has read a source; unknown denominators stay explicit.",
-        ),
+        Some("Open a catalogue below to see how much of its list you own."),
     );
     if view.coverage_sources.is_empty() {
         widgets::card(ui, |ui| {
@@ -251,19 +254,17 @@ fn show_catalogue_status(ui: &mut egui::Ui, view: &DatSourcesPageView) {
         });
         return;
     }
-    ui.horizontal_wrapped(|ui| {
+    let read = view
+        .coverage_sources
+        .iter()
+        .filter(|source| matches!(source.load, CoverageLoad::Ready(_)))
+        .count();
+    if read > 0 {
         ui.label(format!(
-            "{} catalogue source(s)",
+            "{read} of {} catalogues opened so far",
             view.coverage_sources.len()
         ));
-        ui.label(format!(
-            "{} coverage read",
-            view.coverage_sources
-                .iter()
-                .filter(|source| matches!(source.load, CoverageLoad::Ready(_)))
-                .count()
-        ));
-    });
+    }
     for source in view
         .coverage_sources
         .iter()
