@@ -699,6 +699,8 @@ impl EmulatorIdentity {
                     &["dolphin-emu", "dolphinemu", "dolphin_emu"],
                 ),
                 "rpcs3" => (&["rpcs3"], "net.rpcs3.RPCS3", &["rpcs3"]),
+                // Flycast keeps its VMU cards open and writes them back.
+                "flycast" => (&["flycast"], "org.flycast.Flycast", &["flycast"]),
                 // FS-UAE writes its save states itself while it runs; the
                 // launcher only starts it, but is refused as well.
                 "fs-uae" => (
