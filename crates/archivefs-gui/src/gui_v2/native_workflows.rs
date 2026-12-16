@@ -3236,24 +3236,29 @@ impl NativeWorkflows {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
+        // The main catalogue controls come first; the file inventory and the
+        // import pointer follow them.
+        let inventory = if picker.loading {
+            "Reading the saved catalogue inventory…".to_owned()
+        } else if let Some(error) = &picker.error {
+            format!("Catalogue inventory unavailable: {error}")
+        } else {
+            let rows = picker.summaries();
+            let ready = rows
+                .iter()
+                .filter(|row| row.enabled && row.availability.is_ready())
+                .count();
+            let disabled = rows.iter().filter(|row| !row.enabled).count();
+            format!(
+                "{} catalogue files on this computer: {ready} usable, {disabled} switched off",
+                rows.len()
+            )
+        };
+        self.app.show_dat_sources_with_duel(ui);
+        self.observe_dat_activity(activity);
         crate::ui::components::card(ui, |ui| {
             ui.strong("Saved catalogue inventory");
-            if picker.loading {
-                ui.label("Reading the saved catalogue inventory…");
-            } else if let Some(error) = &picker.error {
-                ui.label(format!("Catalogue inventory unavailable: {error}"));
-            } else {
-                let rows = picker.summaries();
-                let ready = rows
-                    .iter()
-                    .filter(|row| row.enabled && row.availability.is_ready())
-                    .count();
-                let disabled = rows.iter().filter(|row| !row.enabled).count();
-                ui.label(format!(
-                    "{} catalogue files on this computer: {ready} usable, {disabled} switched off",
-                    rows.len()
-                ));
-            }
+            ui.label(inventory);
             ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Identify Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
         });
         ui.heading("Import a catalogue");
@@ -3261,10 +3266,8 @@ impl NativeWorkflows {
             ui.strong("No-Intro pack import");
             // The working chooser lives in the No-Intro card further down; this
             // card only points at it, so it must not look like a control.
-            ui.label(format!("Download the pack from No-Intro's website in your browser, then press \u{201c}{}\u{201d} in the No-Intro card below. EmuWiz checks the pack before any game check can use it.", crate::dat_sources_page::NO_INTRO_CHOOSER));
+            ui.label(format!("Download the pack from No-Intro's website in your browser, then press \u{201c}{}\u{201d} in the No-Intro card above. EmuWiz checks the pack before any game check can use it.", crate::dat_sources_page::NO_INTRO_CHOOSER));
         });
-        self.app.show_dat_sources_with_duel(ui);
-        self.observe_dat_activity(activity);
         (self.app.view == crate::navigation::MainView::CheckGames).then(|| {
             self.app
                 .sources_ui
