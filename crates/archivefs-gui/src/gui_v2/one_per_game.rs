@@ -510,7 +510,7 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
 }
 
 /// The MAME EmuWiz launches, or the one on the search path.
-pub(super) fn mame_program() -> Option<PathBuf> {
+pub(crate) fn mame_program() -> Option<PathBuf> {
     use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
     EmulatorPathOverrides::load()
         .executable(OverridableEmulator::Mame)

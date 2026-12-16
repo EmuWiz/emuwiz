@@ -1662,3 +1662,59 @@ fn save_folder_warning_never_hides_a_real_blocker_or_firmware_rule() {
     ));
     assert!(!candidate.retroarch_play_eligible());
 }
+
+#[test]
+fn mame_machines_systems_get_a_route_that_is_blocked_until_their_rom_zip_exists() {
+    for platform in ["Acorn Archimedes", "Acorn Electron", "CasioLoopy"] {
+        let identity = CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+            platform_id: platform.to_string(),
+            game_key: "game".to_string(),
+        });
+        let plan = |firmware| {
+            build_launch_plan(
+                &identity,
+                &resolved_content(),
+                &[eligible_standalone("mame_software", firmware)],
+                &empty_retroarch_environment(),
+                &[],
+            )
+        };
+        let missing = plan(FirmwareReadiness::Missing);
+        assert_eq!(missing.candidates.len(), 1, "{platform}");
+        assert!(
+            missing.candidates[0]
+                .blockers
+                .iter()
+                .any(|b| b.kind == LaunchBlockerKind::RequiredFirmwareMissing),
+            "{platform}: Play must be blocked without the ROM zip"
+        );
+        let ready = plan(FirmwareReadiness::NotRequired);
+        assert_eq!(
+            ready.candidates[0].readiness,
+            LaunchReadiness::Ready,
+            "{platform}"
+        );
+        assert!(ready.candidates[0].blockers.is_empty(), "{platform}");
+    }
+    // Not offered for a system MAME does not play this way.
+    let other = build_launch_plan(
+        &CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+            platform_id: "Sony PlayStation".to_string(),
+            game_key: "game".to_string(),
+        }),
+        &resolved_content(),
+        &[eligible_standalone(
+            "mame_software",
+            FirmwareReadiness::NotRequired,
+        )],
+        &empty_retroarch_environment(),
+        &[],
+    );
+    assert!(!other.candidates.iter().any(|c| matches!(
+        c.target,
+        LaunchTarget::Standalone {
+            adapter_id: "mame_software",
+            ..
+        }
+    )));
+}
