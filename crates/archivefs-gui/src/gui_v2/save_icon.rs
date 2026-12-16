@@ -2,7 +2,7 @@
 //! drawn as the console shows it. The pixels are read with the card, off the
 //! drawing thread; this only turns them into textures.
 
-use archivefs_core::memory_card_manager::vmu::{ICON_SIDE, VmuIcon};
+use archivefs_core::memory_card_manager::vmu::VmuIcon;
 use eframe::egui;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -31,7 +31,10 @@ impl SaveIcons {
                 .map(|(at, rgba)| {
                     ui.ctx().load_texture(
                         format!("save-icon:{key}:{at}"),
-                        egui::ColorImage::from_rgba_unmultiplied([ICON_SIDE, ICON_SIDE], rgba),
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [(rgba.len() / 4).isqrt(); 2],
+                            rgba,
+                        ),
                         egui::TextureOptions::NEAREST,
                     )
                 })
