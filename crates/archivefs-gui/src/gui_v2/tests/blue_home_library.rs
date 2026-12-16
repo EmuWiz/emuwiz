@@ -1220,3 +1220,12 @@ fn check_again_reads_the_library_again() {
         "the app must take the request and start the reload"
     );
 }
+
+#[test]
+fn mr_wizzy_greets_plainly_and_never_claims_more_than_he_knows() {
+    use crate::gui_v2::home_blue::front::friendly_greeting;
+    assert!(friendly_greeting(0).contains("Add a folder"));
+    assert!(friendly_greeting(1).contains("1 game."));
+    assert!(friendly_greeting(2_000).contains("2,000 games"));
+    assert!(!friendly_greeting(5).contains("verified"));
+}
