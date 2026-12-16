@@ -362,7 +362,8 @@ impl App {
             .unwrap_or("EmuWiz");
         let provider = usable(&self.rosetta.profiles, true);
         let not_local = provider.is_none() && usable(&self.rosetta.profiles, false).is_some();
-        let ai_known_missing = provider.is_none() && self.rosetta.profiles_loaded;
+        let ai_known_missing =
+            provider.is_none() && (self.rosetta.profiles_loaded || self.rosetta.bridge.is_err());
         let ai_box: AiBox =
             ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
         let mut go = None;
