@@ -95,10 +95,9 @@ use archivefs_core::dat::tosec_release_pack::{
 use archivefs_core::dat::updates::{
     HttpsManagedDatTransport, ManagedDatProvider, ManagedDatReadOnlySource,
     ManagedDatSourceDescriptor, ManagedDatSourceId, ManagedDatState, ManagedDatUpdateFailureKind,
-    ManagedDatUpdateOptions, ManagedDatUpdateOutcome, ManagedDatUpdatePolicy,
-    RedumpAcquisitionMode, RedumpBiosSystem, RedumpGameSystem, check_managed_dat_update,
-    import_managed_fbneo_dat, managed_dat_root, rollback_managed_dat_to_previous,
-    update_managed_dat,
+    ManagedDatUpdateOptions, ManagedDatUpdateOutcome, ManagedDatUpdatePolicy, RedumpBiosSystem,
+    RedumpGameSystem, check_managed_dat_update, import_managed_fbneo_dat, managed_dat_root,
+    rollback_managed_dat_to_previous, update_managed_dat,
 };
 use archivefs_core::identity_source::no_intro::{
     NO_INTRO_DATOMATIC_DOWNLOAD_PAGE, NoIntroPackClassification, NoIntroPackComparison,
@@ -848,6 +847,7 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) update_all_running: bool,
     pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
     pub(crate) pack_notice: Option<String>,
+    pub(crate) recommended_preview: bool,
     /// Separately configured, app-managed DATs. These are never inferred from
     /// a local source's name, origin, or path.
     pub(crate) managed_rows: Vec<ManagedDatSourceRowView>,
@@ -2320,6 +2320,11 @@ pub(crate) enum DatSourcesPageAction {
     UpdateAllManagedDats,
     /// Re-read imported catalogue folders; keeps ticked choices.
     RefreshCatalogues,
+    /// Show what "recommended catalogues" would add; changes nothing.
+    PreviewRecommendedCatalogues,
+    /// Confirmed: add and download them.
+    SetUpRecommendedCatalogues,
+    CancelRecommendedCatalogues,
     /// A TOSEC pack ZIP or extracted folder in one step, with the groups for
     /// the person's own systems ticked.
     ImportTosecPackOneStep {
@@ -4633,6 +4638,13 @@ impl DatSourcesPageState {
             DatSourcesPageAction::CheckAllDatUpdates => self.start_health_checks(None),
             DatSourcesPageAction::UpdateAllManagedDats => self.start_update_all(None),
             DatSourcesPageAction::RefreshCatalogues => self.refresh_tosec_packs(),
+            DatSourcesPageAction::PreviewRecommendedCatalogues => {
+                self.update_all.confirm_recommended = true;
+            }
+            DatSourcesPageAction::CancelRecommendedCatalogues => {
+                self.update_all.confirm_recommended = false;
+            }
+            DatSourcesPageAction::SetUpRecommendedCatalogues => self.set_up_recommended(),
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
                 self.import_pack_one_step(path);
             }
@@ -7456,6 +7468,7 @@ impl DatSourcesPageState {
             update_all_running: self.update_all.job.is_some(),
             catalogue_coverage: self.update_all.coverage.clone(),
             pack_notice: self.update_all.pack_notice.clone(),
+            recommended_preview: self.update_all.confirm_recommended,
             update_health: self.health_rows(
                 &managed_rows,
                 &redump_bios_rows,
@@ -7789,12 +7802,9 @@ impl DatSourcesPageState {
         });
         let status = if provider == ManagedDatProvider::RedumpGames
             && redump_game_from_source_key(&source_id.source_key).is_some_and(|system| {
-                system.acquisition_mode() != RedumpAcquisitionMode::RemoteManaged
+                !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
             }) {
-            ManagedDatStatusView::Failed {
-                detail: "Remote acquisition is not verified; use an explicit local DAT import"
-                    .to_string(),
-            }
+            ManagedDatStatusView::ManualOnly
         } else {
             status
         };
@@ -11527,12 +11537,12 @@ fn show_managed_dat_source_row(
         );
         let remote_acquisition = row.provider != ManagedDatProvider::RedumpGames
             || redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
-                system.acquisition_mode() == RedumpAcquisitionMode::RemoteManaged
+                archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
             });
         if row.provider == ManagedDatProvider::RedumpGames && !remote_acquisition {
             ui.label(
                 egui::RichText::new(
-                    "Mapped Redump authority; managed endpoint is unverified. No remote update is offered.",
+                    "Redump does not allow automatic downloads: download its list in your browser, then Import it.",
                 )
                 .color(theme::muted(ui))
                 .small(),

@@ -14,7 +14,7 @@ use super::coverage_expectations::{
     ExpectedAuthoritativeSource, PlatformCoverageExpectation, expected_authoritative_coverage,
 };
 use super::model::DatEcosystem;
-use super::updates::{RedumpAcquisitionMode, RedumpGameSystem};
+use super::updates::RedumpGameSystem;
 use crate::identity_attention::ReferenceInventory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -70,7 +70,7 @@ fn automatic_download(platform: &str, ecosystem: DatEcosystem) -> bool {
         DatEcosystem::Redump => RedumpGameSystem::all().iter().any(|system| {
             system.canonical_platform()
                 == crate::game_identity::IdentityPlatform::from_catalogue(Some(platform))
-                && system.acquisition_mode() == RedumpAcquisitionMode::RemoteManaged
+                && crate::dat::updates::redump_games_automatic_download_permitted(*system)
         }),
         _ => false,
     }
@@ -164,7 +164,7 @@ pub fn platform_catalogue_support(
         CatalogueSupport::ManualImportOnly,
         link,
         format!(
-            "{} only allows downloads in a browser. Download its pack for {canonical} once, then import the whole pack in one step.",
+            "{} does not allow automatic downloads. Download its pack for {canonical} once, then import the whole pack in one step.",
             primary.label()
         ),
     )
@@ -181,15 +181,10 @@ mod tests {
     #[test]
     fn each_state_is_reported_honestly() {
         let empty = ReferenceInventory::default();
-        // Redump with a working downloader, not installed yet.
-        assert_eq!(
-            state("PSX", &empty),
-            CatalogueSupport::AvailableNotInstalled
-        );
-        assert_eq!(
-            state("Xbox", &empty),
-            CatalogueSupport::AvailableNotInstalled
-        );
+        // Redump asks automated clients not to fetch its game lists, so even
+        // PSX/PS2/Xbox are manual until Redump gives permission.
+        assert_eq!(state("PSX", &empty), CatalogueSupport::ManualImportOnly);
+        assert_eq!(state("Xbox", &empty), CatalogueSupport::ManualImportOnly);
         // Recognised and expected, but no automatic endpoint: manual import.
         assert_eq!(state("Wii", &empty), CatalogueSupport::ManualImportOnly);
         assert_eq!(state("PS4", &empty), CatalogueSupport::ManualImportOnly);

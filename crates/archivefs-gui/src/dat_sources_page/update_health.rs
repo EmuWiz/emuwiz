@@ -47,7 +47,7 @@ fn supports_check(row: &ManagedDatSourceRowView) -> bool {
             ManagedDatProvider::MameSoftwareList | ManagedDatProvider::RedumpBios => true,
             ManagedDatProvider::RedumpGames => {
                 redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
-                    system.acquisition_mode() == RedumpAcquisitionMode::RemoteManaged
+                    archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
                 })
             }
             ManagedDatProvider::Fbneo => false,
