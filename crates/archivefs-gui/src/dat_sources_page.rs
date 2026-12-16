@@ -9223,6 +9223,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// something whose difference from disk defines the unsaved-change state.
 #[derive(Default)]
 pub(crate) struct DatSourcesPageUi {
+    /// `None`: the Advanced catalogue section starts closed (open in tests).
+    pub(crate) advanced_open: Option<bool>,
     pub(crate) simple: simple::SimpleCheckUi,
     /// Session-local destination naming profile for rename previews. Linux is
     /// the implicit default so existing users retain their current behaviour.
@@ -9774,26 +9776,35 @@ pub(crate) fn show_dat_sources_page(
     }
 
     ui.add_space(12.0);
-    if action.is_none()
-        && let Some(managed_action) = show_managed_dat_sources_section(ui, view, ui_state)
-    {
-        action = Some(managed_action);
-    }
+    // Everyday use is the Catalogues card above; per-source management, TOSEC
+    // pack groups and policy are detail, kept one click away. (Page tests
+    // render it open unless they say otherwise.)
+    egui::CollapsingHeader::new("Advanced catalogue management")
+        .id_salt("advanced-catalogue-management")
+        .default_open(ui_state.advanced_open.unwrap_or(cfg!(test)))
+        .show(ui, |ui| {
+            ui.add_space(12.0);
+            if action.is_none()
+                && let Some(managed_action) = show_managed_dat_sources_section(ui, view, ui_state)
+            {
+                action = Some(managed_action);
+            }
 
-    ui.add_space(12.0);
-    if action.is_none()
-        && let Some(tosec_action) = show_tosec_release_packs_section(ui, view, ui_state)
-    {
-        action = Some(tosec_action);
-    }
+            ui.add_space(12.0);
+            if action.is_none()
+                && let Some(tosec_action) = show_tosec_release_packs_section(ui, view, ui_state)
+            {
+                action = Some(tosec_action);
+            }
 
-    // The policy section is always shown: its preferences and the Effective
-    // Policy Summary are meaningful even before any source is registered.
-    if action.is_none()
-        && let Some(policy_action) = show_dat_policy_section(ui, &view.policy)
-    {
-        action = Some(policy_action);
-    }
+            // The policy section is always shown: its preferences and the Effective
+            // Policy Summary are meaningful even before any source is registered.
+            if action.is_none()
+                && let Some(policy_action) = show_dat_policy_section(ui, &view.policy)
+            {
+                action = Some(policy_action);
+            }
+        });
 
     if let Some(offer) = show_remote_offer(ui, view)
         && action.is_none()
