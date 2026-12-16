@@ -244,6 +244,18 @@ pub(crate) fn read_card_bytes(path: &Path) -> Result<Vec<u8>, CardError> {
     fs::read(path).map_err(|error| io_error("cannot read", path, error))
 }
 
+/// The pictures of the saves on a PS1 or Dreamcast card. Read-only.
+pub fn read_icons(path: &Path, format: CardFormat) -> Result<Vec<vmu::VmuIcon>, CardError> {
+    let bytes = read_card_bytes(path)?;
+    Ok(match format {
+        CardFormat::DreamcastVmu => vmu::icons(&bytes),
+        CardFormat::Ps1Raw | CardFormat::Ps1DexDrive | CardFormat::Ps1Vgs | CardFormat::Ps1Vmp => {
+            ps1::icons(&bytes)
+        }
+        _ => Vec::new(),
+    })
+}
+
 const PS2_MAGIC: &[u8] = b"Sony PS2 Memory Card Format ";
 
 /// Opens a card read-only and reports what is on it.
