@@ -764,7 +764,16 @@ fn project_plan(
 
     // Acorn Archimedes, Acorn Electron and Casio Loopy play through MAME's
     // machines; they have no ordinary launch option, so say what is missing.
-    if plan.candidates.is_empty()
+    let only_blocked_machine_routes = plan.candidates.iter().all(|candidate| {
+        matches!(
+            candidate.target,
+            archivefs_core::launch::LaunchTarget::Standalone {
+                adapter_id: "mame_software",
+                ..
+            }
+        ) && !candidate.blockers.is_empty()
+    });
+    if only_blocked_machine_routes
         && let Some(answer) = plan
             .platform_id
             .as_deref()
