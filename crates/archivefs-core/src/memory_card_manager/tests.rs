@@ -1174,3 +1174,29 @@ fn external_editors_are_found_by_name_and_started_without_a_card() {
     }
     assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "args=0");
 }
+
+#[test]
+fn a_ps1_save_shows_its_own_animated_picture() {
+    let mut save = ps1_save("BASCUS-94163SAVE", 1, "Title");
+    save.data[2] = 0x12;
+    // Colour 1 is opaque red, colour 2 opaque blue; frame one is all colour 1.
+    save.data[0x60..0x80].fill(0);
+    save.data[0x62..0x64].copy_from_slice(&0x001Fu16.to_le_bytes());
+    save.data[0x64..0x66].copy_from_slice(&0x7C00u16.to_le_bytes());
+    save.data[0x80..0x100].fill(0x11);
+    save.data[0x100..0x180].fill(0x22);
+    let icons = super::ps1::icons(&ps1_card(&[save]));
+    assert_eq!(icons.len(), 1);
+    assert_eq!(icons[0].frames.len(), 2);
+    assert_eq!(icons[0].frames[0].len(), 32 * 32 * 4);
+    assert_eq!(&icons[0].frames[0][..4], &[255, 0, 0, 255]);
+    assert_eq!(&icons[0].frames[1][..4], &[0, 0, 255, 255]);
+    assert!(icons[0].speed > 0);
+}
+
+#[test]
+fn a_ps1_save_without_a_picture_header_shows_none() {
+    let mut save = ps1_save("BASCUS-94163SAVE", 1, "Title");
+    save.data[2] = 0x00;
+    assert!(super::ps1::icons(&ps1_card(&[save])).is_empty());
+}

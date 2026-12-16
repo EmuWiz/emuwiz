@@ -32,6 +32,66 @@ pub(super) fn detect(bytes: &[u8]) -> Option<CardFormat> {
     }
 }
 
+/// One save's picture: the first block's header holds a 16-colour palette
+/// (0x60, BGR555) and one to three 16x16 four-bit frames (0x80, 128 bytes
+/// each). Shown at twice the size so it shares the 32x32 picture of a VMU save.
+fn icon_of(save: &Save) -> Option<super::vmu::VmuIcon> {
+    let header = save.data.get(..FRAME * 4)?;
+    let count = match header.get(2)? {
+        0x11 => 1,
+        0x12 => 2,
+        0x13 => 3,
+        _ => return None,
+    };
+    let palette: Vec<[u8; 4]> = (0..16)
+        .map(|n| {
+            let value = u16::from_le_bytes([header[0x60 + n * 2], header[0x61 + n * 2]]);
+            let scale = |bits: u16| ((bits & 31) as u8) << 3 | ((bits & 31) as u8) >> 2;
+            let opaque = value != 0;
+            [
+                scale(value),
+                scale(value >> 5),
+                scale(value >> 10),
+                if opaque { 255 } else { 0 },
+            ]
+        })
+        .collect();
+    let frames = (0..count)
+        .map(|frame| {
+            let data = header.get(0x80 + frame * 128..0x80 + frame * 128 + 128)?;
+            let mut rgba = Vec::with_capacity(32 * 32 * 4);
+            for row in 0..16 {
+                let mut line = Vec::with_capacity(32 * 4);
+                for column in 0..16 {
+                    let byte = data[row * 8 + column / 2];
+                    let index = usize::from(if column % 2 == 0 {
+                        byte & 15
+                    } else {
+                        byte >> 4
+                    });
+                    line.extend_from_slice(&palette[index]);
+                    line.extend_from_slice(&palette[index]);
+                }
+                rgba.extend_from_slice(&line);
+                rgba.extend_from_slice(&line);
+            }
+            Some(rgba)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(super::vmu::VmuIcon {
+        save_name: save.name.clone(),
+        frames,
+        speed: if count > 1 { 8 } else { 0 },
+    })
+}
+
+/// The picture of every save on a PS1 card the library can read.
+pub fn icons(bytes: &[u8]) -> Vec<super::vmu::VmuIcon> {
+    MemoryCard::parse(bytes)
+        .map(|card| card.saves().iter().filter_map(icon_of).collect())
+        .unwrap_or_default()
+}
+
 /// (slot, name, blocks) of every live save, as each reader sees it.
 type Listing = Vec<(u32, String, u32)>;
 

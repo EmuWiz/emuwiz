@@ -10,7 +10,7 @@ resolver = "2"
 exclude = ["third_party/chd-0.3.4", "third_party/nod-1.4.4"]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.10.2"
 edition = "2024"
 
 # TEMPORARY: RUSTSEC-2026-0344 (ruzstd < 0.9.1). The only change to chd 0.3.4 is
