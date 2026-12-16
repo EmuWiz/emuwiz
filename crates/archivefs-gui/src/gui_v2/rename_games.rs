@@ -281,12 +281,29 @@ impl App {
     /// The right-click menu of a Library game row/card.
     pub(super) fn rename_game_menu(&mut self, response: &egui::Response, game: i64) {
         let mut chosen = false;
+        let mut go = None;
         response.context_menu(|ui| {
+            // The game is already chosen: go straight to its cheats, patches
+            // and enhancements, no picking it again.
+            if ui
+                .button("Cheats & Mods")
+                .on_hover_text("Cheats, patches and enhancements for this game")
+                .clicked()
+            {
+                go = Some(Route::Task {
+                    section: Section::Mods,
+                    game,
+                });
+                ui.close();
+            }
             if ui.button("Rename\u{2026}").clicked() {
                 chosen = true;
                 ui.close();
             }
         });
+        if let Some(route) = go {
+            self.go(route);
+        }
         if chosen {
             self.rename_from_game(game);
         }
