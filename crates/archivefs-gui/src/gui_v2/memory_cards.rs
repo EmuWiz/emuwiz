@@ -77,8 +77,10 @@ pub(super) struct State {
     checks: HashMap<PathBuf, String>,
     selected: Option<PathBuf>,
     report: Option<Result<CardReport, String>>,
-    /// Dreamcast save pictures of the card in `report`.
+    /// Save pictures (Dreamcast, PS1, PS2) of the card in `report`.
     icons: Vec<VmuIcon>,
+    /// The card just read is to be brought into view once.
+    scroll_to_card: bool,
     pictures: super::save_icon::SaveIcons,
     message: Option<(bool, String)>,
     import_file: String,
@@ -148,6 +150,7 @@ impl State {
             Outcome::Card(path, report, icons) => {
                 if self.selected.as_ref() == Some(&path) {
                     self.report = Some(report);
+                    self.scroll_to_card = true;
                     self.icons = icons;
                     self.pictures.clear();
                 }
@@ -247,8 +250,11 @@ impl State {
         self.message = None;
         self.start(ctx, "Reading the card…", move || {
             let report = manager::read_card(&path).map_err(|error| error.to_string());
-            // Empty for every card but a VMU.
-            let icons = manager::vmu::read_icons(&path).unwrap_or_default();
+            let icons = report
+                .as_ref()
+                .ok()
+                .and_then(|report| manager::read_icons(&path, report.format).ok())
+                .unwrap_or_default();
             Outcome::Card(path, report, icons)
         });
     }
@@ -492,7 +498,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     let mut export = None;
     let mut back_up = false;
     let mut import = false;
+    let bring_into_view = state.report.is_some() && std::mem::take(&mut state.scroll_to_card);
     if let (Some(path), Some(report)) = (&state.selected, &state.report) {
+        if bring_into_view {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
         card(ui, |ui| match report {
             Err(error) => {
                 banner(
