@@ -762,6 +762,51 @@ fn project_plan(
         );
     }
 
+    // Acorn Archimedes, Acorn Electron and Casio Loopy play through MAME's
+    // machines; they have no ordinary launch option, so say what is missing.
+    if plan.candidates.is_empty()
+        && let Some(answer) = plan
+            .platform_id
+            .as_deref()
+            .and_then(super::mame_software_setup::setup)
+    {
+        let Some(setup) = answer else {
+            return checking_summary_with_details(details);
+        };
+        use archivefs_core::launch::mame_software::SoftwareSetup;
+        let (headline, explanation) = super::mame_software_setup::summary_text(&setup);
+        let (status, firmware, action) = match setup {
+            SoftwareSetup::MameMissing => (
+                ReadinessPresentationState::NeedsEmulator,
+                FirmwareSummary::Unknown,
+                Some(ReadinessAction::SetUpEmulator),
+            ),
+            SoftwareSetup::BiosMissing(_) => (
+                ReadinessPresentationState::NeedsFirmware,
+                FirmwareSummary::Missing,
+                Some(ReadinessAction::CheckFirmware),
+            ),
+            SoftwareSetup::Ready => (
+                ReadinessPresentationState::Blocked,
+                FirmwareSummary::Ready,
+                None,
+            ),
+        };
+        return with_details(
+            base(
+                status,
+                headline,
+                &explanation,
+                IdentitySummary::StrongLocal,
+                SourceSummary::Available,
+                firmware,
+                None,
+                action,
+            ),
+            details,
+        );
+    }
+
     if plan.candidates.is_empty() {
         return if !retroarch_scanned || !standalone_scans_complete {
             checking_summary_with_details(details)

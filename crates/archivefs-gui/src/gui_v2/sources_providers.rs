@@ -31,7 +31,7 @@ impl SourceGroup {
                 "No DAT sources configured. Game identity verification needs a trusted DAT source."
             }
             Self::Artwork => {
-                "No artwork providers configured. Browse & Play still works; artwork may be missing."
+                "No artwork providers configured. Game Library still works; artwork may be missing."
             }
             Self::External => "No external library integrations configured.",
             Self::Local => "No local sources configured. Add a game folder when you are ready.",
@@ -338,7 +338,7 @@ mod tests {
         )])
         .join(" ");
         assert!(
-            text.contains("Browse & Play still works")
+            text.contains("Game Library still works")
                 || text.contains("Missing optional artwork does not stop browsing")
         );
     }

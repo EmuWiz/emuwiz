@@ -349,7 +349,7 @@ fn focused_rect(context: &egui::Context) -> Option<egui::Rect> {
 /// What a person sees of the page body: right of the sidebar, below the
 /// header, above the status bar.
 fn body_band(output: &egui::FullOutput, size: [f32; 2]) -> egui::Rect {
-    let top = text_bounds(output, "Browse & Play")
+    let top = text_bounds(output, "Game Library")
         .iter()
         .map(|rect| rect.min.y)
         .fold(f32::MAX, f32::min);

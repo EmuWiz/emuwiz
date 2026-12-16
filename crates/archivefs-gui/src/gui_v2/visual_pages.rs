@@ -305,6 +305,7 @@ impl App {
             }
             return;
         }
+        self.platforms_wizzy(ui);
         let library = self.library.clone();
         let names: Vec<&str> = library.platforms.keys().map(String::as_str).collect();
         if let Some(route) = super::platform_families::bar(ui, &names) {

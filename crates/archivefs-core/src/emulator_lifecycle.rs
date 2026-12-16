@@ -54,6 +54,21 @@ pub const SUPPORTED_EMULATOR_IDS: &[&str] = &[
     "Stella",
     "Ryujinx",
     "Xenia",
+    "Azahar",
+    "mGBA",
+    "Amiberry",
+    "RMG",
+    "Mesen",
+    "openMSX",
+    "Eden",
+    "shadPS4",
+    "VICE",
+    "Atari800",
+    "ScummVM",
+    "DOSBox",
+    "Caprice32",
+    "beebjit",
+    "RetroDECK",
 ];
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -433,6 +448,13 @@ fn flatpak_emulator_id(app_id: &str) -> Option<&'static str> {
         "info.cemu.Cemu" => Some("Cemu"),
         "io.github.ryubing.Ryujinx" => Some("Ryujinx"),
         "com.xenia_project.Xenia" => Some("Xenia"),
+        "org.azahar_emu.Azahar" => Some("Azahar"),
+        "io.mgba.mGBA" => Some("mGBA"),
+        "io.github.stella_emu.Stella" => Some("Stella"),
+        "org.openmsx.openMSX" => Some("openMSX"),
+        "com.github.Rosalie241.RMG" => Some("RMG"),
+        "com.blitterstudio.amiberry" => Some("Amiberry"),
+        "net.retrodeck.retrodeck" => Some("RetroDECK"),
         _ => None,
     }
 }

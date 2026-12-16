@@ -98,7 +98,7 @@ fn simple_breadcrumbs_start_with_the_highlighted_sidebar_row() {
     // A page whose own name is not a family parent keeps its trail.
     assert_eq!(
         crumbs(&Route::BrowsePlayGame(7), Some("Pac-Man")),
-        ["Browse & Play", "Pac-Man"]
+        ["Game Library", "Pac-Man"]
     );
     // Every simple trail starts with the row the sidebar highlights.
     for route in [

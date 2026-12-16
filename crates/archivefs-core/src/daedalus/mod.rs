@@ -67,6 +67,7 @@ pub mod limitations;
 pub mod notice;
 pub mod process;
 pub mod redact;
+pub mod redact_ai;
 pub mod render;
 pub mod retroarch;
 pub mod rules;

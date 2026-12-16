@@ -38,17 +38,27 @@ fn journals_of(
 
 /// RetroArch playlists, gamelists, artwork and manuals follow the games that
 /// were renamed. Never part of the rename: a failure is only reported.
-fn follow_renamed(journal_dir: &std::path::Path, id: &str) -> Option<String> {
+///
+/// A rename in many batches follows the artwork batch by batch (so a stop
+/// part way leaves no finished batch without its artwork) and every game list
+/// once at the end, over all the batches: [`follow::FollowStage`].
+fn follow_renamed(
+    journal_dir: &std::path::Path,
+    ids: &[&str],
+    stage: archivefs_core::dat::rom_organisation::playlist_follow::FollowStage,
+) -> Option<String> {
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-    let moves = journals_of(journal_dir, &[id.to_string()])
+    let owned: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    let moves = journals_of(journal_dir, &owned)
         .iter()
         .flat_map(follow::applied_moves)
         .collect();
     let home = (!cfg!(test)).then(follow::home_folder).flatten();
-    follow::follow_in_home(
+    follow::follow_in_home_stage(
+        stage,
         home.as_deref(),
         journal_dir,
-        &[id],
+        ids,
         follow::FollowKind::Follow,
         &moves,
     )
@@ -241,6 +251,8 @@ pub(super) struct RuleState {
     total: usize,
     /// The permission check before a rename, and pending follow-ups.
     permissions: permissions::PermissionCheck,
+    /// "Check these games": the games the catalogue cannot name yet.
+    check_games: check_games::CheckGames,
     rechecking: Option<Receiver<(std::path::PathBuf, Result<CandidateName, String>)>>,
     repreview: bool,
     /// When the rows on show were previewed: Apply refuses an older preview.
@@ -300,12 +312,23 @@ impl RuleState {
         self.applying.is_some() || self.undoing.is_some()
     }
 
+    /// Checks exactly the games waiting for a check, on a worker. The
+    /// preview is rebuilt when it finishes ([`Self::poll`]).
+    pub fn start_check_games(&mut self) {
+        let paths = check_games::unchecked_paths(&self.rows, &self.excluded);
+        match self.locations() {
+            Ok((database, _, _)) => self.check_games.start(database, paths),
+            Err(reason) => self.message = Some(reason),
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.previewing.is_some()
             || self.applying.is_some()
             || self.undoing.is_some()
             || self.rechecking.is_some()
             || self.permissions.busy()
+            || self.check_games.busy()
     }
 
     fn locations(
@@ -469,6 +492,7 @@ impl RuleState {
             use archivefs_core::dat::rom_organisation::game_rename::{
                 ApprovalSurface, approve_preview,
             };
+            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
             let done = match archivefs_core::Database::open_existing(&database) {
                 Ok(db) => {
                     // The person pressed Apply on the preview shown: the
@@ -477,6 +501,7 @@ impl RuleState {
                     let mut done = Vec::with_capacity(previews.len());
                     let mut applied = 0;
                     let mut lines = Vec::new();
+                    let mut followed_ids: Vec<String> = Vec::new();
                     let steps = previews.len().div_ceil(chunk);
                     let group_id = format!(
                         "bulk-{}",
@@ -527,8 +552,22 @@ impl RuleState {
                         }
                         // Followed batch by batch, so closing the app part way
                         // leaves no finished batch without its artwork.
-                        if let Ok(id) = &result
-                            && let Some(line) = follow_renamed(&journal, id)
+                        if let Ok(id) = &result {
+                            followed_ids.push(id.clone());
+                            let stage = if steps > 1 {
+                                follow::FollowStage::Artwork
+                            } else {
+                                follow::FollowStage::All
+                            };
+                            if let Some(line) = follow_renamed(&journal, &[id], stage) {
+                                lines.push(line);
+                            }
+                        }
+                    }
+                    if steps > 1 && !followed_ids.is_empty() {
+                        let ids: Vec<&str> = followed_ids.iter().map(String::as_str).collect();
+                        if let Some(line) =
+                            follow_renamed(&journal, &ids, follow::FollowStage::Lists)
                         {
                             lines.push(line);
                         }
@@ -568,6 +607,16 @@ impl RuleState {
     /// Collects a finished worker. Returns the renamed paths when an apply
     /// finished (the caller reloads the library).
     pub fn poll(&mut self) -> Option<Vec<std::path::PathBuf>> {
+        if let Some(result) = self.check_games.poll() {
+            match result {
+                // The same games, the same choices: only the names are new.
+                Ok(_) => {
+                    let games = self.last_games.clone();
+                    self.start_preview(games);
+                }
+                Err(reason) => self.message = Some(reason),
+            }
+        }
         if let Some(line) = self.poll_permissions() {
             self.message = Some(line);
         }
@@ -1097,6 +1146,9 @@ impl App {
         if actions.finish_pending {
             self.rename_rule.start_finish_pending();
         }
+        if actions.check_games {
+            self.rename_rule.start_check_games();
+        }
     }
 }
 
@@ -1157,6 +1209,8 @@ pub(super) struct CardActions {
     pub rechoose: bool,
     /// "Finish pending artwork and game list updates".
     pub finish_pending: bool,
+    /// "Check these N games": check exactly the games waiting for a check.
+    pub check_games: bool,
 }
 
 /// The rule leaves this name alone: nothing to do and nothing to look at.
@@ -1171,6 +1225,7 @@ fn needs_review(row: &RuleRow) -> bool {
     row.preview.is_err() && !unchanged(row)
 }
 
+mod check_games;
 mod permissions;
 mod view;
 pub(super) use view::{setup_open, show_rule_card};
@@ -3031,7 +3086,7 @@ mod tests {
             .keys()
             .filter(|path| {
                 path.extension().is_some_and(|x| {
-                    ["chd", "zip", "m3u", "dsk", "hdf", "cue"]
+                    ["chd", "zip", "m3u", "dsk", "hdf", "cue", "nes"]
                         .iter()
                         .any(|known| x.eq_ignore_ascii_case(known))
                 })
@@ -3140,7 +3195,7 @@ mod tests {
                 .filter(|e| e.file_name().to_string_lossy().contains(".emuwiz-before-"))
                 .count()
         };
-        assert_eq!(copies(), 2, "one copy per step");
+        assert_eq!(copies(), 1, "one copy for the whole rename");
         // The games are all back; only the second step's list follows.
         archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
             &journal,

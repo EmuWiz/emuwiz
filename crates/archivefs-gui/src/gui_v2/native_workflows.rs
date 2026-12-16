@@ -4263,7 +4263,7 @@ impl NativeWorkflows {
             name: "Local artwork & metadata".into(),
             purpose: "Reuse media and metadata already present in your local collection.".into(),
             status: SourceStatus::NotChecked,
-            reason: "Optional local data; Browse & Play still works if artwork is missing.".into(),
+            reason: "Optional local data; Game Library still works if artwork is missing.".into(),
             nature: SourceNature::Local,
             action: Some("Open Artwork & Metadata"),
             target: Some(HubAction::ArtworkProviders),

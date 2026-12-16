@@ -2172,6 +2172,13 @@ pub fn official_metadata_url(
         | InventoryEmulator::Flycast
         | InventoryEmulator::Hatari
         | InventoryEmulator::FsUae
+        | InventoryEmulator::Azahar
+        | InventoryEmulator::Vice
+        | InventoryEmulator::Atari800
+        | InventoryEmulator::ScummVm
+        | InventoryEmulator::DosBox
+        | InventoryEmulator::Caprice32
+        | InventoryEmulator::Beebjit
         | InventoryEmulator::Stella => None,
         InventoryEmulator::Dolphin => {
             Some("https://api.github.com/repos/dolphin-emu/dolphin/releases/latest")
