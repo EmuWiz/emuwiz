@@ -963,8 +963,8 @@ impl App {
         let game_title = route
             .game()
             .and_then(|id| self.library.game(id))
-            .map(|game| game.title.as_str());
-        let breadcrumbs = breadcrumb_labels(&route, game_title);
+            .map(|game| game.list_title());
+        let breadcrumbs = breadcrumb_labels(&route, game_title.as_deref());
         egui::TopBottomPanel::top("v2_app_chrome").show(context, |ui| {
             ui.set_min_height(48.0);
             ui.horizontal_wrapped(|ui| {
@@ -1176,8 +1176,9 @@ impl App {
         let game_title = route
             .game()
             .and_then(|id| self.library.game(id))
-            .map(|game| game.title.as_str());
-        let breadcrumbs = super::simple_shell::simple_breadcrumb_labels(&route, game_title);
+            .map(|game| game.list_title());
+        let breadcrumbs =
+            super::simple_shell::simple_breadcrumb_labels(&route, game_title.as_deref());
         if breadcrumbs.len() < 2 {
             // Library: selecting a card adds the trail, which used to push
             // the chips and cards down under the pointer. Keep the row's
@@ -1949,7 +1950,7 @@ impl App {
         if ui
             .add_sized(
                 [ui.available_width(), 40.0],
-                egui::Button::new(&game.title).truncate(),
+                egui::Button::new(game.list_title()).truncate(),
             )
             .on_hover_text("Open game details")
             .clicked()
