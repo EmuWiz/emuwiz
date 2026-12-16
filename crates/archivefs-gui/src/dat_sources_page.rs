@@ -95,10 +95,9 @@ use archivefs_core::dat::tosec_release_pack::{
 use archivefs_core::dat::updates::{
     HttpsManagedDatTransport, ManagedDatProvider, ManagedDatReadOnlySource,
     ManagedDatSourceDescriptor, ManagedDatSourceId, ManagedDatState, ManagedDatUpdateFailureKind,
-    ManagedDatUpdateOptions, ManagedDatUpdateOutcome, ManagedDatUpdatePolicy,
-    RedumpAcquisitionMode, RedumpBiosSystem, RedumpGameSystem, check_managed_dat_update,
-    import_managed_fbneo_dat, managed_dat_root, rollback_managed_dat_to_previous,
-    update_managed_dat,
+    ManagedDatUpdateOptions, ManagedDatUpdateOutcome, ManagedDatUpdatePolicy, RedumpBiosSystem,
+    RedumpGameSystem, check_managed_dat_update, import_managed_fbneo_dat, managed_dat_root,
+    rollback_managed_dat_to_previous, update_managed_dat,
 };
 use archivefs_core::identity_source::no_intro::{
     NO_INTRO_DATOMATIC_DOWNLOAD_PAGE, NoIntroPackClassification, NoIntroPackComparison,
@@ -7803,12 +7802,9 @@ impl DatSourcesPageState {
         });
         let status = if provider == ManagedDatProvider::RedumpGames
             && redump_game_from_source_key(&source_id.source_key).is_some_and(|system| {
-                system.acquisition_mode() != RedumpAcquisitionMode::RemoteManaged
+                !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
             }) {
-            ManagedDatStatusView::Failed {
-                detail: "Remote acquisition is not verified; use an explicit local DAT import"
-                    .to_string(),
-            }
+            ManagedDatStatusView::ManualOnly
         } else {
             status
         };
@@ -11536,12 +11532,12 @@ fn show_managed_dat_source_row(
         );
         let remote_acquisition = row.provider != ManagedDatProvider::RedumpGames
             || redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
-                system.acquisition_mode() == RedumpAcquisitionMode::RemoteManaged
+                archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
             });
         if row.provider == ManagedDatProvider::RedumpGames && !remote_acquisition {
             ui.label(
                 egui::RichText::new(
-                    "Mapped Redump authority; managed endpoint is unverified. No remote update is offered.",
+                    "Redump does not allow automatic downloads: download its list in your browser, then Import it.",
                 )
                 .color(theme::muted(ui))
                 .small(),

@@ -299,9 +299,7 @@ impl DatSourcesPageState {
     /// update weekly) and downloads it through the normal verified update.
     /// Systems that only allow a browser download are listed, not guessed.
     pub(super) fn set_up_recommended(&mut self) {
-        use archivefs_core::dat::updates::{
-            RedumpAcquisitionMode, RedumpBiosSystem, RedumpGameSystem,
-        };
+        use archivefs_core::dat::updates::{RedumpBiosSystem, RedumpGameSystem};
         self.update_all.confirm_recommended = false;
         if !self.can_change_managed_sources() {
             return;
@@ -319,7 +317,9 @@ impl DatSourcesPageState {
             ));
             for system in RedumpGameSystem::all().iter().copied().filter(|system| {
                 system.canonical_platform() == wanted
-                    && system.acquisition_mode() == RedumpAcquisitionMode::RemoteManaged
+                    && archivefs_core::dat::updates::redump_games_automatic_download_permitted(
+                        *system,
+                    )
             }) {
                 if next
                     .add_redump_games(system, ManagedDatUpdatePolicy::Automatic)
@@ -676,7 +676,8 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             .iter()
             .filter(|row| row.support.state == CatalogueSupport::AvailableNotInstalled)
             .collect();
-        if widgets::action_button(
+        if !recommended.is_empty()
+            && widgets::action_button(
             ui,
             "Set up recommended catalogues",
             widgets::ActionStyle::Primary,
