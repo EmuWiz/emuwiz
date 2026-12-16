@@ -3225,7 +3225,6 @@ impl NativeWorkflows {
         self.app
             .navigate_to_sources_tab(crate::navigation::SourcesTab::Dats);
         app_polling::start_view_gated_work(&mut self.app, ui.ctx());
-        ui.label("Manage trusted DAT catalogues used to identify and verify your library.");
         // Inventory enumeration and managed snapshot checks already run on
         // the picker worker. Do not construct the entire DAT page a second
         // time here just to show counts; its own renderer builds it once.
@@ -3251,13 +3250,13 @@ impl NativeWorkflows {
                     .count();
                 let disabled = rows.iter().filter(|row| !row.enabled).count();
                 ui.label(format!(
-                    "{} saved catalogues · {ready} ready · {disabled} disabled",
+                    "{} catalogue files on this computer: {ready} usable, {disabled} switched off",
                     rows.len()
                 ));
             }
             ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Check Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
         });
-        ui.heading("Installed and imported DATs");
+        ui.heading("Import a catalogue");
         crate::ui::components::card(ui, |ui| {
             ui.strong("No-Intro pack import");
             // The working chooser lives in the No-Intro card further down; this

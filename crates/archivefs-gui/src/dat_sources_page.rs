@@ -9467,11 +9467,6 @@ pub(crate) fn show_dat_sources_page(
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
 
-    widgets::workflow_header(
-        ui,
-        "DATs & Verification",
-        "Check your games against trusted DAT catalogues.",
-    );
     if let Some(all_action) = update_all::show(ui, view) {
         action = Some(all_action);
     }

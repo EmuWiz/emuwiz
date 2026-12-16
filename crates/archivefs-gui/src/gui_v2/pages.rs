@@ -4026,7 +4026,7 @@ impl App {
             if ui.button("Quick Rename").clicked() {
                 self.go(Route::RenameGames);
             }
-            if ui.button("Check Games").clicked() {
+            if ui.button("Identify Games").clicked() {
                 if self.review.dat_context.is_some() {
                     // Opened for one game: no stale system from earlier.
                     self.go_verification(Route::Section(Section::Check));
