@@ -1032,3 +1032,45 @@ fn a_missing_arcade_file_is_said_first_and_briefly() {
         "Your MAME cannot find: a, b, c and 6 more."
     );
 }
+
+#[test]
+fn an_emulator_that_started_and_then_failed_is_not_reported_as_a_launch_failure() {
+    let ran = "RPCS3 closed 3 second(s) after it started (exit status: 1). It last said: SPU: Unknown STOP code 0x3";
+    assert_eq!(classify_start_failure(ran), StartFailure::EmulatorStopped);
+    let attempt = Attempt::CouldNotStart {
+        cause: classify_start_failure(ran),
+        reason: ran.into(),
+        technical: ran.into(),
+    };
+    assert_eq!(
+        attempt.title(),
+        "The emulator started, then stopped with an error."
+    );
+    assert!(attempt.hint().unwrap().contains("SPU STOP code"));
+    assert_eq!(attempt.fix(), ReadinessAction::OpenActivity);
+    assert!(!attempt.never_started());
+    for refused in [
+        "Atari800 was not started: not a disk",
+        "Preflight(MissingFile)",
+        "Os { kind: NotFound }",
+    ] {
+        assert_ne!(
+            classify_start_failure(refused),
+            StartFailure::EmulatorStopped,
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn an_unmatched_problem_says_so_and_points_to_the_launch_log() {
+    let summary = summary_for(&[LaunchBlockerKind::DolphinCandidateRequired]);
+    assert_eq!(summary.findings[0].cause, Cause::Unrecognised);
+    assert_eq!(summary.findings[0].fix, Some(ReadinessAction::OpenActivity));
+    let text = text_of(&summary);
+    assert!(text.contains("didn't recognise this problem"), "{text}");
+    assert!(text.contains("launch log"), "{text}");
+    // A genuine refusal keeps its own words.
+    let refusal = summary_for(&[LaunchBlockerKind::CandidateBlocked]);
+    assert_eq!(refusal.findings[0].cause, Cause::SafetyRefusal);
+}

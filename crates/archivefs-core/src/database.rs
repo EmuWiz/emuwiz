@@ -2523,9 +2523,10 @@ fn upgrade_library_database_with_migrations(
     })();
 
     if let Err(error) = migration_result {
+        let cause = upgrade_failure_cause(&error.to_string());
         return Err(ArchiveFsError::Database(format!(
-            "Library database upgrade failed. The pre-upgrade database is recoverable from {}. \
-             Details: {error}",
+            "Library database upgrade failed. {cause}The pre-upgrade database is recoverable \
+             from {}. Details: {error}",
             backup_path.display()
         )));
     }
@@ -3346,6 +3347,25 @@ fn read_only_database_error(
         "failed to {operation} at {} read-only: {error}",
         path.display()
     ))
+}
+
+/// A plain-English first line for the failures an upgrade is known to hit when
+/// the computer cannot give SQLite room to work (it builds an index in a
+/// temporary file). The raw database message stays in the details.
+fn upgrade_failure_cause(detail: &str) -> &'static str {
+    let lower = detail.to_ascii_lowercase();
+    if [
+        "disk i/o error",
+        "database or disk is full",
+        "unable to open database file",
+    ]
+    .iter()
+    .any(|known| lower.contains(known))
+    {
+        "EmuWiz could not use its temporary folder; free space or check it, then try again. "
+    } else {
+        ""
+    }
 }
 
 fn schema_version(connection: &Connection) -> Result<i64> {
@@ -26157,5 +26177,28 @@ echo "$out"
                         .contains("CREATE TABLE dat_expected_inventory_meta")
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod upgrade_failure_wording_tests {
+    use super::upgrade_failure_cause;
+
+    #[test]
+    fn a_temporary_folder_problem_is_said_plainly_and_other_failures_are_left_alone() {
+        for raw in [
+            "database error: migration 32 failed: disk I/O error",
+            "migration failed: database or disk is full",
+            "unable to open database file",
+        ] {
+            assert!(
+                upgrade_failure_cause(raw).starts_with("EmuWiz could not use its temporary folder"),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            upgrade_failure_cause("migration 32 failed: syntax error"),
+            ""
+        );
     }
 }

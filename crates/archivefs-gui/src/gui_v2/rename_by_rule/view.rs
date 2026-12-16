@@ -153,7 +153,7 @@ pub(in crate::gui_v2) fn show_rule_card(
         page_kit::card_frame(ui, |ui| table(ui, state, busy, cover, &mut actions));
     }
     ui.add_space(8.0);
-    advice(ui, state);
+    advice(ui, state, &mut actions);
     actions
 }
 
@@ -1167,7 +1167,8 @@ fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut
 }
 
 /// Mr Wizzy's line, from the counts on this page.
-fn advice(ui: &mut egui::Ui, state: &RuleState) {
+fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
+    let unchecked = super::check_games::unchecked_paths(&state.rows, &state.excluded);
     let ready = state.ready_count();
     let review = count(state, RowFilter::Review);
     let words = match (ready, review) {
@@ -1188,5 +1189,29 @@ fn advice(ui: &mut egui::Ui, state: &RuleState) {
             if review == 1 { "needs" } else { "need" }
         ),
     };
+    // Games only a check can name: say what to do and offer it.
+    let words = if unchecked.is_empty() || !matches!(state.kind, super::RuleKind::Catalogue) {
+        words
+    } else {
+        let systems: std::collections::BTreeSet<&str> = unchecked
+            .iter()
+            .map(|path| state.platform_of(path))
+            .filter(|platform| !platform.is_empty())
+            .collect();
+        let platform = (systems.len() == 1)
+            .then(|| systems.into_iter().next())
+            .flatten();
+        let line = super::check_games::wizzy_line(unchecked.len(), platform);
+        if ready > 0 {
+            format!("I have new names for {}. {line}", games_word(ready))
+        } else {
+            line
+        }
+    };
     neon::wiz_panel(ui, state.mascot, &words, None);
+    if matches!(state.kind, super::RuleKind::Catalogue)
+        && super::check_games::show(ui, state, unchecked.len(), state.busy())
+    {
+        actions.check_games = true;
+    }
 }

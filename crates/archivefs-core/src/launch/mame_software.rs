@@ -159,6 +159,119 @@ pub fn plan_software_launch(
     })
 }
 
+/// What the player sees for one of these systems before pressing Play.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SoftwareSetup {
+    /// MAME and the system's ROM file are both in place.
+    Ready,
+    /// No MAME program was found.
+    MameMissing,
+    /// MAME is there but this system's ROM zip is not in any ROM folder.
+    BiosMissing(String),
+}
+
+impl SoftwareSetup {
+    /// Plain words for the player; `None` when nothing is wrong.
+    #[must_use]
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Self::Ready => None,
+            Self::MameMissing => Some(
+                "MAME plays this system, and EmuWiz could not find MAME. Install or set up MAME first.".into(),
+            ),
+            Self::BiosMissing(zip) => Some(SoftwarePlanError::MissingBios(zip.clone()).message()),
+        }
+    }
+}
+
+/// The setup state for `platform`, or `None` when MAME does not play it this way.
+#[must_use]
+pub fn setup_for(
+    platform: &str,
+    executable: Option<&Path>,
+    rom_paths: &[PathBuf],
+) -> Option<SoftwareSetup> {
+    let machine = machine_for_platform(platform)?;
+    if executable.is_none() {
+        return Some(SoftwareSetup::MameMissing);
+    }
+    Some(match missing_bios(machine, rom_paths) {
+        Some(zip) => SoftwareSetup::BiosMissing(zip),
+        None => SoftwareSetup::Ready,
+    })
+}
+
+/// The absolute ROM folders named by `rompath` in the player's `mame.ini`
+/// (read only, never changed). Empty when the file is absent or unreadable.
+#[must_use]
+pub fn configured_rom_paths(home: &Path) -> Vec<PathBuf> {
+    use crate::emulator_environment::mame::{
+        MameProfileInspection, inspect_mame_profile, user_mame_config_path,
+    };
+    let fs = crate::emulator_environment::HostReadOnlyFilesystem;
+    match inspect_mame_profile(&fs, &user_mame_config_path(home)) {
+        MameProfileInspection::Present(profile) => profile
+            .rompath
+            .iter()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Everything needed to start one game, checked just before it starts.
+pub fn start_command(
+    platform: &str,
+    media: &Path,
+    executable: &Path,
+    rom_paths: &[PathBuf],
+) -> Result<crate::launch::process_spawn::PreparedProcessCommand, String> {
+    let program = std::fs::symlink_metadata(executable)
+        .map_err(|_| "MAME is no longer where EmuWiz found it.".to_string())?;
+    if program.file_type().is_symlink() || !program.is_file() {
+        return Err("The MAME program is not a regular file.".into());
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&program.permissions()) & 0o111 == 0 {
+        return Err("The MAME program is not allowed to run.".into());
+    }
+    let game = std::fs::symlink_metadata(media)
+        .map_err(|_| "The game file is no longer available.".to_string())?;
+    if game.file_type().is_symlink() || !game.is_file() {
+        return Err("The game file is not a regular file.".into());
+    }
+    let folders: Vec<&PathBuf> = rom_paths
+        .iter()
+        .filter(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+                && !path.to_string_lossy().contains(';')
+        })
+        .collect();
+    let Some((first, rest)) = folders.split_first() else {
+        return Err("MAME has no ROM folder set up.".into());
+    };
+    let plan = plan_software_launch(platform, media, rom_paths).map_err(|e| e.message())?;
+    let extra: Vec<PathBuf> = rest.iter().map(|path| (*path).clone()).collect();
+    let mut arguments: Vec<OsString> = vec![
+        "-rompath".into(),
+        crate::arcade_mame_routing::rompath_argument(first, &extra),
+    ];
+    arguments.extend(plan.arguments);
+    Ok(crate::launch::process_spawn::PreparedProcessCommand {
+        executable: executable.to_path_buf(),
+        arguments,
+        working_directory: None,
+    })
+}
+
+/// Starts the checked command. Never kills or restarts it.
+pub fn spawn_software(
+    command: &crate::launch::process_spawn::PreparedProcessCommand,
+) -> std::io::Result<crate::launch::process_spawn::WatchedProcess> {
+    crate::launch::process_spawn::spawn_watched_process(command)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +374,51 @@ mod tests {
             missing_bios(machine, &[dir.path().to_path_buf()]),
             Some("casloopy.zip".into())
         );
+    }
+
+    #[test]
+    fn setup_names_the_missing_program_or_zip_and_start_command_checks_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("roms");
+        std::fs::create_dir(&roms).unwrap();
+        let paths = vec![roms.clone()];
+        let program = dir.path().join("mame");
+        assert_eq!(
+            setup_for("Acorn Archimedes", None, &paths),
+            Some(SoftwareSetup::MameMissing)
+        );
+        let missing = setup_for("Acorn Archimedes", Some(&program), &paths).unwrap();
+        assert_eq!(missing, SoftwareSetup::BiosMissing("aa310.zip".into()));
+        assert!(missing.message().unwrap().contains("aa310.zip"));
+        assert_eq!(setup_for("Amiga", Some(&program), &paths), None);
+
+        std::fs::write(roms.join("aa310.zip"), b"x").unwrap();
+        assert_eq!(
+            setup_for("Acorn Archimedes", Some(&program), &paths),
+            Some(SoftwareSetup::Ready)
+        );
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        let game = dir.path().join("game.adf");
+        std::fs::write(&game, b"d").unwrap();
+        // Not executable yet.
+        assert!(start_command("Acorn Archimedes", &game, &program, &paths).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let command = start_command("Acorn Archimedes", &game, &program, &paths).unwrap();
+            let args: Vec<String> = command
+                .arguments
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args[0], "-rompath");
+            assert_eq!(args[2], "aa310");
+            assert!(args.contains(&"-flop1".to_string()));
+            // A missing BIOS still stops the launch with the plain message.
+            std::fs::remove_file(roms.join("aa310.zip")).unwrap();
+            let error = start_command("Acorn Archimedes", &game, &program, &paths).unwrap_err();
+            assert!(error.contains("aa310.zip"), "{error}");
+        }
     }
 }
