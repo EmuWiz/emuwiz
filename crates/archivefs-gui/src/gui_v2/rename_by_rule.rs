@@ -241,6 +241,8 @@ pub(super) struct RuleState {
     total: usize,
     /// The permission check before a rename, and pending follow-ups.
     permissions: permissions::PermissionCheck,
+    /// "Check these games": the games the catalogue cannot name yet.
+    check_games: check_games::CheckGames,
     rechecking: Option<Receiver<(std::path::PathBuf, Result<CandidateName, String>)>>,
     repreview: bool,
     /// When the rows on show were previewed: Apply refuses an older preview.
@@ -300,12 +302,23 @@ impl RuleState {
         self.applying.is_some() || self.undoing.is_some()
     }
 
+    /// Checks exactly the games waiting for a check, on a worker. The
+    /// preview is rebuilt when it finishes ([`Self::poll`]).
+    pub fn start_check_games(&mut self) {
+        let paths = check_games::unchecked_paths(&self.rows, &self.excluded);
+        match self.locations() {
+            Ok((database, _, _)) => self.check_games.start(database, paths),
+            Err(reason) => self.message = Some(reason),
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.previewing.is_some()
             || self.applying.is_some()
             || self.undoing.is_some()
             || self.rechecking.is_some()
             || self.permissions.busy()
+            || self.check_games.busy()
     }
 
     fn locations(
@@ -568,6 +581,16 @@ impl RuleState {
     /// Collects a finished worker. Returns the renamed paths when an apply
     /// finished (the caller reloads the library).
     pub fn poll(&mut self) -> Option<Vec<std::path::PathBuf>> {
+        if let Some(result) = self.check_games.poll() {
+            match result {
+                // The same games, the same choices: only the names are new.
+                Ok(_) => {
+                    let games = self.last_games.clone();
+                    self.start_preview(games);
+                }
+                Err(reason) => self.message = Some(reason),
+            }
+        }
         if let Some(line) = self.poll_permissions() {
             self.message = Some(line);
         }
@@ -1097,6 +1120,9 @@ impl App {
         if actions.finish_pending {
             self.rename_rule.start_finish_pending();
         }
+        if actions.check_games {
+            self.rename_rule.start_check_games();
+        }
     }
 }
 
@@ -1157,6 +1183,8 @@ pub(super) struct CardActions {
     pub rechoose: bool,
     /// "Finish pending artwork and game list updates".
     pub finish_pending: bool,
+    /// "Check these N games": check exactly the games waiting for a check.
+    pub check_games: bool,
 }
 
 /// The rule leaves this name alone: nothing to do and nothing to look at.
@@ -1171,6 +1199,7 @@ fn needs_review(row: &RuleRow) -> bool {
     row.preview.is_err() && !unchanged(row)
 }
 
+mod check_games;
 mod permissions;
 mod view;
 pub(super) use view::{setup_open, show_rule_card};
