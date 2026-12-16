@@ -1052,7 +1052,7 @@ pub fn finish_follows(
     journal_dir: &Path,
     only: Option<&[String]>,
 ) -> Option<String> {
-    let _one_at_a_time = follow_turn();
+    let _one_at_a_time = follow_turn(journal_dir)?;
     let ids = match only {
         Some(ids) => ids.to_vec(),
         None => pending_follows(journal_dir),
@@ -1293,7 +1293,7 @@ pub fn follow_in_home(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
-    let _one_at_a_time = follow_turn();
+    let _one_at_a_time = follow_turn(journal_dir)?;
     follow_in_home_locked(
         FollowStage::All,
         home,
@@ -1316,7 +1316,7 @@ pub fn follow_in_home_stage(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
-    let _one_at_a_time = follow_turn();
+    let _one_at_a_time = follow_turn(journal_dir)?;
     follow_in_home_locked(stage, home, journal_dir, history_ids, kind, moves)
 }
 
@@ -1326,10 +1326,54 @@ pub fn follow_in_home_stage(
 /// one follows at a time in this process; the later one waits its turn.
 static FOLLOWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn follow_turn() -> std::sync::MutexGuard<'static, ()> {
-    FOLLOWING
+/// One follow at a time across processes too: a second EmuWiz (or the
+/// start-up catch-up of one) and a rename in another would otherwise plan the
+/// same renames and append to the same records at once. Held for as long as
+/// the value lives.
+struct FollowTurn {
+    _in_process: std::sync::MutexGuard<'static, ()>,
+    _file: Option<std::fs::File>,
+}
+
+/// How long another process may hold the turn before this follow gives up.
+/// Giving up is safe: the pending marker stays and the follow is finished
+/// later (the next start, or Finish pending updates).
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn follow_turn(journal_dir: &Path) -> Option<FollowTurn> {
+    follow_turn_within(journal_dir, TURN_WAIT)
+}
+
+fn follow_turn_within(journal_dir: &Path, wait: std::time::Duration) -> Option<FollowTurn> {
+    use std::os::fd::AsRawFd;
+    let guard = FOLLOWING
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let folder = record_folder(journal_dir);
+    // No folder to lock in (nothing recorded yet and it cannot be made):
+    // there is nothing another process could be following either.
+    let file = std::fs::create_dir_all(&folder).ok().and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(folder.join(".follow.lock"))
+            .ok()
+    });
+    if let Some(file) = &file {
+        let started = std::time::Instant::now();
+        // SAFETY: `file` is open for the whole call.
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if started.elapsed() >= wait {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    Some(FollowTurn {
+        _in_process: guard,
+        _file: file,
+    })
 }
 
 fn follow_in_home_locked(
@@ -1889,5 +1933,30 @@ mod list_backup_tests {
         ];
         assert!(!copy_needed("one", &all_back));
         assert!(copy_needed("missing", &journals));
+    }
+
+    /// A follow in another process holds the turn: this one waits, then gives
+    /// up without touching anything (the pending marker stays for later).
+    #[test]
+    fn a_follow_waits_for_another_process_and_gives_up_without_touching_anything() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let folder = record_folder(&journal);
+        std::fs::create_dir_all(&folder).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(folder.join(".follow.lock"))
+            .unwrap();
+        // Another open file description, as another process would hold.
+        assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let _mine = FOLLOWING.lock().unwrap_or_else(|p| p.into_inner());
+        drop(_mine);
+        let short = std::time::Duration::from_millis(300);
+        assert!(follow_turn_within(&journal, short).is_none());
+        drop(other);
+        assert!(follow_turn_within(&journal, short).is_some());
     }
 }
