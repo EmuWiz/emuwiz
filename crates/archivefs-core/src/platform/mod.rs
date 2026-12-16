@@ -938,7 +938,12 @@ pub const PLATFORMS: &[Platform] = &[
         // bounded Amiga floppy inspector validates the usable structure.
         magic: &[],
         layout: &[],
-        conflicts_with: &["AmigaCD32", "Acorn Archimedes", "Commodore CDTV", "Acorn Risc PC"],
+        conflicts_with: &[
+            "AmigaCD32",
+            "Acorn Archimedes",
+            "Commodore CDTV",
+            "Acorn Risc PC",
+        ],
         preferred_emulator: None,
         explanation: "`.adf` is shared with Acorn ADFS; validated Amiga filesystem structure can confirm it, while custom-booting disks need folder or other evidence. CD-based Amiga titles belong to CD32 or CDTV, not here.",
     },
