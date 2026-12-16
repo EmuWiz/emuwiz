@@ -174,6 +174,30 @@ fn open_id() -> egui::Id {
     egui::Id::new("ask_wizzy_open")
 }
 
+fn page_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_page")
+}
+
+/// How far above the bottom edge the round icon sits: above the status bar on a
+/// tall window, inside its corner on a short one so it covers no page content.
+fn icon_lift(screen_height: f32) -> f32 {
+    if screen_height < 800.0 { -6.0 } else { -44.0 }
+}
+
+/// The height the questions and the answer may use before they scroll.
+fn scroll_height(screen_height: f32) -> f32 {
+    (screen_height * 0.4).clamp(150.0, 340.0)
+}
+
+/// The question to show: the stored one, unless the page changed (then the
+/// first), and never past the end of the list.
+fn choice_after(seen: Option<&str>, page: Option<&str>, stored: usize, len: usize) -> usize {
+    if seen.is_some_and(|seen| seen != page.unwrap_or("")) {
+        return 0;
+    }
+    stored.min(len.saturating_sub(1))
+}
+
 fn choice_id() -> egui::Id {
     egui::Id::new("ask_wizzy_choice")
 }
@@ -326,6 +350,7 @@ impl App {
     pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
         let open: bool = ctx.data(|data| data.get_temp(open_id())).unwrap_or(false);
         let page = nav_groups::entry_for(&self.router.current).map(|entry| entry.id);
+        let screen_height = ctx.content_rect().height();
         let current = self.router.current.clone();
         let page_label = nav_groups::entry_for(&self.router.current)
             .map(|entry| entry.label)
@@ -340,7 +365,10 @@ impl App {
         // Closed, it is a small round "?" in the corner so it never covers page
         // content; open, the same spot reads "Close".
         egui::Area::new(egui::Id::new("ask_wizzy_button"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -44.0))
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-8.0, icon_lift(screen_height)),
+            )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let text = if open { "Close" } else { "?" };
@@ -361,32 +389,49 @@ impl App {
             });
         if open {
             let list = answers_for(page);
-            let chosen: usize = ctx.data(|data| data.get_temp(choice_id())).unwrap_or(0);
+            // A new page starts at its own first question.
+            let seen: Option<String> = ctx.data(|data| data.get_temp(page_id()));
+            let stored: usize = ctx.data(|data| data.get_temp(choice_id())).unwrap_or(0);
+            let chosen = choice_after(seen.as_deref(), page, stored, list.len());
+            ctx.data_mut(|data| data.insert_temp(page_id(), page.unwrap_or("").to_string()));
             let mut next = chosen;
             egui::Window::new("Ask Mr Wizzy")
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -76.0))
+                .anchor(
+                    egui::Align2::RIGHT_BOTTOM,
+                    egui::vec2(-8.0, icon_lift(screen_height) - 32.0),
+                )
                 .collapsible(false)
                 .resizable(false)
                 .default_width(340.0)
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "I explain things and point you to the right page. I only advise.",
-                        )
-                        .color(blue::DIM_TEXT),
-                    );
-                    ui.add_space(4.0);
-                    for (index, answer) in list.iter().enumerate() {
-                        if ui
-                            .selectable_label(index == chosen, answer.question)
-                            .clicked()
-                        {
-                            next = index;
-                        }
-                    }
+                    // Questions and the answer scroll; the button below stays visible
+                    // however long the answer is.
+                    egui::ScrollArea::vertical()
+                        .id_salt("ask_wizzy_scroll")
+                        .max_height(scroll_height(screen_height))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "I explain things and point you to the right page. I only advise.",
+                                )
+                                .color(blue::DIM_TEXT),
+                            );
+                            ui.add_space(4.0);
+                            for (index, answer) in list.iter().enumerate() {
+                                if ui
+                                    .selectable_label(index == chosen, answer.question)
+                                    .clicked()
+                                {
+                                    next = index;
+                                }
+                            }
+                            if let Some(answer) = list.get(chosen) {
+                                ui.separator();
+                                ui.label(answer.answer);
+                            }
+                        });
                     if let Some(answer) = list.get(chosen) {
-                        ui.separator();
-                        ui.label(answer.answer);
                         // Never offer a button to the page you are already on.
                         if let Some((label, route)) = answer.button
                             && route() != current
@@ -465,6 +510,23 @@ mod tests {
         );
         // A page with nothing of its own still gets the general answer.
         assert_eq!(answers_for(None).len(), 1);
+    }
+
+    #[test]
+    fn a_long_answer_scrolls_and_a_new_page_starts_at_its_first_question() {
+        // Short and tall windows both give the answer a bounded, scrollable area.
+        assert_eq!(scroll_height(720.0), 288.0);
+        assert_eq!(scroll_height(1080.0), 340.0);
+        assert!(scroll_height(300.0) >= 150.0);
+        // The icon moves into the status-bar corner on a short window.
+        assert!(icon_lift(720.0) > icon_lift(1080.0));
+        // The longest built-in answer is the case the scroll area exists for.
+        assert!(ANSWERS.iter().any(|a| a.answer.len() > 200));
+        // Changing page resets the choice; staying keeps it, within the list.
+        assert_eq!(choice_after(Some("save-centre"), Some("history"), 3, 5), 0);
+        assert_eq!(choice_after(Some("history"), Some("history"), 3, 5), 3);
+        assert_eq!(choice_after(Some("history"), Some("history"), 9, 5), 4);
+        assert_eq!(choice_after(None, Some("history"), 2, 5), 2);
     }
 
     #[test]
