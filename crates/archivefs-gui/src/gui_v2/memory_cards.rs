@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const INTRO: &str = "Look inside PS1 and PS2 memory cards and Dreamcast VMUs and back them up. \
-Single saves can be copied in and out of PS1 and PS2 cards. EmuWiz never changes a card shown \
+Single saves can be copied in and out of PS1, PS2 and Dreamcast cards. EmuWiz never changes a card shown \
 here: backups, exported saves and new cards are always separate files.";
 
 /// Where this page writes. All three are EmuWiz-owned folders.
@@ -83,6 +83,8 @@ pub(super) struct State {
     scroll_to_card: bool,
     pictures: super::save_icon::SaveIcons,
     message: Option<(bool, String)>,
+    /// The message last brought into view, so a new one is scrolled to once.
+    message_seen: Option<(bool, String)>,
     import_file: String,
 }
 
@@ -423,6 +425,14 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             ui.label(busy);
         }
     });
+    // A result is shown at the top of the page, often far above the card the
+    // person is looking at: bring each new one into view once.
+    if state.message != state.message_seen {
+        if state.message.is_some() {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        state.message_seen = state.message.clone();
+    }
     if let Some((ok, text)) = &state.message {
         let (title, tone) = if *ok {
             ("Done", StatusTone::Success)
