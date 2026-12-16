@@ -35,6 +35,8 @@ pub enum InventoryEmulator {
     ShadPs4,
     Flycast,
     Stella,
+    Hatari,
+    FsUae,
 }
 
 impl InventoryEmulator {
@@ -50,6 +52,8 @@ impl InventoryEmulator {
             Self::ShadPs4 => "shadPS4",
             Self::Flycast => "Flycast",
             Self::Stella => "Stella",
+            Self::Hatari => "Hatari",
+            Self::FsUae => "FS-UAE",
         }
     }
 
@@ -67,6 +71,8 @@ impl InventoryEmulator {
             Self::Flycast => &["flycast"],
             // Stella documents one installed name, always lower case.
             Self::Stella => &["stella"],
+            Self::Hatari => &["hatari"],
+            Self::FsUae => &["fs-uae"],
         }
     }
 }
@@ -343,6 +349,8 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
     // before argument parsing. Its adapter uses static recognition instead.
     // Stella is recognised by name and never executed for discovery: its
     // command line is not a documented version query and it opens a window.
+    // Hatari and FS-UAE (distro packages) are recognised by name; their
+    // version comes from package metadata, never from starting them.
     // Flycast has no version CLI; its cheat installer uses pinned artifact hashes.
     // PCSX2-Qt rejects `--version` with a modal "Unknown parameter" dialog and
     // keeps running, so it is never executed to read a version.
@@ -355,6 +363,8 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
         InventoryEmulator::ShadPs4
             | InventoryEmulator::Flycast
             | InventoryEmulator::Stella
+            | InventoryEmulator::Hatari
+            | InventoryEmulator::FsUae
             | InventoryEmulator::Pcsx2
             | InventoryEmulator::Xemu
     ) {
@@ -462,6 +472,9 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
             InventoryEmulator::DuckStation,
             InventoryEmulator::Xemu,
             InventoryEmulator::Stella,
+            InventoryEmulator::Hatari,
+            InventoryEmulator::FsUae,
+            InventoryEmulator::Flycast,
         ] {
             for name in emulator.executable_names() {
                 let path = directory.join(name);
@@ -565,6 +578,32 @@ mod tests {
             !marker.exists(),
             "Stella must not be executed for discovery"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hatari_fs_uae_and_flycast_on_path_are_found_by_name_and_never_executed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("was-run");
+        for name in ["hatari", "fs-uae", "flycast"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let inventory = discover_in_path_entries(vec![dir.path().to_path_buf()], true);
+        for wanted in [
+            InventoryEmulator::Hatari,
+            InventoryEmulator::FsUae,
+            InventoryEmulator::Flycast,
+        ] {
+            assert!(
+                inventory.installations.iter().any(|i| i.emulator == wanted),
+                "{wanted:?} not found: {:?}",
+                inventory.installations
+            );
+        }
+        assert!(!marker.exists(), "discovery must not start these emulators");
     }
 
     #[test]
