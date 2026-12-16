@@ -182,18 +182,23 @@ impl App {
         let current = self.router.current.clone();
         let mut go = None;
         let mut now_open = open;
+        // Closed, it is a small round "?" in the corner so it never covers page
+        // content; open, the same spot reads "Close".
         egui::Area::new(egui::Id::new("ask_wizzy_button"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -58.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -44.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let label = RichText::new("Ask Mr Wizzy").strong().color(blue::VIOLET);
+                let text = if open { "Close" } else { "?" };
+                let label = RichText::new(text).strong().color(blue::VIOLET);
+                let mut button = egui::Button::new(label)
+                    .corner_radius(14)
+                    .wrap_mode(egui::TextWrapMode::Extend);
+                if !open {
+                    button = button.min_size(egui::vec2(26.0, 26.0));
+                }
                 if ui
-                    .add(
-                        egui::Button::new(label)
-                            .corner_radius(14)
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .on_hover_text("Plain answers about this page. I only advise.")
+                    .add(button)
+                    .on_hover_text("Ask Mr Wizzy: plain answers about this page. I only advise.")
                     .clicked()
                 {
                     now_open = !open;
@@ -204,10 +209,10 @@ impl App {
             let chosen: usize = ctx.data(|data| data.get_temp(choice_id())).unwrap_or(0);
             let mut next = chosen;
             egui::Window::new("Ask Mr Wizzy")
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -100.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -76.0))
                 .collapsible(false)
                 .resizable(false)
-                .default_width(380.0)
+                .default_width(340.0)
                 .show(ctx, |ui| {
                     ui.label(
                         RichText::new(
