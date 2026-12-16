@@ -842,6 +842,14 @@ impl App {
     /// Mr Wizzy's line and where its button leads: games with no system yet,
     /// when there are some, else the guidance engine's tip for Home.
     pub(in crate::gui_v2) fn home_wizzy_line(&mut self) -> Option<WizzyLine> {
+        // The library is still being read: claiming "no games" would be wrong.
+        if !self.loaded {
+            return Some(WizzyLine {
+                words: "Loading your games\u{2026} you can already use everything else.".to_owned(),
+                action: None,
+                pictured: true,
+            });
+        }
         let unsorted = self
             .library
             .platforms
