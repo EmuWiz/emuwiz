@@ -349,6 +349,11 @@ impl App {
     /// The floating helper: a small button, and its window when open.
     pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
         let open: bool = ctx.data(|data| data.get_temp(open_id())).unwrap_or(false);
+        if open {
+            // Saved AI providers are read once the helper opens, not only after
+            // a visit to the research page.
+            self.rosetta.drain(ctx);
+        }
         let page = nav_groups::entry_for(&self.router.current).map(|entry| entry.id);
         let screen_height = ctx.content_rect().height();
         let current = self.router.current.clone();
@@ -447,12 +452,20 @@ impl App {
                     });
                 if let Some(answer) = list.get(chosen) {
                     // Never offer a button to the page you are already on.
-                    if let Some((label, route)) = answer.button
-                        && route() != current
-                        && ui.button(label).clicked()
-                    {
-                        go = Some(route());
+                    if let Some((label, route)) = answer.button {
+                        if route() != current {
+                            if ui.button(label).clicked() {
+                                go = Some(route());
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("You are already on this page.")
+                                    .small()
+                                    .color(blue::DIM_TEXT),
+                            );
+                        }
                     }
+                    ui.add_space(6.0);
                 }
                 if let Some(provider) = &provider {
                     ai_section(ui, provider, page_label, &ai_box);
