@@ -848,6 +848,7 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) update_all_running: bool,
     pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
     pub(crate) pack_notice: Option<String>,
+    pub(crate) recommended_preview: bool,
     /// Separately configured, app-managed DATs. These are never inferred from
     /// a local source's name, origin, or path.
     pub(crate) managed_rows: Vec<ManagedDatSourceRowView>,
@@ -2320,6 +2321,11 @@ pub(crate) enum DatSourcesPageAction {
     UpdateAllManagedDats,
     /// Re-read imported catalogue folders; keeps ticked choices.
     RefreshCatalogues,
+    /// Show what "recommended catalogues" would add; changes nothing.
+    PreviewRecommendedCatalogues,
+    /// Confirmed: add and download them.
+    SetUpRecommendedCatalogues,
+    CancelRecommendedCatalogues,
     /// A TOSEC pack ZIP or extracted folder in one step, with the groups for
     /// the person's own systems ticked.
     ImportTosecPackOneStep {
@@ -4633,6 +4639,13 @@ impl DatSourcesPageState {
             DatSourcesPageAction::CheckAllDatUpdates => self.start_health_checks(None),
             DatSourcesPageAction::UpdateAllManagedDats => self.start_update_all(None),
             DatSourcesPageAction::RefreshCatalogues => self.refresh_tosec_packs(),
+            DatSourcesPageAction::PreviewRecommendedCatalogues => {
+                self.update_all.confirm_recommended = true;
+            }
+            DatSourcesPageAction::CancelRecommendedCatalogues => {
+                self.update_all.confirm_recommended = false;
+            }
+            DatSourcesPageAction::SetUpRecommendedCatalogues => self.set_up_recommended(),
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
                 self.import_pack_one_step(path);
             }
@@ -7456,6 +7469,7 @@ impl DatSourcesPageState {
             update_all_running: self.update_all.job.is_some(),
             catalogue_coverage: self.update_all.coverage.clone(),
             pack_notice: self.update_all.pack_notice.clone(),
+            recommended_preview: self.update_all.confirm_recommended,
             update_health: self.health_rows(
                 &managed_rows,
                 &redump_bios_rows,
