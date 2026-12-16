@@ -160,9 +160,9 @@ fn zero_selected_disables_staging_without_an_error() {
     ));
     assert!(rendered_text_contains(
         &output,
-        "Select at least one DAT group first."
+        "Tick at least one group of catalogues first."
     ));
-    assert!(!rendered_text_contains(&output, "Stage 0"));
+    assert!(!rendered_text_contains(&output, "Add 0 selected"));
 
     // Even if the action arrives anyway it is a quiet no-op, not a banner.
     page.apply(DatSourcesPageAction::ApplyTosecSelection { pack_id });
@@ -191,7 +191,10 @@ fn bulk_enable_changes_selection_only_and_does_not_stage_or_touch_files() {
         &output,
         "23 DATs found · 23 selected"
     ));
-    assert!(rendered_text_contains(&output, "Stage 23 selected DATs"));
+    assert!(rendered_text_contains(
+        &output,
+        "Add 23 selected catalogues"
+    ));
 }
 
 #[test]
@@ -230,4 +233,30 @@ fn matching_preferences_are_framed_as_policy_and_never_enable_dats() {
             .iter()
             .all(|pack| pack.selections.is_empty())
     );
+}
+
+#[test]
+fn pack_groups_live_under_the_advanced_section_and_open_on_request() {
+    let fixture = Fixture::new();
+    let (page, _pack_id, _) = pack_with(&fixture, systems(23, 0));
+    let mut closed = DatSourcesPageUi {
+        advanced_open: Some(false),
+        ..DatSourcesPageUi::default()
+    };
+    let output = render(&page.view(), &mut closed);
+    assert!(rendered_text_contains(
+        &output,
+        "Advanced catalogue management"
+    ));
+    assert!(!rendered_text_contains(&output, "23 DATs found"));
+    // The everyday card stays visible with the section closed.
+    assert!(rendered_text_contains(&output, "Update All"));
+    let mut open = DatSourcesPageUi {
+        advanced_open: Some(true),
+        ..DatSourcesPageUi::default()
+    };
+    assert!(rendered_text_contains(
+        &render(&page.view(), &mut open),
+        "23 DATs found"
+    ));
 }

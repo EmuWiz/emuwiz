@@ -60,6 +60,52 @@ pub fn suggest_selection(
         .collect()
 }
 
+/// What a refresh found, for a plain-English summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackRefresh {
+    pub pack: super::PersistedTosecPack,
+    pub before: usize,
+    pub after: usize,
+    /// Selected groups that no longer exist in the folder (dropped).
+    pub dropped_groups: usize,
+}
+
+/// Re-reads a saved pack's folder and rebuilds its DAT list, keeping every
+/// selection whose group still exists. A saved list taken earlier (before the
+/// folder grew or was updated) can no longer drift from the folder. Refuses a
+/// partial listing rather than saving it, and never touches any DAT file.
+pub fn refresh_pack(pack: &super::PersistedTosecPack) -> Result<PackRefresh, TosecPackError> {
+    let inventory = super::inventory_release_pack(&pack.root_path)?;
+    if !inventory.scan_complete {
+        return Err(TosecPackError::Unreadable(format!(
+            "EmuWiz could not list every catalogue in {} (more than {} files, or folders nested too deeply). Nothing was changed.",
+            pack.root_path.display(),
+            super::MAX_PACK_DATS
+        )));
+    }
+    let groups: BTreeSet<TosecSelectionKey> = inventory
+        .dats
+        .iter()
+        .map(TosecPackDat::selection_key)
+        .collect();
+    let kept: BTreeSet<TosecSelectionKey> = pack
+        .selections
+        .iter()
+        .filter(|key| groups.contains(*key))
+        .cloned()
+        .collect();
+    let dropped_groups = pack.selections.len() - kept.len();
+    let mut refreshed = pack.clone();
+    refreshed.dats = inventory.dats;
+    refreshed.selections = kept;
+    Ok(PackRefresh {
+        before: pack.dats.len(),
+        after: refreshed.dats.len(),
+        dropped_groups,
+        pack: refreshed,
+    })
+}
+
 /// Extracts only the `.dat` files of a downloaded TOSEC pack ZIP into a new
 /// folder under `destination_parent` and returns it. Unsafe entry paths
 /// (absolute, `..`), non-DAT entries, oversize entries and zip bombs are
@@ -251,6 +297,37 @@ mod tests {
         assert!(!parent.join("tosec-big").exists(), "cleaned up");
         // Within the cap it still works.
         assert!(extract_pack_zip_capped(&zip_path, &parent, 10_000).is_ok());
+    }
+
+    #[test]
+    fn refresh_picks_up_dats_added_since_the_import_and_keeps_selections() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("pack/TOSEC/Acorn Archimedes");
+        std::fs::create_dir_all(&root).unwrap();
+        let name = |n: &str| format!("Acorn Archimedes - {n} - [ADF] (TOSEC-v2025-01-01_CM).dat");
+        std::fs::write(root.join(name("Games")), DAT).unwrap();
+        let inventory = inventory_release_pack(&temp.path().join("pack")).unwrap();
+        assert_eq!(inventory.dats.len(), 1);
+        let key = inventory.dats[0].selection_key();
+        let pack = crate::dat::tosec_release_pack::PersistedTosecPack {
+            pack_id: inventory.pack_id.clone(),
+            root_path: inventory.pack_root.clone(),
+            imported_unix_seconds: 1,
+            selections: [key.clone()].into(),
+            dats: inventory.dats,
+        };
+        // The folder grows after the import.
+        std::fs::write(root.join(name("Applications")), DAT).unwrap();
+        let refreshed = refresh_pack(&pack).unwrap();
+        assert_eq!((refreshed.before, refreshed.after), (1, 2));
+        assert!(refreshed.pack.selections.contains(&key), "selection kept");
+        assert_eq!(refreshed.dropped_groups, 0);
+        assert_eq!(refreshed.pack.imported_unix_seconds, 1);
+        // A selected group that disappeared is reported, not silently kept.
+        std::fs::remove_file(root.join(name("Games"))).unwrap();
+        let shrunk = refresh_pack(&pack).unwrap();
+        assert_eq!(shrunk.dropped_groups, 1);
+        assert!(shrunk.pack.selections.is_empty());
     }
 
     #[test]
