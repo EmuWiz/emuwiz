@@ -186,7 +186,7 @@ fn icon_lift(screen_height: f32) -> f32 {
 
 /// The height the questions and the answer may use before they scroll.
 fn scroll_height(screen_height: f32) -> f32 {
-    (screen_height * 0.4).clamp(150.0, 340.0)
+    (screen_height - 160.0).clamp(160.0, 700.0)
 }
 
 /// The question to show: the stored one, unless the page changed (then the
@@ -366,6 +366,7 @@ impl App {
         let ai_box: AiBox =
             ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
         let mut go = None;
+        let mut set_up_ai = false;
         let mut now_open = open;
         // Closed, it is a small round "?" in the corner so it never covers page
         // content; open, the same spot reads "Close".
@@ -420,11 +421,14 @@ impl App {
                 egui::vec2(-8.0, icon_lift(screen_height) - 32.0),
             )
             .collapsible(false)
-            .resizable(false)
-            .default_width(340.0)
+            .resizable(true)
+            .constrain(true)
+            .default_size([460.0, 480.0])
+            .min_width(360.0)
+            .min_height(200.0)
             .show(ctx, |ui| {
-                // Questions and the answer scroll; the button below stays visible
-                // however long the answer is.
+                // The whole body scrolls, so the answer, its button and the AI
+                // controls are always reachable however small the window is.
                 egui::ScrollArea::vertical()
                     .id_salt("ask_wizzy_scroll")
                     .max_height(scroll_height(screen_height))
@@ -448,41 +452,46 @@ impl App {
                         if let Some(answer) = list.get(chosen) {
                             ui.separator();
                             ui.label(answer.answer);
+                            // Never offer a button to the page you are already on.
+                            if let Some((label, route)) = answer.button {
+                                if route() != current {
+                                    if ui.button(label).clicked() {
+                                        go = Some(route());
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("You are already on this page.")
+                                            .small()
+                                            .color(blue::DIM_TEXT),
+                                    );
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                        if let Some(provider) = &provider {
+                            ai_section(ui, provider, page_label, &ai_box);
+                        } else if ai_known_missing {
+                            ui.separator();
+                            ui.label(if not_local {
+                                ask_ai::NOT_LOCAL
+                            } else {
+                                "No local AI is set up yet. Built-in answers always work."
+                            });
+                            if ui.button("Set up a local AI").clicked() {
+                                set_up_ai = true;
+                            }
                         }
                     });
-                if let Some(answer) = list.get(chosen) {
-                    // Never offer a button to the page you are already on.
-                    if let Some((label, route)) = answer.button {
-                        if route() != current {
-                            if ui.button(label).clicked() {
-                                go = Some(route());
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new("You are already on this page.")
-                                    .small()
-                                    .color(blue::DIM_TEXT),
-                            );
-                        }
-                    }
-                    ui.add_space(6.0);
-                }
-                if let Some(provider) = &provider {
-                    ai_section(ui, provider, page_label, &ai_box);
-                } else if ai_known_missing {
-                    ui.add_enabled(
-                        false,
-                        egui::Label::new(if not_local {
-                            ask_ai::NOT_LOCAL
-                        } else {
-                            "Local AI is not set up. Add one under Settings > AI Providers."
-                        }),
-                    );
-                }
             });
             ctx.data_mut(|data| data.insert_temp(choice_id(), next));
         }
         ctx.data_mut(|data| data.insert_temp(open_id(), now_open && go.is_none()));
+        if set_up_ai {
+            // The existing provider settings, opened without a visit to ROSETTA.
+            self.rosetta.setup_from_research = true;
+            ctx.data_mut(|data| data.insert_temp(open_id(), false));
+            self.go(Route::Section(Section::Settings));
+        }
         if let Some(route) = go {
             self.go(route);
         }
@@ -542,8 +551,8 @@ mod tests {
     #[test]
     fn a_long_answer_scrolls_and_a_new_page_starts_at_its_first_question() {
         // Short and tall windows both give the answer a bounded, scrollable area.
-        assert_eq!(scroll_height(720.0), 288.0);
-        assert_eq!(scroll_height(1080.0), 340.0);
+        assert_eq!(scroll_height(720.0), 560.0);
+        assert_eq!(scroll_height(1080.0), 700.0);
         assert!(scroll_height(300.0) >= 150.0);
         // The icon moves into the status-bar corner on a short window.
         assert!(icon_lift(720.0) > icon_lift(1080.0));
