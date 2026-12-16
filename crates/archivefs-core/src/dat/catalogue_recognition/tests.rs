@@ -451,7 +451,7 @@ fn a_reviewed_genre_never_makes_an_unsupported_system_usable() {
     for name in [
         "Commodore C64DTV - Games - Sports",
         "Tandy Radio Shack TRS-80 Model 4 - Games - Arcade",
-        "Acorn Atom - Games - Adventure - [UEF]",
+        "Sinclair ZX81 - Games - Adventure - [TZX]",
     ] {
         let recognition = tosec(name);
         assert_eq!(recognition.safe_platform(), None, "{name}: {recognition:?}");
@@ -480,7 +480,7 @@ fn tosec_non_game_collections_are_extras_or_not_games() {
         NotGames { .. }
     ));
     assert!(matches!(
-        tosec("Acorn Atom - Games - [UEF]"),
+        tosec("Sinclair ZX81 - Games - [TZX]"),
         NotRecognised { .. }
     ));
 }
