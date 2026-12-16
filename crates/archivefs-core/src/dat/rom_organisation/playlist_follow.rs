@@ -612,7 +612,7 @@ pub fn follow_folder_and_record(
             &report,
         );
         return Some(
-            "ES-DE may be open, so the artwork, manuals and gamelist beside the games were not changed."
+            "ES-DE may be open, so the artwork, manuals and gamelist beside the games were not changed. It will be finished the next time EmuWiz starts with ES-DE closed."
                 .into(),
         );
     }
@@ -1287,7 +1287,7 @@ pub fn home_folder() -> Option<PathBuf> {
 pub fn summary_line(report: &RelinkReport) -> Option<String> {
     if report.retroarch_running {
         return Some(
-            "RetroArch is open, so its playlists were not updated: they still list the previous file name."
+            "RetroArch is open, so its playlists were not updated: they still list the previous file name. It will be finished the next time EmuWiz starts with RetroArch closed."
                 .into(),
         );
     }
