@@ -8,6 +8,9 @@ use super::routes::{Route, Section};
 use crate::ui::theme::blue;
 use eframe::egui::{self, RichText};
 
+/// A button label and where it goes.
+pub(super) type Button = (&'static str, fn() -> Route);
+
 /// One built-in answer.
 pub(super) struct Answer {
     /// Navigation ids (see `nav_groups`) of the pages it belongs to; empty
@@ -16,7 +19,7 @@ pub(super) struct Answer {
     pub question: &'static str,
     pub answer: &'static str,
     /// A button to the page that does the work.
-    pub button: Option<(&'static str, fn() -> Route)>,
+    pub button: Option<Button>,
 }
 
 fn nav(id: &str) -> Route {
@@ -148,7 +151,7 @@ pub(super) const ANSWERS: &[Answer] = &[
     },
     Answer {
         pages: &[],
-        question: "What can Ask Wizzy do?",
+        question: "What can Ask Mr Wizzy do?",
         answer: "I can explain this page, what a problem means and where to press next. I only advise. I never change your games, saves or settings.",
         button: None,
     },
@@ -157,7 +160,7 @@ pub(super) const ANSWERS: &[Answer] = &[
 /// The answers for a page first, then the general ones. `page` is a
 /// navigation id, or `None` when the page has no sidebar entry.
 pub(super) fn answers_for(page: Option<&str>) -> Vec<&'static Answer> {
-    let here = |answer: &&Answer| page.is_some_and(|id| answer.pages.iter().any(|p| *p == id));
+    let here = |answer: &&Answer| page.is_some_and(|id| answer.pages.contains(&id));
     let mut list: Vec<&Answer> = ANSWERS.iter().filter(here).collect();
     list.extend(ANSWERS.iter().filter(|answer| answer.pages.is_empty()));
     list
@@ -195,7 +198,7 @@ impl App {
                 }
                 if ui
                     .add(button)
-                    .on_hover_text("Ask Wizzy: plain answers about this page. I only advise.")
+                    .on_hover_text("Ask Mr Wizzy: plain answers about this page. I only advise.")
                     .clicked()
                 {
                     now_open = !open;
@@ -205,7 +208,7 @@ impl App {
             let list = answers_for(page);
             let chosen: usize = ctx.data(|data| data.get_temp(choice_id())).unwrap_or(0);
             let mut next = chosen;
-            egui::Window::new("Ask Wizzy")
+            egui::Window::new("Ask Mr Wizzy")
                 .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -76.0))
                 .collapsible(false)
                 .resizable(false)
@@ -291,7 +294,7 @@ mod tests {
             list.last()
                 .unwrap()
                 .question
-                .starts_with("What can Ask Wizzy")
+                .starts_with("What can Ask Mr Wizzy")
         );
         // A page with nothing of its own still gets the general answer.
         assert_eq!(answers_for(None).len(), 1);
