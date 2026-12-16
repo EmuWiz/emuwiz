@@ -1180,7 +1180,10 @@ impl App {
         let mut breadcrumbs = super::simple_shell::simple_breadcrumb_labels(&route, game_title);
         // One header standard: every sidebar page shows "group / page", not
         // only the contextual ones. Home and the Library keep their own top.
+        // Only where there is room: on short windows the extra row would push
+        // controls (Settings scale, paged content) out of view.
         if breadcrumbs.len() == 1
+            && ui.ctx().content_rect().height() >= 800.0
             && !matches!(
                 route,
                 Route::BrowsePlay | Route::Home | Route::Section(Section::Home)
