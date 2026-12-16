@@ -568,6 +568,14 @@ impl DatSourcesPageState {
     }
 }
 
+/// An alternative for Redump systems, offered as a guided download only:
+/// libretro-database (CC-BY-SA-4.0, by the libretro community) keeps a
+/// periodic snapshot of Redump data. It may lag behind Redump and is not
+/// Redump-verified, so EmuWiz never fetches it by itself.
+pub(crate) const LIBRETRO_NOTE: &str = "Another route for the Redump systems below: the libretro community keeps a snapshot of Redump data (CC-BY-SA-4.0, not Redump-verified, may lag behind). Download a system's file in your browser, then Import it.";
+pub(crate) const LIBRETRO_REDUMP_LINK: &str =
+    "https://github.com/libretro/libretro-database/tree/master/metadat/redump";
+
 /// Redump game lists are never downloaded automatically (Redump does not
 /// allow it), so they are not counted as automatic sources.
 fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
@@ -782,6 +790,18 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
                 CatalogueSupport::FailedSource | CatalogueSupport::AvailableNotInstalled
             ))
             .show(ui, |ui| {
+                let has_redump = state == CatalogueSupport::ManualImportOnly
+                    && rows.iter().any(|row| {
+                        row.support
+                            .ecosystems
+                            .contains(&archivefs_core::dat::model::DatEcosystem::Redump)
+                    });
+                if has_redump {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(LIBRETRO_NOTE);
+                        ui.hyperlink_to("libretro-database (Redump folder)", LIBRETRO_REDUMP_LINK);
+                    });
+                }
                 for row in rows {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&row.support.platform);
