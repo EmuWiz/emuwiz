@@ -1102,6 +1102,7 @@ impl App {
                             );
                             let field = ui.add(
                                 egui::TextEdit::singleline(&mut self.filter.search)
+                                    .id(egui::Id::new("v2_header_search"))
                                     .hint_text("Search your games or systems…")
                                     .frame(egui::Frame::NONE)
                                     .desired_width(width - 60.0),
@@ -1110,6 +1111,27 @@ impl App {
                             field
                         });
                     let response = field.inner;
+                    // Clicking into old text selects it all, so typing replaces it
+                    // instead of adding to it; Esc clears the search.
+                    if response.gained_focus() && !self.filter.search.is_empty() {
+                        let id = response.id;
+                        let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
+                            .unwrap_or_default();
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(self.filter.search.chars().count()),
+                            )));
+                        state.store(ui.ctx(), id);
+                    }
+                    if response.has_focus()
+                        && !self.filter.search.is_empty()
+                        && ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
+                        self.filter.search.clear();
+                        self.change_filter();
+                    }
                     if response.changed() {
                         self.change_filter();
                     }
