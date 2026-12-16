@@ -1181,7 +1181,7 @@ impl State {
             self.display(&self.game_platform(game))
         ));
         ui.label("This is external evidence from RomM. EmuWiz's verified identity and your chosen metadata remain unchanged.");
-        ui.label("To import or launch a game, find its local file in Browse & Play. A RomM listing alone does not verify that a local ROM exists or is ready to launch.");
+        ui.label("To import or launch a game, find its local file in Game Library. A RomM listing alone does not verify that a local ROM exists or is ready to launch.");
         if ui.button("Find in local games").clicked() {
             self.local_handoff = true;
             self.open = false;

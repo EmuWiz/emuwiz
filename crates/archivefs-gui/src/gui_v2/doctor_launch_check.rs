@@ -38,7 +38,7 @@ pub(super) struct Diagnosis {
 
 pub(super) const NO_SELECTION: &str = "No game selected";
 pub(super) const NO_SELECTION_WHY: &str =
-    "Choose a game below, or open one in Browse & Play, to see its launch check here.";
+    "Choose a game below, or open one in Game Library, to see its launch check here.";
 
 pub(super) const NO_SELECTION_LINE: &str = "Game launch check: no game selected.";
 

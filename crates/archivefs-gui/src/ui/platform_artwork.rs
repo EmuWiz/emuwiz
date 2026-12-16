@@ -75,10 +75,10 @@ pub(crate) fn platform_asset_category(platform: &str) -> PlatformAssetCategory {
         return PlatformAssetCategory::Unknown;
     };
     match platform.id {
-        "3DO" | "ColecoVision" | "Dreamcast" | "GameCube" | "Intellivision" | "MasterSystem"
-        | "MegaDrive" | "N64" | "NeoGeo" | "NeoGeo64" | "NES" | "PSX" | "PS2" | "PS3" | "PS4"
-        | "Saturn" | "Sega 32X" | "Sega Pico" | "SNES" | "Switch" | "Vectrex" | "Wii" | "WiiU"
-        | "Xbox" | "Xbox360" => PlatformAssetCategory::Console,
+        "3DO" | "AmstradGX4000" | "ColecoVision" | "Dreamcast" | "GameCube" | "Intellivision"
+        | "MasterSystem" | "MegaDrive" | "N64" | "NeoGeo" | "NeoGeo64" | "NES" | "PSX" | "PS2"
+        | "PS3" | "PS4" | "Saturn" | "Sega 32X" | "Sega Pico" | "SNES" | "Switch" | "Vectrex"
+        | "Wii" | "WiiU" | "Xbox" | "Xbox360" => PlatformAssetCategory::Console,
         "Atari Lynx"
         | "Game Boy"
         | "Game Boy Advance"
@@ -111,9 +111,7 @@ pub(crate) fn platform_asset_category(platform: &str) -> PlatformAssetCategory {
         "AmigaCD32" | "Commodore CDTV" | "Neo Geo CD" | "PC Engine CD" | "PC-FX"
         | "Philips CD-i" | "Sega CD" => PlatformAssetCategory::OpticalDisc,
         "Atari2600" | "Atari5200" | "Atari7800" | "Atari Jaguar" | "PC Engine"
-        | "TurboGrafx-16" | "AmstradGX4000" | "CasioLoopy" | "Videopac" => {
-            PlatformAssetCategory::Cartridge
-        }
+        | "TurboGrafx-16" | "CasioLoopy" | "Videopac" => PlatformAssetCategory::Cartridge,
         _ => PlatformAssetCategory::Unknown,
     }
 }
