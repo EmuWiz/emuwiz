@@ -3506,3 +3506,45 @@ fn an_undo_window_stopped_after_any_rename_recovers_and_finishes() {
         recover_and_undo(&lib, &games, &format!("undo window after={after}"));
     }
 }
+
+/// A rename that fails inside a window (its file changed after the window was
+/// recorded): the rename before it is put back, the one after it was never
+/// reached and stays planned, and every file is where it started.
+#[test]
+fn a_failure_inside_a_window_leaves_the_rest_planned() {
+    use crate::dat::rename_apply::executor::test_hook;
+    let (lib, games, previews) = three_games();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let second = games[1].0.clone();
+    test_hook::after_applied(move |count, _| {
+        if count == 1 {
+            std::fs::write(&second, "changed after the window was recorded").unwrap();
+        }
+    });
+    let result = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    );
+    test_hook::clear();
+    assert!(result.is_err());
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let states: Vec<_> = journals[0].entries.iter().map(|e| e.state).collect();
+    assert_eq!(
+        states[2],
+        crate::dat::rename_apply::EntryState::Planned,
+        "{states:?}"
+    );
+    assert_eq!(
+        states[1],
+        crate::dat::rename_apply::EntryState::ApplyFailed,
+        "{states:?}"
+    );
+    for (old, new, _) in &games {
+        assert!(old.exists() && !new.exists(), "{}", old.display());
+    }
+}

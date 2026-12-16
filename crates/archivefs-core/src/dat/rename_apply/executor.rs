@@ -632,9 +632,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     let mut window_end = 0usize;
     let windows_ok =
         !super::compact_recovery::is_enrolled(&execution.journal_dir, &transaction.transaction_id);
-    let mut reached = 0usize;
     for index in 0..transaction.entries.len() {
-        reached = index;
         if finishing.is_none() && cancelled(execution.cancel) {
             let started: std::collections::BTreeSet<String> = transaction
                 .entries
@@ -929,7 +927,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     }
 
     // A stop part way through a window: what it had not reached stays planned.
-    unwind_window(transaction, reached + 1, window_end);
+    unwind_window(transaction, 0, window_end);
     if finishing.is_some() && transaction.state == TransactionState::Applying {
         // Cancelled: the started sets are complete, the rest never began.
         transaction.state = TransactionState::ApplyFailed;
@@ -1005,7 +1003,10 @@ fn unwind_window(transaction: &mut RenameTransaction, from: usize, window_end: u
         .iter_mut()
         .take(window_end)
         .skip(from)
-        .filter(|entry| entry.state == EntryState::Applying)
+        .filter(|entry| {
+            entry.state == EntryState::Applying
+                && matches!(entry.operation, TransactionOperation::RenameMove)
+        })
     {
         if std::fs::symlink_metadata(&entry.source_path).is_ok()
             && std::fs::symlink_metadata(&entry.destination_path).is_err()
