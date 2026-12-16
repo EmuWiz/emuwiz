@@ -109,6 +109,22 @@ fn listing_difference(ours: &Listing, theirs: &Listing) -> String {
 
 /// The title a save's `icon.sys` carries (Shift-JIS at 0xC0, 68 bytes; the
 /// 16-bit value at 6 is where its second line starts).
+/// The picture of every save on a PS2 card, drawn from its icon file.
+pub fn icons(bytes: &[u8]) -> Vec<super::vmu::VmuIcon> {
+    let Ok(saves) = ps2_memcard::MemoryCard::parse(bytes).and_then(|card| card.saves()) else {
+        return Vec::new();
+    };
+    saves
+        .iter()
+        .filter_map(|save| {
+            let sys = save.files.iter().find(|file| file.name == "icon.sys")?;
+            let name = super::ps2_icon::icon_file_name(&sys.data)?;
+            let ico = save.files.iter().find(|file| file.name == name)?;
+            super::ps2_icon::render(&save.name, &ico.data)
+        })
+        .collect()
+}
+
 pub(super) fn icon_sys_title(icon_sys: &[u8]) -> Option<String> {
     if !icon_sys.starts_with(b"PS2D") {
         return None;
