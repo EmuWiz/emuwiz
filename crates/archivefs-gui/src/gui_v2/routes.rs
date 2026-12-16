@@ -955,7 +955,7 @@ impl ToolPage {
                 "Move a game (with all its files) to another library folder or drive after one preview and approval. Recover or undo moves, and free up the space of kept originals."
             }
             Self::SaveManager => {
-                "Your PS1, PS2 and Dreamcast saves and save states by game: see what you have, back it up and export it, and restore a whole PS1 or PS2 memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
+                "Your PS1, PS2 and Dreamcast saves and save states by game: see what you have, back it up and export it, and restore a whole memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
             }
             Self::SaveEditor => {
                 "Change money, lives, items and other values in a saved game. You see every original and proposed value first; a replaced save is backed up and can be undone."
