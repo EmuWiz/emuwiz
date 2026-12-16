@@ -481,7 +481,7 @@ impl App {
                         if ui
                             .add_sized(
                                 [ui.available_width(), 40.0],
-                                egui::Button::new("Browse & Play")
+                                egui::Button::new("Game Library")
                                     .selected(matches!(
                                         self.router.current,
                                         Route::BrowsePlay | Route::BrowsePlayGame(_)
@@ -881,7 +881,9 @@ impl App {
                 ..
             } => GuidancePage::Launch,
             Route::Section(Section::Problems) => GuidancePage::ProblemsRepair,
-            Route::Section(Section::Check) => GuidancePage::CheckGames,
+            // Identify Games has its own next-step line from Mr Wizzy, and Detect
+            // Game Systems is about folders: the catalogue tip fits neither.
+            Route::Section(Section::Check) | Route::FolderSystems => return None,
             Route::Section(Section::Setup) => GuidancePage::Setup,
             Route::Section(Section::Activity) => GuidancePage::Activity,
             Route::Section(Section::History)
@@ -909,9 +911,7 @@ impl App {
                 section: Section::Advanced,
                 ..
             } => GuidancePage::ArchiveInspector,
-            Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
-                GuidancePage::CheckGames
-            }
+            Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
             Route::LibraryFolders => GuidancePage::Sources,
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
@@ -1395,7 +1395,7 @@ impl App {
         }
         let family = family_for_route(&self.router.current);
         let title = match &self.router.current {
-            Route::BrowsePlay | Route::BrowsePlayGame(_) => "Browse & Play",
+            Route::BrowsePlay | Route::BrowsePlayGame(_) => "Game Library",
             // The title is the first thing in the page body (and in the
             // breadcrumb); repeating it as the page heading made it appear twice.
             Route::Game(id) => self
@@ -1673,9 +1673,9 @@ impl App {
         }
         self.home_hero(ui);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(theme::card_title("Browse & Play"));
+            ui.label(theme::card_title("Game Library"));
             ui.label("A simple game-first view for platforms, artwork and launching.");
-            if primary(ui, "Browse & Play") {
+            if primary(ui, "Game Library") {
                 self.go(Route::BrowsePlay);
             }
         });
@@ -1774,6 +1774,24 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if !self.filter_inflight && self.filter_dirty.is_none() {
                 ui.label(format!("{} catalogued games shown", self.indices.len()));
+                // Home counts every game; this list leaves out the ones known to
+                // be missing unless asked. Say so, so the two figures agree.
+                if !self.filter.shows_missing() && self.filter.search.trim().is_empty() {
+                    let hidden: usize = if self.filter.platform.is_empty() {
+                        self.library.known_missing.values().sum()
+                    } else {
+                        self.library
+                            .known_missing
+                            .get(&self.filter.platform)
+                            .copied()
+                            .unwrap_or(0)
+                    };
+                    if hidden > 0 {
+                        ui.label(format!(
+                            "({hidden} more known to be missing; tick Show missing games to list them)"
+                        ));
+                    }
+                }
             }
             if self.filter_inflight || self.filter_dirty.is_some() {
                 ui.spinner();
@@ -2309,6 +2327,7 @@ impl App {
         }
         if self.check_platform.is_none() {
             self.identify_games_header(ui);
+            self.identify_wizzy(ui);
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
@@ -3548,7 +3567,7 @@ impl App {
             }
             for (icon, label, section) in [
                 (NavIcon::Picture, "Artwork, Manuals & Extras", Section::Artwork),
-                (NavIcon::Sparkle, "Mods & Cheats", Section::Mods),
+                (NavIcon::Sparkle, "Mods & Patches", Section::Mods),
                 (NavIcon::Disk, "Saves & States", Section::Saves),
                 (NavIcon::Wrench, "Fix Problems", Section::Problems),
             ] {
@@ -4378,7 +4397,7 @@ impl App {
             ui.heading("This workflow is available in the existing interface");
             ui.label("This task opens the existing interface in a separate window. GUI v2 stays open so you can return safely.");
             if let Some(game) = self.router.current.game().and_then(|id| self.library.game(id)) { ui.strong(format!("Selected game: {}", game.title)); }
-            let action = if section == Section::Launch { "Continue to Play" } else if section == Section::Mods { "Open this game's Mods & Cheats" } else { section.action() };
+            let action = if section == Section::Launch { "Continue to Play" } else if section == Section::Mods { "Open this game's Mods & Patches" } else { section.action() };
             if primary(ui, action) { self.legacy(section); }
             ui.label("Next: review what EmuWiz found. Opening the workflow does not approve changes or launch a game.");
             ui.separator();

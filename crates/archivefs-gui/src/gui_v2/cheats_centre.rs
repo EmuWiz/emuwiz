@@ -212,10 +212,13 @@ impl CheatsCentre {
                 .split_whitespace()
                 .all(|word| game.search.contains(word))
         };
-        let mut games: Vec<i64> = library
-            .games
-            .iter()
-            .filter(strict)
+        // The best matches first, so a cap never hides the game that was typed
+        // behind ones that merely contain its words ("New Super Mario Land"
+        // before "Super Mario World").
+        let mut found: Vec<&super::library::Game> = library.games.iter().filter(strict).collect();
+        found.sort_by_key(|game| match_rank(game, &wanted));
+        let mut games: Vec<i64> = found
+            .into_iter()
             .take(MAX_TILES)
             .map(|game| game.archive.id)
             .collect();
@@ -233,6 +236,18 @@ impl CheatsCentre {
         }
         self.found = Some((wanted, at, games.clone()));
         games
+    }
+}
+
+/// 0 when the title starts with what was typed, 1 when it holds it as typed,
+/// 2 when it only holds all of its words.
+fn match_rank(game: &super::library::Game, wanted: &str) -> u8 {
+    if game.title.to_lowercase().starts_with(wanted) {
+        0
+    } else if game.search.contains(wanted) {
+        1
+    } else {
+        2
     }
 }
 
@@ -262,8 +277,10 @@ fn matches_relaxed(search: &str, words: &[String]) -> bool {
 }
 
 /// What sets one tile apart from another that shows the same name: the
-/// version and region tags of its file name ("USA", "Rev 1"). Games whose
-/// names are not shared keep only their system.
+/// version and region tags of its file name ("USA", "Rev 1", "Disk 1"). They
+/// come first and alone, because the system is already on the tile's banner
+/// and a narrow tile cuts the end of its line off. Games whose names are not
+/// shared keep their system.
 fn tile_details(games: &[(String, String, String)]) -> Vec<String> {
     games
         .iter()
@@ -274,8 +291,8 @@ fn tile_details(games: &[(String, String, String)]) -> Vec<String> {
                 .count()
                 > 1;
             match (shared, tags_of(raw)) {
-                (true, tags) if !tags.is_empty() => format!("{platform} · {tags}"),
-                (true, _) => format!("{platform} · another copy"),
+                (true, tags) if !tags.is_empty() => tags,
+                (true, _) => "another copy".to_owned(),
                 _ => platform.clone(),
             }
         })
@@ -856,6 +873,22 @@ mod tests {
     }
 
     #[test]
+    fn the_game_that_was_typed_is_not_hidden_behind_games_that_only_contain_its_words() {
+        let game =
+            |title: &str| {
+                let mut game = super::super::library::Game::from_archive(
+                    super::super::tests::archive(1, title, Some("SNES")),
+                );
+                game.search = title.to_lowercase();
+                game
+            };
+        let wanted = "super mario world";
+        assert_eq!(match_rank(&game("Super Mario World (USA)"), wanted), 0);
+        assert_eq!(match_rank(&game("Hack of Super Mario World"), wanted), 1);
+        assert_eq!(match_rank(&game("New Super Mario Land (World)"), wanted), 2);
+    }
+
+    #[test]
     fn tiles_with_the_same_name_say_which_version_or_region_each_is() {
         let game = |shown: &str, platform: &str, raw: &str| {
             (shown.to_owned(), platform.to_owned(), raw.to_owned())
@@ -866,9 +899,9 @@ mod tests {
             game("Sonic", "Game Gear", "Sonic"),
             game("Columns", "Game Gear", "Columns (Japan)"),
         ]);
-        assert_eq!(details[0], "Game Gear · USA · Rev 1");
-        assert_eq!(details[1], "Game Gear · Europe");
-        assert_eq!(details[2], "Game Gear · another copy");
+        assert_eq!(details[0], "USA · Rev 1");
+        assert_eq!(details[1], "Europe");
+        assert_eq!(details[2], "another copy");
         assert_eq!(details[3], "Game Gear");
         assert_eq!(tags_of("Game [!] (USA)"), "! · USA");
     }

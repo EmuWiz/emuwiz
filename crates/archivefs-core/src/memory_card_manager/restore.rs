@@ -32,7 +32,7 @@ use std::sync::Arc;
 /// Every emulator that may keep a PS1 or PS2 card in memory and write it back
 /// later. All are asked about, whichever folder the card is in: a card can be
 /// opened from anywhere.
-const EMULATORS: [&str; 5] = [
+const EMULATORS: [&str; 6] = [
     "pcsx2",
     "duckstation",
     // RetroArch, unless it provably has only cores loaded that cannot open
@@ -40,12 +40,16 @@ const EMULATORS: [&str; 5] = [
     RETROARCH_FOR_PLAYSTATION_CARDS,
     "rpcs3",
     "other playstation",
+    "flycast",
 ];
 
 /// Asks about every emulator in [`EMULATORS`]; the most worrying answer wins.
 struct AnyEmulator<'a> {
     inner: &'a dyn QuiescenceProvider,
     running: Cell<Option<&'static str>>,
+    /// A Dreamcast card: RetroArch counts whatever core it has loaded (its
+    /// Flycast core keeps VMU cards too).
+    dreamcast: bool,
 }
 
 impl<'a> AnyEmulator<'a> {
@@ -53,6 +57,14 @@ impl<'a> AnyEmulator<'a> {
         Self {
             inner,
             running: Cell::new(None),
+            dreamcast: false,
+        }
+    }
+
+    fn for_format(inner: &'a dyn QuiescenceProvider, format: CardFormat) -> Self {
+        Self {
+            dreamcast: format == CardFormat::DreamcastVmu,
+            ..Self::new(inner)
         }
     }
 
@@ -68,7 +80,8 @@ impl<'a> AnyEmulator<'a> {
             EmulatorQuiescence::Running => 3,
         };
         let mut worst = EmulatorQuiescence::Closed;
-        for emulator in EMULATORS {
+        let extra: &[&str] = if self.dreamcast { &["retroarch"] } else { &[] };
+        for emulator in EMULATORS.iter().chain(extra) {
             let mut binding = binding.clone();
             binding.emulator = emulator.to_string();
             let state = ask(&binding);
@@ -91,6 +104,8 @@ impl<'a> AnyEmulator<'a> {
                     Some("duckstation") => "DuckStation",
                     Some(RETROARCH_FOR_PLAYSTATION_CARDS) => "RetroArch",
                     Some("rpcs3") => "RPCS3",
+                    Some("flycast") => "Flycast",
+                    Some("retroarch") => "RetroArch",
                     _ => "An emulator that uses memory cards",
                 };
                 CardError::Refused(format!(
@@ -335,7 +350,10 @@ pub fn preview(
     let report = report_bytes(&backup.backup_file, &content);
     if !matches!(
         report.format,
-        CardFormat::Ps1Raw | CardFormat::Ps2WithEcc | CardFormat::Ps2DataOnly
+        CardFormat::Ps1Raw
+            | CardFormat::Ps2WithEcc
+            | CardFormat::Ps2DataOnly
+            | CardFormat::DreamcastVmu
     ) {
         return Err(CardError::Unsupported(format!(
             "{} is not restored over a card",
@@ -343,7 +361,10 @@ pub fn preview(
         )));
     }
     let inspected = inspect_memory_card_bytes(&card, &content);
-    if report.health != CardHealth::Healthy || inspected.health != MemoryCardHealth::Healthy {
+    // The PlayStation inspector knows nothing of a VMU: its own report decides.
+    let sound =
+        report.format == CardFormat::DreamcastVmu || inspected.health == MemoryCardHealth::Healthy;
+    if report.health != CardHealth::Healthy || !sound {
         return Err(CardError::Refused(format!(
             "the backup is intact, but the card in it is not read without warnings: {}",
             report.notes.join("; ")
@@ -527,7 +548,7 @@ pub(crate) fn restore_hooked(
         journal_dir: places.journals.clone(),
         unix_seconds: now,
     };
-    let any = AnyEmulator::new(quiescence);
+    let any = AnyEmulator::for_format(quiescence, preview.format);
     let Some(there) = &preview.now else {
         // Nothing is made while an emulator runs or with a damaged backup.
         let mut made = Vec::new();
@@ -645,9 +666,18 @@ pub fn undo_with(
     guard: &Guard,
     quiescence: &dyn QuiescenceProvider,
 ) -> Result<(), CardError> {
-    let any = AnyEmulator::new(quiescence);
+    let first = AnyEmulator::new(quiescence);
     let recorded =
-        restore_guard::load_ps2_restore_journal(journal).map_err(|error| any.explain(error))?;
+        restore_guard::load_ps2_restore_journal(journal).map_err(|error| first.explain(error))?;
+    // A card that cannot be read now is asked about as a Dreamcast one too: more care, never less.
+    let any = AnyEmulator::for_format(
+        quiescence,
+        read_card_bytes(&recorded.card_path)
+            .map(|bytes| report_bytes(&recorded.card_path, &bytes).format)
+            .ok()
+            .filter(|format| *format != CardFormat::NotACard)
+            .unwrap_or(CardFormat::DreamcastVmu),
+    );
     local_or_missing(guard, &recorded.card_path)?;
     local(guard, &recorded.backup_path)?;
     restore_guard::undo_ps2_psu_restore_guarded(journal, &any, restore_guard::unix_now())

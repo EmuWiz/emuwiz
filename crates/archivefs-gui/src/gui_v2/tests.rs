@@ -341,10 +341,10 @@ fn gui_v2_browse_play_reuses_filter_selection_and_canonical_destinations() {
     );
     app.router.current = Route::BrowsePlayGame(1);
     let strings = text(&frame(&context, &mut app, [820.0, 720.0]));
-    for expected in ["Browse & Play", "Mario", "Play"] {
+    for expected in ["Game Library", "Mario", "Play"] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
-            "missing Browse & Play content: {expected}"
+            "missing Game Library content: {expected}"
         );
     }
     assert_eq!(Route::Game(1).game(), Some(1));
@@ -937,7 +937,7 @@ fn gui_v2_sidebar_wheel_hover_and_focus_do_not_activate_routes() {
         assert_eq!(app.router.current, initial, "wheel/focus pass {step}");
     }
     let output = frame(&context, &mut app, [1024.0, 600.0]);
-    let point = text_bounds(&output, "Browse & Play")[0].center();
+    let point = text_bounds(&output, "Game Library")[0].center();
     for pressed in [true, false] {
         let _ = context.run(
             egui::RawInput {
@@ -2458,7 +2458,7 @@ fn gui_v2_mods_page_is_native_and_keeps_cheats_separate() {
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Mods);
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
-    assert!(strings.iter().any(|value| value == "Mods & Cheats"));
+    assert!(strings.iter().any(|value| value == "Mods & Patches"));
     assert!(strings.iter().any(|value| value == "Available packages"));
     assert!(strings.iter().any(|value| value == "Recorded changes"));
     assert!(strings.iter().any(|value| value == "Conflicts"));
@@ -3525,6 +3525,38 @@ fn gui_v2_library_search_platform_filter_attention_and_empty_platform() {
 }
 
 #[test]
+fn gui_v2_mods_attribute_changes_to_a_catalogue_verified_game_by_its_file() {
+    use crate::gui_v2::mods::{GameScope, game_scope};
+    let mut verified = Game::from_archive(archive(1, "Verified", Some("SNES")));
+    assert_eq!(game_scope(Some(&verified)), GameScope::IdentityUnavailable);
+    verified.dat_exact = Some(None);
+    let path = verified
+        .archive
+        .absolute_path
+        .to_string_lossy()
+        .into_owned();
+    // No stored hash: the one file is hashed before anything is matched.
+    assert_eq!(
+        game_scope(Some(&verified)),
+        GameScope::FileHashNeeded { path: path.clone() }
+    );
+    verified.dat_exact_hashes = Some(
+        archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+            sha256: Some("AB".repeat(32)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        game_scope(Some(&verified)),
+        GameScope::VerifiedFile {
+            path,
+            sha256: "ab".repeat(32)
+        }
+    );
+    assert_eq!(game_scope(None), GameScope::NoGame);
+}
+
+#[test]
 fn gui_v2_unknown_review_filter_excludes_verified_games() {
     let mut verified = Game::from_archive(archive(1, "Verified", Some("SNES")));
     verified.identified = true;
@@ -4476,7 +4508,7 @@ fn gui_v2_game_detail_exposes_contextual_actions_and_lazy_screenshots() {
         "Checking whether this game is ready",
         "Verify this game",
         "Artwork, Manuals & Extras",
-        "Mods & Cheats",
+        "Mods & Patches",
         "Fix Problems",
         "Open Folder",
         "Back",
@@ -10378,7 +10410,7 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
     };
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(shows(&strings, "Identity: Verified"), "{strings:?}");
-    // Mods & Cheats does not ask to identify a verified game
+    // Mods & Patches does not ask to identify a verified game
     app.router.current = Route::Task {
         section: Section::Mods,
         game: vid,

@@ -38,17 +38,27 @@ fn journals_of(
 
 /// RetroArch playlists, gamelists, artwork and manuals follow the games that
 /// were renamed. Never part of the rename: a failure is only reported.
-fn follow_renamed(journal_dir: &std::path::Path, id: &str) -> Option<String> {
+///
+/// A rename in many batches follows the artwork batch by batch (so a stop
+/// part way leaves no finished batch without its artwork) and every game list
+/// once at the end, over all the batches: [`follow::FollowStage`].
+fn follow_renamed(
+    journal_dir: &std::path::Path,
+    ids: &[&str],
+    stage: archivefs_core::dat::rom_organisation::playlist_follow::FollowStage,
+) -> Option<String> {
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-    let moves = journals_of(journal_dir, &[id.to_string()])
+    let owned: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    let moves = journals_of(journal_dir, &owned)
         .iter()
         .flat_map(follow::applied_moves)
         .collect();
     let home = (!cfg!(test)).then(follow::home_folder).flatten();
-    follow::follow_in_home(
+    follow::follow_in_home_stage(
+        stage,
         home.as_deref(),
         journal_dir,
-        &[id],
+        ids,
         follow::FollowKind::Follow,
         &moves,
     )
@@ -482,6 +492,7 @@ impl RuleState {
             use archivefs_core::dat::rom_organisation::game_rename::{
                 ApprovalSurface, approve_preview,
             };
+            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
             let done = match archivefs_core::Database::open_existing(&database) {
                 Ok(db) => {
                     // The person pressed Apply on the preview shown: the
@@ -490,6 +501,7 @@ impl RuleState {
                     let mut done = Vec::with_capacity(previews.len());
                     let mut applied = 0;
                     let mut lines = Vec::new();
+                    let mut followed_ids: Vec<String> = Vec::new();
                     let steps = previews.len().div_ceil(chunk);
                     let group_id = format!(
                         "bulk-{}",
@@ -540,8 +552,22 @@ impl RuleState {
                         }
                         // Followed batch by batch, so closing the app part way
                         // leaves no finished batch without its artwork.
-                        if let Ok(id) = &result
-                            && let Some(line) = follow_renamed(&journal, id)
+                        if let Ok(id) = &result {
+                            followed_ids.push(id.clone());
+                            let stage = if steps > 1 {
+                                follow::FollowStage::Artwork
+                            } else {
+                                follow::FollowStage::All
+                            };
+                            if let Some(line) = follow_renamed(&journal, &[id], stage) {
+                                lines.push(line);
+                            }
+                        }
+                    }
+                    if steps > 1 && !followed_ids.is_empty() {
+                        let ids: Vec<&str> = followed_ids.iter().map(String::as_str).collect();
+                        if let Some(line) =
+                            follow_renamed(&journal, &ids, follow::FollowStage::Lists)
                         {
                             lines.push(line);
                         }
@@ -3060,7 +3086,7 @@ mod tests {
             .keys()
             .filter(|path| {
                 path.extension().is_some_and(|x| {
-                    ["chd", "zip", "m3u", "dsk", "hdf", "cue"]
+                    ["chd", "zip", "m3u", "dsk", "hdf", "cue", "nes"]
                         .iter()
                         .any(|known| x.eq_ignore_ascii_case(known))
                 })
@@ -3169,7 +3195,7 @@ mod tests {
                 .filter(|e| e.file_name().to_string_lossy().contains(".emuwiz-before-"))
                 .count()
         };
-        assert_eq!(copies(), 2, "one copy per step");
+        assert_eq!(copies(), 1, "one copy for the whole rename");
         // The games are all back; only the second step's list follows.
         archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
             &journal,

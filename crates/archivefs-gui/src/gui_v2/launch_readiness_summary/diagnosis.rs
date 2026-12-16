@@ -32,6 +32,8 @@ pub(crate) enum Cause {
     PlatformUnsupported,
     ChoiceNeeded,
     SafetyRefusal,
+    /// No wording is known for this kind of problem.
+    Unrecognised,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,8 +75,8 @@ fn classify(kind: LaunchBlockerKind) -> Cause {
 
 /// The per-adapter blockers (about a hundred) follow a consistent naming
 /// scheme, so they are grouped by what they mean instead of being listed one
-/// by one. Anything unrecognised becomes a safety refusal: EmuWiz declined to
-/// build a launch and says so, instead of inventing a reason.
+/// by one. A refusal by name stays a safety refusal; anything else is said to be
+/// unrecognised, with a way to the launch log, instead of inventing a reason.
 fn classify_adapter_blocker(name: &str) -> Cause {
     let has = |part: &str| name.contains(part);
     if has("Firmware") || has("Bios") || has("BootRom") || has("Keys") {
@@ -91,8 +93,16 @@ fn classify_adapter_blocker(name: &str) -> Cause {
         Cause::EmulatorSetupIncomplete
     } else if has("SerialMissing") || has("IdMissing") || has("IdentityMissing") {
         Cause::IdentityNotConfirmed
-    } else {
+    } else if has("Refus")
+        || has("Unsafe")
+        || has("Symlink")
+        || has("Sandbox")
+        || has("Blocked")
+        || has("Whdload")
+    {
         Cause::SafetyRefusal
+    } else {
+        Cause::Unrecognised
     }
 }
 
@@ -159,6 +169,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "More than one emulator could run this",
             "EmuWiz won't guess between them. Choose the one you want.",
             Some(ReadinessAction::ChooseEmulator),
+        ),
+        Cause::Unrecognised => (
+            "EmuWiz didn't recognise this problem",
+            "Open the launch log to see what the emulator said. EmuWiz's own check is listed under Technical details.",
+            Some(ReadinessAction::OpenActivity),
         ),
         Cause::SafetyRefusal => (
             "EmuWiz can't safely prepare this launch",
@@ -871,7 +886,7 @@ impl Attempt {
                     && technical.to_ascii_uppercase().contains("STOP") =>
             {
                 Some(
-                    "EmuWiz started the emulator normally. RPCS3 itself then reported an SPU STOP code, a problem inside the emulator while running this game, not an EmuWiz launch problem. RPCS3's own message is under Technical details.",
+                    "EmuWiz started the emulator normally. RPCS3 itself then reported an SPU STOP code, a problem inside the emulator while running this game, not an EmuWiz launch problem. Close RPCS3 and try again after moving this game's folder in RPCS3's cache aside (named after the game's serial; RPCS3 rebuilds it). RPCS3's own message is under Technical details.",
                 )
             }
             StartFailure::EmulatorStopped => Some(

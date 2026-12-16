@@ -100,6 +100,7 @@ pub(crate) mod live_cheats;
 mod local_artwork_folders;
 mod mame_collection_health;
 mod mame_reconstruction;
+mod mame_software_setup;
 mod manual_viewer;
 mod media_sets;
 mod museum_copies;
@@ -154,6 +155,7 @@ mod patch_composition;
 mod patch_package_preview;
 mod platform_aliases_page;
 mod platform_families;
+mod platforms_wizzy;
 mod played_page;
 mod problem_actions;
 mod problems;
@@ -239,6 +241,7 @@ mod visual_pages;
 mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
+mod wizzy_line;
 mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
@@ -1039,7 +1042,7 @@ impl App {
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
             "{} games available to browse. Original game files were not changed.{}",
-            library.games.len(),
+            browse_play::thousands(library.games.len()),
             library
                 .scan_note
                 .as_deref()

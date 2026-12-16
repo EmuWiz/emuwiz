@@ -105,7 +105,7 @@ impl Section {
             Self::Launch => "Launch",
             Self::Emulators => "Emulator Setup",
             Self::Firmware => "BIOS / Firmware",
-            Self::Mods => "Mods & Cheats",
+            Self::Mods => "Mods & Patches",
             Self::Artwork => "Artwork, Manuals & Extras",
             Self::Sources => "Sources",
             Self::Romm => "RomM Library",
@@ -955,7 +955,7 @@ impl ToolPage {
                 "Move a game (with all its files) to another library folder or drive after one preview and approval. Recover or undo moves, and free up the space of kept originals."
             }
             Self::SaveManager => {
-                "Your PS1, PS2 and Dreamcast saves and save states by game: see what you have, back it up and export it, and restore a whole PS1 or PS2 memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
+                "Your PS1, PS2 and Dreamcast saves and save states by game: see what you have, back it up and export it, and restore a whole memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
             }
             Self::SaveEditor => {
                 "Change money, lives, items and other values in a saved game. You see every original and proposed value first; a replaced save is backed up and can be undone."
@@ -1054,7 +1054,7 @@ impl ToolPage {
             Self::GameRecovery => "Health & Recovery",
             Self::HexWorkshop => "Tools",
             Self::WhatsNew | Self::RecentlyPlayed => "Home",
-            Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => "Mods & Cheats",
+            Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => "Mods & Patches",
             Self::UnknownGames => "Games & collection",
         }
     }
@@ -1095,7 +1095,7 @@ pub(super) enum Route {
     },
     /// The Cheat Finder for one game ("Find a value myself"). Never saved
     /// as a place to reopen: [`migrate_route`] turns it back into the
-    /// game's Mods & Cheats page, so reopening EmuWiz never starts a game.
+    /// game's Mods & Patches page, so reopening EmuWiz never starts a game.
     CheatFinder(i64),
 }
 
@@ -1176,7 +1176,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return vec![name.to_string()];
     }
     if matches!(route, Route::BrowsePlay | Route::BrowsePlayGame(_)) {
-        let mut labels = vec!["Browse & Play".to_string()];
+        let mut labels = vec!["Game Library".to_string()];
         if let Some(game_title) = game_title.filter(|title| !title.trim().is_empty()) {
             labels.push(game_title.to_string());
         }
@@ -1189,7 +1189,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return vec!["DATs & Verification".into(), "Quick Rename".into()];
     }
     if matches!(route, Route::CheatFinder(_)) {
-        let mut labels = vec!["Cheats & Mods".to_string(), "Mods & Cheats".to_string()];
+        let mut labels = vec!["Cheats & Mods".to_string(), "Mods & Patches".to_string()];
         if let Some(game_title) = game_title.filter(|title| !title.trim().is_empty()) {
             labels.push(game_title.to_string());
         }
@@ -1197,7 +1197,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return labels;
     }
     if matches!(route, Route::FolderSystems) {
-        return vec!["Detect Game Systems".into()];
+        return vec!["Detect Systems".into()];
     }
     if matches!(route, Route::LibraryFolders) {
         return vec!["Library".into(), "Manage Existing Folders".into()];
@@ -1285,7 +1285,7 @@ mod tests {
                 },
                 Some("Pac-Man")
             ),
-            ["Cheats & Mods", "Mods & Cheats", "Pac-Man"]
+            ["Cheats & Mods", "Mods & Patches", "Pac-Man"]
         );
         assert_eq!(
             breadcrumb_labels(&Route::QuickRename, None),
@@ -1301,7 +1301,7 @@ mod tests {
         assert_eq!(family_for_route(&Route::BrowsePlay), None);
         assert_eq!(
             breadcrumb_labels(&Route::BrowsePlayGame(7), Some("Pac-Man")),
-            ["Browse & Play", "Pac-Man"]
+            ["Game Library", "Pac-Man"]
         );
     }
 }
@@ -1311,7 +1311,7 @@ mod tests {
 pub(super) fn migrate_route(route: Route) -> Route {
     match route {
         Route::Section(Section::Advanced) => Route::Section(Section::Dat),
-        // Reopening EmuWiz never starts a game: back to Mods & Cheats.
+        // Reopening EmuWiz never starts a game: back to Mods & Patches.
         Route::CheatFinder(game) => Route::Task {
             section: Section::Mods,
             game,
@@ -1391,7 +1391,7 @@ pub(super) const HOME_TASKS: &[(Section, &str, &str, &str)] = &[
     ),
     (
         Section::Mods,
-        "Mods & Cheats",
+        "Mods & Patches",
         "Choose a game and explore its available improvements.",
         "Choose a game",
     ),

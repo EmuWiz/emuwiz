@@ -1,4 +1,4 @@
-//! Mods & Cheats in a session where nothing has loaded the embedded host's
+//! Mods & Patches in a session where nothing has loaded the embedded host's
 //! own library state (#489): the production start of every Blue session.
 
 use super::*;

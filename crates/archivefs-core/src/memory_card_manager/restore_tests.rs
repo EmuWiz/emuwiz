@@ -1534,3 +1534,84 @@ fn a_journal_naming_an_oddly_named_repair_or_unreadable_keeps_the_copy() {
     );
     assert!(repaired.backup_file.exists() && repaired.record_file().exists());
 }
+
+fn vmu_world() -> World {
+    let before = vmu::tests::test_card();
+    let mut after = before.clone();
+    // A byte of a save's own content: the game has been played on.
+    after[10] ^= 0x55;
+    World::new(before, after)
+}
+
+#[test]
+fn a_dreamcast_vmu_comes_back_and_undo_returns_the_other_byte_for_byte() {
+    let world = vmu_world();
+    let preview = world.preview().unwrap();
+    assert_eq!(preview.format, CardFormat::DreamcastVmu);
+    assert!(!preview.card_unreadable);
+    let done = world.restore(&preview).unwrap();
+    assert_eq!(world.now(), world.before);
+    assert_eq!(
+        fs::read(done.previous.as_ref().unwrap()).unwrap(),
+        world.after
+    );
+    world.tidy();
+    undo_with(&done.journal, &Guard::default(), &CLOSED).unwrap();
+    assert_eq!(world.now(), world.after);
+    world.tidy();
+    refused(
+        undo_with(&done.journal, &Guard::default(), &CLOSED),
+        "already undone",
+    );
+}
+
+#[test]
+fn the_dreamcast_emulators_refuse_a_vmu_restore_and_undo() {
+    let world = vmu_world();
+    let preview = world.preview().unwrap();
+    for emulator in ["flycast", "retroarch"] {
+        for state in [
+            EmulatorQuiescence::Running,
+            EmulatorQuiescence::CardInUse,
+            EmulatorQuiescence::Unknown,
+        ] {
+            let seen = Only(emulator, state);
+            assert!(
+                restore_with(&preview, &world.places, &Guard::default(), &seen).is_err(),
+                "{emulator} {state:?}"
+            );
+            assert_eq!(world.now(), world.after);
+        }
+    }
+    refused(
+        restore_with(
+            &preview,
+            &world.places,
+            &Guard::default(),
+            &Only("flycast", EmulatorQuiescence::Running),
+        ),
+        "Flycast is running",
+    );
+    world.tidy();
+    let done = world.restore(&preview).unwrap();
+    refused(
+        undo_with(
+            &done.journal,
+            &Guard::default(),
+            &Only("flycast", EmulatorQuiescence::Running),
+        ),
+        "Flycast is running",
+    );
+    assert_eq!(world.now(), world.before);
+}
+
+#[test]
+fn a_vmu_backup_is_not_put_over_a_card_of_another_kind() {
+    let world = vmu_world();
+    fs::write(
+        &world.card,
+        ps1_card(&[ps1_save("BASLUS-00594GAME", 1, "Save")]),
+    )
+    .unwrap();
+    refused(world.preview(), "the file there is");
+}
