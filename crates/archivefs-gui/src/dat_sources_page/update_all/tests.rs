@@ -152,3 +152,11 @@ fn recommended_setup_changes_nothing_until_confirmed() {
     page.apply(DatSourcesPageAction::CancelRecommendedCatalogues);
     assert!(!page.view().recommended_preview);
 }
+
+#[test]
+fn the_libretro_route_is_a_labelled_browser_download_never_an_automatic_source() {
+    assert!(LIBRETRO_NOTE.contains("CC-BY-SA-4.0"));
+    assert!(LIBRETRO_NOTE.contains("not Redump-verified"));
+    assert!(LIBRETRO_NOTE.contains("Download"));
+    assert!(LIBRETRO_REDUMP_LINK.starts_with("https://github.com/libretro/libretro-database/"));
+}
