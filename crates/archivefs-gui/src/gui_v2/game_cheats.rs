@@ -26,7 +26,7 @@ const MAX_GAME_BYTES: u64 = 8 * 1024 * 1024;
 /// What the card asks the page to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardAction {
-    /// Open Mods & Cheats for this game (Cheat Finder lives there).
+    /// Open Mods & Patches for this game (Cheat Finder lives there).
     FindCheat,
     /// Play once without the ticked cheats.
     PlayWithoutCheats,

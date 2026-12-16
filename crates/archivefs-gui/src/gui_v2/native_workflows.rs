@@ -3460,7 +3460,7 @@ impl NativeWorkflows {
         let Some(game) = selected else {
             crate::ui::components::card(ui, |ui| {
                 ui.heading("Select a game first");
-                ui.label("Open a game from Games, then choose Mods & Cheats to review its gameplay codes.");
+                ui.label("Open a game from Games, then choose Mods & Patches to review its gameplay codes.");
                 ui.label("No cheat is changed by browsing; original game files stay untouched.");
             });
             return None;
@@ -3926,8 +3926,8 @@ impl NativeWorkflows {
             )
         });
         if undo_available {
-            ui.label("Undo is available from the reviewed result in Mods & Cheats.");
-            ui.button("Open Mods & Cheats to review undo").clicked()
+            ui.label("Undo is available from the reviewed result in Mods & Patches.");
+            ui.button("Open Mods & Patches to review undo").clicked()
         } else {
             ui.label("Undo is unavailable unless the selected adapter produced a recoverable transaction.");
             false
@@ -5690,7 +5690,7 @@ mod tests {
         })
     }
 
-    /// Renders one Blue Mods & Cheats frame for `game` through the real page.
+    /// Renders one Blue Mods & Patches frame for `game` through the real page.
     fn blue_frame(
         ctx: &egui::Context,
         workflows: &mut NativeWorkflows,

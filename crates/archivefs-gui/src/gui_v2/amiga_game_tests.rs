@@ -136,7 +136,7 @@ fn missing_firmware_card_links_to_existing_pages_and_offers_no_play() {
     assert!(text.contains("Amiga game"), "{text}");
     assert!(text.contains("Kickstart"));
     assert!(text.contains("Check firmware"));
-    assert!(text.contains("Open Mods & Cheats"));
+    assert!(text.contains("Open Mods & Patches"));
     assert!(text.contains("Not available"));
     // The card's Play row is a status, never a button label of its own.
     assert!(!text.lines().any(|line| line.trim() == "Play now"));

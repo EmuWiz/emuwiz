@@ -185,7 +185,7 @@ pub(crate) struct ArchiveFsApp {
     /// (Blue does not load the library snapshot on the Launch route). The
     /// freshest word on whether that file's last inspection completed.
     pub(crate) catalogued_row_health: Option<(PathBuf, String)>,
-    /// The catalogue row of the game Blue's Mods & Cheats pages are showing,
+    /// The catalogue row of the game Blue's Mods & Patches pages are showing,
     /// handed over with the page for the same reason: the embedded host has
     /// no library snapshot of its own to look the game up in.
     pub(crate) catalogued_cheat_game: Option<archivefs_core::PersistedArchive>,
