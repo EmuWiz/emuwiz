@@ -5131,7 +5131,7 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("trusted DAT catalogues"))
+            .any(|value| value.contains("trusted game identification data"))
     );
     assert!(
         !strings
@@ -5150,7 +5150,7 @@ fn gui_v2_dat_page_explains_bounded_no_intro_import_without_legacy_handoff() {
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Dat);
 
-    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    let strings = text(&frame(&context, &mut app, [1280.0, 6000.0]));
 
     assert!(
         strings
