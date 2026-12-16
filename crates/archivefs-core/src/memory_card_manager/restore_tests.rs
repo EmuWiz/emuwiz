@@ -1615,3 +1615,83 @@ fn a_vmu_backup_is_not_put_over_a_card_of_another_kind() {
     .unwrap();
     refused(world.preview(), "the file there is");
 }
+
+#[test]
+fn a_crash_at_any_step_of_a_vmu_restore_leaves_one_whole_card_and_recovery_says_which() {
+    for step in [
+        Ps2RestoreStep::AfterBackup,
+        Ps2RestoreStep::AfterStaged,
+        Ps2RestoreStep::BeforeRename,
+        Ps2RestoreStep::AfterRename,
+    ] {
+        let world = vmu_world();
+        let shown = world.preview().unwrap();
+        let result = restore_hooked(
+            &shown,
+            &world.places,
+            &Guard::default(),
+            &CLOSED,
+            &crash_at(step),
+        );
+        assert!(result.is_err());
+        let published = step == Ps2RestoreStep::AfterRename;
+        let expected = if published {
+            &world.before
+        } else {
+            &world.after
+        };
+        assert_eq!(&world.now(), expected, "{step:?}");
+        let journal = super::restore::changes(&world.places).records[0]
+            .path
+            .clone();
+        let outcome = recover(&journal, &Guard::default()).unwrap();
+        // Recovery only judges: it never writes the card, and it does not
+        // call a healthy restored VMU damaged.
+        assert_eq!(&world.now(), expected, "{step:?}");
+        if published {
+            assert_eq!(outcome, Ps2RecoveryOutcome::ConfirmedPublished, "{step:?}");
+            undo_with(&journal, &Guard::default(), &CLOSED).unwrap();
+            assert_eq!(world.now(), world.after);
+        }
+    }
+}
+
+#[test]
+fn a_cut_short_or_damaged_vmu_is_never_backed_up_as_restorable_and_never_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let backups = dir.path().join("backups");
+    // Cut short: not a card, so not even backed up.
+    let short = dir.path().join("short.bin");
+    fs::write(&short, &vmu::tests::test_card()[..100_000]).unwrap();
+    assert!(backup_card(&short, &backups).is_err());
+    // The right size, but the table of contents points outside the card.
+    let mut damaged = vmu::tests::test_card();
+    damaged[255 * 512 + 0x46] = 0xFF;
+    damaged[255 * 512 + 0x47] = 0xFF;
+    let card = dir.path().join("damaged.bin");
+    fs::write(&card, &damaged).unwrap();
+    if let Ok(backup) = backup_card(&card, &backups) {
+        // If a backup is kept at all, it is not put over a card.
+        fs::write(&card, vmu::tests::test_card()).unwrap();
+        assert!(preview(&backup.record_file(), None, &Guard::default()).is_err());
+        assert_eq!(fs::read(&card).unwrap(), vmu::tests::test_card());
+    }
+}
+
+#[test]
+fn undo_of_a_vmu_restore_asks_the_dreamcast_emulators_even_if_the_card_cannot_be_read() {
+    let world = vmu_world();
+    let done = world.restore(&world.preview().unwrap()).unwrap();
+    // The card becomes unreadable afterwards: the question is still asked
+    // the Dreamcast way (RetroArch counts), so it is refused for that reason.
+    fs::write(&world.card, b"not a card any more").unwrap();
+    refused(
+        undo_with(
+            &done.journal,
+            &Guard::default(),
+            &Only("retroarch", EmulatorQuiescence::Running),
+        ),
+        "RetroArch is running",
+    );
+    assert_eq!(world.now(), b"not a card any more");
+}
