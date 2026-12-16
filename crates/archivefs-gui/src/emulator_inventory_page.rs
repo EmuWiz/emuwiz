@@ -633,6 +633,13 @@ fn update_artifact(
         InventoryEmulator::Stella => "stella",
         InventoryEmulator::Hatari => "hatari",
         InventoryEmulator::FsUae => "fs-uae",
+        InventoryEmulator::Azahar => "azahar",
+        InventoryEmulator::Vice => "vice",
+        InventoryEmulator::Atari800 => "atari800",
+        InventoryEmulator::ScummVm => "scummvm",
+        InventoryEmulator::DosBox => "dosbox",
+        InventoryEmulator::Caprice32 => "caprice32",
+        InventoryEmulator::Beebjit => "beebjit",
     };
     let spec = emulator_download_spec(id).ok_or_else(|| {
         "No official artifact resolver is configured for this emulator.".to_string()
