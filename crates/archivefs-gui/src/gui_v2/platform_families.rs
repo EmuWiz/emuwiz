@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(family_of("Sony PlayStation 2").unwrap().name, "PlayStation");
         assert_eq!(family_of("PSP").unwrap().name, "PlayStation");
         assert_eq!(family_of("Dreamcast").unwrap().name, "Sega");
-        assert!(family_of("Arcade").is_none());
+        assert_eq!(family_of("Arcade").unwrap().name, "Arcade");
         assert!(family_of("not a system").is_none());
     }
 }
