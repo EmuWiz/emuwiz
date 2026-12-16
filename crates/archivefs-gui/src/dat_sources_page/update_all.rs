@@ -588,7 +588,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         .filter(|row| row.update_policy == ManagedDatUpdatePolicy::Automatic)
         .count();
     widgets::full_width_card(ui, |ui| {
-        ui.strong("Catalogues");
+        ui.strong("Catalogues EmuWiz keeps up to date for you");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
                 ("installed", counts.installed),
