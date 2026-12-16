@@ -159,18 +159,36 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuidanceState, context: Guidan
 /// Page-authored explanation using the same approved Blue Mr Wiz presentation.
 /// The owning workflow supplies its own explicit-choice context, never an authority claim.
 pub(super) fn show_tip(ui: &mut egui::Ui, selected: &GuidanceTip) {
-    let colour = selected.category.colour(theme::blue_profile(ui));
+    let blue = theme::blue_profile(ui);
+    let colour = selected.category.colour(blue);
+    // In Blue this is the same look as Mr Wizzy's other lines (a cyan-edged
+    // rounded card, his name in violet); the wording and size are unchanged.
+    let (fill, edge, radius) = if blue {
+        (
+            theme::blue::CARD_SURFACE_TOP,
+            theme::blue::CYAN.gamma_multiply(0.6),
+            12,
+        )
+    } else {
+        (colour.gamma_multiply(0.10), colour.gamma_multiply(0.55), 6)
+    };
     egui::Frame::new()
-        .fill(colour.gamma_multiply(0.10))
-        .stroke(egui::Stroke::new(1.0_f32, colour.gamma_multiply(0.55)))
-        .corner_radius(6)
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, edge))
+        .corner_radius(radius)
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 // Without this the first row keeps a button's height, leaving
                 // a wider gap under it than between the other wrapped rows.
                 ui.spacing_mut().interact_size.y = 0.0;
-                ui.strong(format!("Mr Wizzy · {}", selected.category.label()));
+                let name = egui::RichText::new(format!("Mr Wizzy · {}", selected.category.label()))
+                    .strong();
+                ui.label(if blue {
+                    name.color(theme::blue::VIOLET)
+                } else {
+                    name
+                });
                 ui.label(&selected.message);
             });
         });
