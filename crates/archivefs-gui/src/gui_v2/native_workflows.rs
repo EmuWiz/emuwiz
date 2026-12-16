@@ -3254,7 +3254,7 @@ impl NativeWorkflows {
                     rows.len()
                 ));
             }
-            ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Check Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
+            ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Identify Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
         });
         ui.heading("Import a catalogue");
         crate::ui::components::card(ui, |ui| {
