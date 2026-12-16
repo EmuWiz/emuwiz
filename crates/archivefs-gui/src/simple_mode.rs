@@ -28,7 +28,7 @@ pub(crate) const TASKS: [(MainView, &str, &str); 6] = [
     ),
     (
         MainView::CheatsMods,
-        "Add Mods & Cheats",
+        "Add Mods & Patches",
         "Choose a game to add supported mods or cheats.",
     ),
     (
