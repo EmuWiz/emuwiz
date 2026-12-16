@@ -4276,16 +4276,46 @@ impl NativeWorkflows {
 
         let es_de_state = self.app.artwork_media.es_de_media.state();
         let (es_de_status, es_de_reason, es_de_advanced) = match es_de_state {
-            crate::es_de_media_state::EsDeProviderState::NotStarted => (SourceStatus::NotChecked, "ES-DE has not been checked yet. Open Artwork to inspect the local ES-DE folder.".into(), vec!["Expected local folder: ~/ES-DE".into()]),
-            crate::es_de_media_state::EsDeProviderState::Loading => (SourceStatus::NotChecked, "Checking local ES-DE metadata and media references.".into(), Vec::new()),
+            crate::es_de_media_state::EsDeProviderState::NotStarted => (
+                SourceStatus::NotChecked,
+                "ES-DE has not been checked yet. Open Artwork to inspect the local ES-DE folder."
+                    .into(),
+                vec!["Expected local folder: ~/ES-DE".into()],
+            ),
+            crate::es_de_media_state::EsDeProviderState::Loading => (
+                SourceStatus::NotChecked,
+                "Checking local ES-DE metadata and media references.".into(),
+                Vec::new(),
+            ),
             crate::es_de_media_state::EsDeProviderState::Ready(snapshot) => {
-                let count: usize = snapshot.indexes.iter().map(|index| index.entries.len()).sum();
-                (if snapshot.warnings.is_empty() { SourceStatus::Ready } else { SourceStatus::NeedsAttention }, format!("Local ES-DE data contains {count} indexed artwork/media entries."), vec![format!("root={}", snapshot.root.display()), format!("generation={}", snapshot.generation), format!("warnings={:?}", snapshot.warnings)])
+                let count: usize = snapshot
+                    .indexes
+                    .iter()
+                    .map(|index| index.entries.len())
+                    .sum();
+                (
+                    if snapshot.warnings.is_empty() {
+                        SourceStatus::Ready
+                    } else {
+                        SourceStatus::NeedsAttention
+                    },
+                    format!("Local ES-DE data contains {count} indexed artwork/media entries."),
+                    vec![
+                        format!("root={}", snapshot.root.display()),
+                        format!("generation={}", snapshot.generation),
+                        format!("warnings={:?}", snapshot.warnings),
+                    ],
+                )
             }
             crate::es_de_media_state::EsDeProviderState::Error(error) => {
-                let status = if error.starts_with("ES-DE root is not configured") { SourceStatus::NeedsSetup } else { SourceStatus::Unavailable };
+                let status = if error.starts_with("ES-DE root is not configured") {
+                    SourceStatus::NeedsSetup
+                } else {
+                    SourceStatus::Unavailable
+                };
                 let reason = if status == SourceStatus::NeedsSetup {
-                    "The local ES-DE folder was not found. Check the path in your ES-DE setup.".into()
+                    "The local ES-DE folder was not found. Check the path in your ES-DE setup."
+                        .into()
                 } else {
                     "ES-DE data could not be read. Review the reason under Advanced details.".into()
                 };
