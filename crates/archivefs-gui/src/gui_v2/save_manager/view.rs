@@ -564,6 +564,8 @@ fn save_picture(ui: &mut egui::Ui, state: &mut State, index: usize) {
     if let Some(icon) = library.icons.get(&(entry.source.clone(), name.clone())) {
         let key = format!("{}:{name}", entry.source.display());
         state.icons.show(ui, &key, icon);
+    } else {
+        super::super::save_icon::placeholder(ui, entry.platform.label(), name);
     }
 }
 

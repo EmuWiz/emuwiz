@@ -584,6 +584,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                                 {
                                     let key = format!("{}:{}", path.display(), save.name);
                                     state.pictures.show(ui, &key, icon);
+                                } else {
+                                    super::save_icon::placeholder(
+                                        ui,
+                                        report.format.label(),
+                                        save.title.as_deref().unwrap_or(&save.name),
+                                    );
                                 }
                                 ui.label(save.title.as_deref().unwrap_or("(no title in the save)"));
                             });
