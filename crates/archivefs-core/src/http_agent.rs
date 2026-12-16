@@ -9,7 +9,8 @@
 //! transport-scoped and disabled by default, and must document its privacy
 //! implications. This module deliberately provides no proxy support.
 //!
-//! Reviewed production inventory (16 sites in 15 files):
+//! Reviewed production inventory (17 sites in 16 files):
+//! - `ask_ai::OpenAiChat::ask` (optional, advice-only, local provider the person saved)
 //! - `dat::updates::HttpsManagedDatTransport::new`
 //! - `emulator_download::HttpsEmulatorDownloadTransport::new`
 //! - `emulator_update::HttpsUpdateDownloader::download`
