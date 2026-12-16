@@ -3550,3 +3550,33 @@ fn a_failure_inside_a_window_leaves_the_rest_planned() {
         assert!(old.exists() && !new.exists(), "{}", old.display());
     }
 }
+
+/// Two renames in one window whose new names differ only by case: the second
+/// is checked again just before it moves (the first has created its name by
+/// then), refused, and the batch puts everything back. Fails if the window skips
+/// that check.
+#[test]
+fn a_case_only_collision_between_two_windowed_renames_is_caught() {
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
+    let (lib, games, _) = three_games();
+    let previews: Vec<_> = [("Same", &games[0].0), ("SAME", &games[1].0)]
+        .iter()
+        .map(|(stem, old)| preview_game_rename(&lib.db, old, stem, 1, &none()).unwrap())
+        .collect();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let result = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    );
+    assert!(result.is_err(), "the second rename must be refused");
+    for (old, _, _) in &games[..2] {
+        assert!(old.exists(), "{} was not put back", old.display());
+    }
+    let dir = games[0].0.parent().unwrap();
+    assert!(!dir.join("Same.nes").exists() && !dir.join("SAME.nes").exists());
+}
