@@ -85,6 +85,7 @@ mod database;
 pub mod diagnostics;
 pub mod dragon_coco_tape;
 pub mod emulator_coverage;
+pub mod system_identity;
 pub mod emulator_download;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
