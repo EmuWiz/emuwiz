@@ -2458,7 +2458,7 @@ fn gui_v2_mods_page_is_native_and_keeps_cheats_separate() {
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Mods);
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
-    assert!(strings.iter().any(|value| value == "Mods & Cheats"));
+    assert!(strings.iter().any(|value| value == "Mods & Patches"));
     assert!(strings.iter().any(|value| value == "Available packages"));
     assert!(strings.iter().any(|value| value == "Recorded changes"));
     assert!(strings.iter().any(|value| value == "Conflicts"));
@@ -4508,7 +4508,7 @@ fn gui_v2_game_detail_exposes_contextual_actions_and_lazy_screenshots() {
         "Checking whether this game is ready",
         "Verify this game",
         "Artwork, Manuals & Extras",
-        "Mods & Cheats",
+        "Mods & Patches",
         "Fix Problems",
         "Open Folder",
         "Back",
@@ -10410,7 +10410,7 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
     };
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(shows(&strings, "Identity: Verified"), "{strings:?}");
-    // Mods & Cheats does not ask to identify a verified game
+    // Mods & Patches does not ask to identify a verified game
     app.router.current = Route::Task {
         section: Section::Mods,
         game: vid,

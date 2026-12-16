@@ -135,7 +135,7 @@ fn visual_polish_game_detail_actions_have_equal_bounds() {
     let verify = button("Verify this game");
     for label in [
         "Artwork, Manuals & Extras",
-        "Mods & Cheats",
+        "Mods & Patches",
         "Saves & States",
         "Fix Problems",
         "Open Folder",

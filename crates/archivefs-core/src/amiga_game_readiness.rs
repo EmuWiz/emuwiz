@@ -643,13 +643,13 @@ pub fn assess_amiga_game(
         AmigaMediaKind::WhdloadPackage => checks.push(check(
             K::Trainers,
             Warning,
-            "Trainer choices can be reviewed in Mods & Cheats where the Slave supports them. Saved choices are not passed to FS-UAE or Amiberry when the game starts.",
+            "Trainer choices can be reviewed in Mods & Patches where the Slave supports them. Saved choices are not passed to FS-UAE or Amiberry when the game starts.",
             Some(AmigaFixRoute::Trainers),
         )),
         AmigaMediaKind::Adf => checks.push(check(
             K::Trainers,
             Warning,
-            "ADF trainer review in Mods & Cheats is a preview only; nothing is applied at launch.",
+            "ADF trainer review in Mods & Patches is a preview only; nothing is applied at launch.",
             Some(AmigaFixRoute::Trainers),
         )),
         _ => {}

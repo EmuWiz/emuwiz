@@ -3567,7 +3567,7 @@ impl App {
             }
             for (icon, label, section) in [
                 (NavIcon::Picture, "Artwork, Manuals & Extras", Section::Artwork),
-                (NavIcon::Sparkle, "Mods & Cheats", Section::Mods),
+                (NavIcon::Sparkle, "Mods & Patches", Section::Mods),
                 (NavIcon::Disk, "Saves & States", Section::Saves),
                 (NavIcon::Wrench, "Fix Problems", Section::Problems),
             ] {
@@ -4397,7 +4397,7 @@ impl App {
             ui.heading("This workflow is available in the existing interface");
             ui.label("This task opens the existing interface in a separate window. GUI v2 stays open so you can return safely.");
             if let Some(game) = self.router.current.game().and_then(|id| self.library.game(id)) { ui.strong(format!("Selected game: {}", game.title)); }
-            let action = if section == Section::Launch { "Continue to Play" } else if section == Section::Mods { "Open this game's Mods & Cheats" } else { section.action() };
+            let action = if section == Section::Launch { "Continue to Play" } else if section == Section::Mods { "Open this game's Mods & Patches" } else { section.action() };
             if primary(ui, action) { self.legacy(section); }
             ui.label("Next: review what EmuWiz found. Opening the workflow does not approve changes or launch a game.");
             ui.separator();
