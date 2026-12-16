@@ -3169,6 +3169,7 @@ fn recover_and_undo(lib: &Lib, games: &[(PathBuf, PathBuf, i64)], at: &str) {
 /// recoverable from the disk.
 #[test]
 fn a_batch_stopped_before_any_journal_write_recovers_and_undoes() {
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     use crate::dat::rename_apply::seal::{no_stop_at_journal_write, stop_dead_at_journal_write};
     let apply = |lib: &Lib, previews: &[GameRenamePreview]| {
         let refs: Vec<_> = previews.iter().collect();
@@ -3475,6 +3476,7 @@ fn a_cancel_inside_a_window_leaves_the_rest_planned() {
 /// disk and a second Undo puts the rest back.
 #[test]
 fn an_undo_window_stopped_after_any_rename_recovers_and_finishes() {
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     for after in 1..=3 {
         let (lib, games, previews) = three_games();
         let refs: Vec<_> = previews.iter().collect();
