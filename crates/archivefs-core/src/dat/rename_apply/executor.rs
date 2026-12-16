@@ -627,7 +627,14 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     // After Cancel, only disc sets already started are finished (a set is
     // never left split by a cancel); nothing new is started.
     let mut finishing: Option<std::collections::BTreeSet<String>> = None;
+    // Entries before this index were journalled `Applying` together with an
+    // earlier one (one write for the window) and are already checked.
+    let mut window_end = 0usize;
+    let windows_ok =
+        !super::compact_recovery::is_enrolled(&execution.journal_dir, &transaction.transaction_id);
+    let mut reached = 0usize;
     for index in 0..transaction.entries.len() {
+        reached = index;
         if finishing.is_none() && cancelled(execution.cancel) {
             let started: std::collections::BTreeSet<String> = transaction
                 .entries
@@ -646,6 +653,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                 continue;
             }
         } else if cancelled(execution.cancel) {
+            unwind_window(transaction, index, window_end);
             transaction.state = TransactionState::ApplyFailed;
             if super::exact_resume::has_envelope(transaction) {
                 super::exact_resume::set_state(
@@ -713,7 +721,9 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         }
 
         // Preflight (before entering the mutation window).
-        if let Err(failures) = run_preflight(&transaction.entries[index], &preflight_options) {
+        if index >= window_end
+            && let Err(failures) = run_preflight(&transaction.entries[index], &preflight_options)
+        {
             transaction.entries[index].preflight_passed = false;
             transaction.entries[index].preflight_failures =
                 failures.iter().map(|f| f.reason()).collect();
@@ -783,6 +793,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         };
         // Durable `Applying` checkpoint BEFORE the rename syscall. If this
         // write fails, no mutation may happen.
+        let in_window = index < window_end;
         transaction.entries[index].state = EntryState::Applying;
         #[cfg(target_os = "linux")]
         if let Some(result) = super::compact_recovery::fd_prepare_apply_entry(
@@ -792,8 +803,13 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         ) {
             result.map_err(|e| ApplyError::Journal(e.to_string()))?;
         }
-        write_journal(&execution.journal_dir, transaction)
-            .map_err(|error| ApplyError::Journal(error.to_string()))?;
+        if !in_window {
+            if windows_ok && finishing.is_none() && is_windowable(&transaction.entries[index]) {
+                window_end = open_window(transaction, index, &preflight_options);
+            }
+            write_journal(&execution.journal_dir, transaction)
+                .map_err(|error| ApplyError::Journal(error.to_string()))?;
+        }
 
         // Mutation window: the rename syscall plus the filesystem
         // confirmation. Nothing else runs while the file is in flight.
@@ -902,7 +918,9 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         // records this one as `Applied`, so one write serves both. A stop in
         // the gap leaves this entry `Applying` with its file and library
         // moved, which recovery already settles from the disk.
-        if finishing.is_none() && next_checkpoint_covers(&execution.journal_dir, transaction, index)
+        if finishing.is_none()
+            && (index + 1 < window_end
+                || next_checkpoint_covers(&execution.journal_dir, transaction, index))
         {
             continue;
         }
@@ -910,6 +928,8 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             .map_err(|error| ApplyError::Journal(error.to_string()))?;
     }
 
+    // A stop part way through a window: what it had not reached stays planned.
+    unwind_window(transaction, reached + 1, window_end);
     if finishing.is_some() && transaction.state == TransactionState::Applying {
         // Cancelled: the started sets are complete, the rest never began.
         transaction.state = TransactionState::ApplyFailed;
@@ -938,6 +958,63 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
 /// Rejects plans whose classification provenance is missing or differs from
 /// the current classifier. This check is intentionally performed before any
 /// journal write or filesystem mutation.
+/// How many plain renames one journal write may put in flight together. Each
+/// is recorded `Applying` before any of them moves, which is what recovery
+/// already settles from the disk, one entry at a time.
+const WINDOW_ENTRIES: usize = 32;
+
+/// A plain rename, not part of a disc set, small enough that checking it first
+/// is quick.
+fn is_windowable(entry: &TransactionEntry) -> bool {
+    matches!(entry.operation, TransactionOperation::RenameMove)
+        && crate::database::organisation_paths::disc_set_of(entry).is_none()
+        && entry.identity.size_bytes <= SHARED_CHECKPOINT_MAX_BYTES
+}
+
+/// Checks the plain renames after `index` and marks the ones that pass
+/// `Applying` in memory, so the caller's one write records them all. Stops at
+/// the first that is not plain, or does not pass: that one is handled alone
+/// when it comes. Returns the index after the last one included.
+fn open_window(
+    transaction: &mut RenameTransaction,
+    index: usize,
+    options: &PreflightOptions<'_>,
+) -> usize {
+    let mut end = index + 1;
+    while end < transaction.entries.len() && end - index < WINDOW_ENTRIES {
+        let entry = &transaction.entries[end];
+        if entry.state != EntryState::Planned
+            || !is_windowable(entry)
+            || run_preflight(entry, options).is_err()
+        {
+            break;
+        }
+        let entry = &mut transaction.entries[end];
+        entry.preflight_passed = true;
+        entry.state = EntryState::Applying;
+        end += 1;
+    }
+    end
+}
+
+/// Puts entries of the window that were never reached back to `Planned`, when
+/// their file is still where it was and nothing is at the new name.
+fn unwind_window(transaction: &mut RenameTransaction, from: usize, window_end: usize) {
+    for entry in transaction
+        .entries
+        .iter_mut()
+        .take(window_end)
+        .skip(from)
+        .filter(|entry| entry.state == EntryState::Applying)
+    {
+        if std::fs::symlink_metadata(&entry.source_path).is_ok()
+            && std::fs::symlink_metadata(&entry.destination_path).is_err()
+        {
+            entry.state = EntryState::Planned;
+        }
+    }
+}
+
 /// The largest next file whose check is quick enough to share a journal write.
 /// Preflight hashes the whole next file before that write, so for a big one
 /// the entry just moved would stay unrecorded for seconds or minutes, and the

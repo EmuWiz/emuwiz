@@ -715,6 +715,9 @@ pub fn split_disc_set_reports(transaction: &RenameTransaction) -> Vec<(String, S
     reports
 }
 
+/// How many plain renames one journal write may put in flight together on Undo.
+const UNDO_WINDOW_ENTRIES: usize = 32;
+
 fn rollback_transaction_inner(
     transaction: &mut RenameTransaction,
     journal_dir: &Path,
@@ -911,6 +914,11 @@ fn rollback_transaction_inner(
     let mut open = OpenGroup::default();
     // `None` ends the pass: the last group is finished and nothing follows.
     let mut unrecorded = false;
+    // Plain renames journalled `RollingBack` together with an earlier one, by
+    // one write, and not reached yet.
+    let mut windowed = std::collections::BTreeSet::<usize>::new();
+    let windows_ok = !coordinated
+        && !super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id);
     for (position, index) in order.iter().copied().map(Some).chain([None]).enumerate() {
         // The group before this entry is complete: the library keeps it now.
         if open.lead.is_some() && open.lead != index.and_then(|index| groups[index].clone()) {
@@ -986,7 +994,7 @@ fn rollback_transaction_inner(
             }
             continue;
         }
-        if !transaction.entries[index].is_eligible_for_rollback() {
+        if !transaction.entries[index].is_eligible_for_rollback() && !windowed.contains(&index) {
             if !is_review_retry_candidate(&transaction.entries[index]) {
                 continue;
             }
@@ -1142,8 +1150,39 @@ fn rollback_transaction_inner(
             }
         }
         // Durable `RollingBack` checkpoint BEFORE the reverse rename syscall.
+        // A run of plain renames is journalled in one write: each is in flight
+        // from that write on, which recovery settles from the disk.
+        let already = windowed.remove(&index);
         transaction.entries[index].state = EntryState::RollingBack;
-        persist(journal_dir, transaction, &mut fence)?;
+        let exchange_to_seal = already
+            && transaction.entries[index]
+                .unknown
+                .contains_key(crate::database::organisation_paths::leftover::EXCHANGE_KEY);
+        if !already {
+            if windows_ok
+                && groups[index].is_none()
+                && matches!(
+                    transaction.entries[index].operation,
+                    TransactionOperation::RenameMove
+                )
+            {
+                for &next in order[position + 1..].iter().take(UNDO_WINDOW_ENTRIES - 1) {
+                    let entry = &mut transaction.entries[next];
+                    if groups[next].is_some()
+                        || !in_scope(&*entry)
+                        || entry.state != EntryState::Applied
+                        || !matches!(entry.operation, TransactionOperation::RenameMove)
+                    {
+                        break;
+                    }
+                    entry.state = EntryState::RollingBack;
+                    windowed.insert(next);
+                }
+            }
+            persist(journal_dir, transaction, &mut fence)?;
+        } else if exchange_to_seal {
+            persist(journal_dir, transaction, &mut fence)?;
+        }
 
         // The reverse rename must have durable directory entries before
         // `RolledBack` is recorded. A sync failure leaves the entry in flight
@@ -1300,10 +1339,11 @@ fn rollback_transaction_inner(
             )
             && order.get(position + 1).is_some_and(|&next| {
                 let entry = &transaction.entries[next];
-                groups[next].is_none()
-                    && in_scope(entry)
-                    && entry.is_eligible_for_rollback()
-                    && matches!(entry.operation, TransactionOperation::RenameMove)
+                windowed.contains(&next)
+                    || groups[next].is_none()
+                        && in_scope(entry)
+                        && entry.is_eligible_for_rollback()
+                        && matches!(entry.operation, TransactionOperation::RenameMove)
             })
             && !super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id);
         if covered {
@@ -1312,6 +1352,17 @@ fn rollback_transaction_inner(
         }
         persist(journal_dir, transaction, &mut fence)?;
         unrecorded = false;
+    }
+    // A stop part way through a window: what it had not reached is as it was.
+    for index in std::mem::take(&mut windowed) {
+        let entry = &mut transaction.entries[index];
+        if entry.state == EntryState::RollingBack
+            && std::fs::symlink_metadata(&entry.destination_path).is_ok()
+            && std::fs::symlink_metadata(&entry.source_path).is_err()
+        {
+            entry.state = EntryState::Applied;
+            unrecorded = true;
+        }
     }
     // A cancel between two entries leaves the one before it to record.
     if unrecorded {
