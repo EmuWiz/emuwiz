@@ -595,7 +595,9 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             .chain(&view.redump_game_rows)
             .chain(&view.fbneo_rows)
     };
-    let counts = count_catalogues(rows());
+    // Redump game lists are added by hand, so they are not part of the
+    // "EmuWiz downloads for you" figures.
+    let counts = count_catalogues(rows().filter(|row| !is_manual_redump_games(row)));
     let fetchable: Vec<_> = rows()
         .filter(|row| {
             row.configured
@@ -609,13 +611,14 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         .filter(|row| row.update_policy == ManagedDatUpdatePolicy::Automatic)
         .count();
     widgets::full_width_card(ui, |ui| {
-        ui.strong("Catalogues EmuWiz keeps up to date for you");
+        ui.strong("Catalogues EmuWiz downloads for you");
+        ui.weak("Only the lists EmuWiz can fetch itself are counted here. Lists you imported by hand are counted below.");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
-                ("installed", counts.installed),
+                ("downloaded", counts.installed),
                 ("up to date", counts.up_to_date),
                 ("outdated", counts.outdated),
-                ("missing", counts.missing),
+                ("not downloaded yet", counts.missing),
                 ("failed", counts.failed),
             ] {
                 ui.label(format!("{value} {label}"));
