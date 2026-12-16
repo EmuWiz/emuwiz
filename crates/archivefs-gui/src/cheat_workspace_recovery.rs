@@ -347,7 +347,7 @@ mod tests {
                 adapter_id: adapter.into(),
                 plan_digest: format!("digest-{id}"),
                 cheat_ids: vec![],
-                created_unix: created_two_hours_ago_but_after_boot(),
+                created_unix: super::unix_now(),
                 owner_pid,
                 owner_start_ticks: None,
                 state,
@@ -362,20 +362,16 @@ mod tests {
         }
     }
 
-    /// A workspace made "long ago" that the scan can still judge by process
-    /// liveness. The scan treats a restart that clearly follows the workspace
-    /// as proof its emulator is gone, so a fixed two-hour age would turn every
-    /// "ambiguous" case into "removable" on a machine up for less than two
-    /// hours (a fresh CI VM). Clamp to the boot time; production is unchanged.
-    fn created_two_hours_ago_but_after_boot() -> u64 {
-        let boot = std::fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|stat| {
-                stat.lines()
-                    .find_map(|line| line.strip_prefix("btime ")?.trim().parse::<u64>().ok())
-            })
-            .unwrap_or(0);
-        unix_now().saturating_sub(7200).max(boot)
+    /// How long after the fixtures were made the tests look. Workspaces are
+    /// made at the real clock, which is never before this machine started, and
+    /// the scan looks two hours later: old enough to be judged, and the same on
+    /// a machine that started a minute ago (a fresh CI VM) as on one that has
+    /// been up for weeks. Production is unchanged.
+    const LOOKING_LATER: u64 = 7200;
+
+    /// The time at which the tests scan, confirm and clean up.
+    fn unix_now() -> u64 {
+        super::unix_now() + LOOKING_LATER
     }
 
     fn dead_pid() -> u32 {
@@ -711,6 +707,23 @@ mod tests {
             serde_json::to_vec(&marker).unwrap(),
         )
         .unwrap();
+        let mut state = fx.state();
+        state.scan(unix_now());
+        assert_eq!(verdict(&state, &path), Verdict::Removable);
+    }
+
+    #[test]
+    fn a_made_workspace_is_old_enough_to_judge_however_recently_the_machine_started() {
+        let fx = Fx::new();
+        let dead = dead_pid();
+        let path = fx.workspace("a1", "mame", MarkerState::EmulatorStarted, dead, Some(dead));
+        let marker: WorkspaceMarker =
+            serde_json::from_slice(&fs::read(path.join(WORKSPACE_MARKER_NAME)).unwrap()).unwrap();
+        // Older than the grace period at the time the tests look, whatever
+        // /proc/stat says about when this machine started.
+        assert!(unix_now() - marker.created_unix >= DEFAULT_STALE_GRACE_SECS);
+        // And never made before the machine started.
+        assert!(marker.created_unix >= super::unix_now() - 5);
         let mut state = fx.state();
         state.scan(unix_now());
         assert_eq!(verdict(&state, &path), Verdict::Removable);
