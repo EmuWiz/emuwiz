@@ -364,7 +364,7 @@ fn job36_narrow_browse_filters_do_not_overlap_the_entry_controls() {
 fn a_stopped_artwork_indexer_is_asked_once_from_every_artwork_surface() {
     use super::super::activity::Phase;
     let surfaces = [
-        ("Browse & Play", Route::BrowsePlay, false),
+        ("Game Library", Route::BrowsePlay, false),
         ("Surprise Me", Route::BrowsePlay, true),
         ("Game Details", Route::Game(1), false),
         ("Museum", Route::Section(Section::Museum), false),
@@ -412,7 +412,7 @@ fn a_stopped_artwork_indexer_is_asked_once_from_every_artwork_surface() {
                 "{name}: {stale:?} in {shown:?}"
             );
         }
-        if matches!(name, "Browse & Play" | "Surprise Me") {
+        if matches!(name, "Game Library" | "Surprise Me") {
             assert!(
                 shown.iter().any(|value| value == "Pictures unavailable"),
                 "{name}: {shown:?}"

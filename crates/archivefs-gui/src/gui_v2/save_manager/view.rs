@@ -1036,25 +1036,17 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 if action_button(ui, "Check", ActionStyle::Quiet, idle).clicked() {
                     check_card = Some(backup.clone());
                 }
-                if backup.card_kind
-                    == archivefs_core::memory_card_manager::CardFormat::DreamcastVmu.label()
+                if action_button(ui, "Restore…", ActionStyle::Quiet, idle)
+                    .on_hover_text("Shows what would change first")
+                    .clicked()
                 {
-                    ui.label(
-                        egui::RichText::new("Putting a VMU card back is not available yet").small(),
-                    );
-                } else {
-                    if action_button(ui, "Restore…", ActionStyle::Quiet, idle)
-                        .on_hover_text("Shows what would change first")
-                        .clicked()
-                    {
-                        restore_card = Some(backup.clone());
-                    }
-                    if action_button(ui, "Restore to…", ActionStyle::Quiet, idle)
-                        .on_hover_text("Puts the card in a place you choose")
-                        .clicked()
-                    {
-                        restore_to = Some(backup.clone());
-                    }
+                    restore_card = Some(backup.clone());
+                }
+                if action_button(ui, "Restore to…", ActionStyle::Quiet, idle)
+                    .on_hover_text("Puts the card in a place you choose")
+                    .clicked()
+                {
+                    restore_to = Some(backup.clone());
                 }
             });
             if let Some(preview) = &state.restoring

@@ -640,7 +640,10 @@ fn nav_row(
     state: &mut NavState,
     chosen: &mut Option<NavChoice>,
 ) {
-    let is_selected = selected.is_some_and(|s| s.id == entry.id);
+    // A pinned entry appears twice; only the pinned copy lights up, so the
+    // sidebar never shows two selected rows.
+    let is_selected = selected.is_some_and(|s| s.id == entry.id)
+        && (matches!(group, NavGroup::Pinned) || !state.is_pinned(entry.id));
     let target = (entry.target)();
     let enabled = !matches!(target, NavTarget::Pending(_));
     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), NAV_TARGET_HEIGHT));

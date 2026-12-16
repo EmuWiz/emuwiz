@@ -341,10 +341,10 @@ fn gui_v2_browse_play_reuses_filter_selection_and_canonical_destinations() {
     );
     app.router.current = Route::BrowsePlayGame(1);
     let strings = text(&frame(&context, &mut app, [820.0, 720.0]));
-    for expected in ["Browse & Play", "Mario", "Play"] {
+    for expected in ["Game Library", "Mario", "Play"] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
-            "missing Browse & Play content: {expected}"
+            "missing Game Library content: {expected}"
         );
     }
     assert_eq!(Route::Game(1).game(), Some(1));
@@ -937,7 +937,7 @@ fn gui_v2_sidebar_wheel_hover_and_focus_do_not_activate_routes() {
         assert_eq!(app.router.current, initial, "wheel/focus pass {step}");
     }
     let output = frame(&context, &mut app, [1024.0, 600.0]);
-    let point = text_bounds(&output, "Browse & Play")[0].center();
+    let point = text_bounds(&output, "Game Library")[0].center();
     for pressed in [true, false] {
         let _ = context.run(
             egui::RawInput {
@@ -3522,6 +3522,38 @@ fn gui_v2_library_search_platform_filter_attention_and_empty_platform() {
     );
     assert_eq!(library.game(1).unwrap().title, "Shadow");
     assert!(library.game(100).is_none());
+}
+
+#[test]
+fn gui_v2_mods_attribute_changes_to_a_catalogue_verified_game_by_its_file() {
+    use crate::gui_v2::mods::{GameScope, game_scope};
+    let mut verified = Game::from_archive(archive(1, "Verified", Some("SNES")));
+    assert_eq!(game_scope(Some(&verified)), GameScope::IdentityUnavailable);
+    verified.dat_exact = Some(None);
+    let path = verified
+        .archive
+        .absolute_path
+        .to_string_lossy()
+        .into_owned();
+    // No stored hash: the one file is hashed before anything is matched.
+    assert_eq!(
+        game_scope(Some(&verified)),
+        GameScope::FileHashNeeded { path: path.clone() }
+    );
+    verified.dat_exact_hashes = Some(
+        archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+            sha256: Some("AB".repeat(32)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        game_scope(Some(&verified)),
+        GameScope::VerifiedFile {
+            path,
+            sha256: "ab".repeat(32)
+        }
+    );
+    assert_eq!(game_scope(None), GameScope::NoGame);
 }
 
 #[test]

@@ -132,6 +132,18 @@ pub const EMULATOR_DOWNLOAD_CATALOGUE: &[EmulatorDownloadSpec] = &[
         installed_binary: "xemu.AppImage",
     },
     EmulatorDownloadSpec {
+        id: "amiberry",
+        display_name: "Amiberry",
+        profile_name: "Amiberry",
+        distribution: EmulatorDistribution::GithubAppImage,
+        official_project: "Amiberry",
+        project_url: "https://github.com/BlitterStudio/amiberry",
+        github_api_url: Some("https://api.github.com/repos/BlitterStudio/amiberry/releases/latest"),
+        flatpak_id: None,
+        asset_prefix: Some("Amiberry-"),
+        installed_binary: "amiberry.AppImage",
+    },
+    EmulatorDownloadSpec {
         id: "dolphin",
         display_name: "Dolphin",
         profile_name: "Dolphin",

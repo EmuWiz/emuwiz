@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use crate::emulator_lifecycle::ExactBinding;
 use crate::launch::installation::{InstallationKind, LaunchInstallation};
 use crate::launch::installation_known::{
-    DOLPHIN, DUCKSTATION, FLYCAST, KnownEmulator, KnownInstallRoots, MELONDS, PCSX2, PPSSPP, RPCS3,
-    discover_appimages,
+    DOLPHIN, DUCKSTATION, FLYCAST, FOLDER_PROGRAMS, KnownEmulator, KnownInstallRoots, LISTED_ONLY,
+    MELONDS, PCSX2, PPSSPP, RPCS3, discover_appimages, discover_folder_program,
 };
 use crate::patch_manager::{
     DolphinLocalDiscoveryRoots, DuckStationProfileDiscoveryRoots, MelonDsProfileDiscoveryRoots,
@@ -246,6 +246,18 @@ pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
         &RPCS3,
         &FLYCAST,
     ] {
+        out.appimages.extend(appimages_of(def, &roots.known));
+    }
+    for (id, folder, program) in FOLDER_PROGRAMS {
+        if let Some(path) = discover_folder_program(folder, program, &roots.known) {
+            out.appimages.push(KnownAppImage {
+                emulator_id: id,
+                path,
+                portable_marker: None,
+            });
+        }
+    }
+    for def in LISTED_ONLY {
         out.appimages.extend(appimages_of(def, &roots.known));
     }
     if let Ok(discovery) = discover_pcsx2_profiles(&roots.pcsx2) {

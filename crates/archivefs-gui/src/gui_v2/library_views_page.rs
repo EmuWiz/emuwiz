@@ -39,7 +39,7 @@ impl State {
                 let views = archivefs_core::load_library_view_configs_default()
                     .map_err(|error| format!("Saved views could not be read: {error}"))?;
                 let sources = archivefs_core::list_source_folder_views_default()
-                    .map_err(|error| format!("Library sources unavailable: {error}. Open Browse & Play or Sources to check the catalogue, then Refresh."))?;
+                    .map_err(|error| format!("Library sources unavailable: {error}. Open Game Library or Sources to check the catalogue, then Refresh."))?;
                 Ok((views, sources))
             })();
             let _ = sender.send(result);
@@ -90,7 +90,7 @@ impl App {
     pub(super) fn library_views_page(&mut self, ui: &mut egui::Ui) {
         let mut navigation = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Browse & Play").clicked() {
+            if ui.button("Game Library").clicked() {
                 navigation = Some(Route::Section(Section::Games));
             }
             if ui.button("View History").clicked() {
@@ -368,7 +368,7 @@ mod tests {
             let output = frame(&context, &mut app, size, vec![]);
             let labels = texts(&output.shapes);
             for wanted in [
-                "Browse & Play",
+                "Game Library",
                 "View History",
                 "Add View",
                 "No library views are configured yet.",

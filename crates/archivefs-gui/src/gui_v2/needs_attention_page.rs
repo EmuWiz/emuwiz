@@ -28,7 +28,7 @@ pub(super) const SIDE_BY_SIDE_MIN_WIDTH: f32 = 1100.0;
 
 pub(super) const READ_ONLY_NOTE: &str =
     "Buttons here only open the workflow that owns the item. Nothing on this page changes a file.";
-pub(super) const SESSION_NOTE: &str = "Diagnostics and launch checks run in Setup & Doctor and Browse & Play; their findings are not repeated here until saved.";
+pub(super) const SESSION_NOTE: &str = "Diagnostics and launch checks run in Setup & Doctor and Game Library; their findings are not repeated here until saved.";
 
 #[derive(Default)]
 pub(super) struct NeedsAttentionState {
