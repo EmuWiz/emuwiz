@@ -881,7 +881,9 @@ impl App {
                 ..
             } => GuidancePage::Launch,
             Route::Section(Section::Problems) => GuidancePage::ProblemsRepair,
-            Route::Section(Section::Check) => GuidancePage::CheckGames,
+            // Identify Games has its own next-step line from Mr Wizzy, and Detect
+            // Game Systems is about folders: the catalogue tip fits neither.
+            Route::Section(Section::Check) | Route::FolderSystems => return None,
             Route::Section(Section::Setup) => GuidancePage::Setup,
             Route::Section(Section::Activity) => GuidancePage::Activity,
             Route::Section(Section::History)
@@ -909,9 +911,7 @@ impl App {
                 section: Section::Advanced,
                 ..
             } => GuidancePage::ArchiveInspector,
-            Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
-                GuidancePage::CheckGames
-            }
+            Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
             Route::LibraryFolders => GuidancePage::Sources,
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
@@ -2309,6 +2309,7 @@ impl App {
         }
         if self.check_platform.is_none() {
             self.identify_games_header(ui);
+            self.identify_wizzy(ui);
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);

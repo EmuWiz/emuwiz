@@ -238,6 +238,7 @@ mod visual_pages;
 mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
+mod wizzy_line;
 mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
