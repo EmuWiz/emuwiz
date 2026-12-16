@@ -178,7 +178,7 @@ fn restart_after_a_crash_settles_the_install_for_undo_without_undoing_it() {
         b"cheats = 1\ncheat0_desc = \"new\"\n"
     );
     // The gate the emulator pages (mGBA, melonDS, Flycast, RPCS3) check
-    // before a new install is clear without visiting Mods & Cheats.
+    // before a new install is clear without visiting Mods & Patches.
     assert!(discover_pending_operations(&crashed.history).is_empty());
     // History lists it and Undo is available on it.
     let history = discover_shared_apply_history(&crashed.history);
