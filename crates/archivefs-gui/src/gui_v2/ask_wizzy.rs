@@ -6,7 +6,11 @@ use super::App;
 use super::nav_groups;
 use super::routes::{Route, Section};
 use crate::ui::theme::blue;
+use archivefs_core::ask_ai::{self, Ask, OpenAiChat, Provider};
+use archivefs_core::daedalus::redact_ai::AiRedactor;
 use eframe::egui::{self, RichText};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// A button label and where it goes.
 pub(super) type Button = (&'static str, fn() -> Route);
@@ -174,12 +178,163 @@ fn choice_id() -> egui::Id {
     egui::Id::new("ask_wizzy_choice")
 }
 
+/// Where the optional AI question has got to.
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    /// The redacted text the person is about to send.
+    Review(String),
+    Waiting(Arc<AtomicBool>),
+    Done(String),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct AiState {
+    input: String,
+    phase: Phase,
+}
+
+#[derive(Clone, Default)]
+struct AiBox(Arc<Mutex<AiState>>);
+
+fn ai_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_ai")
+}
+
+/// The first saved provider that needs no key (keys are kept by the research
+/// tools and never read back here).
+fn usable(
+    profiles: &[archivefs_core::rosetta_bridge::Profile],
+    local_only: bool,
+) -> Option<Provider> {
+    profiles
+        .iter()
+        .filter(|p| !local_only || ask_ai::is_local_address(&p.base_url))
+        .find(|p| !p.has_key && !p.model.trim().is_empty() && !p.base_url.trim().is_empty())
+        .map(|p| Provider {
+            base_url: p.base_url.clone(),
+            model: p.model.clone(),
+        })
+}
+
+/// The optional AI part of the window. Nothing is sent until the person has
+/// seen the redacted text and pressed Send; it is advice only and can be
+/// cancelled.
+fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox) {
+    let ctx = ui.ctx().clone();
+    let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    let state = &mut *guard;
+    let mut next: Option<Phase> = None;
+    ui.separator();
+    ui.label(RichText::new("Or ask in your own words (local AI)").strong());
+    match &state.phase {
+        Phase::Idle => {
+            let mut text = std::mem::take(&mut state.input);
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("What do you need help with?")
+                    .desired_width(f32::INFINITY),
+            );
+            let ready = !text.trim().is_empty();
+            state.input = text;
+            if ui
+                .add_enabled(ready, egui::Button::new("Show what will be sent"))
+                .clicked()
+            {
+                let redactor = AiRedactor::for_current_user();
+                next = Some(Phase::Review(ask_ai::redacted_prompt(
+                    &redactor,
+                    page,
+                    &state.input,
+                )));
+            }
+        }
+        Phase::Review(text) => {
+            ui.label("This is exactly what will be sent to your AI:");
+            ui.group(|ui| ui.label(text));
+            ui.horizontal(|ui| {
+                if ui.button("Send").clicked() {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let (prompt, worker_cancel, provider, shared) = (
+                        text.clone(),
+                        cancel.clone(),
+                        provider.clone(),
+                        shared.clone(),
+                    );
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let chat = OpenAiChat(provider);
+                        let result = ask_ai::run(&chat as &dyn Ask, &prompt, &worker_cancel);
+                        if let Some(result) = result {
+                            let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if matches!(&state.phase, Phase::Waiting(c) if Arc::ptr_eq(c, &worker_cancel))
+                            {
+                                state.phase = match result {
+                                    Ok(answer) => Phase::Done(answer),
+                                    Err(message) => Phase::Failed(message),
+                                };
+                            }
+                        }
+                        ctx.request_repaint();
+                    });
+                    next = Some(Phase::Waiting(cancel));
+                }
+                if ui.button("Edit").clicked() {
+                    next = Some(Phase::Idle);
+                }
+            });
+        }
+        Phase::Waiting(cancel) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Asking… this can take a while.");
+                if ui.button("Cancel").clicked() {
+                    cancel.store(true, Ordering::SeqCst);
+                    next = Some(Phase::Idle);
+                }
+            });
+        }
+        Phase::Done(answer) => {
+            ui.label(
+                RichText::new(ask_ai::LABEL)
+                    .small()
+                    .color(blue::DIM_TEXT)
+                    .italics(),
+            );
+            ui.label(answer);
+            if ui.button("Ask something else").clicked() {
+                state.input.clear();
+                next = Some(Phase::Idle);
+            }
+        }
+        Phase::Failed(message) => {
+            ui.label(message);
+            if ui.button("Try again").clicked() {
+                next = Some(Phase::Idle);
+            }
+        }
+    }
+    if let Some(phase) = next {
+        state.phase = phase;
+    }
+}
+
 impl App {
     /// The floating helper: a small button, and its window when open.
     pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
         let open: bool = ctx.data(|data| data.get_temp(open_id())).unwrap_or(false);
         let page = nav_groups::entry_for(&self.router.current).map(|entry| entry.id);
         let current = self.router.current.clone();
+        let page_label = nav_groups::entry_for(&self.router.current)
+            .map(|entry| entry.label)
+            .unwrap_or("EmuWiz");
+        let provider = usable(&self.rosetta.profiles, true);
+        let not_local = provider.is_none() && usable(&self.rosetta.profiles, false).is_some();
+        let ai_known_missing = provider.is_none() && self.rosetta.profiles_loaded;
+        let ai_box: AiBox =
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
         let mut go = None;
         let mut now_open = open;
         // Closed, it is a small round "?" in the corner so it never covers page
@@ -239,6 +394,18 @@ impl App {
                         {
                             go = Some(route());
                         }
+                    }
+                    if let Some(provider) = &provider {
+                        ai_section(ui, provider, page_label, &ai_box);
+                    } else if ai_known_missing {
+                        ui.add_enabled(
+                            false,
+                            egui::Label::new(if not_local {
+                                ask_ai::NOT_LOCAL
+                            } else {
+                                "Local AI is not set up. Add one under Settings > AI Providers."
+                            }),
+                        );
                     }
                 });
             ctx.data_mut(|data| data.insert_temp(choice_id(), next));
