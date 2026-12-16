@@ -27,6 +27,25 @@ const LIFECYCLE_DISPLAY_IDS: &[&str] = &[
     "FS-UAE",
     "melonDS",
     "Stella",
+    "Azahar",
+    "Amiberry",
+    "RMG",
+    "Mesen",
+    "openMSX",
+    "Cemu",
+    "mGBA",
+    "Vita3K",
+    "Xenia",
+    "Ryujinx",
+    "Eden",
+    "shadPS4",
+    "VICE",
+    "Atari800",
+    "ScummVM",
+    "DOSBox",
+    "Caprice32",
+    "beebjit",
+    "RetroDECK",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +66,8 @@ pub(super) struct EnvironmentSnapshot {
     pub identification_data_ready: bool,
     pub dat_setup: Option<archivefs_core::dat::catalogue_selection::setup_status::DatSetupStatus>,
     pub lifecycle: Vec<EmulatorLifecycleProjection>,
+    /// libretro core names found in the usual core folders (read once, here).
+    pub retroarch_cores: std::collections::BTreeSet<String>,
     pub legacy_config_present: bool,
     pub legacy_data_present: bool,
     pub both_roots_conflict: bool,
@@ -114,6 +135,7 @@ impl Default for EnvironmentSnapshot {
             identification_data_ready: false,
             dat_setup: None,
             lifecycle: Vec::new(),
+            retroarch_cores: std::collections::BTreeSet::new(),
             legacy_config_present: false,
             legacy_data_present: false,
             both_roots_conflict: false,
@@ -228,6 +250,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         identification_data_ready,
         dat_setup,
         lifecycle,
+        retroarch_cores: installed_retroarch_cores(),
         legacy_config_present,
         legacy_data_present,
         both_roots_conflict,
@@ -236,6 +259,32 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         starter_config_path,
         creatable_mount_root,
     }
+}
+
+/// Core names (`puae` for `puae_libretro.so`) in the folders RetroArch reads.
+/// Names only; nothing is opened or run.
+fn installed_retroarch_cores() -> std::collections::BTreeSet<String> {
+    let mut folders = vec![
+        PathBuf::from("/usr/lib/x86_64-linux-gnu/libretro"),
+        PathBuf::from("/usr/lib/libretro"),
+    ];
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        folders.push(home.join(".config/retroarch/cores"));
+        folders.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
+    }
+    let mut cores = std::collections::BTreeSet::new();
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten().take(2048) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(core) = name.strip_suffix("_libretro.so") {
+                cores.insert(core.to_string());
+            }
+        }
+    }
+    cores
 }
 
 fn path_present(path: &std::path::Path) -> bool {

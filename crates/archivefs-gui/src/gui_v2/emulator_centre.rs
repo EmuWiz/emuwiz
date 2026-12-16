@@ -64,9 +64,13 @@ pub(super) struct EmulatorTile {
     /// through a shared adapter such as RetroArch cores).
     pub systems: Vec<String>,
     pub installs: usize,
+    /// Which install is used, in plain words (shown when several exist).
+    pub active: Option<String>,
     pub primary: TileAction,
     /// Picture styles (APOLLO) exist for this emulator.
     pub has_presets: bool,
+    /// How the install in use was put on this computer, in plain words.
+    pub method: Option<&'static str>,
 }
 
 /// Where "Set up", "Check" and "Settings" lead: the existing emulator page,
@@ -111,10 +115,11 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
     };
     ui.label(egui::RichText::new(plays).size(page_kit::BODY));
     if tile.installs > 1 {
-        ui.label(
-            egui::RichText::new(format!("{} installations found", tile.installs))
-                .size(page_kit::SMALL),
-        );
+        let note = match &tile.active {
+            Some(active) => format!("{} installations found. {active}.", tile.installs),
+            None => format!("{} installations found", tile.installs),
+        };
+        ui.label(egui::RichText::new(note).size(page_kit::SMALL));
     }
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
@@ -190,6 +195,32 @@ impl App {
             ui.add_space(page_kit::GAP);
             crate::mame_folders::show(ui);
         }
+        if !installed.is_empty() {
+            ui.add_space(page_kit::GAP);
+            collapsible_section(
+                ui,
+                "emulator_centre_versions",
+                "Installed emulators and versions",
+                false,
+                |ui| {
+                    egui::Grid::new("emulator_centre_versions_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for head in ["Emulator", "Version", "Installed as", ""] {
+                                ui.label(egui::RichText::new(head).strong().size(page_kit::SMALL));
+                            }
+                            ui.end_row();
+                            for row in version_rows(&all) {
+                                for cell in row {
+                                    ui.label(egui::RichText::new(cell).size(page_kit::SMALL));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
+        }
         if !rest.is_empty() {
             collapsible_section(
                 ui,
@@ -204,6 +235,9 @@ impl App {
                     });
                 },
             );
+        }
+        if let Some(route) = self.emulator_coverage_section(ui) {
+            go = Some(route);
         }
         // Every shortcut the old overview offered stays reachable.
         ui.add_space(page_kit::GAP);
@@ -256,6 +290,9 @@ pub(super) fn systems_for(id: &str) -> Vec<String> {
         "hatari" => &["Atari ST"],
         "mame" | "fbneo" => &["Arcade"],
         "retroarch" => &["Many classic systems"],
+        "dosbox" => &["DOS"],
+        "eden" => &["Switch"],
+        "retrodeck" => &["Many classic systems"],
         _ => &[],
     };
     known.iter().map(|s| s.to_string()).collect()
@@ -272,6 +309,16 @@ pub(super) fn display_name(id: &str) -> String {
         "mame" => "MAME".into(),
         "dolphin" => "Dolphin".into(),
         "xemu" => "xemu".into(),
+        "mgba" => "mGBA".into(),
+        "rmg" => "RMG".into(),
+        "openmsx" => "openMSX".into(),
+        "vita3k" => "Vita3K".into(),
+        "scummvm" => "ScummVM".into(),
+        "dosbox" => "DOSBox".into(),
+        "vice" => "VICE".into(),
+        "shadps4" => "shadPS4".into(),
+        "beebjit" => "beebjit".into(),
+        "retrodeck" => "RetroDECK".into(),
         _ => {
             let mut chars = id.chars();
             chars.next().map_or_else(String::new, |first| {
@@ -303,6 +350,43 @@ pub(super) fn tile_status(
         LifecycleState::InstalledUpdateAvailable => TileStatus::UpdateAvailable,
         _ => TileStatus::Ready,
     }
+}
+
+fn install_kind_label(kind: archivefs_core::emulator_inventory::InstallationType) -> &'static str {
+    use archivefs_core::emulator_inventory::InstallationType as T;
+    match kind {
+        T::Flatpak => "Flatpak install",
+        T::AppImage | T::Portable => "AppImage",
+        T::SystemPackage => "system package",
+        T::Managed => "EmuWiz-managed install",
+        T::Manual | T::Unknown => "program found on this computer",
+    }
+}
+
+/// One line per installed emulator for the compact versions list:
+/// name, version (or why there is none), how it was installed and whether
+/// an update is waiting. Sorted by name; read from the tiles, no new data.
+pub(super) fn version_rows(tiles: &[EmulatorTile]) -> Vec<[String; 4]> {
+    let mut rows: Vec<[String; 4]> = tiles
+        .iter()
+        .filter(|t| t.status.is_installed())
+        .map(|t| {
+            [
+                t.name.clone(),
+                t.version
+                    .clone()
+                    .unwrap_or_else(|| "not reported by the program".to_string()),
+                t.method.unwrap_or("found on this computer").to_string(),
+                if t.status == TileStatus::UpdateAvailable {
+                    "Update available".to_string()
+                } else {
+                    String::new()
+                },
+            ]
+        })
+        .collect();
+    rows.sort_by_key(|r| r[0].to_lowercase());
+    rows
 }
 
 /// Tiles for every emulator, installed ones first, then by name.
@@ -340,11 +424,15 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                 status,
                 systems: systems_for(&p.emulator_id),
                 installs: p.installations.len(),
+                active: chosen.filter(|i| i.selected && p.installations.len() > 1).map(|i| {
+                    format!("Using the {}", install_kind_label(i.installation_type))
+                }),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
                 } else {
                     TileAction::SetUp
                 },
+                method: chosen.map(|i| install_kind_label(i.installation_type)),
                 has_presets: status.is_installed()
                     && PRESET_EMULATORS.contains(&p.emulator_id.to_lowercase().as_str()),
             }
@@ -398,6 +486,42 @@ mod tests {
         assert_eq!(systems_text(&many).unwrap(), "S1, S2, S3, S4 +2 more");
         assert_eq!(systems_text(&many[..2]).unwrap(), "S1, S2");
         assert!(systems_text(&[]).is_none());
+    }
+
+    #[test]
+    fn the_versions_list_shows_only_installed_emulators_sorted_with_plain_words() {
+        let tile = |name: &str, status, version: Option<&str>| EmulatorTile {
+            id: name.to_lowercase(),
+            name: name.to_string(),
+            version: version.map(str::to_string),
+            status,
+            systems: Vec::new(),
+            installs: 1,
+            active: None,
+            primary: TileAction::Check,
+            method: Some("Flatpak install"),
+            has_presets: false,
+        };
+        let tiles = vec![
+            tile("xemu", TileStatus::UpdateAvailable, Some("0.8.136")),
+            tile("Dolphin", TileStatus::Ready, None),
+            tile("Cemu", TileStatus::NotInstalled, None),
+        ];
+        let rows = version_rows(&tiles);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], "Dolphin");
+        assert_eq!(rows[0][1], "not reported by the program");
+        assert_eq!(rows[1][3], "Update available");
+    }
+
+    #[test]
+    fn newly_listed_emulators_have_names_and_systems() {
+        assert_eq!(display_name("ScummVM"), "ScummVM");
+        assert_eq!(display_name("DOSBox"), "DOSBox");
+        assert_eq!(display_name("mGBA"), "mGBA");
+        assert_eq!(systems_for("DOSBox"), vec!["DOS".to_string()]);
+        assert!(!systems_for("Azahar").is_empty());
+        assert!(!systems_for("VICE").is_empty());
     }
 
     #[test]

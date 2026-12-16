@@ -604,6 +604,10 @@ pub(crate) enum StartFailure {
     /// A cheat launch declined before RetroArch was started (the cheat
     /// launches all say "RetroArch was not started: <why>"). Nothing ran.
     CheatsRefused,
+    /// EmuWiz did start the emulator, and the emulator itself then stopped
+    /// with an error (non-zero exit, a stop code, a graphics error). This is
+    /// the emulator's failure, not a launch failure.
+    EmulatorStopped,
     Other,
 }
 
@@ -615,6 +619,8 @@ pub(crate) enum StartFailure {
 pub(crate) fn classify_start_failure(technical: &str) -> StartFailure {
     if technical.starts_with(CHEAT_LAUNCH_REFUSED) {
         StartFailure::CheatsRefused
+    } else if emulator_stopped_text(technical) {
+        StartFailure::EmulatorStopped
     } else if technical.contains("NotFound") {
         StartFailure::ProgramMissing
     } else if technical.contains("PermissionDenied") {
@@ -624,6 +630,28 @@ pub(crate) fn classify_start_failure(technical: &str) -> StartFailure {
     } else {
         StartFailure::Other
     }
+}
+
+/// Text that only a program which was started can have produced: it ran, and
+/// then ended with an error ("closed 2 second(s) after it started", a
+/// non-zero exit, a signal, an SPU STOP code, a graphics-driver error).
+fn emulator_stopped_text(technical: &str) -> bool {
+    if technical.contains(NOT_STARTED) || technical.contains("Preflight") {
+        return false;
+    }
+    let lower = technical.to_ascii_lowercase();
+    [
+        "after it started",
+        "exited with",
+        "terminated by signal",
+        "stop code",
+        "segmentation fault",
+        "vk_error",
+        "vulkan error",
+        "opengl error",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// What went wrong with a launch, as its emulator's launch state tells it.
@@ -801,6 +829,10 @@ impl Attempt {
                 cause: StartFailure::CheatsRefused,
                 ..
             } => "Play with cheats did not start.",
+            Self::CouldNotStart {
+                cause: StartFailure::EmulatorStopped,
+                ..
+            } => "The emulator started, then stopped with an error.",
             Self::CouldNotStart { .. } => "The emulator could not be started.",
             Self::EndedQuickly { .. } => "The emulator closed shortly after it was started.",
         }
@@ -827,10 +859,24 @@ impl Attempt {
 
     /// An optional, hedged pointer taken from the error text. Not authoritative.
     pub(crate) fn hint(&self) -> Option<&'static str> {
-        let Self::CouldNotStart { cause, .. } = self else {
+        let Self::CouldNotStart {
+            cause, technical, ..
+        } = self
+        else {
             return None;
         };
         match cause {
+            StartFailure::EmulatorStopped
+                if technical.to_ascii_uppercase().contains("SPU")
+                    && technical.to_ascii_uppercase().contains("STOP") =>
+            {
+                Some(
+                    "EmuWiz started the emulator normally. RPCS3 itself then reported an SPU STOP code, a problem inside the emulator while running this game, not an EmuWiz launch problem. RPCS3's own message is under Technical details.",
+                )
+            }
+            StartFailure::EmulatorStopped => Some(
+                "EmuWiz started the emulator normally; the emulator itself then stopped. Its own message is under Technical details. This is a hint, not a confirmed diagnosis.",
+            ),
             StartFailure::ProgramMissing => Some(
                 "The error text suggests the emulator's program may not be where EmuWiz expected it; it may have been moved or removed. This is a hint, not a confirmed diagnosis.",
             ),
@@ -847,6 +893,12 @@ impl Attempt {
     /// Whether it can be tried again, and when.
     pub(crate) fn again(&self) -> &'static str {
         match self {
+            Self::CouldNotStart {
+                cause: StartFailure::EmulatorStopped,
+                ..
+            } => {
+                "EmuWiz did not change your game files. You can try again, or check the emulator's settings."
+            }
             Self::CouldNotStart { .. } => {
                 "EmuWiz did not change your game files. It is safe to try again once this is put right."
             }
@@ -860,6 +912,10 @@ impl Attempt {
                 cause: StartFailure::CheatsRefused,
                 ..
             } => ReadinessAction::PlayWithoutCheats,
+            Self::CouldNotStart {
+                cause: StartFailure::EmulatorStopped,
+                ..
+            } => ReadinessAction::OpenActivity,
             Self::CouldNotStart { .. } => ReadinessAction::SetUpEmulator,
             Self::EndedQuickly { .. } => ReadinessAction::OpenActivity,
         }
