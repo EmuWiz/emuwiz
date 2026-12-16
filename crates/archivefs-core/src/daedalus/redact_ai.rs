@@ -64,6 +64,8 @@ impl AiRedactor {
             }
         }
         text = redact_mounts(&text);
+        text = redact_hardware_addresses(&text);
+        text = redact_ipv6(&text);
         text = redact_addresses(&text);
         redact_emails(&text)
     }
@@ -173,6 +175,114 @@ fn ipv4_length(text: &str) -> Option<usize> {
     Some(position)
 }
 
+/// A hardware (MAC) address: six pairs of hex digits joined by ':' or '-'.
+fn redact_hardware_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let joins = |byte: u8| byte.is_ascii_alphanumeric() || byte == b':' || byte == b'-';
+    let mut output = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index + 17 <= bytes.len() {
+        let separator = bytes[index + 2];
+        let looks_right = (separator == b':' || separator == b'-')
+            && (0..17).all(|offset| {
+                let byte = bytes[index + offset];
+                if offset % 3 == 2 {
+                    byte == separator
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+            && (index == 0 || !joins(bytes[index - 1]))
+            && bytes.get(index + 17).is_none_or(|byte| !joins(*byte));
+        if looks_right && input.is_char_boundary(index) && input.is_char_boundary(index + 17) {
+            output.push_str(&input[copied..index]);
+            output.push_str(ADDRESS);
+            index += 17;
+            copied = index;
+        } else {
+            index += 1;
+        }
+    }
+    output.push_str(&input[copied..]);
+    output
+}
+
+/// IPv6 addresses: runs of hex digits and colons that parse as one. Times
+/// such as `0:01:25` and C++ scopes such as `std::vector` are not addresses.
+fn redact_ipv6(input: &str) -> String {
+    let is_run = |c: char| c.is_ascii_hexdigit() || c == ':';
+    let mut output = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut chars = input.char_indices().peekable();
+    while let Some((start, character)) = chars.next() {
+        if !is_run(character) {
+            continue;
+        }
+        let mut end = start + character.len_utf8();
+        while let Some(&(next, c)) = chars.peek() {
+            if is_run(c) {
+                end = next + c.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let before = input[..start].chars().next_back();
+        let after = input[end..].chars().next();
+        let mut run = &input[start..end];
+        // A single trailing colon is punctuation: "at fe80::1: failed".
+        let trailing = run.ends_with(':') && !run.ends_with("::");
+        if trailing {
+            run = &run[..run.len() - 1];
+        }
+        // A full stop right after the address ends a sentence; one followed by more
+        // name characters ("1:2:3:4:5:6:7:8.9") means it is part of something else.
+        let after_ok = match after {
+            None => true,
+            Some('.') => input[end + 1..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric()),
+            Some(c) => !(c.is_alphanumeric() || c == '_'),
+        };
+        let edge_ok = before.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '.' | '_' | ':')))
+            && after_ok;
+        if edge_ok && is_ipv6(run) {
+            output.push_str(&input[copied..start]);
+            output.push_str(ADDRESS);
+            copied = start + run.len();
+        }
+    }
+    output.push_str(&input[copied..]);
+    output
+}
+
+fn is_ipv6(run: &str) -> bool {
+    if !run.contains(':') || !run.chars().any(|c| c.is_ascii_hexdigit()) || run.contains(":::") {
+        return false;
+    }
+    if (run.starts_with(':') && !run.starts_with("::"))
+        || (run.ends_with(':') && !run.ends_with("::"))
+    {
+        return false;
+    }
+    let compressed = run.matches("::").count();
+    if compressed > 1 {
+        return false;
+    }
+    let groups: Vec<&str> = run.split(':').collect();
+    if groups.iter().any(|group| group.len() > 4) {
+        return false;
+    }
+    let filled = groups.iter().filter(|group| !group.is_empty()).count();
+    if compressed == 1 {
+        filled <= 7
+    } else {
+        groups.len() == 8 && filled == 8
+    }
+}
+
 /// `name@domain.tld` becomes `[email]`.
 fn redact_emails(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
@@ -258,6 +368,35 @@ mod tests {
         );
         assert_eq!(redactor.text("address 999.1.1.1"), "address 999.1.1.1");
         assert_eq!(redactor.text("ip 10.0.0.5."), "ip [address].");
+    }
+
+    #[test]
+    fn ipv6_and_hardware_addresses_are_hidden_but_times_and_scopes_stay() {
+        let redactor = redactor();
+        assert_eq!(
+            redactor.text("peer fe80::1ff:fe23:4567:890a failed"),
+            "peer [address] failed"
+        );
+        assert_eq!(
+            redactor.text("bind ::1 and 2001:db8:0:0:0:0:0:1."),
+            "bind [address] and [address]."
+        );
+        assert_eq!(
+            redactor.text("at fe80::1: refused"),
+            "at [address]: refused"
+        );
+        assert_eq!(
+            redactor.text("nic aa:bb:cc:dd:ee:ff and 00-1A-2b-3C-4d-5E ok"),
+            "nic [address] and [address] ok"
+        );
+        assert_eq!(
+            redactor.text("0:01:25.873 {SPU} std::vector Foo::bar a::b::c"),
+            "0:01:25.873 {SPU} std::vector Foo::bar a::b::c"
+        );
+        assert_eq!(
+            redactor.text("time 12:34:56 build deadbeef"),
+            "time 12:34:56 build deadbeef"
+        );
     }
 
     #[test]
