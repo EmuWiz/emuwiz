@@ -35,6 +35,7 @@ pub mod retention;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod vmu;
+pub mod vmu_files;
 
 /// Largest file read as a card (a 64 MB PS2 card with ECC is ~66 MiB).
 pub const MAX_CARD_BYTES: u64 = crate::memory_card_inventory::PS2_MAX_CARD_BYTES as u64;
@@ -419,7 +420,7 @@ pub(crate) fn decode_title(field: &[u8]) -> Option<String> {
 pub struct SaveExport {
     pub save_name: String,
     pub destination: PathBuf,
-    /// `mcs` (PS1) or `psu` (PS2).
+    /// `mcs` (PS1), `psu` (PS2) or `vms` (Dreamcast, with a `.vmi` beside it).
     pub format: &'static str,
     pub bytes: u64,
     pub sha256: String,
@@ -458,9 +459,29 @@ pub fn export_save(
         Some(CardPlatform::PlayStation2) => {
             ps2::export_psu(card, &bytes, save_name, destination, source_card_sha256)
         }
-        Some(CardPlatform::Dreamcast) => Err(CardError::Unsupported(
-            "exporting single saves from a VMU".into(),
-        )),
+        Some(CardPlatform::Dreamcast) => {
+            let files = vmu_files::export(&bytes, save_name)
+                .ok_or_else(|| CardError::SaveNotFound(save_name.to_string()))?;
+            // The .vmi goes beside the .vms, under the same name.
+            let info = destination.with_extension("vmi");
+            if fs::symlink_metadata(&info).is_ok() {
+                return Err(CardError::DestinationExists(info));
+            }
+            write_new_file(destination, &files.vms)?;
+            if let Err(error) = write_new_file(&info, &files.vmi) {
+                let _ = fs::remove_file(destination);
+                return Err(error);
+            }
+            Ok(SaveExport {
+                save_name: save_name.to_string(),
+                destination: destination.to_path_buf(),
+                format: "vms",
+                bytes: files.vms.len() as u64,
+                sha256: sha256_hex(&files.vms),
+                source_card: card.to_path_buf(),
+                source_card_sha256,
+            })
+        }
         None => Err(CardError::NotACard(report.notes.join("; "))),
     }
 }
@@ -535,9 +556,29 @@ fn import_into_copy_with(
         CardFormat::Ps2WithEcc | CardFormat::Ps2DataOnly => {
             ps2::import_into_copy(card, &bytes, save_file, new_card, replace)?
         }
-        CardFormat::Pcsx2Folder | CardFormat::DreamcastVmu | CardFormat::NotACard => {
+        CardFormat::DreamcastVmu if replace => {
             return Err(CardError::Unsupported(
-                "saves can only be imported into a PS1 or PS2 card file".into(),
+                "replacing a save is only offered for PS2 cards".into(),
+            ));
+        }
+        CardFormat::DreamcastVmu => {
+            let vms = read_card_bytes(save_file)?;
+            // The .vmi beside it, when there is one, names and dates the save.
+            let vmi = ["vmi", "VMI"]
+                .iter()
+                .map(|extension| save_file.with_extension(extension))
+                .find(|path| fs::symlink_metadata(path).is_ok())
+                .map(|path| read_card_bytes(&path))
+                .transpose()?;
+            let stem = save_file
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            vmu_files::import_into_copy(&bytes, &vms, vmi.as_deref(), &stem)?
+        }
+        CardFormat::Pcsx2Folder | CardFormat::NotACard => {
+            return Err(CardError::Unsupported(
+                "saves can only be imported into a PS1, PS2 or Dreamcast card file".into(),
             ));
         }
     };
@@ -576,6 +617,7 @@ fn import_into_copy_with(
 }
 
 /// A verified new card image, ready to be written to a new file.
+#[derive(Debug)]
 pub(crate) struct ImportOutcome {
     pub image: Vec<u8>,
     pub format: CardFormat,

@@ -13,27 +13,27 @@ use std::path::Path;
 
 /// A VMU image is exactly this long.
 pub const VMU_BYTES: usize = 256 * BLOCK;
-const BLOCK: usize = 512;
+pub(super) const BLOCK: usize = 512;
 /// Where the root block starts, and what it starts with.
 pub const VMU_ROOT_OFFSET: usize = 255 * BLOCK;
 pub const VMU_ROOT_MARK: [u8; 16] = [0x55; 16];
 
-const ENTRY: usize = 32;
-const ENTRIES_PER_BLOCK: usize = BLOCK / ENTRY;
-const FILE_DATA: u8 = 0x33;
-const FILE_GAME: u8 = 0xCC;
-const FAT_FREE: u16 = 0xFFFC;
-const FAT_END: u16 = 0xFFFA;
+pub(super) const ENTRY: usize = 32;
+pub(super) const ENTRIES_PER_BLOCK: usize = BLOCK / ENTRY;
+pub(super) const FILE_DATA: u8 = 0x33;
+pub(super) const FILE_GAME: u8 = 0xCC;
+pub(super) const FAT_FREE: u16 = 0xFFFC;
+pub(super) const FAT_END: u16 = 0xFFFA;
 /// Icons are 32 by 32.
 pub const ICON_SIDE: usize = 32;
 
-fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+pub(super) fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     bytes
         .get(offset..offset + 2)
         .map_or(0, |pair| u16::from_le_bytes([pair[0], pair[1]]))
 }
 
-fn block(card: &[u8], number: usize) -> &[u8] {
+pub(super) fn block(card: &[u8], number: usize) -> &[u8] {
     &card[number * BLOCK..(number + 1) * BLOCK]
 }
 
@@ -42,27 +42,29 @@ pub fn detect(bytes: &[u8]) -> bool {
     bytes.len() == VMU_BYTES && bytes[VMU_ROOT_OFFSET..].starts_with(&VMU_ROOT_MARK)
 }
 
-struct Entry {
-    name: String,
-    game: bool,
-    protected: bool,
-    blocks: usize,
+pub(super) struct Entry {
+    /// The directory record as the card holds it.
+    pub(super) record: [u8; ENTRY],
+    pub(super) name: String,
+    pub(super) game: bool,
+    pub(super) protected: bool,
+    pub(super) blocks: usize,
     /// Block inside the file where the save's header is.
-    header_block: usize,
-    modified: Option<String>,
-    data: Vec<u8>,
-    chain: Vec<usize>,
-    intact: bool,
+    pub(super) header_block: usize,
+    pub(super) modified: Option<String>,
+    pub(super) data: Vec<u8>,
+    pub(super) chain: Vec<usize>,
+    pub(super) intact: bool,
 }
 
-struct Card {
-    entries: Vec<Entry>,
-    user_blocks: usize,
-    free_blocks: usize,
+pub(super) struct Card {
+    pub(super) entries: Vec<Entry>,
+    pub(super) user_blocks: usize,
+    pub(super) free_blocks: usize,
 }
 
 /// `None` when the root block describes an impossible layout.
-fn parse(card: &[u8]) -> Option<Card> {
+pub(super) fn parse(card: &[u8]) -> Option<Card> {
     if !detect(card) {
         return None;
     }
@@ -97,6 +99,7 @@ fn parse(card: &[u8]) -> Option<Card> {
             }
             let intact = blocks > 0 && chain.len() == blocks && at == FAT_END;
             entries.push(Entry {
+                record: record.try_into().ok()?,
                 name: file_name(&record[4..16]),
                 game: record[0] == FILE_GAME,
                 protected: record[1] == 0xFF,
@@ -121,7 +124,7 @@ fn parse(card: &[u8]) -> Option<Card> {
     })
 }
 
-fn file_name(field: &[u8]) -> String {
+pub(super) fn file_name(field: &[u8]) -> String {
     let (text, _, _) = encoding_rs::SHIFT_JIS.decode(field);
     text.trim_end_matches(['\0', ' '])
         .chars()
@@ -320,11 +323,16 @@ pub(super) fn report(path: &Path, bytes: &[u8], sha256: String) -> CardReport {
         saves,
         free_space,
         readers_agree: None,
-        export_format: None,
-        import_formats: Vec::new(),
+        export_format: (health == CardHealth::Healthy).then_some("vms"),
+        import_formats: if health == CardHealth::Healthy {
+            vec!["vms"]
+        } else {
+            Vec::new()
+        },
         notes,
         unsupported: vec![
-            "Copying single saves in and out of a VMU is not available yet.".to_string(),
+            "Mini-games are not imported; a save is exported as .vms with a .vmi beside it."
+                .to_string(),
         ],
     }
 }
