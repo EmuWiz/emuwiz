@@ -685,7 +685,7 @@ pub(super) fn show_mods_page(
                     if game.dat_exact.is_some() {
                         // Verified by its saved exact match, but mod/cheat matching keys on
                         // the game's own identity data, which this file does not provide.
-                        ui.label("This game is verified. Matching its mods and cheats also needs the game's own identity data (such as a title ID), which EmuWiz could not read from this file.");
+                        ui.label("This game is verified. Changes made to this exact file are listed above; matching other mods and cheats also needs the game's own identity data (such as a title ID), which EmuWiz could not read from this file.");
                         if ui.button("View evidence").clicked() { destination = Some(Route::ReviewIdentity(game.archive.id)); }
                     } else {
                         ui.label("We need to identify this game before cheats or mods can be matched safely.");
@@ -840,16 +840,29 @@ fn show_cheatbase(
 pub(super) enum GameScope {
     NoGame,
     IdentityUnavailable,
-    /// The catalogue verifies this game's file, but recorded changes are matched
-    /// by a game ID or serial that this kind of game does not have.
-    VerifiedWithoutModId,
+    /// The catalogue verifies this game's file but it has no serial or game ID:
+    /// its recorded changes are the ones made for this file's content (its
+    /// SHA-256 where the library holds one), which survives renames and moves.
+    /// The path is only where the file is now: it decides when either side has
+    /// no hash.
+    VerifiedFile {
+        path: String,
+        sha256: Option<String>,
+    },
     Identified(String),
 }
 
 pub(super) fn game_scope(game: Option<&crate::gui_v2::library::Game>) -> GameScope {
     match (game, selected_identity(game)) {
         (None, _) => GameScope::NoGame,
-        (Some(game), None) if game.dat_exact.is_some() => GameScope::VerifiedWithoutModId,
+        (Some(game), None) if game.dat_exact.is_some() => GameScope::VerifiedFile {
+            path: game.archive.absolute_path.to_string_lossy().into_owned(),
+            sha256: game
+                .dat_exact_hashes
+                .as_ref()
+                .and_then(|hashes| hashes.sha256.as_deref())
+                .map(str::to_ascii_lowercase),
+        },
         (Some(_), None) => GameScope::IdentityUnavailable,
         (Some(_), Some(identity)) => GameScope::Identified(identity),
     }
@@ -867,8 +880,6 @@ enum GlanceCaveat {
 enum Glance {
     NeedGame,
     NeedIdentity,
-    /// Verified by the catalogue, but with no game ID or serial to match changes to.
-    NoModId,
     Loading,
     Unavailable,
     Counts {
@@ -888,12 +899,11 @@ fn glance(
     loading: bool,
     refresh_failed: bool,
 ) -> Glance {
-    let identity = match scope {
+    match scope {
         GameScope::NoGame => return Glance::NeedGame,
         GameScope::IdentityUnavailable => return Glance::NeedIdentity,
-        GameScope::VerifiedWithoutModId => return Glance::NoModId,
-        GameScope::Identified(identity) => identity,
-    };
+        GameScope::VerifiedFile { .. } | GameScope::Identified(_) => {}
+    }
     let Some(history) = history else {
         return if loading {
             Glance::Loading
@@ -904,7 +914,7 @@ fn glance(
     let receipts: Vec<&ModReceiptSummary> = history
         .receipts
         .iter()
-        .filter(|receipt| receipt.verified_identity.as_deref() == Some(identity.as_str()))
+        .filter(|receipt| receipt_is_for(receipt, scope))
         .collect();
     let caveat = if !history.complete {
         Some(GlanceCaveat::Incomplete)
@@ -941,9 +951,6 @@ fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
             }
             Glance::NeedIdentity => {
                 ui.label("This game's identity is unavailable, so recorded changes cannot be matched to it. No counts are shown.");
-            }
-            Glance::NoModId => {
-                ui.label("This game is verified, but changes are recorded against a game ID or serial that this kind of game does not have, so none are recorded for it.");
             }
             Glance::Loading => {
                 ui.label("Reading change history… counts will appear when it has loaded.");
@@ -1161,14 +1168,30 @@ fn for_game<'a>(
     history: &'a ModHistory,
     game: Option<&crate::gui_v2::library::Game>,
 ) -> Vec<&'a ModReceiptSummary> {
-    match selected_identity(game) {
-        Some(identity) => history
+    match game_scope(game) {
+        GameScope::NoGame => history.receipts.iter().collect(),
+        GameScope::IdentityUnavailable => Vec::new(),
+        scope => history
             .receipts
             .iter()
-            .filter(|receipt| receipt.verified_identity.as_deref() == Some(identity.as_str()))
+            .filter(|receipt| receipt_is_for(receipt, &scope))
             .collect(),
-        None if game.is_some() => Vec::new(),
-        None => history.receipts.iter().collect(),
+    }
+}
+
+/// Whether a recorded change was made for this game: by its serial or game ID,
+/// or, for a game the catalogue verified without one, for exactly its file.
+fn receipt_is_for(receipt: &ModReceiptSummary, scope: &GameScope) -> bool {
+    match scope {
+        GameScope::Identified(identity) => {
+            receipt.verified_identity.as_deref() == Some(identity.as_str())
+        }
+        GameScope::VerifiedFile { path, sha256 } => match (sha256, &receipt.base_sha256) {
+            // The same content is the same game, wherever the file is now.
+            (Some(game), Some(made_for)) => game.eq_ignore_ascii_case(made_for),
+            _ => receipt.selected_archive.as_deref() == Some(path.as_str()),
+        },
+        GameScope::NoGame | GameScope::IdentityUnavailable => false,
     }
 }
 
@@ -1586,10 +1609,6 @@ mod tests {
             glance(Some(&empty), &GameScope::IdentityUnavailable, false, false),
             Glance::NeedIdentity
         );
-        assert_eq!(
-            glance(Some(&empty), &GameScope::VerifiedWithoutModId, false, false),
-            Glance::NoModId
-        );
         assert_eq!(glance(None, &scope(), true, false), Glance::Loading);
         assert_eq!(glance(None, &scope(), false, true), Glance::Unavailable);
         assert!(matches!(
@@ -1621,6 +1640,68 @@ mod tests {
                 recorded: 3,
                 undo_candidates: 1,
                 with_conflicts: 1,
+                caveat: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_catalogue_verified_game_counts_the_changes_made_for_its_own_file() {
+        use archivefs_core::mod_history::ModRollbackStatus as R;
+        let hash = |c: char| c.to_string().repeat(64);
+        // Made for this file where it is now, with no hash recorded.
+        let mut by_path = receipt("1", "hackhash:x:y", R::ReadyToUndo, false);
+        by_path.selected_archive = Some("/roms/Game.sfc".into());
+        // Made for the same content when the file lived elsewhere.
+        let mut moved = receipt("4", "hackhash:x:y", R::ReadyToUndo, false);
+        moved.selected_archive = Some("/old/Game (USA).sfc".into());
+        moved.base_sha256 = Some(hash('a').to_uppercase());
+        // Made for another region's file at the same path: other content.
+        let mut other_region = receipt("2", "hackhash:x:y", R::ReadyToUndo, false);
+        other_region.selected_archive = Some("/roms/Game.sfc".into());
+        other_region.base_sha256 = Some(hash('b'));
+        let mut other_file = receipt("5", "hackhash:x:y", R::ReadyToUndo, false);
+        other_file.selected_archive = Some("/roms/Other.sfc".into());
+        let older = receipt("3", "hackhash:x:y", R::ReadyToUndo, false);
+        let history = ModHistory {
+            complete: true,
+            receipts: vec![by_path, moved, other_region, other_file, older],
+            problems: vec![],
+        };
+        let scope = GameScope::VerifiedFile {
+            path: "/roms/Game.sfc".into(),
+            sha256: Some(hash('a')),
+        };
+        assert_eq!(
+            glance(Some(&history), &scope, false, false),
+            Glance::Counts {
+                recorded: 2,
+                undo_candidates: 2,
+                with_conflicts: 0,
+                caveat: None
+            }
+        );
+        // Without a hash for the game, the path is all there is to go by.
+        let no_hash = GameScope::VerifiedFile {
+            path: "/roms/Game.sfc".into(),
+            sha256: None,
+        };
+        assert!(matches!(
+            glance(Some(&history), &no_hash, false, false),
+            Glance::Counts { recorded: 2, .. }
+        ));
+        // A game with a game ID is never matched by file alone.
+        assert_eq!(
+            glance(
+                Some(&history),
+                &GameScope::Identified("hackhash:x:y".into()),
+                false,
+                false
+            ),
+            Glance::Counts {
+                recorded: 5,
+                undo_candidates: 5,
+                with_conflicts: 0,
                 caveat: None
             }
         );
@@ -1664,7 +1745,6 @@ mod tests {
         for g in [
             glance(Some(&history), &scope(), false, false),
             Glance::NeedIdentity,
-            Glance::NoModId,
             Glance::Loading,
         ] {
             let context = egui::Context::default();

@@ -3525,12 +3525,36 @@ fn gui_v2_library_search_platform_filter_attention_and_empty_platform() {
 }
 
 #[test]
-fn gui_v2_mods_say_a_catalogue_verified_game_has_no_mod_id_not_that_it_is_unverified() {
+fn gui_v2_mods_attribute_changes_to_a_catalogue_verified_game_by_its_file() {
     use crate::gui_v2::mods::{GameScope, game_scope};
     let mut verified = Game::from_archive(archive(1, "Verified", Some("SNES")));
     assert_eq!(game_scope(Some(&verified)), GameScope::IdentityUnavailable);
     verified.dat_exact = Some(None);
-    assert_eq!(game_scope(Some(&verified)), GameScope::VerifiedWithoutModId);
+    let path = verified
+        .archive
+        .absolute_path
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        game_scope(Some(&verified)),
+        GameScope::VerifiedFile {
+            path: path.clone(),
+            sha256: None
+        }
+    );
+    verified.dat_exact_hashes = Some(
+        archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+            sha256: Some("AB".repeat(32)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        game_scope(Some(&verified)),
+        GameScope::VerifiedFile {
+            path,
+            sha256: Some("ab".repeat(32))
+        }
+    );
     assert_eq!(game_scope(None), GameScope::NoGame);
 }
 

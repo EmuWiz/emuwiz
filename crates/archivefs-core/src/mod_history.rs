@@ -149,6 +149,17 @@ pub struct ModReceiptSummary {
     pub activation_group: Option<String>,
     #[serde(default)]
     pub conflict_kinds: Vec<String>,
+    /// The game file this change was made for, as the transaction recorded it.
+    /// Lets a game verified only by its catalogue match (no serial or game ID)
+    /// find its own changes. Missing on older receipts by design.
+    #[serde(default)]
+    pub selected_archive: Option<String>,
+    /// SHA-256 of the game file the change was made for, where the transaction
+    /// verified it (ROM-hack patches do). It follows the game through renames
+    /// and moves, so it is what identifies the game; the path is only where it
+    /// was. Missing on older receipts by design.
+    #[serde(default)]
+    pub base_sha256: Option<String>,
 }
 
 impl ModReceiptSummary {
@@ -178,7 +189,16 @@ impl ModReceiptSummary {
         let mut unchanged = 0;
         let mut notes = Vec::new();
         let mut destinations = BTreeSet::new();
+        let mut base_sha256 = None;
         for entry in &journal.entries {
+            if let Some(crate::patch_manager::SharedContentVerification::HackHashPatch {
+                base_hash,
+                ..
+            }) = &entry.plan_entry.content_verification
+            {
+                base_sha256 = base_sha256
+                    .or_else(|| nonempty(base_hash).map(|hash| hash.to_ascii_lowercase()));
+            }
             source_paths.insert(entry.plan_entry.selected_archive.display.clone());
             source_digests.insert(entry.plan_entry.source_digest.clone());
             destinations.insert(format!(
@@ -227,6 +247,8 @@ impl ModReceiptSummary {
             effective_order: None,
             activation_group: None,
             conflict_kinds: Vec::new(),
+            selected_archive: nonempty(&journal.context.selected_archive.display),
+            base_sha256,
         })
     }
 
@@ -272,6 +294,8 @@ impl ModReceiptSummary {
             effective_order: None,
             activation_group: None,
             conflict_kinds: Vec::new(),
+            selected_archive: None,
+            base_sha256: None,
         }
     }
 
@@ -368,6 +392,8 @@ impl ModReceiptSummary {
             effective_order: None,
             activation_group: None,
             conflict_kinds: Vec::new(),
+            selected_archive: None,
+            base_sha256: None,
         }
     }
 
@@ -439,6 +465,8 @@ impl ModReceiptSummary {
                     })
                     .map(|c| format!("{:?}", c.kind))
                     .collect(),
+                selected_archive: None,
+                base_sha256: None,
             })
             .collect()
     }
@@ -953,8 +981,55 @@ mod tests {
         .unwrap();
         assert_eq!(value.kind, ModKind::Rpcs3Ordinary);
         assert_eq!(value.verified_identity.as_deref(), Some("BLUS12345"));
+        // The game file the change was made for is kept, for games that have no ID.
+        assert_eq!(
+            value.selected_archive.as_deref(),
+            Some("/mods/last-of-us.zip")
+        );
+        assert_eq!(value.base_sha256, None);
         assert_eq!(value.files_created, 1);
         assert_eq!(value.rollback, ModRollbackStatus::ReadyToUndo);
+    }
+
+    #[test]
+    fn a_rom_hack_receipt_keeps_the_hash_of_the_game_file_it_was_made_for() {
+        let mut hack = journal(
+            "hack-1",
+            10,
+            "Game (hack).sfc",
+            SharedApplyOutcome::InstalledNew,
+        );
+        hack.entries[0].plan_entry.content_verification = Some(
+            crate::patch_manager::SharedContentVerification::HackHashPatch {
+                base_hash: "AB".repeat(32),
+                patch_hash: "c".repeat(64),
+                expected_output_sha1: String::new(),
+                expected_output_md5: String::new(),
+                expected_output_crc32: String::new(),
+                expected_output_hash: "d".repeat(64),
+                provider_snapshot_hash: String::new(),
+                tool: "test".into(),
+                provenance: None,
+            },
+        );
+        let value = ModReceiptSummary::from_shared_journal(
+            &hack,
+            None,
+            Path::new("/backups"),
+            &preview(
+                "hack-1",
+                "Game (hack).sfc",
+                SharedRollbackOutcome::Available,
+            ),
+        )
+        .unwrap();
+        assert_eq!(value.base_sha256.as_deref(), Some("ab".repeat(32).as_str()));
+        // An older receipt, written before the field existed, still reads.
+        let mut json = serde_json::to_value(&value).unwrap();
+        json.as_object_mut().unwrap().remove("base_sha256");
+        json.as_object_mut().unwrap().remove("selected_archive");
+        let older: ModReceiptSummary = serde_json::from_value(json).unwrap();
+        assert_eq!((older.base_sha256, older.selected_archive), (None, None));
     }
 
     #[test]
