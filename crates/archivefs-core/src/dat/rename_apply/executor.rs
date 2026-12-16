@@ -961,9 +961,6 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     })
 }
 
-/// Rejects plans whose classification provenance is missing or differs from
-/// the current classifier. This check is intentionally performed before any
-/// journal write or filesystem mutation.
 thread_local! {
     static WINDOWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -1137,6 +1134,9 @@ fn next_checkpoint_covers(
         && !super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id)
 }
 
+/// Rejects plans whose classification provenance is missing or differs from
+/// the current classifier. This check is intentionally performed before any
+/// journal write or filesystem mutation.
 pub(crate) fn validate_classifier_version(plan_version: Option<&str>) -> Result<(), ApplyError> {
     let current = crate::dat::classification::CLASSIFIER_VERSION;
     if plan_version == Some(current) {
