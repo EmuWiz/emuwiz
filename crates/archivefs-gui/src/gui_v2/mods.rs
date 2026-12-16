@@ -753,8 +753,22 @@ pub(super) fn show_mods_page(
                         state.history_error.is_some(),
                     ),
                 );
+                if matches!(
+                    state.file_hash,
+                    Some(FileHash { state: FileHashState::Failed(_), .. })
+                ) && ui.button("Try again").clicked()
+                {
+                    state.file_hash = None;
+                }
                 if let Some(history) = &state.history {
-                    let other = changes_for_other_file_here(history, &scope);
+                    let (other, older) = changes_not_attached_here(history, &scope);
+                    if older > 0 {
+                        ui.label(if older == 1 {
+                            "1 older change at this location has no file fingerprint, so it is not attached to this game.".to_string()
+                        } else {
+                            format!("{older} older changes at this location have no file fingerprint, so they are not attached to this game.")
+                        });
+                    }
                     if other > 0 {
                         ui.label(format!(
                             "{other} earlier {} at this location {} made for a different file (another version or region, or a replaced ROM), so {} not listed for this game.",
@@ -897,6 +911,11 @@ pub(super) enum GameScope {
     FileHashNeeded {
         path: String,
     },
+    /// The game's file is a container (zip, 7z, rar): its own hash can never
+    /// equal the hash of the ROM inside, so nothing can be matched to it.
+    InsideArchive {
+        path: String,
+    },
     /// That hash could not be worked out; nothing is matched meanwhile.
     FileUnavailable {
         path: String,
@@ -927,6 +946,7 @@ pub(super) fn game_scope(game: Option<&crate::gui_v2::library::Game>) -> GameSco
                     path,
                     sha256: sha256.to_ascii_lowercase(),
                 },
+                None if is_container(&path) => GameScope::InsideArchive { path },
                 None => GameScope::FileHashNeeded { path },
             }
         }
@@ -949,6 +969,8 @@ enum Glance {
     NeedIdentity,
     /// The selected game's file is being hashed, once, to find its changes.
     CheckingFile,
+    /// The game sits inside an archive, so its changes cannot be matched.
+    InsideArchive,
     /// The selected game's file could not be hashed.
     FileUnavailable(String),
     Loading,
@@ -974,6 +996,7 @@ fn glance(
         GameScope::NoGame => return Glance::NeedGame,
         GameScope::IdentityUnavailable => return Glance::NeedIdentity,
         GameScope::FileHashNeeded { .. } => return Glance::CheckingFile,
+        GameScope::InsideArchive { .. } => return Glance::InsideArchive,
         GameScope::FileUnavailable { reason, .. } => {
             return Glance::FileUnavailable(reason.clone());
         }
@@ -1107,6 +1130,9 @@ fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
             }
             Glance::CheckingFile => {
                 ui.label("Checking this game's file once, so its recorded changes can be matched to exactly this game. No counts are shown yet.");
+            }
+            Glance::InsideArchive => {
+                ui.label("This game is inside an archive, so changes made to it cannot be matched to it here. No counts are shown; the History page still lists every change.");
             }
             Glance::FileUnavailable(reason) => {
                 ui.label(format!("This game's file could not be checked ({reason}), so recorded changes cannot be matched to it. No counts are shown."));
@@ -1323,11 +1349,24 @@ fn selected_identity(game: Option<&crate::gui_v2::library::Game>) -> Option<Stri
     })
 }
 
+/// A file that holds the game rather than being it.
+fn is_container(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["zip", "7z", "rar", "gz", "tar"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
 fn for_scope<'a>(history: &'a ModHistory, scope: &GameScope) -> Vec<&'a ModReceiptSummary> {
     match scope {
         GameScope::NoGame => history.receipts.iter().collect(),
         GameScope::IdentityUnavailable
         | GameScope::FileHashNeeded { .. }
+        | GameScope::InsideArchive { .. }
         | GameScope::FileUnavailable { .. } => Vec::new(),
         scope => history
             .receipts
@@ -1337,24 +1376,27 @@ fn for_scope<'a>(history: &'a ModHistory, scope: &GameScope) -> Vec<&'a ModRecei
     }
 }
 
-/// How many recorded changes were made for a different file at this game's
-/// path (another version or region, or a replaced ROM). They are never listed
-/// for this game: a path is where a file is, not which game it is.
-fn changes_for_other_file_here(history: &ModHistory, scope: &GameScope) -> usize {
+/// Recorded changes at this game's path that are not attached to it: made for
+/// a different file there (another version or region, or a replaced ROM), and
+/// older ones with no file fingerprint at all. A path is where a file is, not
+/// which game it is.
+fn changes_not_attached_here(history: &ModHistory, scope: &GameScope) -> (usize, usize) {
     let GameScope::VerifiedFile { path, sha256 } = scope else {
-        return 0;
+        return (0, 0);
     };
-    history
+    let here = history
         .receipts
         .iter()
-        .filter(|receipt| {
-            receipt.selected_archive.as_deref() == Some(path.as_str())
-                && receipt
-                    .base_sha256
-                    .as_deref()
-                    .is_some_and(|made_for| !made_for.eq_ignore_ascii_case(sha256))
-        })
-        .count()
+        .filter(|receipt| receipt.selected_archive.as_deref() == Some(path.as_str()));
+    let (mut different, mut unfingerprinted) = (0, 0);
+    for receipt in here {
+        match receipt.base_sha256.as_deref() {
+            Some(made_for) if !made_for.eq_ignore_ascii_case(sha256) => different += 1,
+            None => unfingerprinted += 1,
+            Some(_) => {}
+        }
+    }
+    (different, unfingerprinted)
 }
 
 /// Whether a recorded change was made for this game: by its serial or game ID,
@@ -1373,6 +1415,7 @@ fn receipt_is_for(receipt: &ModReceiptSummary, scope: &GameScope) -> bool {
         GameScope::NoGame
         | GameScope::IdentityUnavailable
         | GameScope::FileHashNeeded { .. }
+        | GameScope::InsideArchive { .. }
         | GameScope::FileUnavailable { .. } => false,
     }
 }
@@ -1854,7 +1897,8 @@ mod tests {
             }
         );
         // The other region's change is reported as such, never attached.
-        assert_eq!(changes_for_other_file_here(&history, &scope), 1);
+        // The unhashed older change at this path is reported too, never attached.
+        assert_eq!(changes_not_attached_here(&history, &scope), (1, 1));
         // Until the file is hashed, or if it cannot be, nothing is counted.
         let waiting = GameScope::FileHashNeeded {
             path: "/roms/Game.sfc".into(),
@@ -1864,6 +1908,14 @@ mod tests {
             Glance::CheckingFile
         );
         assert!(for_scope(&history, &waiting).is_empty());
+        let inside = GameScope::InsideArchive {
+            path: "/roms/Game.zip".into(),
+        };
+        assert_eq!(
+            glance(Some(&history), &inside, false, false),
+            Glance::InsideArchive
+        );
+        assert!(is_container("/roms/Game.ZIP") && !is_container("/roms/Game.sfc"));
         // A game with a game ID is never matched by file alone.
         assert_eq!(
             glance(
