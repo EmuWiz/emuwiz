@@ -144,6 +144,7 @@ pub mod input_projection;
 pub mod integration;
 pub mod mame_command;
 pub mod mame_execution;
+pub mod mame_software;
 pub mod media_handoff;
 pub mod multidisc_launch;
 pub mod multidisc_saves;
