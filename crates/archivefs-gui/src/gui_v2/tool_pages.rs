@@ -200,12 +200,13 @@ impl App {
                 let wanted = self
                     .active_game
                     .and_then(|id| self.library.game(id).map(|game| (id, game.title.clone())));
+                self.ensure_artwork_index();
                 let state = &mut self.tools.save_manager;
                 state.follow(&self.library);
                 if let Some((id, title)) = wanted {
                     state.start_on_game(id, &title);
                 }
-                match show(ui, state) {
+                match show(ui, state, &mut self.artwork) {
                     Some(Request::OpenGame(id)) => self.go(super::routes::Route::Game(id)),
                     Some(Request::OpenCard(path)) => {
                         self.tools.memory_cards.open(ui.ctx(), path);
