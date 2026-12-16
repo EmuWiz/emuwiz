@@ -3535,12 +3535,10 @@ fn gui_v2_mods_attribute_changes_to_a_catalogue_verified_game_by_its_file() {
         .absolute_path
         .to_string_lossy()
         .into_owned();
+    // No stored hash: the one file is hashed before anything is matched.
     assert_eq!(
         game_scope(Some(&verified)),
-        GameScope::VerifiedFile {
-            path: path.clone(),
-            sha256: None
-        }
+        GameScope::FileHashNeeded { path: path.clone() }
     );
     verified.dat_exact_hashes = Some(
         archivefs_core::dat::library_identity_summary::LibraryItemHashes {
@@ -3552,7 +3550,7 @@ fn gui_v2_mods_attribute_changes_to_a_catalogue_verified_game_by_its_file() {
         game_scope(Some(&verified)),
         GameScope::VerifiedFile {
             path,
-            sha256: Some("ab".repeat(32))
+            sha256: "ab".repeat(32)
         }
     );
     assert_eq!(game_scope(None), GameScope::NoGame);
