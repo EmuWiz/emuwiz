@@ -72,6 +72,8 @@ pub(super) struct State {
     cancel: Option<Arc<AtomicBool>>,
     /// New evidence was saved: the library must be read again.
     saved: bool,
+    /// The "Technical details" under the plain sentence are open.
+    pub(super) details: bool,
 }
 
 pub(super) fn reason_text(status: SavedDatEvidenceStatus) -> &'static str {
@@ -392,7 +394,13 @@ impl State {
             match &self.stage {
                 Stage::NotLoaded | Stage::Listing => {}
                 Stage::Listed(plan) => {
-                    show_plan(ui, plan);
+                    ui.label(plain_line(plan));
+                    let header = egui::CollapsingHeader::new("Technical details")
+                        .open(Some(self.details))
+                        .show(ui, |ui| show_plan(ui, plan));
+                    if header.header_response.clicked() {
+                        self.details = !self.details;
+                    }
                     if plan.games() > 0
                         && super::pages::primary(ui, &format!("Check {} again", games(plan.games())))
                     {
@@ -539,6 +547,19 @@ fn show_groups(ui: &mut egui::Ui, plan: &ReauditPlan) {
         "• {} do not apply to their game (old results from another system's catalogue; kept as they are, nothing to check)",
         count(tally.not_applicable)
     ));
+}
+
+/// The one sentence a person needs; the counts and reasons sit under
+/// "Technical details".
+fn plain_line(plan: &ReauditPlan) -> String {
+    match plan.games() {
+        0 => "Nothing needs checking again right now.".to_string(),
+        1 => "1 saved check is out of date; press Check again.".to_string(),
+        n => format!(
+            "{} saved checks are out of date; press Check again.",
+            count(n)
+        ),
+    }
 }
 
 fn show_plan(ui: &mut egui::Ui, plan: &ReauditPlan) {
