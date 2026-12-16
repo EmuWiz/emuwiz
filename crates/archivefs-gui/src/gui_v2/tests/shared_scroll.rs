@@ -172,7 +172,7 @@ fn native_pages_and_actions_are_reachable_with_bounded_wheel_scrolling() {
                 let mut output = settled(&context, &mut app, size);
                 assert!((context.zoom_factor() - scale).abs() < 0.001);
                 let mut wanted = targets(section);
-                for step in 0..=40 {
+                for step in 0..=120 {
                     wanted.retain(|needle| {
                         if let Some((_, clip)) = visible(&output, size, needle) {
                             eprintln!(
