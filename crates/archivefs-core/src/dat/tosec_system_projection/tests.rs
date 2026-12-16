@@ -454,3 +454,15 @@ fn the_c16_plus4_list_belongs_to_both_ted_machines_and_never_to_the_c64() {
         );
     }
 }
+
+#[test]
+fn the_legacy_pc_9801_id_resolves_to_the_pc_98_row() {
+    for platform in ["PC-98", "NEC PC-9801"] {
+        match tosec_systems_for_platform(Some(platform)) {
+            TosecSystemsForPlatform::Systems(systems) => {
+                assert_eq!(systems, ["NEC PC-9801", "NEC PC-9821"], "{platform}")
+            }
+            other => panic!("{platform}: {other:?}"),
+        }
+    }
+}
