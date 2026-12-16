@@ -481,7 +481,7 @@ impl App {
                         if ui
                             .add_sized(
                                 [ui.available_width(), 40.0],
-                                egui::Button::new("Browse & Play")
+                                egui::Button::new("Game Library")
                                     .selected(matches!(
                                         self.router.current,
                                         Route::BrowsePlay | Route::BrowsePlayGame(_)
@@ -1395,7 +1395,7 @@ impl App {
         }
         let family = family_for_route(&self.router.current);
         let title = match &self.router.current {
-            Route::BrowsePlay | Route::BrowsePlayGame(_) => "Browse & Play",
+            Route::BrowsePlay | Route::BrowsePlayGame(_) => "Game Library",
             // The title is the first thing in the page body (and in the
             // breadcrumb); repeating it as the page heading made it appear twice.
             Route::Game(id) => self
@@ -1673,9 +1673,9 @@ impl App {
         }
         self.home_hero(ui);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(theme::card_title("Browse & Play"));
+            ui.label(theme::card_title("Game Library"));
             ui.label("A simple game-first view for platforms, artwork and launching.");
-            if primary(ui, "Browse & Play") {
+            if primary(ui, "Game Library") {
                 self.go(Route::BrowsePlay);
             }
         });

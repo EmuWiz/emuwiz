@@ -1174,7 +1174,8 @@ impl App {
         }
         if self.one_per_game.index().is_none() && self.one_per_game.busy() {
             ui.spinner();
-            ui.label("Working out which files are the same game…");
+            ui.label("Grouping games…")
+                .on_hover_text("Working out which files are the same game.");
         } else if let Some((_, error)) = self.one_per_game.failed.as_ref().filter(|(sources, _)| {
             self.one_per_game
                 .current
