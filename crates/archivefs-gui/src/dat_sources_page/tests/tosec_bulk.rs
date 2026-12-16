@@ -160,9 +160,9 @@ fn zero_selected_disables_staging_without_an_error() {
     ));
     assert!(rendered_text_contains(
         &output,
-        "Select at least one DAT group first."
+        "Tick at least one group of catalogues first."
     ));
-    assert!(!rendered_text_contains(&output, "Stage 0"));
+    assert!(!rendered_text_contains(&output, "Add 0 selected"));
 
     // Even if the action arrives anyway it is a quiet no-op, not a banner.
     page.apply(DatSourcesPageAction::ApplyTosecSelection { pack_id });
@@ -191,7 +191,10 @@ fn bulk_enable_changes_selection_only_and_does_not_stage_or_touch_files() {
         &output,
         "23 DATs found · 23 selected"
     ));
-    assert!(rendered_text_contains(&output, "Stage 23 selected DATs"));
+    assert!(rendered_text_contains(
+        &output,
+        "Add 23 selected catalogues"
+    ));
 }
 
 #[test]

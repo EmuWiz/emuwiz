@@ -104,6 +104,14 @@ pub(crate) fn plain_result(result: &Result<ManagedDatUpdateOutcome, String>) -> 
                 .into(),
             true,
         ),
+        Ok(ManagedDatUpdateOutcome::Failed {
+            kind: ManagedDatUpdateFailureKind::UnsupportedAcquisition,
+            ..
+        }) => (
+            "No automatic download exists for this one. Download it from the provider and use Import."
+                .into(),
+            false,
+        ),
         Ok(ManagedDatUpdateOutcome::Failed { kind, detail }) => {
             (managed_dat_failure_message(*kind, detail), true)
         }
@@ -282,6 +290,69 @@ impl DatSourcesPageState {
                 true
             }
         }
+    }
+
+    /// "Refresh catalogues": re-reads every imported pack's folder so the
+    /// counts and DAT lists match what is really there. Selections are kept.
+    pub(super) fn refresh_tosec_packs(&mut self) {
+        if self.is_busy() || self.tosec_load_error.is_some() {
+            return;
+        }
+        self.tosec_action_error = None;
+        let mut next = self.tosec_packs.clone();
+        let (mut lines, mut changed) = (Vec::new(), false);
+        for pack in next.iter_mut() {
+            if pack.availability() != PackAvailability::Available {
+                lines.push(format!(
+                    "{}: the folder is missing; nothing changed.",
+                    pack.pack_id
+                ));
+                continue;
+            }
+            match archivefs_core::dat::tosec_release_pack::suggest::refresh_pack(pack) {
+                Ok(done) => {
+                    lines.push(format!(
+                        "{}: {} catalogues found (was {}).{}",
+                        pack.pack_id,
+                        done.after,
+                        done.before,
+                        if done.dropped_groups > 0 {
+                            format!(
+                                " {} ticked group(s) no longer exist and were unticked.",
+                                done.dropped_groups
+                            )
+                        } else {
+                            String::new()
+                        }
+                    ));
+                    if done.pack != *pack {
+                        *pack = done.pack;
+                        changed = true;
+                    }
+                }
+                Err(error) => lines.push(format!("{}: {error}", pack.pack_id)),
+            }
+        }
+        if changed {
+            match archivefs_core::dat::tosec_release_pack::save_tosec_packs(
+                &self.tosec_packs_path,
+                &next,
+            ) {
+                Ok(()) => self.tosec_packs = next,
+                Err(error) => {
+                    self.tosec_action_error = Some(error.to_string());
+                    return;
+                }
+            }
+        }
+        self.update_all.pack_notice = Some(if lines.is_empty() {
+            "No catalogue packs to refresh.".to_string()
+        } else {
+            format!(
+                "{} Press Add selected catalogues to use any new ones.",
+                lines.join(" ")
+            )
+        });
     }
 
     /// One-step pack import: a downloaded TOSEC ZIP (or an extracted folder)
@@ -536,6 +607,17 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
                 action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
             }
         });
+        if widgets::action_button(
+            ui,
+            "Refresh catalogues",
+            widgets::ActionStyle::Secondary,
+            !view.background_busy && view.tosec_load_error.is_none() && !view.tosec_packs.is_empty(),
+        )
+        .on_hover_text("Re-reads your imported catalogue folders so the counts match what is really there. Your ticked choices and history are kept.")
+        .clicked()
+        {
+            action = Some(DatSourcesPageAction::RefreshCatalogues);
+        }
         if let Some(notice) = &view.pack_notice {
             ui.label(notice);
         }

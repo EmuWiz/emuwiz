@@ -1050,6 +1050,8 @@ pub(crate) struct ManagedDatTechnicalView {
 /// separate from the persisted state: no status text is updater authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ManagedDatStatusView {
+    /// No automatic download exists for this catalogue; it is added by hand.
+    ManualOnly,
     NotInstalled,
     Idle,
     Checking,
@@ -1106,6 +1108,11 @@ fn managed_dat_status_from_outcome(outcome: ManagedDatUpdateOutcome) -> ManagedD
         } => ManagedDatStatusView::RateLimited {
             retry_after_seconds,
         },
+        // Not a failure: this catalogue simply has no automatic download.
+        ManagedDatUpdateOutcome::Failed {
+            kind: ManagedDatUpdateFailureKind::UnsupportedAcquisition,
+            ..
+        } => ManagedDatStatusView::ManualOnly,
         ManagedDatUpdateOutcome::Failed { kind, detail } => ManagedDatStatusView::Failed {
             detail: managed_dat_failure_message(kind, &detail),
         },
@@ -2311,6 +2318,8 @@ pub(crate) enum DatSourcesPageAction {
     /// Check and update every managed catalogue; a failure in one never
     /// stops the others.
     UpdateAllManagedDats,
+    /// Re-read imported catalogue folders; keeps ticked choices.
+    RefreshCatalogues,
     /// A TOSEC pack ZIP or extracted folder in one step, with the groups for
     /// the person's own systems ticked.
     ImportTosecPackOneStep {
@@ -4623,6 +4632,7 @@ impl DatSourcesPageState {
             DatSourcesPageAction::ImportManagedFbneo { path } => self.import_managed_fbneo(path),
             DatSourcesPageAction::CheckAllDatUpdates => self.start_health_checks(None),
             DatSourcesPageAction::UpdateAllManagedDats => self.start_update_all(None),
+            DatSourcesPageAction::RefreshCatalogues => self.refresh_tosec_packs(),
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
                 self.import_pack_one_step(path);
             }
@@ -6036,7 +6046,7 @@ impl DatSourcesPageState {
         };
         if pack.selections.is_empty() {
             // Expected state, not a failure: the screen disables the button and
-            // says "Select at least one DAT group first."
+            // says "Tick at least one group of catalogues first."
             return;
         }
         // The saved list is only trusted once a fresh, complete listing of the
@@ -6095,14 +6105,14 @@ impl DatSourcesPageState {
         self.tosec_managed_error = None;
         let Some(candidate) = self.tosec_managed_staged.clone() else {
             self.tosec_action_error = Some(
-                "Stage the selected TOSEC groups and review the preview before activation."
+                "Add the selected catalogues and review the preview before you start using them."
                     .to_string(),
             );
             return;
         };
         if candidate.snapshot.pack_id != pack_id {
             self.tosec_action_error =
-                Some("The staged TOSEC pack no longer matches this selection.".to_string());
+                Some("The prepared TOSEC pack no longer matches this selection. Add the selected catalogues again.".to_string());
             return;
         }
         let expected_active = self
@@ -12063,7 +12073,7 @@ fn show_tosec_release_packs_section(
                     widgets::StatusTone::Pending,
                 ),
                 TosecRevisionComparison::Newer => (
-                    "Update available: staged release is newer",
+                    "A newer release is ready to use",
                     widgets::StatusTone::Success,
                 ),
                 TosecRevisionComparison::Same => {
@@ -12080,7 +12090,7 @@ fn show_tosec_release_packs_section(
             };
             widgets::status_badge(ui, comparison, tone);
             ui.label(format!(
-                "Staged preview: {} · {} DAT(s) · {} selected group(s) · {} bytes",
+                "Ready to use: {} · {} catalogue(s) · {} selected group(s) · {} bytes",
                 preview
                     .release_version
                     .as_deref()
@@ -12090,9 +12100,9 @@ fn show_tosec_release_packs_section(
                 preview.total_snapshot_bytes
             ));
             ui.label(if preview.differs_from_active {
-                "Staged content differs from the active snapshot. Activation is explicit."
+                "This differs from the release in use. Starting to use it is your choice."
             } else {
-                "Staged content matches the active snapshot."
+                "This is the same as the release in use."
             });
             let activation_allowed = !matches!(
                 preview.revision_comparison,
@@ -12100,7 +12110,7 @@ fn show_tosec_release_packs_section(
             );
             if widgets::action_button(
                 ui,
-                "Activate staged release",
+                "Start using this release",
                 widgets::ActionStyle::Primary,
                 !view.background_busy && activation_allowed,
             )
@@ -12307,7 +12317,7 @@ fn show_tosec_release_packs_section(
                         confirm.groups,
                         if confirm.groups == 1 { "" } else { "s" }
                     ));
-                    ui.label("This changes only EmuWiz's DAT selection. No game files will be modified, and nothing is staged until you press Stage.");
+                    ui.label("This changes only EmuWiz's DAT selection. No game files will be modified, and nothing is added until you press Add selected catalogues.");
                     ui.horizontal(|ui| {
                         if widgets::action_button(
                             ui,
@@ -12432,7 +12442,7 @@ fn show_tosec_release_packs_section(
             }
             if pack.selected_dat_count == 0 {
                 ui.label(
-                    egui::RichText::new("Select at least one DAT group first.")
+                    egui::RichText::new("Tick at least one group of catalogues first.")
                         .color(theme::muted(ui))
                         .small(),
                 );
@@ -12441,9 +12451,9 @@ fn show_tosec_release_packs_section(
                 if widgets::action_button(
                     ui,
                     if pack.selected_dat_count == 0 {
-                        "Stage selected DATs".to_string()
+                        "Add selected catalogues".to_string()
                     } else {
-                        format!("Stage {} selected DATs", pack.selected_dat_count)
+                        format!("Add {} selected catalogues", pack.selected_dat_count)
                     }
                     .as_str(),
                     widgets::ActionStyle::Primary,
@@ -12517,6 +12527,10 @@ fn managed_dat_status_presentation(status: &ManagedDatStatusView) -> (&str, widg
             widgets::StatusTone::Warning,
         ),
         ManagedDatStatusView::Disabled => ("Manual updates disabled", widgets::StatusTone::Pending),
+        ManagedDatStatusView::ManualOnly => (
+            "Add manually: download it from the provider, then Import",
+            widgets::StatusTone::Pending,
+        ),
         ManagedDatStatusView::Failed { .. } => ("Update failed", widgets::StatusTone::Blocked),
     }
 }
