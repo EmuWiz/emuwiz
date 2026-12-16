@@ -184,7 +184,14 @@ mod tests {
             EmulatorDownloadPageState::managed_specs()
                 .map(|s| s.id)
                 .collect::<Vec<_>>(),
-            vec!["pcsx2", "ppsspp", "rpcs3", "duckstation", "xemu", "amiberry"]
+            vec![
+                "pcsx2",
+                "ppsspp",
+                "rpcs3",
+                "duckstation",
+                "xemu",
+                "amiberry"
+            ]
         );
         assert_eq!(
             EmulatorDownloadPageState::managed_bootstrap_specs()
