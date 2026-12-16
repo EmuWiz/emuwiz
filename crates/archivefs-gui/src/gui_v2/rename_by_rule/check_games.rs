@@ -261,10 +261,11 @@ fn check_now(
             )?;
             add_report(&mut summary, &report);
         }
-        if !ran && first.already_checked == 0 {
-            if let Some(waiting) = first.waiting.first() {
-                note_waiting(&mut summary, waiting_text(&waiting.wait));
-            }
+        if !ran
+            && first.already_checked == 0
+            && let Some(waiting) = first.waiting.first()
+        {
+            note_waiting(&mut summary, waiting_text(&waiting.wait));
         }
     }
     Ok(summary)
