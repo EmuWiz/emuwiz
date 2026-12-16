@@ -6645,6 +6645,22 @@ fn lifecycle_fixture(
 }
 
 #[test]
+fn the_installed_emulator_count_is_emulators_not_installs() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::*;
+    let snapshot = super::environment::EnvironmentSnapshot {
+        lifecycle: vec![
+            // Two installs of one emulator, and one program family with
+            // several binaries: two emulators, six installations.
+            lifecycle_fixture("dolphin", InstalledCurrent, 2),
+            lifecycle_fixture("vice", InstalledCurrent, 4),
+            lifecycle_fixture("cemu", Missing, 0),
+        ],
+        ..super::environment::EnvironmentSnapshot::default()
+    };
+    assert_eq!(snapshot.installed_emulator_count(), 2);
+}
+
+#[test]
 fn setup_and_doctor_leads_with_problems_and_collapses_healthy_installations() {
     use archivefs_core::emulator_lifecycle::LifecycleState::*;
     let context = egui::Context::default();
