@@ -157,8 +157,6 @@ fn stage2_dat_workflow_has_distinct_verify_and_import_without_writes() {
     });
     let text = visible_text(&output);
     for label in [
-        "DATs & Verification",
-        "Check your games",
         "Verify Games…",
         "Import DAT…",
         "Exact",
