@@ -4263,7 +4263,7 @@ impl NativeWorkflows {
             status: SourceStatus::NotChecked,
             reason: "Optional local data; Game Library still works if artwork is missing.".into(),
             nature: SourceNature::Local,
-            action: Some("Open Artwork & Metadata"),
+            action: Some("Open Artwork"),
             target: Some(HubAction::ArtworkProviders),
             advanced: vec!["Local/project identity evidence remains authoritative.".into()],
         });
@@ -4276,7 +4276,7 @@ impl NativeWorkflows {
 
         let es_de_state = self.app.artwork_media.es_de_media.state();
         let (es_de_status, es_de_reason, es_de_advanced) = match es_de_state {
-            crate::es_de_media_state::EsDeProviderState::NotStarted => (SourceStatus::NotChecked, "ES-DE has not been checked yet. Open Artwork & Metadata to inspect the local ES-DE folder.".into(), vec!["Expected local folder: ~/ES-DE".into()]),
+            crate::es_de_media_state::EsDeProviderState::NotStarted => (SourceStatus::NotChecked, "ES-DE has not been checked yet. Open Artwork to inspect the local ES-DE folder.".into(), vec!["Expected local folder: ~/ES-DE".into()]),
             crate::es_de_media_state::EsDeProviderState::Loading => (SourceStatus::NotChecked, "Checking local ES-DE metadata and media references.".into(), Vec::new()),
             crate::es_de_media_state::EsDeProviderState::Ready(snapshot) => {
                 let count: usize = snapshot.indexes.iter().map(|index| index.entries.len()).sum();
@@ -4300,7 +4300,7 @@ impl NativeWorkflows {
             status: es_de_status,
             reason: es_de_reason,
             nature: SourceNature::Local,
-            action: Some("Check ES-DE in Artwork & Metadata"),
+            action: Some("Check ES-DE in Artwork"),
             target: Some(HubAction::ArtworkProviders),
             advanced: es_de_advanced,
         });
@@ -4381,7 +4381,7 @@ impl NativeWorkflows {
             "Stale" if romm.offline_browsing => "Using cached data. Refresh recommended.".into(),
             "Stale" => "RomM data is stale and may not be usable. Review the provider status.".into(),
             "Ready (offline)" => "Using the imported snapshot. RomM is currently unavailable; cached browsing still works.".into(),
-            "Not configured" => "RomM address and read-only token are not configured. Configure them in Artwork & Metadata.".into(),
+            "Not configured" => "RomM address and read-only token are not configured. Configure them in Artwork.".into(),
             "Disabled" => "The RomM source is disabled. Enable it in RomM setup to refresh data.".into(),
             "Enabled, nothing imported yet" => "RomM is configured. Connect in the browser to see its games; no import is needed.".into(),
             "Error" => "RomM reported a problem. Review the provider details under Advanced.".into(),
