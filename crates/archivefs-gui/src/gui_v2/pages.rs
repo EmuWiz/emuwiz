@@ -1774,6 +1774,24 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if !self.filter_inflight && self.filter_dirty.is_none() {
                 ui.label(format!("{} catalogued games shown", self.indices.len()));
+                // Home counts every game; this list leaves out the ones known to
+                // be missing unless asked. Say so, so the two figures agree.
+                if !self.filter.shows_missing() && self.filter.search.trim().is_empty() {
+                    let hidden: usize = if self.filter.platform.is_empty() {
+                        self.library.known_missing.values().sum()
+                    } else {
+                        self.library
+                            .known_missing
+                            .get(&self.filter.platform)
+                            .copied()
+                            .unwrap_or(0)
+                    };
+                    if hidden > 0 {
+                        ui.label(format!(
+                            "({hidden} more known to be missing; tick Show missing games to list them)"
+                        ));
+                    }
+                }
             }
             if self.filter_inflight || self.filter_dirty.is_some() {
                 ui.spinner();
