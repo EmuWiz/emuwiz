@@ -307,7 +307,7 @@ fn blue_history_page_shows_the_recovery_section_for_a_pinned_database() {
     app.go(Route::Section(Section::History));
     let started = Instant::now();
     let strings = loop {
-        let output = frame(&context, &mut app, [1280.0, 1100.0]);
+        let output = frame(&context, &mut app, [1280.0, 900.0]);
         let strings = text(&output);
         if strings.iter().any(|s| s == "Database restore completed") {
             break strings;

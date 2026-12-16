@@ -166,7 +166,7 @@ impl State {
         }
         ui.separator();
         ui.heading("Library imports");
-        ui.small("Each import EmuWiz made can be previewed and undone here. Undo only removes the records that import added; your games, saves and artwork are never touched.");
+        ui.small("Preview and undo imports here. Your games, saves and artwork are never touched.");
         ui.collapsing("Technical details", |ui| {
             ui.small("Committed native bounded imports only. Preview is read-only. Confirm removes only this batch's unchanged created database records and recorded platform assignments, all or nothing. No ROMs, saves, artwork, paths or emulator settings are modified. Older imports without durable receipts cannot be selectively undone.");
             if let Some(path) = &self.database {
