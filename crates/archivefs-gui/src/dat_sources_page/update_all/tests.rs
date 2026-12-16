@@ -118,3 +118,23 @@ fn a_failed_pack_import_removes_what_it_unpacked_so_a_retry_works() {
                 .contains("already imported")
     );
 }
+
+#[test]
+fn a_source_with_no_automatic_download_is_add_manually_not_failed() {
+    let outcome = ManagedDatUpdateOutcome::Failed {
+        kind: ManagedDatUpdateFailureKind::UnsupportedAcquisition,
+        detail: String::new(),
+    };
+    let (text, failed) = plain_result(&Ok(outcome.clone()));
+    assert!(!failed, "{text}");
+    assert!(text.contains("Import"));
+    assert_eq!(
+        managed_dat_status_from_outcome(outcome),
+        ManagedDatStatusView::ManualOnly
+    );
+    assert!(
+        managed_dat_status_presentation(&ManagedDatStatusView::ManualOnly)
+            .0
+            .starts_with("Add manually")
+    );
+}
