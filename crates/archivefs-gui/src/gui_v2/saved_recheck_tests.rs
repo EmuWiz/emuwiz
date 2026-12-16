@@ -88,6 +88,10 @@ fn settle(state: &mut State) {
 fn rendered(state: &mut State) -> String {
     // The counts and reasons sit under "Technical details"; these tests read them.
     state.details = true;
+    render(state)
+}
+
+fn render(state: &mut State) -> String {
     let context = egui::Context::default();
     crate::gui_v2::readable_style(&context);
     let output = context.run(egui::RawInput::default(), |context| {
@@ -532,18 +536,7 @@ fn remote_games_are_shown_as_skipped_and_included_only_by_count_and_size() {
 #[test]
 fn closed_the_card_gives_one_plain_sentence_and_hides_the_counts() {
     let mut state = listed(3, 2, 10);
-    let context = egui::Context::default();
-    crate::gui_v2::readable_style(&context);
-    let output = context.run(egui::RawInput::default(), |context| {
-        egui::CentralPanel::default().show(context, |ui| state.show(ui));
-    });
-    let mut text = String::new();
-    for clipped in &output.shapes {
-        if let egui::Shape::Text(t) = &clipped.shape {
-            text.push_str(t.galley.text());
-            text.push('\n');
-        }
-    }
+    let text = render(&mut state);
     assert!(
         text.contains("3 saved checks are out of date; press Check again."),
         "{text}"
