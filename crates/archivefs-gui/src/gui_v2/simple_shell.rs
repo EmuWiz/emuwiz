@@ -904,11 +904,12 @@ pub(super) fn sidebar_list_clip_id() -> egui::Id {
 }
 
 pub(super) const NAV_LABEL_SIZE: f32 = 18.0;
-pub(super) const NAV_LABEL_MIN_SIZE: f32 = 12.5;
 
-/// Where a row's icon and label go, and how large the label is, for a row of
-/// `width`. The reference spacing when it fits; tighter, then smaller, when
-/// the sidebar is narrow or the interface is enlarged - never cut off.
+/// Where a row's icon and label go for a row of `width`, and the label size,
+/// which is always [`NAV_LABEL_SIZE`] so every row looks alike. The reference
+/// spacing when the label fits, tighter spacing when it does not; a label that
+/// still does not fit is cut with an ellipsis by the caller (see
+/// [`nav_label_room`]) and its full name stays in the tooltip.
 pub(super) fn nav_metrics(width: f32, label_width_at_full_size: f32) -> (f32, f32, f32) {
     const RIGHT_PAD: f32 = 10.0;
     for (icon_x, text_x) in [(28.0, 56.0), (22.0, 48.0)] {
@@ -916,11 +917,12 @@ pub(super) fn nav_metrics(width: f32, label_width_at_full_size: f32) -> (f32, f3
             return (icon_x, text_x, NAV_LABEL_SIZE);
         }
     }
-    let room = (width - 48.0 - RIGHT_PAD).max(1.0);
-    let size = (NAV_LABEL_SIZE * room / label_width_at_full_size)
-        .clamp(NAV_LABEL_MIN_SIZE, NAV_LABEL_SIZE);
-    // Whole-ish steps keep text crisp.
-    (22.0, 48.0, (size * 2.0).floor() / 2.0)
+    (22.0, 48.0, NAV_LABEL_SIZE)
+}
+
+/// The width a label may use once its row has put the text at `text_x`.
+pub(super) fn nav_label_room(width: f32, text_x: f32) -> f32 {
+    (width - text_x - 10.0).max(1.0)
 }
 
 /// The All Tools button with its grid icon: the header's primary action.
@@ -2354,18 +2356,16 @@ mod tests {
     }
 
     #[test]
-    fn navigation_labels_tighten_then_shrink_but_never_overrun_the_row() {
+    fn navigation_labels_tighten_then_stay_full_size() {
         // Roomy: the reference spacing at full size.
         assert_eq!(nav_metrics(216.0, 118.0), (28.0, 56.0, NAV_LABEL_SIZE));
         // Narrow: tighter spacing first...
         assert_eq!(nav_metrics(172.0, 110.0), (22.0, 48.0, NAV_LABEL_SIZE));
-        // ...then a smaller label, within the readable floor.
+        // ...and then the size never changes; the caller cuts the label.
         for (width, label) in [(172.0, 122.0), (150.0, 122.0), (120.0, 122.0)] {
             let (_, text_x, size) = nav_metrics(width, label);
-            assert!((NAV_LABEL_MIN_SIZE..=NAV_LABEL_SIZE).contains(&size));
-            if size > NAV_LABEL_MIN_SIZE {
-                assert!(text_x + label * size / NAV_LABEL_SIZE <= width - 9.5);
-            }
+            assert_eq!(size, NAV_LABEL_SIZE);
+            assert!(nav_label_room(width, text_x) >= 1.0);
         }
     }
 

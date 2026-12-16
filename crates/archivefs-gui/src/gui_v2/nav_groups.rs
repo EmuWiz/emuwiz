@@ -10,7 +10,7 @@ use eframe::egui;
 
 use super::routes::{Route, Section, ToolPage};
 use super::simple_shell::{
-    NAV_LABEL_SIZE, NAV_TARGET_HEIGHT, nav_metrics, palette, show_reveal_scroll,
+    NAV_LABEL_SIZE, NAV_TARGET_HEIGHT, nav_label_room, nav_metrics, palette, show_reveal_scroll,
 };
 
 /// The groups, in sidebar order. `Pinned` is built from the saved pins and is
@@ -703,6 +703,29 @@ fn nav_row(
             .size()
             .x;
         let (icon_left, text_x, label_size) = nav_metrics(main.width(), full_width);
+        let room = nav_label_room(main.width(), text_x);
+        let shown = if full_width <= room {
+            entry.label.to_owned()
+        } else {
+            // Cut with an ellipsis at full size; the tooltip names the page.
+            let mut cut: String = entry.label.to_owned();
+            while cut.pop().is_some() {
+                let candidate = format!("{}\u{2026}", cut.trim_end());
+                let width = painter
+                    .layout_no_wrap(
+                        candidate.clone(),
+                        egui::FontId::proportional(label_size),
+                        colour,
+                    )
+                    .size()
+                    .x;
+                if width <= room {
+                    cut = candidate;
+                    break;
+                }
+            }
+            cut
+        };
         let icon_x = if rail {
             rect.center().x
         } else {
@@ -717,7 +740,7 @@ fn nav_row(
             painter.text(
                 egui::pos2(rect.left() + text_x, rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                entry.label,
+                &shown,
                 egui::FontId::proportional(label_size),
                 colour,
             );
