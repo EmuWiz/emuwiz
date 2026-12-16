@@ -1188,20 +1188,63 @@ mod tests {
         let body = vec![7_u8; kib * 1024];
         let t = std::time::Instant::now();
         let mut games = Vec::with_capacity(files);
-        for index in 0..files {
-            let path = games_dir.join(format!("game {index:06}_X.nes"));
-            std::fs::write(&path, &body).unwrap();
-            let archive = crate::Archive::from_path_in_root(&path, &source_root).unwrap();
+        // EMUWIZ_BENCH_DISCS=k: each game is a playlist naming k disc files,
+        // all selected, so the rename moves the whole set together.
+        let discs = number("EMUWIZ_BENCH_DISCS", 0);
+        let mut register = |path: &std::path::Path| {
+            let archive =
+                crate::Archive::from_path_in_root(path, &source_root).unwrap_or_else(|| {
+                    let metadata = std::fs::symlink_metadata(path).unwrap();
+                    crate::Archive {
+                        path: path.to_path_buf(),
+                        kind: crate::ArchiveKind::DirectGameImage,
+                        identity: crate::ArchiveIdentity::from_path(
+                            path,
+                            &source_root,
+                            Some(&metadata),
+                        ),
+                        health: crate::ArchiveHealth::Pending,
+                    }
+                });
             let id = db
                 .upsert_archive(folder, &source_root, &archive)
                 .unwrap()
                 .archive_id;
             db.set_manual_platform(id, "nes").unwrap();
-            games.push(RuleGame {
-                path,
-                title: format!("game {index:06}"),
-                platform: "NES".into(),
-            });
+        };
+        for index in 0..files {
+            if discs == 0 {
+                let path = games_dir.join(format!("game {index:06}_X.nes"));
+                std::fs::write(&path, &body).unwrap();
+                register(&path);
+                games.push(RuleGame {
+                    path,
+                    title: format!("game {index:06}"),
+                    platform: "NES".into(),
+                });
+                continue;
+            }
+            let mut listed = String::new();
+            let mut members = Vec::new();
+            for disc in 1..=discs {
+                let name = format!("game {index:06}_X (Disc {disc}).chd");
+                let path = games_dir.join(&name);
+                std::fs::write(&path, &body).unwrap();
+                register(&path);
+                listed.push_str(&name);
+                listed.push('\n');
+                members.push(path);
+            }
+            let list = games_dir.join(format!("game {index:06}_X.m3u"));
+            std::fs::write(&list, listed).unwrap();
+            register(&list);
+            for path in std::iter::once(list).chain(members) {
+                games.push(RuleGame {
+                    path,
+                    title: format!("game {index:06}"),
+                    platform: "NES".into(),
+                });
+            }
         }
         drop(db);
         // Unrelated rows, copies of the first one under other names.
