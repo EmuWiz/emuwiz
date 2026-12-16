@@ -83,6 +83,7 @@ mod database;
 /// for the read-only contract.
 pub mod diagnostics;
 pub mod dragon_coco_tape;
+pub mod ask_ai;
 pub mod emulator_coverage;
 pub mod emulator_download;
 pub mod emulator_inventory;
