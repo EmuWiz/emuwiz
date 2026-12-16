@@ -33,7 +33,7 @@ pub struct Provider {
 }
 
 /// The message shown for a provider that is not on the person's own network.
-pub const NOT_LOCAL: &str = "This provider is not on your network: not used for Ask Wizzy";
+pub const NOT_LOCAL: &str = "This provider is not on your network: not used for Ask Mr Wizzy";
 
 /// True when `base_url` names this computer or a private/LAN address:
 /// 127.0.0.0/8, ::1, 10/8, 172.16/12, 192.168/16, fc00::/7, `localhost` or a
