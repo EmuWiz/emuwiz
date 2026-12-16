@@ -269,7 +269,7 @@ impl App {
                 let state = &mut self.folder_systems;
                 page_kit::page_header(
                     ui,
-                    "Detect Game Systems",
+                    "Detect Systems",
                     "Which system each game folder holds.",
                     None,
                 );
