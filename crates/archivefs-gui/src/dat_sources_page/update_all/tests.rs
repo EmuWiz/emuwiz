@@ -44,7 +44,6 @@ fn successes_are_not_failures() {
 fn the_weekly_switch_and_counts_cover_every_configured_source() {
     let temp = tempfile::tempdir().unwrap();
     let mut page = page(temp.path());
-    page.managed_config_path = temp.path().join("managed.toml");
     page.managed_sources
         .add_redump_bios(
             archivefs_core::dat::updates::RedumpBiosSystem::Xbox,
@@ -137,4 +136,27 @@ fn a_source_with_no_automatic_download_is_add_manually_not_failed() {
             .0
             .starts_with("Add manually")
     );
+}
+
+#[test]
+fn recommended_setup_changes_nothing_until_confirmed() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    let before = page.managed_sources.clone();
+    page.apply(DatSourcesPageAction::PreviewRecommendedCatalogues);
+    assert!(page.view().recommended_preview);
+    assert_eq!(
+        page.managed_sources.descriptors().unwrap().len(),
+        before.descriptors().unwrap().len()
+    );
+    page.apply(DatSourcesPageAction::CancelRecommendedCatalogues);
+    assert!(!page.view().recommended_preview);
+}
+
+#[test]
+fn the_libretro_route_is_a_labelled_browser_download_never_an_automatic_source() {
+    assert!(LIBRETRO_NOTE.contains("CC-BY-SA-4.0"));
+    assert!(LIBRETRO_NOTE.contains("not Redump-verified"));
+    assert!(LIBRETRO_NOTE.contains("Download"));
+    assert!(LIBRETRO_REDUMP_LINK.starts_with("https://github.com/libretro/libretro-database/"));
 }

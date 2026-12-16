@@ -98,7 +98,7 @@ fn simple_breadcrumbs_start_with_the_highlighted_sidebar_row() {
     // A page whose own name is not a family parent keeps its trail.
     assert_eq!(
         crumbs(&Route::BrowsePlayGame(7), Some("Pac-Man")),
-        ["Browse & Play", "Pac-Man"]
+        ["Game Library", "Pac-Man"]
     );
     // Every simple trail starts with the row the sidebar highlights.
     for route in [
@@ -233,8 +233,15 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
         None,
         "starts below the fold"
     );
-    input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
-    let paged = frame(&context, &mut app, size);
+    // The inventory card now sits below the whole catalogue page, so it takes
+    // several PageDowns to reach it.
+    let mut presses = 0;
+    let mut paged = frame(&context, &mut app, size);
+    while top_of(&paged, DAT_PAGE_BELOW_FOLD).is_none() && presses < 40 {
+        input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
+        paged = frame(&context, &mut app, size);
+        presses += 1;
+    }
     assert_ne!(
         top_of(&paged, DAT_PAGE_INTRO),
         Some(before),
@@ -244,7 +251,9 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
         top_of(&paged, DAT_PAGE_BELOW_FOLD).is_some(),
         "PageDown revealed content below the fold"
     );
-    input(&context, &mut app, size, vec![key(egui::Key::PageUp)]);
+    for _ in 0..presses + 2 {
+        input(&context, &mut app, size, vec![key(egui::Key::PageUp)]);
+    }
     let back = frame(&context, &mut app, size);
     assert_eq!(
         top_of(&back, DAT_PAGE_INTRO),
@@ -255,7 +264,9 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
     // Button focus (keyboard users) must not disable paging.
     input(&context, &mut app, size, vec![key(egui::Key::Tab)]);
     assert!(!context.text_edit_focused());
-    input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
+    for _ in 0..presses {
+        input(&context, &mut app, size, vec![key(egui::Key::PageDown)]);
+    }
     let focused_paged = frame(&context, &mut app, size);
     assert_ne!(top_of(&focused_paged, DAT_PAGE_INTRO), Some(before));
     assert!(top_of(&focused_paged, DAT_PAGE_BELOW_FOLD).is_some());

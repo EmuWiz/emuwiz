@@ -1061,3 +1061,30 @@ fn an_emulator_that_started_and_then_failed_is_not_reported_as_a_launch_failure(
         );
     }
 }
+
+#[test]
+fn an_unmatched_problem_says_so_and_points_to_the_launch_log() {
+    let summary = summary_for(&[LaunchBlockerKind::DolphinCandidateRequired]);
+    assert_eq!(summary.findings[0].cause, Cause::Unrecognised);
+    assert_eq!(summary.findings[0].fix, Some(ReadinessAction::OpenActivity));
+    let text = text_of(&summary);
+    assert!(text.contains("didn't recognise this problem"), "{text}");
+    assert!(text.contains("launch log"), "{text}");
+    // A genuine refusal keeps its own words.
+    let refusal = summary_for(&[LaunchBlockerKind::CandidateBlocked]);
+    assert_eq!(refusal.findings[0].cause, Cause::SafetyRefusal);
+}
+
+#[test]
+fn a_zipped_game_whose_saves_would_be_lost_gets_its_own_words_not_the_generic_refusal() {
+    let summary = summary_for(&[LaunchBlockerKind::RetroArchZippedSaveLocationUnsafe]);
+    assert_eq!(
+        summary.findings[0].title,
+        "RetroArch would lose this zipped game's saves"
+    );
+    assert!(!text_of(&summary).contains("can't safely prepare this launch"));
+    assert_eq!(
+        summary.findings[0].fix,
+        Some(ReadinessAction::RecheckReadiness)
+    );
+}

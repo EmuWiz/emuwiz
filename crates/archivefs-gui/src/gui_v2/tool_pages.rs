@@ -200,12 +200,13 @@ impl App {
                 let wanted = self
                     .active_game
                     .and_then(|id| self.library.game(id).map(|game| (id, game.title.clone())));
+                self.ensure_artwork_index();
                 let state = &mut self.tools.save_manager;
                 state.follow(&self.library);
                 if let Some((id, title)) = wanted {
                     state.start_on_game(id, &title);
                 }
-                match show(ui, state) {
+                match show(ui, state, &mut self.artwork) {
                     Some(Request::OpenGame(id)) => self.go(super::routes::Route::Game(id)),
                     Some(Request::OpenCard(path)) => {
                         self.tools.memory_cards.open(ui.ctx(), path);
@@ -218,6 +219,7 @@ impl App {
             ToolPage::RecentlyPlayed => self.recently_played_page(ui),
             ToolPage::ModsPatches => {
                 if let Some(route) = super::mods_patches::show(ui) {
+                    let route = mods_hub_route(route, self.active_game);
                     self.go(route);
                 }
             }
@@ -333,6 +335,19 @@ impl ToolPage {
     }
 }
 
+/// The hub says "Working on: <game>", so "Improve a game" opens that game's
+/// Mods rather than asking for the game again.
+fn mods_hub_route(route: super::routes::Route, game: Option<i64>) -> super::routes::Route {
+    use super::routes::{Route, Section};
+    match (route, game) {
+        (Route::Section(Section::Mods), Some(game)) => Route::Task {
+            section: Section::Mods,
+            game,
+        },
+        (route, _) => route,
+    }
+}
+
 impl App {
     /// "Working on: <game>" with a way back to the game and a way to drop it.
     /// Draws nothing when no game has been opened or it left the library.
@@ -365,6 +380,27 @@ impl App {
             self.active_game = None;
         }
         pressed.then_some(id)
+    }
+}
+
+#[cfg(test)]
+mod mods_hub_route_tests {
+    use super::*;
+    use crate::gui_v2::routes::{Route, Section, ToolPage};
+
+    #[test]
+    fn improve_a_game_opens_the_game_the_hub_says_it_is_working_on() {
+        let mods = Route::Section(Section::Mods);
+        assert_eq!(
+            mods_hub_route(mods.clone(), Some(7)),
+            Route::Task {
+                section: Section::Mods,
+                game: 7
+            }
+        );
+        assert_eq!(mods_hub_route(mods.clone(), None), mods);
+        let other = Route::Tool(ToolPage::HexWorkshop);
+        assert_eq!(mods_hub_route(other.clone(), Some(7)), other);
     }
 }
 

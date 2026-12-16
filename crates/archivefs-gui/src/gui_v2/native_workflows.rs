@@ -3225,7 +3225,6 @@ impl NativeWorkflows {
         self.app
             .navigate_to_sources_tab(crate::navigation::SourcesTab::Dats);
         app_polling::start_view_gated_work(&mut self.app, ui.ctx());
-        ui.label("Manage trusted DAT catalogues used to identify and verify your library.");
         // Inventory enumeration and managed snapshot checks already run on
         // the picker worker. Do not construct the entire DAT page a second
         // time here just to show counts; its own renderer builds it once.
@@ -3237,35 +3236,38 @@ impl NativeWorkflows {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
+        // The main catalogue controls come first; the file inventory and the
+        // import pointer follow them.
+        let inventory = if picker.loading {
+            "Reading the saved catalogue inventory…".to_owned()
+        } else if let Some(error) = &picker.error {
+            format!("Catalogue inventory unavailable: {error}")
+        } else {
+            let rows = picker.summaries();
+            let ready = rows
+                .iter()
+                .filter(|row| row.enabled && row.availability.is_ready())
+                .count();
+            let disabled = rows.iter().filter(|row| !row.enabled).count();
+            format!(
+                "{} catalogue files on this computer: {ready} usable, {disabled} switched off",
+                rows.len()
+            )
+        };
+        self.app.show_dat_sources_with_duel(ui);
+        self.observe_dat_activity(activity);
         crate::ui::components::card(ui, |ui| {
             ui.strong("Saved catalogue inventory");
-            if picker.loading {
-                ui.label("Reading the saved catalogue inventory…");
-            } else if let Some(error) = &picker.error {
-                ui.label(format!("Catalogue inventory unavailable: {error}"));
-            } else {
-                let rows = picker.summaries();
-                let ready = rows
-                    .iter()
-                    .filter(|row| row.enabled && row.availability.is_ready())
-                    .count();
-                let disabled = rows.iter().filter(|row| !row.enabled).count();
-                ui.label(format!(
-                    "{} saved catalogues · {ready} ready · {disabled} disabled",
-                    rows.len()
-                ));
-            }
-            ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Check Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
+            ui.label(inventory);
+            ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Identify Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
         });
-        ui.heading("Installed and imported DATs");
+        ui.heading("Import a catalogue");
         crate::ui::components::card(ui, |ui| {
             ui.strong("No-Intro pack import");
             // The working chooser lives in the No-Intro card further down; this
             // card only points at it, so it must not look like a control.
-            ui.label(format!("Download the pack from No-Intro's website in your browser, then press \u{201c}{}\u{201d} in the No-Intro card below. EmuWiz checks the pack before any game check can use it.", crate::dat_sources_page::NO_INTRO_CHOOSER));
+            ui.label(format!("Download the pack from No-Intro's website in your browser, then press \u{201c}{}\u{201d} in the No-Intro card above. EmuWiz checks the pack before any game check can use it.", crate::dat_sources_page::NO_INTRO_CHOOSER));
         });
-        self.app.show_dat_sources_with_duel(ui);
-        self.observe_dat_activity(activity);
         (self.app.view == crate::navigation::MainView::CheckGames).then(|| {
             self.app
                 .sources_ui
@@ -3460,7 +3462,7 @@ impl NativeWorkflows {
         let Some(game) = selected else {
             crate::ui::components::card(ui, |ui| {
                 ui.heading("Select a game first");
-                ui.label("Open a game from Games, then choose Mods & Cheats to review its gameplay codes.");
+                ui.label("Open a game from Games, then choose Mods & Patches to review its gameplay codes.");
                 ui.label("No cheat is changed by browsing; original game files stay untouched.");
             });
             return None;
@@ -3926,8 +3928,8 @@ impl NativeWorkflows {
             )
         });
         if undo_available {
-            ui.label("Undo is available from the reviewed result in Mods & Cheats.");
-            ui.button("Open Mods & Cheats to review undo").clicked()
+            ui.label("Undo is available from the reviewed result in Mods & Patches.");
+            ui.button("Open Mods & Patches to review undo").clicked()
         } else {
             ui.label("Undo is unavailable unless the selected adapter produced a recoverable transaction.");
             false
@@ -4261,9 +4263,9 @@ impl NativeWorkflows {
             name: "Local artwork & metadata".into(),
             purpose: "Reuse media and metadata already present in your local collection.".into(),
             status: SourceStatus::NotChecked,
-            reason: "Optional local data; Browse & Play still works if artwork is missing.".into(),
+            reason: "Optional local data; Game Library still works if artwork is missing.".into(),
             nature: SourceNature::Local,
-            action: Some("Open Artwork & Metadata"),
+            action: Some("Open Artwork"),
             target: Some(HubAction::ArtworkProviders),
             advanced: vec!["Local/project identity evidence remains authoritative.".into()],
         });
@@ -4276,16 +4278,46 @@ impl NativeWorkflows {
 
         let es_de_state = self.app.artwork_media.es_de_media.state();
         let (es_de_status, es_de_reason, es_de_advanced) = match es_de_state {
-            crate::es_de_media_state::EsDeProviderState::NotStarted => (SourceStatus::NotChecked, "ES-DE has not been checked yet. Open Artwork & Metadata to inspect the local ES-DE folder.".into(), vec!["Expected local folder: ~/ES-DE".into()]),
-            crate::es_de_media_state::EsDeProviderState::Loading => (SourceStatus::NotChecked, "Checking local ES-DE metadata and media references.".into(), Vec::new()),
+            crate::es_de_media_state::EsDeProviderState::NotStarted => (
+                SourceStatus::NotChecked,
+                "ES-DE has not been checked yet. Open Artwork to inspect the local ES-DE folder."
+                    .into(),
+                vec!["Expected local folder: ~/ES-DE".into()],
+            ),
+            crate::es_de_media_state::EsDeProviderState::Loading => (
+                SourceStatus::NotChecked,
+                "Checking local ES-DE metadata and media references.".into(),
+                Vec::new(),
+            ),
             crate::es_de_media_state::EsDeProviderState::Ready(snapshot) => {
-                let count: usize = snapshot.indexes.iter().map(|index| index.entries.len()).sum();
-                (if snapshot.warnings.is_empty() { SourceStatus::Ready } else { SourceStatus::NeedsAttention }, format!("Local ES-DE data contains {count} indexed artwork/media entries."), vec![format!("root={}", snapshot.root.display()), format!("generation={}", snapshot.generation), format!("warnings={:?}", snapshot.warnings)])
+                let count: usize = snapshot
+                    .indexes
+                    .iter()
+                    .map(|index| index.entries.len())
+                    .sum();
+                (
+                    if snapshot.warnings.is_empty() {
+                        SourceStatus::Ready
+                    } else {
+                        SourceStatus::NeedsAttention
+                    },
+                    format!("Local ES-DE data contains {count} indexed artwork/media entries."),
+                    vec![
+                        format!("root={}", snapshot.root.display()),
+                        format!("generation={}", snapshot.generation),
+                        format!("warnings={:?}", snapshot.warnings),
+                    ],
+                )
             }
             crate::es_de_media_state::EsDeProviderState::Error(error) => {
-                let status = if error.starts_with("ES-DE root is not configured") { SourceStatus::NeedsSetup } else { SourceStatus::Unavailable };
+                let status = if error.starts_with("ES-DE root is not configured") {
+                    SourceStatus::NeedsSetup
+                } else {
+                    SourceStatus::Unavailable
+                };
                 let reason = if status == SourceStatus::NeedsSetup {
-                    "The local ES-DE folder was not found. Check the path in your ES-DE setup.".into()
+                    "The local ES-DE folder was not found. Check the path in your ES-DE setup."
+                        .into()
                 } else {
                     "ES-DE data could not be read. Review the reason under Advanced details.".into()
                 };
@@ -4300,7 +4332,7 @@ impl NativeWorkflows {
             status: es_de_status,
             reason: es_de_reason,
             nature: SourceNature::Local,
-            action: Some("Check ES-DE in Artwork & Metadata"),
+            action: Some("Check ES-DE in Artwork"),
             target: Some(HubAction::ArtworkProviders),
             advanced: es_de_advanced,
         });
@@ -4381,7 +4413,7 @@ impl NativeWorkflows {
             "Stale" if romm.offline_browsing => "Using cached data. Refresh recommended.".into(),
             "Stale" => "RomM data is stale and may not be usable. Review the provider status.".into(),
             "Ready (offline)" => "Using the imported snapshot. RomM is currently unavailable; cached browsing still works.".into(),
-            "Not configured" => "RomM address and read-only token are not configured. Configure them in Artwork & Metadata.".into(),
+            "Not configured" => "RomM address and read-only token are not configured. Configure them in Artwork.".into(),
             "Disabled" => "The RomM source is disabled. Enable it in RomM setup to refresh data.".into(),
             "Enabled, nothing imported yet" => "RomM is configured. Connect in the browser to see its games; no import is needed.".into(),
             "Error" => "RomM reported a problem. Review the provider details under Advanced.".into(),
@@ -5690,7 +5722,7 @@ mod tests {
         })
     }
 
-    /// Renders one Blue Mods & Cheats frame for `game` through the real page.
+    /// Renders one Blue Mods & Patches frame for `game` through the real page.
     fn blue_frame(
         ctx: &egui::Context,
         workflows: &mut NativeWorkflows,

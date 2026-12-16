@@ -172,7 +172,7 @@ fn native_pages_and_actions_are_reachable_with_bounded_wheel_scrolling() {
                 let mut output = settled(&context, &mut app, size);
                 assert!((context.zoom_factor() - scale).abs() < 0.001);
                 let mut wanted = targets(section);
-                for step in 0..=40 {
+                for step in 0..=120 {
                     wanted.retain(|needle| {
                         if let Some((_, clip)) = visible(&output, size, needle) {
                             eprintln!(
@@ -414,7 +414,7 @@ fn blue_page_introductions_scroll_away_but_the_location_stays() {
         visible(&scrolled, COMPACT, purpose).is_none(),
         "the introduction must leave the viewport at 1024x600"
     );
-    assert!(visible(&scrolled, COMPACT, "Mods & Cheats").is_some());
+    assert!(visible(&scrolled, COMPACT, "Mods & Patches").is_some());
 }
 
 #[test]

@@ -342,6 +342,11 @@ pub struct RuleRow {
 /// nothing to do, as opposed to a rename that cannot be done.
 pub const NAME_UNCHANGED: &str = "The name stays as it is.";
 
+/// The reason for a game the catalogue source cannot name: it has no current
+/// check. Checking the game again is what can fix it, so the Rename page
+/// offers that (it finds these rows by this text).
+pub const NO_VERIFIED_NAME: &str = "No verified catalogue name for this game yet: it has not been checked against a catalogue, or its check is out of date.";
+
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
 pub struct RuleGame {
@@ -564,10 +569,7 @@ fn preview_by_rule_streaming_inner(
                     &resolved
                 }
                 [] => {
-                    catalogue_problem = Some(
-                            "No verified catalogue name for this game (it has not been checked, or the check is out of date)."
-                                .into(),
-                        );
+                    catalogue_problem = Some(NO_VERIFIED_NAME.into());
                     source
                 }
                 _ => {

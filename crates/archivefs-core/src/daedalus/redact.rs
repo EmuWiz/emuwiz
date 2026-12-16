@@ -96,7 +96,7 @@ pub struct Redactor {
     user: Option<String>,
 }
 
-fn is_path_boundary(character: Option<char>) -> bool {
+pub(super) fn is_path_boundary(character: Option<char>) -> bool {
     match character {
         None => true,
         Some(character) => !(character.is_alphanumeric() || matches!(character, '_' | '-' | '.')),
@@ -105,7 +105,7 @@ fn is_path_boundary(character: Option<char>) -> bool {
 
 /// Replace `needle` where it stands as a whole run of path characters:
 /// the text before and after it must not continue a name.
-fn replace_whole(input: &str, needle: &str, replacement: &str) -> String {
+pub(super) fn replace_whole(input: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() {
         return input.to_string();
     }

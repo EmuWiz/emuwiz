@@ -1978,7 +1978,7 @@ impl App {
                 |ui| {
                     ui.set_min_height(42.0);
                     ui.add(
-                        egui::Label::new(two_line_title(&game.title, inner.width()))
+                        egui::Label::new(two_line_title(&game.list_title(), inner.width()))
                             .wrap()
                             .show_tooltip_when_elided(false)
                             .selectable(false),
@@ -2106,7 +2106,7 @@ impl App {
                 ui.set_width(text_width);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(&game.title)
+                        RichText::new(game.list_title())
                             .strong()
                             .color(theme::PRIMARY_TEXT),
                     )

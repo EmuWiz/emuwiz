@@ -174,7 +174,7 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         3,
         Tool {
             route: Route::BrowsePlay,
-            title: "Browse & Play",
+            title: "Game Library",
             purpose: "Browse your games. Select one to see what you can do next.",
             safety: ToolSafety::LookingOnly,
         },

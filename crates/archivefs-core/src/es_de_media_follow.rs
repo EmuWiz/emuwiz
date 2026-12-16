@@ -363,7 +363,7 @@ pub fn apply(plan: &MediaPlan) -> RelinkReport {
 pub fn summary_line(report: &RelinkReport) -> Option<String> {
     if report.retroarch_running {
         return Some(
-            "ES-DE may be open, so its artwork was not renamed: it keeps the previous name.".into(),
+            "ES-DE may be open, so its artwork was not renamed: it keeps the previous name. It will be finished the next time EmuWiz starts with ES-DE closed.".into(),
         );
     }
     let mut parts = Vec::new();

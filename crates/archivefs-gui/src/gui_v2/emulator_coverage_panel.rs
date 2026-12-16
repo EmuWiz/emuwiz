@@ -32,7 +32,26 @@ pub(super) fn installed_set(environment: &EnvironmentSnapshot) -> InstalledSet {
         standalone,
         retroarch,
         cores: environment.retroarch_cores.clone(),
+        missing_rom_zip: missing_rom_zips(),
     }
+}
+
+/// Systems MAME plays through a machine whose ROM zip is not in a ROM folder,
+/// from the cached background check the Play card uses (nothing is scanned
+/// here).
+fn missing_rom_zips() -> BTreeMap<String, String> {
+    use archivefs_core::launch::mame_software::{SOFTWARE_MACHINES, SoftwareSetup};
+    SOFTWARE_MACHINES
+        .iter()
+        .filter_map(
+            |machine| match super::mame_software_setup::setup(machine.platform)?? {
+                SoftwareSetup::BiosMissing(file) => {
+                    Some((machine.platform.to_ascii_lowercase(), file))
+                }
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 /// Games per system, from what the library already holds in memory.
@@ -50,6 +69,7 @@ fn chip(state: &CoverageState) -> (&'static str, Chip) {
     match state {
         CoverageState::Working { .. } => ("Ready", Chip::Good),
         CoverageState::Alternative { .. } => ("Plays", Chip::Neutral),
+        CoverageState::NeedsBios { .. } => ("Needs BIOS", Chip::Attention),
         CoverageState::Available { .. } => ("Not set up", Chip::Attention),
         CoverageState::Unsupported => ("Not supported", Chip::Neutral),
     }

@@ -5,7 +5,11 @@ use super::*;
 const CHECK_HELP: &str = "Reads the disc code inside this one game file. The file is only read.";
 const SHOT: egui::Vec2 = egui::vec2(150.0, 112.0);
 
-pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Request> {
+pub(in crate::gui_v2) fn show(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    artwork: &mut crate::gui_v2::artwork::Artwork,
+) -> Option<Request> {
     state.poll(ui.ctx());
     if !state.started {
         state.started = true;
@@ -70,7 +74,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
     }
     ui.add_space(4.0);
     let request = match state.tab {
-        Tab::Games => games(ui, state, idle),
+        Tab::Games => games(ui, state, artwork, idle),
         Tab::Cards => cards_tab(ui, state, idle),
         Tab::Backups => {
             backups_tab(ui, state, idle);
@@ -267,7 +271,12 @@ fn counts(library: &SaveLibrary, game: &GameSaves) -> String {
     parts.join("  ·  ")
 }
 
-fn games(ui: &mut egui::Ui, state: &mut State, idle: bool) -> Option<Request> {
+fn games(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    artwork: &mut crate::gui_v2::artwork::Artwork,
+    idle: bool,
+) -> Option<Request> {
     ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
@@ -319,12 +328,12 @@ fn games(ui: &mut egui::Ui, state: &mut State, idle: bool) -> Option<Request> {
                 |ui| pick = list(ui, state, &visible, 620.0),
             );
             ui.add_space(8.0);
-            ui.vertical(|ui| request = detail(ui, state, &visible, idle));
+            ui.vertical(|ui| request = detail(ui, state, artwork, &visible, idle));
         });
     } else {
         pick = list(ui, state, &visible, 220.0);
         ui.add_space(6.0);
-        request = detail(ui, state, &visible, idle);
+        request = detail(ui, state, artwork, &visible, idle);
     }
     if let Some(key) = pick {
         state.selected = Some(key);
@@ -430,7 +439,13 @@ fn list(ui: &mut egui::Ui, state: &State, visible: &[usize], height: f32) -> Opt
     pick
 }
 
-fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -> Option<Request> {
+fn detail(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    artwork: &mut crate::gui_v2::artwork::Artwork,
+    visible: &[usize],
+    idle: bool,
+) -> Option<Request> {
     // A selection a filter hides is not shown as if it were in the list.
     let at = visible
         .iter()
@@ -439,6 +454,7 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
         .or_else(|| visible.first().copied())?;
     let game = state.games[at].clone();
     state.want_shots(ui.ctx(), &game);
+    let cover_of = cover_game(state, at);
     let mut request = None;
     let mut act = None;
     let mut repair = None;
@@ -461,6 +477,9 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
                  gives its save and are not tied to a game in your library.",
             );
         } else if game.product_code.is_some() {
+            if let Some(id) = cover_of {
+                game_picture(ui, artwork, id);
+            }
             request = association(ui, state, at, &game);
         } else {
             ui.label(
@@ -564,7 +583,39 @@ fn save_picture(ui: &mut egui::Ui, state: &mut State, index: usize) {
     if let Some(icon) = library.icons.get(&(entry.source.clone(), name.clone())) {
         let key = format!("{}:{name}", entry.source.display());
         state.icons.show(ui, &key, icon);
+    } else {
+        super::super::save_icon::placeholder(ui, entry.platform.label(), name);
     }
+}
+
+/// The library copy whose artwork stands for these saves: a local copy first.
+fn cover_game(state: &State, at: usize) -> Option<i64> {
+    let copies = &state.associations.get(at)?.copies;
+    copies
+        .iter()
+        .find(|copy| copy.storage == Storage::Local)
+        .or(copies.first())
+        .map(|copy| copy.id)
+}
+
+/// The game's own cover, else its title screen, from images EmuWiz already has
+/// (local files and the thumbnail cache; nothing is fetched for this page).
+/// Nothing is drawn, and no space kept, while neither exists.
+fn game_picture(ui: &mut egui::Ui, artwork: &mut crate::gui_v2::artwork::Artwork, game: i64) {
+    use crate::gui_v2::{artwork::Picture, media_sources::Kind};
+    let mut found = None;
+    for kind in [Kind::Cover, Kind::Screenshot(0)] {
+        let key = artwork.request_local(game, kind);
+        if let Some(Picture::Ready { texture, .. }) = artwork.pictures.get(&key) {
+            found = Some(texture.clone());
+            break;
+        }
+    }
+    let Some(texture) = found else { return };
+    let size = texture.size_vec2();
+    let side = egui::vec2(160.0, 160.0);
+    let factor = (side.x / size.x).min(side.y / size.y).min(1.0);
+    ui.add(egui::Image::new((texture.id(), size * factor)).corner_radius(6.0));
 }
 
 /// Which library game these saves belong to, and how that is known.
@@ -1036,25 +1087,17 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 if action_button(ui, "Check", ActionStyle::Quiet, idle).clicked() {
                     check_card = Some(backup.clone());
                 }
-                if backup.card_kind
-                    == archivefs_core::memory_card_manager::CardFormat::DreamcastVmu.label()
+                if action_button(ui, "Restore…", ActionStyle::Quiet, idle)
+                    .on_hover_text("Shows what would change first")
+                    .clicked()
                 {
-                    ui.label(
-                        egui::RichText::new("Putting a VMU card back is not available yet").small(),
-                    );
-                } else {
-                    if action_button(ui, "Restore…", ActionStyle::Quiet, idle)
-                        .on_hover_text("Shows what would change first")
-                        .clicked()
-                    {
-                        restore_card = Some(backup.clone());
-                    }
-                    if action_button(ui, "Restore to…", ActionStyle::Quiet, idle)
-                        .on_hover_text("Puts the card in a place you choose")
-                        .clicked()
-                    {
-                        restore_to = Some(backup.clone());
-                    }
+                    restore_card = Some(backup.clone());
+                }
+                if action_button(ui, "Restore to…", ActionStyle::Quiet, idle)
+                    .on_hover_text("Puts the card in a place you choose")
+                    .clicked()
+                {
+                    restore_to = Some(backup.clone());
                 }
             });
             if let Some(preview) = &state.restoring

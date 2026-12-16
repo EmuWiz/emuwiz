@@ -284,6 +284,30 @@ fn browse_play_system_chip_deselects_a_game_the_new_system_hides() {
 }
 
 #[test]
+fn browse_play_search_deselects_a_game_the_results_no_longer_hold() {
+    // Dev build walk 2026-12-16: the panel still showed "007 - Everything or
+    // Nothing" after the search was changed to "Gunman Clive".
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(Library::new(vec![
+        archive(1, "007 - Everything or Nothing", Some("Game Boy Advance")),
+        archive(2, "Gunman Clive", Some("Game Boy")),
+    ]));
+    let (first, second) = (app.library.by_id[&1], app.library.by_id[&2]);
+    app.router.current = Route::BrowsePlayGame(1);
+    app.indices = vec![first, second];
+    app.drop_selection_the_list_no_longer_has();
+    assert_eq!(app.router.current, Route::BrowsePlayGame(1));
+    app.indices = vec![second];
+    app.drop_selection_the_list_no_longer_has();
+    assert_eq!(app.router.current, Route::BrowsePlay);
+    // Other pages are left alone.
+    app.router.current = Route::Section(Section::Settings);
+    app.drop_selection_the_list_no_longer_has();
+    assert_eq!(app.router.current, Route::Section(Section::Settings));
+}
+
+#[test]
 fn gui_v2_browse_play_reuses_filter_selection_and_canonical_destinations() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
@@ -341,10 +365,10 @@ fn gui_v2_browse_play_reuses_filter_selection_and_canonical_destinations() {
     );
     app.router.current = Route::BrowsePlayGame(1);
     let strings = text(&frame(&context, &mut app, [820.0, 720.0]));
-    for expected in ["Browse & Play", "Mario", "Play"] {
+    for expected in ["Game Library", "Mario", "Play"] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
-            "missing Browse & Play content: {expected}"
+            "missing Game Library content: {expected}"
         );
     }
     assert_eq!(Route::Game(1).game(), Some(1));
@@ -937,7 +961,7 @@ fn gui_v2_sidebar_wheel_hover_and_focus_do_not_activate_routes() {
         assert_eq!(app.router.current, initial, "wheel/focus pass {step}");
     }
     let output = frame(&context, &mut app, [1024.0, 600.0]);
-    let point = text_bounds(&output, "Browse & Play")[0].center();
+    let point = text_bounds(&output, "Game Library")[0].center();
     for pressed in [true, false] {
         let _ = context.run(
             egui::RawInput {
@@ -2458,7 +2482,7 @@ fn gui_v2_mods_page_is_native_and_keeps_cheats_separate() {
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Mods);
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
-    assert!(strings.iter().any(|value| value == "Mods & Cheats"));
+    assert!(strings.iter().any(|value| value == "Mods & Patches"));
     assert!(strings.iter().any(|value| value == "Available packages"));
     assert!(strings.iter().any(|value| value == "Recorded changes"));
     assert!(strings.iter().any(|value| value == "Conflicts"));
@@ -2786,7 +2810,7 @@ fn gui_v2_family_children_preserve_canonical_workflows() {
     use routes::FeatureFamily;
 
     let dat = routes::family_children(FeatureFamily::DatsVerification);
-    assert!(dat.iter().any(|action| action.label == "Check Games"));
+    assert!(dat.iter().any(|action| action.label == "Identify Games"));
     assert!(dat.iter().any(|action| action.label == "Quick Rename"));
     assert!(dat.iter().any(|action| action.label == "Advanced Rename"));
     assert!(dat.iter().any(|action| action.label == "DAT Management"));
@@ -3522,6 +3546,38 @@ fn gui_v2_library_search_platform_filter_attention_and_empty_platform() {
     );
     assert_eq!(library.game(1).unwrap().title, "Shadow");
     assert!(library.game(100).is_none());
+}
+
+#[test]
+fn gui_v2_mods_attribute_changes_to_a_catalogue_verified_game_by_its_file() {
+    use crate::gui_v2::mods::{GameScope, game_scope};
+    let mut verified = Game::from_archive(archive(1, "Verified", Some("SNES")));
+    assert_eq!(game_scope(Some(&verified)), GameScope::IdentityUnavailable);
+    verified.dat_exact = Some(None);
+    let path = verified
+        .archive
+        .absolute_path
+        .to_string_lossy()
+        .into_owned();
+    // No stored hash: the one file is hashed before anything is matched.
+    assert_eq!(
+        game_scope(Some(&verified)),
+        GameScope::FileHashNeeded { path: path.clone() }
+    );
+    verified.dat_exact_hashes = Some(
+        archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+            sha256: Some("AB".repeat(32)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        game_scope(Some(&verified)),
+        GameScope::VerifiedFile {
+            path,
+            sha256: "ab".repeat(32)
+        }
+    );
+    assert_eq!(game_scope(None), GameScope::NoGame);
 }
 
 #[test]
@@ -4476,7 +4532,7 @@ fn gui_v2_game_detail_exposes_contextual_actions_and_lazy_screenshots() {
         "Checking whether this game is ready",
         "Verify this game",
         "Artwork, Manuals & Extras",
-        "Mods & Cheats",
+        "Mods & Patches",
         "Fix Problems",
         "Open Folder",
         "Back",
@@ -5099,7 +5155,7 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("trusted DAT catalogues"))
+            .any(|value| value.contains("trusted game identification data"))
     );
     assert!(
         !strings
@@ -5118,13 +5174,9 @@ fn gui_v2_dat_page_explains_bounded_no_intro_import_without_legacy_handoff() {
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Dat);
 
-    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    let strings = text(&frame(&context, &mut app, [1280.0, 16000.0]));
 
-    assert!(
-        strings
-            .iter()
-            .any(|value| value == "Installed and imported DATs")
-    );
+    assert!(strings.iter().any(|value| value == "Import a catalogue"));
     assert!(strings.iter().any(|value| value == "No-Intro pack import"));
     assert!(
         strings
@@ -5143,7 +5195,7 @@ fn gui_v2_dat_page_explains_bounded_no_intro_import_without_legacy_handoff() {
         "\u{201c}{}\u{201d}",
         crate::dat_sources_page::NO_INTRO_CHOOSER
     ))));
-    let tall = text(&frame(&context, &mut app, [1280.0, 6000.0]));
+    let tall = text(&frame(&context, &mut app, [1280.0, 16000.0]));
     assert!(
         tall.iter()
             .any(|value| value == crate::dat_sources_page::NO_INTRO_CHOOSER),
@@ -6610,6 +6662,22 @@ fn lifecycle_fixture(
             })
             .collect(),
     }
+}
+
+#[test]
+fn the_installed_emulator_count_is_emulators_not_installs() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::*;
+    let snapshot = super::environment::EnvironmentSnapshot {
+        lifecycle: vec![
+            // Two installs of one emulator, and one program family with
+            // several binaries: two emulators, six installations.
+            lifecycle_fixture("dolphin", InstalledCurrent, 2),
+            lifecycle_fixture("vice", InstalledCurrent, 4),
+            lifecycle_fixture("cemu", Missing, 0),
+        ],
+        ..super::environment::EnvironmentSnapshot::default()
+    };
+    assert_eq!(snapshot.installed_emulator_count(), 2);
 }
 
 #[test]
@@ -10378,7 +10446,7 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
     };
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(shows(&strings, "Identity: Verified"), "{strings:?}");
-    // Mods & Cheats does not ask to identify a verified game
+    // Mods & Patches does not ask to identify a verified game
     app.router.current = Route::Task {
         section: Section::Mods,
         game: vid,

@@ -91,14 +91,14 @@ impl App {
                         ui.label(match attention {
                             Some(count) => format!(
                                 "{} games · {} systems · {} need attention",
-                                self.library.games.len(),
-                                self.library.platforms.len(),
-                                count
+                                super::browse_play::thousands(self.library.games.len()),
+                                super::browse_play::thousands(self.library.platforms.len()),
+                                super::browse_play::thousands(count)
                             ),
                             None => format!(
                                 "{} games · {} systems · checking what needs attention",
-                                self.library.games.len(),
-                                self.library.platforms.len()
+                                super::browse_play::thousands(self.library.games.len()),
+                                super::browse_play::thousands(self.library.platforms.len())
                             ),
                         });
                         if !self.library.games.is_empty() {
@@ -305,6 +305,7 @@ impl App {
             }
             return;
         }
+        self.platforms_wizzy(ui);
         let library = self.library.clone();
         let names: Vec<&str> = library.platforms.keys().map(String::as_str).collect();
         if let Some(route) = super::platform_families::bar(ui, &names) {

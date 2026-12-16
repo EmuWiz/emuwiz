@@ -34,6 +34,8 @@ pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
     pub(super) coverage: Vec<CoverageRow>,
+    /// The recommended-catalogues preview is showing, waiting for a Confirm.
+    pub(super) confirm_recommended: bool,
     pub(super) coverage_loaded: bool,
     pub(super) job: Option<Receiver<RunResult>>,
     /// What the last run said for each source, in plain English.
@@ -292,6 +294,68 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Confirmed one-click setup for the systems EmuWiz can download for you:
+    /// adds each missing Redump catalogue for a system in the library (set to
+    /// update weekly) and downloads it through the normal verified update.
+    /// Systems that only allow a browser download are listed, not guessed.
+    pub(super) fn set_up_recommended(&mut self) {
+        use archivefs_core::dat::updates::{RedumpBiosSystem, RedumpGameSystem};
+        self.update_all.confirm_recommended = false;
+        if !self.can_change_managed_sources() {
+            return;
+        }
+        let mut next = self.managed_sources.clone();
+        let mut added = 0_usize;
+        for row in self
+            .update_all
+            .coverage
+            .iter()
+            .filter(|row| row.support.state == CatalogueSupport::AvailableNotInstalled)
+        {
+            let wanted = archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(
+                &row.support.platform,
+            ));
+            for system in RedumpGameSystem::all().iter().copied().filter(|system| {
+                system.canonical_platform() == wanted
+                    && archivefs_core::dat::updates::redump_games_automatic_download_permitted(
+                        *system,
+                    )
+            }) {
+                if next
+                    .add_redump_games(system, ManagedDatUpdatePolicy::Automatic)
+                    .is_ok()
+                {
+                    added += 1;
+                }
+                let bios = match system {
+                    RedumpGameSystem::PlayStation => Some(RedumpBiosSystem::PlayStation),
+                    RedumpGameSystem::PlayStation2 => Some(RedumpBiosSystem::PlayStation2),
+                    RedumpGameSystem::Xbox => Some(RedumpBiosSystem::Xbox),
+                    _ => None,
+                };
+                if let Some(bios) = bios
+                    && next
+                        .add_redump_bios(bios, ManagedDatUpdatePolicy::Automatic)
+                        .is_ok()
+                {
+                    added += 1;
+                }
+            }
+        }
+        if added == 0 {
+            self.update_all.pack_notice = Some(
+                "Nothing more can be set up automatically. Systems marked \"Manual import only\" need a pack from the provider: use the Import buttons."
+                    .into(),
+            );
+            return;
+        }
+        self.save_managed_sources(next);
+        self.update_all.pack_notice = Some(format!(
+            "Added {added} recommended catalogue(s) for the systems in your library, set to update weekly. Downloading now."
+        ));
+        self.start_update_all(None);
+    }
+
     /// "Refresh catalogues": re-reads every imported pack's folder so the
     /// counts and DAT lists match what is really there. Selections are kept.
     pub(super) fn refresh_tosec_packs(&mut self) {
@@ -484,6 +548,9 @@ impl DatSourcesPageState {
         for descriptor in descriptors {
             if descriptor.update_policy() == ManagedDatUpdatePolicy::Disabled
                 || !ManagedDatUpdatePolicy::automatic_possible(descriptor.source_id().provider)
+                || descriptor.redump_games_system().is_some_and(|system| {
+                    !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
+                })
             {
                 continue;
             }
@@ -501,6 +568,23 @@ impl DatSourcesPageState {
     }
 }
 
+/// An alternative for Redump systems, offered as a guided download only:
+/// libretro-database (CC-BY-SA-4.0, by the libretro community) keeps a
+/// periodic snapshot of Redump data. It may lag behind Redump and is not
+/// Redump-verified, so EmuWiz never fetches it by itself.
+pub(crate) const LIBRETRO_NOTE: &str = "Another route for the Redump systems below: the libretro community keeps a snapshot of Redump data (CC-BY-SA-4.0, not Redump-verified, may lag behind). Download a system's file in your browser, then Import it.";
+pub(crate) const LIBRETRO_REDUMP_LINK: &str =
+    "https://github.com/libretro/libretro-database/tree/master/metadat/redump";
+
+/// Redump game lists are never downloaded automatically (Redump does not
+/// allow it), so they are not counted as automatic sources.
+fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
+    row.provider == ManagedDatProvider::RedumpGames
+        && redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
+            !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
+        })
+}
+
 /// The compact catalogue overview at the top of the page.
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
@@ -511,12 +595,15 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             .chain(&view.redump_game_rows)
             .chain(&view.fbneo_rows)
     };
-    let counts = count_catalogues(rows());
+    // Redump game lists are added by hand, so they are not part of the
+    // "EmuWiz downloads for you" figures.
+    let counts = count_catalogues(rows().filter(|row| !is_manual_redump_games(row)));
     let fetchable: Vec<_> = rows()
         .filter(|row| {
             row.configured
                 && row.update_policy != ManagedDatUpdatePolicy::Disabled
                 && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+                && !is_manual_redump_games(row)
         })
         .collect();
     let automatic = fetchable
@@ -524,13 +611,14 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         .filter(|row| row.update_policy == ManagedDatUpdatePolicy::Automatic)
         .count();
     widgets::full_width_card(ui, |ui| {
-        ui.strong("Catalogues");
+        ui.strong("Catalogues EmuWiz downloads for you");
+        ui.weak("Only the lists EmuWiz can fetch itself are counted here. Lists you imported by hand are counted below.");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
-                ("installed", counts.installed),
+                ("downloaded", counts.installed),
                 ("up to date", counts.up_to_date),
                 ("outdated", counts.outdated),
-                ("missing", counts.missing),
+                ("not downloaded yet", counts.missing),
                 ("failed", counts.failed),
             ] {
                 ui.label(format!("{value} {label}"));
@@ -551,7 +639,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             if ui
                 .add_enabled(
                     can_run,
-                    egui::Checkbox::new(&mut weekly, "Update all automatically every week (also sources not installed yet: they download at the next weekly run)"),
+                    egui::Checkbox::new(&mut weekly, "Update all automatically every week (catalogues you add later join the weekly run; Redump lists are added by hand)"),
                 )
                 .changed()
             {
@@ -607,6 +695,52 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
                 action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
             }
         });
+        let recommended: Vec<&CoverageRow> = view
+            .catalogue_coverage
+            .iter()
+            .filter(|row| row.support.state == CatalogueSupport::AvailableNotInstalled)
+            .collect();
+        if !recommended.is_empty()
+            && widgets::action_button(
+            ui,
+            "Set up recommended catalogues",
+            widgets::ActionStyle::Primary,
+            !view.background_busy && view.managed_load_error.is_none() && !recommended.is_empty(),
+        )
+        .on_hover_text("Shows what would be added for the systems in your library; nothing happens until you confirm.")
+        .clicked()
+        {
+            action = Some(DatSourcesPageAction::PreviewRecommendedCatalogues);
+        }
+        if view.recommended_preview {
+            widgets::card(ui, |ui| {
+                ui.strong("These would be added and downloaded");
+                for row in &recommended {
+                    ui.label(format!(
+                        "{} ({} games in your library)",
+                        row.support.platform, row.games
+                    ));
+                }
+                ui.weak("They update weekly. Verification results for these systems are marked out of date and re-checked against the new catalogue; no game file is renamed or moved, and you can roll any catalogue back.");
+                ui.horizontal(|ui| {
+                    if widgets::action_button(
+                        ui,
+                        "Add and download",
+                        widgets::ActionStyle::Primary,
+                        !view.background_busy,
+                    )
+                    .clicked()
+                    {
+                        action = Some(DatSourcesPageAction::SetUpRecommendedCatalogues);
+                    }
+                    if widgets::action_button(ui, "Cancel", widgets::ActionStyle::Quiet, true)
+                        .clicked()
+                    {
+                        action = Some(DatSourcesPageAction::CancelRecommendedCatalogues);
+                    }
+                });
+            });
+        }
         if widgets::action_button(
             ui,
             "Refresh catalogues",
@@ -656,10 +790,26 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
                 CatalogueSupport::FailedSource | CatalogueSupport::AvailableNotInstalled
             ))
             .show(ui, |ui| {
+                let has_redump = state == CatalogueSupport::ManualImportOnly
+                    && rows.iter().any(|row| {
+                        row.support
+                            .ecosystems
+                            .contains(&archivefs_core::dat::model::DatEcosystem::Redump)
+                    });
+                if has_redump {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(LIBRETRO_NOTE);
+                        ui.hyperlink_to("libretro-database (Redump folder)", LIBRETRO_REDUMP_LINK);
+                    });
+                }
                 for row in rows {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&row.support.platform);
-                        ui.weak(format!("{} games", row.games));
+                        ui.weak(if row.games == 1 {
+                            "1 game".to_owned()
+                        } else {
+                            format!("{} games", row.games)
+                        });
                         ui.label(&row.support.explanation);
                         if let Some(link) = row.support.source_link {
                             ui.hyperlink_to("Open the provider's page", link);

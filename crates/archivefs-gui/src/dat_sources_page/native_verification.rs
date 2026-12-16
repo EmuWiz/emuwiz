@@ -322,7 +322,7 @@ impl Controller {
                 }
                 None => {}
             }
-            ui.label("Use View games, then Reload game list to refresh Browse & Play and Game Details. Game files and platform assignments were unchanged.");
+            ui.label("Use View games, then Reload game list to refresh Game Library and Game Details. Game files and platform assignments were unchanged.");
         }
         if self.totals.is_some() {
             self.other_systems.show(

@@ -146,7 +146,7 @@ fn the_default_interface_is_emuwiz_blue_and_classic_stays_available() {
     let mut app = classic_view(&context);
     let strings = shown(&context, &mut app, DESKTOP);
     // The full sidebar and the classic header are still there...
-    assert!(has(&strings, "Browse & Play"));
+    assert!(has(&strings, "Game Library"));
     assert!(has(&strings, "Jump to…"));
     assert!(has(&strings, "Setup & Doctor"));
     // ...and none of the Simple chrome is.
@@ -166,12 +166,12 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
         &[
             "Game Library",
             "Identify Games",
-            "Detect Game Systems",
+            "Detect Systems",
             "Rename Games",
             "Organise Library",
             "Duplicates",
             "Game Collections",
-            "Artwork & Metadata",
+            "Artwork",
         ],
     ),
     (
@@ -184,14 +184,14 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
             "Mods & Patches",
             "ROSETTA Museum",
             "Research Centre",
-            "Graphics & Enhancements",
+            "Graphics",
         ],
     ),
     (
         "MANAGE & MAINTAIN",
         &[
             "DAT Catalogues",
-            "Storage & Conversion",
+            "Storage",
             "Import & Export",
             "Repair & Recovery",
             "History & Undo",
@@ -412,7 +412,7 @@ fn all_tools_opens_the_browser_over_the_current_location_and_every_way_closes_it
         "Games & collection",
         "Verification & identification",
         "Platforms",
-        "Browse & Play",
+        "Game Library",
     ] {
         assert!(has(&strings, wanted), "{wanted} missing from the browser");
     }
