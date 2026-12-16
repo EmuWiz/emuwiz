@@ -289,7 +289,7 @@ pub(super) fn fix_label(fix: AmigaFixRoute) -> &'static str {
         AmigaFixRoute::EmulatorSetup => "Set up emulator",
         AmigaFixRoute::Firmware => "Check firmware",
         AmigaFixRoute::MultiDisk => "Review disk set",
-        AmigaFixRoute::Trainers => "Open Mods & Cheats",
+        AmigaFixRoute::Trainers => "Open Mods & Patches",
     }
 }
 

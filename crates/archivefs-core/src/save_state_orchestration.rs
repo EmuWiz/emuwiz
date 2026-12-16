@@ -280,6 +280,9 @@ fn configured_dir(
     }
 }
 
+/// Why a configured save-state folder is not listed: it is not there (yet).
+pub(crate) const PATH_UNAVAILABLE: &str = "effective configured path is unavailable";
+
 fn root_or_unavailable(
     roots: &mut Vec<PersistentStateRoot>,
     unavailable: &mut Vec<UnavailableStateRoot>,
@@ -293,7 +296,7 @@ fn root_or_unavailable(
             emulator: root.emulator,
             profile: Some(profile.into()),
             path: Some(root.path),
-            reason: "effective configured path is unavailable".into(),
+            reason: PATH_UNAVAILABLE.into(),
         });
     }
 }

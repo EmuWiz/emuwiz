@@ -2,7 +2,7 @@
 //! drawn as the console shows it. The pixels are read with the card, off the
 //! drawing thread; this only turns them into textures.
 
-use archivefs_core::memory_card_manager::vmu::{ICON_SIDE, VmuIcon};
+use archivefs_core::memory_card_manager::vmu::VmuIcon;
 use eframe::egui;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -31,7 +31,10 @@ impl SaveIcons {
                 .map(|(at, rgba)| {
                     ui.ctx().load_texture(
                         format!("save-icon:{key}:{at}"),
-                        egui::ColorImage::from_rgba_unmultiplied([ICON_SIDE, ICON_SIDE], rgba),
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [(rgba.len() / 4).isqrt(); 2],
+                            rgba,
+                        ),
                         egui::TextureOptions::NEAREST,
                     )
                 })
@@ -55,6 +58,36 @@ impl SaveIcons {
                 .request_repaint_after(Duration::from_secs_f64(each));
         }
     }
+}
+
+/// What a save without a picture of its own shows: a tile in the colour of its
+/// system with the first letters of its name, the same size as a real picture,
+/// so a list of saves stays even.
+pub(super) fn placeholder(ui: &mut egui::Ui, system: &str, name: &str) {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(SHOWN), egui::Sense::hover());
+    let hue = system
+        .bytes()
+        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let colour = egui::Color32::from_rgb(
+        40 + (hue % 60) as u8,
+        60 + ((hue / 60) % 70) as u8,
+        90 + ((hue / 4200) % 80) as u8,
+    );
+    ui.painter().rect_filled(rect, 8.0, colour);
+    let letters: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if letters.is_empty() { "?" } else { &letters },
+        egui::FontId::proportional(24.0),
+        egui::Color32::from_white_alpha(210),
+    );
+    response.on_hover_text(format!("This {system} save has no picture of its own."));
 }
 
 /// The header counts in thirtieths of a second. A card saying zero is shown

@@ -9,6 +9,7 @@ mod arcade_input_details;
 mod archive_inspector;
 mod artwork;
 mod artwork_fallback;
+mod ask_wizzy;
 mod auto_identify;
 pub(crate) mod backend;
 mod backups_panel;
@@ -1041,7 +1042,7 @@ impl App {
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
             "{} games available to browse. Original game files were not changed.{}",
-            library.games.len(),
+            browse_play::thousands(library.games.len()),
             library
                 .scan_note
                 .as_deref()
@@ -1713,6 +1714,22 @@ impl App {
         self.preferences_restored = true;
     }
 
+    /// After a search or filter, a selected game the new list does not hold is
+    /// deselected, so the side panel never shows a game that is not in the
+    /// results (the same rule choosing a system already follows).
+    fn drop_selection_the_list_no_longer_has(&mut self) {
+        let Route::BrowsePlayGame(id) = self.router.current else {
+            return;
+        };
+        let listed = self
+            .library
+            .by_id
+            .get(&id)
+            .is_some_and(|position| self.indices.contains(position));
+        if !listed {
+            self.go(Route::BrowsePlay);
+        }
+    }
     fn change_filter(&mut self) {
         self.filter_generation += 1;
         self.filter_dirty = Some(Instant::now());
@@ -2824,6 +2841,7 @@ impl App {
                                     self.filter_inflight = false;
                                     if generation == self.filter_generation {
                                         self.indices = indices;
+                                        self.drop_selection_the_list_no_longer_has();
                                     }
                                 }
                                 Payload::Detail { detail, generation } => {
@@ -3460,6 +3478,7 @@ impl eframe::App for App {
         self.note_window_resize(ui.ctx());
         self.show_with_shortcuts(ui.ctx());
         self.simple.paint_focus_ring(ui.ctx());
+        self.ask_wizzy(ui.ctx());
         self.finish_frame();
     }
 }

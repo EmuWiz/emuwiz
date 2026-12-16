@@ -75,6 +75,21 @@ pub(crate) fn project_platforms(
 /// A stored title as a card shows it: no file extension the scanner left on,
 /// no trailing release tags such as `(USA)`, and an Amiga WHDLoad name
 /// (`BubbleDizzy_v1.1_1644`) as words. See [`Game::shown_title`].
+/// A Nintendo 3DS dump named "<16-digit title ID> <name>" without the ID. The
+/// ID is identity (kept in `title`, the file name and the identification
+/// data); this is only what a person reads.
+fn without_leading_3ds_title_id<'a>(title: &'a str, platform: &str) -> &'a str {
+    if platform.contains("3DS")
+        && let Some((id, rest)) = title.split_once(' ')
+        && id.len() == 16
+        && id.chars().all(|c| c.is_ascii_hexdigit())
+        && !rest.trim().is_empty()
+    {
+        return rest.trim_start();
+    }
+    title
+}
+
 fn clean_title(title: &str, platform: &str) -> String {
     const EXTENSIONS: [&str; 5] = ["md", "gen", "bin", "hdf", "cue"];
     let mut shown = title.trim();
@@ -97,6 +112,10 @@ fn clean_title(title: &str, platform: &str) -> String {
     while let Some(end) = untagged(shown).filter(|end| *end > 0) {
         shown = &shown[..end];
     }
+    // Nintendo 3DS dumps are often named with their title ID first
+    // ("000400000015CE00 Gunman Clive 2"). The ID is identity, shown with the
+    // game's details; the name is what a player reads.
+    shown = without_leading_3ds_title_id(shown, platform);
     let words = platform
         .starts_with("Amiga")
         .then(|| whdload_words(shown))
@@ -330,6 +349,12 @@ impl Game {
     /// comparison with a stored title: those use `title`.
     pub fn shown_title(&self) -> String {
         clean_title(&self.title, &self.platform)
+    }
+
+    /// The full title (tags kept) for list rows, links and headings, without a
+    /// leading 3DS title ID. Never for a file name or a comparison: `title`.
+    pub fn list_title(&self) -> String {
+        without_leading_3ds_title_id(&self.title, &self.platform).to_owned()
     }
 
     pub fn from_archive(archive: PersistedArchive) -> Self {
@@ -1381,9 +1406,36 @@ mod tests {
             ("(Untitled)", "SNES", "(Untitled)"),
             ("Comet_v2 demo", "SNES", "Comet_v2 demo"),
             ("Smile :)", "SNES", "Smile :)"),
+            (
+                "000400000015CE00 Gunman Clive 2 (CTR-N-JWGP) (v1.1.0) (E)",
+                "Nintendo 3DS",
+                "Gunman Clive 2",
+            ),
+            // The ID stays when there is no name after it, or on other systems.
+            ("000400000015CE00", "Nintendo 3DS", "000400000015CE00"),
+            ("000400000015CE00 Name", "SNES", "000400000015CE00 Name"),
         ] {
             assert_eq!(super::clean_title(title, platform), shown);
         }
+    }
+
+    #[test]
+    fn a_3ds_list_title_drops_only_the_leading_title_id() {
+        let mut archive = PersistedArchive {
+            display_name: "000400000015CE00 Gunman Clive 2 (CTR-N-JWGP) (E)".into(),
+            platform: Some("Nintendo 3DS".into()),
+            ..crate::gui_v2::tests::archive(1, "x", Some("Nintendo 3DS"))
+        };
+        archive.display_name = "000400000015CE00 Gunman Clive 2 (CTR-N-JWGP) (E)".into();
+        let game = Game::from_archive(archive);
+        // Tags stay in a list row; the stored title, which renames and
+        // comparisons use, keeps the ID.
+        assert_eq!(game.list_title(), "Gunman Clive 2 (CTR-N-JWGP) (E)");
+        assert_eq!(
+            game.title,
+            "000400000015CE00 Gunman Clive 2 (CTR-N-JWGP) (E)"
+        );
+        assert_eq!(game.shown_title(), "Gunman Clive 2");
     }
 
     #[test]

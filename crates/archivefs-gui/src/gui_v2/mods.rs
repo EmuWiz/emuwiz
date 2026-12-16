@@ -1506,7 +1506,7 @@ fn add_package(
     let Some(game) = game else {
         widgets::card(ui, |ui| {
             ui.heading("Select a game first");
-            ui.label("Open a game from Games, then choose Mods & Cheats to inspect a compatible package.");
+            ui.label("Open a game from Games, then choose Mods & Patches to inspect a compatible package.");
             ui.label("Browsing is safe: no original files are changed by opening this page.");
         });
         return;

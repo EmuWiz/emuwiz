@@ -448,6 +448,29 @@ mod tests {
         assert_eq!(detect_format(&path).unwrap(), DatFormat::ClrMamePro);
     }
 
+    /// Header and first entries of libretro-database's
+    /// `metadat/redump/The 3DO Company - 3DO.dat` (public, CC-BY-SA-4.0).
+    /// It is clrmamepro format, parses with the existing parser, and is NOT
+    /// classified as official Redump data: its header names no publisher.
+    #[test]
+    fn a_libretro_snapshot_of_redump_data_parses_and_is_not_classified_as_redump() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("The 3DO Company - 3DO.dat");
+        std::fs::write(
+            &path,
+            "clrmamepro (\n\tname \"The 3DO Company - 3DO\"\n\tdescription \"The 3DO Company - 3DO\"\n\tversion \"2026.11.14\"\n\textensions \"bin\"\n\thomepage \"http://github.com/robloach/libretro-dats\"\n)\n\ngame (\n\tname \"20th Century Video Almanac (USA)\"\n\tregion \"USA\"\n\trom ( name \"20th Century Video Almanac (USA).bin\" size 769856640 crc DA9FF284 md5 5AE0AAE81971E6E043635DDE48490DB6 sha1 8BA402DF7110E155AC1895FC4596979237CD50C4 )\n)\ngame (\n\tname \"3D Atlas (Europe)\"\n\tregion \"Europe\"\n\trom ( name \"3D Atlas (Europe).bin\" size 771060864 crc 230C0578 md5 CE41818EB6073447649B84D14ABA602B sha1 475454B06E0380D6A0A55BB48B375D669E2BB7AF )\n)\n",
+        )
+        .unwrap();
+        let outcome = parse_dat_file(&path, DatLimits::default()).unwrap();
+        assert_eq!(outcome.dat.games.len(), 2);
+        assert_eq!(outcome.dat.total_roms(), 2);
+        assert_ne!(outcome.dat.source.ecosystem, DatEcosystem::Redump);
+        assert_eq!(
+            outcome.dat.source.name.as_deref(),
+            Some("The 3DO Company - 3DO")
+        );
+    }
+
     #[test]
     fn detect_empty_file() {
         let dir = tempfile::tempdir().unwrap();

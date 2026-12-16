@@ -176,7 +176,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
     },
     NavEntry {
         id: "detect-systems",
-        label: "Detect Game Systems",
+        label: "Detect Systems",
         purpose: "Work out which system each game belongs to.",
         group: NavGroup::Collection,
         icon: NavIcon::Tag,
@@ -216,7 +216,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
     },
     NavEntry {
         id: "artwork",
-        label: "Artwork & Metadata",
+        label: "Artwork",
         purpose: "Covers, screenshots and information for your games.",
         group: NavGroup::Collection,
         icon: NavIcon::Picture,
@@ -281,7 +281,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
     },
     NavEntry {
         id: "graphics",
-        label: "Graphics & Enhancements",
+        label: "Graphics",
         purpose: "Picture styles, shaders and display options.",
         group: NavGroup::PlayCustomise,
         icon: NavIcon::Palette,
@@ -298,7 +298,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
     },
     NavEntry {
         id: "storage",
-        label: "Storage & Conversion",
+        label: "Storage",
         purpose: "Space used, and verified conversions that shrink it.",
         group: NavGroup::ManageMaintain,
         icon: NavIcon::Box,
@@ -1093,7 +1093,7 @@ mod tests {
         for (id, name) in [
             ("duplicates", "Duplicates"),
             ("dat-catalogues", "DAT Catalogues"),
-            ("storage", "Storage & Conversion"),
+            ("storage", "Storage"),
             ("import-export", "Import & Export"),
             ("repair", "Repair & Recovery"),
             ("history", "History & Undo"),

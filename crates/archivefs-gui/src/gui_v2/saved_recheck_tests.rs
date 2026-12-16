@@ -86,6 +86,12 @@ fn settle(state: &mut State) {
 }
 
 fn rendered(state: &mut State) -> String {
+    // The counts and reasons sit under "Technical details"; these tests read them.
+    state.details = true;
+    render(state)
+}
+
+fn render(state: &mut State) -> String {
     let context = egui::Context::default();
     crate::gui_v2::readable_style(&context);
     let output = context.run(egui::RawInput::default(), |context| {
@@ -525,4 +531,17 @@ fn remote_games_are_shown_as_skipped_and_included_only_by_count_and_size() {
     // Without any, nothing about it is said.
     state.stage = Stage::Confirm(Arc::new(plan(3, 0, 0)));
     assert!(!rendered(&mut state).contains("archive-mounted"));
+}
+
+#[test]
+fn closed_the_card_gives_one_plain_sentence_and_hides_the_counts() {
+    let mut state = listed(3, 2, 10);
+    let text = render(&mut state);
+    assert!(
+        text.contains("3 saved checks are out of date; press Check again."),
+        "{text}"
+    );
+    assert!(text.contains("Technical details"), "{text}");
+    assert!(!text.contains("lost their proof"), "{text}");
+    assert!(text.contains("Check 3 games again"), "{text}");
 }
