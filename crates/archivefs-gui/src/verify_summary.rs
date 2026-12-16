@@ -129,7 +129,12 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) {
         }
         ui.add_space(theme::SECTION_GAP / 2.0);
         ui.columns(4, |columns| {
-            metric(&mut columns[0], "Catalogues", health.catalogue_count, None);
+            metric(
+                &mut columns[0],
+                "Catalogue lists known",
+                health.catalogue_count,
+                None,
+            );
             metric(
                 &mut columns[1],
                 "Checked",
