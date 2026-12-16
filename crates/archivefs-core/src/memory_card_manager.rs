@@ -27,6 +27,7 @@ pub mod discovery;
 pub mod external_tools;
 mod ps1;
 mod ps2;
+mod ps2_icon;
 pub mod restore;
 #[cfg(test)]
 mod restore_tests;
@@ -252,6 +253,7 @@ pub fn read_icons(path: &Path, format: CardFormat) -> Result<Vec<vmu::VmuIcon>, 
         CardFormat::Ps1Raw | CardFormat::Ps1DexDrive | CardFormat::Ps1Vgs | CardFormat::Ps1Vmp => {
             ps1::icons(&bytes)
         }
+        CardFormat::Ps2WithEcc | CardFormat::Ps2DataOnly => ps2::icons(&bytes),
         _ => Vec::new(),
     })
 }
