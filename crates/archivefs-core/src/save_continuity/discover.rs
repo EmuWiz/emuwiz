@@ -918,7 +918,8 @@ fn cards(run: &mut Run<'_, '_>, roots: &DiscoveryRoots) -> Result<(), Continuity
                 "PlayStation 2",
                 IdentityKind::Ps2Serial,
             ),
-            None => continue,
+            // Moving single VMU saves between cards is not built yet.
+            Some(CardPlatform::Dreamcast) | None => continue,
         };
         let mut saves = Vec::new();
         for save in &report.saves {

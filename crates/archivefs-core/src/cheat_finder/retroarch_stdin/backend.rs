@@ -70,9 +70,7 @@ use archivefs_memscan::{
 use super::link::{Link, MAX_LINE, Noise};
 use super::protocol::{ContentStatus, MAX_ADDRESS, MemoryReply, Request, Status};
 use super::registrations::{ErrorLog, Seen};
-use crate::cheat_finder::core_ram::{
-    Binding, Layout, MAX_READ, RETROARCH_VERSION, RamMap, RamRead,
-};
+use crate::cheat_finder::core_ram::{Binding, Layout, MAX_READ, RamMap, RamRead};
 
 /// A counter in game memory expected to move by one each frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +275,8 @@ pub struct RetroArchStdinBackend {
     witness: WitnessState,
     last_step: Option<StepVerdict>,
     ram: Option<Ram>,
+    /// Spectrum 128K: every RAM bank, from states ([`super::banks`]).
+    banks: Option<super::banks::Banks>,
 }
 
 fn identity_of(status: &ContentStatus) -> ContentIdentity {
@@ -293,6 +293,9 @@ impl RetroArchStdinBackend {
     /// only. A write changes memory behind this backend's search state; the
     /// search that follows must be told (Phase 2 W2+).
     pub(crate) fn link_mut(&mut self) -> &mut Link {
+        if let Some(banks) = self.banks.as_mut() {
+            banks.forget();
+        }
         &mut self.link
     }
 
@@ -369,6 +372,7 @@ impl RetroArchStdinBackend {
             witness: WitnessState::None,
             last_step: None,
             ram: None,
+            banks: None,
         };
         match backend.options.core_ram {
             Some(binding) => backend.verify_ram(binding, log)?,
@@ -576,7 +580,39 @@ impl RetroArchStdinBackend {
         self.status()
     }
 
-    fn raw_read(&mut self, address: u64, len: u32) -> Result<MemoryReply, BackendError> {
+    /// The paused moment the adapter is counting from; `None` while the game
+    /// may be running.
+    /// Sends a request that runs one frame, counted but not verified.
+    pub(super) fn uncounted_step(&mut self, requests: &[Request]) -> Result<(), BackendError> {
+        let live = std::mem::take(&mut self.frames.live);
+        self.link.send(requests)?;
+        self.link.expect_status(self.timeout())?;
+        if !self.status()?.paused {
+            return Err(BackendError::Protocol(
+                "FRAMEADVANCE left the game running".into(),
+            ));
+        }
+        self.frames.live = live;
+        self.frames.verified = false;
+        self.frames.value += 1;
+        Ok(())
+    }
+
+    pub(super) fn paused_moment(&self) -> Option<(u32, u64)> {
+        self.frames
+            .live
+            .then_some((self.frames.epoch, self.frames.value))
+    }
+
+    pub(super) fn banks_mut(&mut self) -> Option<&mut super::banks::Banks> {
+        self.banks.as_mut()
+    }
+
+    pub(super) fn set_banks(&mut self, banks: super::banks::Banks) {
+        self.banks = Some(banks);
+    }
+
+    pub(super) fn raw_read(&mut self, address: u64, len: u32) -> Result<MemoryReply, BackendError> {
         if self.ram.is_some() {
             return self.ram_read(address, len);
         }
@@ -605,15 +641,6 @@ impl RetroArchStdinBackend {
     ) -> Result<(), BackendError> {
         let no = |why: String| BackendError::Refused(why);
         let log = log.ok_or_else(|| no("RetroArch's log is not read live".into()))?;
-        if self.report.frontend_version.as_deref() != Some(RETROARCH_VERSION) {
-            return Err(no(format!(
-                "this memory can only be read with RetroArch {RETROARCH_VERSION}; this one reports {}",
-                self.report
-                    .frontend_version
-                    .as_deref()
-                    .unwrap_or("no version")
-            )));
-        }
         if self.report.system_label.as_deref() != Some(binding.system) {
             return Err(no(format!(
                 "RetroArch reports system {:?}, not {:?}",
@@ -871,6 +898,46 @@ impl RetroArchStdinBackend {
             .map(|(s, l)| s + l)
     }
 
+    /// A read of the running memory itself, inside the request cap.
+    fn read_live(&mut self, addr: u64, max_len: usize) -> Result<ReadReply, BackendError> {
+        let segment_end = self.segment_end(addr);
+        // Never ask past the segment: a segment discovery cut out of a larger
+        // descriptor (cart RAM over work RAM) would otherwise be answered with
+        // the descriptor's bytes beyond it.
+        let len = match segment_end {
+            Some(end) => (max_len as u64).min(end - addr),
+            None => max_len as u64,
+        };
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        match self.raw_read(addr, len)? {
+            MemoryReply::Refused { message, .. } => match segment_end {
+                Some(_) => Err(BackendError::Protocol(format!(
+                    "refused inside the discovered map at {addr:#x}: {message}"
+                ))),
+                None => Err(BackendError::Refused(message)),
+            },
+            MemoryReply::Bytes { bytes, .. } => {
+                let Some(end) = segment_end else {
+                    return Err(BackendError::Protocol(format!(
+                        "{} bytes returned at {addr:#x}, outside the discovered map",
+                        bytes.len()
+                    )));
+                };
+                let expected = u64::from(len).min(end - addr);
+                if bytes.len() as u64 != expected {
+                    return Err(BackendError::Protocol(format!(
+                        "expected exactly {expected} bytes at {addr:#x}, got {}",
+                        bytes.len()
+                    )));
+                }
+                Ok(ReadReply {
+                    echoed_addr: addr,
+                    bytes,
+                })
+            }
+        }
+    }
+
     fn read_witness(&mut self, check: FrameWitness) -> Result<u64, BackendError> {
         let ty = match check.width {
             1 => ValueType::U8,
@@ -882,7 +949,8 @@ impl RetroArchStdinBackend {
                 ));
             }
         };
-        let reply = self.read(check.address, check.width)?;
+        // Always live: a saved state is a frame old, and taking one steps.
+        let reply = self.read_live(check.address, check.width)?;
         Value::decode(ty, &reply.bytes, check.order)
             .and_then(|v| v.as_i128())
             .map(|v| v as u64)
@@ -1069,46 +1137,19 @@ impl MemoryBackend for RetroArchStdinBackend {
                 self.options.request_cap
             )));
         }
-        let segment_end = self.segment_end(addr);
-        // Never ask past the segment: a segment discovery cut out of a larger
-        // descriptor (cart RAM over work RAM) would otherwise be answered with
-        // the descriptor's bytes beyond it.
-        let len = match segment_end {
-            Some(end) => (max_len as u64).min(end - addr),
-            None => max_len as u64,
-        };
-        let len = u32::try_from(len).unwrap_or(u32::MAX);
-        match self.raw_read(addr, len)? {
-            MemoryReply::Refused { message, .. } => match segment_end {
-                Some(_) => Err(BackendError::Protocol(format!(
-                    "refused inside the discovered map at {addr:#x}: {message}"
-                ))),
-                None => Err(BackendError::Refused(message)),
-            },
-            MemoryReply::Bytes { bytes, .. } => {
-                let Some(end) = segment_end else {
-                    return Err(BackendError::Protocol(format!(
-                        "{} bytes returned at {addr:#x}, outside the discovered map",
-                        bytes.len()
-                    )));
-                };
-                let expected = u64::from(len).min(end - addr);
-                if bytes.len() as u64 != expected {
-                    return Err(BackendError::Protocol(format!(
-                        "expected exactly {expected} bytes at {addr:#x}, got {}",
-                        bytes.len()
-                    )));
-                }
-                Ok(ReadReply {
-                    echoed_addr: addr,
-                    bytes,
-                })
-            }
+        if let Some(bytes) = self.banked_read(addr, max_len)? {
+            return Ok(ReadReply {
+                echoed_addr: addr,
+                bytes,
+            });
         }
+        self.read_live(addr, max_len)
     }
 
     fn frame_count(&mut self) -> Result<Option<FrameCount>, BackendError> {
         self.recheck_count()?;
+        // A search reads after this: all of it from one state.
+        self.take_banks()?;
         let basis = if self.frames.verified {
             FrameBasis::CountedVerified
         } else {

@@ -28,7 +28,18 @@ fn dos_identity() -> CanonicalIdentityStatus {
 }
 
 fn write_executable(path: &Path, body: &str) {
-    std::fs::write(path, body).expect("write exe");
+    // Another test thread can fork while this process has a program open for
+    // writing, and running it then fails with "Text file busy". So a separate
+    // `cp` writes the program and this process never holds it open.
+    let source = path.with_extension("source");
+    std::fs::write(&source, body).expect("write exe source");
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(path)
+        .status()
+        .expect("run cp");
+    assert!(copied.success(), "copy exe: {copied}");
+    std::fs::remove_file(&source).expect("remove exe source");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

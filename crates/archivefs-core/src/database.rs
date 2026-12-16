@@ -62,6 +62,10 @@ mod attention;
 #[path = "database/attention_tests.rs"]
 mod attention_tests;
 mod authority;
+mod backup_archive;
+#[cfg(test)]
+#[path = "database/backup_archive_tests.rs"]
+mod backup_archive_tests;
 mod backup_ownership;
 #[cfg(test)]
 #[path = "database/backup_ownership_tests.rs"]
@@ -77,6 +81,7 @@ mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
 mod installed_games;
+mod library_platforms;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
@@ -566,6 +571,28 @@ fn latest_known_version(migrations: &[Migration]) -> i64 {
         .unwrap_or(0)
 }
 
+/// Migrations that only add an index. A library missing nothing else holds
+/// exactly the same data in the same tables, so it is read as it is. It is
+/// upgraded (with the usual verified backup) only when the person agrees.
+const INDEX_ONLY_MIGRATIONS: [i64; 1] = [32];
+
+fn only_indexes_pending(migrations: &[Migration], current_version: i64) -> bool {
+    let pending = pending_migration_versions(migrations, current_version);
+    !pending.is_empty()
+        && pending
+            .iter()
+            .all(|version| INDEX_ONLY_MIGRATIONS.contains(version))
+}
+
+/// The version of a library that can be shown as it is but still waits for an
+/// upgrade that only adds indexes; `None` for any other library. Reads only.
+pub fn pending_index_only_upgrade(path: impl AsRef<Path>) -> Option<i64> {
+    let health = check_database_health(path);
+    health
+        .schema_version
+        .filter(|version| health.error.is_none() && only_indexes_pending(MIGRATIONS, *version))
+}
+
 fn pending_migration_versions(migrations: &[Migration], current_version: i64) -> Vec<i64> {
     migrations
         .iter()
@@ -793,6 +820,11 @@ fn trusted_persistable_topology(set: &MediaSet) -> bool {
         })
 }
 
+pub use backup_archive::{
+    ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
+    archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
+    restore_archived, verify_backup,
+};
 pub use backup_ownership::{
     BACKUP_CAPACITY_HEADROOM_BYTES, BACKUP_RECEIPT_SUFFIX, MAX_RETAINED_UPGRADE_BACKUPS,
     UpgradeBackupInspection, UpgradeBackupState, inspect_upgrade_backup_evidence,
@@ -1687,7 +1719,8 @@ impl Database {
                 path_lookup: Default::default(),
             });
         }
-        if current_version != expected_version {
+        if current_version != expected_version && !only_indexes_pending(MIGRATIONS, current_version)
+        {
             return Err(ArchiveFsError::Database(format!(
                 "library database schema version {current_version} is not the required current version {expected_version}; refusing to migrate or repair it during a read-only operation"
             )));
@@ -2393,7 +2426,7 @@ fn upgrade_library_database_with_migrations(
         to_version,
         &source_identity,
     )?;
-    let backup_path = reservation.backup_path.clone();
+    let mut backup_path = reservation.backup_path.clone();
     if let Err(error) = source.backup(
         MAIN_DB,
         &backup_path,
@@ -2431,6 +2464,28 @@ fn upgrade_library_database_with_migrations(
             "The pre-upgrade backup could not be bound to an ownership receipt. The library \
              database was not changed: {error}"
         )));
+    }
+    // An upgrade that failed before and is tried again must not pile up whole
+    // copies: an earlier verified backup with these exact bytes serves, and
+    // the one just made is removed.
+    if let Some(earlier) = backup_ownership::inspect_upgrade_backups(path)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|other| {
+            other.backup_path != backup_path
+                && matches!(
+                    &other.state,
+                    backup_ownership::UpgradeBackupState::Verified {
+                        from_version: from,
+                        to_version: to,
+                        sha256,
+                        ..
+                    } if (*from, *to, sha256) == (from_version, to_version, &backup_sha256)
+                )
+        })
+    {
+        reservation.discard();
+        backup_path = earlier.backup_path;
     }
     // The player's confirmed disc orders travel with the finished backup.
     if let Err(reason) =
@@ -3862,6 +3917,10 @@ pub struct ScummVmScanReport {
     /// story ScummVM's Frotz would run) is therefore not catalogued by the
     /// scan either; this list is where a person can see that.
     pub unknown_variants: Vec<PathBuf>,
+    /// Games whose files an old copy in text mode damaged
+    /// ([`crate::text_damage`]): listed, so that the player can open them and
+    /// read what is wrong.
+    pub damaged_games: Vec<PathBuf>,
     /// Recognised library media that sat inside a confirmed ScummVM game
     /// folder and so became part of that game instead of separate rows.
     pub contained_media: Vec<PathBuf>,
@@ -11850,7 +11909,7 @@ fn scan_and_persist_folders_transaction(
                     &executable,
                     cache.get(&cache_key),
                 ) {
-                    Ok((found, entry)) => {
+                    Ok((mut found, entry)) => {
                         let hit = entry
                             .as_ref()
                             .is_some_and(|e| cache.get(&cache_key) == Some(e));
@@ -11948,10 +12007,41 @@ fn scan_and_persist_folders_transaction(
                                 })
                                 .filter(|(_, paths)| paths.len() > 1),
                         );
-                        let found_games: Vec<_> = found
+                        let mut damaged = crate::text_damage::damaged_games(
+                            found
+                                .unknown_variants
+                                .iter()
+                                .map(|game| game.path.clone())
+                                .chain(found.unrecognised)
+                                .collect(),
+                            &executable,
+                            &|| budget_started.elapsed() >= budget,
+                        );
+                        // A folder no game was confirmed in keeps the media the
+                        // file scanner found there as their own rows.
+                        // So does one that holds other games.
+                        damaged.games.retain(|(path, title)| {
+                            let holds = |other: &Path| other.starts_with(path);
+                            !found.games.iter().any(|game| holds(&game.path))
+                                && (title.is_some()
+                                    || !archives.iter().any(|candidate| holds(&candidate.path)))
+                        });
+                        if !damaged.undecided.is_empty() {
+                            // Not looked at is not gone.
+                            scummvm_incomplete = true;
+                        }
+                        found.unknown_variants.retain(|game| {
+                            !damaged.games.iter().any(|(path, _)| *path == game.path)
+                        });
+                        scummvm_report
+                            .damaged_games
+                            .extend(damaged.games.iter().map(|(path, _)| path.clone()));
+                        let found_games: Vec<(PathBuf, Option<String>)> = found
                             .games
                             .into_iter()
-                            .filter(|game| !is_copy(&game.path))
+                            .map(|game| (game.path, game.game.description))
+                            .filter(|(path, _)| !is_copy(path))
+                            .chain(damaged.games)
                             .collect();
                         scummvm_report.identical_copies.extend(copies);
                         // A row EmuWiz cannot read may be a game: said so, and
@@ -11970,11 +12060,11 @@ fn scan_and_persist_folders_transaction(
                         scummvm_report
                             .unknown_variants
                             .extend(found.unknown_variants.into_iter().map(|game| game.path));
-                        for game in found_games {
+                        for (game_path, title) in found_games {
                             if let Some(archive) = Archive::from_scummvm_directory(
-                                &game.path,
+                                &game_path,
                                 &folder.path,
-                                game.game.description.as_deref(),
+                                title.as_deref(),
                             ) {
                                 scummvm_report.games_found += 1;
                                 // The folder is one game; media the file scanner
@@ -11983,7 +12073,7 @@ fn scan_and_persist_folders_transaction(
                                 scummvm_report.contained_media.extend(
                                     archives
                                         .iter()
-                                        .filter(|candidate| candidate.path.starts_with(&game.path))
+                                        .filter(|candidate| candidate.path.starts_with(&game_path))
                                         .filter(|candidate| {
                                             crate::ingestion::support_material_kind(
                                                 &candidate.path,
@@ -11995,7 +12085,7 @@ fn scan_and_persist_folders_transaction(
                                         .map(|candidate| candidate.path.clone()),
                                 );
                                 archives
-                                    .retain(|candidate| !candidate.path.starts_with(&game.path));
+                                    .retain(|candidate| !candidate.path.starts_with(&game_path));
                                 archives.push(archive);
                             }
                         }

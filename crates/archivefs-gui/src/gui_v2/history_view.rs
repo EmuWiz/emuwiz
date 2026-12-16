@@ -2436,6 +2436,7 @@ impl super::App {
         if self.canonical_organisation_job.is_some() {
             self.notice = Some(super::Notice {
                 message: "Another organisation job is running, so this transaction was not selected. Open it from History again when the job has finished.".into(),
+                done: false,
                 technical: format!("Transaction {id}"),
             });
             return;
@@ -2588,6 +2589,13 @@ struct HistoryRowRequests<'a> {
     undo: &'a mut Option<String>,
 }
 
+/// An earlier Undo attempt that failed is history once a later (resumed) Undo
+/// finished the job: the entry reads "Already undone", so the old "Needs
+/// attention" must not stay on screen.
+fn stale_failed_attempt(job: &super::activity::Job, entry: &HistoryEntry) -> bool {
+    job.phase == super::activity::Phase::Failed && matches!(entry.undo, UndoStatus::AlreadyUndone)
+}
+
 fn show_row(
     ui: &mut egui::Ui,
     entry: &HistoryEntry,
@@ -2631,6 +2639,7 @@ fn show_row(
                     .undo_attempts
                     .get(&entry.transaction_id)
                     .and_then(|id| activity.jobs.get(id))
+                && !stale_failed_attempt(job, entry)
             {
                 ui.strong(format!("Latest Undo attempt · {}", job.status_label()));
                 ui.label(&job.summary);

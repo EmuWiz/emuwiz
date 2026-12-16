@@ -1,4 +1,4 @@
-//! Blue page: PlayStation memory cards (PS1 and PS2).
+//! Blue page: memory cards (PS1, PS2 and Dreamcast VMU).
 //!
 //! Finds cards in the emulators' save folders, shows what is on them, backs
 //! them up, exports single saves and builds a copy of a card with a save
@@ -12,15 +12,16 @@ use archivefs_core::memory_card_manager::{
     backup::{self, BackupCheck, CardBackup},
     discovery::{self, CardSearch, FoundCard},
     external_tools::{self, ExternalTool},
+    vmu::VmuIcon,
 };
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-const INTRO: &str = "Look inside PS1 and PS2 memory cards, back them up, and copy single saves \
-in and out. EmuWiz never changes a card shown here: backups, exported saves and new cards are \
-always separate files.";
+const INTRO: &str = "Look inside PS1 and PS2 memory cards and Dreamcast VMUs and back them up. \
+Single saves can be copied in and out of PS1 and PS2 cards. EmuWiz never changes a card shown \
+here: backups, exported saves and new cards are always separate files.";
 
 /// Where this page writes. All three are EmuWiz-owned folders.
 #[derive(Clone, Debug)]
@@ -51,7 +52,7 @@ enum Outcome {
         tools: Vec<ExternalTool>,
         backups: Vec<CardBackup>,
     },
-    Card(PathBuf, Result<CardReport, String>),
+    Card(PathBuf, Result<CardReport, String>, Vec<VmuIcon>),
     Backup(Result<CardBackup, String>, Vec<CardBackup>),
     Export(Result<SaveExport, String>),
     Import(Result<SaveImport, String>),
@@ -76,6 +77,9 @@ pub(super) struct State {
     checks: HashMap<PathBuf, String>,
     selected: Option<PathBuf>,
     report: Option<Result<CardReport, String>>,
+    /// Dreamcast save pictures of the card in `report`.
+    icons: Vec<VmuIcon>,
+    pictures: super::save_icon::SaveIcons,
     message: Option<(bool, String)>,
     import_file: String,
 }
@@ -141,9 +145,11 @@ impl State {
                 self.tools = tools;
                 self.backups = backups;
             }
-            Outcome::Card(path, report) => {
+            Outcome::Card(path, report, icons) => {
                 if self.selected.as_ref() == Some(&path) {
                     self.report = Some(report);
+                    self.icons = icons;
+                    self.pictures.clear();
                 }
             }
             Outcome::Backup(result, backups) => {
@@ -241,7 +247,9 @@ impl State {
         self.message = None;
         self.start(ctx, "Reading the card…", move || {
             let report = manager::read_card(&path).map_err(|error| error.to_string());
-            Outcome::Card(path, report)
+            // Empty for every card but a VMU.
+            let icons = manager::vmu::read_icons(&path).unwrap_or_default();
+            Outcome::Card(path, report, icons)
         });
     }
 
@@ -399,7 +407,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         if page_kit::secondary_button(ui, "Open a card file…").clicked()
             && idle
             && let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose a PS1 or PS2 memory card")
+                .set_title("Choose a PS1 or PS2 memory card, or a Dreamcast VMU file")
                 .pick_file()
         {
             state.open(ui.ctx(), path);
@@ -422,8 +430,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     page_kit::section_title(ui, &format!("Cards found ({})", state.cards.len()));
     if state.cards.is_empty() && idle {
         ui.label(
-            "No PS1 or PS2 memory cards were found in the save folders of PCSX2, \
-             DuckStation, RetroArch or RPCS3. Use “Open a card file…” for a card kept \
+            "No memory cards were found in the save folders of PCSX2, DuckStation, \
+             RetroArch, RPCS3 or Flycast. Use “Open a card file…” for a card kept \
              elsewhere.",
         );
     }
@@ -503,6 +511,9 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 ui.label(egui::RichText::new(path.display().to_string()).small());
                 ui.horizontal(|ui| {
                     let (label, tone) = match report.health {
+                        CardHealth::Healthy if report.readers_agree.is_none() => {
+                            ("Readable", StatusTone::Success)
+                        }
                         CardHealth::Healthy => ("Readable: two readers agree", StatusTone::Success),
                         CardHealth::Warnings => ("Read with warnings", StatusTone::Warning),
                         CardHealth::Unreadable => ("Not readable", StatusTone::Blocked),
@@ -547,7 +558,15 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                         }
                         ui.end_row();
                         for save in &report.saves {
-                            ui.label(save.title.as_deref().unwrap_or("(no title in the save)"));
+                            ui.horizontal(|ui| {
+                                if let Some(icon) =
+                                    state.icons.iter().find(|icon| icon.save_name == save.name)
+                                {
+                                    let key = format!("{}:{}", path.display(), save.name);
+                                    state.pictures.show(ui, &key, icon);
+                                }
+                                ui.label(save.title.as_deref().unwrap_or("(no title in the save)"));
+                            });
                             ui.label(save.product_code.as_deref().unwrap_or("-"));
                             ui.label(save.region.unwrap_or("-"));
                             ui.label(match (save.blocks, save.file_count) {

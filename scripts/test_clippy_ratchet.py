@@ -162,6 +162,9 @@ class RatchetTests(unittest.TestCase):
 
 
 DRAFT_ONLY_IF = "    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}\n"
+# The same, and also skipped where only documentation changed.
+CODE_IF = ("    if: ${{ needs.classify.outputs.tier != 'docs' && (github.event_name != 'pull_request' "
+           "|| !github.event.pull_request.draft) }}\n")
 
 
 class WorkflowConditionTests(unittest.TestCase):
@@ -177,12 +180,15 @@ class WorkflowConditionTests(unittest.TestCase):
 
     def test_clippy_ratchet_is_not_gated_on_tier_or_event(self) -> None:
         clippy = job_block(self.workflow, "clippy")
-        # Only a draft pull request skips it; never the tier or any other event.
+        # Only a draft pull request or a documentation-only one skips it.
         self.assertEqual(len(re.findall(r"(?m)^    if:", clippy)), 1)
-        self.assertIn(DRAFT_ONLY_IF, clippy)
-        self.assertNotIn("tier", clippy)
+        self.assertIn(CODE_IF, clippy)
+        self.assertEqual(clippy.count("tier"), 1)
         self.assertIn("run: scripts/clippy-ratchet.sh", clippy)
         self.assertIn("scripts/test_clippy_ratchet.py", clippy)
+        # Without test-support or debug assertions, on every pull request: not
+        # every tier builds a release.
+        self.assertIn("run: cargo check --workspace --release --locked", clippy)
 
     def test_full_workspace_tests_stay_tier_gated(self) -> None:
         validation = job_block(self.workflow, "validation")
@@ -190,11 +196,13 @@ class WorkflowConditionTests(unittest.TestCase):
         # The tier picks the packages (only full runs the whole workspace) and the
         # shard picks the tests; scripts/test_ci_test_shards.py proves the partition.
         self.assertEqual(validation.count("source scripts/ci-test-shard-args.sh"), 2)
-        self.assertEqual(validation.count("cargo test "), 4)
-        self.assertIn('cargo test "${packages[@]}" --no-fail-fast -- "${selection[@]}"', validation)
+        # The shards compile nothing: they run the programs built once from this commit.
+        self.assertEqual(validation.count("cargo test "), 0)
+        self.assertIn('"${programs[@]}" "${packages[@]}" -- "${selection[@]}"', validation)
+        self.assertIn("cargo test --workspace --locked --no-run", job_block(self.workflow, "test-programs"))
         self.assertIn('-- --list "${selection[@]}" > "$lists/$SHARD.selected"', validation)
         self.assertEqual(len(re.findall(r"(?m)^    if:", validation)), 1)
-        self.assertIn(DRAFT_ONLY_IF, validation)
+        self.assertIn(CODE_IF, validation)
         self.assertIn("fail-fast: false", validation)
         self.assertIn('shards=$(python3 -I scripts/ci_test_shards.py shards "$tier")',
                       job_block(self.workflow, "classify"))
@@ -203,6 +211,11 @@ class WorkflowConditionTests(unittest.TestCase):
         ext4 = re.search(r"(?ms)^      - name: Create qualified disposable ext4.*?(?=^      - )", validation).group(0)
         self.assertNotRegex(ext4, r"(?m)^        if:")
         self.assertIn('echo "TMPDIR=$mnt" >> "$GITHUB_ENV"', ext4)
+        # The packaged programs' identity is checked wherever the workspace is built.
+        identity = re.search(r"(?ms)^      - name: The built programs report.*?(?=^      - )", validation).group(0)
+        self.assertIn("if: matrix.shard == 'rest' && (needs.classify.outputs.tier == 'code' || "
+                      "needs.classify.outputs.tier == 'full')", identity)
+        self.assertIn("run: scripts/check-version-consistency.sh --binary-dir target/debug", identity)
         for job in ["install-script-tests", "maintenance-script-tests", "release-artifact", "verify-artifact", "reproducibility-build",
                     "reproducibility"]:
             with self.subTest(job=job):
@@ -213,9 +226,8 @@ class WorkflowConditionTests(unittest.TestCase):
     def test_shard_coverage_is_checked_from_every_shards_enumeration(self) -> None:
         coverage = job_block(self.workflow, "test-shard-coverage")
         self.assertIn("needs: [classify, validation]", coverage)
-        self.assertIn("if: ${{ (!cancelled() && needs.classify.result == 'success') && "
+        self.assertIn("if: ${{ (!cancelled() && needs.classify.result == 'success' && needs.classify.outputs.tier != 'docs') && "
                       "(github.event_name != 'pull_request' || !github.event.pull_request.draft) }}", coverage)
-        self.assertNotIn("outputs.tier", coverage)
         self.assertIn("python3 -B scripts/test_ci_test_shards.py", coverage)
         self.assertIn('python3 -I scripts/ci_test_shards.py check "$RUNNER_TEMP/test-shard-lists"', coverage)
         self.assertIn("SHARDS: ${{ needs.classify.outputs.shards }}", coverage)

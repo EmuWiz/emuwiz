@@ -405,9 +405,8 @@ paused for that moment; otherwise it keeps running and a capture of its memory i
   step <frames>             run this many frames, then pause
   list [count]              show the places still matching
   undo                      take back your last answer (one only)
-Changing a value (Spectrum 48K; an original Game Boy game on gambatte; a plain Mega Drive,
-SNES, PC Engine, Master System or Game Gear cartridge; game paused; checked before and
-after; single bytes except on the Spectrum):
+Changing a value (where the session starts with the line Changing values: available; game
+paused; checked before and after; single bytes except on the Spectrum):
   set <address> <n> [u8|u16]   set a place to n once (address in hex)
   read <address> [u8|u16]      read a place again
   restore <address>            put back the value it had before this session

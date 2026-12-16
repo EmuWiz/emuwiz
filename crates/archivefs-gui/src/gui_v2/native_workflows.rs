@@ -1707,6 +1707,11 @@ impl NativeWorkflows {
             path,
             self.filed_system(path),
         );
+        launch_readiness_summary::text_damage::note(
+            &mut summary,
+            path,
+            self.app.catalogued_scummvm_folder.as_ref(),
+        );
         self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
@@ -1717,6 +1722,14 @@ impl NativeWorkflows {
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
         summary.cheat_notes = self.app.launch_retroarch.cheat_notes_for_content(path);
         (summary, input)
+    }
+
+    /// The switches of the game at `path`, while it runs with cheats.
+    pub(super) fn live_cheats(
+        &self,
+        path: &Path,
+    ) -> Option<&archivefs_core::launch::cheat_runtime_retroarch::live::LiveControls> {
+        self.app.launch_retroarch.live_cheats_for_content(path)
     }
 
     /// Recheck runs in place; every other action routes to its workflow.
@@ -1897,13 +1910,14 @@ impl NativeWorkflows {
                     return PlayOutcome::Waiting;
                 }
                 self.play_asked = None;
-                // Stage B: cheats turned on for this game in Game Details:
+                // Stage B: cheats saved for this game in Game Details (those
+                // turned on start on, the others can be switched on later):
                 // the canonical cheat launch with the person's own RetroArch
                 // settings; never after "Play without cheats".
                 let plain = std::mem::take(&mut self.plain_next);
                 if !plain
                     && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
-                    && launch_readiness_page::library_cheats::has_cheats_on(r)
+                    && launch_readiness_page::library_cheats::has_cheats(r)
                 {
                     self.app.launch_retroarch.start_library_cheats(r.clone());
                     self.app.launch_system_trial = None;
@@ -1919,16 +1933,6 @@ impl NativeWorkflows {
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
-                // The Flatpak RetroArch cannot apply cheats yet. The game
-                // still starts, and Play says plainly that its turned-on
-                // cheats were left out; never after "Play without cheats".
-                let cheats_not_applied = match &*request {
-                    launch_readiness_page::TypedLaunchRequest::RetroArch(r, _) if !plain => {
-                        launch_readiness_page::library_cheats::flatpak_cheats_note(r)
-                            .map(|note| (r.clone(), note))
-                    }
-                    _ => None,
-                };
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
@@ -1936,11 +1940,6 @@ impl NativeWorkflows {
                     &mut self.app.launch_standalone,
                     &mut self.app.launch_amiga_whdload,
                 );
-                if let Some((request, note)) = cheats_not_applied {
-                    self.app
-                        .launch_retroarch
-                        .note_cheats_not_applied(&request, note);
-                }
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
                 PlayOutcome::Started
@@ -2123,6 +2122,11 @@ impl NativeWorkflows {
             &mut summary,
             path,
             self.filed_system(path),
+        );
+        launch_readiness_summary::text_damage::note(
+            &mut summary,
+            path,
+            self.app.catalogued_scummvm_folder.as_ref(),
         );
         self.note_source_availability(&mut summary, path, repaint);
         Some(summary)
@@ -2367,8 +2371,8 @@ impl NativeWorkflows {
             })?;
         // A Flatpak RetroArch gets bezels too: the bezel and the per-game
         // override naming it go into its own data folder, which its sandbox
-        // sees (see `flatpak_overlay_root`). The Cheat Finder, which also
-        // starts from this request, still refuses a Flatpak at its own check.
+        // sees (see `flatpak_overlay_root`). The Cheat Finder starts from
+        // this request as well.
         Ok(request)
     }
 

@@ -11,6 +11,7 @@ mod artwork;
 mod artwork_fallback;
 mod auto_identify;
 pub(crate) mod backend;
+mod backups_panel;
 mod bezel;
 mod bezel_history;
 mod bg_readiness;
@@ -42,6 +43,7 @@ mod electron_preview;
 mod emulator_centre;
 mod environment;
 mod equivalent_duplicates;
+mod error_summary;
 mod folder_check;
 mod game_cheats;
 mod game_dat_check;
@@ -79,6 +81,7 @@ mod imagery;
 mod installed_look;
 mod job_card;
 mod known_discoveries_view;
+// Placed on the cheats card by that page's own change (agreed with WIZZY).
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
@@ -87,8 +90,11 @@ mod library_folders_page;
 mod library_reconciliation;
 mod library_repair;
 mod library_selection;
+mod library_upgrade;
 mod library_views_page;
 mod link_repair_section;
+#[allow(dead_code)]
+pub(crate) mod live_cheats;
 mod local_artwork_folders;
 mod mame_collection_health;
 mod mame_reconstruction;
@@ -145,6 +151,7 @@ mod pages;
 mod patch_composition;
 mod patch_package_preview;
 mod platform_aliases_page;
+mod platform_families;
 mod played_page;
 mod problem_actions;
 mod problems;
@@ -182,6 +189,7 @@ mod save_centre_rows;
 mod save_compatibility;
 mod save_content_hints;
 mod save_continuity_page;
+mod save_icon;
 mod save_manager;
 mod save_snapshots;
 mod save_state_guidance;
@@ -434,6 +442,8 @@ pub(super) fn readable_style(context: &egui::Context) {
 
 struct Notice {
     message: String,
+    /// A completed action (shown as "Done"), not a problem.
+    done: bool,
     technical: String,
 }
 
@@ -443,6 +453,7 @@ fn notice_for_background_error(title: Option<&str>, error: &str) -> Option<Notic
         message: format!(
             "{title} could not finish. You can keep browsing the last loaded games. Retry it from this page; your game files were not changed."
         ),
+        done: false,
         technical: error.to_string(),
     })
 }
@@ -540,6 +551,7 @@ pub(super) struct App {
     loaded: bool,
     /// Why the library could not load; `None` once a load succeeds.
     library_failure: Option<library_failure::LibraryLoadFailure>,
+    library_upgrade: library_upgrade::LibraryUpgrade,
     /// Guided repair of a library left with an unfinished change.
     library_repair: library_repair::LibraryRepair,
     /// The current game a navigation was redirected to because the requested
@@ -738,6 +750,7 @@ impl App {
             interacted: false,
             loaded: false,
             library_failure: None,
+            library_upgrade: Default::default(),
             library_repair,
             moved_game: None,
             library_reload_wanted: false,
@@ -877,6 +890,7 @@ impl App {
             );
             self.notice = Some(Notice {
                 message: error,
+                done: false,
                 technical: String::new(),
             });
             false
@@ -1036,6 +1050,7 @@ impl App {
                     .finish(id, format!("{warning} {loaded}"), Some(warning.clone()));
                 self.notice = Some(Notice {
                     message: warning.clone(),
+                    done: false,
                     technical: String::new(),
                 });
             }
@@ -1095,9 +1110,24 @@ impl App {
         self.database_recovery.poll();
         self.library_reload_wanted |= asked;
         self.load_job.is_none()
+            && !self.catalogue_being_changed()
             && !self.database_recovery.working()
             && !self.library_repair.working()
             && std::mem::take(&mut self.library_reload_wanted)
+    }
+
+    /// Whether a rename, Undo or organisation is applying changes to the
+    /// library right now. A load reads the whole library for a minute or more
+    /// and, in the library's journal mode, would keep that operation from
+    /// saving, so none starts until it has finished.
+    fn catalogue_being_changed(&self) -> bool {
+        self.rename_rule.writing()
+            || self.canonical_organisation_job.as_ref().is_some_and(|job| {
+                matches!(
+                    job.kind,
+                    CanonicalOrganisationJobKind::Apply | CanonicalOrganisationJobKind::Rollback
+                )
+            })
     }
 
     /// `resume`: scan only what a paused scan left (see `scan_pause`).
@@ -1105,11 +1135,16 @@ impl App {
         if self.load_job.is_some() {
             return;
         }
+        if self.catalogue_being_changed() {
+            self.library_reload_wanted = true;
+            return;
+        }
         // A database rollback or reconciliation holds the catalogue's
         // exclusion; a load or scan would only be refused by its locks.
         if self.library_repair.working() {
             self.notice = Some(Notice {
                 message: "Your library is being checked or repaired. It loads by itself when that has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: the library repair worker holds the catalogue.".into(),
             });
             return;
@@ -1117,7 +1152,18 @@ impl App {
         if self.database_recovery.working() {
             self.notice = Some(Notice {
                 message: "A database recovery action is running. Load or scan again when it has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: History's database restore/rollback worker holds the catalogue.".into(),
+            });
+            return;
+        }
+        // A scan saves into the library, which waits for its upgrade.
+        if scan && (self.library.upgrade.is_some() || self.library_upgrade.running()) {
+            self.notice = Some(Notice {
+                message: "Upgrade the library database before scanning; nothing was started."
+                    .into(),
+                done: false,
+                technical: library_upgrade::UNTIL_THEN.into(),
             });
             return;
         }
@@ -1125,6 +1171,7 @@ impl App {
         if scan && self.tools.database.upgrading() {
             self.notice = Some(Notice {
                 message: "A library database upgrade is running. Scan again when it has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: Database status is scanning to upgrade the catalogue.".into(),
             });
             return;
@@ -1133,6 +1180,7 @@ impl App {
         if scan && self.tools.homebrew_browser.changing_library() {
             self.notice = Some(Notice {
                 message: "A homebrew game is being added or taken out. Scan again when it has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: the Homebrew page holds the catalogue writer.".into(),
             });
             return;
@@ -1141,6 +1189,7 @@ impl App {
         if scan && self.native_catalogue_writer_busy() {
             self.notice = Some(Notice {
                 message: "A Sources action is still running. Scan again when it has finished; nothing was started.".into(),
+                done: false,
                 technical: "Refused: the native Sources page holds the catalogue writer.".into(),
             });
             return;
@@ -1835,6 +1884,7 @@ impl App {
             Err(error) => {
                 self.notice = Some(Notice {
                     message: "The existing workflow could not be opened.".into(),
+                    done: false,
                     technical: error,
                 });
             }
@@ -2044,6 +2094,11 @@ impl App {
                     }
                     CanonicalOrganisationJobKind::Rollback if previous_transaction_id.is_none() => {
                         "There was nothing to undo. Nothing was changed."
+                    }
+                    CanonicalOrganisationJobKind::Rollback
+                        if crate::library_busy::is_busy(&error) =>
+                    {
+                        "Undo paused because your library was busy loading and could not note every change yet. Your game files are safe and nothing is lost. Open History, choose Open Undo in Rename Games on this entry, then press Undo this rename to finish it."
                     }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."
@@ -2397,6 +2452,7 @@ impl App {
                     );
                     self.notice = Some(Notice {
                         message: "The playing-library preview needs attention.".into(),
+                        done: false,
                         technical: error,
                     });
                 } else {
@@ -2573,6 +2629,7 @@ impl App {
 
     fn poll(&mut self, context: &egui::Context) {
         kept_copies::poll(self);
+        launch_readiness_summary::text_damage::poll(self, context);
         self.installed_twins_poll(context);
         self.reload_after_disc_order_change(context);
         snes9x_settings_notices(

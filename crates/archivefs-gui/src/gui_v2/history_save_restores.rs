@@ -140,6 +140,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
             // The result of the last Undo of this save, as the Saves page words it.
             if let Some((path, ok, message)) = &app.saves_states.single_file.feedback
                 && path == &receipt.target_binding.target_path
+                // A failed attempt is stale once the Undo was finished later:
+                // the receipt then no longer offers an Undo.
+                && (*ok || receipt.rollback_eligible)
             {
                 ui.strong(if *ok {
                     "Latest Undo attempt · Finished"

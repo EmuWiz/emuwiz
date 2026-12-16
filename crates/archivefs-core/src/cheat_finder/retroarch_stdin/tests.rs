@@ -2079,6 +2079,7 @@ fn test_launch(root: &Path, scratch: &Path, seed: Option<PathBuf>) -> super::ses
         dbus_daemon: PathBuf::from(super::bus::DBUS_DAEMON),
         core_options: vec![],
         progress: None,
+        start_code: None,
     }
 }
 
@@ -2975,6 +2976,7 @@ fn live_launch() -> super::session::FinderLaunch {
             },
         )],
         progress: None,
+        start_code: None,
     }
 }
 
@@ -4217,4 +4219,40 @@ fn a_session_starts_from_a_copy_of_the_players_save_or_state() {
         .map(|n| std::fs::read(mine.join(n)).unwrap())
         .collect();
     assert_eq!(before, after);
+}
+
+/// Spectrum 128K, live 2026-12-13: the first state was never written, because
+/// the session had stepped a frame. The mock's FRAMES counter moves on every
+/// frame, so a state of another moment than the windows would be refused.
+#[test]
+fn every_ram_bank_is_read_from_one_moment_after_frames_were_stepped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.state");
+    let mock = MockRetroArch::spectrum().with_state_file(path.clone());
+    // With the machine's own frame counter, as every real session has: it is
+    // checked at each step and must never ask for another state.
+    let (mut b, _h) = connect(mock, Some(FrameWitness::SPECTRUM_FRAMES)).unwrap();
+    b.frame_advance().unwrap();
+    let regions = b.enable_banks(path.clone(), 0).unwrap();
+    assert_eq!(regions.len(), 5);
+    let frames = |b: &mut RetroArchStdinBackend| b.read(0x5C78, 1).unwrap().bytes[0];
+    for round in 0..3 {
+        let count = b.frame_count().unwrap().unwrap();
+        let state = std::fs::read(&path).unwrap();
+        let seen = frames(&mut b);
+        for bank in [1u8, 3, 4, 6, 7] {
+            let at = crate::cheat_finder::banked::hidden_address(bank, 0x3FFF);
+            assert_eq!(b.read(at, 4).unwrap().bytes, [bank], "round {round}");
+        }
+        assert_eq!(frames(&mut b), seen);
+        assert_eq!(b.frame_count().unwrap().unwrap(), count, "one moment");
+        assert_eq!(std::fs::read(&path).unwrap(), state, "one state");
+        // Anything that uses the link (a change) asks for a new state.
+        b.link_mut();
+        let next = b.frame_count().unwrap().unwrap();
+        assert_eq!(next.value, count.value + 2, "both frames are counted");
+        assert_eq!(frames(&mut b), seen.wrapping_add(2));
+        b.resume().unwrap();
+        b.pause().unwrap();
+    }
 }

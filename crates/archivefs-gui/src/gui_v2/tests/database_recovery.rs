@@ -356,3 +356,41 @@ fn a_library_reload_waits_for_the_recovery_worker_instead_of_being_lost() {
     );
     assert!(!app.library_reload_due(false), "served once");
 }
+
+/// PR #935 follow-up: a load requested while an Undo (a canonical
+/// organisation Rollback) is applying changes to the library must not be
+/// lost. While the job is in flight no load starts and the request is kept;
+/// once the job is cleared the kept request is served exactly once.
+#[test]
+fn a_library_reload_requested_during_an_undo_is_served_after_it_finishes() {
+    let context = egui::Context::default();
+    let mut app = super::fixture(&context);
+    // The same job construction the shell uses when an Undo starts applying.
+    let id = app
+        .activity
+        .queue("Organisation", Route::Section(Section::Build), false);
+    let generation = app.canonical_organisation_generation;
+    app.canonical_organisation_job = Some(super::super::CanonicalOrganisationJob {
+        id,
+        kind: super::super::CanonicalOrganisationJobKind::Rollback,
+        generation,
+        input_fingerprint: app.canonical_organisation.input_fingerprint(),
+    });
+    assert!(
+        app.catalogue_being_changed(),
+        "the Undo holds the catalogue"
+    );
+
+    // 1. A load requested now starts nothing and the request is kept.
+    app.load(false);
+    assert!(app.load_job.is_none(), "no load starts during the Undo");
+    assert!(app.library_reload_wanted, "the request is kept");
+    assert!(!app.library_reload_due(false), "still held by the Undo");
+    assert!(app.library_reload_wanted, "the check does not consume it");
+
+    // 2. Once the Undo job is cleared, the kept request is served once.
+    app.canonical_organisation_job = None;
+    assert!(app.library_reload_due(false), "served after the Undo");
+    assert!(!app.library_reload_wanted, "consumed once");
+    assert!(!app.library_reload_due(false), "not served twice");
+}

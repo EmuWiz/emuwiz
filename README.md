@@ -166,16 +166,16 @@ headless GUI mode.
 ## Quick install
 
 Prebuilt Linux release bundles and checksums are published on the
-[Releases page](https://github.com/kiehntre/emuwiz/releases). Choose the
+[Releases page](https://github.com/EmuWiz/emuwiz/releases). Choose the
 version you want. Releases from v0.10.0 onward use the canonical bundle name
-below. v0.10.0 is in preparation and not yet published, so these links work
+below. v0.10.2 is in preparation and not yet published, so these links work
 only once it is released:
 
 ```sh
-VERSION=0.10.0
+VERSION=0.10.2
 ARCH=x86_64
-curl -LO https://github.com/kiehntre/emuwiz/releases/download/v$VERSION/emuwiz-$VERSION-linux-$ARCH.tar.xz
-curl -LO https://github.com/kiehntre/emuwiz/releases/download/v$VERSION/emuwiz-$VERSION-linux-$ARCH.tar.xz.sha256
+curl -LO https://github.com/EmuWiz/emuwiz/releases/download/v$VERSION/emuwiz-$VERSION-linux-$ARCH.tar.xz
+curl -LO https://github.com/EmuWiz/emuwiz/releases/download/v$VERSION/emuwiz-$VERSION-linux-$ARCH.tar.xz.sha256
 sha256sum -c emuwiz-$VERSION-linux-$ARCH.tar.xz.sha256
 tar -xJf emuwiz-$VERSION-linux-$ARCH.tar.xz
 cd emuwiz-$VERSION-linux-$ARCH
@@ -186,7 +186,7 @@ cd emuwiz-$VERSION-linux-$ARCH
 
 v0.9.0 itself was published under its legacy asset name. For that release
 download `archivefs-v0.9.0-x86_64-linux.tar.gz` and its `.sha256` sidecar from
-the [v0.9.0 release](https://github.com/kiehntre/emuwiz/releases/tag/v0.9.0)
+the [v0.9.0 release](https://github.com/EmuWiz/emuwiz/releases/tag/v0.9.0)
 and check it with `sha256sum -c` in the same way.
 
 The installer is per-user, uses no `sudo`, and does not edit shell startup
@@ -325,11 +325,11 @@ reference. See [third-party notices](docs/THIRD_PARTY_NOTICES.md) and the
 
 ## Release status
 
-The latest release is [`v0.9.0`](https://github.com/kiehntre/emuwiz/releases/tag/v0.9.0).
+The latest release is [`v0.9.0`](https://github.com/EmuWiz/emuwiz/releases/tag/v0.9.0).
 It is a Linux-only, pre-1.0 alpha release. Its x86_64 bundle is published
 under the legacy name `archivefs-v0.9.0-x86_64-linux.tar.gz` with an adjacent
 `.tar.gz.sha256` checksum sidecar; verify that sidecar with `sha256sum -c`
-before extraction. The next release, v0.10.0, is in preparation and not yet
+before extraction. The next release, v0.10.2, is in preparation and not yet
 published; it and later releases use the canonical
 `emuwiz-<version>-linux-<arch>.tar.xz` name.
 

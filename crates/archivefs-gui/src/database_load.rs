@@ -251,6 +251,9 @@ pub(crate) fn load_database_snapshot_at(
             if health.migrations_current {
                 None
             } else {
+                // Older backups are moved aside, never deleted, so a full
+                // set of them cannot stop the upgrade.
+                let _ = archivefs_core::make_room_for_upgrade_backup(database_path);
                 Some(upgrade_library_database(database_path).map_err(|error| {
                     DatabaseLoadError::Failed {
                         message: error.to_string(),
@@ -284,7 +287,11 @@ pub(crate) fn load_database_snapshot_at(
             database_path: database_path.to_path_buf(),
         });
     }
-    if !health.migrations_current {
+    // A library lacking only an index is shown as it is; the app asks before
+    // upgrading it.
+    if !health.migrations_current
+        && archivefs_core::pending_index_only_upgrade(database_path).is_none()
+    {
         // A library made by a newer EmuWiz that says this one can read it
         // is shown read-only; the core refuses every write-capable open of
         // it. Otherwise the core's own words say why it cannot be read.

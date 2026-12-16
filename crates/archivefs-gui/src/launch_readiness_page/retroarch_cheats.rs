@@ -38,7 +38,7 @@ use archivefs_core::launch::retroarch_cheat_candidates::{
     ExcludedCheat, retroarch_launch_candidates,
 };
 use archivefs_core::launch::retroarch_overrides::discover_retroarch_overrides;
-use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
+use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_cheat_launch};
 use archivefs_core::patch_manager::{
     CheatPackAssociation, CheatPackCatalogueGame, CheatPackLimits, UserCheatLibraryGame,
     preview_cheat_pack,
@@ -105,6 +105,8 @@ pub(super) struct Choice {
     /// EmuWiz library cheats only: see
     /// `RetroArchCheatSelection::gb_bank1_after_check`.
     pub(super) gb_bank1_wires: Vec<u32>,
+    /// Library cheats only: see `RetroArchCheatSelection::live`.
+    pub(super) live: Vec<archivefs_core::launch::cheat_runtime_retroarch::live::LiveCheat>,
 }
 
 impl Choice {
@@ -181,6 +183,7 @@ impl Choice {
                 .collect(),
             excluded: found.excluded,
             gb_bank1_wires: Vec::new(),
+            live: Vec::new(),
         })
     }
 
@@ -202,6 +205,7 @@ impl Choice {
             rows,
             excluded,
             gb_bank1_wires: Vec::new(),
+            live: Vec::new(),
         }
     }
 
@@ -255,17 +259,12 @@ impl Choice {
 
 /// Where cheats cannot be offered at all.
 pub(super) fn unavailable_reason(
-    request: &RetroArchLaunchRequest,
+    _request: &RetroArchLaunchRequest,
     multi_disc: bool,
 ) -> Option<&'static str> {
     if multi_disc {
         return Some(
             "Cheats are not available for multi-disc games (they launch through a playlist). The game launches normally.",
-        );
-    }
-    if request.profile.profile_kind == ProfileKind::Flatpak {
-        return Some(
-            "Cheats are not supported for a Flatpak RetroArch. The game launches normally.",
         );
     }
     None
@@ -395,6 +394,7 @@ pub(super) fn launch_protected(
             start_from_snapshot: false,
             pre_cheat_snapshots: Vec::new(),
             gb_bank1_after_check: choice.gb_bank1_wires.clone(),
+            live: choice.live.clone(),
         },
         probe,
         environment,
@@ -415,6 +415,7 @@ pub(super) fn empty_selection() -> RetroArchCheatSelection {
         start_from_snapshot: false,
         pre_cheat_snapshots: Vec::new(),
         gb_bank1_after_check: Vec::new(),
+        live: Vec::new(),
     }
 }
 
@@ -449,12 +450,13 @@ pub(super) fn launch_selection_protected(
 ) -> Result<RetroArchCheatLaunch, String> {
     let refuse = |why: String| format!("RetroArch was not started: {why}");
     let filesystem = HostReadOnlyFilesystem;
-    let command = preflight_retroarch_launch(request, &filesystem, environment).map_err(|e| {
-        refuse(
-            symlinked_settings_explanation(request, &filesystem, environment)
-                .unwrap_or_else(|| preflight_message(e)),
-        )
-    })?;
+    let command =
+        preflight_retroarch_cheat_launch(request, &filesystem, environment).map_err(|e| {
+            refuse(
+                symlinked_settings_explanation(request, &filesystem, environment)
+                    .unwrap_or_else(|| preflight_message(e)),
+            )
+        })?;
     if selection
         .expected_executable
         .as_ref()

@@ -7,6 +7,7 @@ use archivefs_core::dat::rom_organisation::name_sources::{
 };
 use eframe::egui;
 
+use super::permissions;
 use super::{
     APPLY_CHUNK, CardActions, CoverPainter, LIST_MIN_HEIGHT, RowFilter, RuleKind, RuleState,
     from_catalogue, list_height, needs_review, preview_details, unchanged,
@@ -238,7 +239,10 @@ fn progress_and_result(
     busy: bool,
     actions: &mut CardActions,
 ) {
-    if state.message.is_some() || !state.last_transaction.is_empty() {
+    if state.message.is_some()
+        || !state.last_transaction.is_empty()
+        || state.permissions.pending > 0
+    {
         egui::Frame::new()
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, blue::CYAN.gamma_multiply(0.7)))
@@ -248,6 +252,9 @@ fn progress_and_result(
                 ui.set_width(ui.available_width());
                 if let Some(message) = &state.message {
                     ui.label(egui::RichText::new(message).size(page_kit::BODY));
+                }
+                if permissions::show_pending(ui, state, busy) {
+                    actions.finish_pending = true;
                 }
                 if !state.last_transaction.is_empty() {
                     ui.add_enabled_ui(!busy, |ui| {
@@ -544,8 +551,20 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
         ui.label(
             "Their saves, artwork, manuals and lists follow the new names. You can Undo afterwards.",
         );
+        let (label, may_rename) = permissions::show_check(ui, state, &files);
         ui.horizontal(|ui| {
-            let yes = neon::primary_button(ui, None, &format!("Yes, rename {files}")).clicked();
+            let yes = ui
+                .add_enabled_ui(may_rename, |ui| neon::primary_button(ui, None, &label).clicked())
+                .inner;
+            let again = state
+                .permissions
+                .report
+                .as_ref()
+                .is_some_and(|report| !report.is_clear())
+                && ui.button("Check again").clicked();
+            if again {
+                state.start_permission_check();
+            }
             (yes, ui.button("Cancel").clicked())
         })
         .inner
@@ -612,6 +631,7 @@ fn table(
     header_line(ui, state, busy, actions);
     if std::mem::take(&mut actions.confirm) {
         state.confirming = true;
+        state.start_permission_check();
     }
     confirm_rename(ui, state, busy, actions);
     let listed = state.listed();

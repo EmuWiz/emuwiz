@@ -16,7 +16,7 @@ use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
 use archivefs_core::cheat_finder::retroarch_stdin::session::FinderProgress;
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::DiscoveryEnvironment;
-use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_launch};
+use archivefs_core::launch::{RetroArchLaunchRequest, preflight_retroarch_cheat_launch};
 use eframe::egui;
 
 use super::LaunchPaths;
@@ -76,7 +76,7 @@ impl App {
 pub(in crate::gui_v2) fn resolve_launch(
     request: RetroArchLaunchRequest,
 ) -> Result<LaunchPaths, String> {
-    let command = preflight_retroarch_launch(
+    let command = preflight_retroarch_cheat_launch(
         &request,
         &HostReadOnlyFilesystem,
         &DiscoveryEnvironment::from_process_environment(),
@@ -87,10 +87,12 @@ pub(in crate::gui_v2) fn resolve_launch(
             e.detail
         )
     })?;
-    if !is_program(&command.executable) {
+    let retroarch =
+        archivefs_core::cheat_finder::retroarch_stdin::flatpak::own_program(&command.executable)?;
+    if !is_program(&retroarch) {
         return Err(
-            "The Cheat Finder needs RetroArch's own program, not a script or a Flatpak, so \
-             that closing the game reaches RetroArch itself."
+            "The Cheat Finder needs RetroArch's own program, not a script, so that closing \
+             the game reaches RetroArch itself."
                 .into(),
         );
     }
@@ -101,7 +103,7 @@ pub(in crate::gui_v2) fn resolve_launch(
         &DiscoveryEnvironment::from_process_environment(),
     );
     Ok(LaunchPaths {
-        retroarch: command.executable,
+        retroarch,
         core: command.selection.core_library,
         content: command.selection.content_path,
         seed_config: request.expected_configuration_file.clone(),

@@ -306,7 +306,21 @@ impl App {
             return;
         }
         let library = self.library.clone();
-        let platforms: Vec<_> = library.platforms.iter().collect();
+        let names: Vec<&str> = library.platforms.keys().map(String::as_str).collect();
+        if let Some(route) = super::platform_families::bar(ui, &names) {
+            self.go(route);
+        }
+        let family = super::platform_families::selected(ui);
+        let platforms: Vec<_> = library
+            .platforms
+            .iter()
+            .filter(|(name, _)| {
+                family.is_none_or(|family| {
+                    super::platform_families::family_of(name)
+                        .is_some_and(|found| std::ptr::eq(found, family))
+                })
+            })
+            .collect();
         let available = ui.available_width();
         let columns = ((available + 12.0) / (PLATFORM_CARD_MIN_WIDTH + 12.0))
             .floor()

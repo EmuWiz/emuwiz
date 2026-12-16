@@ -2596,3 +2596,55 @@ fn catalogue_placed_files_never_move_into_a_serial_group() {
     assert_eq!(index.work(2).unwrap().kind, WorkKind::Catalogue);
     assert!(same_serial_works(&index).is_empty());
 }
+
+#[test]
+fn unverified_discs_of_one_game_are_one_work_without_the_suggested_switch() {
+    let games = [
+        file(2, "PSX", "In Cold Blood (USA) (Disc 2)"),
+        file(1, "PSX", "In Cold Blood (USA) (Disc 1)"),
+        file(3, "PSX", "Other Game (USA)"),
+        file(4, "PSX", "Lone Game (USA) (Disc 1)"),
+    ];
+    let index = index_with(&games, &evidence(&[]), Options::default());
+    assert_eq!(index.works.len(), 1, "one work: the two discs");
+    let work = &index.works[0];
+    assert_eq!(work.editions.len(), 1);
+    let discs: Vec<u32> = work.editions[0]
+        .files
+        .iter()
+        .map(|f| f.disc.as_ref().unwrap().number)
+        .collect();
+    assert_eq!(discs, [1, 2], "discs in order");
+    assert!(index.work_index(1).is_some() && index.work_index(2).is_some());
+    assert!(index.work_index(3).is_none(), "a plain file stays alone");
+    assert!(
+        index.work_index(4).is_none(),
+        "a lone disc has nothing to group"
+    );
+}
+
+#[test]
+fn discs_of_different_games_or_systems_are_never_joined() {
+    let games = [
+        file(1, "PSX", "Zed (USA) (Disc 1)"),
+        file(2, "PSX", "Yak (USA) (Disc 2)"),
+        file(3, "SAT", "Zed (USA) (Disc 2)"),
+    ];
+    let index = index_with(&games, &evidence(&[]), Options::default());
+    assert!(index.works.is_empty(), "{:?}", index.works.len());
+}
+
+#[test]
+fn the_same_title_in_another_region_is_never_joined_as_one_disc_set() {
+    let games = [
+        file(1, "PSX", "Zed (USA) (Disc 1)"),
+        file(2, "PSX", "Zed (Europe) (Disc 2)"),
+        file(3, "PSX", "Zed (USA) (Disc 2)"),
+    ];
+    let index = index_with(&games, &evidence(&[]), Options::default());
+    assert_eq!(index.works.len(), 1, "only the USA discs join");
+    let work = &index.works[0];
+    assert_eq!(work.editions.len(), 1);
+    assert!(index.work_index(1).is_some() && index.work_index(3).is_some());
+    assert!(index.work_index(2).is_none(), "the Europe disc stays alone");
+}

@@ -204,6 +204,13 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             .then(|| report.mount_root.clone())
             .flatten()
     });
+    // An index-only upgrade is asked about above the page; the library opens
+    // without it.
+    let database_upgrade_required = database_schema.is_some_and(|schema| schema < required_schema)
+        && data_path
+            .as_deref()
+            .and_then(archivefs_core::pending_index_only_upgrade)
+            .is_none();
     EnvironmentSnapshot {
         config_path,
         data_path,
@@ -211,7 +218,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         database_present,
         database_schema,
         required_schema,
-        database_upgrade_required: database_schema.is_some_and(|schema| schema < required_schema),
+        database_upgrade_required,
         database_error,
         source_count,
         available_sources,

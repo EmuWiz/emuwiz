@@ -3,9 +3,11 @@ name: CodeQL
 # Repository-managed replacement for CodeQL default setup, with the same
 # languages, the default query suite and the "remote" threat model, uploading
 # under the same categories (/language:<name>) so existing alerts carry over.
-# Difference: on pull requests the Rust analysis (about 43 minutes, no
-# incremental database) runs only when the change can affect the Rust build;
-# scripts/codeql-rust-relevant.sh decides and scans whenever unsure. C/C++,
+# Difference: pull requests get no Rust analysis (about an hour, no
+# incremental database). Rust is scanned on every push to main, and a release
+# needs that scan of the exact commit (scripts/require-validated-commit.sh).
+# A pull request labelled gitlab-codeql before its push is the exception:
+# it is analysed on GitLab's runners (docs/GITLAB_CI.md). C/C++,
 # JavaScript/TypeScript and Python run on a pull request only when a changed
 # path could hold their source (scripts/codeql-pr-languages.sh, also
 # scanning whenever unsure). A skipped job reports success under its usual
@@ -56,6 +58,8 @@ jobs:
         run: |
           scripts/codeql-rust-relevant.sh --self-test
           scripts/codeql-pr-languages.sh --self-test
+          python3 -B scripts/test_gitlab_route.py
+          python3 -B scripts/test_codeql_release_gate.py
       - id: decide
         name: Does this change reach the Rust build?
         env:
@@ -71,7 +75,9 @@ jobs:
             printf 'changed: %s\n' "${changed[@]}"
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          if [[ "$rust" == true ]]; then
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            echo "Rust analysis runs on main and on releases, not per pull request (unless labelled gitlab-codeql)."
+          elif [[ "$rust" == true ]]; then
             echo "Rust analysis: required"
           else
             echo "::notice::Rust analysis skipped: no changed file can reach the Rust build. main is fully scanned on every push."
@@ -179,22 +185,64 @@ jobs:
   analyze-rust:
     name: Analyze (rust)
     needs: rust-relevance
-    # Not on a draft: a draft cannot be merged, and ready_for_review runs it.
+    # On a pull request only when it opts in to GitLab analysis, and not on a
+    # draft: ready_for_review runs it then.
     if: >-
       needs.rust-relevance.outputs.rust == 'true' &&
-      !(github.event_name == 'pull_request' && github.event.pull_request.draft)
+      (github.event_name != 'pull_request' ||
+       (contains(github.event.pull_request.labels.*.name, 'gitlab-codeql') &&
+        !github.event.pull_request.draft))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
       actions: read
       contents: read
+      pull-requests: read
+      statuses: read
       security-events: write
     steps:
       - uses: actions/checkout@v5
+      # A pull request labelled gitlab-codeql may be analysed on GitLab's runners
+      # instead (docs/GITLAB_CI.md). No runner waits for GitLab: while there is no
+      # result the first attempt fails and the coordinator reruns this job; a
+      # rerun adopts the result or scans here. The step accepts only a result for this exact
+      # tree and head, with main's CodeQL version and rule count and no finding
+      # main does not already have. Anything else, any error included, scans here.
+      - id: gitlab
+        name: Take a verified GitLab analysis, if one was dispatched
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: python3 -B scripts/gitlab_route.py await "$PR" "$HEAD_SHA" "$GITHUB_SHA" "$RUNNER_TEMP/gitlab-rust.sarif"
+      - name: Waiting for GitLab; this job is rerun when it answers
+        if: steps.gitlab.outputs.defer == 'true'
+        run: |
+          echo "::error title=Waiting for GitLab::Not analysed yet. The coordinator reruns this job when GitLab answers; to scan here instead, rerun it."
+          exit 1
+      - id: reuse
+        name: Upload the verified GitLab analysis as this job's result
+        if: steps.gitlab.outputs.used == 'true'
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/gitlab-rust.sarif
+          category: /language:rust
       - uses: github/codeql-action/init@v4
+        if: steps.reuse.outcome != 'success'
         with:
           languages: rust
           build-mode: none
       - uses: github/codeql-action/analyze@v4
+        if: steps.reuse.outcome != 'success'
+        env:
+          # A failed upload above has already marked this category as uploaded,
+          # which would abort this scan's own upload. Clear the marker.
+          CODEQL_UPLOAD_SARIF__LANGUAGE_RUST__CODEQL: ""
         with:
           category: /language:rust

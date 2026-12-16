@@ -16,6 +16,35 @@ feature against three questions: does it make games easier to access and play, d
 reduce unnecessary storage or technical work, and does it preserve the user's freedom
 and control?
 
+## Product principle: easy to use, powerful underneath (owner 2026-12-15, permanent)
+
+These are core product requirements for every agent and every change, not optional design
+preferences. EmuWiz must not feel like command-line tools with graphical buttons attached.
+
+- **Easy to use, powerful underneath.** The engine keeps its full power; ordinary use never needs it.
+- **GUI-first, not terminal-first.** The main GUI must be enough for normal operation; terminal
+  commands are the exception.
+- **One integrated workflow instead of many manual steps.** Where ten steps can safely become
+  one operation, combine them. Everyday operations take as few clicks as reasonably possible.
+- **Plain English.** No unexplained jargon. Say what is wrong, why it matters and what the user
+  can do about it. Never show a bare message such as "verification required".
+- **Automatic preparation and verification** (identification, verification, readiness checks,
+  setup) wherever it can safely be done, without sending the user through a technical workflow.
+- **Actionable solutions, not unexplained refusals.** Give a button that fixes the problem directly
+  wherever possible.
+- **Advanced detail available, never forced.** Hashes, logs, provenance and advanced options live
+  in expandable details or Advanced mode.
+- **Safety without user-facing bureaucracy.** Keep every protection underneath (backups, journals,
+  Undo, read-only originals) but do not turn each into another obstacle. Ask the user only for a real
+  choice or a consequential approval.
+- **Consistent workflows** across the whole application. Mr Wizzy and AI features should help the
+  user understand problems, find features and complete tasks.
+
+Judge GUI completion by whether an ordinary person can complete the task, not by whether a button
+exists or an automated test passes. A beginner should be able to play, organise, rename, enhance,
+repair and manage games without a manual; an experienced user keeps full access to the engine.
+Apply this directly to existing and future work: it is not a separate project, audit or framework.
+
 ## Worktree safety
 
 - Run `git status --short` before editing.
@@ -527,7 +556,8 @@ rules; efficiency never overrides those guarantees.
     compile, Clippy or test run is required before a push, owner 2026-12-11), push
     (low-risk work is pre-authorised; see "Proportionate risk policy"), open/update the PR, and verify CI targets the exact reviewed head. Then
     (owner policy 2026-11-17):
-    - Prefer GitHub's completion notification (`docs/ci-notifications.md`).
+    - Arm the pinned auto-merge when you open an eligible PR (form below); GitHub merges it
+      when the required checks pass, so nothing needs to watch it.
     - For an authorised long-running job, monitor with sensible cadence: first check
       after about 10 minutes, then every 5 minutes, until it finishes or a defined
       timeout. On the maintainer's machine this is exactly one
@@ -543,7 +573,7 @@ rules; efficiency never overrides those guarantees.
       solely because another PR merged first; a PR whose required checks (CI gate and the
       CodeQL checks) passed on its own head merges. Never restore strict freshness
       automatically. Agents may enable the pinned auto-merge
-      (`gh pr merge <N> -R kiehntre/emuwiz --auto --merge --match-head-commit <full head SHA>`)
+      (`gh pr merge <N> -R EmuWiz/emuwiz --auto --merge --match-head-commit <full head SHA>`)
       on their own PRs without asking the owner when required checks and reviews pass, the
       base is protected `main` and no explicit owner HOLD exists. If an integration
       regression reaches `main`, investigate and promptly fix or revert the offending
@@ -552,6 +582,8 @@ rules; efficiency never overrides those guarantees.
       required CodeQL checks need separate owner approval.
     - When CI fails, report the actual failure (failing job and log excerpt) instead
       of checking again.
+    - Before a release or an installation, run `scripts/require-validated-commit.sh <full commit>`;
+      a refusal is final until those checks have run and passed on that commit.
     Never claim green CI early or merge without approval; all security, preservation,
     reproducibility and exact-head merge protections remain mandatory.
 

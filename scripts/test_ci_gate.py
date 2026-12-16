@@ -27,8 +27,8 @@ def needs(tier: str | None = "full", event: str = "pull_request") -> dict:
     jobs["classify"]["outputs"] = {"tier": tier, "shards": "[]"}
     if event != "pull_request":
         jobs["repository-guardrails"]["result"] = "skipped"
-    if event == "pull_request" and tier in ("core", "gui"):
-        for name in ci_gate.FULL_TIER:
+    if event == "pull_request" and tier in ("docs", "core", "gui", "code"):
+        for name in (*ci_gate.FULL_TIER, *(ci_gate.DOCS_SKIPPABLE if tier == "docs" else ())):
             jobs[name]["result"] = "skipped"
     return jobs
 
@@ -52,6 +52,7 @@ class Decision(unittest.TestCase):
 
     def test_every_healthy_run_passes(self) -> None:
         for tier, event in (("full", "pull_request"), ("core", "pull_request"), ("gui", "pull_request"),
+                            ("code", "pull_request"), ("docs", "pull_request"),
                             ("full", "push"), ("full", "workflow_dispatch"), ("full", "merge_group")):
             with self.subTest(tier=tier, event=event):
                 self.assertEqual(ci_gate.problems(needs(tier, event), event), [])
@@ -59,7 +60,8 @@ class Decision(unittest.TestCase):
     def test_a_required_job_that_does_not_succeed_fails_on_every_tier(self) -> None:
         for tier in ci_gate.TIERS:
             for name in REQUIRED:
-                for result in (*BAD, "skipped"):
+                may_skip = tier == "docs" and name in ci_gate.DOCS_SKIPPABLE
+                for result in (*BAD, *(() if may_skip else ("skipped",))):
                     with self.subTest(tier=tier, job=name, result=result):
                         jobs = needs(tier)
                         jobs[name]["result"] = result
@@ -75,7 +77,8 @@ class Decision(unittest.TestCase):
                         self.assertTrue(ci_gate.problems(jobs, "pull_request"))
 
     def test_a_skip_is_refused_on_the_full_tier_and_off_pull_requests(self) -> None:
-        for tier, event in (("full", "pull_request"), ("full", "push"), ("gui", "push"), ("core", "workflow_dispatch")):
+        for tier, event in (("full", "pull_request"), ("full", "push"), ("gui", "push"), ("core", "workflow_dispatch"),
+                            ("code", "push"), ("code", "workflow_dispatch"), ("code", "merge_group")):
             for name in ci_gate.FULL_TIER:
                 with self.subTest(tier=tier, event=event, job=name):
                     jobs = needs(tier, event)
@@ -88,6 +91,23 @@ class Decision(unittest.TestCase):
         jobs["verify-artifact"]["result"] = "skipped"
         self.assertEqual(ci_gate.problems(jobs, "pull_request"),
                          ["release-artifact: failure", "verify-artifact: skipped"])
+
+    def test_on_the_code_tier_only_the_packaging_jobs_may_skip(self) -> None:
+        for name in {*ci_gate.ALWAYS, *ci_gate.PULL_REQUEST_ONLY, *ci_gate.FULL_TIER}:
+            with self.subTest(job=name):
+                jobs = needs("code")
+                jobs[name]["result"] = "skipped"
+                expected = [] if name in ci_gate.FULL_TIER else [f"{name}: skipped"]
+                self.assertEqual(ci_gate.problems(jobs, "pull_request"), expected)
+
+    def test_on_the_code_tier_a_skip_caused_by_a_failed_dependency_fails(self) -> None:
+        # Each job some other job needs: its failure skips the dependants.
+        for failed in ("classify", "security", "validation", "release-artifact", "reproducibility-build"):
+            for result in ("failure", "cancelled"):
+                with self.subTest(failed=failed, result=result):
+                    jobs = needs("code")
+                    jobs[failed]["result"] = result
+                    self.assertIn(f"{failed}: {result}", ci_gate.problems(jobs, "pull_request"))
 
     def test_guardrails_may_only_skip_off_pull_requests(self) -> None:
         jobs = needs("full", "push")
@@ -103,7 +123,7 @@ class Decision(unittest.TestCase):
         self.assertTrue(any("skipped" in item for item in found))
 
     def test_unknown_tier_event_or_job_set_fails(self) -> None:
-        for tier in ("docs", "", None):
+        for tier in ("images", "", None):
             self.assertTrue(ci_gate.problems(needs(tier), "pull_request"))
         self.assertTrue(ci_gate.problems(needs(), "schedule"))
         extra = needs()
@@ -120,6 +140,12 @@ class Decision(unittest.TestCase):
             "install-script-tests", "maintenance-script-tests", "release-artifact", "verify-artifact",
             "artifact-rejection", "reproducibility-build", "reproducibility"))
         self.assertEqual(ci_gate.FAST_TIERS, ("core", "gui"))
+        self.assertEqual(ci_gate.TIERS, ("docs", "core", "gui", "code", "full"))
+        # A documentation-only skip never applies to pushes, merge groups or manual runs.
+        for event in ("push", "merge_group", "workflow_dispatch"):
+            jobs = needs("docs", event)
+            jobs["validation"]["result"] = "skipped"
+            self.assertIn("validation: skipped", ci_gate.problems(jobs, event))
 
 
 class Command(unittest.TestCase):
@@ -167,6 +193,15 @@ class Workflow(unittest.TestCase):
         needed = re.search(r"(?ms)^    needs:\n((?:      - \S+\n)+)", gate).group(1).split()[1::2]
         self.assertEqual(sorted(needed), sorted(jobs))
         self.assertEqual(sorted(needed), sorted({*ci_gate.ALWAYS, *ci_gate.PULL_REQUEST_ONLY, *ci_gate.FULL_TIER}))
+
+    def test_exactly_the_packaging_jobs_depend_on_the_full_tier(self) -> None:
+        # Nothing else may be conditional on the tier at job level, apart from the
+        # jobs a documentation-only change skips.
+        gated = {name for name, body in self.jobs().items()
+                 if re.search(r"(?m)^    if:.*outputs\.tier", body)}
+        self.assertEqual(gated, set(ci_gate.FULL_TIER) | set(ci_gate.DOCS_SKIPPABLE))
+        for name in ci_gate.DOCS_SKIPPABLE:
+            self.assertIn("outputs.tier != 'docs'", self.jobs()[name], name)
 
     def test_the_security_audit_is_required_on_every_tier_and_event(self) -> None:
         # Jobs may start without waiting for the audit; the gate never passes without it.

@@ -189,11 +189,11 @@ fn no_retrieved_catalogue_is_reported_without_creating_anything() {
 }
 
 #[test]
-fn unsupported_cores_and_profiles_are_explained_not_claimed() {
+fn every_installation_takes_cheats_and_what_is_not_known_is_explained() {
     let content = PathBuf::from("/synthetic/Sonic (USA).md");
     let mut flatpak = request(&content);
     flatpak.profile.profile_kind = ProfileKind::Flatpak;
-    assert!(unavailable_reason(&flatpak, false).is_some());
+    assert!(unavailable_reason(&flatpak, false).is_none());
     assert!(unavailable_reason(&request(&content), true).is_some());
     let note = core_mechanism_note("genesis_plus_gx");
     assert!(note.contains("genesis_plus_gx"));

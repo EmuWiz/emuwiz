@@ -50,19 +50,23 @@ use super::cheat_runtime::{
 };
 use super::execution::{
     LaunchPreflightError, LaunchSpawnError, LaunchedRetroArchProcess, RetroArchLaunchRequest,
-    preflight_retroarch_launch, spawn_retroarch,
+    add_picture_style, preflight_retroarch_cheat_launch, remembered_picture_style, spawn_retroarch,
+    spawn_with_style,
 };
 use super::resource_grants::{LaunchProjectionMethod, LaunchResourceRole};
-use super::retroarch_command::RetroArchCommand;
+use super::retroarch_command::{RetroArchCommand, flatpak_arguments_with_launch_folder};
 use super::retroarch_launch_visibility::{
-    FlatpakHost, RetroArchLaunchResources, RetroArchRootError, ensure_retroarch_resources_visible,
+    FlatpakHost, RetroArchLaunchResources, RetroArchRootError,
+    ensure_planned_flatpak_resources_visible, ensure_retroarch_resources_visible,
     select_retroarch_approved_root,
 };
 use super::retroarch_resource_projection::approved_retroarch_data_launch_root;
+use crate::apollo::retroarch::{CORE_PROVIDED_ASPECT_INDEX, STYLE_OWNED_KEYS};
 use crate::emulator_environment::retroarch::{
-    DiscoveryEnvironment, DiscoveryError, PathPurpose, discover_retroarch_environment,
+    DiscoveryEnvironment, DiscoveryError, PathPurpose, ProfileKind, discover_retroarch_environment,
 };
 use crate::emulator_environment::{EncodedPath, ReadOnlyHostFilesystem};
+use crate::sram_provenance::CheatsUsed;
 
 /// The adapter id the planner and the runtime use for RetroArch.
 pub const RETROARCH_ADAPTER_ID: &str = "retroarch";
@@ -214,17 +218,25 @@ pub fn beside_the_settings(seed: Option<&str>, real: &Path) -> Vec<(&'static str
 /// it does not, nothing changed during play is kept, as in normal Play.
 #[must_use]
 pub fn saves_settings_on_exit(seed: Option<&str>) -> bool {
-    seed.is_none_or(|seed| {
-        seed.lines()
-            .rfind(|l| config_key(l) == Some("config_save_on_exit"))
-            .and_then(|l| l.split_once('='))
-            .is_none_or(|(_, v)| {
-                !matches!(
-                    v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
-                    "false" | "0"
-                )
-            })
-    })
+    setting_on(seed, "config_save_on_exit").unwrap_or(true)
+}
+
+/// Whether the person plays for hardcore achievements. RetroArch writes both
+/// settings into its file; a missing second one counts as on, so the page
+/// rather warns too often.
+fn asks_for_hardcore(seed: Option<&str>) -> bool {
+    setting_on(seed, "cheevos_enable") == Some(true)
+        && setting_on(seed, "cheevos_hardcore_mode_enable") != Some(false)
+}
+
+/// A yes/no setting in the person's file, if it is there.
+fn setting_on(seed: Option<&str>, key: &str) -> Option<bool> {
+    let (_, value) = seed?
+        .lines()
+        .rfind(|l| config_key(l) == Some(key))?
+        .split_once('=')?;
+    let value = value.trim().trim_matches('"').to_ascii_lowercase();
+    Some(!matches!(value.as_str(), "false" | "0"))
 }
 
 /// Builds the final scratch config: the user's real settings first (without
@@ -475,6 +487,10 @@ pub struct RetroArchCheatSelection {
     /// the memory map while the game runs and only then turns them on
     /// ([`gb_bank1`]). Empty for every other launch.
     pub gb_bank1_after_check: Vec<u32>,
+    /// EmuWiz's own cheat library only: every entry of this launch's cheat
+    /// file, by saved cheat, so each can be switched while the game runs
+    /// ([`live`]). Empty: the launch's cheats simply stay on.
+    pub live: Vec<live::LiveCheat>,
 }
 
 fn real_path(value: &Option<EncodedPath>) -> Option<PathBuf> {
@@ -706,6 +722,8 @@ pub enum RetroArchCheatLaunch {
         /// Number of the user's real settings copied into the scratch config.
         seeded_settings: usize,
         activation: RetroArchCheatActivation,
+        /// The cheats that can be switched while the game runs.
+        live: Option<live::LiveControls>,
     },
 }
 
@@ -740,10 +758,11 @@ pub fn preflight_and_launch_retroarch_with_cheats(
             },
         ));
     }
-    let command = preflight_retroarch_launch(request, filesystem, environment)
+    let mut command = preflight_retroarch_cheat_launch(request, filesystem, environment)
         .map_err(RetroArchCheatLaunchError::Preflight)?;
     if cheats.selections.is_empty() {
-        let process = spawn_retroarch(command).map_err(RetroArchCheatLaunchError::Spawn)?;
+        let style = add_picture_style(&mut command, request, filesystem, environment);
+        let process = spawn_with_style(command, style).map_err(RetroArchCheatLaunchError::Spawn)?;
         return Ok(RetroArchCheatLaunch::Plain(process));
     }
     let approved_root = select_retroarch_approved_root(
@@ -774,6 +793,7 @@ fn cheat_run_attestation(
     launch_root: &Path,
     content: &Path,
     pre_cheat_snapshots: &[String],
+    used: &CheatsUsed,
 ) -> Result<crate::sram_provenance::CheatRunAttestation, &'static str> {
     let mut arguments = arguments.iter();
     let config = arguments
@@ -792,7 +812,22 @@ fn cheat_run_attestation(
         launch_root: launch_root.to_path_buf(),
         game_sha256,
         pre_cheat_snapshots: pre_cheat_snapshots.to_vec(),
+        used: used.clone(),
     })
+}
+
+/// Puts a picture style into the launch's own settings, as plain Play does
+/// with its copy: the shape the core reports, and the shader for this run.
+fn add_style(
+    shader: &Path,
+    settings: &mut super::cheat_launch_plan::RetroArchCheatLaunchSettings,
+    arguments: &mut Vec<OsString>,
+) {
+    settings.base_config_contents.push_str(&format!(
+        "aspect_ratio_index = \"{CORE_PROVIDED_ASPECT_INDEX}\"\n"
+    ));
+    arguments.push("--set-shader".into());
+    arguments.push(shader.as_os_str().to_owned());
 }
 
 /// The composition after preflight and root selection, separate so it can be
@@ -801,7 +836,7 @@ fn cheat_run_attestation(
 #[allow(clippy::too_many_arguments)]
 pub fn launch_prepared_command(
     request: &RetroArchLaunchRequest,
-    command: RetroArchCommand,
+    mut command: RetroArchCommand,
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
     cheats: &RetroArchCheatSelection,
@@ -823,23 +858,27 @@ pub fn launch_prepared_command(
         ));
     }
     if cheats.start_from_snapshot {
-        // A PATH script can actually launch Flatpak, despite being discovered
-        // as a native profile. That is not the frontend verified for POKs.
+        // A PATH script can start anything, despite being discovered as a
+        // native profile. That is not the RetroArch that was checked.
         let mut magic = [0; 4];
         let native = super::process_spawn::open_regular_file_nonblocking(&command.executable)
             .and_then(|mut file| file.read_exact(&mut magic))
             .is_ok()
             && magic == *b"\x7fELF";
         if !native
-            || request.profile.profile_kind
-                != crate::emulator_environment::retroarch::ProfileKind::Native
+            || !matches!(
+                request.profile.profile_kind,
+                ProfileKind::Native | ProfileKind::Flatpak
+            )
         {
             return Err(RetroArchCheatLaunchError::Facts(
-                "POKE activation requires native RetroArch; a wrapper script, Flatpak or AppImage is not a verified backend. Ordinary Play remains available.".into()
+                "POKE activation requires RetroArch's own program or its Flatpak; a wrapper script or AppImage is not a verified backend. Ordinary Play remains available.".into()
             ));
         }
     }
     let launch_root = roots.approved_root.join(workspace_name(launch_id));
+    // The picture style plain Play would use.
+    let style = remembered_picture_style(&command, request, filesystem, environment);
     let facts = retroarch_facts(
         &command,
         filesystem,
@@ -873,17 +912,23 @@ pub fn launch_prepared_command(
             "RetroArch's save or save-state directory is not resolved".into(),
         ));
     };
-    ensure_retroarch_resources_visible(
-        &command.executable,
-        &RetroArchLaunchResources {
-            workspace: &launch_root,
-            content: &command.selection.content_path,
-            core: core.as_deref(),
-            saves,
-            states,
-        },
-        host,
-    )
+    let flatpak = command.selection.profile.profile_kind == ProfileKind::Flatpak;
+    if flatpak {
+        command.arguments = flatpak_arguments_with_launch_folder(&command.arguments, &launch_root)
+            .map_err(RetroArchCheatLaunchError::Facts)?;
+    }
+    let needs = RetroArchLaunchResources {
+        workspace: &launch_root,
+        content: &command.selection.content_path,
+        core: core.as_deref(),
+        saves,
+        states,
+    };
+    if flatpak {
+        ensure_planned_flatpak_resources_visible(&command.arguments, &needs, host)
+    } else {
+        ensure_retroarch_resources_visible(&command.executable, &needs, host)
+    }
     .map_err(RetroArchCheatLaunchError::Sandbox)?;
     let seed_path = facts.real_config_path.clone();
     let planner_request = CheatLaunchRequest {
@@ -953,6 +998,9 @@ pub fn launch_prepared_command(
                 .push_str(&format!("{key} = \"{value}\"\n"));
         }
     }
+    if let (Some(shader), Some(settings)) = (&style, &mut plan.retroarch) {
+        add_style(shader, settings, &mut command.arguments);
+    }
     // Game Boy work RAM bank 1 cheats (EmuWiz library only): written off,
     // turned on after the launch's own memory-map check (see `gb_bank1`).
     let mut bank1 = None;
@@ -966,6 +1014,28 @@ pub fn launch_prepared_command(
             &launch_root,
         ));
     }
+    // Cheats that are only ready do not make this a run with cheats until
+    // one is switched on.
+    let used = CheatsUsed::new(
+        cheats.live.is_empty() || cheats.live.iter().any(|c| c.start_on && !c.once),
+    );
+    let mut live = None;
+    if !cheats.live.is_empty() {
+        // Refused before anything starts: entries whose cheat is unknown
+        // could otherwise start turned on.
+        live = Some(
+            prepare_live(
+                &mut plan,
+                &cheats.live,
+                &mut bank1,
+                &cheats.gb_bank1_after_check,
+            )
+            .map_err(RetroArchCheatLaunchError::Facts)?,
+        );
+        if let Some(live) = &mut live {
+            live.hardcore = asks_for_hardcore(seed_text.as_deref());
+        }
+    }
     let writeback = match (&seed_path, &seed_text, &plan.retroarch) {
         (Some(real), Some(seed), Some(settings)) if saves_on_exit => crate::app_dirs::data_dir()
             .ok()
@@ -978,6 +1048,7 @@ pub fn launch_prepared_command(
                     .base_config_contents
                     .lines()
                     .filter_map(config_key)
+                    .chain(style.iter().flat_map(|_| STYLE_OWNED_KEYS.iter().copied()))
                     .map(str::to_string)
                     .collect(),
                 launch_root: launch_root.clone(),
@@ -1042,13 +1113,14 @@ pub fn launch_prepared_command(
                     })?;
                     true
                 }
-                _ => false,
+                _ => live.is_some(),
             };
             match cheat_run_attestation(
                 &command.arguments,
                 &launch_root,
                 &request.selected_content_path,
                 &cheats.pre_cheat_snapshots,
+                &used,
             ) {
                 Ok(attestation) => super::execution::spawn_retroarch_attested(
                     command,
@@ -1075,9 +1147,7 @@ pub fn launch_prepared_command(
     if let Some(w) = writeback {
         session.after_exit(move || settings_writeback::write_back(&w).words());
     }
-    if let Some(bank1) = bank1 {
-        finish_gb_bank1(&mut session, bank1);
-    }
+    let live = finish_connection(&mut session, bank1, live, used);
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".
     match session.receipt().handoff.clone() {
@@ -1085,6 +1155,7 @@ pub fn launch_prepared_command(
             session: Box::new(session),
             seeded_settings: seeded,
             activation: RetroArchCheatActivation::PreparedActivationNotVerified,
+            live,
         }),
         HandoffOutcome::SpawnFailed { detail } => Err(RetroArchCheatLaunchError::HandoffFailed {
             failure: RetroArchHandoffFailure::SpawnFailed { detail },
@@ -1220,35 +1291,126 @@ fn prepare_gb_bank1(
     })
 }
 
-/// After the hand-off: the short connection, then the outcome in the
-/// receipt (the Play page reads [`gb_bank1::LEFT_OFF_NOTE`]).
-fn finish_gb_bank1(
+/// The launch's cheats that can be switched while the game runs.
+struct Live {
+    cheats: Vec<live::LiveCheat>,
+    /// Each cheat's entries in the launch's cheat file.
+    places: Vec<Vec<u32>>,
+    /// The entries in Game Boy work RAM bank 1.
+    bank1: Vec<u32>,
+    /// The launch's settings ask for hardcore achievements.
+    hardcore: bool,
+}
+
+/// Writes which entries start on, and the settings the connection needs.
+/// The bank-1 check then turns on only those of cheats that start on.
+fn prepare_live(
+    plan: &mut super::cheat_launch_plan::CheatLaunchPlan,
+    cheats: &[live::LiveCheat],
+    bank1: &mut Option<Result<GbBank1, String>>,
+    bank1_wires: &[u32],
+) -> Result<Live, String> {
+    let derivative = plan
+        .derivative
+        .as_mut()
+        .ok_or("the launch has no cheat file of its own")?;
+    let text = std::str::from_utf8(&derivative.bytes)
+        .map_err(|_| "the launch's cheat file is not text")?;
+    let later: Vec<u32> = if bank1_wires.is_empty() {
+        Vec::new()
+    } else {
+        gb_bank1::switch_off(text, bank1_wires)?
+            .1
+            .iter()
+            .map(|t| t.index)
+            .collect()
+    };
+    let (text, places) = live::arrange(text, cheats, &later)?;
+    derivative.bytes = text.into_bytes();
+    derivative.sha256 = crate::cheat_finder::native_export::sha_hex(&derivative.bytes);
+    if let Some(Ok(bank1)) = bank1 {
+        bank1.toggles.retain(|t| {
+            cheats
+                .iter()
+                .zip(&places)
+                .any(|(c, at)| c.start_on && !c.once && at.contains(&t.index))
+        });
+    }
+    let settings = plan
+        .retroarch
+        .as_mut()
+        .ok_or("the launch has no settings of its own")?;
+    settings.base_config_contents = live::settings(&settings.base_config_contents);
+    Ok(Live {
+        hardcore: false,
+        cheats: cheats.to_vec(),
+        places,
+        bank1: later,
+    })
+}
+
+/// After RetroArch started: the bank-1 check (see [`gb_bank1`]), with its
+/// outcome in the receipt, then the connection is kept for switching cheats
+/// ([`live`]) or closed.
+fn finish_connection(
     session: &mut CheatRuntimeSession<LaunchedRetroArchProcess>,
-    bank1: Result<GbBank1, String>,
-) {
-    let outcome = bank1.map_err(gb_bank1::Failure::Off).and_then(|b| {
-        if b.options_copy.is_some() {
-            session.note(gb_bank1::OPTIONS_COPY_NOTE);
-        }
-        let channel = session
-            .process_mut()
-            .and_then(LaunchedRetroArchProcess::take_command_channel)
-            .ok_or_else(|| {
+    bank1: Option<Result<GbBank1, String>>,
+    live: Option<Live>,
+    used: CheatsUsed,
+) -> Option<live::LiveControls> {
+    if bank1.is_none() && live.is_none() {
+        return None;
+    }
+    let mut conn = session
+        .process_mut()
+        .and_then(LaunchedRetroArchProcess::take_command_channel)
+        .map(gb_bank1::Conn::new);
+    let mut switches = live::Switches::default();
+    let mut left_off = None;
+    if let Some(bank1) = bank1 {
+        let outcome = bank1.map_err(gb_bank1::Failure::Off).and_then(|b| {
+            if b.options_copy.is_some() {
+                session.note(gb_bank1::OPTIONS_COPY_NOTE);
+            }
+            let conn = conn.as_mut().ok_or_else(|| {
                 gb_bank1::Failure::Off(
-                    "the short command connection to RetroArch could not be opened".into(),
+                    "the command connection to RetroArch could not be opened".into(),
                 )
             })?;
-        gb_bank1::check_and_enable(channel, b.crc32, &b.toggles)
-    });
-    match outcome {
-        Ok(()) => session.note(gb_bank1::ON_NOTE),
-        Err(gb_bank1::Failure::Off(why)) => {
-            session.note(format!("{}{why}", gb_bank1::LEFT_OFF_NOTE));
-        }
-        Err(gb_bank1::Failure::MaybeOn(why)) => {
-            session.note(format!("{}{why}", gb_bank1::MAYBE_ON_NOTE));
+            gb_bank1::run(conn, &mut switches, b.crc32, &b.toggles).map(|()| b.toggles.len())
+        });
+        match outcome {
+            Ok(0) => {}
+            Ok(_) => session.note(gb_bank1::ON_NOTE),
+            Err(gb_bank1::Failure::Off(why)) => {
+                let note = format!("{}{why}", gb_bank1::LEFT_OFF_NOTE);
+                session.note(&note);
+                left_off = Some(note);
+            }
+            Err(gb_bank1::Failure::MaybeOn(why)) => {
+                let note = format!("{}{why}", gb_bank1::MAYBE_ON_NOTE);
+                session.note(&note);
+                left_off = Some(note);
+            }
         }
     }
+    let Some(conn) = conn else {
+        return live.map(|live| live::LiveControls::lost(&live.cheats, used));
+    };
+    let Some(live) = live else {
+        conn.close();
+        return None;
+    };
+    let worker = live::Worker::new(
+        live.cheats,
+        live.places,
+        switches,
+        &live.bank1,
+        left_off.as_deref(),
+    );
+    let mut controls = worker.start(conn, used);
+    controls.hardcore = live.hardcore;
+    Some(controls)
 }
 
 /// Convenience for callers that only want the receipt.
@@ -1265,6 +1427,9 @@ pub mod settings_writeback;
 
 #[path = "cheat_runtime_retroarch/gb_bank1.rs"]
 pub mod gb_bank1;
+
+#[path = "cheat_runtime_retroarch/live.rs"]
+pub mod live;
 
 #[cfg(test)]
 mod tests;

@@ -48,6 +48,8 @@ pub(super) struct DatabaseStatusState {
     /// The app's own scan is running now: an upgrade scan must not start
     /// beside it (two scan writers on one catalogue).
     pub app_scan: bool,
+    /// Backups: upgrade backups and copies kept before renames.
+    pub backups: super::backups_panel::BackupsPanel,
 }
 
 impl Default for DatabaseStatusState {
@@ -62,6 +64,7 @@ impl Default for DatabaseStatusState {
             library_changed: false,
             saw_app_scan: false,
             app_scan: false,
+            backups: Default::default(),
         }
     }
 }
@@ -78,6 +81,7 @@ impl DatabaseStatusState {
     pub(super) fn live() -> Self {
         Self {
             starter: Some(start_database_load),
+            backups: super::backups_panel::BackupsPanel::live(),
             ..Self::default()
         }
     }
@@ -453,6 +457,8 @@ pub(super) fn show(
         ui.add_space(theme::SPACE_SM);
         side(ui);
     }
+    ui.add_space(theme::SPACE_SM);
+    super::backups_panel::show(ui, &mut state.backups);
     if state.confirm_upgrade {
         upgrade_dialog(&context, state);
     }

@@ -18,7 +18,7 @@ Build-Depends: debhelper-compat (= 13),
                libxi-dev,
                libxcursor-dev
 Standards-Version: 4.6.2
-Homepage: https://github.com/kiehntre/emuwiz
+Homepage: https://github.com/EmuWiz/emuwiz
 Rules-Requires-Root: no
 
 Package: emuwiz

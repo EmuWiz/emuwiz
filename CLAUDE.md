@@ -3,6 +3,14 @@
 Read `AGENTS.md` first: it holds the repository's agent rules (worktree safety, file scope,
 formatting, temporary files, commits). Everything there applies to Claude Code.
 
+## Product principle (owner 2026-12-15, permanent)
+
+EmuWiz is **easy to use, powerful underneath**: GUI-first, one integrated workflow instead of
+many manual steps, plain English, automatic preparation and verification, actionable fixes
+instead of unexplained refusals, advanced detail available but never forced, and safety without
+user-facing bureaucracy. These are core product requirements. The full rules are in
+"Product principle" in `AGENTS.md`; apply them to every GUI change and review.
+
 ## Starting a session
 
 Start at the root of the worktree assigned to the task, never in the home directory

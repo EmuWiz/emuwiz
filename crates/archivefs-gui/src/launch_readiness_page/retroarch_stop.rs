@@ -63,6 +63,18 @@ impl StopControl {
         self.forced = Some(process.request_second_stop(Duration::ZERO));
     }
 
+    /// The same request to close, for a restart the person confirmed there.
+    /// `false`: not asked, because it was asked before or this is not
+    /// certainly RetroArch.
+    pub(super) fn close_for_restart(&mut self, process: &mut LaunchedRetroArchProcess) -> bool {
+        if self.outcome.is_some() {
+            return false;
+        }
+        self.confirmed = true;
+        self.request(process);
+        !matches!(self.outcome, None | Some(GracefulStopOutcome::Refused(_)))
+    }
+
     fn request(&mut self, process: &mut LaunchedRetroArchProcess) {
         if !self.confirmed || self.outcome.is_some() {
             return;
@@ -155,7 +167,7 @@ impl RetroArchLaunchState {
             Some((_, RetroArchLaunchStage::Running { process, stop })) => {
                 return stop.show(ui, process);
             }
-            Some((_, RetroArchLaunchStage::RunningCheats { session, stop })) => {
+            Some((_, RetroArchLaunchStage::RunningCheats { session, stop, .. })) => {
                 if let Some(process) = session.process_mut() {
                     stop.show(ui, process);
                 }
@@ -219,7 +231,7 @@ impl RetroArchLaunchState {
     pub(crate) fn stop_for_test(&mut self) -> Option<GracefulStopOutcome> {
         let (process, stop) = match self.tracked.as_mut()? {
             (_, RetroArchLaunchStage::Running { process, stop }) => (process, stop),
-            (_, RetroArchLaunchStage::RunningCheats { session, stop }) => {
+            (_, RetroArchLaunchStage::RunningCheats { session, stop, .. }) => {
                 (session.process_mut()?, stop)
             }
             _ => return None,
@@ -233,7 +245,7 @@ impl RetroArchLaunchState {
     pub(crate) fn force_stop_for_test(&mut self) -> Option<GracefulStopOutcome> {
         let (process, stop) = match self.tracked.as_mut()? {
             (_, RetroArchLaunchStage::Running { process, stop }) => (process, stop),
-            (_, RetroArchLaunchStage::RunningCheats { session, stop }) => {
+            (_, RetroArchLaunchStage::RunningCheats { session, stop, .. }) => {
                 (session.process_mut()?, stop)
             }
             _ => return None,

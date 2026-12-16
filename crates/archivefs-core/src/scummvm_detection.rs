@@ -157,6 +157,9 @@ pub enum ScummVmDetectionError {
     MalformedOutput(String),
     NoMatch,
     Ambiguous(usize),
+    /// A copy that treated the game's files as text damaged them
+    /// ([`crate::text_damage`]).
+    DamagedFiles,
 }
 
 impl std::fmt::Display for ScummVmDetectionError {
@@ -177,6 +180,9 @@ impl std::fmt::Display for ScummVmDetectionError {
             Self::NoMatch => f.write_str("ScummVM detected no game in this folder"),
             Self::Ambiguous(count) => {
                 write!(f, "ScummVM detected {count} games; identity is ambiguous")
+            }
+            Self::DamagedFiles => {
+                f.write_str("these files were damaged by an old copy that treated them as text")
             }
         }
     }
@@ -226,21 +232,55 @@ fn detect_candidates(
     executable: &Path,
 ) -> Result<Vec<ScummVmDetectedGame>, ScummVmDetectionError> {
     validate_game_directory(path)?;
+    detect_output(path, executable).map(|(games, _)| games)
+}
+
+/// What ScummVM says about a folder EmuWiz made.
+pub(crate) struct LinksFolderAnswer {
+    pub(crate) games: Vec<ScummVmDetectedGame>,
+    /// ScummVM knows these files as an illegitimate copy and will not run it.
+    pub(crate) refused: bool,
+}
+
+/// [`detect_scummvm_directory_with_executable`] for a folder EmuWiz itself
+/// filled with links to a game's files ([`crate::text_damage`]); a game folder
+/// of the player's still may hold none.
+pub(crate) fn detect_links_folder(
+    path: &Path,
+    executable: &Path,
+) -> Result<LinksFolderAnswer, ScummVmDetectionError> {
+    let (games, said) = detect_output(path, executable)?;
+    Ok(LinksFolderAnswer {
+        games,
+        refused: said.contains("Illegitimate game copy"),
+    })
+}
+
+/// Runs the detector on one folder: the games, and what it wrote as messages.
+fn detect_output(
+    path: &Path,
+    executable: &Path,
+) -> Result<(Vec<ScummVmDetectedGame>, String), ScummVmDetectionError> {
     let config = isolated_config_path();
     let path_arg = OsString::from("--path=").tap_append(path.as_os_str());
     let config_arg = OsString::from("--config=").tap_append(config.as_os_str());
-    let result = run_detector(
+    let result = run_detector_with_messages(
         executable,
         &[config_arg, path_arg, OsString::from("--detect")],
+        DETECTION_TIMEOUT,
+        MAX_DETECTION_OUTPUT,
     );
     let _ = fs::remove_file(&config);
-    let output = result?;
+    let (output, messages) = result?;
     // ScummVM prints the folder made absolute and lexically normalised (no
     // `.` or doubled separators, symlinks kept), so the anchor is spelled
     // the same way.
     let anchor = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let games = parse_detection_output_for(&output, Some(&anchor))?;
-    Ok(dedupe_candidates(games))
+    Ok((
+        dedupe_candidates(games),
+        String::from_utf8_lossy(&messages).into_owned(),
+    ))
 }
 
 /// Collapses repeated identical `engine:game` records into one, preserving
@@ -527,7 +567,7 @@ pub fn assess_scummvm_readiness(
                     ScummVmReadinessBlockerKind::IdentityUnresolved,
                     error.to_string(),
                 ),
-                ScummVmDetectionError::NoMatch => (
+                ScummVmDetectionError::NoMatch | ScummVmDetectionError::DamagedFiles => (
                     ScummVmReadinessBlockerKind::UnsupportedGame,
                     error.to_string(),
                 ),
@@ -755,6 +795,16 @@ fn run_detector_bounded(
     timeout: Duration,
     max_output: usize,
 ) -> Result<Vec<u8>, ScummVmDetectionError> {
+    run_detector_with_messages(executable, args, timeout, max_output).map(|(output, _)| output)
+}
+
+/// What the detector printed, and its messages.
+fn run_detector_with_messages(
+    executable: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    max_output: usize,
+) -> Result<(Vec<u8>, Vec<u8>), ScummVmDetectionError> {
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -791,7 +841,7 @@ fn run_detector_bounded(
             String::from_utf8_lossy(&stderr).trim().to_string(),
         ));
     }
-    Ok(stdout)
+    Ok((stdout, stderr))
 }
 
 fn read_bounded(mut reader: impl Read, max: usize) -> Vec<u8> {
@@ -1017,6 +1067,10 @@ pub struct ScummVmDiscovery {
     /// game and never allowed to swallow the folder's other media: a tape
     /// folder with one `.cas` file is not a Glk text adventure.
     pub unknown_variants: Vec<DiscoveredScummVmGame>,
+    /// Folders ScummVM said hold an unknown variant of a game without naming
+    /// one. Reported as [`Self::unknown_variants`] are, never catalogued on
+    /// that alone.
+    pub unrecognised: Vec<PathBuf>,
     /// Folders whose per-folder detection disagreed with the recursive result
     /// or was refused (symlink, unsafe entry, outside the searched folder):
     /// not offered as games.
@@ -1643,7 +1697,31 @@ fn analyse_detection_output(
         }
     }
     discovery.same_game = same_game_folders(&discovery.games);
+    discovery.unrecognised = unrecognised_folders(root, text);
     Ok(discovery)
+}
+
+/// The folders of "The game in 'x' seems to be an unknown game variant."
+/// ScummVM prints only the folder's name, so only `root` itself and the
+/// folders directly in it are found.
+fn unrecognised_folders(root: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = text
+        .lines()
+        .filter(|line| line.contains(UNKNOWN_VARIANT_MARKER))
+        .filter_map(|line| {
+            let (name, _) = line.split_once(" in '")?.1.rsplit_once("' seems")?;
+            if root.file_name().is_some_and(|own| own == name) {
+                return Some(root.to_path_buf());
+            }
+            let folder = root.join(Path::new(name).file_name()?);
+            fs::symlink_metadata(&folder)
+                .is_ok_and(|meta| meta.is_dir())
+                .then_some(folder)
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn parse_optional_field(game: &mut ScummVmDetectedGame, line: &str) {

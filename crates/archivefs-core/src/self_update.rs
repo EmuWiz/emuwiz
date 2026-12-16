@@ -14,14 +14,14 @@ use crate::emulator_download::{DownloadError, EmulatorDownloadTransport, Emulato
 /// instructions and this repository's `origin` remote, both of which name
 /// this exact repository. Not a guess: verified against current repo
 /// metadata.
-pub const EMUWIZ_OFFICIAL_REPOSITORY: &str = "https://github.com/kiehntre/emuwiz";
+pub const EMUWIZ_OFFICIAL_REPOSITORY: &str = "https://github.com/EmuWiz/emuwiz";
 
 /// The one allowlisted initial request this module ever makes. GitHub's own
 /// `/releases/latest` endpoint already excludes drafts and prereleases;
 /// [`fetch_latest_emuwiz_release`] additionally checks `draft`/`prerelease`
 /// itself rather than trusting that silently.
 pub const EMUWIZ_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/kiehntre/emuwiz/releases/latest";
+    "https://api.github.com/repos/EmuWiz/emuwiz/releases/latest";
 
 const MAX_RELEASE_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 

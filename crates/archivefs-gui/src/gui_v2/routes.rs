@@ -874,7 +874,7 @@ impl ToolPage {
             Self::OpenRct2 => "RollerCoaster Tycoon 2 via OpenRCT2 (alternative)",
             Self::FolderCheck => "Organise Library",
             Self::Relocation => "Move a game between library folders",
-            Self::MemoryCards => "PlayStation memory cards",
+            Self::MemoryCards => "Memory cards",
             Self::SaveManager => "Save Manager",
             Self::SaveEditor => "Save Editor",
             Self::GameRecovery => "Game recovery",
@@ -955,13 +955,13 @@ impl ToolPage {
                 "Move a game (with all its files) to another library folder or drive after one preview and approval. Recover or undo moves, and free up the space of kept originals."
             }
             Self::SaveManager => {
-                "Your PS1 and PS2 saves and save states by game: see what you have, back it up and export it, and restore a whole memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
+                "Your PS1, PS2 and Dreamcast saves and save states by game: see what you have, back it up and export it, and restore a whole PS1 or PS2 memory card from its backup. A card is replaced only after you confirm, with a backup and Undo."
             }
             Self::SaveEditor => {
                 "Change money, lives, items and other values in a saved game. You see every original and proposed value first; a replaced save is backed up and can be undone."
             }
             Self::MemoryCards => {
-                "See the saves on PS1 and PS2 memory cards, back a card up, and copy single saves in and out. A card is never changed: every result is a separate file."
+                "See the saves on PS1 and PS2 memory cards and Dreamcast VMUs, and back a card up. PS1 and PS2 saves can be copied in and out. A card is never changed: every result is a separate file."
             }
             Self::GameRecovery => {
                 "See why a game cannot start, with the evidence, and let EmuWiz prepare a verified playable copy where that is safe. Your game file is only read; a copy is made of new files after you confirm."

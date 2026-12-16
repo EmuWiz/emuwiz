@@ -16,8 +16,11 @@
 //! saved or loaded.
 
 pub mod backend;
+mod banks;
+pub mod build_check;
 pub mod bus;
 pub mod child;
+pub mod flatpak;
 pub mod link;
 pub mod live;
 pub mod profiles;

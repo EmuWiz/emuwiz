@@ -1660,6 +1660,10 @@ pub(super) fn load_library_with_catalogues(
         return Ok(Library::default());
     }
     use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+    // A library from the version before is read as it is; the app asks
+    // before upgrading it.
+    let upgrade =
+        archivefs_core::pending_index_only_upgrade(path).map(|from| (path.to_path_buf(), from));
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
     // The Library asks for installed games explicitly; every file tool reads
     // through loaders that never return them.
@@ -1814,6 +1818,7 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].screenscraper = Some(enrichment);
         }
     }
+    library.upgrade = upgrade;
     library.verification = super::library::VerificationCounts::of(&library.games);
     library.load_ms = start.elapsed().as_millis();
     log::debug!(

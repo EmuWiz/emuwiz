@@ -114,29 +114,25 @@ class DiskScript(unittest.TestCase):
 
 
 class WorkflowUse(unittest.TestCase):
-    def test_every_shard_ensures_headroom_before_any_build_and_always_reports(self) -> None:
+    def test_the_build_and_every_shard_ensure_headroom_first_and_always_report(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
+        build = re.search(r"(?ms)^  test-programs:\n.*?(?=^  \S)", text).group(0)
+        ensure = build.index("run: scripts/ci-disk.sh ensure ")
+        self.assertLess(build.index("uses: actions/checkout@v5"), ensure)
+        self.assertLess(ensure, build.index("Swatinem/rust-cache"))
+        self.assertLess(ensure, build.index("run: cargo "))
+        # Only the shared test build drops debuginfo; never a release or packaging build.
+        self.assertIn("CARGO_PROFILE_DEV_DEBUG: 0", build)
+        self.assertNotIn("CARGO_PROFILE_DEV_DEBUG", text.replace(build, ""))
         job = re.search(r"(?ms)^  validation:\n.*?(?=^  \S)", text).group(0)
-        ensure = job.index("run: scripts/ci-disk.sh ensure ")
-        self.assertLess(job.index("uses: actions/checkout@v5"), ensure)
-        self.assertLess(ensure, job.index("Swatinem/rust-cache"))
-        self.assertLess(ensure, job.index("cargo "))
-        self.assertIn("CARGO_PROFILE_DEV_DEBUG: 0", job)
-        # Only the three test jobs drop debuginfo; never a release or packaging build.
-        dosbox = re.search(r"(?ms)^  dosbox-sandbox-enforcement:\n.*?(?=^  \S)", text).group(0)
-        self.assertIn("CARGO_PROFILE_DEV_DEBUG: 0", dosbox)
-        self.assertLess(dosbox.index("run: scripts/ci-disk.sh ensure "), dosbox.index("cargo "))
-        r2 = re.search(r"(?ms)^  r2-filesystem-gate:\n.*?(?=^  \S)", text).group(0)
-        self.assertIn("CARGO_PROFILE_DEV_DEBUG: 0", r2)
-        self.assertLess(r2.index("run: scripts/ci-disk.sh ensure "), r2.index("cargo "))
-        rest = text.replace(job, "").replace(dosbox, "").replace(r2, "")
-        self.assertNotIn("CARGO_PROFILE_DEV_DEBUG", rest)
-        step = re.search(r"(?ms)- name: Ensure runner disk headroom.*?(?=^      - )", job).group(0)
-        self.assertNotIn("if:", step)
-        self.assertNotIn("continue-on-error", step)
-        after = re.search(r"(?ms)- name: Disk space after tests.*?(?=^      - )", job).group(0)
-        self.assertIn("if: always()", after)
-        self.assertIn("scripts/ci-disk.sh report", after)
+        self.assertLess(job.index("run: scripts/ci-disk.sh ensure "), job.index("actions/download-artifact"))
+        for block, report in ((build, "Disk space after building"), (job, "Disk space after tests")):
+            step = re.search(r"(?ms)- name: Ensure runner disk headroom.*?(?=^      - )", block).group(0)
+            self.assertNotIn("if:", step)
+            self.assertNotIn("continue-on-error", step)
+            after = re.search(r"(?ms)- name: " + report + r".*?(?=^      - |\Z)", block).group(0)
+            self.assertIn("if: always()", after)
+            self.assertIn("scripts/ci-disk.sh report", after)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ mod restore_tests;
 pub mod retention;
 #[cfg(test)]
 pub(crate) mod tests;
+pub mod vmu;
 
 /// Largest file read as a card (a 64 MB PS2 card with ECC is ~66 MiB).
 pub const MAX_CARD_BYTES: u64 = crate::memory_card_inventory::PS2_MAX_CARD_BYTES as u64;
@@ -42,6 +43,7 @@ pub const MAX_CARD_BYTES: u64 = crate::memory_card_inventory::PS2_MAX_CARD_BYTES
 pub enum CardPlatform {
     PlayStation,
     PlayStation2,
+    Dreamcast,
 }
 
 impl CardPlatform {
@@ -49,6 +51,7 @@ impl CardPlatform {
         match self {
             Self::PlayStation => "PlayStation",
             Self::PlayStation2 => "PlayStation 2",
+            Self::Dreamcast => "Dreamcast",
         }
     }
 }
@@ -74,6 +77,8 @@ pub enum CardFormat {
     Ps2DataOnly,
     /// PCSX2 folder memory card: a directory, one sub-folder per save.
     Pcsx2Folder,
+    /// A 128 KiB Dreamcast VMU image (`.bin`, `.vmu`).
+    DreamcastVmu,
     NotACard,
 }
 
@@ -87,7 +92,8 @@ impl CardFormat {
             Self::Ps2WithEcc => "PS2 card (with ECC, PCSX2 .ps2)",
             Self::Ps2DataOnly => "PS2 card (no ECC)",
             Self::Pcsx2Folder => "PS2 folder card (PCSX2)",
-            Self::NotACard => "Not a PlayStation memory card",
+            Self::DreamcastVmu => "Dreamcast VMU",
+            Self::NotACard => "Not a memory card EmuWiz reads",
         }
     }
 
@@ -99,6 +105,7 @@ impl CardFormat {
             Self::Ps2WithEcc | Self::Ps2DataOnly | Self::Pcsx2Folder => {
                 Some(CardPlatform::PlayStation2)
             }
+            Self::DreamcastVmu => Some(CardPlatform::Dreamcast),
             Self::NotACard => None,
         }
     }
@@ -237,6 +244,18 @@ pub(crate) fn read_card_bytes(path: &Path) -> Result<Vec<u8>, CardError> {
     fs::read(path).map_err(|error| io_error("cannot read", path, error))
 }
 
+/// The pictures of the saves on a PS1 or Dreamcast card. Read-only.
+pub fn read_icons(path: &Path, format: CardFormat) -> Result<Vec<vmu::VmuIcon>, CardError> {
+    let bytes = read_card_bytes(path)?;
+    Ok(match format {
+        CardFormat::DreamcastVmu => vmu::icons(&bytes),
+        CardFormat::Ps1Raw | CardFormat::Ps1DexDrive | CardFormat::Ps1Vgs | CardFormat::Ps1Vmp => {
+            ps1::icons(&bytes)
+        }
+        _ => Vec::new(),
+    })
+}
+
 const PS2_MAGIC: &[u8] = b"Sony PS2 Memory Card Format ";
 
 /// Opens a card read-only and reports what is on it.
@@ -260,6 +279,9 @@ pub(crate) fn report_bytes(path: &Path, bytes: &[u8]) -> CardReport {
     }
     if bytes.starts_with(PS2_MAGIC) {
         return ps2::report(path, bytes, sha256);
+    }
+    if vmu::detect(bytes) {
+        return vmu::report(path, bytes, sha256);
     }
     let why = if bytes.len() == ps1_memcard::CAPACITY {
         "128 KB like a PS1 card, but it does not start with the card header `MC` \
@@ -326,6 +348,11 @@ pub fn read_card_with_fingerprints(
                     text.extend_from_slice(sha256_hex(data).as_bytes());
                 }
                 fingerprints.insert(save.name, sha256_hex(&text));
+            }
+        }
+        Some(CardPlatform::Dreamcast) => {
+            for (name, data) in vmu::save_contents(&bytes) {
+                fingerprints.insert(name, sha256_hex(&data));
             }
         }
         None => {}
@@ -429,6 +456,9 @@ pub fn export_save(
         Some(CardPlatform::PlayStation2) => {
             ps2::export_psu(card, &bytes, save_name, destination, source_card_sha256)
         }
+        Some(CardPlatform::Dreamcast) => Err(CardError::Unsupported(
+            "exporting single saves from a VMU".into(),
+        )),
         None => Err(CardError::NotACard(report.notes.join("; "))),
     }
 }
@@ -503,7 +533,7 @@ fn import_into_copy_with(
         CardFormat::Ps2WithEcc | CardFormat::Ps2DataOnly => {
             ps2::import_into_copy(card, &bytes, save_file, new_card, replace)?
         }
-        CardFormat::Pcsx2Folder | CardFormat::NotACard => {
+        CardFormat::Pcsx2Folder | CardFormat::DreamcastVmu | CardFormat::NotACard => {
             return Err(CardError::Unsupported(
                 "saves can only be imported into a PS1 or PS2 card file".into(),
             ));

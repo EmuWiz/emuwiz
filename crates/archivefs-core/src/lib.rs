@@ -228,10 +228,15 @@ pub use database::{
     default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
     journal_recoveries, latest_schema_version, library_database_open_by,
-    pending_schema_migration_versions, persisted_archive_has_unknown_platform,
-    platform_source_words, prepare_database_restore, prepare_journal_recovery,
-    read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
-    undo_journal_recovery, upgrade_library_database,
+    pending_index_only_upgrade, pending_schema_migration_versions,
+    persisted_archive_has_unknown_platform, platform_source_words, prepare_database_restore,
+    prepare_journal_recovery, read_journal_recovery_receipt, restore_database,
+    rollback_database_restore, scan_and_persist, undo_journal_recovery, upgrade_library_database,
+};
+pub use database::{
+    ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
+    archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
+    restore_archived, verify_backup,
 };
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
@@ -292,6 +297,7 @@ pub mod game_identity;
 pub mod ipf_info;
 pub mod scan_links;
 pub mod scummvm_detection;
+pub mod text_damage;
 pub mod zip_cartridge_stage;
 pub mod zip_floppy_set;
 

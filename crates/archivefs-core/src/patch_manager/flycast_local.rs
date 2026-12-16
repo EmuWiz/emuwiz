@@ -480,7 +480,12 @@ fn profile(candidate: Candidate, executables: &[FlycastExecutable]) -> FlycastPr
         game_settings_path: candidate.data.join("gamesettings"),
         cheats_path: candidate.data.join("cheats"),
         textures_path: candidate.data.join("tex"),
-        vmu_path: candidate.data.join("vmu"),
+        // Flycast writes its cards straight into its data folder unless
+        // `Dreamcast.VMUPath` names another.
+        vmu_path: crate::memory_card_manager::discovery::flycast_vmu_path(
+            &candidate.config.join("emu.cfg"),
+        )
+        .unwrap_or_else(|| candidate.data.clone()),
         save_states_path: candidate.data.join("states"),
     }
 }
@@ -967,7 +972,10 @@ fn inspect_vmu(path: &Path) -> FlycastVmuInventory {
             break;
         }
         let path = entry.path();
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        // The data folder holds other things too: list only cards.
+        if crate::memory_card_manager::discovery::sniff_format(&path)
+            == crate::memory_card_manager::CardFormat::DreamcastVmu
+        {
             out.vmu_images.push(path)
         }
     }
@@ -1504,8 +1512,12 @@ mod tests {
         .unwrap();
         fs::create_dir_all(root.join("data/tex/T-8109N/n")).unwrap();
         fs::write(root.join("data/tex/T-8109N/n/a.png"), b"t").unwrap();
-        fs::create_dir_all(root.join("data/vmu")).unwrap();
-        fs::write(root.join("data/vmu/a1.bin"), b"vmu").unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(
+            root.join("data/vmu_save_A1.bin"),
+            crate::memory_card_manager::vmu::tests::test_card(),
+        )
+        .unwrap();
         fs::create_dir_all(root.join("data/states")).unwrap();
         fs::write(root.join("data/states/T-8109N_0.state"), b"state").unwrap();
         let i = inspect_flycast_game(&profile(root), &verified("T-8109N"));
@@ -1601,7 +1613,7 @@ mod tests {
             game_settings_path: root.join("data/mappings"),
             cheats_path: root.join("data/cheats"),
             textures_path: root.join("data/tex"),
-            vmu_path: root.join("data/vmu"),
+            vmu_path: root.join("data"),
             save_states_path: root.join("data/states"),
         }
     }

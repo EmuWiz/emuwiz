@@ -162,6 +162,30 @@ pub const RULES: &[ExportRule] = &[
         "nds",
         "retroarch-melonds",
     ),
+    // EXCALIBUR 2026-12-13, RetroArch 1.21.0: one entry on each core held a
+    // value against a change and let it go when switched off.
+    rule(
+        "commodore-64-vice-x64sc",
+        "VICE x64sc",
+        "vice_x64sc",
+        "c64",
+        "retroarch-vice-x64sc",
+    ),
+    rule(
+        "amstrad-cpc-cap32",
+        "cap32",
+        "cap32",
+        "amstradcpc",
+        "retroarch-cap32",
+    ),
+    rule("msx-fmsx", "fMSX", "fmsx", "msx", "retroarch-fmsx"),
+    rule(
+        "atari-8bit-atari800",
+        "Atari800",
+        "atari800",
+        "atari800",
+        "retroarch-atari800",
+    ),
 ];
 
 /// Stage B: some machine's cheats can be used with this RetroArch core.

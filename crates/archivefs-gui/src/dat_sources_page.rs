@@ -138,6 +138,7 @@ mod save_result;
 pub(crate) use save_result::{DatSaveOutcome as FixtureDatSaveOutcome, persist_audit};
 pub(crate) mod canonical_preview;
 pub(crate) mod simple;
+mod update_all;
 mod update_health;
 use save_result::{DatSaveOperation, DatSaveOutcome, DatSaveResult};
 
@@ -842,6 +843,11 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) platform_corrections: Option<platform_corrections_panel::PlatformCorrectionsView>,
     pub(crate) rows: Vec<DatSourceRowView>,
     pub(crate) update_health: Vec<update_health::HealthRow>,
+    /// Plain-English result per catalogue from the last Update All / Retry.
+    pub(crate) update_all_report: Vec<update_all::ReportLine>,
+    pub(crate) update_all_running: bool,
+    pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
+    pub(crate) pack_notice: Option<String>,
     /// Separately configured, app-managed DATs. These are never inferred from
     /// a local source's name, origin, or path.
     pub(crate) managed_rows: Vec<ManagedDatSourceRowView>,
@@ -1189,7 +1195,7 @@ fn managed_update_stale_mark_target(
 fn managed_dat_failure_message(kind: ManagedDatUpdateFailureKind, detail: &str) -> String {
     let message = match kind {
         ManagedDatUpdateFailureKind::Forbidden | ManagedDatUpdateFailureKind::NotFound => {
-            "Source unavailable"
+            "This catalogue's download is unavailable right now; your current copy was kept. Press Retry later, or download it from the provider's site and use Import"
         }
         ManagedDatUpdateFailureKind::Parser
         | ManagedDatUpdateFailureKind::WrongEcosystem
@@ -1205,7 +1211,7 @@ fn managed_dat_failure_message(kind: ManagedDatUpdateFailureKind, detail: &str) 
         | ManagedDatUpdateFailureKind::Timeout
         | ManagedDatUpdateFailureKind::Tls => "Update check failed; existing DAT remains available",
         ManagedDatUpdateFailureKind::HttpStatus | ManagedDatUpdateFailureKind::InvalidResponse => {
-            "Update check failed; current copy kept"
+            "Could not update this catalogue; your current copy was kept. Press Retry, or download the catalogue from the provider's site and use Import"
         }
         ManagedDatUpdateFailureKind::UnsupportedAcquisition => {
             "Remote acquisition is not verified; use a local DAT import"
@@ -2302,6 +2308,22 @@ pub(crate) enum DatSourcesPageAction {
         path: PathBuf,
     },
     CheckAllDatUpdates,
+    /// Check and update every managed catalogue; a failure in one never
+    /// stops the others.
+    UpdateAllManagedDats,
+    /// A TOSEC pack ZIP or extracted folder in one step, with the groups for
+    /// the person's own systems ticked.
+    ImportTosecPackOneStep {
+        path: PathBuf,
+    },
+    /// Retry one catalogue that failed (check, then update if newer).
+    RetryManagedDat {
+        source_id: ManagedDatSourceId,
+    },
+    /// The one weekly-updates switch for every downloadable catalogue.
+    SetAllManagedUpdatePolicy {
+        automatic: bool,
+    },
     CheckManagedDat {
         source_id: ManagedDatSourceId,
     },
@@ -3292,6 +3314,7 @@ pub(crate) struct DatSourcesPageState {
     managed_action_error: Option<String>,
     managed_statuses: BTreeMap<String, ManagedDatStatusView>,
     managed_job: Option<RunningManagedDatJob>,
+    update_all: update_all::Coordinator,
     update_health: update_health::Coordinator,
     /// Persisted, user-selected local TOSEC release packs. This is wholly
     /// separate from both the local DAT registry and managed remote sources.
@@ -3650,6 +3673,7 @@ impl DatSourcesPageState {
             managed_action_error: None,
             managed_statuses: BTreeMap::new(),
             managed_job: None,
+            update_all: update_all::Coordinator::default(),
             update_health: update_health::Coordinator::default(),
             tosec_packs_path,
             tosec_packs,
@@ -3781,9 +3805,16 @@ impl DatSourcesPageState {
             || self.apply_job.is_some()
             || self.managed_job.is_some()
             || self.update_health.job.is_some()
+            || self.update_all.job.is_some()
     }
 
     pub(crate) fn background_activity(&self) -> Option<DatBackgroundActivity> {
+        if self.update_all.job.is_some() {
+            return Some(DatBackgroundActivity {
+                title: "Updating catalogues",
+                detail: "Checking and updating every catalogue, one at a time.".into(),
+            });
+        }
         if self.update_health.job.is_some() {
             return Some(DatBackgroundActivity {
                 title: "Checking DAT updates",
@@ -4125,6 +4156,7 @@ impl DatSourcesPageState {
         }
         changed |= self.poll_managed_dat_job();
         changed |= self.poll_health_checks();
+        changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
         // Surface (and reconcile) interrupted transactions on every frame so the
         // recovery banner appears as soon as the page is entered.
@@ -4590,6 +4622,16 @@ impl DatSourcesPageState {
             DatSourcesPageAction::RemoveManagedFbneo => self.remove_managed_fbneo(),
             DatSourcesPageAction::ImportManagedFbneo { path } => self.import_managed_fbneo(path),
             DatSourcesPageAction::CheckAllDatUpdates => self.start_health_checks(None),
+            DatSourcesPageAction::UpdateAllManagedDats => self.start_update_all(None),
+            DatSourcesPageAction::ImportTosecPackOneStep { path } => {
+                self.import_pack_one_step(path);
+            }
+            DatSourcesPageAction::RetryManagedDat { source_id } => {
+                self.start_update_all(Some(source_id));
+            }
+            DatSourcesPageAction::SetAllManagedUpdatePolicy { automatic } => {
+                self.set_all_update_policy(automatic);
+            }
             DatSourcesPageAction::CheckManagedDat { source_id }
                 if self.managed_health_row(&source_id).is_some() =>
             {
@@ -7400,6 +7442,10 @@ impl DatSourcesPageState {
         let redump_game_rows = self.redump_game_rows_view();
         let fbneo_rows = self.fbneo_rows_view();
         DatSourcesPageView {
+            update_all_report: self.update_all.report.clone(),
+            update_all_running: self.update_all.job.is_some(),
+            catalogue_coverage: self.update_all.coverage.clone(),
+            pack_notice: self.update_all.pack_notice.clone(),
             update_health: self.health_rows(
                 &managed_rows,
                 &redump_bios_rows,
@@ -9400,6 +9446,9 @@ pub(crate) fn show_dat_sources_page(
         "DATs & Verification",
         "Check your games against trusted DAT catalogues.",
     );
+    if let Some(all_action) = update_all::show(ui, view) {
+        action = Some(all_action);
+    }
     if let Some(health_action) = update_health::show(ui, view) {
         action = Some(health_action);
     }

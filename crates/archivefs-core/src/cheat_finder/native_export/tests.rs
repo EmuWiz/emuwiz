@@ -735,3 +735,21 @@ fn play_with_cheats_places_bank_1_written_off_for_the_launch_check() {
     // RetroArch's own cheat folder still never gets it.
     assert!(choose(rule, &[money], core()).included.is_empty());
 }
+
+/// Measured 2026-12-13: the entry's address is the RAM address on all four.
+#[test]
+fn home_computer_cheats_use_the_ram_address_itself() {
+    for (profile, folder, last) in [
+        ("commodore-64-vice-x64sc", "VICE x64sc", 0xFFFF),
+        ("amstrad-cpc-cap32", "cap32", 0x1_FFFF),
+        ("msx-fmsx", "fMSX", 0x3_FFFF),
+        ("atari-8bit-atari800", "Atari800", 0xFFFF),
+    ] {
+        let rule = rule_for(profile).unwrap();
+        assert_eq!(rule.folder, folder);
+        for address in [0, 0x600, last] {
+            assert_eq!(rule.cht_address(address), Some(address), "{profile}");
+        }
+        assert_eq!(rule.cht_address(last + 1), None, "{profile}");
+    }
+}

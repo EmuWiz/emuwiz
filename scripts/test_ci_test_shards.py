@@ -72,7 +72,7 @@ class PartitionTests(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def test_real_enumeration_is_an_exact_partition(self) -> None:
-        for tier in ("full", "core", "gui"):
+        for tier in ("full", "core", "gui", "code"):
             with self.subTest(tier=tier):
                 for path in self.lists.iterdir():
                     path.unlink()
@@ -88,7 +88,7 @@ class PartitionTests(unittest.TestCase):
             for name in ci_test_shards.parse_listing((self.lists / f"{shard}.selected").read_text()):
                 owners.setdefault(name.split(" :: ", 1)[1], set()).add(shard)
         self.assertEqual(owners["dat::rename_apply::interrupted_apply_tests::slow"], {"recovery"})
-        self.assertEqual(owners["memory_card_inventory::ignored"], {"recovery"})
+        self.assertEqual(owners["memory_card_inventory::ignored"], {"dat"})
         self.assertEqual(owners["gui_v2::dat::overlap"], {"dat"})
         self.assertEqual(owners["mame_dat::e"], {"dat"})  # substring match, not a path segment
         self.assertEqual(owners["gui_v2::d"], {"gui-v2"})
@@ -142,15 +142,18 @@ class PartitionTests(unittest.TestCase):
 
 
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
-STUB_CARGO = """#!/bin/bash
+STUB_PROGRAMS = """#!/bin/bash
+# Stands in for python3: only the shared-programs runner is replaced.
+[[ "$2" == scripts/ci_test_programs.py ]] || exec /usr/bin/python3 "$@"
+shift 2
 printf '%s\\037' "$@" >> "$ARGV_LOG"; echo >> "$ARGV_LOG"
 if [[ " $* " == *" --list "* ]]; then
   echo "     Running unittests src/lib.rs (target/debug/deps/x-0123456789abcdef)" >&2
   echo "dat::a: test"
 fi
-# Like cargo: a test run names each test program, which reports its result.
+# Like the runner: a test run names each test program, which reports its result.
 case " $* " in
-  *" --no-run "*|*" --list "*|" check "*) ;;
+  *" --list "*) ;;
   *) echo "     Running unittests src/lib.rs (target/debug/deps/stub-1)" >&2
      echo "running 1 test"
      [ -n "${STUB_ENDS_EARLY:-}" ] || echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s" ;;
@@ -168,37 +171,33 @@ def workflow_step(name: str) -> str:
 
 
 class WorkflowStepTests(unittest.TestCase):
-    """Run the real enumerate and test steps with a stub cargo."""
+    """Run the real enumerate and test steps with a stub program runner."""
 
     def argv(self, tier: str, shard: str, **extra_env: str) -> list[list[str]]:
         with tempfile.TemporaryDirectory(prefix="emuwiz-ci-steps-") as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
-            (bin_dir / "cargo").write_text(STUB_CARGO)
-            (bin_dir / "cargo").chmod(0o755)
+            (bin_dir / "python3").write_text(STUB_PROGRAMS)
+            (bin_dir / "python3").chmod(0o755)
             log = pathlib.Path(tmp) / "argv"
             env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "ARGV_LOG": str(log), "CI_TIER": tier,
                    "SHARD": shard, "RUNNER_TEMP": tmp, **extra_env}
-            for name in ("Build and enumerate this shard's tests", "Run tests selected for the change"):
+            for name in ("Enumerate this shard's tests", "Run tests selected for the change"):
                 result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", workflow_step(name)], cwd=ROOT,
                                         env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
             return [line.split("\x1f")[:-1] for line in log.read_text().splitlines()]
 
     def test_the_test_run_uses_exactly_the_enumerated_selection(self) -> None:
-        for tier in ("gui", "core", "full"):
+        for tier in ("gui", "core", "code", "full"):
             for shard in ci_test_shards.shards(tier):
                 with self.subTest(tier=tier, shard=shard):
                     packages = ci_test_shards.PACKAGES[tier]
                     selection = ci_test_shards.selection(shard)
                     calls = self.argv(tier, shard)
-                    self.assertEqual(calls[0], ["test", *packages, "--no-run"])
-                    self.assertEqual(calls[1], ["test", *packages, "--no-fail-fast", "--", "--list"])
-                    self.assertEqual(calls[2], ["test", *packages, "--no-fail-fast", "--", "--list", *selection])
-                    self.assertEqual(calls[3], ["test", *packages, "--no-fail-fast", "--", *selection])
-                    extra = [["check", "-p", "archivefs-cli", "-p", "archivefs-gui", "--locked"]] \
-                        if (tier, shard) == ("core", "rest") else []
-                    self.assertEqual(calls[4:], extra)
+                    self.assertEqual(calls, [["run", *packages, "--", "--list"],
+                                             ["run", *packages, "--", "--list", *selection],
+                                             ["run", *packages, "--", *selection]])
 
     def test_a_test_program_that_ends_early_with_exit_code_0_fails_the_step(self) -> None:
         with self.assertRaisesRegex(AssertionError, "INCOMPLETE: a test program started 1 tests"):
@@ -226,9 +225,11 @@ class SelectionTests(unittest.TestCase):
         groups = ["gui_v2::tests::", "gui_v2::retroarch_journey_tests::", "gui_v2::vice_evidence::"]
         self.assertEqual(ci_test_shards.selection("gui-tier-v2"), groups)
         self.assertEqual(ci_test_shards.selection("gui-tier-other"), [a for g in groups for a in ("--skip", g)])
-        for tier in ("core", "full"):
+        for tier in ("core", "code", "full"):
             self.assertEqual(ci_test_shards.shards(tier), [name for name, _ in ci_test_shards.SHARDS])
         self.assertEqual(ci_test_shards.PACKAGES["full"], ["--workspace"])
+        # The code tier drops packaging jobs, never a test.
+        self.assertEqual(ci_test_shards.PACKAGES["code"], ci_test_shards.PACKAGES["full"])
 
     def test_unknown_tier_or_shard_is_refused(self) -> None:
         for args in (["shards", "other"], ["packages", "other"], ["selection", "other"], ["selection", "all"]):
@@ -260,6 +261,10 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertIn("(github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main')", block)
         self.assertIn("|| github.sha", block)
         self.assertNotIn("queue:", block)
+
+    def test_a_release_candidate_commit_can_still_be_validated_by_hand(self) -> None:
+        trigger = re.search(r"(?ms)^on:\n(.*?)(?=^\S)", WORKFLOW.read_text(encoding="utf-8")).group(1)
+        self.assertRegex(trigger, r"(?m)^  workflow_dispatch:")
 
 
 if __name__ == "__main__":

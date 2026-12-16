@@ -285,6 +285,18 @@ pub(super) fn edition_name(title: &str) -> String {
     }
 }
 
+/// Mr Wizzy's hello when he has nothing to warn about. Plain and warm.
+pub(in crate::gui_v2) fn friendly_greeting(games: usize) -> String {
+    if games == 0 {
+        "Hello, I'm Mr Wizzy. Add a folder of games and I'll help you sort them out.".to_owned()
+    } else {
+        format!(
+            "All quiet here. You have {}. Pick one and press Play, and I'll speak up if anything needs you.",
+            games_word(games)
+        )
+    }
+}
+
 /// What Mr Wizzy says on Home.
 pub(in crate::gui_v2) struct WizzyLine {
     pub words: String,
@@ -854,9 +866,18 @@ impl App {
                 pictured: true,
             });
         }
-        let tip = self
+        let Some(tip) = self
             .guidance_context(&Route::Home)
-            .and_then(|context| self.guidance.select(&context))?;
+            .and_then(|context| self.guidance.select(&context))
+        else {
+            // No tip applies: Mr Wizzy still says hello, so Home always has him.
+            return self.loaded.then(|| WizzyLine {
+                words: friendly_greeting(self.library.games.len()),
+                action: (!self.library.games.is_empty())
+                    .then_some(("Open my games", Route::BrowsePlay)),
+                pictured: true,
+            });
+        };
         let pictured = matches!(
             tip.category,
             GuidanceCategory::Tip
