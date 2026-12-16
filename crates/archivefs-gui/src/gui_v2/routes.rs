@@ -411,7 +411,7 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
         FeatureFamily::DatsVerification => vec![
             action(
                 "check",
-                "Check Games",
+                "Identify Games",
                 "Find missing, unknown, damaged or mismatched games.",
                 Route::Section(Section::Check),
                 Normal,

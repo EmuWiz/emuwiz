@@ -711,15 +711,36 @@ pub(crate) fn show_coverage_section(
     show_all: bool,
     show_unassigned: bool,
 ) -> Option<CoveragePanelRequest> {
+    // Hundreds of per-source rows made this page very long; the detail stays
+    // one click away and is not drawn at all while closed.
+    let mut request = None;
+    egui::CollapsingHeader::new("Per-source verification details")
+        .id_salt("per-source-verification-details")
+        .default_open(cfg!(test))
+        .show(ui, |ui| {
+            request = show_coverage_section_body(
+                ui,
+                entries,
+                open_source,
+                missing_open,
+                show_all,
+                show_unassigned,
+            );
+        });
+    request
+}
+
+fn show_coverage_section_body(
+    ui: &mut egui::Ui,
+    entries: &[SourceCoverageEntry],
+    open_source: &mut Option<String>,
+    missing_open: &mut BTreeSet<String>,
+    show_all: bool,
+    show_unassigned: bool,
+) -> Option<CoveragePanelRequest> {
     let mut request = None;
 
-    widgets::section_header(
-        ui,
-        "Per-source verification details",
-        Some(
-            "Recorded identity/set audit details. Unresolved identities are not necessarily missing files.",
-        ),
-    );
+    ui.weak("Recorded identity/set audit details. Unresolved identities are not necessarily missing files.");
 
     if entries.is_empty() {
         widgets::empty_state(

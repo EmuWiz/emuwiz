@@ -2810,7 +2810,7 @@ fn gui_v2_family_children_preserve_canonical_workflows() {
     use routes::FeatureFamily;
 
     let dat = routes::family_children(FeatureFamily::DatsVerification);
-    assert!(dat.iter().any(|action| action.label == "Check Games"));
+    assert!(dat.iter().any(|action| action.label == "Identify Games"));
     assert!(dat.iter().any(|action| action.label == "Quick Rename"));
     assert!(dat.iter().any(|action| action.label == "Advanced Rename"));
     assert!(dat.iter().any(|action| action.label == "DAT Management"));
@@ -5176,11 +5176,7 @@ fn gui_v2_dat_page_explains_bounded_no_intro_import_without_legacy_handoff() {
 
     let strings = text(&frame(&context, &mut app, [1280.0, 6000.0]));
 
-    assert!(
-        strings
-            .iter()
-            .any(|value| value == "Installed and imported DATs")
-    );
+    assert!(strings.iter().any(|value| value == "Import a catalogue"));
     assert!(strings.iter().any(|value| value == "No-Intro pack import"));
     assert!(
         strings
