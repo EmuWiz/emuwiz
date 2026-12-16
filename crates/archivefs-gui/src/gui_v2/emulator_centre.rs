@@ -183,12 +183,12 @@ impl App {
             all.iter().partition(|t| t.status.is_installed());
         let attention = installed
             .iter()
-            .filter(|t| !matches!(t.status, TileStatus::Ready))
+            .filter(|t| !matches!(t.status, TileStatus::Ready | TileStatus::ChooseInstall))
             .count();
         let needing: Vec<&EmulatorTile> = installed
             .iter()
             .copied()
-            .filter(|t| !matches!(t.status, TileStatus::Ready))
+            .filter(|t| !matches!(t.status, TileStatus::Ready | TileStatus::ChooseInstall))
             .collect();
         let names: Vec<&str> = needing.iter().map(|t| t.name.as_str()).collect();
         let subtitle = if self.environment.is_none() {
@@ -437,14 +437,36 @@ pub(super) fn version_rows(tiles: &[EmulatorTile]) -> Vec<[String; 4]> {
     rows
 }
 
+/// How many separate installs an emulator has. VICE is one program family
+/// shipped as several binaries (x64sc, x128, xvic, x64), so its binaries from
+/// one kind of install are one install, not several.
+fn install_count(
+    id: &str,
+    installations: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation],
+) -> usize {
+    if id.eq_ignore_ascii_case("vice") {
+        let mut kinds: Vec<_> = installations.iter().map(|i| i.installation_type).collect();
+        kinds.dedup();
+        let mut distinct = Vec::new();
+        for kind in kinds {
+            if !distinct.contains(&kind) {
+                distinct.push(kind);
+            }
+        }
+        return distinct.len();
+    }
+    installations.len()
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
 pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<EmulatorTile> {
     let mut out: Vec<EmulatorTile> = projections
         .iter()
         .map(|p| {
+            let installs = install_count(&p.emulator_id, &p.installations);
             let mut status = tile_status(
                 p.state,
-                p.installations.len(),
+                installs,
                 p.selected.is_some(),
                 p.stale_selected,
             );
@@ -471,8 +493,8 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                 version: chosen.and_then(|i| i.version.version.clone()),
                 status,
                 systems: systems_for(&p.emulator_id),
-                installs: p.installations.len(),
-                active: chosen.filter(|i| i.selected && p.installations.len() > 1).map(|i| {
+                installs,
+                active: chosen.filter(|i| i.selected && installs > 1).map(|i| {
                     format!("Using the {}", install_kind_label(i.installation_type))
                 }),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
