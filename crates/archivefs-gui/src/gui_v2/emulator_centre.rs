@@ -27,7 +27,7 @@ impl TileStatus {
         match self {
             Self::Ready => "Ready",
             Self::UpdateAvailable => "Update available",
-            Self::ChooseInstall => "Choose which install",
+            Self::ChooseInstall => "Several installs found",
             Self::NeedsSetup => "Needs setup",
             Self::NotInstalled => "Not installed",
         }
@@ -100,8 +100,30 @@ fn systems_text(systems: &[String]) -> Option<String> {
     })
 }
 
+const SCROLL_TARGET: &str = "emulator_centre_scroll_target";
+
+/// "FS-UAE needs attention", "FS-UAE and Hatari need attention", and so on.
+pub(super) fn attention_sentence(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("{one} needs attention"),
+        [a, b] => format!("{a} and {b} need attention"),
+        [first @ .., last] if first.len() <= 3 => {
+            format!("{} and {last} need attention", first.join(", "))
+        }
+        [a, b, c, rest @ ..] => {
+            format!("{a}, {b}, {c} and {} more need attention", rest.len())
+        }
+    }
+}
+
 fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
     let mut route = None;
+    let target = egui::Id::new(SCROLL_TARGET);
+    if ui.data(|d| d.get_temp::<String>(target)).as_deref() == Some(tile.id.as_str()) {
+        ui.data_mut(|d| d.remove_temp::<String>(target));
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(&tile.name).size(page_kit::H3).strong());
         status_chip(ui, tile.status.label(), chip(tile.status));
@@ -117,7 +139,10 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
     if tile.installs > 1 {
         let note = match &tile.active {
             Some(active) => format!("{} installations found. {active}.", tile.installs),
-            None => format!("{} installations found", tile.installs),
+            None => format!(
+                "{} installations found. Open Set up to choose the one EmuWiz uses.",
+                tile.installs
+            ),
         };
         ui.label(egui::RichText::new(note).size(page_kit::SMALL));
     }
@@ -160,14 +185,37 @@ impl App {
             .iter()
             .filter(|t| !matches!(t.status, TileStatus::Ready))
             .count();
+        let needing: Vec<&EmulatorTile> = installed
+            .iter()
+            .copied()
+            .filter(|t| !matches!(t.status, TileStatus::Ready))
+            .collect();
+        let names: Vec<&str> = needing.iter().map(|t| t.name.as_str()).collect();
         let subtitle = if self.environment.is_none() {
             "Checking which emulators are installed…".to_string()
         } else if attention == 0 {
             format!("{} installed and ready to play games.", installed.len())
         } else {
-            format!("{} installed; {attention} need attention.", installed.len())
+            format!(
+                "{} installed; {}.",
+                installed.len(),
+                attention_sentence(&names)
+            )
         };
         ui.label(egui::RichText::new(subtitle).size(page_kit::BODY));
+        if attention > 0 && self.environment.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Go to:").size(page_kit::SMALL));
+                for tile in &needing {
+                    if ui.link(&tile.name).clicked() {
+                        ui.data_mut(|d| {
+                            d.insert_temp(egui::Id::new(SCROLL_TARGET), tile.id.clone());
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+        }
         ui.add_space(page_kit::GAP);
         if self
             .library
@@ -522,6 +570,25 @@ mod tests {
         assert_eq!(systems_for("DOSBox"), vec!["DOS".to_string()]);
         assert!(!systems_for("Azahar").is_empty());
         assert!(!systems_for("VICE").is_empty());
+    }
+
+    #[test]
+    fn the_attention_line_names_which_emulators_need_it() {
+        assert_eq!(attention_sentence(&[]), "");
+        assert_eq!(attention_sentence(&["FS-UAE"]), "FS-UAE needs attention");
+        assert_eq!(
+            attention_sentence(&["FS-UAE", "Hatari"]),
+            "FS-UAE and Hatari need attention"
+        );
+        assert_eq!(
+            attention_sentence(&["A", "B", "C"]),
+            "A, B and C need attention"
+        );
+        assert_eq!(
+            attention_sentence(&["A", "B", "C", "D", "E"]),
+            "A, B, C and 2 more need attention"
+        );
+        assert_eq!(TileStatus::ChooseInstall.label(), "Several installs found");
     }
 
     #[test]
