@@ -481,7 +481,7 @@ impl App {
                         if ui
                             .add_sized(
                                 [ui.available_width(), 40.0],
-                                egui::Button::new("Browse & Play")
+                                egui::Button::new("Game Library")
                                     .selected(matches!(
                                         self.router.current,
                                         Route::BrowsePlay | Route::BrowsePlayGame(_)
@@ -881,7 +881,9 @@ impl App {
                 ..
             } => GuidancePage::Launch,
             Route::Section(Section::Problems) => GuidancePage::ProblemsRepair,
-            Route::Section(Section::Check) => GuidancePage::CheckGames,
+            // Identify Games has its own next-step line from Mr Wizzy, and Detect
+            // Game Systems is about folders: the catalogue tip fits neither.
+            Route::Section(Section::Check) | Route::FolderSystems => return None,
             Route::Section(Section::Setup) => GuidancePage::Setup,
             Route::Section(Section::Activity) => GuidancePage::Activity,
             Route::Section(Section::History)
@@ -909,9 +911,7 @@ impl App {
                 section: Section::Advanced,
                 ..
             } => GuidancePage::ArchiveInspector,
-            Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
-                GuidancePage::CheckGames
-            }
+            Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
             Route::LibraryFolders => GuidancePage::Sources,
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
@@ -1395,7 +1395,7 @@ impl App {
         }
         let family = family_for_route(&self.router.current);
         let title = match &self.router.current {
-            Route::BrowsePlay | Route::BrowsePlayGame(_) => "Browse & Play",
+            Route::BrowsePlay | Route::BrowsePlayGame(_) => "Game Library",
             // The title is the first thing in the page body (and in the
             // breadcrumb); repeating it as the page heading made it appear twice.
             Route::Game(id) => self
@@ -1673,9 +1673,9 @@ impl App {
         }
         self.home_hero(ui);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(theme::card_title("Browse & Play"));
+            ui.label(theme::card_title("Game Library"));
             ui.label("A simple game-first view for platforms, artwork and launching.");
-            if primary(ui, "Browse & Play") {
+            if primary(ui, "Game Library") {
                 self.go(Route::BrowsePlay);
             }
         });
