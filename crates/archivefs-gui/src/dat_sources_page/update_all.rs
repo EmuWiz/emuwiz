@@ -769,7 +769,11 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
                 for row in rows {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&row.support.platform);
-                        ui.weak(format!("{} games", row.games));
+                        ui.weak(if row.games == 1 {
+                            "1 game".to_owned()
+                        } else {
+                            format!("{} games", row.games)
+                        });
                         ui.label(&row.support.explanation);
                         if let Some(link) = row.support.source_link {
                             ui.hyperlink_to("Open the provider's page", link);
