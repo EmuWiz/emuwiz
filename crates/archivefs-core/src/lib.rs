@@ -59,6 +59,7 @@ pub mod arcade_recommendation;
 /// Gives MAME correctly named links to a set's own files, or says what is
 /// really missing.
 pub mod arcade_set_correction;
+pub mod ask_ai;
 /// Bounded Atari 8-bit standard cassette WAV evidence.
 pub mod atari_tape;
 mod atomic_text;
@@ -83,7 +84,6 @@ mod database;
 /// for the read-only contract.
 pub mod diagnostics;
 pub mod dragon_coco_tape;
-pub mod ask_ai;
 pub mod emulator_coverage;
 pub mod emulator_download;
 pub mod emulator_inventory;
