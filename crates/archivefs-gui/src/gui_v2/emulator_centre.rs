@@ -27,7 +27,7 @@ impl TileStatus {
         match self {
             Self::Ready => "Ready",
             Self::UpdateAvailable => "Update available",
-            Self::ChooseInstall => "Choose which install",
+            Self::ChooseInstall => "Several installs found",
             Self::NeedsSetup => "Needs setup",
             Self::NotInstalled => "Not installed",
         }
@@ -64,9 +64,13 @@ pub(super) struct EmulatorTile {
     /// through a shared adapter such as RetroArch cores).
     pub systems: Vec<String>,
     pub installs: usize,
+    /// Which install is used, in plain words (shown when several exist).
+    pub active: Option<String>,
     pub primary: TileAction,
     /// Picture styles (APOLLO) exist for this emulator.
     pub has_presets: bool,
+    /// How the install in use was put on this computer, in plain words.
+    pub method: Option<&'static str>,
 }
 
 /// Where "Set up", "Check" and "Settings" lead: the existing emulator page,
@@ -96,8 +100,30 @@ fn systems_text(systems: &[String]) -> Option<String> {
     })
 }
 
+const SCROLL_TARGET: &str = "emulator_centre_scroll_target";
+
+/// "FS-UAE needs attention", "FS-UAE and Hatari need attention", and so on.
+pub(super) fn attention_sentence(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("{one} needs attention"),
+        [a, b] => format!("{a} and {b} need attention"),
+        [first @ .., last] if first.len() <= 3 => {
+            format!("{} and {last} need attention", first.join(", "))
+        }
+        [a, b, c, rest @ ..] => {
+            format!("{a}, {b}, {c} and {} more need attention", rest.len())
+        }
+    }
+}
+
 fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
     let mut route = None;
+    let target = egui::Id::new(SCROLL_TARGET);
+    if ui.data(|d| d.get_temp::<String>(target)).as_deref() == Some(tile.id.as_str()) {
+        ui.data_mut(|d| d.remove_temp::<String>(target));
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(&tile.name).size(page_kit::H3).strong());
         status_chip(ui, tile.status.label(), chip(tile.status));
@@ -111,10 +137,14 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
     };
     ui.label(egui::RichText::new(plays).size(page_kit::BODY));
     if tile.installs > 1 {
-        ui.label(
-            egui::RichText::new(format!("{} installations found", tile.installs))
-                .size(page_kit::SMALL),
-        );
+        let note = match &tile.active {
+            Some(active) => format!("{} installations found. {active}.", tile.installs),
+            None => format!(
+                "{} installations found. Open Set up to choose the one EmuWiz uses.",
+                tile.installs
+            ),
+        };
+        ui.label(egui::RichText::new(note).size(page_kit::SMALL));
     }
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
@@ -153,16 +183,39 @@ impl App {
             all.iter().partition(|t| t.status.is_installed());
         let attention = installed
             .iter()
-            .filter(|t| !matches!(t.status, TileStatus::Ready))
+            .filter(|t| !matches!(t.status, TileStatus::Ready | TileStatus::ChooseInstall))
             .count();
+        let needing: Vec<&EmulatorTile> = installed
+            .iter()
+            .copied()
+            .filter(|t| !matches!(t.status, TileStatus::Ready | TileStatus::ChooseInstall))
+            .collect();
+        let names: Vec<&str> = needing.iter().map(|t| t.name.as_str()).collect();
         let subtitle = if self.environment.is_none() {
             "Checking which emulators are installed…".to_string()
         } else if attention == 0 {
             format!("{} installed and ready to play games.", installed.len())
         } else {
-            format!("{} installed; {attention} need attention.", installed.len())
+            format!(
+                "{} installed; {}.",
+                installed.len(),
+                attention_sentence(&names)
+            )
         };
         ui.label(egui::RichText::new(subtitle).size(page_kit::BODY));
+        if attention > 0 && self.environment.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Go to:").size(page_kit::SMALL));
+                for tile in &needing {
+                    if ui.link(&tile.name).clicked() {
+                        ui.data_mut(|d| {
+                            d.insert_temp(egui::Id::new(SCROLL_TARGET), tile.id.clone());
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+        }
         ui.add_space(page_kit::GAP);
         if self
             .library
@@ -190,6 +243,32 @@ impl App {
             ui.add_space(page_kit::GAP);
             crate::mame_folders::show(ui);
         }
+        if !installed.is_empty() {
+            ui.add_space(page_kit::GAP);
+            collapsible_section(
+                ui,
+                "emulator_centre_versions",
+                "Installed emulators and versions",
+                false,
+                |ui| {
+                    egui::Grid::new("emulator_centre_versions_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for head in ["Emulator", "Version", "Installed as", ""] {
+                                ui.label(egui::RichText::new(head).strong().size(page_kit::SMALL));
+                            }
+                            ui.end_row();
+                            for row in version_rows(&all) {
+                                for cell in row {
+                                    ui.label(egui::RichText::new(cell).size(page_kit::SMALL));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
+        }
         if !rest.is_empty() {
             collapsible_section(
                 ui,
@@ -204,6 +283,9 @@ impl App {
                     });
                 },
             );
+        }
+        if let Some(route) = self.emulator_coverage_section(ui) {
+            go = Some(route);
         }
         // Every shortcut the old overview offered stays reachable.
         ui.add_space(page_kit::GAP);
@@ -256,6 +338,9 @@ pub(super) fn systems_for(id: &str) -> Vec<String> {
         "hatari" => &["Atari ST"],
         "mame" | "fbneo" => &["Arcade"],
         "retroarch" => &["Many classic systems"],
+        "dosbox" => &["DOS"],
+        "eden" => &["Switch"],
+        "retrodeck" => &["Many classic systems"],
         _ => &[],
     };
     known.iter().map(|s| s.to_string()).collect()
@@ -272,6 +357,16 @@ pub(super) fn display_name(id: &str) -> String {
         "mame" => "MAME".into(),
         "dolphin" => "Dolphin".into(),
         "xemu" => "xemu".into(),
+        "mgba" => "mGBA".into(),
+        "rmg" => "RMG".into(),
+        "openmsx" => "openMSX".into(),
+        "vita3k" => "Vita3K".into(),
+        "scummvm" => "ScummVM".into(),
+        "dosbox" => "DOSBox".into(),
+        "vice" => "VICE".into(),
+        "shadps4" => "shadPS4".into(),
+        "beebjit" => "beebjit".into(),
+        "retrodeck" => "RetroDECK".into(),
         _ => {
             let mut chars = id.chars();
             chars.next().map_or_else(String::new, |first| {
@@ -305,14 +400,73 @@ pub(super) fn tile_status(
     }
 }
 
+fn install_kind_label(kind: archivefs_core::emulator_inventory::InstallationType) -> &'static str {
+    use archivefs_core::emulator_inventory::InstallationType as T;
+    match kind {
+        T::Flatpak => "Flatpak install",
+        T::AppImage | T::Portable => "AppImage",
+        T::SystemPackage => "system package",
+        T::Managed => "EmuWiz-managed install",
+        T::Manual | T::Unknown => "program found on this computer",
+    }
+}
+
+/// One line per installed emulator for the compact versions list:
+/// name, version (or why there is none), how it was installed and whether
+/// an update is waiting. Sorted by name; read from the tiles, no new data.
+pub(super) fn version_rows(tiles: &[EmulatorTile]) -> Vec<[String; 4]> {
+    let mut rows: Vec<[String; 4]> = tiles
+        .iter()
+        .filter(|t| t.status.is_installed())
+        .map(|t| {
+            [
+                t.name.clone(),
+                t.version
+                    .clone()
+                    .unwrap_or_else(|| "not reported by the program".to_string()),
+                t.method.unwrap_or("found on this computer").to_string(),
+                if t.status == TileStatus::UpdateAvailable {
+                    "Update available".to_string()
+                } else {
+                    String::new()
+                },
+            ]
+        })
+        .collect();
+    rows.sort_by_key(|r| r[0].to_lowercase());
+    rows
+}
+
+/// How many separate installs an emulator has. VICE is one program family
+/// shipped as several binaries (x64sc, x128, xvic, x64), so its binaries from
+/// one kind of install are one install, not several.
+fn install_count(
+    id: &str,
+    installations: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation],
+) -> usize {
+    if id.eq_ignore_ascii_case("vice") {
+        let mut kinds: Vec<_> = installations.iter().map(|i| i.installation_type).collect();
+        kinds.dedup();
+        let mut distinct = Vec::new();
+        for kind in kinds {
+            if !distinct.contains(&kind) {
+                distinct.push(kind);
+            }
+        }
+        return distinct.len();
+    }
+    installations.len()
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
 pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<EmulatorTile> {
     let mut out: Vec<EmulatorTile> = projections
         .iter()
         .map(|p| {
+            let installs = install_count(&p.emulator_id, &p.installations);
             let mut status = tile_status(
                 p.state,
-                p.installations.len(),
+                installs,
                 p.selected.is_some(),
                 p.stale_selected,
             );
@@ -339,12 +493,16 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                 version: chosen.and_then(|i| i.version.version.clone()),
                 status,
                 systems: systems_for(&p.emulator_id),
-                installs: p.installations.len(),
+                installs,
+                active: chosen.filter(|i| i.selected && installs > 1).map(|i| {
+                    format!("Using the {}", install_kind_label(i.installation_type))
+                }),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
                 } else {
                     TileAction::SetUp
                 },
+                method: chosen.map(|i| install_kind_label(i.installation_type)),
                 has_presets: status.is_installed()
                     && PRESET_EMULATORS.contains(&p.emulator_id.to_lowercase().as_str()),
             }
@@ -398,6 +556,61 @@ mod tests {
         assert_eq!(systems_text(&many).unwrap(), "S1, S2, S3, S4 +2 more");
         assert_eq!(systems_text(&many[..2]).unwrap(), "S1, S2");
         assert!(systems_text(&[]).is_none());
+    }
+
+    #[test]
+    fn the_versions_list_shows_only_installed_emulators_sorted_with_plain_words() {
+        let tile = |name: &str, status, version: Option<&str>| EmulatorTile {
+            id: name.to_lowercase(),
+            name: name.to_string(),
+            version: version.map(str::to_string),
+            status,
+            systems: Vec::new(),
+            installs: 1,
+            active: None,
+            primary: TileAction::Check,
+            method: Some("Flatpak install"),
+            has_presets: false,
+        };
+        let tiles = vec![
+            tile("xemu", TileStatus::UpdateAvailable, Some("0.8.136")),
+            tile("Dolphin", TileStatus::Ready, None),
+            tile("Cemu", TileStatus::NotInstalled, None),
+        ];
+        let rows = version_rows(&tiles);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], "Dolphin");
+        assert_eq!(rows[0][1], "not reported by the program");
+        assert_eq!(rows[1][3], "Update available");
+    }
+
+    #[test]
+    fn newly_listed_emulators_have_names_and_systems() {
+        assert_eq!(display_name("ScummVM"), "ScummVM");
+        assert_eq!(display_name("DOSBox"), "DOSBox");
+        assert_eq!(display_name("mGBA"), "mGBA");
+        assert_eq!(systems_for("DOSBox"), vec!["DOS".to_string()]);
+        assert!(!systems_for("Azahar").is_empty());
+        assert!(!systems_for("VICE").is_empty());
+    }
+
+    #[test]
+    fn the_attention_line_names_which_emulators_need_it() {
+        assert_eq!(attention_sentence(&[]), "");
+        assert_eq!(attention_sentence(&["FS-UAE"]), "FS-UAE needs attention");
+        assert_eq!(
+            attention_sentence(&["FS-UAE", "Hatari"]),
+            "FS-UAE and Hatari need attention"
+        );
+        assert_eq!(
+            attention_sentence(&["A", "B", "C"]),
+            "A, B and C need attention"
+        );
+        assert_eq!(
+            attention_sentence(&["A", "B", "C", "D", "E"]),
+            "A, B, C and 2 more need attention"
+        );
+        assert_eq!(TileStatus::ChooseInstall.label(), "Several installs found");
     }
 
     #[test]

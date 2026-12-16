@@ -937,7 +937,7 @@ fn transfer(
 pub fn summary_line(report: &RelinkReport) -> Option<String> {
     if report.retroarch_running {
         return Some(
-            "ES-DE may be open, so its gamelists were not updated: they still list the previous file name."
+            "ES-DE may be open, so its gamelists were not updated: they still list the previous file name. It will be finished the next time EmuWiz starts with ES-DE closed."
                 .into(),
         );
     }

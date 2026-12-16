@@ -178,6 +178,10 @@ pub(super) fn offerable(candidate: &Candidate) -> bool {
         && candidate.reachable()
 }
 
+/// Shown when no folder is waiting to be confirmed.
+const NOTHING_TO_CONFIRM: &str = "No game folder is waiting for you here. \
+Next, identify your games so EmuWiz can check them against trusted catalogues.";
+
 pub(super) fn state_text(state: RuleState) -> &'static str {
     match state {
         RuleState::Active => "In use",
@@ -258,6 +262,7 @@ impl App {
         let upgrade_ready = self.library_upgrade_ready();
         let mut upgrade = false;
         let mut action = None;
+        let mut go_identify = false;
         egui::ScrollArea::vertical()
             .id_salt("v2_folder_systems")
             .show(ui, |ui| {
@@ -299,7 +304,15 @@ impl App {
                     .collect();
                 page_kit::section_title(ui, "Folders to confirm");
                 if offered.is_empty() && state.loaded {
-                    ui.label("Nothing to confirm.");
+                    // A dead end otherwise: say what it means and what is next.
+                    if super::home_blue::front::wizzy_strip(
+                        ui,
+                        false,
+                        NOTHING_TO_CONFIRM,
+                        Some("Identify my games"),
+                    ) {
+                        go_identify = true;
+                    }
                 }
                 let ready = offered.iter().filter(|c| offerable(c)).count();
                 let away_count = offered
@@ -433,6 +446,9 @@ impl App {
                     ui.label("Confirm once that a folder holds games for one system. Its games, and games added to it later, then play without asking. A file whose own content or a catalogue shows another system still asks. These folders' systems were taken from their names or from a game folder's saved system; the counts show what confirming would do.");
                 });
             });
+        if go_identify {
+            self.go(Route::Section(super::routes::Section::Check));
+        }
         if upgrade {
             self.begin_library_upgrade();
         }

@@ -286,6 +286,16 @@ pub fn ps2_card_binding(card_path: &Path, save_display_name: &str) -> DirectoryS
     }
 }
 
+/// A card the PlayStation inspector cannot read is still sound when it is a
+/// Dreamcast VMU that reads without warnings. Only ever widens what is
+/// accepted for a card whose whole content is also checked against the backup.
+fn vmu_is_sound(path: &Path) -> bool {
+    use crate::memory_card_manager::{CardFormat, CardHealth, read_card};
+    read_card(path).is_ok_and(|report| {
+        report.format == CardFormat::DreamcastVmu && report.health == CardHealth::Healthy
+    })
+}
+
 fn check_quiescence(state: EmulatorQuiescence, card: &Path) -> Result<(), Ps2PsuRestoreError> {
     match state {
         EmulatorQuiescence::Closed => Ok(()),
@@ -843,7 +853,7 @@ fn execute(
     }
     let inspected = inspect_memory_card(&staged_path).map_err(Ps2PsuRestoreError::Io)?;
     if inspected.card_size_bytes != plan.new_size()
-        || inspected.health != MemoryCardHealth::Healthy
+        || (inspected.health != MemoryCardHealth::Healthy && !vmu_is_sound(&staged_path))
         || !plan.accepts(&inspected, &staged_path)
     {
         return Err(Ps2PsuRestoreError::VerificationFailed(
@@ -893,7 +903,7 @@ fn execute(
         })?
         || sha256_hex(&live) != staged_sha256
         || after.card_size_bytes != plan.new_size()
-        || after.health != MemoryCardHealth::Healthy
+        || (after.health != MemoryCardHealth::Healthy && !vmu_is_sound(plan.card_path()))
         || !plan.accepts(&after, plan.card_path())
     {
         return Err(Ps2PsuRestoreError::VerificationFailed(
@@ -1554,7 +1564,9 @@ pub fn recover_ps2_psu_restore(
                 }
                 let inspected =
                     inspect_memory_card(&journal.card_path).map_err(Ps2PsuRestoreError::Io)?;
-                if inspected.health != MemoryCardHealth::Healthy {
+                if inspected.health != MemoryCardHealth::Healthy
+                    && !vmu_is_sound(&journal.card_path)
+                {
                     let detail = "the restored card is not structurally healthy".to_string();
                     finish(&mut journal, Ps2RestorePhase::NeedsAttention, &detail)?;
                     return Ok(Ps2RecoveryOutcome::NeedsAttention(detail));

@@ -415,7 +415,7 @@ pub(super) fn capability_map() -> Vec<PlannedControl> {
             "Header search",
             Existing,
             Some(Route::BrowsePlay),
-            "Library filter search, shown in Browse & Play.",
+            "Library filter search, shown in Game Library.",
             "1",
         ),
         control(
@@ -495,7 +495,7 @@ pub(super) fn capability_map() -> Vec<PlannedControl> {
             "Artwork grid / list toggle and search",
             Existing,
             Some(Route::BrowsePlay),
-            "Browse & Play toolbar.",
+            "Game Library toolbar.",
             "3",
         ),
         control(
