@@ -371,13 +371,23 @@ impl App {
             )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let text = if open { "Close" } else { "?" };
-                let label = RichText::new(text).strong().color(blue::VIOLET);
+                // A clear accent fill with light text; the words themselves on a
+                // wide window, a round "?" when space is short.
+                let wide = ctx.content_rect().width() >= 1500.0;
+                let text = if open {
+                    "Close"
+                } else if wide {
+                    "Ask Mr Wizzy"
+                } else {
+                    "?"
+                };
+                let label = RichText::new(text).strong().color(egui::Color32::WHITE);
                 let mut button = egui::Button::new(label)
+                    .fill(blue::VIOLET)
                     .corner_radius(14)
                     .wrap_mode(egui::TextWrapMode::Extend);
-                if !open {
-                    button = button.min_size(egui::vec2(26.0, 26.0));
+                if !open && !wide {
+                    button = button.min_size(egui::vec2(30.0, 30.0));
                 }
                 if ui
                     .add(button)
@@ -395,64 +405,68 @@ impl App {
             let chosen = choice_after(seen.as_deref(), page, stored, list.len());
             ctx.data_mut(|data| data.insert_temp(page_id(), page.unwrap_or("").to_string()));
             let mut next = chosen;
-            egui::Window::new("Ask Mr Wizzy")
-                .anchor(
-                    egui::Align2::RIGHT_BOTTOM,
-                    egui::vec2(-8.0, icon_lift(screen_height) - 32.0),
-                )
-                .collapsible(false)
-                .resizable(false)
-                .default_width(340.0)
-                .show(ctx, |ui| {
-                    // Questions and the answer scroll; the button below stays visible
-                    // however long the answer is.
-                    egui::ScrollArea::vertical()
-                        .id_salt("ask_wizzy_scroll")
-                        .max_height(scroll_height(screen_height))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "I explain things and point you to the right page. I only advise.",
-                                )
-                                .color(blue::DIM_TEXT),
-                            );
-                            ui.add_space(4.0);
-                            for (index, answer) in list.iter().enumerate() {
-                                if ui
-                                    .selectable_label(index == chosen, answer.question)
-                                    .clicked()
-                                {
-                                    next = index;
-                                }
-                            }
-                            if let Some(answer) = list.get(chosen) {
-                                ui.separator();
-                                ui.label(answer.answer);
-                            }
-                        });
-                    if let Some(answer) = list.get(chosen) {
-                        // Never offer a button to the page you are already on.
-                        if let Some((label, route)) = answer.button
-                            && route() != current
-                            && ui.button(label).clicked()
-                        {
-                            go = Some(route());
-                        }
-                    }
-                    if let Some(provider) = &provider {
-                        ai_section(ui, provider, page_label, &ai_box);
-                    } else if ai_known_missing {
-                        ui.add_enabled(
-                            false,
-                            egui::Label::new(if not_local {
-                                ask_ai::NOT_LOCAL
-                            } else {
-                                "Local AI is not set up. Add one under Settings > AI Providers."
-                            }),
+            egui::Window::new(
+                RichText::new("Ask Mr Wizzy")
+                    .size(crate::ui::theme::SECTION_TITLE_SIZE)
+                    .strong(),
+            )
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-8.0, icon_lift(screen_height) - 32.0),
+            )
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                // Questions and the answer scroll; the button below stays visible
+                // however long the answer is.
+                egui::ScrollArea::vertical()
+                    .id_salt("ask_wizzy_scroll")
+                    .max_height(scroll_height(screen_height))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "I explain things and point you to the right page. I only advise.",
+                            )
+                            .color(blue::DIM_TEXT),
                         );
+                        ui.add_space(4.0);
+                        for (index, answer) in list.iter().enumerate() {
+                            if ui
+                                .selectable_label(index == chosen, answer.question)
+                                .clicked()
+                            {
+                                next = index;
+                            }
+                        }
+                        if let Some(answer) = list.get(chosen) {
+                            ui.separator();
+                            ui.label(answer.answer);
+                        }
+                    });
+                if let Some(answer) = list.get(chosen) {
+                    // Never offer a button to the page you are already on.
+                    if let Some((label, route)) = answer.button
+                        && route() != current
+                        && ui.button(label).clicked()
+                    {
+                        go = Some(route());
                     }
-                });
+                }
+                if let Some(provider) = &provider {
+                    ai_section(ui, provider, page_label, &ai_box);
+                } else if ai_known_missing {
+                    ui.add_enabled(
+                        false,
+                        egui::Label::new(if not_local {
+                            ask_ai::NOT_LOCAL
+                        } else {
+                            "Local AI is not set up. Add one under Settings > AI Providers."
+                        }),
+                    );
+                }
+            });
             ctx.data_mut(|data| data.insert_temp(choice_id(), next));
         }
         ctx.data_mut(|data| data.insert_temp(open_id(), now_open && go.is_none()));
