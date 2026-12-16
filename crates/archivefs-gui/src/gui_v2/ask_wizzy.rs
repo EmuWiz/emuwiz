@@ -154,7 +154,11 @@ impl App {
             .show(ctx, |ui| {
                 let label = RichText::new("Ask Wizzy").strong().color(blue::VIOLET);
                 if ui
-                    .add(egui::Button::new(label).corner_radius(14))
+                    .add(
+                        egui::Button::new(label)
+                            .corner_radius(14)
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
                     .on_hover_text("Plain answers about this page. I only advise.")
                     .clicked()
                 {
@@ -165,7 +169,7 @@ impl App {
             let list = answers_for(page);
             let chosen: usize = ctx.data(|data| data.get_temp(choice_id())).unwrap_or(0);
             let mut next = chosen;
-            egui::Window::new("Ask Mr Wizzy")
+            egui::Window::new("Ask Wizzy")
                 .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -100.0))
                 .collapsible(false)
                 .resizable(false)
