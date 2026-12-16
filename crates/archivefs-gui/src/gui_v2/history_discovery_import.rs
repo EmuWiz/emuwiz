@@ -165,13 +165,16 @@ impl State {
             self.load(ui.ctx().clone());
         }
         ui.separator();
-        ui.heading("Discovery imports · History & Undo");
-        ui.small("Committed native bounded imports only. Preview is read-only. Confirm removes only this batch's unchanged created database records and recorded platform assignments, all or nothing. No ROMs, saves, artwork, paths or emulator settings are modified. Older imports without durable receipts cannot be selectively undone.");
+        ui.heading("Library imports");
+        ui.small("Preview and undo imports here. Your games, saves and artwork are never touched.");
+        ui.collapsing("Technical details", |ui| {
+            ui.small("Committed native bounded imports only. Preview is read-only. Confirm removes only this batch's unchanged created database records and recorded platform assignments, all or nothing. No ROMs, saves, artwork, paths or emulator settings are modified. Older imports without durable receipts cannot be selectively undone.");
+            if let Some(path) = &self.database {
+                ui.small(format!("Database: {}", path.display()));
+            }
+        });
         if !self.message.is_empty() {
             ui.label(&self.message);
-        }
-        if let Some(path) = &self.database {
-            ui.small(format!("Database: {}", path.display()));
         }
         let enabled = !busy && self.job.is_none();
         ui.horizontal_wrapped(|ui| {
@@ -212,7 +215,7 @@ impl State {
             ui.label("Reading or revalidating import recovery evidence…");
         }
         if self.operations.is_empty() && self.loaded.is_some() {
-            ui.label("No committed import receipts on this page. No old imports have been assigned invented Undo evidence.");
+            ui.label("No imports to undo on this page.");
         }
         let mut request = None;
         for op in &self.operations {
@@ -224,17 +227,18 @@ impl State {
             ui.push_id(("discovery-import", &op.operation_id), |ui| {
                 ui.group(|ui| {
                     ui.strong(format!(
-                        "Discovery import {} · {}",
+                        "Import {} · {}",
                         op.operation_id,
                         projection.state.label()
                     ));
                     ui.label(format!(
-                        "{} inserted | {} preexisting comparisons retained/skipped | {} refused during Apply | {} context exclusions | committed {}",
+                        "{} games added | committed {}",
                         op.items.len(),
-                        op.skipped,
-                        op.refused,
-                        op.excluded,
                         op.created_at
+                    ));
+                    ui.small(format!(
+                        "{} already known and skipped | {} refused | {} left out by rule",
+                        op.skipped, op.refused, op.excluded
                     ));
                     if let Some(at) = &op.undone_at {
                         ui.label(format!("Undo committed {at}"));
