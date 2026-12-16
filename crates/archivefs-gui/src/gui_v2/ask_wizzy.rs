@@ -6,7 +6,11 @@ use super::App;
 use super::nav_groups;
 use super::routes::{Route, Section};
 use crate::ui::theme::blue;
+use archivefs_core::ask_ai::{self, Ask, OpenAiChat, Provider};
+use archivefs_core::daedalus::redact_ai::AiRedactor;
 use eframe::egui::{self, RichText};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// A button label and where it goes.
 pub(super) type Button = (&'static str, fn() -> Route);
@@ -170,31 +174,227 @@ fn open_id() -> egui::Id {
     egui::Id::new("ask_wizzy_open")
 }
 
+fn page_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_page")
+}
+
+/// How far above the bottom edge the round icon sits: above the status bar on a
+/// tall window, inside its corner on a short one so it covers no page content.
+fn icon_lift(screen_height: f32) -> f32 {
+    if screen_height < 800.0 { -6.0 } else { -44.0 }
+}
+
+/// The height the questions and the answer may use before they scroll.
+fn scroll_height(screen_height: f32) -> f32 {
+    (screen_height - 160.0).clamp(160.0, 700.0)
+}
+
+/// The question to show: the stored one, unless the page changed (then the
+/// first), and never past the end of the list.
+fn choice_after(seen: Option<&str>, page: Option<&str>, stored: usize, len: usize) -> usize {
+    if seen.is_some_and(|seen| seen != page.unwrap_or("")) {
+        return 0;
+    }
+    stored.min(len.saturating_sub(1))
+}
+
 fn choice_id() -> egui::Id {
     egui::Id::new("ask_wizzy_choice")
+}
+
+/// Where the optional AI question has got to.
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    /// The redacted text the person is about to send.
+    Review(String),
+    Waiting(Arc<AtomicBool>),
+    Done(String),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct AiState {
+    input: String,
+    phase: Phase,
+}
+
+#[derive(Clone, Default)]
+struct AiBox(Arc<Mutex<AiState>>);
+
+fn ai_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_ai")
+}
+
+/// The first saved provider that needs no key (keys are kept by the research
+/// tools and never read back here).
+fn usable(
+    profiles: &[archivefs_core::rosetta_bridge::Profile],
+    local_only: bool,
+) -> Option<Provider> {
+    profiles
+        .iter()
+        .filter(|p| !local_only || ask_ai::is_local_address(&p.base_url))
+        .find(|p| !p.has_key && !p.model.trim().is_empty() && !p.base_url.trim().is_empty())
+        .map(|p| Provider {
+            base_url: p.base_url.clone(),
+            model: p.model.clone(),
+        })
+}
+
+/// The optional AI part of the window. Nothing is sent until the person has
+/// seen the redacted text and pressed Send; it is advice only and can be
+/// cancelled.
+fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox) {
+    let ctx = ui.ctx().clone();
+    let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    let state = &mut *guard;
+    let mut next: Option<Phase> = None;
+    ui.separator();
+    ui.label(RichText::new("Or ask in your own words (local AI)").strong());
+    match &state.phase {
+        Phase::Idle => {
+            let mut text = std::mem::take(&mut state.input);
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("What do you need help with?")
+                    .desired_width(f32::INFINITY),
+            );
+            let ready = !text.trim().is_empty();
+            state.input = text;
+            if ui
+                .add_enabled(ready, egui::Button::new("Show what will be sent"))
+                .clicked()
+            {
+                let redactor = AiRedactor::for_current_user();
+                next = Some(Phase::Review(ask_ai::redacted_prompt(
+                    &redactor,
+                    page,
+                    &state.input,
+                )));
+            }
+        }
+        Phase::Review(text) => {
+            ui.label("This is exactly what will be sent to your AI:");
+            ui.group(|ui| ui.label(text));
+            ui.horizontal(|ui| {
+                if ui.button("Send").clicked() {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let (prompt, worker_cancel, provider, shared) = (
+                        text.clone(),
+                        cancel.clone(),
+                        provider.clone(),
+                        shared.clone(),
+                    );
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let chat = OpenAiChat(provider);
+                        let result = ask_ai::run(&chat as &dyn Ask, &prompt, &worker_cancel);
+                        if let Some(result) = result {
+                            let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if matches!(&state.phase, Phase::Waiting(c) if Arc::ptr_eq(c, &worker_cancel))
+                            {
+                                state.phase = match result {
+                                    Ok(answer) => Phase::Done(answer),
+                                    Err(message) => Phase::Failed(message),
+                                };
+                            }
+                        }
+                        ctx.request_repaint();
+                    });
+                    next = Some(Phase::Waiting(cancel));
+                }
+                if ui.button("Edit").clicked() {
+                    next = Some(Phase::Idle);
+                }
+            });
+        }
+        Phase::Waiting(cancel) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Asking… this can take a while.");
+                if ui.button("Cancel").clicked() {
+                    cancel.store(true, Ordering::SeqCst);
+                    next = Some(Phase::Idle);
+                }
+            });
+        }
+        Phase::Done(answer) => {
+            ui.label(
+                RichText::new(ask_ai::LABEL)
+                    .small()
+                    .color(blue::DIM_TEXT)
+                    .italics(),
+            );
+            ui.label(answer);
+            if ui.button("Ask something else").clicked() {
+                state.input.clear();
+                next = Some(Phase::Idle);
+            }
+        }
+        Phase::Failed(message) => {
+            ui.label(message);
+            if ui.button("Try again").clicked() {
+                next = Some(Phase::Idle);
+            }
+        }
+    }
+    if let Some(phase) = next {
+        state.phase = phase;
+    }
 }
 
 impl App {
     /// The floating helper: a small button, and its window when open.
     pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
         let open: bool = ctx.data(|data| data.get_temp(open_id())).unwrap_or(false);
+        if open {
+            // Saved AI providers are read once the helper opens, not only after
+            // a visit to the research page.
+            self.rosetta.drain(ctx);
+        }
         let page = nav_groups::entry_for(&self.router.current).map(|entry| entry.id);
+        let screen_height = ctx.content_rect().height();
         let current = self.router.current.clone();
+        let page_label = nav_groups::entry_for(&self.router.current)
+            .map(|entry| entry.label)
+            .unwrap_or("EmuWiz");
+        let provider = usable(&self.rosetta.profiles, true);
+        let not_local = provider.is_none() && usable(&self.rosetta.profiles, false).is_some();
+        let ai_known_missing =
+            provider.is_none() && (self.rosetta.profiles_loaded || self.rosetta.bridge.is_err());
+        let ai_box: AiBox =
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
         let mut go = None;
+        let mut set_up_ai = false;
         let mut now_open = open;
         // Closed, it is a small round "?" in the corner so it never covers page
         // content; open, the same spot reads "Close".
         egui::Area::new(egui::Id::new("ask_wizzy_button"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -44.0))
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-8.0, icon_lift(screen_height)),
+            )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let text = if open { "Close" } else { "?" };
-                let label = RichText::new(text).strong().color(blue::VIOLET);
+                // A clear accent fill with light text; the words themselves on a
+                // wide window, a round "?" when space is short.
+                let wide = ctx.content_rect().width() >= 1500.0;
+                let text = if open {
+                    "Close"
+                } else if wide {
+                    "Ask Mr Wizzy"
+                } else {
+                    "?"
+                };
+                let label = RichText::new(text).strong().color(egui::Color32::WHITE);
                 let mut button = egui::Button::new(label)
+                    .fill(blue::VIOLET)
                     .corner_radius(14)
                     .wrap_mode(egui::TextWrapMode::Extend);
-                if !open {
-                    button = button.min_size(egui::vec2(26.0, 26.0));
+                if !open && !wide {
+                    button = button.min_size(egui::vec2(30.0, 30.0));
                 }
                 if ui
                     .add(button)
@@ -206,44 +406,93 @@ impl App {
             });
         if open {
             let list = answers_for(page);
-            let chosen: usize = ctx.data(|data| data.get_temp(choice_id())).unwrap_or(0);
+            // A new page starts at its own first question.
+            let seen: Option<String> = ctx.data(|data| data.get_temp(page_id()));
+            let stored: usize = ctx.data(|data| data.get_temp(choice_id())).unwrap_or(0);
+            let chosen = choice_after(seen.as_deref(), page, stored, list.len());
+            ctx.data_mut(|data| data.insert_temp(page_id(), page.unwrap_or("").to_string()));
             let mut next = chosen;
-            egui::Window::new("Ask Mr Wizzy")
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -76.0))
-                .collapsible(false)
-                .resizable(false)
-                .default_width(340.0)
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "I explain things and point you to the right page. I only advise.",
-                        )
-                        .color(blue::DIM_TEXT),
-                    );
-                    ui.add_space(4.0);
-                    for (index, answer) in list.iter().enumerate() {
-                        if ui
-                            .selectable_label(index == chosen, answer.question)
-                            .clicked()
-                        {
-                            next = index;
+            egui::Window::new(
+                RichText::new("Ask Mr Wizzy")
+                    .size(crate::ui::theme::SECTION_TITLE_SIZE)
+                    .strong(),
+            )
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-8.0, icon_lift(screen_height) - 32.0),
+            )
+            .collapsible(false)
+            .resizable(true)
+            .constrain(true)
+            .default_size([460.0, 480.0])
+            .min_width(360.0)
+            .min_height(200.0)
+            .show(ctx, |ui| {
+                // The whole body scrolls, so the answer, its button and the AI
+                // controls are always reachable however small the window is.
+                egui::ScrollArea::vertical()
+                    .id_salt("ask_wizzy_scroll")
+                    .max_height(scroll_height(screen_height))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "I explain things and point you to the right page. I only advise.",
+                            )
+                            .color(blue::DIM_TEXT),
+                        );
+                        ui.add_space(4.0);
+                        for (index, answer) in list.iter().enumerate() {
+                            if ui
+                                .selectable_label(index == chosen, answer.question)
+                                .clicked()
+                            {
+                                next = index;
+                            }
                         }
-                    }
-                    if let Some(answer) = list.get(chosen) {
-                        ui.separator();
-                        ui.label(answer.answer);
-                        // Never offer a button to the page you are already on.
-                        if let Some((label, route)) = answer.button
-                            && route() != current
-                            && ui.button(label).clicked()
-                        {
-                            go = Some(route());
+                        if let Some(answer) = list.get(chosen) {
+                            ui.separator();
+                            ui.label(answer.answer);
+                            // Never offer a button to the page you are already on.
+                            if let Some((label, route)) = answer.button {
+                                if route() != current {
+                                    if ui.button(label).clicked() {
+                                        go = Some(route());
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("You are already on this page.")
+                                            .small()
+                                            .color(blue::DIM_TEXT),
+                                    );
+                                }
+                            }
+                            ui.add_space(6.0);
                         }
-                    }
-                });
+                        if let Some(provider) = &provider {
+                            ai_section(ui, provider, page_label, &ai_box);
+                        } else if ai_known_missing {
+                            ui.separator();
+                            ui.label(if not_local {
+                                ask_ai::NOT_LOCAL
+                            } else {
+                                "No local AI is set up yet. Built-in answers always work."
+                            });
+                            if ui.button("Set up a local AI").clicked() {
+                                set_up_ai = true;
+                            }
+                        }
+                    });
+            });
             ctx.data_mut(|data| data.insert_temp(choice_id(), next));
         }
         ctx.data_mut(|data| data.insert_temp(open_id(), now_open && go.is_none()));
+        if set_up_ai {
+            // The existing provider settings, opened without a visit to ROSETTA.
+            self.rosetta.setup_from_research = true;
+            ctx.data_mut(|data| data.insert_temp(open_id(), false));
+            self.go(Route::Section(Section::Settings));
+        }
         if let Some(route) = go {
             self.go(route);
         }
@@ -298,6 +547,23 @@ mod tests {
         );
         // A page with nothing of its own still gets the general answer.
         assert_eq!(answers_for(None).len(), 1);
+    }
+
+    #[test]
+    fn a_long_answer_scrolls_and_a_new_page_starts_at_its_first_question() {
+        // Short and tall windows both give the answer a bounded, scrollable area.
+        assert_eq!(scroll_height(720.0), 560.0);
+        assert_eq!(scroll_height(1080.0), 700.0);
+        assert!(scroll_height(300.0) >= 150.0);
+        // The icon moves into the status-bar corner on a short window.
+        assert!(icon_lift(720.0) > icon_lift(1080.0));
+        // The longest built-in answer is the case the scroll area exists for.
+        assert!(ANSWERS.iter().any(|a| a.answer.len() > 200));
+        // Changing page resets the choice; staying keeps it, within the list.
+        assert_eq!(choice_after(Some("save-centre"), Some("history"), 3, 5), 0);
+        assert_eq!(choice_after(Some("history"), Some("history"), 3, 5), 3);
+        assert_eq!(choice_after(Some("history"), Some("history"), 9, 5), 4);
+        assert_eq!(choice_after(None, Some("history"), 2, 5), 2);
     }
 
     #[test]
