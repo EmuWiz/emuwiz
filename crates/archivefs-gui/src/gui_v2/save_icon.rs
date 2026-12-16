@@ -57,6 +57,36 @@ impl SaveIcons {
     }
 }
 
+/// What a save without a picture of its own shows: a tile in the colour of its
+/// system with the first letters of its name, the same size as a real picture,
+/// so a list of saves stays even.
+pub(super) fn placeholder(ui: &mut egui::Ui, system: &str, name: &str) {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(SHOWN), egui::Sense::hover());
+    let hue = system
+        .bytes()
+        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let colour = egui::Color32::from_rgb(
+        40 + (hue % 60) as u8,
+        60 + ((hue / 60) % 70) as u8,
+        90 + ((hue / 4200) % 80) as u8,
+    );
+    ui.painter().rect_filled(rect, 8.0, colour);
+    let letters: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if letters.is_empty() { "?" } else { &letters },
+        egui::FontId::proportional(24.0),
+        egui::Color32::from_white_alpha(210),
+    );
+    response.on_hover_text(format!("This {system} save has no picture of its own."));
+}
+
 /// The header counts in thirtieths of a second. A card saying zero is shown
 /// at the slowest common rate rather than flickering.
 fn frame_seconds(speed: u16) -> f64 {
