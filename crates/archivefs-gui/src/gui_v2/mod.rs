@@ -98,6 +98,7 @@ pub(crate) mod live_cheats;
 mod local_artwork_folders;
 mod mame_collection_health;
 mod mame_reconstruction;
+mod mame_software_setup;
 mod manual_viewer;
 mod media_sets;
 mod museum_copies;
