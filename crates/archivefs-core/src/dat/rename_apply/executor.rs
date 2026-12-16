@@ -683,9 +683,14 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                         == Some(lead.as_str())
                 })
                 .collect();
-            let started = members
-                .iter()
-                .any(|&member| transaction.entries[member].state != EntryState::Planned);
+            // Started: a file before this one has been dealt with, or one is
+            // in a state only a move gives. A set marked in flight together
+            // with an earlier window has not started: it is checked whole now,
+            // as it always was when its turn came.
+            let started = members.iter().any(|&member| {
+                let state = transaction.entries[member].state;
+                state != EntryState::Planned && (member < index || state != EntryState::Applying)
+            });
             let refused = (!started)
                 .then(|| {
                     members.iter().find_map(|&member| {
@@ -961,36 +966,91 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
 /// already settles from the disk, one entry at a time.
 const WINDOW_ENTRIES: usize = 32;
 
-/// A plain rename, not part of a disc set, small enough that checking it first
-/// is quick.
+/// A plain rename small enough that checking it first is quick, or any rename
+/// of a disc set (a set is checked whole before it starts either way).
 fn is_windowable(entry: &TransactionEntry) -> bool {
     matches!(entry.operation, TransactionOperation::RenameMove)
-        && crate::database::organisation_paths::disc_set_of(entry).is_none()
-        && entry.identity.size_bytes <= SHARED_CHECKPOINT_MAX_BYTES
+        && (crate::database::organisation_paths::disc_set_of(entry).is_some()
+            || entry.identity.size_bytes <= SHARED_CHECKPOINT_MAX_BYTES)
 }
 
-/// Checks the plain renames after `index` and marks the ones that pass
-/// `Applying` in memory, so the caller's one write records them all. Stops at
-/// the first that is not plain, or does not pass: that one is handled alone
-/// when it comes. Returns the index after the last one included.
+/// The entries of the disc set `lead`, when they are one unbroken run that
+/// starts at `first`, all still planned (`first` itself may already be in
+/// flight) and short enough for one window.
+fn whole_set_from(
+    transaction: &RenameTransaction,
+    first: usize,
+    lead: &str,
+    room: usize,
+) -> Option<usize> {
+    let members: Vec<usize> = (0..transaction.entries.len())
+        .filter(|&other| {
+            crate::database::organisation_paths::disc_set_of(&transaction.entries[other]).as_deref()
+                == Some(lead)
+        })
+        .collect();
+    let unbroken = members.first() == Some(&first)
+        && members.len() <= room
+        && members.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    let waiting = members.iter().skip(1).all(|&member| {
+        transaction.entries[member].state == EntryState::Planned
+            && is_windowable(&transaction.entries[member])
+    });
+    (unbroken && waiting).then_some(members.len())
+}
+
+/// Checks the renames after `index` and marks the ones that pass `Applying`
+/// in memory, so the caller's one write records them all. A disc set is taken
+/// whole or not at all. Stops at the first that is not eligible or does not
+/// pass: that one is handled alone when it comes. Returns the index after the
+/// last one included.
 fn open_window(
     transaction: &mut RenameTransaction,
     index: usize,
     options: &PreflightOptions<'_>,
 ) -> usize {
+    let mark = |transaction: &mut RenameTransaction, from: usize, count: usize| {
+        for entry in &mut transaction.entries[from..from + count] {
+            entry.preflight_passed = true;
+            entry.state = EntryState::Applying;
+        }
+    };
     let mut end = index + 1;
+    // The entry the caller is about to move: the rest of its set goes with it
+    // (the set was checked whole when it was reached).
+    if let Some(lead) =
+        crate::database::organisation_paths::disc_set_of(&transaction.entries[index])
+    {
+        match whole_set_from(transaction, index, &lead, WINDOW_ENTRIES) {
+            Some(count) => {
+                mark(transaction, index + 1, count - 1);
+                end = index + count;
+            }
+            None => return end,
+        }
+    }
     while end < transaction.entries.len() && end - index < WINDOW_ENTRIES {
         let entry = &transaction.entries[end];
-        if entry.state != EntryState::Planned
-            || !is_windowable(entry)
-            || run_preflight(entry, options).is_err()
+        if entry.state != EntryState::Planned || !is_windowable(entry) {
+            break;
+        }
+        let count = match crate::database::organisation_paths::disc_set_of(entry) {
+            Some(lead) => {
+                match whole_set_from(transaction, end, &lead, WINDOW_ENTRIES - (end - index)) {
+                    Some(count) => count,
+                    None => break,
+                }
+            }
+            None => 1,
+        };
+        if transaction.entries[end..end + count]
+            .iter()
+            .any(|member| run_preflight(member, options).is_err())
         {
             break;
         }
-        let entry = &mut transaction.entries[end];
-        entry.preflight_passed = true;
-        entry.state = EntryState::Applying;
-        end += 1;
+        mark(transaction, end, count);
+        end += count;
     }
     end
 }
