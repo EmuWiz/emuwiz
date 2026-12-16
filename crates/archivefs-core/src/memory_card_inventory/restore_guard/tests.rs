@@ -1143,6 +1143,35 @@ fn an_emulator_the_scan_does_not_know_is_never_called_closed() {
     }
 }
 
+/// Flycast holds Dreamcast VMU cards open: native, AppImage and Flatpak
+/// launches are all recognised as Flycast and as nothing else.
+#[test]
+fn flycast_is_recognised_native_appimage_and_flatpak_and_nothing_else_is() {
+    let world = World::new();
+    let ask = |root: &Path, emulator: &str| {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = emulator.into();
+        ProcScanQuiescence::with_root(root.to_path_buf()).observe(&binding)
+    };
+    for (comm, cmdline) in [
+        ("flycast", "/usr/bin/flycast /games/game.chd"),
+        ("Flycast-x86_64", "/home/p/Flycast-x86_64.AppImage"),
+        ("bwrap", "flatpak run org.flycast.Flycast"),
+    ] {
+        let running = fake_proc(&[("400", comm, cmdline, None)]);
+        assert_eq!(
+            ask(running.path(), "flycast"),
+            EmulatorQuiescence::Running,
+            "{comm} {cmdline}"
+        );
+        for other in ["duckstation", "pcsx2", "rpcs3"] {
+            assert_eq!(ask(running.path(), other), EmulatorQuiescence::Closed);
+        }
+    }
+    let quiet = fake_proc(&[("401", "bash", "bash -l", None)]);
+    assert_eq!(ask(quiet.path(), "flycast"), EmulatorQuiescence::Closed);
+}
+
 /// Owner instruction on process identity (2026-12-05): measured identities
 /// for the emulators that write a kept disk in place, on the same mechanism.
 /// Each name below was read from a running instance (`comm`, first argument

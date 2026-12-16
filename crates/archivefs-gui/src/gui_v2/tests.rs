@@ -284,6 +284,30 @@ fn browse_play_system_chip_deselects_a_game_the_new_system_hides() {
 }
 
 #[test]
+fn browse_play_search_deselects_a_game_the_results_no_longer_hold() {
+    // Dev build walk 2026-12-16: the panel still showed "007 - Everything or
+    // Nothing" after the search was changed to "Gunman Clive".
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(Library::new(vec![
+        archive(1, "007 - Everything or Nothing", Some("Game Boy Advance")),
+        archive(2, "Gunman Clive", Some("Game Boy")),
+    ]));
+    let (first, second) = (app.library.by_id[&1], app.library.by_id[&2]);
+    app.router.current = Route::BrowsePlayGame(1);
+    app.indices = vec![first, second];
+    app.drop_selection_the_list_no_longer_has();
+    assert_eq!(app.router.current, Route::BrowsePlayGame(1));
+    app.indices = vec![second];
+    app.drop_selection_the_list_no_longer_has();
+    assert_eq!(app.router.current, Route::BrowsePlay);
+    // Other pages are left alone.
+    app.router.current = Route::Section(Section::Settings);
+    app.drop_selection_the_list_no_longer_has();
+    assert_eq!(app.router.current, Route::Section(Section::Settings));
+}
+
+#[test]
 fn gui_v2_browse_play_reuses_filter_selection_and_canonical_destinations() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
@@ -2786,7 +2810,7 @@ fn gui_v2_family_children_preserve_canonical_workflows() {
     use routes::FeatureFamily;
 
     let dat = routes::family_children(FeatureFamily::DatsVerification);
-    assert!(dat.iter().any(|action| action.label == "Check Games"));
+    assert!(dat.iter().any(|action| action.label == "Identify Games"));
     assert!(dat.iter().any(|action| action.label == "Quick Rename"));
     assert!(dat.iter().any(|action| action.label == "Advanced Rename"));
     assert!(dat.iter().any(|action| action.label == "DAT Management"));
@@ -5131,7 +5155,7 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("trusted DAT catalogues"))
+            .any(|value| value.contains("trusted game identification data"))
     );
     assert!(
         !strings
@@ -5150,13 +5174,9 @@ fn gui_v2_dat_page_explains_bounded_no_intro_import_without_legacy_handoff() {
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Dat);
 
-    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    let strings = text(&frame(&context, &mut app, [1280.0, 6000.0]));
 
-    assert!(
-        strings
-            .iter()
-            .any(|value| value == "Installed and imported DATs")
-    );
+    assert!(strings.iter().any(|value| value == "Import a catalogue"));
     assert!(strings.iter().any(|value| value == "No-Intro pack import"));
     assert!(
         strings
@@ -6642,6 +6662,22 @@ fn lifecycle_fixture(
             })
             .collect(),
     }
+}
+
+#[test]
+fn the_installed_emulator_count_is_emulators_not_installs() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::*;
+    let snapshot = super::environment::EnvironmentSnapshot {
+        lifecycle: vec![
+            // Two installs of one emulator, and one program family with
+            // several binaries: two emulators, six installations.
+            lifecycle_fixture("dolphin", InstalledCurrent, 2),
+            lifecycle_fixture("vice", InstalledCurrent, 4),
+            lifecycle_fixture("cemu", Missing, 0),
+        ],
+        ..super::environment::EnvironmentSnapshot::default()
+    };
+    assert_eq!(snapshot.installed_emulator_count(), 2);
 }
 
 #[test]

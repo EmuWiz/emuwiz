@@ -110,7 +110,7 @@ pub(super) fn cards() -> Vec<Card> {
             title: "Amiga picture styles",
             icon: NavIcon::Palette,
             line: "Choose how an Amiga game looks, such as sharp pixels or a CRT screen.",
-            button: "Open Graphics & Enhancements",
+            button: "Open Graphics",
             route: Route::Tool(ToolPage::ProfileSettings),
             limit: "",
         },

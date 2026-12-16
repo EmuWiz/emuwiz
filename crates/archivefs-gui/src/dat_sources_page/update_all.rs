@@ -34,6 +34,8 @@ pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
     pub(super) coverage: Vec<CoverageRow>,
+    /// The recommended-catalogues preview is showing, waiting for a Confirm.
+    pub(super) confirm_recommended: bool,
     pub(super) coverage_loaded: bool,
     pub(super) job: Option<Receiver<RunResult>>,
     /// What the last run said for each source, in plain English.
@@ -292,6 +294,68 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Confirmed one-click setup for the systems EmuWiz can download for you:
+    /// adds each missing Redump catalogue for a system in the library (set to
+    /// update weekly) and downloads it through the normal verified update.
+    /// Systems that only allow a browser download are listed, not guessed.
+    pub(super) fn set_up_recommended(&mut self) {
+        use archivefs_core::dat::updates::{RedumpBiosSystem, RedumpGameSystem};
+        self.update_all.confirm_recommended = false;
+        if !self.can_change_managed_sources() {
+            return;
+        }
+        let mut next = self.managed_sources.clone();
+        let mut added = 0_usize;
+        for row in self
+            .update_all
+            .coverage
+            .iter()
+            .filter(|row| row.support.state == CatalogueSupport::AvailableNotInstalled)
+        {
+            let wanted = archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(
+                &row.support.platform,
+            ));
+            for system in RedumpGameSystem::all().iter().copied().filter(|system| {
+                system.canonical_platform() == wanted
+                    && archivefs_core::dat::updates::redump_games_automatic_download_permitted(
+                        *system,
+                    )
+            }) {
+                if next
+                    .add_redump_games(system, ManagedDatUpdatePolicy::Automatic)
+                    .is_ok()
+                {
+                    added += 1;
+                }
+                let bios = match system {
+                    RedumpGameSystem::PlayStation => Some(RedumpBiosSystem::PlayStation),
+                    RedumpGameSystem::PlayStation2 => Some(RedumpBiosSystem::PlayStation2),
+                    RedumpGameSystem::Xbox => Some(RedumpBiosSystem::Xbox),
+                    _ => None,
+                };
+                if let Some(bios) = bios
+                    && next
+                        .add_redump_bios(bios, ManagedDatUpdatePolicy::Automatic)
+                        .is_ok()
+                {
+                    added += 1;
+                }
+            }
+        }
+        if added == 0 {
+            self.update_all.pack_notice = Some(
+                "Nothing more can be set up automatically. Systems marked \"Manual import only\" need a pack from the provider: use the Import buttons."
+                    .into(),
+            );
+            return;
+        }
+        self.save_managed_sources(next);
+        self.update_all.pack_notice = Some(format!(
+            "Added {added} recommended catalogue(s) for the systems in your library, set to update weekly. Downloading now."
+        ));
+        self.start_update_all(None);
+    }
+
     /// "Refresh catalogues": re-reads every imported pack's folder so the
     /// counts and DAT lists match what is really there. Selections are kept.
     pub(super) fn refresh_tosec_packs(&mut self) {
@@ -524,7 +588,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         .filter(|row| row.update_policy == ManagedDatUpdatePolicy::Automatic)
         .count();
     widgets::full_width_card(ui, |ui| {
-        ui.strong("Catalogues");
+        ui.strong("Catalogues EmuWiz keeps up to date for you");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
                 ("installed", counts.installed),
@@ -607,6 +671,52 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
                 action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
             }
         });
+        let recommended: Vec<&CoverageRow> = view
+            .catalogue_coverage
+            .iter()
+            .filter(|row| row.support.state == CatalogueSupport::AvailableNotInstalled)
+            .collect();
+        if !recommended.is_empty()
+            && widgets::action_button(
+            ui,
+            "Set up recommended catalogues",
+            widgets::ActionStyle::Primary,
+            !view.background_busy && view.managed_load_error.is_none() && !recommended.is_empty(),
+        )
+        .on_hover_text("Shows what would be added for the systems in your library; nothing happens until you confirm.")
+        .clicked()
+        {
+            action = Some(DatSourcesPageAction::PreviewRecommendedCatalogues);
+        }
+        if view.recommended_preview {
+            widgets::card(ui, |ui| {
+                ui.strong("These would be added and downloaded");
+                for row in &recommended {
+                    ui.label(format!(
+                        "{} ({} games in your library)",
+                        row.support.platform, row.games
+                    ));
+                }
+                ui.weak("They update weekly. Verification results for these systems are marked out of date and re-checked against the new catalogue; no game file is renamed or moved, and you can roll any catalogue back.");
+                ui.horizontal(|ui| {
+                    if widgets::action_button(
+                        ui,
+                        "Add and download",
+                        widgets::ActionStyle::Primary,
+                        !view.background_busy,
+                    )
+                    .clicked()
+                    {
+                        action = Some(DatSourcesPageAction::SetUpRecommendedCatalogues);
+                    }
+                    if widgets::action_button(ui, "Cancel", widgets::ActionStyle::Quiet, true)
+                        .clicked()
+                    {
+                        action = Some(DatSourcesPageAction::CancelRecommendedCatalogues);
+                    }
+                });
+            });
+        }
         if widgets::action_button(
             ui,
             "Refresh catalogues",

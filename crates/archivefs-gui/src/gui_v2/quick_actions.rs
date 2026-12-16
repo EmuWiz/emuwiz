@@ -60,10 +60,10 @@ impl QuickAction {
             Self::AddFiles => "Add Individual Game Files",
             Self::ManageFolders => "Manage Existing Folders",
             Self::Identify => "Identify Games",
-            Self::DetectSystems => "Detect Game Systems",
+            Self::DetectSystems => "Detect Systems",
             Self::Rename => "Rename Games",
             Self::Duplicates => "Find Duplicates",
-            Self::Artwork => "Artwork & Metadata",
+            Self::Artwork => "Artwork",
             Self::CheckLibrary => "Check Library",
         }
     }

@@ -335,6 +335,13 @@ pub(crate) fn flycast_vmu_path(settings: &Path) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+/// A save-state folder an emulator has not made yet is no problem for a card
+/// browser, so it is not reported (a path that is not absolute still is).
+fn worth_saying(root: &crate::save_state_orchestration::UnavailableStateRoot) -> bool {
+    !(root.reason == crate::save_state_orchestration::PATH_UNAVAILABLE
+        && root.path.as_ref().is_none_or(|path| path.is_absolute()))
+}
+
 /// Cards in the standard save folders of Flycast, PCSX2, DuckStation,
 /// RetroArch and RPCS3, for a native install and for the Flatpak of each. Only these
 /// folders are listed; nothing is read beyond each file's header.
@@ -459,6 +466,7 @@ pub fn find_configured_cards() -> CardSearch {
         unavailable: configured
             .unavailable
             .iter()
+            .filter(|root| worth_saying(root))
             .map(|root| {
                 format!(
                     "{}: {}",
@@ -485,6 +493,25 @@ pub fn find_configured_cards() -> CardSearch {
 #[cfg(test)]
 mod vmu_tests {
     use super::*;
+
+    #[test]
+    fn a_save_state_folder_that_does_not_exist_yet_is_not_a_card_problem() {
+        use crate::persistent_state_inventory::StateEmulator;
+        use crate::save_state_orchestration::{PATH_UNAVAILABLE, UnavailableStateRoot};
+        let root = |path: &str, reason: &str| UnavailableStateRoot {
+            emulator: StateEmulator::Pcsx2,
+            profile: None,
+            path: Some(PathBuf::from(path)),
+            reason: reason.into(),
+        };
+        assert!(!worth_saying(&root(
+            "/home/p/.config/PCSX2/sstates",
+            PATH_UNAVAILABLE
+        )));
+        // A relative path is a real configuration problem; any other reason stays.
+        assert!(worth_saying(&root("sstates", PATH_UNAVAILABLE)));
+        assert!(worth_saying(&root("/x", "memory-card folder was refused")));
+    }
 
     #[test]
     fn a_vmu_is_not_mistaken_for_a_ps1_card_and_other_files_are_ignored() {

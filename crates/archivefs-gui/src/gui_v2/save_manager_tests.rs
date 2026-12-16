@@ -33,6 +33,15 @@ struct Scene {
     state: State,
 }
 
+/// Artwork that finds nothing, so a test never reads a developer's own images.
+fn no_artwork(ctx: &egui::Context) -> crate::gui_v2::artwork::Artwork {
+    crate::gui_v2::artwork::Artwork::with_indexer(
+        ctx.clone(),
+        None,
+        std::sync::Arc::new(|_| crate::gui_v2::media_sources::MediaIndex::default()),
+    )
+}
+
 fn scene() -> Scene {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
@@ -144,7 +153,7 @@ fn draw(scene: &mut Scene, width: f32) -> String {
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, state);
+                show(ui, state, &mut no_artwork(ui.ctx()));
             });
         },
     );
@@ -498,7 +507,8 @@ fn frame(
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| show(ui, state));
+            egui::CentralPanel::default()
+                .show(ctx, |ui| show(ui, state, &mut no_artwork(ui.ctx())));
         },
     );
     let mut painted = Vec::new();

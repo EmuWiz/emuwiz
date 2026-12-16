@@ -394,13 +394,18 @@ impl KnownView {
             Load::Absent => {
                 ui.label(
                     egui::RichText::new(
-                        "No discoveries list is loaded. Choose your own list file (read in place, \
-                         never copied), or put it at known-discoveries/index.json in the EmuWiz \
-                         data folder.",
+                        "There is no list of discoveries yet. Choose a list file to see hidden \
+                         menus and unused content here. EmuWiz only reads the file where it is; \
+                         it is never copied or changed.",
                     )
                     .size(kit::BODY),
                 );
                 choose = kit::secondary_button(ui, "Choose discoveries file…").clicked();
+                crate::ui::components::technical_details(ui, "discoveries_list_place", |ui| {
+                    ui.label(
+                        "Or save it as known-discoveries/index.json in the EmuWiz data folder.",
+                    );
+                });
             }
             Load::Failed(message) => {
                 ui.label(

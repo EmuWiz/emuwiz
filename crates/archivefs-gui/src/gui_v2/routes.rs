@@ -411,7 +411,7 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
         FeatureFamily::DatsVerification => vec![
             action(
                 "check",
-                "Check Games",
+                "Identify Games",
                 "Find missing, unknown, damaged or mismatched games.",
                 Route::Section(Section::Check),
                 Normal,
@@ -859,7 +859,7 @@ impl ToolPage {
             Self::DatabaseStatus => "Database status",
             Self::PatchPackagePreview => "Patch-package inspection",
             Self::ProfileSettings => "Per-game settings explanation",
-            Self::Graphics => "Graphics & Enhancements",
+            Self::Graphics => "Graphics",
             Self::WhdloadOptions => "WHDLoad ToolType review",
             Self::OpticalCompare => "Compare optical layouts",
             Self::SourceImpact => "Source-location impact preview",
@@ -1197,7 +1197,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return labels;
     }
     if matches!(route, Route::FolderSystems) {
-        return vec!["Detect Game Systems".into()];
+        return vec!["Detect Systems".into()];
     }
     if matches!(route, Route::LibraryFolders) {
         return vec!["Library".into(), "Manage Existing Folders".into()];

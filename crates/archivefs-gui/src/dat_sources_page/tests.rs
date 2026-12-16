@@ -6633,7 +6633,7 @@ fn redump_game_disc_rows_show_the_reviewed_typed_supported_systems() {
     assert!(rendered_text_contains(&output, "System: Xbox 360"));
     assert!(rendered_text_contains(
         &output,
-        "Mapped Redump authority; managed endpoint is unverified"
+        "Redump does not allow automatic downloads"
     ));
     assert!(rendered_text_contains(
         &output,
