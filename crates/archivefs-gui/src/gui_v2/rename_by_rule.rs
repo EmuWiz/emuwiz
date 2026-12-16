@@ -1774,6 +1774,41 @@ mod tests {
         assert_eq!(follow::finish_follows(None, &journal, None), None);
     }
 
+    /// How long one frame of the Rename page takes with many rows listed
+    /// (ignored: a measurement, not a check). EMUWIZ_BENCH_ROWS rows.
+    #[test]
+    #[ignore = "measurement"]
+    fn frame_cost_with_many_rows() {
+        let (f, games) = fixture(&[("", "a_old.nes"), ("", "b_old.nes"), ("", "c_old.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_old".into();
+        state.start_preview(games.clone());
+        wait(&mut state);
+        let rows: usize = std::env::var("EMUWIZ_BENCH_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        let template = state.rows.clone();
+        state.rows.clear();
+        for index in 0..rows {
+            let mut row = template[index % template.len()].clone();
+            row.source = std::path::PathBuf::from(format!("/games/nes/game {index:06}_old.nes"));
+            state.platforms.insert(row.source.clone(), "NES".into());
+            state.rows.push(row);
+        }
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            card_frame(&ctx, &mut state, Vec::new());
+        }
+        eprintln!(
+            "FRAME {rows} rows: {:.1} ms per frame",
+            started.elapsed().as_secs_f64() * 1000.0 / 5.0
+        );
+    }
+
     /// A multi-disc set is one row that says what else it renames and
     /// rewrites; Apply and Undo treat it as one.
     #[test]
