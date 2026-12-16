@@ -1229,3 +1229,17 @@ fn mr_wizzy_greets_plainly_and_never_claims_more_than_he_knows() {
     assert!(friendly_greeting(2_000).contains("2,000 games"));
     assert!(!friendly_greeting(5).contains("verified"));
 }
+
+#[test]
+fn mr_wizzy_does_not_claim_an_empty_library_while_it_is_still_loading() {
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, Vec::new());
+    app.loaded = false;
+    let line = app.home_wizzy_line().unwrap();
+    assert!(
+        line.words.starts_with("Loading your games"),
+        "{}",
+        line.words
+    );
+    assert!(line.action.is_none());
+}

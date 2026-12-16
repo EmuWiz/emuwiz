@@ -61,7 +61,7 @@ impl App {
             );
             ui.label(
                 egui::RichText::new(
-                    "Styles are chosen per game: in Browse & Play, pick a game and scroll down the right-hand panel to \"Picture, performance and audio\". PlayStation 2 widescreen and frame-rate patches are just above it, under \"Enhancements\". Nothing changes until you press Apply.",
+                    "Styles are chosen per game: in Game Library, pick a game and scroll down the right-hand panel to \"Picture, performance and audio\". PlayStation 2 widescreen and frame-rate patches are just above it, under \"Enhancements\". Nothing changes until you press Apply.",
                 )
                 .size(page_kit::BODY),
             );
