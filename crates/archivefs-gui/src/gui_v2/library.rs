@@ -97,6 +97,17 @@ fn clean_title(title: &str, platform: &str) -> String {
     while let Some(end) = untagged(shown).filter(|end| *end > 0) {
         shown = &shown[..end];
     }
+    // Nintendo 3DS dumps are often named with their title ID first
+    // ("000400000015CE00 Gunman Clive 2"). The ID is identity, shown with the
+    // game's details; the name is what a player reads.
+    if platform.contains("3DS")
+        && let Some((id, rest)) = shown.split_once(' ')
+        && id.len() == 16
+        && id.chars().all(|c| c.is_ascii_hexdigit())
+        && !rest.trim().is_empty()
+    {
+        shown = rest.trim_start();
+    }
     let words = platform
         .starts_with("Amiga")
         .then(|| whdload_words(shown))
@@ -1381,6 +1392,14 @@ mod tests {
             ("(Untitled)", "SNES", "(Untitled)"),
             ("Comet_v2 demo", "SNES", "Comet_v2 demo"),
             ("Smile :)", "SNES", "Smile :)"),
+            (
+                "000400000015CE00 Gunman Clive 2 (CTR-N-JWGP) (v1.1.0) (E)",
+                "Nintendo 3DS",
+                "Gunman Clive 2",
+            ),
+            // The ID stays when there is no name after it, or on other systems.
+            ("000400000015CE00", "Nintendo 3DS", "000400000015CE00"),
+            ("000400000015CE00 Name", "SNES", "000400000015CE00 Name"),
         ] {
             assert_eq!(super::clean_title(title, platform), shown);
         }
