@@ -87,7 +87,7 @@ pub fn render(name: &str, ico: &[u8]) -> Option<VmuIcon> {
     let shapes = u32_at(ico, 4)? as usize;
     let kind = u32_at(ico, 8)?;
     let count = u32_at(ico, 16)? as usize;
-    if !(1..=64).contains(&shapes) || count == 0 || count > 20_000 || count % 3 != 0 {
+    if !(1..=64).contains(&shapes) || count == 0 || count > 20_000 || !count.is_multiple_of(3) {
         return None;
     }
     let stride = shapes * 8 + 8 + 4 + 4;
