@@ -45,7 +45,7 @@ pub fn export(card: &[u8], name: &str) -> Option<VmuSaveFiles> {
     let field = name_field(&entry.record);
     // The resource name is the save's own name, eight characters.
     let resource: Vec<u8> = field.iter().copied().filter(|b| *b != 0).take(8).collect();
-    let mut padded = [b' '; 8];
+    let mut padded = [0u8; 8];
     padded[..resource.len()].copy_from_slice(&resource);
     for (n, mark) in b"SEGA".iter().enumerate() {
         vmi[n] = padded[n] & mark;
@@ -60,9 +60,11 @@ pub fn export(card: &[u8], name: &str) -> Option<VmuSaveFiles> {
         for n in 0..5 {
             vmi[0x46 + n] = bcd(stamp[2 + n]).unwrap_or(0);
         }
-        vmi[0x4B] = bcd(stamp[7]).unwrap_or(0);
+        // The file counts the week from Sunday, the directory from Monday.
+        vmi[0x4B] = (bcd(stamp[7]).unwrap_or(0) + 1) % 7;
     }
-    vmi[0x4C..0x4E].copy_from_slice(&1u16.to_le_bytes());
+    // Version 0, file number 1.
+    vmi[0x4E..0x50].copy_from_slice(&1u16.to_le_bytes());
     // Bit 0 copy-protected, bit 1 game file.
     let mode = u16::from(entry.protected) | (u16::from(entry.game) << 1);
     vmi[0x64..0x66].copy_from_slice(&mode.to_le_bytes());
@@ -106,7 +108,7 @@ fn read_vmi(vmi: &[u8], vms_len: usize) -> Result<Info, CardError> {
     for n in 0..5 {
         stamp[2 + n] = to_bcd(u16::from(vmi[0x46 + n]));
     }
-    stamp[7] = to_bcd(u16::from(vmi[0x4B]));
+    stamp[7] = to_bcd((u16::from(vmi[0x4B]) + 6) % 7);
     Ok(Info {
         name: vmi[0x58..0x64].try_into().expect("twelve bytes"),
         stamp,
@@ -139,7 +141,7 @@ pub(super) fn import_into_copy(
     if !detect(card) || card.len() != VMU_BYTES {
         return Err(CardError::NotACard("not a VMU image".into()));
     }
-    if vms.is_empty() || vms.len() % BLOCK != 0 || vms.len() / BLOCK > MOST_BLOCKS {
+    if vms.is_empty() || !vms.len().is_multiple_of(BLOCK) || vms.len() / BLOCK > MOST_BLOCKS {
         return Err(CardError::Refused(format!(
             "a .vms save is a whole number of 512-byte blocks (up to {MOST_BLOCKS}); this file is {} bytes",
             vms.len()
@@ -254,6 +256,33 @@ pub(super) fn import_into_copy(
 mod tests {
     use super::*;
     use crate::memory_card_manager::vmu::tests::test_card;
+
+    /// The .vmi laid out by hand from Marcus Comstedt's description of the
+    /// format (mc.pp.se/dc/vms/vmi.html), not from this module's own code.
+    #[test]
+    fn the_vmi_matches_the_published_layout_field_by_field() {
+        let files = export(&test_card(), "EMUWIZ__DEMO").unwrap();
+        let vmi = &files.vmi;
+        // Checksum: the first four bytes of the resource name AND "SEGA".
+        assert_eq!(
+            &vmi[0..4],
+            &[b'E' & b'S', b'M' & b'E', b'U' & b'G', b'W' & b'A']
+        );
+        assert_eq!(&vmi[0x50..0x58], b"EMUWIZ__");
+        assert_eq!(&vmi[0x58..0x64], b"EMUWIZ__DEMO");
+        // 2026-12-13 09:30:00; the card says Monday (0), the file counts from Sunday (1).
+        assert_eq!(u16::from_le_bytes([vmi[0x44], vmi[0x45]]), 2026);
+        assert_eq!(&vmi[0x46..0x4C], &[12, 13, 9, 30, 0, 1]);
+        // Version 0, file number 1.
+        assert_eq!(&vmi[0x4C..0x50], &[0, 0, 1, 0]);
+        // Data, copy ok.
+        assert_eq!(&vmi[0x64..0x68], &[0, 0, 0, 0]);
+        assert_eq!(
+            u32::from_le_bytes(vmi[0x68..0x6C].try_into().unwrap()),
+            2048
+        );
+        assert_eq!(vmi.len(), 108);
+    }
 
     #[test]
     fn a_save_leaves_one_card_as_vms_and_vmi_and_joins_another() {
