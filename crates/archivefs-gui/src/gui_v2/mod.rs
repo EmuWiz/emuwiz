@@ -153,6 +153,7 @@ mod patch_composition;
 mod patch_package_preview;
 mod platform_aliases_page;
 mod platform_families;
+mod platforms_wizzy;
 mod played_page;
 mod problem_actions;
 mod problems;
@@ -238,6 +239,7 @@ mod visual_pages;
 mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
+mod wizzy_line;
 mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;

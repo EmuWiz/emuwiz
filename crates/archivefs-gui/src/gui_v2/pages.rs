@@ -2309,6 +2309,7 @@ impl App {
         }
         if self.check_platform.is_none() {
             self.identify_games_header(ui);
+            self.identify_wizzy(ui);
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
