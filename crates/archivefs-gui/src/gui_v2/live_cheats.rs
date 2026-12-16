@@ -106,6 +106,43 @@ fn action(index: usize, state: &LiveState) -> (&'static str, LiveRequest) {
     }
 }
 
+/// True for a code that changes how a game looks or how fast it runs
+/// (widescreen, resolution, frame rate, textures) rather than how it plays.
+/// Judged from the name alone, so it is shown as a hint, never as a promise.
+pub(crate) fn looks_or_speed(name: &str) -> bool {
+    let name = name.to_lowercase();
+    [
+        "widescreen",
+        "16:9",
+        "21:9",
+        "aspect",
+        "resolution",
+        "60fps",
+        "60 fps",
+        "30fps",
+        "fps",
+        "frame rate",
+        "framerate",
+        "anti-alias",
+        "antialias",
+        "texture",
+        "hd ",
+        "no blur",
+        "no fog",
+        "draw distance",
+        "fov",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
+}
+
+/// The small chip that says so, next to a code's name.
+pub(crate) fn looks_or_speed_chip(ui: &mut egui::Ui, name: &str) {
+    if looks_or_speed(name) {
+        page_kit::status_chip(ui, "Looks & speed", Chip::Neutral);
+    }
+}
+
 /// A restart is offered where the switch cannot do it: the cheat may be on
 /// and would not go off, or nobody can tell.
 fn needs_restart(state: &LiveState) -> bool {
@@ -124,6 +161,7 @@ pub(crate) fn show(ui: &mut egui::Ui, states: &[LiveState]) -> Option<Pressed> {
                         .size(page_kit::BODY)
                         .strong(),
                 );
+                looks_or_speed_chip(ui, &state.name);
                 let (words, kind) = chip(state);
                 // A one-time cheat is never "off": it is there to be used.
                 if !state.once || state.changing || state.unknown || state.problem.is_some() {
@@ -303,5 +341,32 @@ mod tests {
                 assert_eq!(ui.cursor(), before);
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod looks_or_speed_tests {
+    use super::looks_or_speed;
+
+    #[test]
+    fn widescreen_and_speed_codes_are_told_apart_from_gameplay_codes() {
+        for name in [
+            "16:9 Widescreen",
+            "60 FPS Patch",
+            "Internal Resolution 2x",
+            "HD Textures",
+            "Wider FOV",
+        ] {
+            assert!(looks_or_speed(name), "{name}");
+        }
+        for name in [
+            "Infinite Lives",
+            "Max Money",
+            "Have All Weapons",
+            "Unlock All Levels",
+            "Moon Jump",
+        ] {
+            assert!(!looks_or_speed(name), "{name}");
+        }
     }
 }
