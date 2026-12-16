@@ -1138,7 +1138,7 @@ fn never_validated_catalogue_of_a_system_is_listed_as_needing_validation() {
     let plus3 = write_dat(temp.path(), "plus3.dat", &logiqx_dat("ZX Spectrum", "A"));
     let tap = write_dat(temp.path(), "tap.dat", &logiqx_dat("ZX Spectrum", "B"));
     let off = write_dat(temp.path(), "off.dat", &logiqx_dat("ZX Spectrum", "C"));
-    let loose = write_dat(temp.path(), "loose.dat", &logiqx_dat("Acorn Atom", "D"));
+    let loose = write_dat(temp.path(), "loose.dat", &logiqx_dat("Sinclair ZX81", "D"));
     let reg = registry(&[
         LocalEntrySpec {
             id: "plus3",

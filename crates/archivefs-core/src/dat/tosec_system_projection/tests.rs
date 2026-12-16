@@ -76,7 +76,7 @@ fn unknown_neighbouring_and_decorated_system_text_fails_closed() {
         "Commodore C16 & Plus-4", // only the exact TOSEC spelling is reviewed
         "Sinclair ZX81",
         "Sinclair ZX80",
-        "Acorn Atom",
+        "Acorn Atom - Games",
         "Atari ST - Compilations", // a classifier quirk string, not a system
         "Amstrad PCW",
         "Apple III",
@@ -145,6 +145,8 @@ fn only_platforms_that_expect_tosec_have_a_projection() {
 fn older_computers_project_to_their_reviewed_tosec_systems() {
     for (platform, system) in [
         ("Acorn Archimedes", "Acorn Archimedes"),
+        ("Acorn Atom", "Acorn Atom"),
+        ("Acorn Risc PC", "Acorn Risc PC"),
         ("AmigaCD32", "Commodore Amiga CD32"),
         ("Commodore CDTV", "Commodore Amiga CDTV"),
         ("DOS", "IBM PC Compatibles"),
