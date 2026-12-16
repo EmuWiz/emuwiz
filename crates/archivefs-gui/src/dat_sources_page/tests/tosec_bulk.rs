@@ -231,3 +231,25 @@ fn matching_preferences_are_framed_as_policy_and_never_enable_dats() {
             .all(|pack| pack.selections.is_empty())
     );
 }
+
+#[test]
+fn pack_groups_live_under_the_advanced_section_and_open_on_request() {
+    let fixture = Fixture::new();
+    let (page, _pack_id, _) = pack_with(&fixture, systems(23, 0));
+    let mut closed = DatSourcesPageUi::default();
+    closed.advanced_open = Some(false);
+    let output = render(&page.view(), &mut closed);
+    assert!(rendered_text_contains(
+        &output,
+        "Advanced catalogue management"
+    ));
+    assert!(!rendered_text_contains(&output, "23 DATs found"));
+    // The everyday card stays visible with the section closed.
+    assert!(rendered_text_contains(&output, "Update All"));
+    let mut open = DatSourcesPageUi::default();
+    open.advanced_open = Some(true);
+    assert!(rendered_text_contains(
+        &render(&page.view(), &mut open),
+        "23 DATs found"
+    ));
+}
