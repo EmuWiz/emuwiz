@@ -3486,7 +3486,9 @@ fn a_c16_tape_header_names_the_c16_and_contradicts_a_c64_folder() {
 fn every_system_name_takes_the_article_it_is_spoken_with() {
     let an = [
         "Acorn Archimedes",
-X
+        "Acorn Atom",
+        "Acorn Electron",
+        "Acorn Risc PC",
         "Amiga",
         "Amiga CD32",
         "AmigaCD32",
