@@ -235,7 +235,7 @@ impl App {
             return;
         };
         let label = advice.platform.as_ref().map(|_| advice.button.as_str());
-        let clicked = super::home_blue::front::wizzy_strip(ui, false, &advice.words, label);
+        let clicked = super::wizzy_line::wizzy_line(ui, &advice.words, label);
         if clicked && let Some(platform) = advice.platform {
             self.check_platform(platform);
         }
