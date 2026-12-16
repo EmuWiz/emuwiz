@@ -1310,6 +1310,18 @@ mod tests {
             return;
         }
 
+        // Bytes this process has read and written so far (/proc/self/io).
+        let io = || -> (u64, u64) {
+            let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+            let field = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .and_then(|rest| rest.trim().parse().ok())
+                    .unwrap_or(0)
+            };
+            (field("rchar:"), field("wchar:"))
+        };
+        let io_before_apply = io();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let steps = files.div_ceil(250);
         let t = std::time::Instant::now();
@@ -1346,6 +1358,13 @@ mod tests {
             "BENCH apply {files} files {apply:.1}s = {:.1} files/s",
             files as f64 / apply
         );
+        let after_apply = io();
+        let file_bytes = (kib * 1024) as f64;
+        eprintln!(
+            "BENCH apply read {:.2} passes per file, wrote {:.2} MB per file",
+            (after_apply.0 - io_before_apply.0) as f64 / file_bytes / files as f64,
+            (after_apply.1 - io_before_apply.1) as f64 / 1e6 / files as f64
+        );
         drop(db);
         let t = std::time::Instant::now();
         undo_rename_group(&journal, &first.unwrap(), &cancel).unwrap();
@@ -1353,6 +1372,11 @@ mod tests {
         eprintln!(
             "BENCH undo {files} files {undo:.1}s = {:.1} files/s",
             files as f64 / undo
+        );
+        let after_undo = io();
+        eprintln!(
+            "BENCH undo read {:.2} passes per file",
+            (after_undo.0 - after_apply.0) as f64 / file_bytes / files as f64
         );
         assert!(games.iter().all(|game| game.path.exists()));
     }
