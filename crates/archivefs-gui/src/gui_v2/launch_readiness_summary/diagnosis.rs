@@ -871,7 +871,7 @@ impl Attempt {
                     && technical.to_ascii_uppercase().contains("STOP") =>
             {
                 Some(
-                    "EmuWiz started the emulator normally. RPCS3 itself then reported an SPU STOP code, a problem inside the emulator while running this game, not an EmuWiz launch problem. RPCS3's own message is under Technical details.",
+                    "EmuWiz started the emulator normally. RPCS3 itself then reported an SPU STOP code, a problem inside the emulator while running this game, not an EmuWiz launch problem. Close RPCS3 and try again after moving this game's folder in RPCS3's cache aside (named after the game's serial; RPCS3 rebuilds it). RPCS3's own message is under Technical details.",
                 )
             }
             StartFailure::EmulatorStopped => Some(
