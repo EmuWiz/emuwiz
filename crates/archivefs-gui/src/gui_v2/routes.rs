@@ -1176,7 +1176,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return vec![name.to_string()];
     }
     if matches!(route, Route::BrowsePlay | Route::BrowsePlayGame(_)) {
-        let mut labels = vec!["Browse & Play".to_string()];
+        let mut labels = vec!["Game Library".to_string()];
         if let Some(game_title) = game_title.filter(|title| !title.trim().is_empty()) {
             labels.push(game_title.to_string());
         }
@@ -1301,7 +1301,7 @@ mod tests {
         assert_eq!(family_for_route(&Route::BrowsePlay), None);
         assert_eq!(
             breadcrumb_labels(&Route::BrowsePlayGame(7), Some("Pac-Man")),
-            ["Browse & Play", "Pac-Man"]
+            ["Game Library", "Pac-Man"]
         );
     }
 }
