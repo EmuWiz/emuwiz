@@ -5152,11 +5152,7 @@ fn gui_v2_dat_page_explains_bounded_no_intro_import_without_legacy_handoff() {
 
     let strings = text(&frame(&context, &mut app, [1280.0, 6000.0]));
 
-    assert!(
-        strings
-            .iter()
-            .any(|value| value == "Installed and imported DATs")
-    );
+    assert!(strings.iter().any(|value| value == "Import a catalogue"));
     assert!(strings.iter().any(|value| value == "No-Intro pack import"));
     assert!(
         strings
