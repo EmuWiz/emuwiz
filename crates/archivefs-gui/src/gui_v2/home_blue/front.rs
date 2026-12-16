@@ -858,16 +858,16 @@ impl App {
             .unwrap_or(0);
         if self.loaded && unsorted > 0 {
             let words = if unsorted == 1 {
-                "One game has no system yet. Detect Game Systems can help sort it.".to_owned()
+                "One game has no system yet. Detect Systems can help sort it.".to_owned()
             } else {
                 format!(
-                    "{} games have no system yet. Detect Game Systems can help sort them.",
+                    "{} games have no system yet. Detect Systems can help sort them.",
                     grouped(unsorted)
                 )
             };
             let action = nav_groups::entry("detect-systems")
                 .and_then(|entry| entry.route())
-                .map(|route| ("Detect Game Systems", route));
+                .map(|route| ("Detect Systems", route));
             return Some(WizzyLine {
                 words,
                 action,
