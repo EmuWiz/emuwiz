@@ -33,6 +33,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub mod associate;
+pub mod by_game;
 pub mod catalogue;
 pub mod disc_check;
 pub(crate) mod path_text;

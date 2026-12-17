@@ -491,6 +491,13 @@ impl State {
         self.views.iter().find(|view| view.favourites)
     }
 
+    /// Flip Favourites for one game (the star's action, for menus).
+    pub(super) fn toggle_favourite(&mut self, game: i64, library: &Library) {
+        if let Some(id) = self.favourites().map(|view| view.id) {
+            self.toggle(id, game, library);
+        }
+    }
+
     pub(super) fn is_favourite(&self, game: i64) -> bool {
         self.favourites()
             .is_some_and(|view| view.members.contains_key(&game))

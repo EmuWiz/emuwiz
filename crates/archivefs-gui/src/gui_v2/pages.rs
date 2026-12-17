@@ -1199,8 +1199,28 @@ impl App {
             .game()
             .and_then(|id| self.library.game(id))
             .map(|game| game.list_title());
-        let breadcrumbs =
+        let mut breadcrumbs =
             super::simple_shell::simple_breadcrumb_labels(&route, game_title.as_deref());
+        // One header standard: every sidebar page shows "group / page", not
+        // only the contextual ones. Home and the Library keep their own top.
+        // Only where there is room: on short windows the extra row would push
+        // controls (Settings scale, paged content) out of view.
+        if breadcrumbs.len() == 1
+            && ui.ctx().content_rect().height() >= 800.0
+            && !matches!(
+                route,
+                Route::BrowsePlay | Route::Home | Route::Section(Section::Home)
+            )
+            && let Some(entry) = super::nav_groups::ENTRIES
+                .iter()
+                .find(|entry| entry.route().as_ref() == Some(&route))
+            && !matches!(
+                entry.group,
+                super::nav_groups::NavGroup::Pinned | super::nav_groups::NavGroup::Home
+            )
+        {
+            breadcrumbs.insert(0, entry.group.label().to_string());
+        }
         if breadcrumbs.len() < 2 {
             // Library: selecting a card adds the trail, which used to push
             // the chips and cards down under the pointer. Keep the row's
