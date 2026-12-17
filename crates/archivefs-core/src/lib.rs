@@ -199,6 +199,8 @@ pub mod uef_tape;
 #[cfg(any(test, feature = "test-support"))]
 pub mod verified_game_fixture;
 pub mod whdload_options;
+/// Mr Wizzy's friendly lines around an answer.
+pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::{
