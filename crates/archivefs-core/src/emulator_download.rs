@@ -1461,7 +1461,7 @@ fn io_error(error: io::Error) -> DownloadError {
     DownloadError::Io(error.to_string())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(bytes);
     hash.finalize()

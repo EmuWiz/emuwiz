@@ -260,6 +260,64 @@ pub struct UpdateProgress {
     pub state: std::sync::atomic::AtomicU8,
 }
 
+/// What installing a downloaded package did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageInstall {
+    /// Where the program now is (inside EmuWiz's own emulator folder).
+    pub installed_path: std::path::PathBuf,
+    pub sha256: String,
+    /// The version in the file's name, if it has one.
+    pub version: Option<String>,
+}
+
+/// Installs an AppImage the person downloaded themselves, for an emulator in
+/// EmuWiz's download list, as EmuWiz's own managed copy under `root`.
+///
+/// It is always a separate copy: the person's own install, their preferred
+/// install and any custom build are never replaced or touched, and a managed
+/// copy already there is replaced only because EmuWiz put it there. When
+/// `expected_sha256` is given (from the download page) it must match. Every
+/// refusal is in plain words.
+pub fn install_from_package(
+    root: &std::path::Path,
+    emulator_id: &str,
+    package: &std::path::Path,
+    expected_sha256: Option<&str>,
+) -> Result<PackageInstall, String> {
+    use std::io::Read;
+    let spec = emulator_download_spec(emulator_id).ok_or_else(|| {
+        "EmuWiz cannot install a downloaded file for this emulator yet. Install it the way \
+         you normally would; EmuWiz notices it at the next check."
+            .to_string()
+    })?;
+    let metadata = std::fs::symlink_metadata(package)
+        .map_err(|error| format!("That file could not be read: {error}."))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("Choose the downloaded file itself, not a folder or a link.".into());
+    }
+    let limit = crate::emulator_download::MAX_DOWNLOAD_BYTES as u64;
+    if metadata.len() > limit {
+        return Err("That file is too large to be an emulator download.".into());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    std::fs::File::open(package)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("That file could not be read: {error}."))?;
+    let installed_path =
+        crate::emulator_download::install_appimage_at(root, spec, &bytes, expected_sha256)
+            .map_err(|error| error.to_string())?;
+    let sha256 = crate::emulator_download::sha256_hex(&bytes);
+    let version = package
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(crate::emulator_inventory::version_from_file_name);
+    Ok(PackageInstall {
+        installed_path,
+        sha256,
+        version,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +404,62 @@ mod tests {
         assert_eq!(asked.0[1], other.channel);
         assert_eq!(rows[0].channel_pref, BuildChannel::Nightly);
         assert_eq!(rows[1].channel_pref, other.channel);
+    }
+
+    fn fake_appimage(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let mut bytes = vec![0u8; crate::emulator_download::MIN_APPIMAGE_BYTES + 16];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_downloaded_appimage_becomes_a_separate_managed_copy_and_refusals_change_nothing() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let package = fake_appimage(work.path(), "PCSX2-2.1.5-x86_64.AppImage");
+
+        // A wrong checksum installs nothing.
+        let wrong = "0".repeat(64);
+        assert!(install_from_package(&root, "pcsx2", &package, Some(&wrong)).is_err());
+        assert!(
+            !root
+                .join("emulators")
+                .join("pcsx2")
+                .join("pcsx2.AppImage")
+                .exists()
+        );
+        // An emulator not in the download list is refused in words.
+        let unknown = install_from_package(&root, "no-such-emulator", &package, None);
+        assert!(unknown.unwrap_err().contains("cannot install"));
+        // A link is not the downloaded file.
+        let link = work.path().join("link.AppImage");
+        std::os::unix::fs::symlink(&package, &link).unwrap();
+        assert!(install_from_package(&root, "pcsx2", &link, None).is_err());
+
+        // The real install: separate managed copy, version from the file name.
+        let done = install_from_package(&root, "pcsx2", &package, None).unwrap();
+        assert!(done.installed_path.starts_with(&root));
+        assert!(done.installed_path.is_file());
+        assert_eq!(done.version.as_deref(), Some("2.1.5"));
+        assert_eq!(done.sha256.len(), 64);
+        // The person's own download is untouched.
+        assert!(package.is_file());
+    }
+
+    #[test]
+    fn an_install_that_is_not_emuwizs_own_is_left_untouched() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("root");
+        let theirs = root.join("emulators").join("pcsx2");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let binary = theirs.join("pcsx2.AppImage");
+        std::fs::write(&binary, b"their own build").unwrap();
+        let package = fake_appimage(work.path(), "PCSX2-2.1.5-x86_64.AppImage");
+        assert!(install_from_package(&root, "pcsx2", &package, None).is_err());
+        assert_eq!(std::fs::read(&binary).unwrap(), b"their own build");
     }
 
     #[test]
