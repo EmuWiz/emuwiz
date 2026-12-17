@@ -245,6 +245,7 @@ mod verify_journey_tests;
 pub(crate) mod vice_evidence;
 mod view_history_page;
 mod visual_pages;
+mod vmu_window;
 mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
@@ -671,6 +672,8 @@ pub(super) struct App {
     doctor_picker: doctor_launch_check::Picker,
     guidance: guidance::GuidanceState,
     saves_states: saves_states::SavesStatesState,
+    /// The live Dreamcast VMU window (shown once a Flycast session attaches).
+    vmu_window: vmu_window::VmuWindow,
     archive_inspector: archive_inspector::ArchiveInspectorPageState,
     converter: OpticalConversionPageState,
     bezel: bezel::BezelPanelState,
@@ -845,6 +848,7 @@ impl App {
             doctor_picker: Default::default(),
             guidance: guidance::GuidanceState::default(),
             saves_states: saves_states::SavesStatesState::default(),
+            vmu_window: vmu_window::VmuWindow::default(),
             archive_inspector: archive_inspector::ArchiveInspectorPageState::default(),
             converter: OpticalConversionPageState::default(),
             bezel: bezel::BezelPanelState::default(),
@@ -3399,6 +3403,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.mods.poll();
+        self.vmu_window.show(ui.ctx());
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.
         self.poll_finder_and_report();
