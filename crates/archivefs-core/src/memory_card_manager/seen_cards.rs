@@ -48,6 +48,16 @@ pub struct SeenCard {
     pub emulator: &'static str,
     pub device: SeenDevice,
     pub size_bytes: u64,
+    /// The saves on it, read from its first five blocks (read only), when
+    /// the file reads as a GameCube card.
+    pub contents: Option<super::gamecube::GcCard>,
+}
+
+fn read_start(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = vec![0u8; super::gamecube::FILESYSTEM_BYTES];
+    fs::File::open(path).ok()?.read_exact(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// A card file's device, from its size alone (`None`: not a card size).
@@ -84,7 +94,9 @@ pub fn find_seen_cards(home: &Path, data: &Path) -> Vec<SeenCard> {
                 continue;
             }
             if let Some(device) = gamecube_card(meta.len()) {
+                let contents = read_start(&path).and_then(|b| super::gamecube::read(&b));
                 found.push(SeenCard {
+                    contents,
                     path,
                     emulator: "Dolphin",
                     device,
@@ -138,5 +150,20 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].device, SeenDevice::GameCube { blocks: 251 });
         assert!(found[0].path.ends_with("MemoryCardA.USA.raw"));
+        // Zeros are not a card the reader understands: listed, not read.
+        assert!(found[0].contents.is_none());
+    }
+
+    #[test]
+    fn a_card_built_from_the_layout_shows_its_saves() {
+        let home = tempfile::tempdir().unwrap();
+        let gc = home.path().join("data/dolphin-emu/GC");
+        fs::create_dir_all(&gc).unwrap();
+        let card = super::super::gamecube::tests::fixture(16, &[("GALE", "Smash", 5, 3)]);
+        fs::write(gc.join("A.raw"), card).unwrap();
+        let found = find_seen_cards(home.path(), &home.path().join("data"));
+        let contents = found[0].contents.as_ref().expect("read");
+        assert_eq!(contents.saves.len(), 1);
+        assert!(contents.problems.is_empty());
     }
 }

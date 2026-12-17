@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 pub mod backup;
 pub mod discovery;
 pub mod external_tools;
+pub mod gamecube;
 mod ps1;
 mod ps2;
 mod ps2_icon;
