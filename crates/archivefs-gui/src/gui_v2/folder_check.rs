@@ -645,6 +645,17 @@ impl App {
                 } else {
                     0
                 };
+            if busy && self.folder_check.total() > 0 {
+                ui.add(
+                    egui::ProgressBar::new(
+                        (done as f32 / self.folder_check.total() as f32).min(1.0),
+                    )
+                    .text(format!(
+                        "Identifying: {done} of {}",
+                        self.folder_check.total()
+                    )),
+                );
+            }
             ui.label(progress_text(
                 done,
                 self.folder_check.total(),
@@ -847,6 +858,23 @@ impl App {
                 }
                 Phase::Working(text) => {
                     ui.label(*text);
+                    let (done, total) = organise.progress.counts();
+                    let stopping = organise.progress.cancel.load(Ordering::Relaxed);
+                    if organise.moving && total > 0 {
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / total as f32)
+                                .text(format!("{done} of {total}")),
+                        );
+                    } else {
+                        ui.add(egui::ProgressBar::new(0.0).animate(true));
+                    }
+                    for line in super::organise::progress_lines(organise.moving, done, total, stopping) {
+                        ui.small(line);
+                    }
+                    let label = if organise.moving { "Stop after this move" } else { "Not now" };
+                    if ui.add_enabled(!stopping, egui::Button::new(label)).clicked() {
+                        organise.progress.cancel.store(true, Ordering::Relaxed);
+                    }
                 }
                 Phase::Preview(..) => {}
             }
