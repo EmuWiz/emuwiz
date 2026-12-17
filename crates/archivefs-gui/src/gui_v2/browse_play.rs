@@ -686,6 +686,7 @@ impl App {
         if missing == 0 && unavailable == 0 && !self.filter.show_missing {
             return;
         }
+        let mut go = None;
         ui.horizontal_wrapped(|ui| {
             let changed = ui
                 .checkbox(&mut self.filter.show_missing, "Show missing games")
@@ -709,12 +710,17 @@ impl App {
             ui.small(format!("{games} {shown} {scope}"));
             if unavailable > 0 {
                 ui.small(format!(
-                    "· {} not available now, still listed",
+                    "· {} can't be reached right now, still listed",
                     thousands(unavailable)
                 ))
                 .on_hover_text(
-                    "The drive or network folder is not connected, is not responding, or cannot be shown to be the one EmuWiz recorded, or the game folder is empty or gone and has not been scanned since. These games are not counted as missing.",
+                    "The drive or network folder is not connected, is not responding, or cannot be shown to be the one EmuWiz recorded, or the game folder is empty or gone and has not been scanned since. These games are not counted as missing, and nothing is removed because of it.",
                 );
+                if ui.small_button("Check storage").clicked()
+                    && let Some(route) = super::nav_groups::entry("storage").and_then(|e| e.route())
+                {
+                    go = Some(route);
+                }
             }
             if changed {
                 self.browse_play_reset_scroll();
@@ -722,6 +728,9 @@ impl App {
                 self.preferences_dirty = Some(std::time::Instant::now());
             }
         });
+        if let Some(route) = go {
+            self.go(route);
+        }
     }
 
     fn browse_play_batch_controls(&mut self, ui: &mut egui::Ui, library: &super::library::Library) {
