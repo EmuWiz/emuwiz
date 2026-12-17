@@ -1161,7 +1161,6 @@ fn rollback_transaction_inner(
                 .contains_key(crate::database::organisation_paths::leftover::EXCHANGE_KEY);
         if !already {
             if windows_ok
-                && groups[index].is_none()
                 && matches!(
                     transaction.entries[index].operation,
                     TransactionOperation::RenameMove
@@ -1169,8 +1168,7 @@ fn rollback_transaction_inner(
             {
                 for &next in order[position + 1..].iter().take(UNDO_WINDOW_ENTRIES - 1) {
                     let entry = &mut transaction.entries[next];
-                    if groups[next].is_some()
-                        || !in_scope(&*entry)
+                    if !in_scope(&*entry)
                         || entry.state != EntryState::Applied
                         || !matches!(entry.operation, TransactionOperation::RenameMove)
                     {

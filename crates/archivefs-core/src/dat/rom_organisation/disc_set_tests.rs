@@ -1070,11 +1070,90 @@ mod never_split {
         set_at_source(&s);
     }
 
+    /// A window holding a whole set and another game: EmuWiz stops dead after
+    /// each rename (before the journal records any as done). Recovery settles
+    /// every file from the disk and Undo puts the set and the game back.
+    #[test]
+    fn a_window_with_a_set_stopped_after_any_rename_recovers_and_undoes() {
+        let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
+        for after in 1..=4 {
+            let s = setup(false);
+            test_hook::after_applied(move |count, _| {
+                if count == after {
+                    panic!("stopped dead after rename {after}");
+                }
+            });
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = s.lib.apply(&s.plan, &all_of(&s.plan));
+            }))
+            .is_err();
+            test_hook::clear();
+            assert!(stopped, "after={after}");
+            let journal = std::fs::read_dir(s.lib.journal())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let mut found = crate::dat::rename_apply::read_journal(&journal).unwrap();
+            crate::dat::rename_apply::reconcile::reconcile_recovery(&mut found, &s.lib.journal())
+                .unwrap();
+            assert_eq!(
+                s.lib.undo(&mut found),
+                RollbackResult::FullyRolledBack,
+                "after={after}"
+            );
+            set_at_source(&s);
+            assert!(s.other.exists(), "after={after}");
+        }
+    }
+
+    /// The same for Undo: EmuWiz stops dead after each reverse rename of a
+    /// set and another game put back together. Recovery settles every file from
+    /// the disk and a second Undo finishes, the set whole.
+    #[test]
+    fn an_undo_window_with_a_set_stopped_after_any_rename_recovers_and_finishes() {
+        let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
+        for after in 1..=4 {
+            let s = setup(false);
+            let mut tx = s.lib.apply(&s.plan, &all_of(&s.plan)).unwrap();
+            set_moved(&s);
+            crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(
+                move |count| {
+                    if count == after {
+                        panic!("stopped dead after reverse rename {after}");
+                    }
+                },
+            )));
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = s.lib.undo(&mut tx);
+            }))
+            .is_err();
+            crate::dat::rename_apply::rollback::set_after_reversal_hook(None);
+            assert!(stopped, "after={after}");
+            let journal = std::fs::read_dir(s.lib.journal())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let mut found = crate::dat::rename_apply::read_journal(&journal).unwrap();
+            crate::dat::rename_apply::reconcile::reconcile_recovery(&mut found, &s.lib.journal())
+                .unwrap();
+            assert_eq!(
+                s.lib.undo(&mut found),
+                RollbackResult::FullyRolledBack,
+                "after={after}"
+            );
+            set_at_source(&s);
+            assert!(s.other.exists(), "after={after}");
+        }
+    }
+
     /// A Cancel inside a window of plain renames that follows a started set:
     /// the set is finished, the window's unreached renames stay planned (not
     /// left recorded in flight) and their files are where they were.
     #[test]
     fn cancel_in_a_window_after_a_set_leaves_the_unreached_planned() {
+        let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
         let mut lib = Lib::new();
         let (cue, one, two) = cue_set(&mut lib);
         let others: Vec<PathBuf> = ["Zed1.iso", "Zed2.iso", "Zed3.iso"]
