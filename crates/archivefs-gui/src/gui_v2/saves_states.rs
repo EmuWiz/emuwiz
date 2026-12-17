@@ -199,8 +199,16 @@ pub(super) type NameMatches = std::collections::BTreeMap<
 
 fn matched_by_name(record: &PersistentStateRecord) -> bool {
     record.emulator == StateEmulator::RetroArch
-        && record.state_type == PersistentStateType::SaveState
         && record.game_identity.is_empty()
+        && match record.state_type {
+            PersistentStateType::SaveState => true,
+            // A battery save is listed by name only until its content is
+            // proved to be the game's (then it is Confirmed, not by name).
+            PersistentStateType::NativeSave => record.sram_origin.as_ref().is_none_or(|origin| {
+                origin.state != archivefs_core::sram_provenance::OriginState::Associated
+            }),
+            _ => false,
+        }
 }
 
 /// Worker: the file-name match of every existing RetroArch state that has
@@ -769,6 +777,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             target.as_ref().map_err(|reason| *reason),
                         );
                     } else {
+                        suggest_game_for_save(ui, app, record);
                         choose_game_for_state(ui, app, record);
                         if matches!(
                             record.state_type,
@@ -804,6 +813,107 @@ fn filename_match_note(ui: &mut egui::Ui, app: &mut super::App, record: &Persist
         "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo.",
     );
     choose_game_for_state(ui, app, record);
+}
+
+/// A RetroArch battery save with no game yet: the game its name points to
+/// (or reads like) as a likely match, confirmed in one click and undone in
+/// one. Never verified, never blocked for lack of proof.
+fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
+    use archivefs_core::save_library::state_names::{self, FilenameMatch};
+    if record.state_type != PersistentStateType::NativeSave || !matched_by_name(record) {
+        return;
+    }
+    let remembered = app
+        .saves_states
+        .state_names
+        .states
+        .get(&record.path)
+        .copied();
+    let found = listed_name_match(
+        record,
+        &app.library.games,
+        &app.saves_states.state_names,
+        &app.saves_states.name_matches,
+    );
+    let label = |app: &super::App, id: i64| {
+        app.library
+            .games
+            .iter()
+            .find(|g| g.archive.id == id)
+            .map(|g| format!("{} · {}", g.title, g.platform))
+    };
+    let mut chosen = None;
+    let mut undo = false;
+    if let Some(id) = remembered
+        && let Some(text) = label(app, id)
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Matched to {text} by your choice."));
+            undo = ui.button("Undo").clicked();
+        });
+    } else if let Some(FilenameMatch::Unique(id)) = found
+        && let Some(text) = label(app, id)
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                theme::warning(ui),
+                format!("Likely match: {text} (same file name; not confirmed)."),
+            );
+            if ui.button("Yes, this is its save").clicked() {
+                chosen = Some(id);
+            }
+        });
+    } else if matches!(found, Some(FilenameMatch::Unmatched) | None) {
+        let games: Vec<(i64, String)> = app
+            .library
+            .games
+            .iter()
+            .flat_map(|g| {
+                let stem = g
+                    .archive
+                    .absolute_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                [(g.archive.id, stem), (g.archive.id, g.title.clone())]
+            })
+            .collect();
+        let likely = state_names::likely_games(&record.path, &games);
+        if !likely.is_empty() {
+            ui.colored_label(
+                theme::warning(ui),
+                "Possible games (the name reads alike once tags are ignored; not confirmed):",
+            );
+            for id in likely.into_iter().take(5) {
+                if let Some(text) = label(app, id)
+                    && ui.button(format!("Use {text}")).clicked()
+                {
+                    chosen = Some(id);
+                }
+            }
+        }
+    }
+    if chosen.is_none() && !undo {
+        return;
+    }
+    if app.saves_states.tracking.job.is_some() {
+        app.saves_states.error =
+            Some("EmuWiz is finishing another save step. Try again in a moment.".into());
+        return;
+    }
+    let names = &mut app.saves_states.state_names;
+    if let Some(id) = chosen {
+        names.choose(&record.path, id);
+    }
+    if undo {
+        names.forget(&record.path);
+    }
+    let now = names.game_for_listed(&record.path, &name_candidates(&app.library.games));
+    app.saves_states
+        .name_matches
+        .insert(record.path.clone(), now);
+    let names = app.saves_states.state_names.clone();
+    app.start_save_tracking(super::save_tracking::Job::RememberStateChoices(names));
 }
 
 /// "Choose game…" for an existing RetroArch state matched by file name to
