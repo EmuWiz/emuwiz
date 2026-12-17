@@ -10,7 +10,7 @@
 //! exact content matching against DAT entries.
 //!
 //! Matching is exact on the trimmed system text.  Unknown or unlisted systems
-//! (for example `Commodore C64DTV`, `Sinclair ZX81`, `Acorn Atom`, which has no canonical platform yet) are not
+//! (for example `Commodore C64DTV`, `Sinclair ZX81`, which has no canonical platform) are not
 //! mapped to a neighbouring platform.
 
 use crate::dat::coverage_expectations::{
@@ -29,6 +29,18 @@ struct Row {
 /// aliases into `Apple II`.  BBC Micro and Acorn Electron are separate rows:
 /// a TOSEC name cannot decide between them.
 const ROWS: &[Row] = &[
+    Row {
+        platform: "Acorn Atom",
+        systems: &["Acorn Atom"],
+    },
+    Row {
+        platform: "Acorn Risc PC",
+        systems: &["Acorn Risc PC"],
+    },
+    Row {
+        platform: "PC-98",
+        systems: &["NEC PC-9801", "NEC PC-9821"],
+    },
     Row {
         platform: "Acorn Archimedes",
         systems: &["Acorn Archimedes"],
