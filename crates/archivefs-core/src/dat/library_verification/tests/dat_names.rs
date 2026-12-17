@@ -385,6 +385,8 @@ fn a_verified_match_states_the_recorded_system_until_the_file_changes() {
     assert_eq!(before.current_for(&path), None);
     // The refusal can then say the verified file was changed.
     assert_eq!(before.changed_since_verified(&path), Some("ZX Spectrum"));
+    // And a library loaded after the rewrite names no system for it at all.
+    assert!(system().is_none(), "a fresh load after the rewrite");
     std::fs::remove_file(&path).unwrap();
     assert_eq!(before.current_for(&path), None);
     assert_eq!(before.changed_since_verified(&path), None, "missing");

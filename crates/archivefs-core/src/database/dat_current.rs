@@ -86,22 +86,18 @@ impl VerifiedSystem {
     /// ([`crate::dat::identity::identifies_system`]), from a catalogue of
     /// exactly the recorded one, counts; a disc's other files are not covered
     /// by the stamp, so disc sets never do.
-    fn of(
+    ///
+    /// Decided before any file is looked at; the caller then takes the file's
+    /// stamp, and only a file still unchanged after it counts.
+    fn platform_for(
         saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
         recorded: Option<&str>,
-        path: &std::path::Path,
-    ) -> Option<Self> {
+    ) -> Option<&'static str> {
         let platform = recorded.and_then(crate::canonical_platform_for_alias)?;
-        if !crate::dat::identity::identifies_system(saved)
-            || !saved.disc_members.is_empty()
-            || !names_system(saved, platform)
-        {
-            return None;
-        }
-        let stamp = file_stamp(path)?;
-        // Judged again after the stamp, so the stamp is of the matched file.
-        (saved.file_state_for_path(path) == DiscFileState::Unchanged)
-            .then_some(Self { platform, stamp })
+        (crate::dat::identity::identifies_system(saved)
+            && saved.disc_members.is_empty()
+            && names_system(saved, platform))
+        .then_some(platform)
     }
 }
 
@@ -546,6 +542,13 @@ impl Database {
                 ArchiveFsError::Database(format!("stored DAT evidence is unreadable: {error}"))
             })?);
             let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
+            // One look at the file serves both the judgement and the system
+            // it could establish. The stamp is taken before the state, so it
+            // is the stamp of the file the state was judged on (the same
+            // order the stamp was always taken in). `None` when no system can come
+            // of this row, so no stamp is taken for it.
+            let could_name_system = VerifiedSystem::platform_for(&saved, platform.as_deref());
+            let mut stamped: Option<(DiscFileState, FileStamp)> = None;
             // The query already excludes rows marked stale or missing.
             let (status, summary) = judge_saved_row(
                 &saved,
@@ -559,7 +562,14 @@ impl Database {
                 },
                 || {
                     let (looked, at) = (saved.clone(), path.clone());
-                    gate.ask(&path, move || look_at(&looked, &at))
+                    let wanted = could_name_system.is_some();
+                    let (state, weak, stamp) = gate.ask(&path, move || {
+                        let stamp = if wanted { file_stamp(&at) } else { None };
+                        let (state, weak) = look_at(&looked, &at);
+                        (state, weak, stamp)
+                    })?;
+                    stamped = stamp.map(|stamp| (state.clone(), stamp));
+                    Some((state, weak))
                 },
             );
             if status == SavedDatEvidenceStatus::ContentUnconfirmed {
@@ -610,12 +620,12 @@ impl Database {
             {
                 system_unsettled.insert(archive_id);
             } else if state == LibraryDatState::Verified
-                && let (looked, at) = (saved.clone(), path.clone())
-                && let Some(Some(system)) = gate.ask(&path, move || {
-                    VerifiedSystem::of(&looked, platform.as_deref(), &at)
-                })
+                && let Some(platform) = could_name_system
+                && let Some((DiscFileState::Unchanged, stamp)) = stamped
             {
-                result.verified_systems.insert(archive_id, system);
+                result
+                    .verified_systems
+                    .insert(archive_id, VerifiedSystem { platform, stamp });
             }
             if state == LibraryDatState::Verified {
                 let label = ecosystem
