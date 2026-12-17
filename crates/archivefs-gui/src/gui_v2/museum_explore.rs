@@ -205,6 +205,31 @@ fn choose(
     })
 }
 
+/// Where RetroArch keeps core info files.
+fn info_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders = vec![
+        PathBuf::from("/usr/share/libretro/info"),
+        PathBuf::from("/usr/local/share/libretro/info"),
+    ];
+    if let Some(home) = home {
+        folders.push(home.join(".config/retroarch/info"));
+    }
+    folders
+}
+
+/// Whether the core has an info file beside it or in one of `folders`.
+fn core_info_found(core: &Path, folders: &[PathBuf]) -> bool {
+    let Some(stem) = core.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let info = format!("{stem}.info");
+    core.parent()
+        .into_iter()
+        .map(Path::to_path_buf)
+        .chain(folders.iter().cloned())
+        .any(|folder| folder.join(&info).is_file())
+}
+
 /// A real program (ELF), not a script: a wrapper script would start
 /// RetroArch outside the session's sandbox and settings.
 fn is_elf(path: &Path) -> bool {
@@ -365,7 +390,7 @@ fn disc_in_playlist(playlist: &Path, game: &str) -> Result<PathBuf, String> {
     Ok(playlist.with_file_name(name))
 }
 
-const ARCHIVE_SUFFIXES: [&str; 5] = ["zip", "7z", "rar", "tar", "gz"];
+const ARCHIVE_SUFFIXES: [&str; 3] = ["rar", "tar", "gz"];
 
 pub(super) fn run(
     entry: &KnownDiscovery,
@@ -401,10 +426,11 @@ pub(super) fn run(
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    // A game in a ZIP is taken out into a private temporary folder, only until
-    // the session has its own copy.
+    // A game in a ZIP is taken out into a private temporary folder, and one in
+    // a 7z is read through a read-only mount; either only until the session has
+    // its own copy.
     let mut staged = None;
-    let rom: &Path = if !arcade && extension == "zip" {
+    let rom: &Path = if !arcade && (extension == "zip" || extension == "7z") {
         match archivefs_core::research_launch::stage_zipped_game(&entry.system, rom) {
             Ok(copy) => staged.insert(copy).path(),
             Err(message) => return fail(message),
@@ -453,6 +479,20 @@ pub(super) fn run(
             description: &entry.title,
             code: &n.code,
         });
+    // RetroArch only reads a core's cheat folder when it has the core's info
+    // file; without it the game would start with no cheat and say nothing.
+    if ["fceumm_libretro", "mesen_libretro"].contains(&launch.core.as_str())
+        && cheat.is_some()
+        && matches!(runner, Runner::Native { .. })
+        && !core_info_found(&core, &info_folders(home.as_deref()))
+    {
+        return fail(
+            "This cheat cannot be applied with your system's NES core: RetroArch does not \
+             know that core, so it would ignore the cheat. Install the core in the RetroArch \
+             Flatpak, then try again."
+                .into(),
+        );
+    }
     let state = list_folder
         .filter(|_| {
             entry
@@ -878,17 +918,35 @@ mod tests {
     }
 
     #[test]
+    fn a_core_with_no_info_file_is_found_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let cores = dir.path().join("cores");
+        let info = dir.path().join("info");
+        std::fs::create_dir_all(&cores).unwrap();
+        std::fs::create_dir_all(&info).unwrap();
+        let core = cores.join("fceumm_libretro.so");
+        std::fs::write(&core, b"x").unwrap();
+        let folders = [info.clone()];
+        assert!(!core_info_found(&core, &folders));
+        std::fs::write(info.join("fceumm_libretro.info"), b"x").unwrap();
+        assert!(core_info_found(&core, &folders));
+        std::fs::remove_file(info.join("fceumm_libretro.info")).unwrap();
+        std::fs::write(cores.join("fceumm_libretro.info"), b"x").unwrap();
+        assert!(core_info_found(&core, &[]));
+    }
+
+    #[test]
     fn an_archived_game_is_explained_not_started() {
         let entry: KnownDiscovery = serde_json::from_str(
             r#"{"id":"x","system":"s","game":"g","launch":{"core":"parallel_n64_libretro"}}"#,
         )
         .unwrap();
         let (sender, receiver) = channel();
-        run(&entry, Path::new("/games/pm.7z"), None, |u| {
+        run(&entry, Path::new("/games/pm.rar"), None, |u| {
             let _ = sender.send(u);
         });
         match receiver.try_recv() {
-            Ok(Update::Failed(text)) => assert!(text.contains("inside a .7z archive"), "{text}"),
+            Ok(Update::Failed(text)) => assert!(text.contains("inside a .rar archive"), "{text}"),
             _ => panic!("expected an explanation"),
         }
     }
