@@ -163,7 +163,6 @@ mod whdload_trainer_discovery;
 mod whdload_trainer_storage;
 // ScummVM’s documented gameplay options stay separate from memory-write cheats.
 mod known_discoveries;
-mod user_exhibit;
 mod launch_activation;
 mod scummvm_trainer;
 mod shared_preview;
@@ -174,6 +173,7 @@ mod stella_local;
 mod three_ds_cheat;
 mod tsugaru_local;
 mod user_cheat_import;
+mod user_exhibit;
 mod vice_c64_cheat;
 mod vice_local;
 mod vita3k_local;
@@ -781,10 +781,6 @@ pub use import_safety::{
     ImportSourceKind, ImportTrustState, LocalSafetyScanningState, UNKNOWN_CODE_POLICY,
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
 };
-pub use user_exhibit::{
-    BEHAVIOUR_VERIFIED, CheatExport, ExhibitRefusal, MemoryWrite, VerificationRun,
-    exhibit_from_export,
-};
 pub use known_discoveries::{
     Access as KnownAccess, DiscoveryMatch, ExplorationLevel as KnownExploration, Fit as KnownFit,
     KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
@@ -1178,6 +1174,10 @@ pub use user_cheat_import::{
     UserCheatImportLimits, UserCheatImportReport, UserCheatLibraryGame, UserCheatMatch,
     UserCheatMatchState, UserCheatProvenance, UserCheatSourceOrigin, scan_user_cheat_directory,
     scan_user_cheat_directory_with_limits, scan_user_cheat_file, scan_user_cheat_file_with_limits,
+};
+pub use user_exhibit::{
+    BEHAVIOUR_VERIFIED, CheatExport, ExhibitRefusal, MemoryWrite, VerificationRun,
+    exhibit_from_export,
 };
 pub use vice_c64_cheat::{
     ViceCheatCommand, ViceCheatIdentity, ViceCheatIssue, ViceCheatProjection, ViceCheatReadiness,

@@ -428,8 +428,15 @@ impl State {
                             self.suggested = suggested_catalogues(&rows, &matches, &platform);
                             self.catalogues = ready_catalogues(rows, &platform);
                             // Preselect only one unambiguous eligible choice.
-                            self.choice = (self.catalogues.len() == 1 && self.suggested.is_empty())
-                                .then(|| self.catalogues[0].reference.clone());
+                            self.choice = if self.suggested.is_empty() {
+                                archivefs_core::dat::catalogue_selection::preferred_catalogue(
+                                    &platform,
+                                    &self.catalogues,
+                                )
+                                .map(|index| self.catalogues[index].reference.clone())
+                            } else {
+                                None
+                            };
                             self.inputs = Some(inputs);
                             self.stage = Stage::Choose;
                         }
@@ -476,6 +483,12 @@ impl State {
 /// the configured game folders as trusted roots. Run on the worker.
 pub(super) fn load_inputs() -> Result<Inputs, String> {
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
+    // A catalogue nobody has checked yet is checked now, here on the worker,
+    // instead of being left out of the choice.
+    let _ = crate::dat_catalogue_picker::check_unchecked_catalogues(
+        &AtomicBool::new(false),
+        &mut |_| {},
+    );
     let inventory =
         crate::dat_catalogue_picker::load_inventory_snapshot().map_err(|e| e.to_string())?;
     let trusted = archivefs_core::Config::load_default()
@@ -532,8 +545,9 @@ pub(super) fn choose_for_system_label(platform: &str) -> String {
     format!("Choose a catalogue for {platform}")
 }
 
-/// Why a catalogue is (or is not) already chosen. Only a single eligible
-/// catalogue is preselected; EmuWiz never ranks several against each other.
+/// Why a catalogue is (or is not) already chosen. With several, the one from
+/// the system's primary provider is preselected when it is clearly the best;
+/// otherwise the person is asked.
 pub(super) fn catalogue_choice_note(count: usize, platform: &str) -> String {
     if count == 1 {
         format!("Selected for you: the only catalogue confirmed for {platform}.")

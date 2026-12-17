@@ -1017,3 +1017,60 @@ fn a_confirmed_assignment_persists_across_a_restart() {
         (Some("SNES".to_string()), PlatformProvenance::ChosenByPerson)
     );
 }
+
+/// The owner's case: a catalogue that nobody had checked was left out of the
+/// one-game check. The shared background pass checks it, and then it is
+/// offered.
+#[test]
+fn a_catalogue_that_was_never_checked_is_checked_and_then_offered() {
+    let f = VerifiedGame::new();
+    let platform = f
+        .game()
+        .and_then(|game| archivefs_core::canonical_platform_for_alias(&game.platform))
+        .expect("fixture game has a known system")
+        .to_string();
+    let config_path = f.profile.join("dat_sources.toml");
+    let mut config = load_dat_sources_config_from(&config_path).unwrap();
+    for entry in config.sources.iter_mut().flatten() {
+        entry.platform = Some(platform.clone());
+    }
+    let (mut registry, _) = DatSourceRegistry::from_config(&config);
+    let ids: Vec<String> = registry.entries().iter().map(|e| e.id.clone()).collect();
+    for id in ids {
+        registry.get_mut(&id).unwrap().health = Default::default();
+    }
+    archivefs_core::dat::sources::save_dat_sources_config_to(&config_path, &registry.to_config())
+        .unwrap();
+    let rows = |registry: DatSourceRegistry| {
+        list_installed_catalogues(
+            CatalogueInventorySnapshot {
+                local_registry: registry,
+                managed_sources: Default::default(),
+                managed_root: f.profile.join("managed-dats"),
+            }
+            .inputs(),
+        )
+    };
+    let load = || {
+        let (config, _) =
+            archivefs_core::dat::sources::load_dat_sources_config_with_revision(&config_path)
+                .unwrap();
+        DatSourceRegistry::from_config(&config).0
+    };
+    assert!(
+        ready_catalogues(rows(load()), &platform).is_empty(),
+        "an unchecked catalogue is not offered before the pass"
+    );
+    let outcome = archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
+        &config_path,
+        Default::default(),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(outcome.now_ready >= 1 && outcome.failed.is_empty());
+    assert!(
+        !ready_catalogues(rows(load()), &platform).is_empty(),
+        "after the pass the catalogue is offered"
+    );
+}

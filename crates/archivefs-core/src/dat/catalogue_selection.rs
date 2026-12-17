@@ -46,7 +46,7 @@
 //! * A persisted per-workflow "active catalogue" choice is deliberately
 //!   deferred - see the audit's step 8.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -533,7 +533,127 @@ pub fn list_installed_catalogues(
     rows.retain(|row| seen.insert(row.reference.clone()));
 
     rows.sort_by_key(|row| row.order_tuple());
+    tell_same_names_apart(&mut rows);
     rows
+}
+
+/// Which of several ready catalogues for one system to use without asking:
+/// the one from the system's primary provider (No-Intro for cartridges,
+/// Redump for discs, TOSEC for the older computers) that is not a special
+/// variant (Flux, Bitstream, Digital and the like). Returns an index only when
+/// that leaves exactly one; two equally good catalogues, or none, return
+/// `None` and the person is asked.
+pub fn preferred_catalogue(platform: &str, rows: &[InstalledCatalogueSummary]) -> Option<usize> {
+    use crate::dat::coverage_expectations::{
+        CoverageSourceRole, ExpectedAuthoritativeSource, PlatformCoverageExpectation,
+        expected_authoritative_coverage,
+    };
+    if rows.len() == 1 {
+        return Some(0);
+    }
+    let sources = match expected_authoritative_coverage(Some(platform)) {
+        PlatformCoverageExpectation::ExpectedAuthoritativeSource { source, .. } => {
+            vec![source.source]
+        }
+        PlatformCoverageExpectation::MultipleCandidateSources { sources, .. } => sources
+            .into_iter()
+            .filter(|s| s.role == CoverageSourceRole::Primary)
+            .map(|s| s.source)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let primary: Vec<DatEcosystem> = sources
+        .into_iter()
+        .filter_map(|source| match source {
+            ExpectedAuthoritativeSource::Dat(ecosystem) => Some(ecosystem),
+            _ => None,
+        })
+        .collect();
+    let mut candidates: Vec<usize> = (0..rows.len()).collect();
+    let from_primary: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&i| {
+            rows[i]
+                .ecosystem
+                .confirmed()
+                .is_some_and(|e| primary.contains(e))
+        })
+        .collect();
+    if !from_primary.is_empty() {
+        candidates = from_primary;
+    }
+    let plain: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&i| !is_variant_name(&rows[i].display_name))
+        .collect();
+    if !plain.is_empty() {
+        candidates = plain;
+    }
+    (candidates.len() == 1).then(|| candidates[0])
+}
+
+/// Whether a catalogue's title carries a variant in brackets, ignoring a
+/// trailing version or file note added to tell same-named catalogues apart.
+fn is_variant_name(name: &str) -> bool {
+    let base = match name.rfind(" (") {
+        Some(at) if name[at..].contains("file ") || name[at..].contains("version ") => &name[..at],
+        _ => name,
+    };
+    base.contains('(')
+}
+
+/// Catalogues that share a display name (a pack can hold several DATs with
+/// the same title) get the facts that differ added in brackets: version,
+/// kind, import date, and the file they came from. A catalogue whose name is
+/// unique is untouched, so nothing else about a row changes.
+pub(crate) fn tell_same_names_apart(rows: &mut [InstalledCatalogueSummary]) {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        groups
+            .entry(row.display_name.to_lowercase())
+            .or_default()
+            .push(index);
+    }
+    for indexes in groups.into_values().filter(|group| group.len() > 1) {
+        let parts = |row: &InstalledCatalogueSummary| -> [Option<String>; 4] {
+            [
+                row.revision.as_ref().map(|r| format!("version {r}")),
+                row.variant.confirmed().map(|v| v.label().to_owned()),
+                row.imported_or_retrieved_at.map(|t| {
+                    format!(
+                        "added {}",
+                        crate::format_unix_timestamp_utc(t as i64)
+                            .get(..10)
+                            .unwrap_or("")
+                    )
+                }),
+                row.technical_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| format!("file {}", n.to_string_lossy())),
+            ]
+        };
+        let all: Vec<[Option<String>; 4]> = indexes.iter().map(|&i| parts(&rows[i])).collect();
+        // A kind of fact is shown only where it tells the rows apart.
+        let differs: [bool; 4] =
+            std::array::from_fn(|kind| all.iter().any(|row| row[kind] != all[0][kind]));
+        for (&index, facts) in indexes.iter().zip(&all) {
+            let mut shown: Vec<&str> = (0..4)
+                .filter(|&kind| differs[kind])
+                .filter_map(|kind| facts[kind].as_deref())
+                .collect();
+            if shown.is_empty() {
+                // Nothing differs but the identity: show the file at least.
+                shown.extend(facts.iter().flatten().map(String::as_str).last());
+            }
+            if !shown.is_empty() {
+                rows[index].display_name =
+                    format!("{} ({})", rows[index].display_name, shown.join(", "));
+            }
+        }
+    }
 }
 
 fn summarise_local(entry: &DatSourceEntry) -> InstalledCatalogueSummary {
