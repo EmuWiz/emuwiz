@@ -662,7 +662,7 @@ pub(crate) fn human_time(unix_seconds: Option<i64>) -> String {
     match unix_seconds {
         None => "not recorded".to_string(),
         Some(seconds) => {
-            let iso = archivefs_core::database::format_unix_timestamp_utc(seconds);
+            let iso = archivefs_core::format_unix_timestamp_utc(seconds);
             // 2026-12-17T10:30:00Z -> 2026-12-17 10:30 UTC
             format!("{} {} UTC", &iso[..10], &iso[11..16])
         }
