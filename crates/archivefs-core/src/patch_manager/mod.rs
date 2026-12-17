@@ -164,6 +164,7 @@ mod whdload_trainer_storage;
 // ScummVM’s documented gameplay options stay separate from memory-write cheats.
 mod known_discoveries;
 mod launch_activation;
+mod launch_memory;
 mod scummvm_trainer;
 mod shared_preview;
 mod shared_transaction;
@@ -795,6 +796,7 @@ pub use known_discoveries::{
 pub use launch_activation::{
     ActivationMethod, ActivationStep, LaunchMethod, MAME as EXPLORE_MAME, MAX_FRAME, runner_can,
 };
+pub use launch_memory::{LaunchMemory, cht_text as launch_memory_cht_text, memory_support};
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,
     discover_local_retroarch_cheat_file,
