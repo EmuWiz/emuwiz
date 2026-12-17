@@ -947,7 +947,15 @@ impl App {
         Some(context)
     }
 
+    /// The live VMU screen, offered only while a listener is attached.
+    fn vmu_entry(&mut self, ui: &mut egui::Ui) {
+        if self.vmu_window.available() && ui.button("Show live VMU screen").clicked() {
+            self.vmu_window.open();
+        }
+    }
+
     fn saves_states(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
+        self.vmu_entry(ui);
         if self.saves_states.inventory.is_none() && !self.saves_states.loading {
             self.start_saves_inventory();
         }
@@ -2929,6 +2937,7 @@ impl App {
         // drawn above it, which pushed the title and Play off small windows.
         // The shared page scroller carries this page, so its title scrolls too.
         ui.vertical(|ui| {
+            self.vmu_entry(ui);
             if self.moved_game == Some(id) {
                 ui.group(|ui| {
                     ui.strong("This game has moved");
