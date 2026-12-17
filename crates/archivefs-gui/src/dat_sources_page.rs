@@ -3359,6 +3359,9 @@ pub(crate) struct DatSourcesPageState {
     native_verification_busy: bool,
     /// What is on disk, as last read or last written.
     saved: DatSourceRegistry,
+    /// A background check of never-checked catalogues, started after a
+    /// download, update or import finished. Sends once when it is done.
+    catalogue_check: Option<std::sync::mpsc::Receiver<()>>,
     /// The exact file `saved` was read from or written as. Every save is
     /// refused unless the file still holds it, so an edit made elsewhere is
     /// never silently overwritten. `None` when the file could not be read.
@@ -3394,11 +3397,6 @@ pub(crate) struct DatSourcesPageState {
     /// run, this session. `None` until one has run at least once, and reset
     /// to `None` at the start of the next run and on Revert.
     last_validate_all_summary: Option<ValidateAllSummary>,
-    /// How many catalogues were registered when the automatic check last
-    /// looked: it looks again only when that number changes (an import).
-    auto_validation_looked_at: Option<usize>,
-    /// The running validation was started automatically (not by a button).
-    auto_validating: bool,
     audit: Option<Box<DatAuditOutcome>>,
     audit_error: Option<String>,
     /// What the last audit skipped on remote storage, and how to run that
@@ -3735,8 +3733,7 @@ impl DatSourcesPageState {
             validations: BTreeMap::new(),
             diagnostic_groups: BTreeMap::new(),
             last_validate_all_summary: None,
-            auto_validation_looked_at: None,
-            auto_validating: false,
+            catalogue_check: None,
             audit: None,
             audit_error: None,
             remote_offer: None,
@@ -3812,6 +3809,49 @@ impl DatSourcesPageState {
     /// Compared as serialised configuration, because that is exactly what a
     /// save would write: an edit that round-trips to the same document is
     /// genuinely not a change.
+    /// After a download, update or import finishes, checks the catalogues
+    /// nobody has checked yet, so nobody has to press Validate. Runs the
+    /// shared pass on a worker (never this thread) against this page's own
+    /// list, and only for catalogues whose file exists. The pass saves under
+    /// the list's revision check, so it never overwrites a newer change.
+    pub(super) fn start_catalogue_check(&mut self) {
+        if self.catalogue_check.is_some() || self.load_error.is_some() {
+            return;
+        }
+        let path = self.config_path.clone();
+        let limits = self.limits;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.catalogue_check = Some(receiver);
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let _ = archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
+                &path,
+                limits,
+                &cancel,
+                &mut |_| {},
+            );
+            let _ = sender.send(());
+        });
+    }
+
+    /// When the check is done, takes up what it saved, unless the page has
+    /// unsaved edits of its own (those are never replaced).
+    fn poll_catalogue_check(&mut self) -> bool {
+        let Some(receiver) = self.catalogue_check.as_ref() else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            _ => {
+                self.catalogue_check = None;
+                if !self.is_dirty() && !self.is_busy() {
+                    self.reload_setup();
+                }
+                true
+            }
+        }
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         self.draft.to_config() != self.saved.to_config()
     }
@@ -4179,19 +4219,18 @@ impl DatSourcesPageState {
             self.identity_enrichment_completed = true;
         }
         changed |= self.poll_managed_dat_job();
+        changed |= self.poll_catalogue_check();
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
         // Surface (and reconcile) interrupted transactions on every frame so the
         // recovery banner appears as soon as the page is entered.
         self.refresh_recovery();
-        changed |= self.auto_validate_unchecked();
         let Some(job) = self.job.as_mut() else {
             return changed;
         };
         let mut finished = false;
         let mut arcade_setup_ready = false;
-        let mut auto_validation_ready = false;
         // Read the clock once per drain pass. Every queued message was produced
         // between this pass and the last one, so they all share one elapsed
         // value; timestamping each message afresh would make a drained backlog
@@ -4346,9 +4385,6 @@ impl DatSourcesPageState {
                         // owns the checked drafts again.
                         arcade_setup_ready = true;
                     }
-                    if std::mem::take(&mut self.auto_validating) {
-                        auto_validation_ready = true;
-                    }
                     changed = true;
                     finished = true;
                 }
@@ -4467,11 +4503,6 @@ impl DatSourcesPageState {
             self.job = None;
             if arcade_setup_ready {
                 self.finish_arcade_setup();
-            }
-            if auto_validation_ready {
-                // The check only recorded each catalogue's health; save it so
-                // verification elsewhere sees the catalogues as checked.
-                self.save();
             }
         }
         changed
@@ -6336,9 +6367,7 @@ impl DatSourcesPageState {
                 self.managed_statuses
                     .insert(managed_source_key(&message.source_id), status);
                 self.managed_job = None;
-                // A download or update finished: look again for catalogues
-                // that now need their check.
-                self.auto_validation_looked_at = None;
+                self.start_catalogue_check();
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
@@ -6904,34 +6933,6 @@ impl DatSourcesPageState {
             platform_display,
             bulk: None,
         });
-    }
-
-    /// Checks the catalogues that have never been checked, or changed since,
-    /// whenever the number registered changes: an unchecked catalogue cannot be used for verifying
-    /// a game, and nobody should have to know that. A failure stays visible
-    /// on its row for a person to look at. Waits while anything else runs or
-    /// unsaved edits exist.
-    fn auto_validate_unchecked(&mut self) -> bool {
-        if self.is_busy() || self.is_dirty() {
-            return false;
-        }
-        let registered = self.draft.entries().len();
-        if self.auto_validation_looked_at == Some(registered) {
-            return false;
-        }
-        self.auto_validation_looked_at = Some(registered);
-        let unchecked = self.draft.sorted_all().into_iter().any(|entry| {
-            entry.kind == DatSourceKind::File
-                && entry.enabled
-                && (entry.health.current_header().is_none()
-                    || entry.health.is_stale_for(&entry.path, entry.kind))
-        });
-        if !unchecked {
-            return false;
-        }
-        self.start_validate_matching(true);
-        self.auto_validating = self.job.is_some();
-        self.auto_validating
     }
 
     /// Validates every currently configured source, sequentially, on one

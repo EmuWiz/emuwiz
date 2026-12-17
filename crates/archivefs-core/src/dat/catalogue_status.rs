@@ -368,8 +368,12 @@ pub fn top_line(statuses: &[FamilyStatus]) -> String {
     }
     if by_hand > 0 {
         parts.push(format!(
-            "{by_hand} need you to download a file ({} their providers offer no automatic download)",
-            if by_hand == 1 { "its provider offers" } else { "their providers offer" }
+            "{by_hand} need you to download a file ({} no automatic download)",
+            if by_hand == 1 {
+                "its provider offers"
+            } else {
+                "their providers offer"
+            }
         ));
     }
     parts.join("; ") + "."
