@@ -486,6 +486,8 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/collections.rs", 6),
     ("database/confirmed_folders.rs", 1),
     ("database/dat_current.rs", 8),
+    // Read-only, by archive id: the saved archive-member identity.
+    ("database/member_key.rs", 1),
     ("database/discovery_import.rs", 4),
     ("database/forget_missing.rs", 7),
     ("database/missing_cleanup.rs", 9),

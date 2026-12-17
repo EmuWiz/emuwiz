@@ -279,7 +279,7 @@ fn weak_storage_match(
 /// The SHA-1 of the game a verified row is about, from what it already saved.
 /// Not known for a disc container matched by its tracks, or when the
 /// catalogue's checksum leaves out a header the file has.
-fn verified_content_sha1(
+pub(super) fn verified_content_sha1(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
 ) -> Option<String> {
     let algorithm = saved.hash_evidence.matched_algorithm.as_deref()?;
