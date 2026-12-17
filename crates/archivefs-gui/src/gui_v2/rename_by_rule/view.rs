@@ -200,7 +200,7 @@ fn names_panel(
         }
     };
     ui.label(
-        egui::RichText::new(hint)
+        egui::RichText::new(format!("{hint} {}", method_example(state.kind)))
             .size(page_kit::SMALL)
             .color(blue::SECONDARY_TEXT),
     );
@@ -223,10 +223,8 @@ fn names_panel(
                 set_setup_open(ui, false);
             }
         });
-        if !has_games {
-            ui.label(
-                egui::RichText::new("Choose games or a platform first.").size(page_kit::SMALL),
-            );
+        if let Some(why) = preview_blocked_reason(busy, has_games) {
+            ui.label(egui::RichText::new(why).size(page_kit::SMALL));
         }
     });
     progress_and_result(ui, state, busy, actions);
@@ -531,6 +529,54 @@ fn rename_button(ui: &mut egui::Ui, ready: usize, busy: bool, actions: &mut Card
             actions.confirm = true;
         }
     });
+    if let Some(why) = rename_blocked_reason(ready, busy) {
+        ui.label(
+            egui::RichText::new(why)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+    }
+}
+
+/// Why "Preview names" cannot be pressed, and what to do, or `None`.
+fn preview_blocked_reason(busy: bool, has_games: bool) -> Option<&'static str> {
+    if busy {
+        Some("EmuWiz is still working. When it finishes (or you cancel it), you can preview.")
+    } else if !has_games {
+        Some("Choose games or a platform first, then press Preview names.")
+    } else {
+        None
+    }
+}
+
+/// Why the Rename button cannot be pressed, and what to do, or `None`.
+fn rename_blocked_reason(ready: usize, busy: bool) -> Option<&'static str> {
+    if busy {
+        Some("EmuWiz is still working. Rename is available again when it finishes.")
+    } else if ready == 0 {
+        Some(
+            "Nothing is ready yet. Press Preview names, then tick the games you want \
+             (a game that cannot be renamed says why in its row).",
+        )
+    } else {
+        None
+    }
+}
+
+/// A real before and after for each way of choosing names.
+fn method_example(kind: RuleKind) -> &'static str {
+    match kind {
+        RuleKind::FindReplace => {
+            "Example: find \"_\" replace with \" \": \"Super_Mario_Land.gb\" becomes \"Super Mario Land.gb\"."
+        }
+        RuleKind::Template => {
+            "Example: \"{title} [{platform}]\": \"sml.gb\" becomes \"Super Mario Land [Game Boy].gb\"."
+        }
+        RuleKind::Cleanup => "Example: \"Super__Mario_Land .gb\" becomes \"Super Mario Land.gb\".",
+        RuleKind::Catalogue => {
+            "Example: \"sml.gb\", once checked against a catalogue, becomes \"Super Mario Land (World).gb\"."
+        }
+    }
 }
 
 /// Nothing is renamed until this is answered.
@@ -1213,5 +1259,52 @@ fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
         && super::check_games::show(ui, state, unchecked.len(), state.busy())
     {
         actions.check_games = true;
+    }
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::*;
+
+    #[test]
+    fn every_unavailable_button_says_why_and_what_to_do() {
+        assert!(
+            preview_blocked_reason(true, true)
+                .unwrap()
+                .contains("still working")
+        );
+        assert!(
+            preview_blocked_reason(false, false)
+                .unwrap()
+                .contains("Choose games")
+        );
+        assert_eq!(preview_blocked_reason(false, true), None);
+        assert!(
+            rename_blocked_reason(0, false)
+                .unwrap()
+                .contains("Preview names")
+        );
+        assert!(
+            rename_blocked_reason(5, true)
+                .unwrap()
+                .contains("still working")
+        );
+        assert_eq!(rename_blocked_reason(3, false), None);
+    }
+
+    #[test]
+    fn each_naming_method_has_a_real_example() {
+        for kind in [
+            RuleKind::FindReplace,
+            RuleKind::Template,
+            RuleKind::Cleanup,
+            RuleKind::Catalogue,
+        ] {
+            let example = method_example(kind);
+            assert!(
+                example.starts_with("Example:") && example.contains("becomes"),
+                "{example}"
+            );
+        }
     }
 }

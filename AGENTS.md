@@ -306,6 +306,37 @@ fixture directory for generated test data. Never drop generated files in the
 repository root. Do not add broad `*.bin`, `*.sys`, or wildcard ignore rules
 that could hide legitimate fixtures.
 
+## Storage hygiene (owner 2026-12-17, permanent)
+
+The development machine's main disk must stay usable (aim for 250 GB free). These
+practices apply to every agent and session. They protect the "treasure" first: Museum
+discoveries, research, evidence, recipes, screenshots, tools, local commits and stashes,
+unmerged work, real games, BIOS, saves and memory cards, production databases and
+configurations, and useful backups and rollback versions. None of it is ever disposable.
+
+1. **Preserve useful commits regularly.** Push work-in-progress commits to a branch (or
+   `git bundle` them into your ledger folder with SHA-256s) as you go. A commit that
+   exists only in a local reflog is not preserved.
+2. **Reuse stable worktrees.** One worktree per line, reused between tasks. Do not create
+   a new worktree for each small task; check for an existing one first.
+3. **Release finished caches.** When a task is truly finished, run
+   `scripts/cargo-iso --finish-task --task <own>`. Keep the warm cache of a worktree you
+   still build in, so nothing is rebuilt from cold.
+4. **Approved disposable categories are managed automatically**, with the existing hooks
+   and checks unchanged: verified idle reproducible compilation caches, synthetic
+   performance-test data, and obsolete merged worktrees (each after its reflog and
+   worktree check). A new category needs one consolidated owner proposal.
+5. **Preserve valuable research immediately** in permanent storage (versioned scripts,
+   recipes and notes; large evidence in a private, backed-up folder with a checksum
+   manifest). No permanent feature or recipe may depend on a temporary scratchpad path.
+6. **Pin an active line's cache.** While a line is actively developing, pin its cache with
+   `emuwiz-cargo-retention pin --reason active-development` and release the pin when the line
+   stops. Only disposable compiler output is ever cleaned automatically; nothing else.
+7. **No duplicate test environments.** Do not keep several copies of the same program
+   bundle, profile clone or extracted game copy. Reuse a test profile instead of copying it
+   again. Keep one preserved program set per accepted head and one scratch profile per
+   active task, and record what remains.
+
 ## Commits
 
 Keep one coherent responsibility per commit where practical. Report starting

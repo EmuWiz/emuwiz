@@ -65,6 +65,8 @@ pub(crate) fn append_dat_attention(
             "Read-only evidence; use the existing DAT review and verification workflows.".into();
         item.provenance = "Recorded DAT inventory, catalogue identity and set-audit evidence; no filesystem scan or automatic fix.".into();
         item.affected_count = row.counts.local;
+        item.why_it_matters = "Games on this system are only checked against a catalogue EmuWiz can trust. Until this is sorted out, results for these games may be incomplete.".into();
+        item.action_required = severity != AttentionSeverity::Warning;
         snapshot.insert(item);
     }
     for authority in data
@@ -84,6 +86,8 @@ pub(crate) fn append_dat_attention(
         item.source_records.push(authority.source.id.clone());
         item.recommended_action = "Review platform assignment in DAT Sources".into();
         item.recoverability = "No changes made; authority assignment requires review.".into();
+        item.why_it_matters =
+            "A catalogue that is not linked to a system cannot be used to check any games.".into();
         item.provenance =
             "Recorded DAT source configuration and imported inventory metadata.".into();
         snapshot.insert(item);
@@ -607,9 +611,18 @@ pub(crate) fn show_needs_attention_page(
                                 },
                             );
                             ui.strong(&item.title);
+                            if let Some(platform) = &item.platform {
+                                ui.weak(format!("· {platform}"));
+                            }
                         });
                         if !item.summary.is_empty() {
                             ui.label(&item.summary);
+                        }
+                        if !item.why_it_matters.is_empty() {
+                            ui.label(format!("Why it matters: {}", item.why_it_matters));
+                        }
+                        if !item.action_required {
+                            ui.weak("Nothing for you to do; this is for information.");
                         }
                         if item.affected_count > 0 {
                             ui.label(format!(
@@ -617,6 +630,18 @@ pub(crate) fn show_needs_attention_page(
                                 item.affected_count,
                                 if item.affected_count == 1 { "" } else { "s" }
                             ));
+                        }
+                        if !item.sample.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "Which ones ({} shown)",
+                                item.sample.len()
+                            ))
+                            .id_salt(("attention-sample", &item.id))
+                            .show(ui, |ui| {
+                                for name in &item.sample {
+                                    ui.label(name);
+                                }
+                            });
                         }
                         if !item.recommended_action.is_empty() {
                             ui.label(

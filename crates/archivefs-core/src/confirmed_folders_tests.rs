@@ -287,6 +287,58 @@ fn bulk_preview_lists_folder_systems_with_exclusions_and_conflicts() {
 }
 
 #[test]
+fn a_bulk_confirmation_reports_progress_and_a_cancel_takes_everything_back() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut lib = Lib::new();
+    // More than two write batches, so progress and a cancel are both visible.
+    let games = WRITE_BATCH * 2 + 10;
+    let ids: Vec<i64> = (0..games)
+        .map(|n| lib.game(&format!("C64/G{n}.tap"), Some((C64, "folder_alias"))))
+        .collect();
+    let folder = lib.root.join("C64");
+    let cancel = AtomicBool::new(false);
+
+    // A full run reports after every written batch and ends at the total.
+    let mut seen = Vec::new();
+    let done = confirm_with_progress(
+        &mut lib.db,
+        &lib.store,
+        &[(folder.clone(), C64.into())],
+        &cancel,
+        &mut |p| seen.push(p),
+    )
+    .unwrap();
+    assert_eq!((done.confirmed, done.cancelled), (games, false));
+    assert_eq!(seen.len(), 3);
+    let last = seen.last().unwrap();
+    assert_eq!((last.done, last.total), (games, games));
+    undo(&mut lib.db, &lib.store, std::slice::from_ref(&folder)).unwrap();
+
+    // Cancelled part-way (after the first batch was written): nothing stays
+    // confirmed, no rule is kept.
+    let mut count = 0;
+    let stopped = confirm_with_progress(
+        &mut lib.db,
+        &lib.store,
+        &[(folder.clone(), C64.into())],
+        &cancel,
+        &mut |_| {
+            count += 1;
+            if count == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+    assert!(stopped.cancelled);
+    assert_eq!(stopped.confirmed, 0);
+    for id in ids {
+        assert_eq!(lib.current(id), pair(C64, "folder_alias"));
+    }
+    assert!(load(&lib.store).unwrap().rules.is_empty());
+}
+
+#[test]
 fn review_names_the_games_in_the_way_with_plain_evidence_and_is_bounded() {
     let mut lib = Lib::new();
     lib.game("C64/A.tap", Some((C64, "folder_alias")));

@@ -154,6 +154,8 @@ pub struct Applied {
     /// Games in a folder further in that is named for another system: that
     /// folder is its own, as the preview shows, and they are left as they are.
     pub own_folder: Vec<PathBuf>,
+    /// The person stopped it: everything it had set was taken back.
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +173,56 @@ pub fn confirm(
     store: &Path,
     folders: &[(PathBuf, String)],
 ) -> crate::Result<Applied> {
+    let rules = save_rules_for(store, folders)?;
+    apply_rules(database, &rules.rules)
+}
+
+/// How far a bulk confirmation has got, for a progress bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmProgress {
+    /// Games looked at so far, across every folder.
+    pub done: usize,
+    /// Games to look at in all (known once each folder is listed).
+    pub total: usize,
+    /// Games given the system so far.
+    pub confirmed: usize,
+}
+
+/// [`confirm`] for a large folder: reports progress after every game and
+/// stops when `cancel` is set. Stopping takes back everything the run set
+/// and the new rules, so a cancelled run leaves nothing half-done (the
+/// result has `cancelled` set). Run it on a worker; undo stays available
+/// afterwards through [`undo`].
+pub fn confirm_with_progress(
+    database: &mut Database,
+    store: &Path,
+    folders: &[(PathBuf, String)],
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(ConfirmProgress),
+) -> crate::Result<Applied> {
+    let before = load(store)?;
+    let rules = save_rules_for(store, folders)?;
+    let mut applied = apply_rules_with(database, &rules.rules, Some((cancel, progress)))?;
+    if applied.cancelled {
+        let touched: Vec<PathBuf> = folders.iter().map(|(folder, _)| folder.clone()).collect();
+        undo(database, store, &touched)?;
+        // Rules that were there before this run come back as they were.
+        let mut kept = load(store)?;
+        for rule in &before.rules {
+            if !kept.rules.iter().any(|r| r.folder == rule.folder) {
+                kept.rules.push(rule.clone());
+            }
+        }
+        if kept != load(store)? {
+            save(store, &kept)?;
+            apply_rules(database, &kept.rules)?;
+        }
+        applied.confirmed = 0;
+    }
+    Ok(applied)
+}
+
+fn save_rules_for(store: &Path, folders: &[(PathBuf, String)]) -> crate::Result<Rules> {
     let mut rules = load(store)?;
     let now = crate::dat::sources::now_unix();
     for (folder, platform) in folders {
@@ -196,7 +248,7 @@ pub fn confirm(
     }
     rules.version = 1;
     save(store, &rules)?;
-    apply_rules(database, &rules.rules)
+    Ok(rules)
 }
 
 /// Takes back each folder's confirmation: the rule goes, and every game it
@@ -240,7 +292,21 @@ pub fn apply(database: &mut Database, store: &Path) -> crate::Result<Applied> {
 }
 
 fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied> {
+    apply_rules_with(database, rules, None)
+}
+
+type Watch<'a> = (
+    &'a std::sync::atomic::AtomicBool,
+    &'a mut dyn FnMut(ConfirmProgress),
+);
+
+fn apply_rules_with(
+    database: &mut Database,
+    rules: &[Rule],
+    mut watch: Option<Watch<'_>>,
+) -> crate::Result<Applied> {
     let mut applied = Applied::default();
+    let (mut done, mut total) = (0usize, 0usize);
     let mut active = Vec::new();
     for rule in rules {
         match state(rule) {
@@ -281,7 +347,16 @@ fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied
         // Written a batch at a time: one commit per game would take minutes
         // on a large folder and keep every other screen from reading the
         // library meanwhile.
+        total += to_confirm.len();
         for (index, batch) in to_confirm.chunks(WRITE_BATCH).enumerate() {
+            // A cancel takes effect between batches: what was written so far
+            // is reported, so the caller can take exactly that back.
+            if let Some((cancel, _)) = watch.as_mut()
+                && cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                applied.cancelled = true;
+                return Ok(applied);
+            }
             if index > 0 {
                 std::thread::sleep(BATCH_PAUSE);
             }
@@ -304,6 +379,14 @@ fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied
                         })
                     }
                 }
+            }
+            done += batch.len();
+            if let Some((_, report)) = watch.as_mut() {
+                report(ConfirmProgress {
+                    done,
+                    total,
+                    confirmed: applied.confirmed,
+                });
             }
         }
     }
