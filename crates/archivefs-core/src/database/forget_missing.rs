@@ -1355,17 +1355,17 @@ fn stale(why: &str) -> ArchiveFsError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ReceiptState {
+pub(super) enum ReceiptState {
     Pending,
     Applied,
     Undone,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct TableSnapshot {
-    table: String,
-    columns: Vec<String>,
-    rows: Vec<Vec<Value>>,
+pub(super) struct TableSnapshot {
+    pub(super) table: String,
+    pub(super) columns: Vec<String>,
+    pub(super) rows: Vec<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1377,10 +1377,15 @@ struct ForgetReceipt {
     tables: Vec<TableSnapshot>,
 }
 
-fn dump(connection: &Connection, table: &str, column: &str, ids: &str) -> Result<TableSnapshot> {
+pub(super) fn dump(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    ids: &str,
+) -> Result<TableSnapshot> {
     let mut stmt = connection
         .prepare(&format!(
-            "SELECT * FROM {table} WHERE {column} IN ({ids}) ORDER BY rowid"
+            "SELECT * FROM {table} WHERE {column} IN ({ids}) ORDER BY 1"
         ))
         .map_err(|e| db_error("snapshot rows", e))?;
     let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
@@ -1411,14 +1416,14 @@ fn dump(connection: &Connection, table: &str, column: &str, ids: &str) -> Result
     })
 }
 
-fn decode_blob(value: &Value) -> Vec<u8> {
+pub(super) fn decode_blob(value: &Value) -> Vec<u8> {
     let hex = value.get("blob").and_then(Value::as_str).unwrap_or("");
     (0..hex.len() / 2)
         .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
         .collect()
 }
 
-fn to_sql(value: &Value) -> rusqlite::types::Value {
+pub(super) fn to_sql(value: &Value) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
     match value {
         Value::Null => Sql::Null,

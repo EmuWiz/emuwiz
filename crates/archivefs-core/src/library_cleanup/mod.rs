@@ -343,7 +343,9 @@ mod tests {
             fs::create_dir_all(games.join(folder)).unwrap();
             for number in 0..count {
                 fs::write(
-                    games.join(folder).join(format!("game {number}.zip")),
+                    games
+                        .join(folder)
+                        .join(format!("{folder} game {number}.zip")),
                     format!("{folder} {number}"),
                 )
                 .unwrap();
