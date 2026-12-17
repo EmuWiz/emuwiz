@@ -395,3 +395,69 @@ fn a_confirmation_counts_at_launch_only_while_its_folder_is_on_the_same_storage(
     std::fs::write(&lib.store, "not json").unwrap();
     assert!(!still_applies(&lib.store, &game, C64));
 }
+
+/// How many write transactions have committed to the database file: SQLite
+/// raises the file change counter (header bytes 24..28) once per commit in
+/// the rollback-journal mode EmuWiz uses.
+fn commits(db_path: &Path) -> u32 {
+    let header = std::fs::read(db_path).unwrap();
+    u32::from_be_bytes(header[24..28].try_into().unwrap())
+}
+
+#[test]
+fn a_big_folder_is_confirmed_and_undone_in_batches_not_one_commit_per_game() {
+    let mut lib = Lib::new();
+    let games = WRITE_BATCH * 2 + 50;
+    let ids: Vec<i64> = (0..games)
+        .map(|n| lib.game(&format!("C64/Game{n:04}.tap"), Some((C64, "folder_alias"))))
+        .collect();
+    let folder = lib.root.join("C64");
+    let path = lib.db.path().to_path_buf();
+
+    let before = commits(&path);
+    let done = confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    let confirm_commits = commits(&path) - before;
+    assert_eq!(done.confirmed, games);
+    assert!(
+        confirm_commits <= 4,
+        "{games} games took {confirm_commits} commits; one per game keeps every other screen locked out"
+    );
+    assert!(
+        ids.iter()
+            .all(|id| lib.current(*id) == pair(C64, CONFIRMED_FOLDER_SOURCE))
+    );
+
+    let before = commits(&path);
+    let changed = undo(&mut lib.db, &lib.store, &[folder]).unwrap();
+    let undo_commits = commits(&path) - before;
+    assert_eq!(changed, games);
+    assert!(
+        undo_commits <= 4,
+        "{games} games took {undo_commits} commits to take back"
+    );
+    assert!(
+        ids.iter()
+            .all(|id| lib.current(*id) == pair(C64, "folder_alias"))
+    );
+}
+
+#[test]
+fn a_failing_batch_is_rolled_back_whole() {
+    let mut lib = Lib::new();
+    let id = lib.game("C64/One.tap", Some((C64, "folder_alias")));
+    let result: crate::Result<()> = lib.db.write_batch(|db| {
+        db.confirm_folder_platform(id, C64)?;
+        Err(crate::ArchiveFsError::Database("stop".into()))
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        lib.current(id),
+        pair(C64, "folder_alias"),
+        "nothing half-done"
+    );
+    // And the database is usable afterwards.
+    assert_eq!(
+        lib.db.confirm_folder_platform(id, C64).unwrap(),
+        ConfirmOutcome::Confirmed
+    );
+}

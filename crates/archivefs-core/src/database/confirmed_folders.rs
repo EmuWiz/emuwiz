@@ -118,6 +118,38 @@ impl Database {
         Ok(games)
     }
 
+    /// Runs `work` as ONE write transaction, however many writes it makes.
+    ///
+    /// A bulk change made one game at a time commits (and syncs the journal)
+    /// once per game: thousands of tiny lock-and-sync cycles that take far
+    /// longer than the work and keep other screens from reading the library
+    /// ("database is locked"). Inside a transaction a game's own write is a
+    /// nested savepoint, so it still succeeds or fails alone. Callers keep a
+    /// batch to [`WRITE_BATCH`] games and pause between batches.
+    ///
+    /// Inside a transaction already, `work` simply runs in it.
+    pub fn write_batch<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if !self.connection.is_autocommit() {
+            return work(self);
+        }
+        self.connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| db_error("failed to start a write batch", error))?;
+        match work(self) {
+            Ok(value) => {
+                if let Err(error) = self.connection.execute_batch("COMMIT") {
+                    let _ = self.connection.execute_batch("ROLLBACK");
+                    return Err(db_error("failed to commit a write batch", error));
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
     /// Records `platform` as confirmed for this game's folder, unless the
     /// person chose a system for the game itself or stronger evidence says
     /// otherwise. Never replaces a stronger row.
@@ -195,6 +227,11 @@ impl Database {
         Ok(was_confirmed)
     }
 }
+
+/// The most games written in one transaction by a bulk change.
+pub const WRITE_BATCH: usize = 200;
+/// How long a bulk change lets other readers in between batches.
+pub const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// A path stored as bytes, or as text by older versions.
 fn path_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<PathBuf> {
