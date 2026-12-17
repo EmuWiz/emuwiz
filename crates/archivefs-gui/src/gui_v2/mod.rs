@@ -158,6 +158,7 @@ mod platform_aliases_page;
 mod platform_families;
 mod platforms_wizzy;
 mod played_page;
+mod plays_best;
 mod problem_actions;
 mod problems;
 mod profile_settings_preview;
