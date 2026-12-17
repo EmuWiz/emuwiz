@@ -23,6 +23,7 @@ fn nav(label: &str, id: &str) -> Next {
     Next {
         label: label.to_string(),
         target: Target::Nav(id.to_string()),
+        op: None,
     }
 }
 

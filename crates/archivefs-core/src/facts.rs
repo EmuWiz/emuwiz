@@ -41,6 +41,26 @@ pub enum Target {
 pub struct Next {
     pub label: String,
     pub target: Target,
+    /// A Cheat Finder step to run, in the text form EXCALIBUR's Finder session
+    /// accepts (for example `narrow decreased-by 1`). Only set on a button
+    /// that runs a step; the page hands it to the Finder session, which asks
+    /// for confirmation and can restore. `None` for a plain page button.
+    pub op: Option<String>,
+}
+
+/// The text forms of a Finder step that Mr Wizzy may offer (agreed with
+/// EXCALIBUR). Anything else is not offered, so no button promises a search
+/// the Finder cannot run.
+pub fn is_finder_op(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        ["start", "unknown"] => true,
+        ["start", "exact", v] => !v.is_empty(),
+        ["narrow", "changed" | "same" | "increased" | "decreased"] => true,
+        ["narrow", "increased-by" | "decreased-by", n] => n.parse::<i64>().is_ok(),
+        ["type", "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "f32"] => true,
+        _ => false,
+    }
 }
 
 /// What kind of claim a fact is, so answers can say how far to trust it.
@@ -133,6 +153,12 @@ struct NextRow {
 }
 
 #[derive(Deserialize)]
+struct OpRow {
+    label: String,
+    op: String,
+}
+
+#[derive(Deserialize)]
 struct Row {
     id: String,
     topic: String,
@@ -153,6 +179,9 @@ struct Row {
     /// Goal scripts only: the plain-English reason for the step.
     #[serde(default)]
     why: Option<String>,
+    /// Buttons that run a Cheat Finder step (see [`Next::op`]).
+    #[serde(default)]
+    ops: Vec<OpRow>,
     /// Goal scripts only: what to do in the Cheat Finder.
     #[serde(default)]
     finder: Option<String>,
@@ -313,8 +342,19 @@ fn next_of(row: &Row) -> Vec<Next> {
             Some(Next {
                 label: n.label.clone(),
                 target,
+                op: None,
             })
         })
+        .chain(
+            row.ops
+                .iter()
+                .filter(|o| is_finder_op(&o.op))
+                .map(|o| Next {
+                    label: o.label.clone(),
+                    target: Target::Action("run-finder-op".to_string()),
+                    op: Some(o.op.clone()),
+                }),
+        )
         .collect()
 }
 
@@ -598,6 +638,50 @@ mod tests {
                 .filter(|f| f.kind == FactKind::ThisGame)
                 .all(|f| f.evidence.is_some())
         );
+    }
+
+    #[test]
+    fn every_offered_finder_step_is_one_the_finder_accepts() {
+        for ok in [
+            "start unknown",
+            "start exact 7",
+            "narrow decreased-by 1",
+            "narrow same",
+            "type u16",
+        ] {
+            assert!(is_finder_op(ok), "{ok}");
+        }
+        for bad in [
+            "narrow between 1 2",
+            "scan pointers",
+            "type u128",
+            "narrow decreased-by x",
+            "",
+        ] {
+            assert!(!is_finder_op(bad), "{bad}");
+        }
+        for r in rows() {
+            for o in &r.ops {
+                assert!(is_finder_op(&o.op), "{}: {}", r.id, o.op);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tip_offers_a_button_that_runs_a_step_and_a_plain_tip_does_not() {
+        let tips = answer("cheat-assistant.search-fallback", &ctx(None));
+        let runs: Vec<&str> = tips.next.iter().filter_map(|n| n.op.as_deref()).collect();
+        assert!(runs.contains(&"narrow decreased-by 1"));
+        assert!(runs.contains(&"type u16"));
+        assert!(
+            tips.next
+                .iter()
+                .filter(|n| n.op.is_some())
+                .all(|n| n.target == Target::Action("run-finder-op".into()))
+        );
+        // A page button never carries a step.
+        let page = answer("nes-core", &ctx(Some("nes")));
+        assert!(page.next.iter().all(|n| n.op.is_none()));
     }
 
     #[test]
