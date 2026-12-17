@@ -188,14 +188,33 @@ pub fn rows_with<P: UpdateMetadataProvider>(
     installations: &[EmulatorInstallation],
     provider: &mut P,
 ) -> Vec<UpdateCentreRow> {
+    rows_with_prefs(
+        installations,
+        provider,
+        &crate::emulator_channel_prefs::ChannelPrefs::default(),
+    )
+}
+
+/// [`rows_with`] following each installation's remembered channel, if the
+/// person chose one. The choice changes which releases are looked at and what
+/// the row reports as `channel_pref`; nothing else.
+pub fn rows_with_prefs<P: UpdateMetadataProvider>(
+    installations: &[EmulatorInstallation],
+    provider: &mut P,
+    prefs: &crate::emulator_channel_prefs::ChannelPrefs,
+) -> Vec<UpdateCentreRow> {
     installations
         .iter()
         .map(|installation| {
+            let id = installation.executable_path.to_string_lossy();
+            let channel = prefs.effective(&id, installation.channel);
             let result = compare_installation(
                 installation,
-                provider.latest(installation.emulator, installation.channel),
+                provider.latest(installation.emulator, channel),
             );
-            row_for(installation, result)
+            let mut row = row_for(installation, result);
+            row.channel_pref = channel;
+            row
         })
         .collect()
 }
@@ -209,6 +228,36 @@ pub fn check_all() -> Vec<UpdateCentreRow> {
         &inventory.installations,
         &mut OfficialMetadataProvider::default(),
     )
+}
+
+/// True when the installation's program is in use right now, so the Update
+/// Centre can warn before an update would interrupt a game. `install_id` is
+/// the installation's executable path. Unknown (processes EmuWiz may not
+/// inspect) counts as "maybe running": the caller must not update silently.
+#[must_use]
+pub fn running_games_for(install_id: &str) -> bool {
+    running_games_in(install_id, std::path::Path::new("/proc"))
+}
+
+/// [`running_games_for`] against an explicit process-table root (test seam).
+#[must_use]
+pub(crate) fn running_games_in(install_id: &str, proc_root: &std::path::Path) -> bool {
+    !matches!(
+        crate::emulator_update::probe_executable_quiescence_at(
+            std::path::Path::new(install_id),
+            proc_root
+        ),
+        crate::emulator_update::QuiescenceEvidence::Stopped
+    )
+}
+
+/// What an update in progress reports; the UI reads it every frame.
+#[derive(Debug, Default)]
+pub struct UpdateProgress {
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub total: std::sync::atomic::AtomicU64,
+    /// 0 idle, 1 downloading, 2 verifying, 3 installing, 4 done, 5 failed.
+    pub state: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(test)]
@@ -234,6 +283,69 @@ mod tests {
         }])
         .installations
         .remove(0)
+    }
+
+    #[test]
+    fn a_running_program_is_reported_and_an_uninspectable_table_never_means_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("emu");
+        std::fs::write(&file, b"x").unwrap();
+        // A process table that shows the program running: running.
+        let proc = dir.path().join("proc");
+        std::fs::create_dir(&proc).unwrap();
+        let pid = proc.join("123");
+        std::fs::create_dir(&pid).unwrap();
+        std::os::unix::fs::symlink(&file, pid.join("exe")).unwrap();
+        std::fs::write(pid.join("cmdline"), b"other\0").unwrap();
+        assert!(running_games_in(file.to_str().unwrap(), &proc));
+        // A table that cannot be read at all is "maybe running", never stopped,
+        // whatever the machine's own /proc looks like.
+        assert!(running_games_in(
+            file.to_str().unwrap(),
+            &dir.path().join("no-such-proc")
+        ));
+    }
+
+    #[test]
+    fn a_remembered_channel_decides_which_releases_are_looked_at_and_is_reported() {
+        struct Asked(Vec<BuildChannel>);
+        impl UpdateMetadataProvider for Asked {
+            fn latest(
+                &mut self,
+                _emulator: InventoryEmulator,
+                channel: BuildChannel,
+            ) -> Result<
+                crate::emulator_update::AvailableVersion,
+                crate::emulator_update::MetadataError,
+            > {
+                self.0.push(channel);
+                Err(crate::emulator_update::MetadataError::Offline(
+                    "test".into(),
+                ))
+            }
+        }
+        let one = install(
+            InventoryEmulator::Pcsx2,
+            "/home/u/Applications/PCSX2/p.AppImage",
+            InstallationType::AppImage,
+        );
+        let other = install(
+            InventoryEmulator::Pcsx2,
+            "/home/u/Applications/PCSX2-b/p.AppImage",
+            InstallationType::AppImage,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channels.json");
+        let id = one.executable_path.to_string_lossy().into_owned();
+        let prefs =
+            crate::emulator_channel_prefs::ChannelPrefs::set(&path, &id, BuildChannel::Nightly)
+                .unwrap();
+        let mut asked = Asked(Vec::new());
+        let rows = rows_with_prefs(&[one, other.clone()], &mut asked, &prefs);
+        assert_eq!(asked.0[0], BuildChannel::Nightly);
+        assert_eq!(asked.0[1], other.channel);
+        assert_eq!(rows[0].channel_pref, BuildChannel::Nightly);
+        assert_eq!(rows[1].channel_pref, other.channel);
     }
 
     #[test]

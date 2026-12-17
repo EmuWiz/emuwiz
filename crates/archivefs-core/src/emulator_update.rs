@@ -235,6 +235,37 @@ pub trait UpdateDownloader {
 #[derive(Default)]
 pub struct HttpsUpdateDownloader;
 
+/// Hosts a release asset download may legitimately be redirected to: GitHub
+/// answers an asset URL with a redirect to its own download hosts.
+const REDIRECT_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "githubusercontent.com",
+];
+const MAX_UPDATE_REDIRECTS: usize = 4;
+
+/// The next URL after a redirect, or why it is refused. HTTPS only, no
+/// credentials or fragments, and only the allowlisted GitHub download hosts.
+pub(crate) fn next_redirect_hop(current: &str, location: &str) -> Result<String, String> {
+    let base = url::Url::parse(current).map_err(|e| e.to_string())?;
+    let next = base.join(location).map_err(|e| e.to_string())?;
+    if next.scheme() != "https"
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.fragment().is_some()
+    {
+        return Err("redirect is not a plain HTTPS address".into());
+    }
+    if !next
+        .host_str()
+        .is_some_and(|host| REDIRECT_HOSTS.contains(&host))
+    {
+        return Err("redirect leaves the official GitHub download hosts".into());
+    }
+    Ok(next.to_string())
+}
+
 impl UpdateDownloader for HttpsUpdateDownloader {
     fn download(&mut self, url: &str, destination: &mut File) -> Result<(), UpdateExecutionError> {
         if !url.starts_with("https://") {
@@ -242,23 +273,49 @@ impl UpdateDownloader for HttpsUpdateDownloader {
                 "only HTTPS sources are allowed".into(),
             ));
         }
+        // Redirects are followed by hand, one validated hop at a time: an
+        // official asset URL redirects to GitHub's download hosts.
         let agent = crate::http_agent::config(|builder| {
             builder
                 .https_only(true)
                 .max_redirects(0)
+                .http_status_as_error(false)
                 .timeout_global(Some(UPDATE_TIMEOUT))
         })
         .new_agent();
-        let mut response = agent
-            .get(url)
-            .call()
-            .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
-        if !(200..300).contains(&response.status().as_u16()) {
-            return Err(UpdateExecutionError::Download(format!(
-                "HTTP {}",
-                response.status()
-            )));
+        let mut current = url.to_string();
+        let mut response = None;
+        for _ in 0..=MAX_UPDATE_REDIRECTS {
+            let reply = agent
+                .get(&current)
+                .header(
+                    "User-Agent",
+                    concat!("archivefs/", env!("CARGO_PKG_VERSION")),
+                )
+                .call()
+                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+            let status = reply.status().as_u16();
+            if (300..400).contains(&status) {
+                let location = reply
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| {
+                        UpdateExecutionError::Download("redirect without a location".into())
+                    })?
+                    .to_string();
+                current = next_redirect_hop(&current, &location)
+                    .map_err(UpdateExecutionError::Download)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(UpdateExecutionError::Download(format!("HTTP {status}")));
+            }
+            response = Some(reply);
+            break;
         }
+        let mut response =
+            response.ok_or_else(|| UpdateExecutionError::Download("too many redirects".into()))?;
         let output = destination;
         let mut limited = response.body_mut().as_reader().take(MAX_UPDATE_BYTES + 1);
         let copied = std::io::copy(&mut limited, output)
@@ -2255,6 +2312,23 @@ mod tests {
             checked_unix_seconds: 1,
         }
     }
+    #[test]
+    fn a_github_asset_redirect_is_followed_only_to_github_download_hosts() {
+        let start = "https://github.com/o/r/releases/download/v1/a.AppImage";
+        assert_eq!(
+            next_redirect_hop(start, "https://release-assets.githubusercontent.com/x?y=1").unwrap(),
+            "https://release-assets.githubusercontent.com/x?y=1"
+        );
+        for bad in [
+            "http://objects.githubusercontent.com/x",
+            "https://evil.example/x",
+            "https://user:pw@github.com/x",
+            "https://objects.githubusercontent.com.evil.example/x",
+        ] {
+            assert!(next_redirect_hop(start, bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn statuses_are_channel_aware() {
         assert_eq!(
