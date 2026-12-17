@@ -203,3 +203,52 @@ fn attention_summary_limit_is_explicit_and_preserves_blockers() {
         0
     );
 }
+
+#[test]
+fn an_item_carries_a_bounded_sample_plain_dates_and_a_bulk_fix() {
+    let make = |id: &str, platform: Option<&str>, fix: Option<(&str, &str)>, count: u64| {
+        let mut item = AttentionItem::new(
+            id.into(),
+            AttentionCategory::Dat,
+            AttentionSeverity::ActionNeeded,
+            id.into(),
+            AttentionDestination::DatReview,
+        );
+        item.platform = platform.map(str::to_owned);
+        item.affected_count = count;
+        item.auto_fix = fix.map(|(key, label)| AutoFix {
+            key: key.into(),
+            label: label.into(),
+        });
+        item
+    };
+    let mut first = make("a", Some("C64"), Some(("relink", "Fix all")), 30);
+    first.set_sample((0..50).map(|n| format!("Game {n}")));
+    first.first_detected = Some(1_700_000_000);
+    assert_eq!(first.sample.len(), ATTENTION_SAMPLE_LIMIT);
+    assert_eq!(first.affected_count, 30, "the total is not the sample");
+    assert_eq!(first.first_detected_text(), "2023-11-14T22:13:20Z");
+    assert_eq!(first.last_observed_text(), "");
+    assert!(first.action_required);
+
+    let mut snapshot = AttentionSnapshot::default();
+    snapshot.insert(first);
+    snapshot.insert(make("b", Some("Amiga"), Some(("relink", "Fix all")), 12));
+    snapshot.insert(make("c", None, None, 1));
+
+    let fixes = snapshot.bulk_fixes();
+    assert_eq!(fixes.len(), 1);
+    assert_eq!((fixes[0].items, fixes[0].affected), (2, 42));
+    let groups = snapshot.by_platform();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[&None].len(), 1);
+
+    let info = AttentionItem::new(
+        "i".into(),
+        AttentionCategory::Dat,
+        AttentionSeverity::Info,
+        "i".into(),
+        AttentionDestination::DatReview,
+    );
+    assert!(!info.action_required);
+}
