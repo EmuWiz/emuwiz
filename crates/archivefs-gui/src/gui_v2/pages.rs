@@ -1491,7 +1491,11 @@ impl App {
                 return;
             }
             if let Some(target) = chosen {
-                self.quick_target(target);
+                if target == super::quick_actions::QuickTarget::CleanUp {
+                    super::library_cleanup_ui::open(ui.ctx());
+                } else {
+                    self.quick_target(target);
+                }
             }
         } else {
             ui.heading(title);
