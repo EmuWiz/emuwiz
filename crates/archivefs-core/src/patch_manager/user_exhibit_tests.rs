@@ -196,3 +196,56 @@ fn every_refusal_has_a_plain_sentence() {
         assert!(r.say().ends_with('.'));
     }
 }
+
+#[test]
+fn what_the_cheat_finder_exports_is_read_by_the_importer() {
+    use crate::cheat_finder::cheat_export as finder;
+    let theirs = finder::CheatExport {
+        version: finder::VERSION,
+        stage: 3,
+        system: "Nintendo - Nintendo 64".into(),
+        game: "Shadows of the Empire".into(),
+        revision: "USA, V1.2".into(),
+        rom_sha1: ROM.into(),
+        rom_member_sha1: Some("ab".repeat(20)),
+        core: "parallel_n64_libretro".into(),
+        core_sha256: CORE.into(),
+        emulator: "RetroArch 1.22.2".into(),
+        code: String::new(),
+        memory: vec![finder::MemoryWrite {
+            region: "RDRAM".into(),
+            address: 0x800D_098B,
+            ty: "u8".into(),
+            value: 1,
+            kind: "freeze".into(),
+        }],
+        short_title: "Developer menu".into(),
+        unlocks: "A menu opens in a level.".into(),
+        steps: vec!["Start a new game.".into(), "Hold Z and R.".into()],
+        code_applied: "power-on".into(),
+        restore: "Close the session: nothing was written.".into(),
+        category: "developer-menu".into(),
+        verified_with: finder::VerifiedWith {
+            script: "sote-zr-v1".into(),
+            control_png: "control.png".into(),
+            code_png: "code.png".into(),
+            core_sha256: CORE.into(),
+            at: 1_797_000_000,
+        },
+    };
+    let json = finder::to_json(&theirs);
+    let ours: CheatExport = serde_json::from_str(&json).expect("the importer reads the export");
+    let entry = exhibit_from_export(&ours).expect("a verified memory cheat is an exhibit");
+    assert_eq!(entry.sha1, ROM);
+    assert_eq!(entry.kind, "memory");
+    assert!(
+        entry.launch.is_none(),
+        "no button until Explore renders memory writes"
+    );
+    assert_eq!(entry.evidence, vec!["control.png", "code.png"]);
+    // The same export without a zip member reads the same way.
+    let mut plain = theirs;
+    plain.rom_member_sha1 = None;
+    let again: CheatExport = serde_json::from_str(&finder::to_json(&plain)).unwrap();
+    assert!(exhibit_from_export(&again).is_ok());
+}
