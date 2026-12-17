@@ -429,6 +429,118 @@ pub fn preview_with(
     Ok(found.into_values().collect())
 }
 
+/// The most games listed per kind for one folder's review: enough to see what
+/// is in the way, never the whole of a very large folder.
+pub const SAMPLE_LIMIT: usize = 20;
+
+/// Why a game is in the way of confirming its folder, in terms a person
+/// recognises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// The file's format is not one this system uses.
+    FileFormat,
+    /// Its folder's name points at another system.
+    FolderName,
+    /// The person chose a system for this game alone.
+    OwnChoice,
+    /// A verified catalogue (DAT) entry matched it to another system.
+    VerifiedCatalogue,
+    /// The file's own structure or header says another system.
+    FileHeader,
+    /// Another source (such as a RomM library) names another system.
+    OtherSource,
+}
+
+impl Evidence {
+    /// A plain sentence fragment for the review list.
+    pub fn plain(self) -> &'static str {
+        match self {
+            Self::FileFormat => "its file format is not used by this system",
+            Self::FolderName => "its folder is named for another system",
+            Self::OwnChoice => "you chose another system for this game",
+            Self::VerifiedCatalogue => "a verified catalogue matched it to another system",
+            Self::FileHeader => "the file itself says it belongs to another system",
+            Self::OtherSource => "another source names a different system",
+        }
+    }
+
+    pub(crate) fn of(source: &str) -> Self {
+        match source {
+            crate::database::MANUAL_PLATFORM_SOURCE => Self::OwnChoice,
+            crate::database::VERIFIED_DAT_PLATFORM_SOURCE
+            | crate::database::DAT_ROMM_AGREEMENT_SOURCE => Self::VerifiedCatalogue,
+            crate::database::ARCHIVE_MEMBER_PLATFORM_SOURCE => Self::FileHeader,
+            s if from_folder(s) => Self::FolderName,
+            s if s.contains("header") || s.contains("structure") => Self::FileHeader,
+            _ => Self::OtherSource,
+        }
+    }
+}
+
+/// One game named in a folder's review, with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleGame {
+    pub path: PathBuf,
+    /// The system it has instead, when it has one.
+    pub other_platform: Option<String>,
+    pub evidence: Evidence,
+}
+
+/// A bounded sample of the games a folder's confirmation leaves alone, each
+/// kind capped at [`SAMPLE_LIMIT`]; the counts in [`Candidate`] stay the full
+/// totals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewSamples {
+    /// Left as they are: stronger evidence, or the person's own choice.
+    pub conflicts: Vec<SampleGame>,
+    /// Left out: the file format does not fit the system.
+    pub left_out: Vec<SampleGame>,
+    /// In a folder named for another system: not offered.
+    pub mixed: Vec<SampleGame>,
+}
+
+/// Reads the games under `folder` and names up to [`SAMPLE_LIMIT`] of each
+/// kind that confirming `platform` would not change, with the evidence for
+/// each. Read-only; reads no game file. It reads the folder's rows, so call
+/// it from a worker, never the GUI thread.
+pub fn review_samples(
+    database: &Database,
+    folder: &Path,
+    platform: &str,
+) -> crate::Result<ReviewSamples> {
+    let mut samples = ReviewSamples::default();
+    for game in database.games_in_folder(folder)? {
+        let Some((other, source)) = &game.current else {
+            continue;
+        };
+        if other == platform {
+            if !format_fits(game.direct, &game.path, platform)
+                && samples.left_out.len() < SAMPLE_LIMIT
+            {
+                samples.left_out.push(SampleGame {
+                    path: game.path,
+                    other_platform: None,
+                    evidence: Evidence::FileFormat,
+                });
+            }
+            continue;
+        }
+        let target = match (from_folder(source), in_own_folder(&game, folder, platform)) {
+            (true, true) => continue,
+            (true, false) => &mut samples.mixed,
+            (false, _) => &mut samples.conflicts,
+        };
+        if target.len() < SAMPLE_LIMIT {
+            target.push(SampleGame {
+                path: game.path,
+                other_platform: Some(other.clone()),
+                evidence: Evidence::of(source),
+            });
+        }
+    }
+    Ok(samples)
+}
+
 /// Whether a system came from a folder: its name, a person's own name for
 /// it, or a source folder's default.
 fn from_folder(source: &str) -> bool {
