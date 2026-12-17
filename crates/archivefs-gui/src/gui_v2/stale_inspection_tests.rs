@@ -229,12 +229,12 @@ fn an_incomplete_inspection_withdraws_verified_in_the_blue_library_until_a_resca
     assert_eq!(game.identity_summary(), "Verified");
     let strings = painted_library(library);
     assert!(has(&strings, "Verified"), "{strings:?}");
-    // The stale-inspection warning is gone. The Library's own "Rescan Library"
+    // The stale-inspection warning is gone. The Library's own "Search for Games"
     // action button is always there and is not that warning.
     assert!(
         !strings
             .iter()
-            .any(|value| value != "Rescan Library" && value.contains("Rescan")),
+            .any(|value| value != "Search for Games" && value.contains("Rescan")),
         "{strings:?}"
     );
 }
