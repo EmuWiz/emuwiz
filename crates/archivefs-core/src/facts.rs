@@ -479,9 +479,11 @@ mod tests {
             games: Some(3),
             ..Default::default()
         };
-        assert!(about_collection(&given)
-            .iter()
-            .all(|f| f.kind == FactKind::ThisMachine));
+        assert!(
+            about_collection(&given)
+                .iter()
+                .all(|f| f.kind == FactKind::ThisMachine)
+        );
     }
 
     #[test]
@@ -555,11 +557,12 @@ mod tests {
             .iter()
             .find(|f| f.statement.contains("0x00CE"))
             .unwrap();
-        assert!(y
-            .evidence
-            .as_deref()
-            .unwrap()
-            .contains("direct write reverted"));
+        assert!(
+            y.evidence
+                .as_deref()
+                .unwrap()
+                .contains("direct write reverted")
+        );
     }
 
     #[test]
@@ -575,10 +578,11 @@ mod tests {
     fn a_verified_fact_gives_a_known_answer_with_its_source() {
         let a = answer("nes-core", &ctx(Some("nes")));
         assert_eq!(a.confidence, Confidence::Known);
-        assert!(a
-            .facts
-            .iter()
-            .all(|f| !f.source.is_empty() && !f.id.is_empty()));
+        assert!(
+            a.facts
+                .iter()
+                .all(|f| !f.source.is_empty() && !f.id.is_empty())
+        );
         assert!(a.facts.iter().any(|f| f.id == "core.fceumm-is-mesen"));
         assert!(a.text.contains("Mesen"));
         assert_eq!(a.next[0].target, Target::Nav("emulators".into()));

@@ -166,9 +166,11 @@ mod tests {
             unavailable_games: Some(1),
             ..Default::default()
         };
-        assert!(suggestions(&unread, "emulators")
-            .iter()
-            .all(|s| s.id != "situation.no-emulators"));
+        assert!(
+            suggestions(&unread, "emulators")
+                .iter()
+                .all(|s| s.id != "situation.no-emulators")
+        );
         assert!(crate::facts::about_collection(&CollectionSummary::default()).is_empty());
     }
 

@@ -4,7 +4,7 @@
 //! left unset, so Mr Wizzy says nothing about it instead of guessing.
 use archivefs_core::facts::CollectionSummary;
 
-use super::library::Library;
+use super::library::{IdentityContext, Library};
 
 /// The collection as the loaded library describes it. Before a library is
 /// loaded everything stays unset.
@@ -56,16 +56,23 @@ mod tests {
 
     #[test]
     fn the_counts_come_straight_from_the_loaded_library() {
-        let mut library = Library::default();
-        library.sources = 1;
-        library.unavailable.insert("NES".into(), 3);
-        library.unavailable.insert("SNES".into(), 2);
-        library.platforms.insert("NES".into(), 10);
-        library.platforms.insert("Saturn".into(), 4);
-        library.identity_context.inventory = Some(ReferenceInventory {
-            platforms: ["nes".to_string()].into_iter().collect(),
+        let library = Library {
+            sources: 1,
+            unavailable: [("NES".to_string(), 3), ("SNES".to_string(), 2)]
+                .into_iter()
+                .collect(),
+            platforms: [("NES".to_string(), 10), ("Saturn".to_string(), 4)]
+                .into_iter()
+                .collect(),
+            identity_context: IdentityContext {
+                inventory: Some(ReferenceInventory {
+                    platforms: ["nes".to_string()].into_iter().collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
             ..Default::default()
-        });
+        };
         let s = collection_summary(&library);
         assert_eq!(s.unavailable_games, Some(5));
         assert_eq!(s.systems_without_catalogue, Some(1));
@@ -73,9 +80,11 @@ mod tests {
 
     #[test]
     fn an_unreadable_or_unplaceable_catalogue_list_proves_nothing() {
-        let mut library = Library::default();
-        library.sources = 1;
-        library.platforms.insert("NES".into(), 1);
+        let mut library = Library {
+            sources: 1,
+            platforms: [("NES".to_string(), 1)].into_iter().collect(),
+            ..Default::default()
+        };
         assert_eq!(collection_summary(&library).systems_without_catalogue, None);
         library.identity_context.inventory = Some(ReferenceInventory {
             has_unattributed: true,
