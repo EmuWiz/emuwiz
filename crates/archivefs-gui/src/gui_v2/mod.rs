@@ -179,6 +179,7 @@ pub(crate) use r2_rename::validate_selection_for_test;
 mod card_picture;
 mod computer_play;
 mod disc_play_settings;
+mod game_enhancements_card;
 #[cfg(test)]
 mod installed_game_guard_tests;
 mod keep_progress_view;
@@ -624,6 +625,7 @@ pub(super) struct App {
     arcade_compat_panel: arcade_compat_panel::State,
     classic_trainers: classic_trainers::State,
     recording_integrity: recording_integrity::State,
+    game_enhancements: game_enhancements_card::State,
     game_detail_facts: game_detail_facts::State,
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
@@ -809,6 +811,7 @@ impl App {
             arcade_compat_panel: arcade_compat_panel::State::default(),
             classic_trainers: classic_trainers::State::default(),
             recording_integrity: recording_integrity::State::default(),
+            game_enhancements: Default::default(),
             game_detail_facts: game_detail_facts::State::default(),
             // The candidate walk runs on the worker at the first Preview, never
             // on the GUI thread at start-up (Night Watch S06-02).
@@ -1082,6 +1085,7 @@ impl App {
         }
         self.collections.library_changed(&self.library);
         self.recording_integrity.clear();
+        self.game_enhancements.clear();
         // Remembered pages may name a game by an older catalogue
         // entry; point them at the current copy.
         let before = self.router.current.game();

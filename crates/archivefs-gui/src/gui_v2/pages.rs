@@ -314,6 +314,7 @@ impl App {
     }
     pub(super) fn show(&mut self, context: &egui::Context) {
         self.recording_integrity.retain_route(&self.router.current);
+        self.game_enhancements.retain_route(&self.router.current);
         // Presentation only: a no-op unless the Simple v1 preference changed.
         if self.simple.apply_zoom_shortcuts(context) {
             self.preferences_dirty = Some(std::time::Instant::now());
@@ -3002,6 +3003,7 @@ impl App {
                                 self.detail_readiness(ui, game);
                             });
                             super::satellaview_card::show(ui, game);
+                            self.game_enhancements.show(ui, game);
                             self.detail_museum(ui, game);
                             super::game_detail_blue::side_card(ui, "", |ui| {
                                 self.detail_readiness_notes(ui, game, latest_verification.as_deref());
@@ -3112,6 +3114,7 @@ impl App {
                 });
             }
             if blue {
+                self.game_enhancements.show(ui, game);
                 super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
             }
             self.detail_body(ui, game, &key);
