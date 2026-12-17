@@ -26,6 +26,7 @@ pub mod backup;
 pub mod discovery;
 pub mod external_tools;
 pub mod gamecube;
+pub mod n64_pak;
 mod ps1;
 mod ps2;
 mod ps2_icon;
