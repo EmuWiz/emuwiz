@@ -1,48 +1,13 @@
 //! "Plays best with X. Why?": the one row that tells a person which emulator
 //! suits this game for what they want to do, with plain-English choices.
 //!
-//! The data comes from `archivefs_core::emulator_recommendation` (APOLLO). Until
-//! that lands, the `shape` module mirrors its agreed fields so the row can be
-//! built and tested; swapping it for the core types is a one-line `use`.
+//! The data comes from `archivefs_core::emulator_recommendation` (APOLLO).
 //! The row never writes a preference: it only reports what was chosen.
 #![allow(dead_code)]
 
 use eframe::egui;
 
-/// Mirror of the agreed `emulator_recommendation` shape (replaced by core).
-pub(super) mod shape {
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Choice {
-        pub emulator: String,
-        pub core: Option<String>,
-        /// The Update Centre row key (the executable path).
-        pub install_id: Option<String>,
-        pub installed: bool,
-        pub needs_update: bool,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum Action {
-        PlayWithPreferred,
-        PlayWithRecommended,
-        ExploreWith(Choice),
-        Install(Choice),
-        UpdateCore(Choice),
-        FixCompatibility(String),
-        Why,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Recommendation {
-        pub preferred: Option<Choice>,
-        pub recommended: Choice,
-        pub differs: bool,
-        pub why: String,
-        pub technical: Vec<(String, String)>,
-        pub actions: Vec<Action>,
-        pub save_note: Option<String>,
-    }
-}
+use archivefs_core::emulator_recommendation as shape;
 use shape::{Action, Choice, Recommendation};
 
 /// What the person pressed. The page decides what to do with it; none of
