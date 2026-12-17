@@ -163,6 +163,7 @@ mod whdload_trainer_discovery;
 mod whdload_trainer_storage;
 // ScummVM’s documented gameplay options stay separate from memory-write cheats.
 mod known_discoveries;
+mod user_exhibit;
 mod launch_activation;
 mod scummvm_trainer;
 mod shared_preview;
@@ -779,6 +780,10 @@ pub use import_safety::{
     ActiveContentDisposition, ActiveContentPolicy, ImportConsentSummary, ImportInspectionState,
     ImportSourceKind, ImportTrustState, LocalSafetyScanningState, UNKNOWN_CODE_POLICY,
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
+};
+pub use user_exhibit::{
+    BEHAVIOUR_VERIFIED, CheatExport, ExhibitRefusal, MemoryWrite, VerificationRun,
+    exhibit_from_export,
 };
 pub use known_discoveries::{
     Access as KnownAccess, DiscoveryMatch, ExplorationLevel as KnownExploration, Fit as KnownFit,
