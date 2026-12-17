@@ -351,11 +351,11 @@ fn apply_rules_with(
         for (index, batch) in to_confirm.chunks(WRITE_BATCH).enumerate() {
             // A cancel takes effect between batches: what was written so far
             // is reported, so the caller can take exactly that back.
-            if let Some((cancel, _)) = watch.as_mut() {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    applied.cancelled = true;
-                    return Ok(applied);
-                }
+            if let Some((cancel, _)) = watch.as_mut()
+                && cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                applied.cancelled = true;
+                return Ok(applied);
             }
             if index > 0 {
                 std::thread::sleep(BATCH_PAUSE);

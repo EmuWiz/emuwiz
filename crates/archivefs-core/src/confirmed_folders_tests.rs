@@ -312,7 +312,7 @@ fn a_bulk_confirmation_reports_progress_and_a_cancel_takes_everything_back() {
     assert_eq!(seen.len(), 3);
     let last = seen.last().unwrap();
     assert_eq!((last.done, last.total), (games, games));
-    undo(&mut lib.db, &lib.store, &[folder.clone()]).unwrap();
+    undo(&mut lib.db, &lib.store, std::slice::from_ref(&folder)).unwrap();
 
     // Cancelled part-way (after the first batch was written): nothing stays
     // confirmed, no rule is kept.
