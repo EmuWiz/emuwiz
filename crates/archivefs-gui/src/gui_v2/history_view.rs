@@ -2052,11 +2052,11 @@ impl super::App {
         }
 
         // Specialised record types (ScummVM trainers, bezels) share one fold
-        // instead of each getting its own prominent section. It opens by
-        // itself when a single game's history is shown.
+        // instead of each getting its own prominent section. It starts open so
+        // these records are never hidden; the player can fold it away.
         if let Some(workflows) = self.native_workflows.as_mut() {
             egui::CollapsingHeader::new("Specialised records (ScummVM trainers, bezels)")
-                .default_open(scoped_game.is_some())
+                .default_open(true)
                 .show(ui, |ui| {
                     if trainer_scope_available {
                         workflows.show_scummvm_trainer_history(ui, game_path.as_deref());

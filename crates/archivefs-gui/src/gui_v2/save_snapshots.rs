@@ -427,7 +427,15 @@ pub(super) fn pre_cheat_undo(
 /// unproved-owner confirm, a verified backup first and Undo.
 pub(super) fn filename_target(record: &PersistentStateRecord, game: &Game) -> SnapshotTarget {
     SnapshotTarget {
-        location: save_location(record, SaveArtifactType::SaveState),
+        location: save_location(
+            record,
+            if record.state_type == PersistentStateType::SaveState {
+                SaveArtifactType::SaveState
+            } else {
+                // A battery save matched by name: never guessed as SRAM.
+                SaveArtifactType::Other
+            },
+        ),
         emulator: record.emulator,
         game_identity: String::new(),
         platform: game.platform.clone(),
