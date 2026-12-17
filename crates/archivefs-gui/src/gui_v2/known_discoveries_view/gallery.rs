@@ -129,6 +129,7 @@ pub(super) fn picture(
     folder: Option<&std::path::Path>,
     id: &str,
     name: Option<&str>,
+    caption: &str,
     height: f32,
 ) {
     let size = egui::vec2(ui.available_width(), height);
@@ -145,16 +146,34 @@ pub(super) fn picture(
             let target = egui::Rect::from_center_size(frame.center(), size * scale);
             egui::Image::new((texture.id(), size)).paint_at(ui, target);
         }
-        None => {
-            ui.painter().text(
-                frame.center(),
-                egui::Align2::CENTER_CENTER,
-                "No screenshot",
-                egui::FontId::proportional(kit::SMALL),
-                blue::SECONDARY_TEXT,
-            );
-        }
+        None => fallback_panel(ui, frame, caption),
     }
+}
+
+/// What stands in for a missing picture: a panel tinted from the title, so
+/// every exhibit still has its own look, with the title on it.
+fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
+    let hue = caption.bytes().fold(0u32, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(u32::from(byte))
+    }) % 360;
+    let tint = egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.45, 0.30, 1.0);
+    ui.painter()
+        .rect_filled(frame, 8, egui::Color32::from(tint));
+    let title = ui.painter().layout(
+        caption.to_owned(),
+        egui::FontId::proportional(kit::BODY),
+        egui::Color32::WHITE,
+        (frame.width() - 24.0).max(40.0),
+    );
+    let at = frame.center() - title.size() / 2.0 - egui::vec2(0.0, 8.0);
+    ui.painter().galley(at, title, egui::Color32::WHITE);
+    ui.painter().text(
+        egui::pos2(frame.center().x, frame.bottom() - 10.0),
+        egui::Align2::CENTER_BOTTOM,
+        "Picture coming soon",
+        egui::FontId::proportional(kit::SMALL),
+        blue::SECONDARY_TEXT,
+    );
 }
 
 impl KnownView {
@@ -378,6 +397,7 @@ impl KnownView {
             folder,
             &entry.id,
             first,
+            &entry.game,
             PICTURE_HEIGHT,
         );
         if let Some(it) = &entry.restoration {
