@@ -1192,6 +1192,8 @@ pub(super) fn name_candidates(
             |game| archivefs_core::save_library::state_names::Candidate {
                 id: game.archive.id,
                 content: game.archive.absolute_path.clone(),
+                // Member names arrive with the shared archive-member resolver.
+                members: Vec::new(),
             },
         )
         .collect()
