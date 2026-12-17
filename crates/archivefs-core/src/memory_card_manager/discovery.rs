@@ -28,6 +28,8 @@ pub struct CardSearch {
     pub cards: Vec<FoundCard>,
     /// Save folders that are configured but could not be read.
     pub unavailable: Vec<String>,
+    /// Cards of consoles EmuWiz cannot open yet (GameCube), found to be shown.
+    pub seen: Vec<super::seen_cards::SeenCard>,
 }
 
 const PS1_CARD: u64 = ps1_memcard::CAPACITY as u64;
@@ -461,8 +463,20 @@ pub fn find_configured_cards() -> CardSearch {
     );
     cards.extend(found);
     let cards = without_duplicates(cards);
+    let seen = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| {
+            let data = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| home.join(".local/share"));
+            super::seen_cards::find_seen_cards(&home, &data)
+        })
+        .unwrap_or_default();
     CardSearch {
         cards,
+        seen,
         unavailable: configured
             .unavailable
             .iter()
