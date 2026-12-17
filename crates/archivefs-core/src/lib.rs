@@ -202,6 +202,8 @@ pub mod uef_tape;
 #[cfg(any(test, feature = "test-support"))]
 pub mod verified_game_fixture;
 pub mod whdload_options;
+/// What Mr Wizzy suggests next from the person's own library state.
+pub mod situation;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]

@@ -112,6 +112,12 @@ pub struct CollectionSummary {
     pub verified_games: Option<usize>,
     pub installed_emulators: Vec<String>,
     pub missing_bios: Vec<String>,
+    /// Games whose files cannot be reached right now.
+    pub unavailable_games: Option<usize>,
+    /// Catalogues the library needs that are not downloaded or imported yet.
+    pub catalogues_missing: Option<usize>,
+    /// Saves found that are not linked to a game.
+    pub unmatched_saves: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -465,11 +471,9 @@ mod tests {
         let a = answer("nes-core", &ctx(Some("nes")));
         assert!(a.facts.iter().any(|f| f.kind == FactKind::ThisMachine));
         assert!(a.facts.iter().any(|f| f.kind == FactKind::Universal));
-        assert!(
-            about_collection(&CollectionSummary::default())
-                .iter()
-                .all(|f| f.kind == FactKind::ThisMachine)
-        );
+        assert!(about_collection(&CollectionSummary::default())
+            .iter()
+            .all(|f| f.kind == FactKind::ThisMachine));
     }
 
     #[test]
@@ -543,12 +547,11 @@ mod tests {
             .iter()
             .find(|f| f.statement.contains("0x00CE"))
             .unwrap();
-        assert!(
-            y.evidence
-                .as_deref()
-                .unwrap()
-                .contains("direct write reverted")
-        );
+        assert!(y
+            .evidence
+            .as_deref()
+            .unwrap()
+            .contains("direct write reverted"));
     }
 
     #[test]
@@ -564,11 +567,10 @@ mod tests {
     fn a_verified_fact_gives_a_known_answer_with_its_source() {
         let a = answer("nes-core", &ctx(Some("nes")));
         assert_eq!(a.confidence, Confidence::Known);
-        assert!(
-            a.facts
-                .iter()
-                .all(|f| !f.source.is_empty() && !f.id.is_empty())
-        );
+        assert!(a
+            .facts
+            .iter()
+            .all(|f| !f.source.is_empty() && !f.id.is_empty()));
         assert!(a.facts.iter().any(|f| f.id == "core.fceumm-is-mesen"));
         assert!(a.text.contains("Mesen"));
         assert_eq!(a.next[0].target, Target::Nav("emulators".into()));
