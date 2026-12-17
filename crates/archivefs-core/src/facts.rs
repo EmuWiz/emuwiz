@@ -440,11 +440,11 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_is_one_of_the_three_known_words() {
+    fn every_kind_is_a_known_word() {
         for r in rows() {
             let ok = matches!(
                 r.kind.as_deref(),
-                None | Some("universal" | "app" | "machine")
+                None | Some("universal" | "app" | "machine" | "game-specific")
             );
             assert!(ok, "{}: unknown kind {:?}", r.id, r.kind);
         }
