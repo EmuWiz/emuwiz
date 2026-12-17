@@ -280,7 +280,7 @@ fn cached(
         progress(done, Some(metadata.len()));
     }
     // A cached copy that no longer hashes to its name is not trusted.
-    if hex(&digest.finalize()) != sha1 || done != metadata.len() {
+    if hex(digest.finalize()) != sha1 || done != metadata.len() {
         return Ok(None);
     }
     Ok(Some(finish(request, path, done, sha1.to_string(), true)))
@@ -380,7 +380,7 @@ fn copy_stream(
             "the member is {done} bytes but the archive says {declared}"
         )));
     }
-    Ok((done, hex(&digest.finalize())))
+    Ok((done, hex(digest.finalize())))
 }
 
 fn prepare_cache(cache: &Path) -> Result<(), StageError> {
@@ -404,7 +404,7 @@ fn lookup_path(cache: &Path, archive: &StableFileMetadata, request: &StageReques
         "{archive:?}|{}|{}|{:?}",
         member.index, member.name, member.crc32
     ));
-    cache.join("lookup").join(hex(&digest.finalize()))
+    cache.join("lookup").join(hex(digest.finalize()))
 }
 
 fn read_lookup(path: &Path) -> Option<String> {
@@ -486,7 +486,7 @@ mod tests {
     use crate::archive_member::{ResolveRequest, list_game_source, resolve_member};
 
     fn sha1_of(bytes: &[u8]) -> String {
-        hex(&Sha1::digest(bytes))
+        hex(Sha1::digest(bytes))
     }
 
     fn zip_with(dir: &Path, files: &[(&str, &[u8])]) -> PathBuf {
