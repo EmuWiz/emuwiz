@@ -85,6 +85,7 @@ mod database;
 pub mod diagnostics;
 pub mod dragon_coco_tape;
 pub mod emulator_archive_support;
+pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
 pub mod emulator_inventory;

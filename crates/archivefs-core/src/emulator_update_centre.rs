@@ -188,14 +188,33 @@ pub fn rows_with<P: UpdateMetadataProvider>(
     installations: &[EmulatorInstallation],
     provider: &mut P,
 ) -> Vec<UpdateCentreRow> {
+    rows_with_prefs(
+        installations,
+        provider,
+        &crate::emulator_channel_prefs::ChannelPrefs::default(),
+    )
+}
+
+/// [`rows_with`] following each installation's remembered channel, if the
+/// person chose one. The choice changes which releases are looked at and what
+/// the row reports as `channel_pref`; nothing else.
+pub fn rows_with_prefs<P: UpdateMetadataProvider>(
+    installations: &[EmulatorInstallation],
+    provider: &mut P,
+    prefs: &crate::emulator_channel_prefs::ChannelPrefs,
+) -> Vec<UpdateCentreRow> {
     installations
         .iter()
         .map(|installation| {
+            let id = installation.executable_path.to_string_lossy();
+            let channel = prefs.effective(&id, installation.channel);
             let result = compare_installation(
                 installation,
-                provider.latest(installation.emulator, installation.channel),
+                provider.latest(installation.emulator, channel),
             );
-            row_for(installation, result)
+            let mut row = row_for(installation, result);
+            row.channel_pref = channel;
+            row
         })
         .collect()
 }
@@ -285,6 +304,48 @@ mod tests {
             file.to_str().unwrap(),
             &dir.path().join("no-such-proc")
         ));
+    }
+
+    #[test]
+    fn a_remembered_channel_decides_which_releases_are_looked_at_and_is_reported() {
+        struct Asked(Vec<BuildChannel>);
+        impl UpdateMetadataProvider for Asked {
+            fn latest(
+                &mut self,
+                _emulator: InventoryEmulator,
+                channel: BuildChannel,
+            ) -> Result<
+                crate::emulator_update::AvailableVersion,
+                crate::emulator_update::MetadataError,
+            > {
+                self.0.push(channel);
+                Err(crate::emulator_update::MetadataError::Offline(
+                    "test".into(),
+                ))
+            }
+        }
+        let one = install(
+            InventoryEmulator::Pcsx2,
+            "/home/u/Applications/PCSX2/p.AppImage",
+            InstallationType::AppImage,
+        );
+        let other = install(
+            InventoryEmulator::Pcsx2,
+            "/home/u/Applications/PCSX2-b/p.AppImage",
+            InstallationType::AppImage,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channels.json");
+        let id = one.executable_path.to_string_lossy().into_owned();
+        let prefs =
+            crate::emulator_channel_prefs::ChannelPrefs::set(&path, &id, BuildChannel::Nightly)
+                .unwrap();
+        let mut asked = Asked(Vec::new());
+        let rows = rows_with_prefs(&[one, other.clone()], &mut asked, &prefs);
+        assert_eq!(asked.0[0], BuildChannel::Nightly);
+        assert_eq!(asked.0[1], other.channel);
+        assert_eq!(rows[0].channel_pref, BuildChannel::Nightly);
+        assert_eq!(rows[1].channel_pref, other.channel);
     }
 
     #[test]
