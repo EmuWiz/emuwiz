@@ -180,7 +180,7 @@ fn test_and_save() -> [Step; 2] {
         step(
             "Try it for a moment",
             "Pick the top place, then let EmuWiz change it for a moment. Watch the game.",
-            "A change only counts if you see the game react. It is put back right after, and your saves are never touched.",
+            "EmuWiz keeps setting the value for a few seconds, then puts it back, and your saves are never touched. If the game changes it straight back, this place is probably only a copy used for display.",
             SearchKind::TemporaryTest,
             Expectation::GameChanges,
             NT,
@@ -200,7 +200,7 @@ fn finish(goal: Goal, mut steps: Vec<Step>, note: &'static str) -> GoalPlan {
     steps.push(step(
         "See the best places",
         "Look at the short list EmuWiz found.",
-        "The places most likely to be the real one come first.",
+        "EmuWiz puts the most likely places first, but the real one is not always first, so try a few from the top.",
         SearchKind::Rank,
         Expectation::ShortList,
         NT,
@@ -228,7 +228,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 ),
                 step(
                     "Lose a life",
-                    "Lose one life on purpose, then tell EmuWiz the new number.",
+                    "Lose one life on purpose, then tell EmuWiz the new number. If nothing is found, some games keep one less than the number shown, so try answering that it went down by one.",
                     "Only the real counter drops by exactly one.",
                     SearchKind::Narrow(Exactly),
                     Fewer,
@@ -251,7 +251,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Start the search",
                     "Stay in the game with full health. If you can read the number, enter it; otherwise start without one.",
-                    "Health is often a small whole number, sometimes a decimal.",
+                    "Health is often a small whole number, sometimes a decimal. Some games show a bar instead of a number; then start without a number.",
                     WHOLE,
                     Fewer,
                     NT,
@@ -305,7 +305,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Stay invincible",
                     "Wait while it is still active and answer that nothing changed.",
-                    "The real flag stays steady while the effect lasts.",
+                    "The real flag stays steady while the effect lasts. Some games count the effect down instead; if nothing is found, try answering that it went down.",
                     SearchKind::Narrow(Unchanged),
                     Fewer,
                     NT,
@@ -335,7 +335,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Fire once",
                     "Fire one shot and enter the new number.",
-                    "The counter drops by one per shot.",
+                    "The counter usually drops by one per shot (some weapons use more).",
                     SearchKind::Narrow(Exactly),
                     Fewer,
                     NT,
@@ -357,7 +357,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Start the search",
                     "Stand still in the game.",
-                    "Speed is usually a decimal number you cannot read.",
+                    "Speed can be a decimal or a whole number you cannot read; older games often use whole numbers, so try both if one finds nothing.",
                     DECIMAL,
                     Fewer,
                     NT,
@@ -403,7 +403,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Start the search",
                     "Stand on the ground.",
-                    "Gravity is a decimal number the game keeps while you fall.",
+                    "Some games keep gravity as a number you can find; many do not.",
                     DECIMAL,
                     Fewer,
                     NT,
@@ -427,13 +427,13 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Go somewhere different",
                     "Go to an area where things fall differently, such as water, and answer that it changed.",
-                    "Only the real gravity value differs there.",
+                    "If the game keeps gravity as a number, only that number differs there.",
                     SearchKind::Narrow(Changed),
                     Fewer,
                     NT,
                 ),
             ],
-            "Gravity was not found in the one game tried so far, so this plan may not work for every game.",
+            "Gravity was not found in the one game tried (Super Mario Bros.), so this may not work. The Moon jump goal is the tested way to change how high you jump.",
         ),
         Goal::MoonJump => finish(
             goal,
@@ -441,7 +441,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Start the search",
                     "Stand on the ground.",
-                    "Jump height comes from your vertical speed, which reads zero on the ground.",
+                    "Jump height comes from your vertical speed, which is usually zero on the ground. Which direction counts as up differs between games (Super Mario Bros. uses a negative number), so judge by what you see.",
                     HIDDEN,
                     Fewer,
                     NT,
@@ -471,7 +471,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                     NT,
                 ),
             ],
-            "Worked in one game (Super Mario Bros., NES): writing a steady upward value while the jump button is held kept Mario rising. Other games are not tested.",
+            "The vertical speed was confirmed in one game (Super Mario Bros., NES): writing a steady upward value while jump was held kept Mario rising. These search steps are not tested yet, and other games are not tested.",
         ),
         Goal::Flight => finish(
             goal,
@@ -479,7 +479,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Start the search",
                     "Stand on the ground.",
-                    "Flying means holding your vertical speed upward.",
+                    "Flying means holding your vertical speed upward. Which direction counts as up differs between games, so judge by what you see.",
                     HIDDEN,
                     Fewer,
                     NT,
@@ -509,7 +509,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                     NT,
                 ),
             ],
-            "Uses the same speed as the moon jump (worked in one game). Holding the effect only while a button is pressed needs button-activated codes, which are not built yet.",
+            "Worked in one game (Super Mario Bros., NES): writing a steady upward speed every frame while jump was held made Mario rise off the screen. Doing it only while a button is held needs that game's controller address and is tested in one game only.",
         ),
         Goal::FreeCamera => finish(
             goal,
@@ -517,7 +517,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Start the search",
                     "Stand still with the camera still.",
-                    "Camera position is a set of decimal numbers.",
+                    "Camera position is often a set of decimal numbers.",
                     DECIMAL,
                     Fewer,
                     NT,
@@ -558,7 +558,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                     "Level selects are often already known, which is quicker than searching.",
                     SearchKind::Info,
                     Expectation::Nothing,
-                    Tested::Verified,
+                    NT,
                 ),
                 step(
                     "Check your game version",
@@ -595,7 +595,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "See the best places",
                     "Look at the short list.",
-                    "The most likely places come first.",
+                    "EmuWiz puts the most likely places first, but the real one is not always first, so try a few from the top.",
                     SearchKind::Rank,
                     Expectation::ShortList,
                     NT,
@@ -603,7 +603,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 test_and_save()[0].clone(),
                 test_and_save()[1].clone(),
             ],
-            note: "Looking up a known level select is verified; searching for a new one is not tested yet.",
+            note: "A known level-select code was seen working in one game (Contra Hard Corps, Genesis). Searching for a new one is not tested yet.",
         },
         Goal::CharacterModifiers => finish(
             goal,
@@ -611,7 +611,7 @@ pub fn plan(goal: Goal) -> GoalPlan {
                 step(
                     "Start the search",
                     "Note the number for the thing you want to change (a level, a skill, a count) and enter it.",
-                    "These are small whole numbers.",
+                    "These are often small whole numbers.",
                     WHOLE,
                     Fewer,
                     NT,
@@ -647,8 +647,8 @@ pub fn plan(goal: Goal) -> GoalPlan {
             goal,
             steps: vec![step(
                 "Advanced goal",
-                "Walking through walls needs a game that has a no-clip mode to find.",
-                "There is no general way to find it, so EmuWiz cannot guide you step by step yet.",
+                "Walking through walls usually needs a ready-made code, because most games have no setting to find.",
+                "Check the cheats list for this game; EmuWiz cannot guide you step by step yet.",
                 SearchKind::Info,
                 Expectation::Nothing,
                 Tested::Planned,
@@ -705,9 +705,7 @@ mod tests {
     fn nothing_is_called_tested_except_what_was_recorded() {
         for goal in Goal::ALL {
             for s in plan(goal).steps {
-                if s.tested == Tested::Verified {
-                    assert_eq!(goal, Goal::LevelSelect);
-                }
+                assert_ne!(s.tested, Tested::Verified, "{goal:?}");
             }
         }
         assert_eq!(plan(Goal::Collision).steps[0].tested, Tested::Planned);
