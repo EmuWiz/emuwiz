@@ -4,7 +4,7 @@
 //! label always sits beside it.
 
 use archivefs_core::memory_card_manager::CardFormat;
-use eframe::egui::{self, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2};
+use eframe::egui::{self, Color32, Painter, Rect, Shape, Stroke, Vec2, pos2};
 
 /// Which silhouette a card gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +67,7 @@ fn contacts(painter: &Painter, body: Rect) {
                 pos2(x, body.bottom() - body.height() * 0.2),
                 Vec2::new(width, body.height() * 0.16),
             ),
-            0.5,
+            0.5_f32,
             GOLD,
         );
     }
@@ -96,7 +96,7 @@ pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
                         body.top() + body.height() * 0.56,
                     ),
                 ),
-                1.5,
+                1.5_f32,
                 Color32::from_rgb(120, 126, 138),
             );
             contacts(painter, body);
@@ -121,7 +121,7 @@ pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
                         body.top() + body.height() * 0.5,
                     ),
                 ),
-                1.0,
+                1.0_f32,
                 Color32::from_rgb(110, 130, 200),
             );
             contacts(painter, body);
@@ -147,7 +147,7 @@ pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
                         body.top() + body.height() * 0.42,
                     ),
                 ),
-                2.0,
+                2.0_f32,
                 Color32::from_rgb(142, 170, 132),
             );
             // The pad and two buttons.
@@ -159,12 +159,12 @@ pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
             let ink = Color32::from_rgb(70, 84, 110);
             painter.rect_filled(
                 Rect::from_center_size(pad, Vec2::new(arm * 3.0, arm)),
-                0.5,
+                0.5_f32,
                 ink,
             );
             painter.rect_filled(
                 Rect::from_center_size(pad, Vec2::new(arm, arm * 3.0)),
-                0.5,
+                0.5_f32,
                 ink,
             );
             for dx in [0.62, 0.8] {
@@ -240,7 +240,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     paint(
                         ui.painter(),
-                        Rect::from_min_size(Pos2::ZERO, Vec2::splat(64.0)),
+                        Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(64.0)),
                         look,
                     );
                 });
