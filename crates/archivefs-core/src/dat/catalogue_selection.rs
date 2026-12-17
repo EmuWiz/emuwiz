@@ -656,7 +656,7 @@ pub(crate) fn tell_same_names_apart(rows: &mut [InstalledCatalogueSummary]) {
                 .collect();
             if shown.is_empty() {
                 // Nothing differs but the identity: show the file at least.
-                shown.extend(facts.iter().flatten().map(String::as_str).last());
+                shown.extend(facts.iter().flatten().map(String::as_str).next_back());
             }
             if !shown.is_empty() {
                 rows[index].display_name =

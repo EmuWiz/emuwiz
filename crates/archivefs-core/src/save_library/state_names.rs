@@ -27,6 +27,53 @@ pub fn retroarch_state_stem(file_name: &str) -> Option<&str> {
     (ok && !stem.is_empty()).then_some(stem)
 }
 
+/// The game name in a RetroArch battery save's file name (`Game.srm`): what
+/// RetroArch names it after, like a state.
+pub fn retroarch_save_stem(file_name: &str) -> Option<&str> {
+    let (stem, extension) = file_name.rsplit_once('.')?;
+    (!stem.is_empty() && extension.eq_ignore_ascii_case("srm")).then_some(stem)
+}
+
+/// A name reduced to what identifies the game: lower case, the `(...)` and
+/// `[...]` tags (region, version, dump marks) dropped, letters and digits only.
+pub fn plain_name(name: &str) -> String {
+    let (mut depth, mut out) = (0u32, String::new());
+    for c in name.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && c.is_alphanumeric() => out.extend(c.to_lowercase()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Games that read as the same game as `save` once tags and punctuation are
+/// ignored, with their plain names given by the caller (`id`, file stem or
+/// title). A likely match: never verified, always the person's to confirm.
+pub fn likely_games(save: &Path, games: &[(i64, String)]) -> Vec<i64> {
+    let Some(stem) = save
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| retroarch_save_stem(n).or_else(|| retroarch_state_stem(n)))
+    else {
+        return Vec::new();
+    };
+    let wanted = plain_name(stem);
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut ids: Vec<i64> = games
+        .iter()
+        .filter(|(_, name)| plain_name(name) == wanted)
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// A library game, as far as file-name matching needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -68,7 +115,7 @@ pub fn match_state(state: &Path, games: &[Candidate]) -> FilenameMatch {
     let Some(stem) = state
         .file_name()
         .and_then(|n| n.to_str())
-        .and_then(retroarch_state_stem)
+        .and_then(|name| retroarch_state_stem(name).or_else(|| retroarch_save_stem(name)))
     else {
         return FilenameMatch::Unmatched;
     };
