@@ -385,8 +385,12 @@ impl KnownView {
         }
         ui.add_space(6.0);
         let mut choose = false;
-        self.refresh_controls(ui);
-        ui.add_space(4.0);
+        // With nothing loaded yet the explanation comes first and the Refresh
+        // button sits under it; otherwise the button leads.
+        if !matches!(self.load, Load::Absent) {
+            self.refresh_controls(ui);
+            ui.add_space(4.0);
+        }
         match &self.load {
             Load::NotAsked | Load::Loading(_) => {
                 ui.label(egui::RichText::new("Reading your discoveries list…").size(kit::BODY));
@@ -394,17 +398,19 @@ impl KnownView {
             Load::Absent => {
                 ui.label(
                     egui::RichText::new(
-                        "There is no list of discoveries yet. Choose a list file to see hidden \
-                         menus and unused content here. EmuWiz only reads the file where it is; \
-                         it is never copied or changed.",
+                        "The Museum is empty for now. Press Refresh discoveries to fill it with \
+                         hidden menus, level selects, unused content and other gaming secrets. \
+                         Your games and saves are never changed.",
                     )
                     .size(kit::BODY),
                 );
-                choose = kit::secondary_button(ui, "Choose discoveries file…").clicked();
+                self.refresh_controls(ui);
                 crate::ui::components::technical_details(ui, "discoveries_list_place", |ui| {
                     ui.label(
-                        "Or save it as known-discoveries/index.json in the EmuWiz data folder.",
+                        "Already have a list file? Choose it below, or save it as \
+                         known-discoveries/index.json in the EmuWiz data folder.",
                     );
+                    choose = kit::secondary_button(ui, "Choose discoveries file…").clicked();
                 });
             }
             Load::Failed(message) => {
