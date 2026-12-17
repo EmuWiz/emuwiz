@@ -110,3 +110,33 @@ fn an_open_exhibit_page_takes_in_a_later_identification() {
     assert_eq!(view.museum_game(), Some(1));
     assert_eq!(view.museum_facts().unwrap().sha1s, [SHA]);
 }
+
+#[test]
+fn the_copies_of_one_game_are_one_row_in_the_museum_list() {
+    let found = |id: i64, title: &str, platform: &str, verified: usize| Found {
+        id,
+        title: title.into(),
+        platform: platform.into(),
+        verified,
+        possible: 1,
+        other: 0,
+        copies: 1,
+    };
+    let rows = one_row_per_game(vec![
+        found(1, "6-Pak (USA)", "MegaDrive", 5),
+        found(2, "6-Pak (USA).md", "MegaDrive", 5),
+        found(3, "6-Pak (USA)", "Game Gear", 1),
+        found(4, "Dr. Mario", "NES", 1),
+        found(5, "Dr. Mario", "NES", 1),
+    ]);
+    let names: Vec<_> = rows.iter().map(|row| (row.id, row.copies)).collect();
+    // The same name on another platform stays its own game; a name that merely
+    // contains a dot is not cut.
+    assert_eq!(names, vec![(1, 2), (3, 1), (4, 2)]);
+    assert_eq!(
+        rows[0].verified, 5,
+        "copies are not added up as if they were more exhibits"
+    );
+    assert_eq!(same_game_title("Mr. Nutz"), "mr. nutz");
+    assert_eq!(same_game_title("Game [!].z64"), "game [!]");
+}
