@@ -15,6 +15,10 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 
 const INDEX: &str = include_str!("../data/wizzy_facts.jsonl");
+/// Facts confirmed for one particular game, each naming that game and system.
+const GAMES: &str = include_str!("../data/wizzy_game_facts.jsonl");
+/// Step-by-step cheat-finding scripts (content from BigBrain, reviewed here).
+const GOALS: &str = include_str!("../data/wizzy_goal_scripts.jsonl");
 
 /// How sure Mr Wizzy is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,11 +41,38 @@ pub struct Next {
     pub target: Target,
 }
 
+/// What kind of claim a fact is, so answers can say how far to trust it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactKind {
+    /// True of the emulator or game anywhere ("in general...").
+    Universal,
+    /// How EmuWiz itself behaves ("EmuWiz will...").
+    App,
+    /// Confirmed for one particular game by a real test ("for this game...").
+    ThisGame,
+    /// Seen on this computer and able to change when emulators or settings
+    /// change ("on this computer...").
+    ThisMachine,
+}
+
+impl FactKind {
+    /// A short phrase for the page to put in front of the claim.
+    pub const fn lead_in(self) -> &'static str {
+        match self {
+            Self::Universal => "In general",
+            Self::App => "EmuWiz will",
+            Self::ThisGame => "For this game",
+            Self::ThisMachine => "On this computer",
+        }
+    }
+}
+
 /// One claim and where it comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
     pub statement: String,
     pub source: String,
+    pub kind: FactKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +124,18 @@ struct Row {
     text: String,
     source: String,
     status: String,
+    /// `universal` (the default), `app` or `machine`.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Game-specific facts only: the game this was confirmed for.
+    #[serde(default)]
+    game: Option<String>,
+    /// Goal scripts only: the plain-English reason for the step.
+    #[serde(default)]
+    why: Option<String>,
+    /// Goal scripts only: what to do in the Cheat Finder.
+    #[serde(default)]
+    finder: Option<String>,
     #[allow(dead_code)]
     updated: String,
     #[serde(default)]
@@ -104,20 +147,39 @@ fn rows() -> &'static [Row] {
     ROWS.get_or_init(|| {
         INDEX
             .lines()
+            .chain(GOALS.lines())
+            .chain(GAMES.lines())
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str::<Row>(l).ok())
             .collect()
     })
 }
 
+/// A title without its region or version brackets, lower case.
+fn plain_title(title: &str) -> String {
+    title
+        .split('(')
+        .next()
+        .unwrap_or(title)
+        .trim()
+        .to_lowercase()
+}
+
 fn applies(row: &Row, ctx: &PageContext<'_>) -> bool {
-    match row.scope.as_deref() {
+    let system_ok = match row.scope.as_deref() {
         None => true,
         Some(scope) => [ctx.system, ctx.emulator]
             .into_iter()
             .flatten()
             .any(|s| s.eq_ignore_ascii_case(scope)),
-    }
+    };
+    // A fact confirmed for one game is only used for exactly that game, so
+    // "Super Mario Bros." never matches "Super Mario Bros. 3".
+    let game_ok = row.game.as_deref().is_none_or(|g| {
+        ctx.game
+            .is_some_and(|c| plain_title(c.title) == g.to_lowercase())
+    });
+    system_ok && game_ok
 }
 
 /// Answer one topic for the current page, using only indexed facts.
@@ -135,7 +197,13 @@ pub fn answer(topic: &str, ctx: &PageContext<'_>) -> Answer {
         let hint = found.first();
         return Answer {
             text: hint.map_or_else(
-                || "I don't know that yet.".to_string(),
+                || {
+                    if topic == "cheat-assistant.verified" {
+                        "That has not been tested with this game yet.".to_string()
+                    } else {
+                        "I don't know that yet.".to_string()
+                    }
+                },
                 |r| format!("I don't know that yet. {}", r.text),
             ),
             facts: Vec::new(),
@@ -156,6 +224,7 @@ pub fn answer(topic: &str, ctx: &PageContext<'_>) -> Answer {
             .map(|r| Fact {
                 statement: r.text.clone(),
                 source: r.source.clone(),
+                kind: kind_of(r),
             })
             .collect(),
         confidence: if all_verified {
@@ -164,6 +233,48 @@ pub fn answer(topic: &str, ctx: &PageContext<'_>) -> Answer {
             Confidence::Partial
         },
         next: solid.iter().flat_map(|r| next_of(r)).collect(),
+    }
+}
+
+/// One step of a cheat-finding walk-through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// What to do in the game or the Cheat Finder, in plain English.
+    pub text: String,
+    /// Why this step helps.
+    pub why: Option<String>,
+    /// The Cheat Finder action it matches, for people who want the exact name.
+    pub finder: Option<String>,
+    /// True for a step that needs something EmuWiz cannot do yet: show it as
+    /// "coming", never promise it.
+    pub coming: bool,
+    /// True once the step has been checked against a real game.
+    pub verified: bool,
+}
+
+/// The ordered steps for a cheat goal such as `lives`, `health` or `moon_jump`.
+/// Empty when there is no script, so the page says it doesn't know yet.
+pub fn goal_steps(goal: &str) -> Vec<Step> {
+    let topic = format!("cheat-assistant.goal.{goal}");
+    rows()
+        .iter()
+        .filter(|r| r.topic == topic)
+        .map(|r| Step {
+            text: r.text.clone(),
+            why: r.why.clone(),
+            finder: r.finder.clone(),
+            coming: r.status == "unknown",
+            verified: r.status == "verified",
+        })
+        .collect()
+}
+
+fn kind_of(row: &Row) -> FactKind {
+    match row.kind.as_deref() {
+        Some("app") => FactKind::App,
+        Some("game-specific") => FactKind::ThisGame,
+        Some("machine") => FactKind::ThisMachine,
+        _ => FactKind::Universal,
     }
 }
 
@@ -193,6 +304,7 @@ pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
         out.push(Fact {
             statement,
             source: src.to_string(),
+            kind: FactKind::ThisMachine,
         })
     };
     if let Some(n) = summary.games {
@@ -232,7 +344,12 @@ mod tests {
 
     #[test]
     fn every_line_of_the_index_parses_and_ids_are_unique() {
-        let lines = INDEX.lines().filter(|l| !l.trim().is_empty()).count();
+        let lines = INDEX
+            .lines()
+            .chain(GOALS.lines())
+            .chain(GAMES.lines())
+            .filter(|l| !l.trim().is_empty())
+            .count();
         assert_eq!(
             rows().len(),
             lines,
@@ -290,7 +407,13 @@ mod tests {
         "all-tools",
     ];
     /// Action ids the Ask page can run today.
-    const ACTION_IDS: &[&str] = &["open-ask-ai-setup", "check-emulator-updates"];
+    const ACTION_IDS: &[&str] = &[
+        "open-ask-ai-setup",
+        "check-emulator-updates",
+        // MORPHEUS adds these two with the cheat assistant page.
+        "start-guided-cheat-search",
+        "open-cheat-finder",
+    ];
 
     #[test]
     fn every_button_goes_to_a_real_page_or_action() {
@@ -304,6 +427,82 @@ mod tests {
                     _ => panic!("{}: a button needs exactly one of nav or action", r.id),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_kind_is_one_of_the_three_known_words() {
+        for r in rows() {
+            let ok = matches!(
+                r.kind.as_deref(),
+                None | Some("universal" | "app" | "machine")
+            );
+            assert!(ok, "{}: unknown kind {:?}", r.id, r.kind);
+        }
+    }
+
+    #[test]
+    fn what_was_seen_on_this_computer_is_marked_so() {
+        let a = answer("nes-core", &ctx(Some("nes")));
+        assert!(a.facts.iter().any(|f| f.kind == FactKind::ThisMachine));
+        assert!(a.facts.iter().any(|f| f.kind == FactKind::Universal));
+        assert!(
+            about_collection(&CollectionSummary::default())
+                .iter()
+                .all(|f| f.kind == FactKind::ThisMachine)
+        );
+    }
+
+    #[test]
+    fn a_goal_script_is_in_order_and_marks_what_is_not_possible_yet() {
+        let steps = goal_steps("lives");
+        assert!(steps.len() >= 3);
+        assert!(steps[0].text.contains("lives"));
+        assert!(steps.iter().all(|s| s.why.is_some()));
+        assert!(goal_steps("moon_jump").iter().any(|s| s.coming));
+        assert!(goal_steps("no_such_goal").is_empty());
+    }
+
+    #[test]
+    fn a_goal_script_never_gives_a_known_answer_it_has_not_checked() {
+        for r in rows()
+            .iter()
+            .filter(|r| r.topic.starts_with("cheat-assistant.goal."))
+        {
+            assert_ne!(r.kind.as_deref(), Some("machine"), "{}", r.id);
+        }
+        let a = answer("cheat-assistant.goal.lives", &ctx(None));
+        assert_ne!(a.confidence, Confidence::Known);
+    }
+
+    fn game<'a>(title: &'a str) -> PageContext<'a> {
+        PageContext {
+            page_id: "cheat-finder",
+            game: Some(GameRef { title }),
+            system: Some("nes"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_confirmed_game_fact_is_used_for_exactly_that_game() {
+        let a = answer(
+            "cheat-assistant.verified",
+            &game("Super Mario Bros. (World)"),
+        );
+        assert_eq!(a.confidence, Confidence::Known);
+        assert!(a.text.contains("0x075A"));
+        assert!(a.facts.iter().all(|f| f.kind == FactKind::ThisGame));
+        assert!(!a.text.contains("Mega Man"));
+    }
+
+    #[test]
+    fn a_game_fact_is_not_used_for_a_different_game_or_no_game() {
+        for c in [game("Super Mario Bros. 3 (USA)"), ctx(Some("nes"))] {
+            let a = answer("cheat-assistant.verified", &c);
+            assert_eq!(a.confidence, Confidence::Unknown);
+            assert!(a.facts.is_empty());
+            assert_eq!(a.text, "That has not been tested with this game yet.");
         }
     }
 
