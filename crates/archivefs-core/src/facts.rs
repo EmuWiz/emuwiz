@@ -260,6 +260,53 @@ mod tests {
         }
     }
 
+    /// The sidebar entry ids the GUI can open; an unknown id falls back to Home.
+    const NAV_IDS: &[&str] = &[
+        "home",
+        "whats-new",
+        "recently-played",
+        "game-library",
+        "identify-games",
+        "detect-systems",
+        "rename-games",
+        "organise-library",
+        "duplicates",
+        "collections",
+        "artwork",
+        "emulators",
+        "cheats",
+        "save-centre",
+        "memory-cards",
+        "mods",
+        "rosetta-museum",
+        "research-centre",
+        "graphics",
+        "dat-catalogues",
+        "storage",
+        "import-export",
+        "repair",
+        "history",
+        "settings",
+        "all-tools",
+    ];
+    /// Action ids the Ask page can run today.
+    const ACTION_IDS: &[&str] = &["open-ask-ai-setup", "check-emulator-updates"];
+
+    #[test]
+    fn every_button_goes_to_a_real_page_or_action() {
+        for r in rows() {
+            for n in &r.next {
+                match (&n.nav, &n.action) {
+                    (Some(nav), None) => {
+                        assert!(NAV_IDS.contains(&nav.as_str()), "{}: {nav}", r.id)
+                    }
+                    (None, Some(a)) => assert!(ACTION_IDS.contains(&a.as_str()), "{}: {a}", r.id),
+                    _ => panic!("{}: a button needs exactly one of nav or action", r.id),
+                }
+            }
+        }
+    }
+
     #[test]
     fn wizzy_is_always_called_mr_wizzy() {
         for r in rows() {
