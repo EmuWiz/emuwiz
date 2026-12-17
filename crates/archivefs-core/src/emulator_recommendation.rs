@@ -144,7 +144,35 @@ const CHEATS_ACCEPTED: &[&str] = &[
     "gearsystem",
 ];
 
+/// System-folder core names that are really a different core there, from
+/// BigBrain's out-of-process probe of every core (2026-12-17). The Flatpak
+/// build of the same name is the genuine core. Names alone must never be
+/// trusted: `fceumm_libretro.so` in the system folder is Mesen.
+pub const SYSTEM_CORE_REALLY_IS: &[(&str, &str)] = &[
+    ("fceumm", "Mesen"),
+    ("nestopia", "Mesen"),
+    ("mupen64plus_next", "ParaLLEl N64"),
+    ("pcsx_rearmed", "Mednafen PSX"),
+    ("melondsds", "DeSmuME"),
+    ("mame", "MAME 2003-Plus"),
+    ("stella", "Stella 2023"),
+    ("mednafen_psx_hw", "Mednafen PSX"),
+    ("bluemsx", "fMSX"),
+];
+
+/// What a system-folder core of this name really is, if it is a stand-in.
+#[must_use]
+pub fn system_core_really_is(core: &str) -> Option<&'static str> {
+    SYSTEM_CORE_REALLY_IS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(core))
+        .map(|(_, real)| *real)
+}
+
 /// Features a core is known to support; everything else is `Unknown`.
+/// The genuine (Flatpak) Nestopia changes the screen for Game Genie codes but
+/// ignored a raw RAM code that Mesen and FCEUmm accept, so it stays `Unknown`
+/// for cheats rather than being claimed.
 #[must_use]
 pub fn supports(core: &str, feature: &Feature) -> Support {
     match feature {
@@ -325,5 +353,11 @@ mod tests {
             Support::Unknown
         );
         assert_eq!(supports("gambatte", &Feature::Cheats(None)), Support::Yes);
+        assert_eq!(
+            supports("nestopia", &Feature::Cheats(None)),
+            Support::Unknown
+        );
+        assert_eq!(system_core_really_is("fceumm"), Some("Mesen"));
+        assert_eq!(system_core_really_is("gambatte"), None);
     }
 }
