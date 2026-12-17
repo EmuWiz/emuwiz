@@ -32,6 +32,11 @@ pub(super) struct State {
     pub wanted: Option<(PathBuf, String)>,
     pub result: Option<String>,
     pub error: Option<String>,
+    /// Why a folder cannot be reached, in plain words, by folder.
+    pub reasons: std::collections::HashMap<PathBuf, String>,
+    /// The games a folder's confirmation leaves alone, read when the person
+    /// presses Review: the folder, then what was found.
+    pub review: Option<(PathBuf, folders::ReviewSamples)>,
 }
 
 /// What the background job does.
@@ -40,6 +45,8 @@ pub(super) enum FolderAction {
     Load,
     Confirm(Vec<(PathBuf, String)>),
     Undo(Vec<PathBuf>),
+    /// Read, for one folder, the games confirming would leave alone.
+    Review(PathBuf, String),
 }
 
 /// What it found or did.
@@ -48,6 +55,8 @@ pub(super) struct FolderSystems {
     pub rules: Vec<(Rule, RuleState)>,
     pub candidates: Vec<Candidate>,
     pub note: Option<String>,
+    pub reasons: Vec<(PathBuf, String)>,
+    pub review: Option<(PathBuf, folders::ReviewSamples)>,
 }
 
 /// Runs `action` against the library at `database_path`.
@@ -76,6 +85,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             }
             Some(note)
         }
+        FolderAction::Review(..) => None,
         FolderAction::Undo(chosen) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
@@ -90,7 +100,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
     // Reading the folders' systems never writes. A library that still waits
     // for its upgrade (or was only just made) is read as it is, instead of
     // failing the whole activity; only Confirm and Undo above need to write.
-    let database = if matches!(action, FolderAction::Load) {
+    let database = if matches!(action, FolderAction::Load | FolderAction::Review(..)) {
         archivefs_core::Database::open_read_only(database_path)
     } else {
         archivefs_core::Database::open_or_create(database_path)
@@ -106,12 +116,37 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         })
         .collect();
     let candidates = folders::preview(&database, &store).map_err(|e| e.to_string())?;
+    // Why folders are away, asked once per folder (bounded: a library with
+    // very many away folders names the first ones).
+    let prober = archivefs_core::source_availability::SourceProber::live();
+    let reasons = candidates
+        .iter()
+        .filter(|c| !c.reachable() && c.games > 0 && !c.already_confirmed)
+        .take(MAX_REASONS)
+        .filter_map(|c| {
+            folders::why_unreachable(&prober, &c.folder)
+                .map(|reason| (c.folder.clone(), reason.plain()))
+        })
+        .collect();
+    let review = match action {
+        FolderAction::Review(folder, platform) => {
+            folders::review_samples(&database, folder, platform)
+                .ok()
+                .map(|samples| (folder.clone(), samples))
+        }
+        _ => None,
+    };
     Ok(FolderSystems {
         rules,
         candidates,
         note,
+        reasons,
+        review,
     })
 }
+
+/// Folders whose unreachable reason is worked out per page read.
+const MAX_REASONS: usize = 40;
 
 /// Why folders were left out: they cannot be reached now.
 fn away_text(away: &[(PathBuf, String)]) -> String {
@@ -179,6 +214,14 @@ pub(super) fn offerable(candidate: &Candidate) -> bool {
 }
 
 /// Shown when no folder is waiting to be confirmed.
+/// What the page is for and why to use it.
+const INTRO: &str = "Some game files (such as .d64, .adf or .dsk) are shared by several systems, so EmuWiz can only guess their system from the folder they sit in. Confirm a folder's system once and every game in it, now and later, plays on that system without asking.";
+
+/// What confirming does not do.
+const NOT_CHANGED: &str = "Confirming only records your choice in EmuWiz's own library. No game file is moved, renamed or changed. It is your choice, not identification, so nothing is shown as verified. Undo is on each confirmed folder below.";
+
+const CONFIRM_HELP: &str = "Records that this folder's games are for this system, so they play without asking. Games that already have a system from their own content, a catalogue or your choice keep it. No file is moved, renamed or changed.";
+
 const NOTHING_TO_CONFIRM: &str = "No game folder is waiting for you here. \
 Next, identify your games so EmuWiz can check them against trusted catalogues.";
 
@@ -208,6 +251,7 @@ impl App {
             FolderAction::Load => "Reading folder systems",
             FolderAction::Confirm(_) => "Confirming folder systems",
             FolderAction::Undo(_) => "Removing a folder confirmation",
+            FolderAction::Review(..) => "Reading why some games stay as they are",
         };
         let job =
             self.activity
@@ -226,6 +270,10 @@ impl App {
                 let changed = found.note.is_some();
                 state.rules = found.rules;
                 state.candidates = found.candidates;
+                state.reasons = found.reasons.into_iter().collect();
+                if found.review.is_some() {
+                    state.review = found.review;
+                }
                 state.result = found.note.or(state.result.take());
                 state.ticked.retain(|key| {
                     state
@@ -270,7 +318,7 @@ impl App {
                 page_kit::page_header(
                     ui,
                     "Detect Systems",
-                    "Which system each game folder holds.",
+                    "Tell EmuWiz which system each game folder is for, so its games play without asking.",
                     None,
                 );
                 if let Some(result) = &state.result {
@@ -293,8 +341,8 @@ impl App {
                         );
                     });
                 }
-                // The warning stays where the choice is made.
-                ui.label("Accepting is your choice, not identification: Play still checks each file.");
+                ui.label(INTRO);
+                ui.label(NOT_CHANGED);
                 ui.add_space(6.0);
                 let offered: Vec<Candidate> = state
                     .candidates
@@ -330,7 +378,7 @@ impl App {
                 let accept_all = ready > 1
                     && ui
                         .add_enabled_ui(!busy, |ui| {
-                            page_kit::primary_button(ui, &format!("Accept all {ready} that agree"))
+                            page_kit::primary_button(ui, &format!("Confirm all {ready} with no conflicts"))
                                 .clicked()
                         })
                         .inner;
@@ -345,6 +393,7 @@ impl App {
                     state.ticked.clear();
                 }
                 ui.add_space(6.0);
+                let review_now = state.review.clone();
                 page_kit::card_grid(ui, "detect-candidates", 340.0, offered.len(), |ui, index| {
                     let candidate = &offered[index];
                     let key = (candidate.folder.clone(), candidate.platform.clone());
@@ -355,7 +404,7 @@ impl App {
                             .strong(),
                     )
                     .on_hover_text(candidate.folder.display().to_string());
-                    ui.label(format!("Looks like {name}"));
+                    ui.label(format!("The folder name suggests {name}"));
                     ui.horizontal_wrapped(|ui| {
                         page_kit::status_chip(
                             ui,
@@ -365,7 +414,17 @@ impl App {
                         if candidate.mixed > 0 {
                             page_kit::status_chip(ui, "Mixed: not offered", Chip::Problem);
                         } else if candidate.conflicts > 0 || candidate.left_out > 0 {
-                            page_kit::status_chip(ui, "Some games keep their own", Chip::Attention);
+                            page_kit::status_chip(
+                                ui,
+                                &format!(
+                                    "{} will stay as they are",
+                                    candidate.conflicts + candidate.left_out
+                                ),
+                                Chip::Attention,
+                            )
+                            .on_hover_text(
+                                "These games keep the system they already have (their own content, a catalogue match or your choice for that game) or use a format this system does not. Confirming the folder leaves them alone. Press Review to see why.",
+                            );
                         } else if !candidate.reachable() && candidate.games > 0 {
                             page_kit::status_chip(
                                 ui,
@@ -377,18 +436,32 @@ impl App {
                                 Chip::Attention,
                             );
                         } else if offerable(candidate) {
-                            page_kit::status_chip(ui, "All agree", Chip::Good);
+                            page_kit::status_chip(ui, "No conflicts", Chip::Good).on_hover_text(
+                                "Every game in this folder can be used by this system, and none of them already has a different system from its own content, a catalogue or your choice.",
+                            );
+                        } else if candidate.games == 0 && !candidate.already_confirmed {
+                            page_kit::status_chip(ui, "Nothing to confirm", Chip::Neutral)
+                                .on_hover_text(
+                                    "EmuWiz saw this folder because its name suggests a system, but none of its games can be confirmed: they already have a system or use a format this system does not. Press Review for the counts.",
+                                );
                         }
                         if state.ticked.contains(&key) {
                             page_kit::status_chip(ui, "Chosen from Play", Chip::Neutral);
                         }
                     });
+                    if !candidate.reachable()
+                        && let Some(reason) = state.reasons.get(&candidate.folder)
+                    {
+                        ui.label(reason);
+                    }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if offerable(candidate)
                             && ui
                                 .add_enabled_ui(!busy, |ui| {
-                                    page_kit::primary_button(ui, "Accept").clicked()
+                                    page_kit::primary_button(ui, "Confirm folder system")
+                                        .on_hover_text(CONFIRM_HELP)
+                                        .clicked()
                                 })
                                 .inner
                         {
@@ -397,6 +470,21 @@ impl App {
                         }
                         ui.menu_button("Review", |ui| {
                             ui.label(candidate_text(candidate));
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Show the games"))
+                                .on_hover_text("Lists up to 20 games of each kind and why EmuWiz leaves them alone. Reads only EmuWiz's own records.")
+                                .clicked()
+                            {
+                                action = Some(FolderAction::Review(
+                                    candidate.folder.clone(),
+                                    candidate.platform.clone(),
+                                ));
+                            }
+                            if let Some((folder, samples)) = &review_now
+                                && *folder == candidate.folder
+                            {
+                                review_samples_ui(ui, samples);
+                            }
                         });
                     });
                 });
@@ -469,7 +557,7 @@ fn folder_name(folder: &Path) -> String {
 /// What confirming this folder would do, in one line.
 pub(super) fn candidate_text(candidate: &Candidate) -> String {
     let mut parts = vec![format!(
-        "{} game{}",
+        "{} game{} will be confirmed",
         candidate.games,
         plural(candidate.games)
     )];
@@ -493,6 +581,33 @@ pub(super) fn candidate_text(candidate: &Candidate) -> String {
         ));
     }
     parts.join(" · ")
+}
+
+/// The games a folder's confirmation leaves alone, each with its reason.
+fn review_samples_ui(ui: &mut egui::Ui, samples: &folders::ReviewSamples) {
+    for (title, list) in [
+        ("Keep the system they already have", &samples.conflicts),
+        ("Left out: not this system's format", &samples.left_out),
+        ("Look like another system's files", &samples.mixed),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        ui.strong(title);
+        for game in list {
+            let name = game
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| game.path.display().to_string());
+            let instead = game
+                .other_platform
+                .as_deref()
+                .map(|p| format!(" ({})", archivefs_core::platform::display_name_for(p)))
+                .unwrap_or_default();
+            ui.label(format!("{name}{instead}: {}", game.evidence.plain()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -587,6 +702,7 @@ mod tests {
             }],
             inactive: Vec::new(),
             own_folder: vec![PathBuf::from("/games/C64/C128/D.d71")],
+            cancelled: false,
         };
         let note = confirmed_note(1, &applied);
         assert!(note.contains("5 games will play as your choice"), "{note}");

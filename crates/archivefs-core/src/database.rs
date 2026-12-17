@@ -3334,6 +3334,9 @@ fn read_only_database_error(
     operation: &str,
     error: &rusqlite::Error,
 ) -> ArchiveFsError {
+    if let Some(message) = busy_message(&format!("failed to {operation}"), error) {
+        return ArchiveFsError::Database(message);
+    }
     if error
         .sqlite_error()
         .is_some_and(|sqlite| sqlite.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
@@ -4547,7 +4550,31 @@ fn reserve_new_archive_id(tx: &Connection) -> Result<i64> {
     })
 }
 
+/// A sentence for the person when the library was busy for longer than
+/// EmuWiz waits (another task was saving to it): not damage, not data loss,
+/// and the thing to do is to wait. The original error text stays after it.
+fn busy_message(context: &str, error: &rusqlite::Error) -> Option<String> {
+    error
+        .sqlite_error()
+        .is_some_and(|sqlite| {
+            matches!(
+                sqlite.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+        })
+        .then(|| {
+            format!(
+                "{context}: your library is busy right now because another task is saving to \
+                 it. Nothing was changed and nothing is damaged. Wait a moment and try again. \
+                 ({error})"
+            )
+        })
+}
+
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
+    if let Some(message) = busy_message(context, &error) {
+        return ArchiveFsError::Database(message);
+    }
     // A write through a read-only connection (plain SQLITE_READONLY; the
     // extended codes mean other things, such as a database replaced).
     if error
@@ -26200,5 +26227,59 @@ mod upgrade_failure_wording_tests {
             upgrade_failure_cause("migration 32 failed: syntax error"),
             ""
         );
+    }
+}
+
+#[cfg(test)]
+mod busy_message_tests {
+    use super::*;
+
+    fn message(error: ArchiveFsError) -> String {
+        match error {
+            ArchiveFsError::Database(text) => text,
+            other => panic!("not a database error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_library_that_stays_busy_is_explained_in_plain_words() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        let text = message(db_error("failed to read the applied migrations", busy));
+        assert!(text.contains("busy right now"), "{text}");
+        assert!(text.contains("Nothing was changed"), "{text}");
+        assert!(
+            text.contains("database is locked"),
+            "the real error is kept: {text}"
+        );
+    }
+
+    #[test]
+    fn another_failure_is_not_called_busy() {
+        let other = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            None,
+        );
+        assert!(!message(db_error("failed to save", other)).contains("busy"));
+    }
+
+    #[test]
+    fn a_real_lock_held_by_another_connection_gives_the_busy_message() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE t(x); BEGIN EXCLUSIVE;")
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.busy_timeout(Duration::from_millis(25)).unwrap();
+        let error = reader
+            .query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+            .unwrap_err();
+        let text = message(db_error("failed to read the applied migrations", error));
+        assert!(text.contains("busy right now"), "{text}");
+        writer.execute_batch("COMMIT").unwrap();
     }
 }

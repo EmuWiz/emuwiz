@@ -65,6 +65,8 @@ pub(crate) fn append_dat_attention(
             "Read-only evidence; use the existing DAT review and verification workflows.".into();
         item.provenance = "Recorded DAT inventory, catalogue identity and set-audit evidence; no filesystem scan or automatic fix.".into();
         item.affected_count = row.counts.local;
+        item.why_it_matters = "Games on this system are only checked against a catalogue EmuWiz can trust. Until this is sorted out, results for these games may be incomplete.".into();
+        item.action_required = severity != AttentionSeverity::Warning;
         snapshot.insert(item);
     }
     for authority in data
@@ -84,6 +86,8 @@ pub(crate) fn append_dat_attention(
         item.source_records.push(authority.source.id.clone());
         item.recommended_action = "Review platform assignment in DAT Sources".into();
         item.recoverability = "No changes made; authority assignment requires review.".into();
+        item.why_it_matters =
+            "A catalogue that is not linked to a system cannot be used to check any games.".into();
         item.provenance =
             "Recorded DAT source configuration and imported inventory metadata.".into();
         snapshot.insert(item);
@@ -442,7 +446,7 @@ pub(crate) fn show_needs_attention_page(
         ui,
         crate::ui::icons::CHECK,
         "Needs Attention",
-        "Current saved evidence, with actions in the workflows that own it.",
+        "What EmuWiz found that may need you, what it means, and where to fix it.",
     );
     if !workspace.loaded {
         ui.spinner();
@@ -576,27 +580,118 @@ pub(crate) fn show_needs_attention_page(
     });
     let mut destination = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        for item in page.items {
-            ui.push_id(&item.id, |ui| widgets::card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    widgets::status_badge(ui, item.severity.label(), match item.severity { AttentionSeverity::Blocking => widgets::StatusTone::Blocked, AttentionSeverity::ActionNeeded | AttentionSeverity::Warning => widgets::StatusTone::Warning, AttentionSeverity::Info => widgets::StatusTone::Info });
-                    ui.strong(&item.title);
+        // Group by category (what kind of problem), keeping the page's order
+        // within each group, so five DAT notes read as one block.
+        let mut categories: Vec<AttentionCategory> = Vec::new();
+        for item in &page.items {
+            if !categories.contains(&item.category) {
+                categories.push(item.category);
+            }
+        }
+        for category in categories {
+            let items: Vec<_> = page
+                .items
+                .iter()
+                .filter(|i| i.category == category)
+                .collect();
+            ui.add_space(6.0);
+            ui.heading(format!("{} ({})", category.label(), items.len()));
+            for item in items {
+                ui.push_id(&item.id, |ui| {
+                    widgets::card(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            widgets::status_badge(
+                                ui,
+                                item.severity.label(),
+                                match item.severity {
+                                    AttentionSeverity::Blocking => widgets::StatusTone::Blocked,
+                                    AttentionSeverity::ActionNeeded
+                                    | AttentionSeverity::Warning => widgets::StatusTone::Warning,
+                                    AttentionSeverity::Info => widgets::StatusTone::Info,
+                                },
+                            );
+                            ui.strong(&item.title);
+                            if let Some(platform) = &item.platform {
+                                ui.weak(format!("· {platform}"));
+                            }
+                        });
+                        if !item.summary.is_empty() {
+                            ui.label(&item.summary);
+                        }
+                        if !item.why_it_matters.is_empty() {
+                            ui.label(format!("Why it matters: {}", item.why_it_matters));
+                        }
+                        if !item.action_required {
+                            ui.weak("Nothing for you to do; this is for information.");
+                        }
+                        if item.affected_count > 0 {
+                            ui.label(format!(
+                                "Affects {} item{}.",
+                                item.affected_count,
+                                if item.affected_count == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if !item.sample.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "Which ones ({} shown)",
+                                item.sample.len()
+                            ))
+                            .id_salt(("attention-sample", &item.id))
+                            .show(ui, |ui| {
+                                for name in &item.sample {
+                                    ui.label(name);
+                                }
+                            });
+                        }
+                        if !item.recommended_action.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "What to do: {}",
+                                    item.recommended_action
+                                ))
+                                .strong(),
+                            );
+                        }
+                        if ui
+                            .button(format!("Fix in {}", item.destination.label()))
+                            .clicked()
+                        {
+                            destination = Some(item.destination);
+                        }
+                        egui::CollapsingHeader::new("Advanced details").show(ui, |ui| {
+                            if let Some(path) = &item.affected {
+                                ui.label(path);
+                            }
+                            ui.label(format!("Found by: {}", item.source_workflow));
+                            ui.label(&item.provenance);
+                            ui.label(&item.recoverability);
+                            ui.label(format!(
+                                "First found: {} · last seen: {}",
+                                human_time(item.first_detected),
+                                human_time(item.last_observed)
+                            ));
+                            for reference in &item.source_records {
+                                ui.label(reference);
+                            }
+                        });
+                    })
                 });
-                ui.label(&item.summary);
-                ui.label(&item.recommended_action);
-                if ui.button(format!("Open {}", item.destination.label())).clicked() { destination = Some(item.destination); }
-                egui::CollapsingHeader::new("Evidence and recovery details").show(ui, |ui| {
-                    if let Some(path) = &item.affected { ui.label(path); }
-                    ui.label(format!("Workflow: {} · {} affected", item.source_workflow, item.affected_count));
-                    ui.label(&item.provenance);
-                    ui.label(&item.recoverability);
-                    ui.label(format!("First detected: {:?}; last observed: {:?} (Unix seconds; unknown is not inferred)", item.first_detected, item.last_observed));
-                    for reference in &item.source_records { ui.label(reference); }
-                });
-            }));
+            }
         }
     });
     destination
+}
+
+/// A saved time in words people read; "unknown" when it was never recorded.
+pub(crate) fn human_time(unix_seconds: Option<i64>) -> String {
+    match unix_seconds {
+        None => "not recorded".to_string(),
+        Some(seconds) => {
+            let iso = archivefs_core::format_unix_timestamp_utc(seconds);
+            // 2026-12-17T10:30:00Z -> 2026-12-17 10:30 UTC
+            format!("{} {} UTC", &iso[..10], &iso[11..16])
+        }
+    }
 }
 
 #[cfg(test)]

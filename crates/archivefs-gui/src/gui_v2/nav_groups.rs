@@ -1102,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn six_destinations_carry_their_sidebar_name_as_title_and_breadcrumb() {
+    fn eight_destinations_carry_their_sidebar_name_as_title_and_breadcrumb() {
         for (id, name) in [
             ("duplicates", "Duplicates"),
             ("dat-catalogues", "DAT Catalogues"),
@@ -1110,6 +1110,8 @@ mod tests {
             ("import-export", "Import & Export"),
             ("repair", "Repair & Recovery"),
             ("history", "History & Undo"),
+            ("save-centre", "Save Centre"),
+            ("memory-cards", "Memory Cards"),
         ] {
             let route = entry(id).unwrap().route().unwrap();
             assert_eq!(super::super::routes::sidebar_name(&route), Some(name));

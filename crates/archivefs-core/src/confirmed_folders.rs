@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::catalogue_health::SourceRootBinding;
-use crate::database::confirmed_folders::{ConfirmOutcome, FolderGame, format_fits};
+use crate::database::confirmed_folders::{
+    BATCH_PAUSE, ConfirmOutcome, FolderGame, WRITE_BATCH, format_fits,
+};
 use crate::database::{CONFIRMED_FOLDER_SOURCE, Database};
 
 pub const FILE_NAME: &str = "confirmed-platform-folders.json";
@@ -152,6 +154,8 @@ pub struct Applied {
     /// Games in a folder further in that is named for another system: that
     /// folder is its own, as the preview shows, and they are left as they are.
     pub own_folder: Vec<PathBuf>,
+    /// The person stopped it: everything it had set was taken back.
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +173,56 @@ pub fn confirm(
     store: &Path,
     folders: &[(PathBuf, String)],
 ) -> crate::Result<Applied> {
+    let rules = save_rules_for(store, folders)?;
+    apply_rules(database, &rules.rules)
+}
+
+/// How far a bulk confirmation has got, for a progress bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmProgress {
+    /// Games looked at so far, across every folder.
+    pub done: usize,
+    /// Games to look at in all (known once each folder is listed).
+    pub total: usize,
+    /// Games given the system so far.
+    pub confirmed: usize,
+}
+
+/// [`confirm`] for a large folder: reports progress after every game and
+/// stops when `cancel` is set. Stopping takes back everything the run set
+/// and the new rules, so a cancelled run leaves nothing half-done (the
+/// result has `cancelled` set). Run it on a worker; undo stays available
+/// afterwards through [`undo`].
+pub fn confirm_with_progress(
+    database: &mut Database,
+    store: &Path,
+    folders: &[(PathBuf, String)],
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(ConfirmProgress),
+) -> crate::Result<Applied> {
+    let before = load(store)?;
+    let rules = save_rules_for(store, folders)?;
+    let mut applied = apply_rules_with(database, &rules.rules, Some((cancel, progress)))?;
+    if applied.cancelled {
+        let touched: Vec<PathBuf> = folders.iter().map(|(folder, _)| folder.clone()).collect();
+        undo(database, store, &touched)?;
+        // Rules that were there before this run come back as they were.
+        let mut kept = load(store)?;
+        for rule in &before.rules {
+            if !kept.rules.iter().any(|r| r.folder == rule.folder) {
+                kept.rules.push(rule.clone());
+            }
+        }
+        if kept != load(store)? {
+            save(store, &kept)?;
+            apply_rules(database, &kept.rules)?;
+        }
+        applied.confirmed = 0;
+    }
+    Ok(applied)
+}
+
+fn save_rules_for(store: &Path, folders: &[(PathBuf, String)]) -> crate::Result<Rules> {
     let mut rules = load(store)?;
     let now = crate::dat::sources::now_unix();
     for (folder, platform) in folders {
@@ -194,7 +248,7 @@ pub fn confirm(
     }
     rules.version = 1;
     save(store, &rules)?;
-    apply_rules(database, &rules.rules)
+    Ok(rules)
 }
 
 /// Takes back each folder's confirmation: the rule goes, and every game it
@@ -204,7 +258,7 @@ pub fn undo(database: &mut Database, store: &Path, folders: &[PathBuf]) -> crate
     let mut rules = load(store)?;
     let before = rules.clone();
     rules.rules.retain(|rule| !folders.contains(&rule.folder));
-    let mut changed = 0;
+    let mut undone_games = Vec::new();
     for folder in folders {
         // Games marked missing too: one that comes back has no confirmation
         // left from a rule that was undone.
@@ -212,14 +266,12 @@ pub fn undo(database: &mut Database, store: &Path, folders: &[PathBuf]) -> crate
             // A game a nearer folder that stays confirmed covers keeps it.
             let undone = nearest(&before.rules, &game.path)
                 .is_none_or(|rule| folders.contains(&rule.folder));
-            if !undone {
-                continue;
-            }
-            if database.unconfirm_folder_platform(game.archive_id)? {
-                changed += 1;
+            if undone {
+                undone_games.push(game.archive_id);
             }
         }
     }
+    let changed = unconfirm_in_batches(database, &undone_games)?;
     if rules != before {
         save(store, &rules)?;
     }
@@ -240,7 +292,21 @@ pub fn apply(database: &mut Database, store: &Path) -> crate::Result<Applied> {
 }
 
 fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied> {
+    apply_rules_with(database, rules, None)
+}
+
+type Watch<'a> = (
+    &'a std::sync::atomic::AtomicBool,
+    &'a mut dyn FnMut(ConfirmProgress),
+);
+
+fn apply_rules_with(
+    database: &mut Database,
+    rules: &[Rule],
+    mut watch: Option<Watch<'_>>,
+) -> crate::Result<Applied> {
     let mut applied = Applied::default();
+    let (mut done, mut total) = (0usize, 0usize);
     let mut active = Vec::new();
     for rule in rules {
         match state(rule) {
@@ -248,19 +314,22 @@ fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied
             other => {
                 // Another drive at this path: what was confirmed is not its.
                 if other == RuleState::OtherStorage {
+                    let mut covered_games = Vec::new();
                     for game in database.games_in_folder_with_missing(&rule.folder)? {
                         let covered = nearest(rules, &game.path)
                             .is_some_and(|nearest| nearest.folder == rule.folder);
                         if covered {
-                            database.unconfirm_folder_platform(game.archive_id)?;
+                            covered_games.push(game.archive_id);
                         }
                     }
+                    unconfirm_in_batches(database, &covered_games)?;
                 }
                 applied.inactive.push((rule.folder.clone(), other));
             }
         }
     }
     for rule in &active {
+        let mut to_confirm = Vec::new();
         for game in database.games_in_folder(&rule.folder)? {
             if nearest(rules, &game.path).is_none_or(|nearest| nearest.folder != rule.folder) {
                 continue;
@@ -273,19 +342,76 @@ fn apply_rules(database: &mut Database, rules: &[Rule]) -> crate::Result<Applied
                 applied.left_out.push(game.path);
                 continue;
             }
-            match database.confirm_folder_platform(game.archive_id, &rule.platform)? {
-                ConfirmOutcome::Confirmed => applied.confirmed += 1,
-                ConfirmOutcome::Already => applied.already += 1,
-                ConfirmOutcome::OwnChoice => applied.own_choice += 1,
-                ConfirmOutcome::Conflict { platform, source } => applied.conflicts.push(Conflict {
-                    path: game.path,
-                    platform,
-                    source,
-                }),
+            to_confirm.push(game);
+        }
+        // Written a batch at a time: one commit per game would take minutes
+        // on a large folder and keep every other screen from reading the
+        // library meanwhile.
+        total += to_confirm.len();
+        for (index, batch) in to_confirm.chunks(WRITE_BATCH).enumerate() {
+            // A cancel takes effect between batches: what was written so far
+            // is reported, so the caller can take exactly that back.
+            if let Some((cancel, _)) = watch.as_mut()
+                && cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                applied.cancelled = true;
+                return Ok(applied);
+            }
+            if index > 0 {
+                std::thread::sleep(BATCH_PAUSE);
+            }
+            let outcomes = database.write_batch(|database| {
+                batch
+                    .iter()
+                    .map(|game| database.confirm_folder_platform(game.archive_id, &rule.platform))
+                    .collect::<crate::Result<Vec<_>>>()
+            })?;
+            for (game, outcome) in batch.iter().zip(outcomes) {
+                match outcome {
+                    ConfirmOutcome::Confirmed => applied.confirmed += 1,
+                    ConfirmOutcome::Already => applied.already += 1,
+                    ConfirmOutcome::OwnChoice => applied.own_choice += 1,
+                    ConfirmOutcome::Conflict { platform, source } => {
+                        applied.conflicts.push(Conflict {
+                            path: game.path.clone(),
+                            platform,
+                            source,
+                        })
+                    }
+                }
+            }
+            done += batch.len();
+            if let Some((_, report)) = watch.as_mut() {
+                report(ConfirmProgress {
+                    done,
+                    total,
+                    confirmed: applied.confirmed,
+                });
             }
         }
     }
     Ok(applied)
+}
+
+/// Takes the confirmation back for these games, a batch at a time. Returns
+/// how many games' systems changed.
+fn unconfirm_in_batches(database: &mut Database, games: &[i64]) -> crate::Result<usize> {
+    let mut changed = 0;
+    for (index, batch) in games.chunks(WRITE_BATCH).enumerate() {
+        if index > 0 {
+            std::thread::sleep(BATCH_PAUSE);
+        }
+        changed += database.write_batch(|database| {
+            let mut changed = 0;
+            for id in batch {
+                if database.unconfirm_folder_platform(*id)? {
+                    changed += 1;
+                }
+            }
+            Ok(changed)
+        })?;
+    }
+    Ok(changed)
 }
 
 /// One folder that could be confirmed in bulk, from the systems the library
@@ -346,6 +472,144 @@ pub fn reach_of(
 /// open on storage that may hang).
 pub fn reach(prober: &crate::source_availability::SourceProber, folder: &Path) -> Reach {
     reach_of(prober.stat_bounded(folder, true))
+}
+
+/// Why a folder cannot be reached now, in terms a person can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnreachableReason {
+    /// The drive it lives on is not connected or not mounted (the mount root).
+    DriveNotConnected(PathBuf),
+    /// The drive is there but the folder is not: moved, renamed or deleted.
+    FolderMissing,
+    /// A folder with the same name but different capitals is there instead.
+    PathChanged(String),
+    /// This copy of EmuWiz runs in a sandbox that cannot see that path.
+    NotVisibleToSandbox,
+    /// The system refused access.
+    PermissionDenied,
+    /// The storage did not answer in time.
+    StorageNotAnswering,
+    /// Anything else, with the system's own words.
+    Other(String),
+}
+
+impl UnreachableReason {
+    /// A plain sentence for the page.
+    pub fn plain(&self) -> String {
+        match self {
+            Self::DriveNotConnected(root) => format!(
+                "The drive for {} is not connected. Connect it and check again.",
+                root.display()
+            ),
+            Self::FolderMissing => {
+                "The drive is there but this folder is not. It may have been moved, renamed or deleted."
+                    .into()
+            }
+            Self::PathChanged(name) => format!(
+                "A folder called \u{201c}{name}\u{201d} is there with different capital letters. Point EmuWiz at it."
+            ),
+            Self::NotVisibleToSandbox => {
+                "This copy of EmuWiz runs in a sandbox that cannot see that folder. The folder may be fine in the normal app."
+                    .into()
+            }
+            Self::PermissionDenied => {
+                "The computer refused access to this folder. Check its permissions.".into()
+            }
+            Self::StorageNotAnswering => {
+                "The storage is not answering right now. Try again in a moment.".into()
+            }
+            Self::Other(why) => format!("The folder could not be read: {why}"),
+        }
+    }
+}
+
+/// Whether this process runs somewhere that hides most of the file system
+/// (a Flatpak, a container, or a preview sandbox that says so).
+pub fn in_sandbox() -> bool {
+    Path::new("/.flatpak-info").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::env::var_os("EMUWIZ_SANDBOX").is_some()
+}
+
+/// The reason a folder cannot be reached, given what the bounded reader
+/// answered, the text of `/proc/mounts` and whether this process is in a
+/// sandbox. `None` when the answer is a folder. Pure so each case is tested.
+pub fn unreachable_reason(
+    folder: &Path,
+    answer: &crate::source_availability::Bounded<crate::source_availability::FileFacts>,
+    mounts: &str,
+    sandboxed: bool,
+) -> Option<UnreachableReason> {
+    use crate::source_availability::Bounded;
+    match answer {
+        Bounded::Answered(facts) if facts.is_dir() => None,
+        Bounded::Stalled | Bounded::BudgetSpent | Bounded::NotStarted => {
+            Some(UnreachableReason::StorageNotAnswering)
+        }
+        Bounded::Unreadable(why) if why.to_ascii_lowercase().contains("permission denied") => {
+            Some(UnreachableReason::PermissionDenied)
+        }
+        Bounded::Answered(_) => Some(UnreachableReason::Other("it is not a folder".into())),
+        Bounded::Unreadable(why) => Some(UnreachableReason::Other(why.clone())),
+        Bounded::Absent => {
+            if let Some(root) = removable_root(folder)
+                && !mounts
+                    .lines()
+                    .filter_map(|line| line.split_whitespace().nth(1))
+                    .any(|mount| Path::new(mount) == root)
+            {
+                return Some(UnreachableReason::DriveNotConnected(root));
+            }
+            // In a sandbox a whole top-level folder (/mnt, /srv) can be hidden.
+            if sandboxed
+                && let Some(top) = folder.components().nth(1)
+                && !Path::new("/").join(top.as_os_str()).exists()
+            {
+                return Some(UnreachableReason::NotVisibleToSandbox);
+            }
+            if let (Some(parent), Some(name)) = (folder.parent(), folder.file_name())
+                && let Ok(entries) = std::fs::read_dir(parent)
+            {
+                let wanted = name.to_string_lossy().to_lowercase();
+                for entry in entries.flatten().take(5000) {
+                    let found = entry.file_name().to_string_lossy().to_string();
+                    if found.to_lowercase() == wanted && found != name.to_string_lossy() {
+                        return Some(UnreachableReason::PathChanged(found));
+                    }
+                }
+            }
+            Some(UnreachableReason::FolderMissing)
+        }
+    }
+}
+
+/// The mount root of removable-looking storage a path lives under
+/// (`/mnt/X`, `/media/X`, `/run/media/USER/X`).
+fn removable_root(folder: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = folder.components().collect();
+    let depth = match parts
+        .get(1..3)?
+        .iter()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()[..]
+    {
+        [Some("mnt"), Some(_)] | [Some("media"), Some(_)] => 3,
+        [Some("run"), Some("media")] => 5,
+        _ => return None,
+    };
+    let root: PathBuf = parts.get(..depth)?.iter().collect();
+    Some(root)
+}
+
+/// [`unreachable_reason`] for the real machine: asks the bounded reader and
+/// reads `/proc/mounts`. For a worker thread.
+pub fn why_unreachable(
+    prober: &crate::source_availability::SourceProber,
+    folder: &Path,
+) -> Option<UnreachableReason> {
+    let answer = prober.stat_bounded(folder, true);
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    unreachable_reason(folder, &answer, &mounts, in_sandbox())
 }
 
 /// The folders the library's folder-based systems came from, each with what
@@ -427,6 +691,118 @@ pub fn preview_with(
         }
     }
     Ok(found.into_values().collect())
+}
+
+/// The most games listed per kind for one folder's review: enough to see what
+/// is in the way, never the whole of a very large folder.
+pub const SAMPLE_LIMIT: usize = 20;
+
+/// Why a game is in the way of confirming its folder, in terms a person
+/// recognises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// The file's format is not one this system uses.
+    FileFormat,
+    /// Its folder's name points at another system.
+    FolderName,
+    /// The person chose a system for this game alone.
+    OwnChoice,
+    /// A verified catalogue (DAT) entry matched it to another system.
+    VerifiedCatalogue,
+    /// The file's own structure or header says another system.
+    FileHeader,
+    /// Another source (such as a RomM library) names another system.
+    OtherSource,
+}
+
+impl Evidence {
+    /// A plain sentence fragment for the review list.
+    pub fn plain(self) -> &'static str {
+        match self {
+            Self::FileFormat => "its file format is not used by this system",
+            Self::FolderName => "its folder is named for another system",
+            Self::OwnChoice => "you chose another system for this game",
+            Self::VerifiedCatalogue => "a verified catalogue matched it to another system",
+            Self::FileHeader => "the file itself says it belongs to another system",
+            Self::OtherSource => "another source names a different system",
+        }
+    }
+
+    pub(crate) fn of(source: &str) -> Self {
+        match source {
+            crate::database::MANUAL_PLATFORM_SOURCE => Self::OwnChoice,
+            crate::database::VERIFIED_DAT_PLATFORM_SOURCE
+            | crate::database::DAT_ROMM_AGREEMENT_SOURCE => Self::VerifiedCatalogue,
+            crate::database::ARCHIVE_MEMBER_PLATFORM_SOURCE => Self::FileHeader,
+            s if from_folder(s) => Self::FolderName,
+            s if s.contains("header") || s.contains("structure") => Self::FileHeader,
+            _ => Self::OtherSource,
+        }
+    }
+}
+
+/// One game named in a folder's review, with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleGame {
+    pub path: PathBuf,
+    /// The system it has instead, when it has one.
+    pub other_platform: Option<String>,
+    pub evidence: Evidence,
+}
+
+/// A bounded sample of the games a folder's confirmation leaves alone, each
+/// kind capped at [`SAMPLE_LIMIT`]; the counts in [`Candidate`] stay the full
+/// totals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewSamples {
+    /// Left as they are: stronger evidence, or the person's own choice.
+    pub conflicts: Vec<SampleGame>,
+    /// Left out: the file format does not fit the system.
+    pub left_out: Vec<SampleGame>,
+    /// In a folder named for another system: not offered.
+    pub mixed: Vec<SampleGame>,
+}
+
+/// Reads the games under `folder` and names up to [`SAMPLE_LIMIT`] of each
+/// kind that confirming `platform` would not change, with the evidence for
+/// each. Read-only; reads no game file. It reads the folder's rows, so call
+/// it from a worker, never the GUI thread.
+pub fn review_samples(
+    database: &Database,
+    folder: &Path,
+    platform: &str,
+) -> crate::Result<ReviewSamples> {
+    let mut samples = ReviewSamples::default();
+    for game in database.games_in_folder(folder)? {
+        let Some((other, source)) = &game.current else {
+            continue;
+        };
+        if other == platform {
+            if !format_fits(game.direct, &game.path, platform)
+                && samples.left_out.len() < SAMPLE_LIMIT
+            {
+                samples.left_out.push(SampleGame {
+                    path: game.path,
+                    other_platform: None,
+                    evidence: Evidence::FileFormat,
+                });
+            }
+            continue;
+        }
+        let target = match (from_folder(source), in_own_folder(&game, folder, platform)) {
+            (true, true) => continue,
+            (true, false) => &mut samples.mixed,
+            (false, _) => &mut samples.conflicts,
+        };
+        if target.len() < SAMPLE_LIMIT {
+            target.push(SampleGame {
+                path: game.path,
+                other_platform: Some(other.clone()),
+                evidence: Evidence::of(source),
+            });
+        }
+    }
+    Ok(samples)
 }
 
 /// Whether a system came from a folder: its name, a person's own name for

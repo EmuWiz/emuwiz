@@ -8,6 +8,7 @@ use super::routes::{Route, Section};
 use crate::ui::theme::blue;
 use archivefs_core::ask_ai::{self, Ask, OpenAiChat, Provider};
 use archivefs_core::daedalus::redact_ai::AiRedactor;
+use archivefs_core::facts;
 use eframe::egui::{self, RichText};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,24 @@ pub(super) const ANSWERS: &[Answer] = &[
         question: "How do I play a game?",
         answer: "Select a game and press Play. If it will not start, the launch check says what is missing, such as an emulator or a BIOS, and offers a fix.",
         button: Some(("Open Emulators", || nav("emulators"))),
+    },
+    Answer {
+        pages: &["detect-systems"],
+        question: "What am I confirming on Detect Systems?",
+        answer: "You are telling EmuWiz that every game in that folder is for the system shown. Games added there later follow the same choice. Only EmuWiz's own records change: no game file is moved, renamed or changed, and Undo is on each confirmed folder.",
+        button: None,
+    },
+    Answer {
+        pages: &["detect-systems"],
+        question: "Why do some games stay as they are?",
+        answer: "A game keeps its system when it already has a better one from its own content, a catalogue match or your own choice for that game. A file in a format that system does not use is left out too. Confirming the folder never overrides them.",
+        button: None,
+    },
+    Answer {
+        pages: &["detect-systems"],
+        question: "What does \"No conflicts\" mean?",
+        answer: "Every game in that folder can be used by the suggested system and none of them already has a different system. It is safe to confirm all such folders at once.",
+        button: None,
     },
     Answer {
         pages: &["rosetta-museum"],
@@ -406,6 +425,83 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
     }
 }
 
+/// The topics of Mr Wizzy's sourced facts that fit a page, with their
+/// plain labels. Pages with none show no such section.
+fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
+    match page {
+        Some("emulators") => &[
+            ("emulator-setup", "Setting up emulators"),
+            ("best-emulator", "Which emulator suits a game"),
+            ("nes-core", "NES emulators"),
+            ("gameboy-core", "Game Boy emulators"),
+        ],
+        Some("cheats" | "mods") => &[
+            ("cheat-finder", "Finding cheats yourself"),
+            ("cheats-safety", "Are cheats safe?"),
+            ("cheats-install", "Installing cheats"),
+        ],
+        Some("dat-catalogues" | "identify-games" | "detect-systems") => {
+            &[("catalogues", "How catalogues work")]
+        }
+        Some("save-centre" | "memory-cards") => &[("saves-and-cards", "Saves and memory cards")],
+        Some("rosetta-museum") => &[("museum", "The Museum")],
+        _ => &[],
+    }
+}
+
+fn facts_topic_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_fact_topic")
+}
+
+/// Sourced answers for this page. Unknown says so and offers next steps; the
+/// buttons only open pages.
+fn facts_section(ui: &mut egui::Ui, page: Option<&str>, current: &Route) -> Option<Route> {
+    let topics = topics_for(page);
+    if topics.is_empty() {
+        return None;
+    }
+    let mut go = None;
+    ui.separator();
+    ui.strong("What I know about this");
+    let chosen: Option<String> = ui.ctx().data(|d| d.get_temp(facts_topic_id()));
+    for (topic, label) in topics {
+        if ui
+            .selectable_label(chosen.as_deref() == Some(*topic), *label)
+            .clicked()
+        {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(facts_topic_id(), topic.to_string()));
+        }
+    }
+    let topic = chosen.filter(|t| topics.iter().any(|(id, _)| id == t))?;
+    let ctx = facts::PageContext {
+        page_id: page.unwrap_or(""),
+        ..Default::default()
+    };
+    let answer = facts::answer(&topic, &ctx);
+    ui.label(&answer.text);
+    if !answer.facts.is_empty() {
+        ui.collapsing("Where this comes from", |ui| {
+            for fact in &answer.facts {
+                ui.label(format!("{} ({})", fact.statement, fact.source));
+            }
+        });
+    }
+    for next in &answer.next {
+        let route = match &next.target {
+            facts::Target::Nav(id) => nav_groups::entry(id).and_then(|entry| entry.route()),
+            facts::Target::Action(id) => super::cheat_assistant_kit::action_route(id, None),
+        };
+        if let Some(route) = route
+            && route != *current
+            && ui.button(&next.label).clicked()
+        {
+            go = Some(route);
+        }
+    }
+    go
+}
+
 impl App {
     /// The floating helper: a small button, and its window when open.
     pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
@@ -530,6 +626,9 @@ impl App {
                             }
                             ui.add_space(6.0);
                         }
+                        if let Some(route) = facts_section(ui, page, &current) {
+                            go = Some(route);
+                        }
                         if let Some(provider) = &provider {
                             ai_section(ui, provider, page_label, &ai_box);
                         } else if ai_known_missing {
@@ -625,6 +724,43 @@ mod tests {
         assert_eq!(choice_after(Some("history"), Some("history"), 3, 5), 3);
         assert_eq!(choice_after(Some("history"), Some("history"), 9, 5), 4);
         assert_eq!(choice_after(None, Some("history"), 2, 5), 2);
+    }
+
+    #[test]
+    fn every_fact_topic_answers_and_every_button_opens_a_real_page() {
+        for page in [
+            "emulators",
+            "cheats",
+            "mods",
+            "dat-catalogues",
+            "save-centre",
+            "rosetta-museum",
+        ] {
+            assert!(nav_groups::entry(page).is_some(), "{page}");
+            for (topic, label) in topics_for(Some(page)) {
+                assert!(!label.is_empty());
+                let ctx = facts::PageContext {
+                    page_id: page,
+                    ..Default::default()
+                };
+                let answer = facts::answer(topic, &ctx);
+                assert!(!answer.text.is_empty(), "{topic}");
+                // Nothing is claimed without a source.
+                assert!(answer.facts.iter().all(|f| !f.source.is_empty()));
+                for next in &answer.next {
+                    let route = match &next.target {
+                        facts::Target::Nav(id) => {
+                            nav_groups::entry(id).and_then(|entry| entry.route())
+                        }
+                        facts::Target::Action(id) => {
+                            super::super::cheat_assistant_kit::action_route(id, None)
+                        }
+                    };
+                    assert!(route.is_some(), "{topic}: {:?}", next.target);
+                }
+            }
+        }
+        assert!(topics_for(Some("rename-games")).is_empty());
     }
 
     #[test]

@@ -266,3 +266,13 @@ fn the_session_snapshot_is_merged_only_while_its_page_is_on_screen() {
     );
     assert!(app.needs_attention.last_session_refresh.is_some());
 }
+
+#[test]
+fn saved_times_read_as_dates_not_unix_seconds() {
+    assert_eq!(super::human_time(None), "not recorded");
+    assert_eq!(super::human_time(Some(0)), "1970-01-01 00:00 UTC");
+    assert_eq!(
+        super::human_time(Some(1_797_503_400)),
+        "2026-12-17 10:30 UTC"
+    );
+}
