@@ -404,6 +404,8 @@ pub(super) struct View {
     /// Indices into the report's `groups`, filtered and sorted.
     shown: Vec<usize>,
     counts: [usize; 5],
+    /// While searching: how many matches fall under each tab.
+    matched_tabs: [usize; 5],
     space: Space,
     systems: Vec<String>,
 }
@@ -516,7 +518,12 @@ impl State {
             report: identity,
             ..View::default()
         };
-        let query = self.query.trim().to_lowercase();
+        let terms: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let mut matched_tabs = [0usize; 5];
         let mut systems = BTreeSet::new();
         let mut rows = Vec::new();
         for (index, group) in report.groups.iter().enumerate() {
@@ -539,21 +546,21 @@ impl State {
                 }
             }
             systems.extend(group.members.iter().map(|m| m.platform.clone()));
-            let wanted = match self.show {
-                Show::All => !ignored,
-                other => other == show,
-            };
+            // A search looks through every group, whatever tab is open and
+            // including ignored ones: one box that finds a game anywhere.
+            let wanted = !terms.is_empty()
+                || match self.show {
+                    Show::All => !ignored,
+                    other => other == show,
+                };
             if wanted
                 && self
                     .system
                     .as_ref()
                     .is_none_or(|system| group.members.iter().any(|m| &m.platform == system))
-                && (query.is_empty()
-                    || group.members.iter().any(|m| {
-                        m.title.to_lowercase().contains(&query)
-                            || m.path.to_string_lossy().to_lowercase().contains(&query)
-                    }))
+                && matches_search(&terms, group)
             {
+                matched_tabs[show as usize] += 1;
                 rows.push((index, exact.redundant_bytes(), group));
             }
         }
@@ -582,12 +589,26 @@ impl State {
             }
         });
         view.shown = rows.into_iter().map(|(index, ..)| index).collect();
+        view.matched_tabs = matched_tabs;
         view.systems = systems.into_iter().collect();
         self.page = self
             .page
             .min(view.shown.len().div_ceil(PAGE_SIZE).saturating_sub(1));
         self.view = Some(view);
     }
+}
+
+/// Every word of the search must appear in some copy's title, folder, file
+/// name or system, or start the group's content hash.
+fn matches_search(terms: &[String], group: &DuplicateGroup) -> bool {
+    terms.iter().all(|term| {
+        group.sha256.to_lowercase().starts_with(term)
+            || group.members.iter().any(|m| {
+                m.title.to_lowercase().contains(term)
+                    || m.platform.to_lowercase().contains(term)
+                    || m.path.to_string_lossy().to_lowercase().contains(term)
+            })
+    })
 }
 
 /// Bytes and files EmuWiz's own receipts say are in quarantine now.
@@ -816,6 +837,16 @@ impl App {
                 "No groups match these filters."
             });
         }
+        if let (true, Some(view)) = (!state.query.trim().is_empty(), &state.view) {
+            ui.label(format!(
+                "{} found across all groups ({} ready, {} need a choice, {} protected, {} ignored). The tabs are not applied while you search.",
+                count(total as u64),
+                count(view.matched_tabs[Show::Ready as usize] as u64),
+                count(view.matched_tabs[Show::NeedsChoice as usize] as u64),
+                count(view.matched_tabs[Show::Protected as usize] as u64),
+                count(view.matched_tabs[Show::Ignored as usize] as u64),
+            ));
+        }
         let page = state.page;
         let picked = pager(ui, page, total, "groups");
         for index in shown {
@@ -903,7 +934,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.query)
-                    .hint_text("Search titles or folders")
+                    .hint_text("Search all duplicates: title, folder, system or file type")
                     .desired_width(220.0),
             );
             egui::ComboBox::from_id_salt("v2_duplicates_system")
