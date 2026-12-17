@@ -572,7 +572,7 @@ impl DatSourcesPageState {
 /// libretro-database (CC-BY-SA-4.0, by the libretro community) keeps a
 /// periodic snapshot of Redump data. It may lag behind Redump and is not
 /// Redump-verified, so EmuWiz never fetches it by itself.
-pub(crate) const LIBRETRO_NOTE: &str = "Another route for the Redump systems below: the libretro community keeps a snapshot of Redump data (CC-BY-SA-4.0, not Redump-verified, may lag behind). Download a system's file in your browser, then Import it.";
+pub(crate) const LIBRETRO_NOTE: &str = "Another route for the Redump systems below: the libretro community keeps a snapshot of Redump data (CC-BY-SA-4.0, not Redump-verified, may lag behind). To have EmuWiz fetch them for you, use \"Add the libretro lists\" on this page; or download a system's file in your browser and Import it.";
 pub(crate) const LIBRETRO_REDUMP_LINK: &str =
     "https://github.com/libretro/libretro-database/tree/master/metadat/redump";
 

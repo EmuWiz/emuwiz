@@ -130,6 +130,7 @@ use crate::{
 };
 
 mod custom;
+mod libretro_card;
 mod native_verification;
 mod platform_corrections_panel;
 mod save_result;
@@ -3318,6 +3319,7 @@ enum CoverageCoreOutcome {
 
 pub(crate) struct DatSourcesPageState {
     custom: custom::Controller,
+    libretro: libretro_card::Controller,
     config_path: PathBuf,
     /// Dedicated configuration and storage for explicitly managed DATs. This
     /// remains wholly separate from the user-local DAT registry above.
@@ -3679,6 +3681,7 @@ impl DatSourcesPageState {
         });
         let mut state = Self {
             custom: custom::Controller::default(),
+            libretro: libretro_card::Controller::default(),
             config_path,
             managed_config_path,
             managed_root,
@@ -16245,6 +16248,15 @@ impl ArchiveFsApp {
             )
         {
             page.apply(DatSourcesPageAction::AddFile { path });
+        }
+        if !simple_check && !identify_rename {
+            let registry = page.config_path.with_file_name("custom_dat_sources.json");
+            for path in page
+                .libretro
+                .show(ui, registry, page.managed_root.join("custom"))
+            {
+                page.apply(DatSourcesPageAction::AddFile { path });
+            }
         }
         let view = page.view_with_romm_summary(self.romm_ui.verify_summary);
         let assignment_action = if simple_check {

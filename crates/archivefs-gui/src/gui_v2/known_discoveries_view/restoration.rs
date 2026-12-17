@@ -285,7 +285,15 @@ fn rooms(ui: &mut egui::Ui, entry: &KnownDiscovery, it: &KnownRestoration, env: 
     let count = shown.max(PAGE).min(found.len());
     kit::card_grid(ui, ("rooms", &entry.id), 220.0, count, |ui, index| {
         let room = found[index];
-        picture(ui, env.thumbs, env.folder, &entry.id, room.picture(), 130.0);
+        picture(
+            ui,
+            env.thumbs,
+            env.folder,
+            &entry.id,
+            room.picture(),
+            &room.title,
+            130.0,
+        );
         ui.label(
             egui::RichText::new(&room.title)
                 .size(kit::BODY)
@@ -316,7 +324,15 @@ fn story_side(
     env: &mut RowEnv<'_>,
 ) {
     let first = entry.evidence_files().first().copied();
-    picture(ui, env.thumbs, env.folder, &entry.id, first, 240.0);
+    picture(
+        ui,
+        env.thumbs,
+        env.folder,
+        &entry.id,
+        first,
+        &entry.game,
+        240.0,
+    );
     let words = [&entry.unlocks, &entry.story, &entry.text]
         .into_iter()
         .find(|text| !text.trim().is_empty());

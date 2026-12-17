@@ -7,6 +7,7 @@ mod amiga_game;
 mod arcade_compat_panel;
 mod arcade_input_details;
 mod archive_inspector;
+mod archive_unsupported;
 mod artwork;
 mod artwork_fallback;
 mod ask_wizzy;
