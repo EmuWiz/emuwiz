@@ -329,9 +329,13 @@ configurations, and useful backups and rollback versions. None of it is ever dis
 5. **Preserve valuable research immediately** in permanent storage (versioned scripts,
    recipes and notes; large evidence in a private, backed-up folder with a checksum
    manifest). No permanent feature or recipe may depend on a temporary scratchpad path.
-6. **No duplicate test environments.** Do not keep several copies of the same program
-   bundle, profile clone or extracted game copy. Keep one preserved program set per
-   accepted head and one scratch profile per active task, and record what remains.
+6. **Pin an active line's cache.** While a line is actively developing, pin its cache with
+   `emuwiz-cargo-retention pin --reason active-development` and release the pin when the line
+   stops. Only disposable compiler output is ever cleaned automatically; nothing else.
+7. **No duplicate test environments.** Do not keep several copies of the same program
+   bundle, profile clone or extracted game copy. Reuse a test profile instead of copying it
+   again. Keep one preserved program set per accepted head and one scratch profile per
+   active task, and record what remains.
 
 ## Commits
 
