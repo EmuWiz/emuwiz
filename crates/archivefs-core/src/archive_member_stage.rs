@@ -1069,6 +1069,127 @@ mod tests {
         assert!(text.contains("-mhc=off"), "{text}");
     }
 
+    /// A genuine RAR 5 archive made by real RAR tools (libarchive's test
+    /// suite), tracked in the repository. Only ever read.
+    fn rar_fixture(name: &str) -> PathBuf {
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rar")).join(name)
+    }
+
+    /// The member a real game list would not choose by name: forced by index.
+    fn forced_member(
+        listing: &crate::archive_member::MemberListing,
+        index: usize,
+    ) -> ResolvedMember {
+        ResolvedMember {
+            member: listing.members[index].clone(),
+            confidence: Confidence::OnlyCandidate,
+            companions: Vec::new(),
+            disagrees_with_catalogue: false,
+            key: MemberKey {
+                archive_id: None,
+                member_name: listing.members[index].name.clone(),
+                sha1: None,
+            },
+        }
+    }
+
+    fn stage_forced(
+        archive: &Path,
+        listing: &crate::archive_member::MemberListing,
+        index: usize,
+        cache: &Path,
+    ) -> Result<StagedMember, StageError> {
+        stage_member(
+            &StageRequest {
+                archive,
+                format: listing.format,
+                member: &forced_member(listing, index),
+                expected_sha1: None,
+                cache_dir: cache,
+                max_member_bytes: 1 << 20,
+                max_cache_bytes: 1 << 30,
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+    }
+
+    #[test]
+    fn a_real_rar_member_is_staged_and_matches_an_independent_7zip_extraction() {
+        let archive = rar_fixture("test_read_format_rar5_multiple_files.rar");
+        let before = std::fs::read(&archive).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let cache = folder.path().join("cache");
+        let listing = list_members(&archive, &AtomicBool::new(false)).unwrap();
+        assert_eq!(listing.format, Format::Rar);
+        assert_eq!(listing.members.len(), 4);
+        let index = listing
+            .members
+            .iter()
+            .position(|member| member.name == "test3.bin")
+            .unwrap();
+        let first = stage_forced(&archive, &listing, index, &cache).unwrap();
+        assert!(!first.from_cache);
+        assert!(first.path.starts_with(&cache));
+
+        // An independent extraction of the same member by 7-Zip itself.
+        let tool = ["7z", "7zz", "7za"]
+            .into_iter()
+            .find(|tool| std::process::Command::new(tool).output().is_ok())
+            .expect("a capable 7-Zip must be installed");
+        let reference = std::process::Command::new(tool)
+            .args(["x", "-so", "-bd"])
+            .arg(&archive)
+            .arg("test3.bin")
+            .output()
+            .unwrap();
+        assert!(reference.status.success());
+        let staged = std::fs::read(&first.path).unwrap();
+        assert_eq!(staged.len(), 4096);
+        assert_eq!(
+            staged, reference.stdout,
+            "the staged bytes are 7-Zip's bytes"
+        );
+
+        let second = stage_forced(&archive, &listing, index, &cache).unwrap();
+        assert!(second.from_cache);
+        assert_eq!(second.sha1, first.sha1);
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            before,
+            "the archive is only read"
+        );
+    }
+
+    #[test]
+    fn a_real_rar_with_a_symlink_or_hardlink_never_stages_one_as_a_file() {
+        for name in [
+            "test_read_format_rar5_symlink.rar",
+            "test_read_format_rar5_hardlink.rar",
+        ] {
+            let archive = rar_fixture(name);
+            let folder = tempfile::tempdir().unwrap();
+            let cache = folder.path().join("cache");
+            match list_members(&archive, &AtomicBool::new(false)) {
+                // Refused when it is opened ...
+                Err(_) => {}
+                // ... or every link member is refused when staged.
+                Ok(listing) => {
+                    for (index, member) in listing.members.iter().enumerate() {
+                        if member.name.contains("link") {
+                            assert!(
+                                stage_forced(&archive, &listing, index, &cache).is_err(),
+                                "{name}: staged {}",
+                                member.name
+                            );
+                        }
+                    }
+                }
+            }
+            assert_nothing_kept(&cache);
+        }
+    }
+
     #[test]
     fn a_cancelled_7z_unpack_leaves_nothing_behind() {
         let folder = tempfile::tempdir().unwrap();
