@@ -26,6 +26,7 @@ use super::{
     App,
     browse_play::thousands,
     library::{Filter, Library},
+    routes::{Route, ToolPage},
 };
 use crate::ui::theme;
 
@@ -749,6 +750,14 @@ impl App {
         let scope = self.collections.scope;
         // Selecting for artwork shows the lists but none of their editing.
         let editing = !self.batch_selecting;
+        ui.weak("Collections are hand-picked sets of games. Library Views show your library as folders of links.");
+        if ui
+            .small_button("About Library Views")
+            .on_hover_text("Open Library Views, an advanced way to show your library as folders.")
+            .clicked()
+        {
+            self.go(Route::Tool(ToolPage::LibraryViews));
+        }
         ui.horizontal_wrapped(|ui| {
             if scope_button(ui, "All games".into(), scope.is_none()) {
                 chosen = Some(None);

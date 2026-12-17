@@ -103,7 +103,14 @@ impl App {
         if !self.simple.simple_navigation() {
             ui.heading("Library Views");
         }
-        ui.label("Saved views create managed symlinks to existing archives. They do not move ROMs, change platform or DAT evidence, or prove launch readiness.");
+        ui.label("A Library View shows your games in another layout, as a folder of links. Your games are not moved or changed. It does not identify a game or show that it will launch.");
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Looking for a hand-picked set of games, such as favourites?");
+            if ui.button("Open Collections").clicked() {
+                self.browse_play.filters_open = true;
+                self.go(Route::Section(Section::Games));
+            }
+        });
         let workflows = self
             .native_workflows
             .get_or_insert_with(|| Box::new(NativeWorkflows::new(ui.ctx().clone())));

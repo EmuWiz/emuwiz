@@ -208,8 +208,8 @@ pub(super) const ENTRIES: &[NavEntry] = &[
     },
     NavEntry {
         id: "collections",
-        label: "Game Collections",
-        purpose: "Your lists and groups of games.",
+        label: "Library Views",
+        purpose: "Show your library as folders of links. Your games are not moved.",
         group: NavGroup::Collection,
         icon: NavIcon::Stack,
         target: route!(Route::Tool(ToolPage::LibraryViews)),
