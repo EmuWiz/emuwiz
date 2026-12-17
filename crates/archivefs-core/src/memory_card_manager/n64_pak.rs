@@ -115,7 +115,7 @@ fn read_one(bytes: &[u8]) -> Option<Pak> {
     let dexdrive = bytes.starts_with(DEXDRIVE_MAGIC);
     let image = if dexdrive {
         bytes.get(DEXDRIVE_HEADER..DEXDRIVE_HEADER + PAK_BYTES)?
-    } else if bytes.len() >= PAK_BYTES && bytes.len() % PAK_BYTES == 0 {
+    } else if bytes.len() >= PAK_BYTES && bytes.len().is_multiple_of(PAK_BYTES) {
         // A plain .mpk; further banks (multi-bank paks) are not read.
         &bytes[..PAK_BYTES]
     } else {
