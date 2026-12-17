@@ -335,6 +335,92 @@ fn a_bulk_confirmation_reports_progress_and_a_cancel_takes_everything_back() {
 }
 
 #[test]
+fn review_names_the_games_in_the_way_with_plain_evidence_and_is_bounded() {
+    let mut lib = Lib::new();
+    lib.game("C64/A.tap", Some((C64, "folder_alias")));
+    lib.game("C64/Other Amiga.adf", Some((C64, "folder_alias")));
+    lib.game("C64/Spec.tap", Some(("ZX Spectrum", "header_identity")));
+    lib.game("C64/Mine.tap", Some(("ZX Spectrum", "manual")));
+    lib.game("C64/Stray.tap", Some(("ZX Spectrum", "folder_alias")));
+    for n in 0..(SAMPLE_LIMIT + 5) {
+        lib.game(
+            &format!("C64/Dat{n}.tap"),
+            Some(("ZX Spectrum", "verified_dat")),
+        );
+    }
+
+    let samples = review_samples(&lib.db, &lib.root.join("C64"), C64).unwrap();
+    assert_eq!(samples.left_out.len(), 1);
+    assert_eq!(samples.left_out[0].evidence, Evidence::FileFormat);
+    assert_eq!(samples.mixed.len(), 1);
+    assert_eq!(samples.mixed[0].evidence, Evidence::FolderName);
+    // Bounded: 2 named by evidence plus the catalogue ones, capped.
+    assert_eq!(samples.conflicts.len(), SAMPLE_LIMIT);
+    let has = |e| samples.conflicts.iter().any(|g| g.evidence == e);
+    assert!(has(Evidence::OwnChoice));
+    assert!(has(Evidence::VerifiedCatalogue));
+    assert!(
+        samples
+            .conflicts
+            .iter()
+            .all(|g| g.other_platform.as_deref() == Some("ZX Spectrum"))
+    );
+    // Read-only.
+    assert!(!lib.store.exists());
+    assert_eq!(Evidence::of("gba_cartridge_header"), Evidence::FileHeader);
+    assert_eq!(
+        Evidence::of("verified_dat+romm"),
+        Evidence::VerifiedCatalogue
+    );
+    assert_eq!(Evidence::of("romm"), Evidence::OtherSource);
+}
+
+#[test]
+fn an_unreachable_folder_is_told_apart_by_its_reason() {
+    use crate::source_availability::Bounded;
+    let mounts = "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt/other ext4 rw 0 0\n";
+    let why = |folder: &str, answer, sandboxed| {
+        unreachable_reason(Path::new(folder), &answer, mounts, sandboxed)
+    };
+    assert_eq!(
+        why("/mnt/usbdrive/games", Bounded::Absent, false),
+        Some(UnreachableReason::DriveNotConnected(PathBuf::from(
+            "/mnt/usbdrive"
+        )))
+    );
+    // The mount is there, the folder is not.
+    assert_eq!(
+        why("/mnt/other/games", Bounded::Absent, false),
+        Some(UnreachableReason::FolderMissing)
+    );
+    assert_eq!(
+        why("/no-such-top-folder/a/b", Bounded::Absent, true),
+        Some(UnreachableReason::NotVisibleToSandbox)
+    );
+    assert_eq!(
+        why("/no-such-top-folder/a/b", Bounded::Absent, false),
+        Some(UnreachableReason::FolderMissing)
+    );
+    assert_eq!(
+        why(
+            "/x",
+            Bounded::Unreadable("Permission denied (os error 13)".into()),
+            false
+        ),
+        Some(UnreachableReason::PermissionDenied)
+    );
+    assert_eq!(
+        why("/x", Bounded::Stalled, false),
+        Some(UnreachableReason::StorageNotAnswering)
+    );
+    assert!(matches!(
+        why("/x", Bounded::Unreadable("odd".into()), false),
+        Some(UnreachableReason::Other(_))
+    ));
+    assert!(!UnreachableReason::FolderMissing.plain().is_empty());
+}
+
+#[test]
 fn the_launch_page_offers_the_nearest_folder_named_for_the_system() {
     let game = Path::new("/games/Commodore/C64/Disks/Archon (1984).d64");
     assert_eq!(
