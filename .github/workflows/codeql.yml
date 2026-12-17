@@ -11,8 +11,9 @@ name: CodeQL
 # JavaScript/TypeScript and Python run on a pull request only when a changed
 # path could hold their source (scripts/codeql-pr-languages.sh, also
 # scanning whenever unsure). A skipped job reports success under its usual
-# check name. Actions is always analysed. Pushes to main, merge groups and
-# the weekly schedule always run the full set.
+# check name. Actions is always analysed. Pushes to main and the weekly
+# schedule always run the full set; a merge group runs what a pull request runs,
+# so a queue entry is not held up by the hour-long Rust scan.
 
 on:
   push:
@@ -187,8 +188,12 @@ jobs:
     needs: rust-relevance
     # On a pull request only when it opts in to GitLab analysis, and not on a
     # draft: ready_for_review runs it then.
+    # A merge group (native merge queue) skips Rust like a pull request does: the
+    # same Rust scan runs on the push to main that the queue produces, which is
+    # also what a release needs.
     if: >-
       needs.rust-relevance.outputs.rust == 'true' &&
+      github.event_name != 'merge_group' &&
       (github.event_name != 'pull_request' ||
        (contains(github.event.pull_request.labels.*.name, 'gitlab-codeql') &&
         !github.event.pull_request.draft))
