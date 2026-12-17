@@ -177,6 +177,7 @@ mod rosetta_hub;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod card_picture;
+mod collections_page;
 mod computer_play;
 mod disc_play_settings;
 #[cfg(test)]
@@ -185,6 +186,7 @@ mod keep_progress_view;
 mod kept_copies;
 mod mods_patches;
 mod nav_groups;
+mod page_memory;
 mod play_history_settings;
 mod quick_actions;
 mod recently_played;
@@ -1475,7 +1477,7 @@ impl App {
             self.active_game = Some(id);
         }
         self.router.go(resolved);
-        // Back alone returns to where the person was on a page.
+        // The page scroller position is remembered per page (page_memory).
         self.reset_page_scroll = true;
         self.handoff_status = None;
         self.navigation_changed();

@@ -77,7 +77,7 @@ pub(super) const ANSWERS: &[Answer] = &[
         button: None,
     },
     Answer {
-        pages: &["collections"],
+        pages: &["game-collections"],
         question: "What are collections?",
         answer: "Collections group games your way, such as favourites or a theme. Your game files stay where they are.",
         button: Some(("Open Game Library", || nav("game-library"))),
