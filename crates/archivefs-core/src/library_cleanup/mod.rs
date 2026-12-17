@@ -143,10 +143,6 @@ pub struct CleanupReceipt {
     pub stopped: Option<String>,
 }
 
-fn not_available() -> ArchiveFsError {
-    ArchiveFsError::Config(CLEANUP_NOT_AVAILABLE.into())
-}
-
 /// The summary: counts, the sample, and the unavailable groups. Reads only.
 pub fn summarize_library_cleanup(
     db: &Database,

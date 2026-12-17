@@ -14,13 +14,15 @@ use archivefs_core::library_cleanup::{
 };
 use eframe::egui;
 
+type Next = Box<dyn FnOnce(&mut State, &egui::Context)>;
+
 enum Stage {
     Closed,
     Summarising,
     Summary(CleanupSummary),
-    Previewing(CleanupSummary),
-    Confirm(CleanupSummary, CleanupPlan),
-    Applying(CleanupPlan),
+    Previewing,
+    Confirm(CleanupPlan),
+    Applying,
     Done(CleanupReceipt),
     Undoing,
     Undone(usize),
@@ -29,7 +31,7 @@ enum Stage {
 
 enum Msg {
     Summary(Result<CleanupSummary, String>),
-    Plan(CleanupSummary, Result<CleanupPlan, String>),
+    Plan(Result<CleanupPlan, String>),
     Progress(CleanupProgress),
     Applied(Result<CleanupReceipt, String>),
     Undone(Result<usize, String>),
@@ -111,20 +113,20 @@ pub(super) fn open(ctx: &egui::Context) {
     });
 }
 
-fn preview(state: &mut State, ctx: &egui::Context, summary: CleanupSummary, group: CleanupGroup) {
-    state.stage = Stage::Previewing(summary.clone());
+fn preview(state: &mut State, ctx: &egui::Context, group: CleanupGroup) {
+    state.stage = Stage::Previewing;
     start(state, ctx, move |cancel, say| {
         let result = (|| {
             let db = archivefs_core::Database::open_read_only(database_path()?)
                 .map_err(|e| e.to_string())?;
             backend::preview_cleanup(&db, &gate(), group, &cancel).map_err(|e| e.to_string())
         })();
-        say(Msg::Plan(summary, result));
+        say(Msg::Plan(result));
     });
 }
 
 fn apply(state: &mut State, ctx: &egui::Context, plan: CleanupPlan) {
-    state.stage = Stage::Applying(plan.clone());
+    state.stage = Stage::Applying;
     state.progress = None;
     start(state, ctx, move |cancel, say| {
         let result = (|| {
@@ -162,8 +164,8 @@ fn poll(state: &mut State) {
                 state.stage = Stage::Summary(summary);
                 state.job = None;
             }
-            Msg::Plan(summary, Ok(plan)) => {
-                state.stage = Stage::Confirm(summary, plan);
+            Msg::Plan(Ok(plan)) => {
+                state.stage = Stage::Confirm(plan);
                 state.job = None;
             }
             Msg::Progress(progress) => state.progress = Some(progress),
@@ -180,7 +182,7 @@ fn poll(state: &mut State) {
                 state.reload = true;
             }
             Msg::Summary(Err(e))
-            | Msg::Plan(_, Err(e))
+            | Msg::Plan(Err(e))
             | Msg::Applied(Err(e))
             | Msg::Undone(Err(e)) => {
                 state.stage = Stage::Failed(e);
@@ -206,7 +208,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
     }
     poll(&mut state);
     let mut close = false;
-    let mut next: Option<Box<dyn FnOnce(&mut State, &egui::Context)>> = None;
+    let mut next: Option<Next> = None;
     let mut cancel_job = false;
     egui::Window::new("Clean Up Library")
         .collapsible(false)
@@ -217,7 +219,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
             ui.set_max_width(560.0);
             match &state.stage {
                 Stage::Closed => {}
-                Stage::Summarising | Stage::Previewing(_) | Stage::Undoing => {
+                Stage::Summarising | Stage::Previewing | Stage::Undoing => {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Checking your library…");
@@ -293,19 +295,17 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             && summary.resolvable_total > 0
                             && ui.button(format!("Clean all resolvable items ({})", summary.resolvable_total)).clicked()
                         {
-                            let summary = summary.clone();
-                            next = Some(Box::new(move |s, c| preview(s, c, summary, CleanupGroup::All)));
+                            next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::All)));
                         }
                         if summary.relocated.clear > 0 && ui.button("Combine records only").clicked() {
-                            let summary = summary.clone();
-                            next = Some(Box::new(move |s, c| preview(s, c, summary, CleanupGroup::RelocatedClear)));
+                            next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::RelocatedClear)));
                         }
                         if ui.button("Close").clicked() {
                             close = true;
                         }
                     });
                 }
-                Stage::Confirm(_, plan) => {
+                Stage::Confirm(plan) => {
                     ui.label(NEVER);
                     ui.add_space(6.0);
                     ui.strong("Review before anything changes");
@@ -340,7 +340,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         }
                     });
                 }
-                Stage::Applying(_) => {
+                Stage::Applying => {
                     ui.label("Cleaning up. One backup was taken first.");
                     if let Some(p) = &state.progress {
                         let fraction = if p.total == 0 { 0.0 } else { p.done as f32 / p.total as f32 };
@@ -391,7 +391,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
         cancel.store(true, Ordering::Relaxed);
     }
     if let Some(run) = next {
-        run(&mut *state, ctx);
+        run(&mut state, ctx);
     }
     if close {
         if let Some(cancel) = &state.cancel {

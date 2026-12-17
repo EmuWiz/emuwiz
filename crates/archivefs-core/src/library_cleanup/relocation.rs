@@ -179,9 +179,10 @@ pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
 
 /// The catalogue's records as [`Row`]s, with the strong hashes it already
 /// holds, and the source folders that are still in the library.
-pub(crate) fn load_rows(
-    db: &crate::Database,
-) -> crate::Result<(Vec<Row>, HashSet<i64>, HashMap<i64, PathBuf>)> {
+/// The records, the ids of the active game sources, and every source root by id.
+pub(crate) type Loaded = (Vec<Row>, HashSet<i64>, HashMap<i64, PathBuf>);
+
+pub(crate) fn load_rows(db: &crate::Database) -> crate::Result<Loaded> {
     let hashes = db.reconciliation_row_hashes()?;
     let sources = db.reconciliation_sources()?;
     let active: HashSet<i64> = sources

@@ -162,6 +162,10 @@ fn twin_rows_before(
     Ok(out)
 }
 
+/// What `still_a_pair` reads of one record: missing stamp, size, file name, source in the
+/// library, kind.
+type PairRow = (Option<String>, Option<i64>, Vec<u8>, bool, String);
+
 /// Re-reads both records inside the transaction: the old one still marked
 /// missing, the twin present, both in a source that is in the library, with
 /// the same file name and size.
@@ -183,7 +187,7 @@ fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
             "a pair has different stored checksums, so it is not the same file; preview again",
         ));
     }
-    let row = |id: i64| -> Result<Option<(Option<String>, Option<i64>, Vec<u8>, bool, String)>> {
+    let row = |id: i64| -> Result<Option<PairRow>> {
         tx.query_row(
             "SELECT a.last_verified_missing_at, a.size_bytes, a.file_name_cached, \
              s.removed_from_config_at IS NULL, a.archive_kind \
