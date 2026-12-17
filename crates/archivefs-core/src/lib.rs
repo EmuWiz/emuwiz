@@ -120,6 +120,7 @@ pub mod host_capability_readiness;
 mod http_agent;
 pub mod research_launch;
 pub mod research_launch_mame;
+pub mod system_identity;
 pub use http_agent::log_record_may_quote_addresses;
 pub mod identity_attention;
 pub mod job_progress;
