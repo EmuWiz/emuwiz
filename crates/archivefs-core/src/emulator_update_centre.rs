@@ -217,8 +217,17 @@ pub fn check_all() -> Vec<UpdateCentreRow> {
 /// inspect) counts as "maybe running": the caller must not update silently.
 #[must_use]
 pub fn running_games_for(install_id: &str) -> bool {
+    running_games_in(install_id, std::path::Path::new("/proc"))
+}
+
+/// [`running_games_for`] against an explicit process-table root (test seam).
+#[must_use]
+pub(crate) fn running_games_in(install_id: &str, proc_root: &std::path::Path) -> bool {
     !matches!(
-        crate::emulator_update::probe_executable_quiescence(std::path::Path::new(install_id)),
+        crate::emulator_update::probe_executable_quiescence_at(
+            std::path::Path::new(install_id),
+            proc_root
+        ),
         crate::emulator_update::QuiescenceEvidence::Stopped
     )
 }
@@ -258,11 +267,24 @@ mod tests {
     }
 
     #[test]
-    fn a_program_nobody_runs_is_not_reported_as_running() {
+    fn a_running_program_is_reported_and_an_uninspectable_table_never_means_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("emu");
         std::fs::write(&file, b"x").unwrap();
-        assert!(!running_games_for(file.to_str().unwrap()));
+        // A process table that shows the program running: running.
+        let proc = dir.path().join("proc");
+        std::fs::create_dir(&proc).unwrap();
+        let pid = proc.join("123");
+        std::fs::create_dir(&pid).unwrap();
+        std::os::unix::fs::symlink(&file, pid.join("exe")).unwrap();
+        std::fs::write(pid.join("cmdline"), b"other\0").unwrap();
+        assert!(running_games_in(file.to_str().unwrap(), &proc));
+        // A table that cannot be read at all is "maybe running", never stopped,
+        // whatever the machine's own /proc looks like.
+        assert!(running_games_in(
+            file.to_str().unwrap(),
+            &dir.path().join("no-such-proc")
+        ));
     }
 
     #[test]
