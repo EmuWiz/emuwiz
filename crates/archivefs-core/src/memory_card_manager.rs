@@ -32,6 +32,7 @@ pub mod restore;
 #[cfg(test)]
 mod restore_tests;
 pub mod retention;
+pub mod seen_cards;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod vmu;
