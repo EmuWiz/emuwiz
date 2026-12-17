@@ -4039,7 +4039,7 @@ fn problems_repair_screen_input() -> egui::RawInput {
     egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
-            egui::vec2(1400.0, 1600.0),
+            egui::vec2(1400.0, 2600.0),
         )),
         ..Default::default()
     }
