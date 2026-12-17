@@ -284,6 +284,16 @@ pub(crate) fn card_grid(
     let id = ui.make_persistent_id(id);
     let mut index = 0;
     while index < count {
+        // Every card in a row is as tall as the tallest, from each card's own
+        // content measured on the previous frame (so a shorter card shrinks
+        // the row back).
+        let row_height = (0..columns)
+            .map(|column| {
+                ui.ctx()
+                    .data(|d| d.get_temp::<f32>(id.with(("card-height", index + column))))
+                    .unwrap_or(0.0)
+            })
+            .fold(0.0_f32, f32::max);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for column in 0..columns {
@@ -296,7 +306,14 @@ pub(crate) fn card_grid(
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_width(cell_width);
-                            card_frame(ui, |ui| cell(ui, index + column));
+                            card_frame(ui, |ui| {
+                                ui.set_min_height(row_height);
+                                let natural = ui.scope(|ui| cell(ui, index + column));
+                                let key = id.with(("card-height", index + column));
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(key, natural.response.rect.height());
+                                });
+                            });
                         },
                     );
                 });
