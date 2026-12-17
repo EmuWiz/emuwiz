@@ -590,12 +590,16 @@ fn official_v27_artifacts_use_the_production_gate_and_complete_apply_undo() {
 #[test]
 fn resolver_vocabulary_does_not_claim_update_or_version_probe_support() {
     use crate::emulator_inventory::{InstallationType, probe_version_output};
-    assert!(
+    // The Update Centre may look up Flycast's official release feed to show
+    // which version is available. That is information only: a Manual install
+    // is never eligible for a managed update, and this resolver still claims
+    // no update support of its own.
+    assert_eq!(
         crate::emulator_update::official_metadata_url(
             InventoryEmulator::Flycast,
             InstallationType::Manual
-        )
-        .is_none()
+        ),
+        Some("https://api.github.com/repos/flyinghead/flycast/releases/latest")
     );
     assert!(
         probe_version_output(

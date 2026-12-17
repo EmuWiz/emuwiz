@@ -278,11 +278,13 @@ pub(super) fn export_mcs(card_bytes: &[u8], save_name: &str) -> Result<Vec<u8>, 
 
 fn read_incoming(save_bytes: &[u8]) -> Result<Save, CardError> {
     let save = ps1_memcard::read_single(save_bytes).ok_or_else(|| {
-        CardError::Unsupported(
-            "this is not a .mcs or PS1 .psv save. Other single-save formats (.psx, .mcb, .mcx, \
-             .pda, raw blocks) are not supported"
+        CardError::Unsupported(match super::foreign_save::identify(save_bytes, None) {
+            // A PS2 save tool's file handed to a PS1 card: say what it is.
+            Some(found) => super::foreign_save::explain(&found),
+            None => "this is not a .mcs or PS1 .psv save. Other single-save formats (.psx, .mcb, \
+             .mcx, .pda, raw blocks) are not supported"
                 .into(),
-        )
+        })
     })?;
     let blocks = save.data.len() / BLOCK;
     if save.data.is_empty() || !save.data.len().is_multiple_of(BLOCK) || blocks > SLOTS {
