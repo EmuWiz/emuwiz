@@ -1225,3 +1225,57 @@ fn platform_with_unlisted_display_name_finds_its_catalogue_under_either_id() {
         );
     }
 }
+
+#[test]
+fn several_ready_catalogues_are_narrowed_to_the_obvious_one_or_left_to_the_person() {
+    let make = |id: &str, name: &str, ecosystem: DatEcosystem| InstalledCatalogueSummary {
+        reference: CatalogueRef::local(id.to_owned()),
+        store: CatalogueStore::LocalRegistry,
+        display_name: name.to_owned(),
+        platform: EvidenceValue::Confirmed("Atari ST".into()),
+        platform_origin: crate::dat::sources::PlatformProvenance::NotSet,
+        ecosystem: EvidenceValue::Confirmed(ecosystem),
+        variant: EvidenceValue::Unknown,
+        revision: None,
+        imported_or_retrieved_at: None,
+        content_sha256: None,
+        provenance: CatalogueProvenance::UserRegistered,
+        availability: CatalogueAvailability::Ready,
+        enabled: true,
+        capabilities: CatalogueCapabilities::NONE,
+        technical_path: None,
+    };
+    // A plain catalogue beats its Flux variant.
+    let rows = vec![
+        make(
+            "a",
+            "No-Intro: Atari - Atari ST (Flux)",
+            DatEcosystem::NoIntro,
+        ),
+        make("b", "No-Intro: Atari - Atari ST", DatEcosystem::NoIntro),
+    ];
+    assert_eq!(preferred_catalogue("Atari ST", &rows), Some(1));
+    // Same name added after the fact does not make it a variant.
+    assert!(!is_variant_name(
+        "No-Intro: Atari - Atari ST (version 1, file 45.dat)"
+    ));
+    assert!(is_variant_name(
+        "No-Intro: Atari - Atari ST (Flux) (file 45.dat)"
+    ));
+    // Two equally good: the person is asked.
+    let two = vec![
+        make(
+            "a",
+            "No-Intro: Atari - Atari ST (file 44.dat)",
+            DatEcosystem::NoIntro,
+        ),
+        make(
+            "b",
+            "No-Intro: Atari - Atari ST (file 45.dat)",
+            DatEcosystem::NoIntro,
+        ),
+    ];
+    assert_eq!(preferred_catalogue("Atari ST", &two), None);
+    // One only is simply used.
+    assert_eq!(preferred_catalogue("Atari ST", &rows[1..]), Some(0));
+}

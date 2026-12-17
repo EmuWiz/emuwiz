@@ -536,6 +536,73 @@ pub fn list_installed_catalogues(
     rows
 }
 
+/// Which of several ready catalogues for one system to use without asking:
+/// the one from the system's primary provider (No-Intro for cartridges,
+/// Redump for discs, TOSEC for the older computers) that is not a special
+/// variant (Flux, Bitstream, Digital and the like). Returns an index only when
+/// that leaves exactly one; two equally good catalogues, or none, return
+/// `None` and the person is asked.
+pub fn preferred_catalogue(platform: &str, rows: &[InstalledCatalogueSummary]) -> Option<usize> {
+    use crate::dat::coverage_expectations::{
+        CoverageSourceRole, ExpectedAuthoritativeSource, PlatformCoverageExpectation,
+        expected_authoritative_coverage,
+    };
+    if rows.len() == 1 {
+        return Some(0);
+    }
+    let sources = match expected_authoritative_coverage(Some(platform)) {
+        PlatformCoverageExpectation::ExpectedAuthoritativeSource { source, .. } => {
+            vec![source.source]
+        }
+        PlatformCoverageExpectation::MultipleCandidateSources { sources, .. } => sources
+            .into_iter()
+            .filter(|s| s.role == CoverageSourceRole::Primary)
+            .map(|s| s.source)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let primary: Vec<DatEcosystem> = sources
+        .into_iter()
+        .filter_map(|source| match source {
+            ExpectedAuthoritativeSource::Dat(ecosystem) => Some(ecosystem),
+            _ => None,
+        })
+        .collect();
+    let mut candidates: Vec<usize> = (0..rows.len()).collect();
+    let from_primary: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&i| {
+            rows[i]
+                .ecosystem
+                .confirmed()
+                .is_some_and(|e| primary.contains(e))
+        })
+        .collect();
+    if !from_primary.is_empty() {
+        candidates = from_primary;
+    }
+    let plain: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&i| !is_variant_name(&rows[i].display_name))
+        .collect();
+    if !plain.is_empty() {
+        candidates = plain;
+    }
+    (candidates.len() == 1).then(|| candidates[0])
+}
+
+/// Whether a catalogue's title carries a variant in brackets, ignoring a
+/// trailing version or file note added to tell same-named catalogues apart.
+fn is_variant_name(name: &str) -> bool {
+    let base = match name.rfind(" (") {
+        Some(at) if name[at..].contains("file ") || name[at..].contains("version ") => &name[..at],
+        _ => name,
+    };
+    base.contains('(')
+}
+
 fn summarise_local(entry: &DatSourceEntry) -> InstalledCatalogueSummary {
     let path = entry.path.clone();
     let present = path.exists();
