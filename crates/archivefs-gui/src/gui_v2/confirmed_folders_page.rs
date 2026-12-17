@@ -675,6 +675,7 @@ mod tests {
             }],
             inactive: Vec::new(),
             own_folder: vec![PathBuf::from("/games/C64/C128/D.d71")],
+            cancelled: false,
         };
         let note = confirmed_note(1, &applied);
         assert!(note.contains("5 games will play as your choice"), "{note}");
