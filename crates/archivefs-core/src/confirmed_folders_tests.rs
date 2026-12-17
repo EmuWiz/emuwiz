@@ -328,6 +328,51 @@ fn review_names_the_games_in_the_way_with_plain_evidence_and_is_bounded() {
 }
 
 #[test]
+fn an_unreachable_folder_is_told_apart_by_its_reason() {
+    use crate::source_availability::Bounded;
+    let mounts = "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt/other ext4 rw 0 0\n";
+    let why = |folder: &str, answer, sandboxed| {
+        unreachable_reason(Path::new(folder), &answer, mounts, sandboxed)
+    };
+    assert_eq!(
+        why("/mnt/usbdrive/games", Bounded::Absent, false),
+        Some(UnreachableReason::DriveNotConnected(PathBuf::from(
+            "/mnt/usbdrive"
+        )))
+    );
+    // The mount is there, the folder is not.
+    assert_eq!(
+        why("/mnt/other/games", Bounded::Absent, false),
+        Some(UnreachableReason::FolderMissing)
+    );
+    assert_eq!(
+        why("/no-such-top-folder/a/b", Bounded::Absent, true),
+        Some(UnreachableReason::NotVisibleToSandbox)
+    );
+    assert_eq!(
+        why("/no-such-top-folder/a/b", Bounded::Absent, false),
+        Some(UnreachableReason::FolderMissing)
+    );
+    assert_eq!(
+        why(
+            "/x",
+            Bounded::Unreadable("Permission denied (os error 13)".into()),
+            false
+        ),
+        Some(UnreachableReason::PermissionDenied)
+    );
+    assert_eq!(
+        why("/x", Bounded::Stalled, false),
+        Some(UnreachableReason::StorageNotAnswering)
+    );
+    assert!(matches!(
+        why("/x", Bounded::Unreadable("odd".into()), false),
+        Some(UnreachableReason::Other(_))
+    ));
+    assert!(!UnreachableReason::FolderMissing.plain().is_empty());
+}
+
+#[test]
 fn the_launch_page_offers_the_nearest_folder_named_for_the_system() {
     let game = Path::new("/games/Commodore/C64/Disks/Archon (1984).d64");
     assert_eq!(

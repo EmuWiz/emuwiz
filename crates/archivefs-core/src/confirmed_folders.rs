@@ -348,6 +348,144 @@ pub fn reach(prober: &crate::source_availability::SourceProber, folder: &Path) -
     reach_of(prober.stat_bounded(folder, true))
 }
 
+/// Why a folder cannot be reached now, in terms a person can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnreachableReason {
+    /// The drive it lives on is not connected or not mounted (the mount root).
+    DriveNotConnected(PathBuf),
+    /// The drive is there but the folder is not: moved, renamed or deleted.
+    FolderMissing,
+    /// A folder with the same name but different capitals is there instead.
+    PathChanged(String),
+    /// This copy of EmuWiz runs in a sandbox that cannot see that path.
+    NotVisibleToSandbox,
+    /// The system refused access.
+    PermissionDenied,
+    /// The storage did not answer in time.
+    StorageNotAnswering,
+    /// Anything else, with the system's own words.
+    Other(String),
+}
+
+impl UnreachableReason {
+    /// A plain sentence for the page.
+    pub fn plain(&self) -> String {
+        match self {
+            Self::DriveNotConnected(root) => format!(
+                "The drive for {} is not connected. Connect it and check again.",
+                root.display()
+            ),
+            Self::FolderMissing => {
+                "The drive is there but this folder is not. It may have been moved, renamed or deleted."
+                    .into()
+            }
+            Self::PathChanged(name) => format!(
+                "A folder called \u{201c}{name}\u{201d} is there with different capital letters. Point EmuWiz at it."
+            ),
+            Self::NotVisibleToSandbox => {
+                "This copy of EmuWiz runs in a sandbox that cannot see that folder. The folder may be fine in the normal app."
+                    .into()
+            }
+            Self::PermissionDenied => {
+                "The computer refused access to this folder. Check its permissions.".into()
+            }
+            Self::StorageNotAnswering => {
+                "The storage is not answering right now. Try again in a moment.".into()
+            }
+            Self::Other(why) => format!("The folder could not be read: {why}"),
+        }
+    }
+}
+
+/// Whether this process runs somewhere that hides most of the file system
+/// (a Flatpak, a container, or a preview sandbox that says so).
+pub fn in_sandbox() -> bool {
+    Path::new("/.flatpak-info").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::env::var_os("EMUWIZ_SANDBOX").is_some()
+}
+
+/// The reason a folder cannot be reached, given what the bounded reader
+/// answered, the text of `/proc/mounts` and whether this process is in a
+/// sandbox. `None` when the answer is a folder. Pure so each case is tested.
+pub fn unreachable_reason(
+    folder: &Path,
+    answer: &crate::source_availability::Bounded<crate::source_availability::FileFacts>,
+    mounts: &str,
+    sandboxed: bool,
+) -> Option<UnreachableReason> {
+    use crate::source_availability::Bounded;
+    match answer {
+        Bounded::Answered(facts) if facts.is_dir() => None,
+        Bounded::Stalled | Bounded::BudgetSpent | Bounded::NotStarted => {
+            Some(UnreachableReason::StorageNotAnswering)
+        }
+        Bounded::Unreadable(why) if why.to_ascii_lowercase().contains("permission denied") => {
+            Some(UnreachableReason::PermissionDenied)
+        }
+        Bounded::Answered(_) => Some(UnreachableReason::Other("it is not a folder".into())),
+        Bounded::Unreadable(why) => Some(UnreachableReason::Other(why.clone())),
+        Bounded::Absent => {
+            if let Some(root) = removable_root(folder)
+                && !mounts
+                    .lines()
+                    .filter_map(|line| line.split_whitespace().nth(1))
+                    .any(|mount| Path::new(mount) == root)
+            {
+                return Some(UnreachableReason::DriveNotConnected(root));
+            }
+            // In a sandbox a whole top-level folder (/mnt, /srv) can be hidden.
+            if sandboxed
+                && let Some(top) = folder.components().nth(1)
+                && !Path::new("/").join(top.as_os_str()).exists()
+            {
+                return Some(UnreachableReason::NotVisibleToSandbox);
+            }
+            if let (Some(parent), Some(name)) = (folder.parent(), folder.file_name())
+                && let Ok(entries) = std::fs::read_dir(parent)
+            {
+                let wanted = name.to_string_lossy().to_lowercase();
+                for entry in entries.flatten().take(5000) {
+                    let found = entry.file_name().to_string_lossy().to_string();
+                    if found.to_lowercase() == wanted && found != name.to_string_lossy() {
+                        return Some(UnreachableReason::PathChanged(found));
+                    }
+                }
+            }
+            Some(UnreachableReason::FolderMissing)
+        }
+    }
+}
+
+/// The mount root of removable-looking storage a path lives under
+/// (`/mnt/X`, `/media/X`, `/run/media/USER/X`).
+fn removable_root(folder: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = folder.components().collect();
+    let depth = match parts
+        .get(1..3)?
+        .iter()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()[..]
+    {
+        [Some("mnt"), Some(_)] | [Some("media"), Some(_)] => 3,
+        [Some("run"), Some("media")] => 5,
+        _ => return None,
+    };
+    let root: PathBuf = parts.get(..depth)?.iter().collect();
+    Some(root)
+}
+
+/// [`unreachable_reason`] for the real machine: asks the bounded reader and
+/// reads `/proc/mounts`. For a worker thread.
+pub fn why_unreachable(
+    prober: &crate::source_availability::SourceProber,
+    folder: &Path,
+) -> Option<UnreachableReason> {
+    let answer = prober.stat_bounded(folder, true);
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    unreachable_reason(folder, &answer, &mounts, in_sandbox())
+}
+
 /// The folders the library's folder-based systems came from, each with what
 /// confirming it would do. Read-only; reads no game file.
 pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate>> {
