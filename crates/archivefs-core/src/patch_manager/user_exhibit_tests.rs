@@ -1,5 +1,5 @@
 use super::*;
-use crate::patch_manager::{ActivationWay, MuseumKind};
+use crate::patch_manager::{KnownActivationWay as ActivationWay, MuseumKind};
 
 const ROM: &str = "9ab85626c27372ee614b7c5301c2c4eb187fd9f6";
 const CORE: &str = "500680aacf4b5ee00b6c6846b9f7da7be00c57b95460b609b88bcdb52e9a9bef";
