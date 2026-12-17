@@ -1,0 +1,811 @@
+//! Safe, reusable staging of one archive member (the game chosen by
+//! [`crate::archive_member::resolve_member`]) into a content-addressed cache.
+//!
+//! * The archive is only read, through one pinned handle, and is checked
+//!   again afterwards: if it changed while it was being read nothing is kept.
+//! * The member is streamed to a private temporary file inside the cache
+//!   while its SHA-1 is computed, bounded by a size limit, cancellable, with
+//!   progress. It is kept only once complete (and equal to the catalogue's
+//!   hash when there is one), under its own hash, so the same game from any
+//!   archive, or the same archive again, is extracted once.
+//! * A cached file is re-read and re-hashed before it is trusted, so a
+//!   damaged or tampered cache entry heals itself instead of being played.
+//! * The cache is bounded ([`trim_cache`]) and only ever removes folders
+//!   this module made.
+//!
+//! Covers ZIP, TAR and GZ. 7z and RAR are reported as [`StageError::NeedsMount`]:
+//! they have no safe stream-to-file reader yet, and keep using the read-only
+//! mount route ([`crate::archive_mount_stage`]).
+
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
+
+use crate::archive_member::{Confidence, Format, MemberKey, ResolvedMember, safe_member_name};
+use crate::game_identity::{StableFileMetadata, open_read_only_regular, still_same_file};
+use crate::safe_read::TrustedRoots;
+
+/// Marks a folder as this module's cache. [`trim_cache`] refuses any other.
+pub const CACHE_MARKER: &str = ".emuwiz-member-cache";
+const CHUNK: usize = 256 * 1024;
+
+/// What to stage.
+pub struct StageRequest<'a> {
+    pub archive: &'a Path,
+    /// The listing's format ([`crate::archive_member::MemberListing::format`]).
+    pub format: Format,
+    pub member: &'a ResolvedMember,
+    /// The catalogue's SHA-1 for this member (lower-case hex), when it has
+    /// one. A member that does not match it is refused.
+    pub expected_sha1: Option<&'a str>,
+    /// The cache folder (made if absent).
+    pub cache_dir: &'a Path,
+    /// The largest member that is extracted.
+    pub max_member_bytes: u64,
+    /// The cache is trimmed to this size after a successful staging.
+    pub max_cache_bytes: u64,
+}
+
+/// A member ready to be played from, read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedMember {
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha1: String,
+    /// [`Confidence::HashVerified`] when the member's own hash was read and
+    /// equals the catalogue's; otherwise what the resolver said.
+    pub confidence: Confidence,
+    /// The key with the member's hash filled in.
+    pub key: MemberKey,
+    /// Served from the cache: nothing was unpacked.
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageError {
+    /// Not an archive: the game file itself is the thing to play.
+    NotAnArchive,
+    /// 7z and RAR members are not copied out; use the read-only mount.
+    NeedsMount(Format),
+    /// Refused for safety, with the reason.
+    Refused(String),
+    /// The member is not the catalogue's file.
+    HashMismatch {
+        expected: String,
+        found: String,
+    },
+    TooLarge {
+        size: u64,
+        limit: u64,
+    },
+    Unreadable(String),
+    Cancelled,
+}
+
+impl StageError {
+    /// A sentence for the person, with the next step.
+    pub fn explain(&self) -> String {
+        match self {
+            Self::NotAnArchive => {
+                "This game is a plain file, so there is nothing to unpack.".into()
+            }
+            Self::NeedsMount(format) => format!(
+                "{} archives are opened through a read-only view rather than unpacked.",
+                format.label()
+            ),
+            Self::Refused(why) => {
+                format!("This game could not be opened safely from its archive: {why}.")
+            }
+            Self::HashMismatch { .. } => {
+                "The file inside the archive is not the exact version this game was checked as, \
+                 so it was not used."
+                    .into()
+            }
+            Self::TooLarge { size, limit } => format!(
+                "The game inside the archive is {} MB, more than the {} MB EmuWiz will unpack.",
+                size / 1_000_000,
+                limit / 1_000_000
+            ),
+            Self::Unreadable(why) => format!(
+                "The archive could not be read ({why}). It may be damaged or still being copied."
+            ),
+            Self::Cancelled => "Cancelled.".into(),
+        }
+    }
+}
+
+fn unreadable(error: impl std::fmt::Display) -> StageError {
+    StageError::Unreadable(error.to_string())
+}
+
+fn hex(bytes: impl AsRef<[u8]>) -> String {
+    bytes
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn valid_sha1(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Stages the member as `request` says. `progress` is told bytes done of bytes
+/// expected (when the format records the size).
+pub fn stage_member(
+    request: &StageRequest<'_>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<StagedMember, StageError> {
+    match request.format {
+        Format::Loose => return Err(StageError::NotAnArchive),
+        Format::SevenZip | Format::Rar => return Err(StageError::NeedsMount(request.format)),
+        Format::Zip | Format::Tar | Format::Gzip => {}
+    }
+    let member = &request.member.member;
+    if member.is_dir || member.is_link || member.encrypted || !safe_member_name(&member.name) {
+        return Err(StageError::Refused("the member is not a plain file".into()));
+    }
+    let file_name = member.file_name().to_string();
+    if let Some(expected) = request.expected_sha1
+        && !valid_sha1(expected)
+    {
+        return Err(StageError::Refused(
+            "the catalogue hash is malformed".into(),
+        ));
+    }
+    if let Some(size) = member.size
+        && size > request.max_member_bytes
+    {
+        return Err(StageError::TooLarge {
+            size,
+            limit: request.max_member_bytes,
+        });
+    }
+
+    let trusted = TrustedRoots::none();
+    let mut archive =
+        open_read_only_regular(request.archive, &trusted).map_err(StageError::Unreadable)?;
+    let before = StableFileMetadata::from_file(&archive).map_err(unreadable)?;
+    prepare_cache(request.cache_dir)?;
+
+    // Known by the catalogue, or remembered from an earlier staging of this
+    // very archive and member.
+    let lookup = lookup_path(request.cache_dir, &before, request);
+    let candidate = request
+        .expected_sha1
+        .map(str::to_string)
+        .or_else(|| read_lookup(&lookup));
+    if let Some(sha1) = candidate.as_deref().filter(|sha1| valid_sha1(sha1))
+        && let Some(staged) = cached(request, sha1, &file_name, cancel, progress)?
+    {
+        return Ok(staged);
+    }
+
+    // Unpack to a private file inside the cache, hashing as it goes.
+    let temp_dir = request.cache_dir.join("tmp");
+    std::fs::create_dir_all(&temp_dir).map_err(unreadable)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix("member-")
+        .tempfile_in(&temp_dir)
+        .map_err(unreadable)?;
+    let (size, sha1) = unpack(request, &mut archive, temp.as_file_mut(), cancel, progress)?;
+    if !still_same_file(request.archive, &trusted, &before) {
+        return Err(StageError::Refused(
+            "the archive changed while it was being read".into(),
+        ));
+    }
+    if let Some(expected) = request.expected_sha1
+        && expected != sha1
+    {
+        return Err(StageError::HashMismatch {
+            expected: expected.to_string(),
+            found: sha1,
+        });
+    }
+    temp.as_file().sync_all().map_err(unreadable)?;
+    let folder = content_folder(request.cache_dir, &sha1);
+    std::fs::create_dir_all(&folder).map_err(unreadable)?;
+    let path = folder.join(&file_name);
+    set_read_only(temp.path())?;
+    temp.persist(&path)
+        .map_err(|error| unreadable(error.error))?;
+    write_lookup(&lookup, &sha1);
+    let _ = trim_cache(request.cache_dir, request.max_cache_bytes);
+    Ok(finish(request, path, size, sha1, false))
+}
+
+fn finish(
+    request: &StageRequest<'_>,
+    path: PathBuf,
+    size: u64,
+    sha1: String,
+    from_cache: bool,
+) -> StagedMember {
+    let confidence = if request.expected_sha1 == Some(sha1.as_str()) {
+        Confidence::HashVerified
+    } else {
+        request.member.confidence
+    };
+    StagedMember {
+        key: MemberKey {
+            sha1: Some(sha1.clone()),
+            ..request.member.key.clone()
+        },
+        path,
+        size,
+        sha1,
+        confidence,
+        from_cache,
+    }
+}
+
+/// The cached copy for `sha1`, if it is there and still hashes to `sha1`.
+fn cached(
+    request: &StageRequest<'_>,
+    sha1: &str,
+    file_name: &str,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Option<StagedMember>, StageError> {
+    let path = content_folder(request.cache_dir, sha1).join(file_name);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return Ok(None);
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let Ok(mut file) = File::open(&path) else {
+        return Ok(None);
+    };
+    let mut digest = Sha1::new();
+    let mut buffer = vec![0_u8; CHUNK];
+    let mut done = 0_u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(StageError::Cancelled);
+        }
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(None),
+        };
+        digest.update(&buffer[..count]);
+        done += count as u64;
+        progress(done, Some(metadata.len()));
+    }
+    // A cached copy that no longer hashes to its name is not trusted.
+    if hex(&digest.finalize()) != sha1 || done != metadata.len() {
+        return Ok(None);
+    }
+    Ok(Some(finish(request, path, done, sha1.to_string(), true)))
+}
+
+fn unpack(
+    request: &StageRequest<'_>,
+    archive: &mut File,
+    out: &mut File,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(u64, String), StageError> {
+    let member = &request.member.member;
+    let limit = request.max_member_bytes;
+    let declared = member.size;
+    match request.format {
+        Format::Zip => {
+            let mut zip =
+                crate::zip_open::open_zip_for_use(archive.try_clone().map_err(unreadable)?)
+                    .map_err(unreadable)?;
+            let entry = zip.by_index(member.index).map_err(unreadable)?;
+            let name = crate::zip_member_name::owned(entry.name()).map_err(unreadable)?;
+            if name != member.name {
+                return Err(StageError::Refused(
+                    "the archive changed since it was listed".into(),
+                ));
+            }
+            copy_stream(entry, out, limit, declared, cancel, progress)
+        }
+        Format::Gzip => {
+            archive.rewind().map_err(unreadable)?;
+            let decoder = flate2::read::GzDecoder::new(archive.try_clone().map_err(unreadable)?);
+            copy_stream(decoder, out, limit, declared, cancel, progress)
+        }
+        Format::Tar => {
+            archive.rewind().map_err(unreadable)?;
+            let mut tar = tar::Archive::new(archive.try_clone().map_err(unreadable)?);
+            for (index, entry) in tar.entries().map_err(unreadable)?.enumerate() {
+                if index != member.index {
+                    continue;
+                }
+                let entry = entry.map_err(unreadable)?;
+                let name = entry
+                    .path()
+                    .map_err(unreadable)?
+                    .to_string_lossy()
+                    .into_owned();
+                if name != member.name || !entry.header().entry_type().is_file() {
+                    return Err(StageError::Refused(
+                        "the archive changed since it was listed".into(),
+                    ));
+                }
+                return copy_stream(entry, out, limit, declared, cancel, progress);
+            }
+            Err(StageError::Refused("the member is no longer there".into()))
+        }
+        Format::Loose | Format::SevenZip | Format::Rar => unreachable!("handled by the caller"),
+    }
+}
+
+/// Copies at most `limit` bytes, hashing them; the result must be exactly
+/// `declared` bytes when the archive says how many.
+fn copy_stream(
+    reader: impl Read,
+    out: &mut File,
+    limit: u64,
+    declared: Option<u64>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(u64, String), StageError> {
+    let mut reader = reader.take(limit.saturating_add(1));
+    let mut digest = Sha1::new();
+    let mut buffer = vec![0_u8; CHUNK];
+    let mut done = 0_u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(StageError::Cancelled);
+        }
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(unreadable(error)),
+        };
+        done += count as u64;
+        if done > limit {
+            return Err(StageError::TooLarge { size: done, limit });
+        }
+        digest.update(&buffer[..count]);
+        out.write_all(&buffer[..count]).map_err(unreadable)?;
+        progress(done, declared);
+    }
+    if let Some(declared) = declared
+        && done != declared
+    {
+        return Err(StageError::Refused(format!(
+            "the member is {done} bytes but the archive says {declared}"
+        )));
+    }
+    Ok((done, hex(&digest.finalize())))
+}
+
+fn prepare_cache(cache: &Path) -> Result<(), StageError> {
+    std::fs::create_dir_all(cache).map_err(unreadable)?;
+    let marker = cache.join(CACHE_MARKER);
+    if !marker.exists() {
+        std::fs::write(&marker, b"EmuWiz archive member cache. Safe to delete.\n")
+            .map_err(unreadable)?;
+    }
+    Ok(())
+}
+
+fn content_folder(cache: &Path, sha1: &str) -> PathBuf {
+    cache.join("content").join(&sha1[..2]).join(sha1)
+}
+
+fn lookup_path(cache: &Path, archive: &StableFileMetadata, request: &StageRequest<'_>) -> PathBuf {
+    let member = &request.member.member;
+    let mut digest = Sha256::new();
+    digest.update(format!(
+        "{archive:?}|{}|{}|{:?}",
+        member.index, member.name, member.crc32
+    ));
+    cache.join("lookup").join(hex(&digest.finalize()))
+}
+
+fn read_lookup(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    valid_sha1(text).then(|| text.to_string())
+}
+
+fn write_lookup(path: &Path, sha1: &str) {
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let _ = std::fs::write(path, sha1);
+    }
+}
+
+fn set_read_only(path: &Path) -> Result<(), StageError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).map_err(unreadable)
+}
+
+/// Removes the oldest unpacked games until the cache is at most `max_bytes`.
+/// Only a folder with [`CACHE_MARKER`] is touched, and only inside its own
+/// `content`, `lookup` and `tmp` folders. Returns the bytes freed.
+pub fn trim_cache(cache: &Path, max_bytes: u64) -> io::Result<u64> {
+    if !cache.join(CACHE_MARKER).is_file() {
+        return Ok(0);
+    }
+    let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let content = cache.join("content");
+    let Ok(prefixes) = std::fs::read_dir(&content) else {
+        return Ok(0);
+    };
+    for prefix in prefixes.flatten() {
+        let Ok(games) = std::fs::read_dir(prefix.path()) else {
+            continue;
+        };
+        for game in games.flatten() {
+            let path = game.path();
+            let (mut size, mut newest) = (0_u64, std::time::SystemTime::UNIX_EPOCH);
+            if let Ok(files) = std::fs::read_dir(&path) {
+                for file in files.flatten() {
+                    if let Ok(meta) = file.metadata() {
+                        size += meta.len();
+                        newest = newest.max(meta.modified().unwrap_or(newest));
+                    }
+                }
+            }
+            entries.push((newest, size, path));
+        }
+    }
+    let total: u64 = entries.iter().map(|(_, size, _)| *size).sum();
+    if total <= max_bytes {
+        return Ok(0);
+    }
+    entries.sort();
+    let (mut freed, mut left) = (0_u64, total);
+    for (_, size, path) in entries {
+        if left <= max_bytes {
+            break;
+        }
+        // Folders were made by this module, files in them made read-only.
+        if let Ok(files) = std::fs::read_dir(&path) {
+            for file in files.flatten() {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+        if std::fs::remove_dir(&path).is_ok() {
+            freed += size;
+            left -= size;
+        }
+    }
+    Ok(freed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive_member::{ResolveRequest, list_game_source, resolve_member};
+
+    fn sha1_of(bytes: &[u8]) -> String {
+        hex(&Sha1::digest(bytes))
+    }
+
+    fn zip_with(dir: &Path, files: &[(&str, &[u8])]) -> PathBuf {
+        let path = dir.join("games.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        for (name, bytes) in files {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+        path
+    }
+
+    struct Staged<'a> {
+        archive: &'a Path,
+        cache: &'a Path,
+        expected: Option<&'a str>,
+        limit: u64,
+        cache_cap: u64,
+    }
+
+    fn stage(spec: &Staged<'_>) -> Result<StagedMember, StageError> {
+        let listing = list_game_source(spec.archive, &AtomicBool::new(false)).unwrap();
+        let resolved = resolve_member(
+            &listing,
+            &ResolveRequest {
+                platform: "SNES",
+                title: None,
+                catalogue: None,
+                archive_id: Some(3),
+            },
+        )
+        .unwrap();
+        stage_member(
+            &StageRequest {
+                archive: spec.archive,
+                format: listing.format,
+                member: &resolved,
+                expected_sha1: spec.expected,
+                cache_dir: spec.cache,
+                max_member_bytes: spec.limit,
+                max_cache_bytes: spec.cache_cap,
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+    }
+
+    fn spec<'a>(archive: &'a Path, cache: &'a Path) -> Staged<'a> {
+        Staged {
+            archive,
+            cache,
+            expected: None,
+            limit: 1 << 20,
+            cache_cap: 1 << 30,
+        }
+    }
+
+    #[test]
+    fn a_zip_member_is_unpacked_once_and_served_from_the_cache_after() {
+        let folder = tempfile::tempdir().unwrap();
+        let zip = zip_with(folder.path(), &[("Game.sfc", b"the game bytes")]);
+        let cache = folder.path().join("cache");
+        let first = stage(&spec(&zip, &cache)).unwrap();
+        assert!(!first.from_cache);
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"the game bytes");
+        assert_eq!(first.sha1, sha1_of(b"the game bytes"));
+        assert_eq!(first.key.sha1.as_deref(), Some(first.sha1.as_str()));
+        assert_eq!(first.key.archive_id, Some(3));
+        let second = stage(&spec(&zip, &cache)).unwrap();
+        assert!(
+            second.from_cache,
+            "the same archive and member is not unpacked twice"
+        );
+        assert_eq!(second.path, first.path);
+        // The original archive was only read.
+        assert!(zip.is_file());
+    }
+
+    #[test]
+    fn the_same_game_from_another_archive_shares_one_cached_copy() {
+        let folder = tempfile::tempdir().unwrap();
+        let one = zip_with(folder.path(), &[("Game.sfc", b"shared bytes")]);
+        let two_dir = folder.path().join("other");
+        std::fs::create_dir(&two_dir).unwrap();
+        let two = zip_with(
+            &two_dir,
+            &[("Game.sfc", b"shared bytes"), ("notes.txt", b"x")],
+        );
+        let cache = folder.path().join("cache");
+        let hash = sha1_of(b"shared bytes");
+        let mut first = spec(&one, &cache);
+        first.expected = Some(&hash);
+        let a = stage(&first).unwrap();
+        let mut second = spec(&two, &cache);
+        second.expected = Some(&hash);
+        let b = stage(&second).unwrap();
+        assert_eq!(a.path, b.path);
+        assert!(b.from_cache);
+        assert_eq!(b.confidence, Confidence::HashVerified);
+    }
+
+    #[test]
+    fn a_member_that_is_not_the_catalogues_file_is_refused_and_leaves_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let zip = zip_with(folder.path(), &[("Game.sfc", b"a different dump")]);
+        let cache = folder.path().join("cache");
+        let wanted = sha1_of(b"the dump the catalogue knows");
+        let mut request = spec(&zip, &cache);
+        request.expected = Some(&wanted);
+        let error = stage(&request).unwrap_err();
+        assert!(matches!(error, StageError::HashMismatch { .. }));
+        assert!(
+            !cache.join("content").exists()
+                || std::fs::read_dir(cache.join("content"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "a refused member is not kept"
+        );
+    }
+
+    #[test]
+    fn a_member_over_the_limit_is_refused_before_it_is_unpacked() {
+        let folder = tempfile::tempdir().unwrap();
+        let zip = zip_with(folder.path(), &[("Game.sfc", &[7_u8; 4096])]);
+        let cache = folder.path().join("cache");
+        let mut request = spec(&zip, &cache);
+        request.limit = 1024;
+        assert!(matches!(
+            stage(&request),
+            Err(StageError::TooLarge {
+                size: 4096,
+                limit: 1024
+            })
+        ));
+    }
+
+    #[test]
+    fn a_damaged_cache_entry_is_not_trusted_and_heals() {
+        let folder = tempfile::tempdir().unwrap();
+        let zip = zip_with(folder.path(), &[("Game.sfc", b"good bytes")]);
+        let cache = folder.path().join("cache");
+        let first = stage(&spec(&zip, &cache)).unwrap();
+        let mut permissions = std::fs::metadata(&first.path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o644);
+        std::fs::set_permissions(&first.path, permissions).unwrap();
+        std::fs::write(&first.path, b"tampered!!").unwrap();
+        let again = stage(&spec(&zip, &cache)).unwrap();
+        assert!(!again.from_cache, "the damaged copy was not served");
+        assert_eq!(std::fs::read(&again.path).unwrap(), b"good bytes");
+    }
+
+    #[test]
+    fn a_cancel_stops_unpacking_and_keeps_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let zip = zip_with(folder.path(), &[("Game.sfc", &[1_u8; 4096])]);
+        let cache = folder.path().join("cache");
+        let listing = list_game_source(&zip, &AtomicBool::new(false)).unwrap();
+        let resolved = resolve_member(
+            &listing,
+            &ResolveRequest {
+                platform: "SNES",
+                title: None,
+                catalogue: None,
+                archive_id: None,
+            },
+        )
+        .unwrap();
+        let result = stage_member(
+            &StageRequest {
+                archive: &zip,
+                format: listing.format,
+                member: &resolved,
+                expected_sha1: None,
+                cache_dir: &cache,
+                max_member_bytes: 1 << 20,
+                max_cache_bytes: 1 << 30,
+            },
+            &AtomicBool::new(true),
+            &mut |_, _| {},
+        );
+        assert_eq!(result, Err(StageError::Cancelled));
+    }
+
+    #[test]
+    fn progress_reports_bytes_done_of_the_declared_size() {
+        let folder = tempfile::tempdir().unwrap();
+        let zip = zip_with(folder.path(), &[("Game.sfc", &[9_u8; 1000])]);
+        let cache = folder.path().join("cache");
+        let listing = list_game_source(&zip, &AtomicBool::new(false)).unwrap();
+        let resolved = resolve_member(
+            &listing,
+            &ResolveRequest {
+                platform: "SNES",
+                title: None,
+                catalogue: None,
+                archive_id: None,
+            },
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        stage_member(
+            &StageRequest {
+                archive: &zip,
+                format: listing.format,
+                member: &resolved,
+                expected_sha1: None,
+                cache_dir: &cache,
+                max_member_bytes: 1 << 20,
+                max_cache_bytes: 1 << 30,
+            },
+            &AtomicBool::new(false),
+            &mut |done, total| seen.push((done, total)),
+        )
+        .unwrap();
+        assert_eq!(seen.last(), Some(&(1000, Some(1000))));
+    }
+
+    #[test]
+    fn tar_and_gz_members_are_unpacked_too() {
+        let folder = tempfile::tempdir().unwrap();
+        let tar_path = folder.path().join("set.tar");
+        let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "dir/Game.sfc", &b"tar!!"[..])
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        let cache = folder.path().join("cache");
+        let staged = stage(&spec(&tar_path, &cache)).unwrap();
+        assert_eq!(std::fs::read(&staged.path).unwrap(), b"tar!!");
+        assert!(staged.path.ends_with("Game.sfc"));
+
+        let gz = folder.path().join("Other.sfc.gz");
+        let mut writer =
+            flate2::write::GzEncoder::new(File::create(&gz).unwrap(), flate2::Compression::fast());
+        writer.write_all(b"gz!!!").unwrap();
+        writer.finish().unwrap();
+        let staged = stage(&spec(&gz, &cache)).unwrap();
+        assert_eq!(std::fs::read(&staged.path).unwrap(), b"gz!!!");
+    }
+
+    #[test]
+    fn a_loose_file_and_a_7z_are_not_unpacked_here() {
+        let folder = tempfile::tempdir().unwrap();
+        let plain = folder.path().join("Game.sfc");
+        std::fs::write(&plain, b"plain").unwrap();
+        let cache = folder.path().join("cache");
+        assert_eq!(
+            stage(&spec(&plain, &cache)).unwrap_err(),
+            StageError::NotAnArchive
+        );
+        let listing = crate::archive_member::MemberListing {
+            format: Format::SevenZip,
+            members: vec![crate::archive_member::MemberInfo {
+                index: 0,
+                name: "Game.sfc".into(),
+                size: Some(1),
+                crc32: None,
+                is_dir: false,
+                encrypted: false,
+                is_link: false,
+            }],
+            truncated: false,
+        };
+        let resolved = resolve_member(
+            &listing,
+            &ResolveRequest {
+                platform: "SNES",
+                title: None,
+                catalogue: None,
+                archive_id: None,
+            },
+        )
+        .unwrap();
+        let error = stage_member(
+            &StageRequest {
+                archive: &plain,
+                format: Format::SevenZip,
+                member: &resolved,
+                expected_sha1: None,
+                cache_dir: &cache,
+                max_member_bytes: 1 << 20,
+                max_cache_bytes: 1 << 30,
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(error, StageError::NeedsMount(Format::SevenZip));
+        assert!(error.explain().contains("7z"));
+    }
+
+    #[test]
+    fn trimming_removes_the_oldest_games_first_and_only_in_a_marked_cache() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = folder.path().join("cache");
+        let a = zip_with(folder.path(), &[("A.sfc", &[1_u8; 600])]);
+        let first = stage(&spec(&a, &cache)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let other = folder.path().join("two");
+        std::fs::create_dir(&other).unwrap();
+        let b = zip_with(&other, &[("B.sfc", &[2_u8; 600])]);
+        let second = stage(&spec(&b, &cache)).unwrap();
+        let freed = trim_cache(&cache, 700).unwrap();
+        assert_eq!(freed, 600);
+        assert!(!first.path.exists(), "the older game went first");
+        assert!(second.path.exists());
+
+        let stranger = folder.path().join("not-a-cache");
+        std::fs::create_dir_all(stranger.join("content/aa/bb")).unwrap();
+        std::fs::write(stranger.join("content/aa/bb/file"), [0_u8; 100]).unwrap();
+        assert_eq!(trim_cache(&stranger, 0).unwrap(), 0);
+        assert!(stranger.join("content/aa/bb/file").exists());
+    }
+}

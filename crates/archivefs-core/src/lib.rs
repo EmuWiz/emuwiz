@@ -270,6 +270,7 @@ pub use inspector::{
 
 pub mod archive_member;
 pub mod archive_member_resolver;
+pub mod archive_member_stage;
 pub mod archive_workflow;
 pub mod folder_platform_check;
 pub mod memory_card_inventory;
