@@ -264,6 +264,7 @@ pub use database::{
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
+pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
 
 mod inspector;
