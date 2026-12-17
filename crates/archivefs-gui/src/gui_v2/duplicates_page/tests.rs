@@ -229,6 +229,15 @@ fn the_page_totals_sorts_filters_and_pages_every_group() {
             .any(|s| s == &format!("All groups ({groups})")),
         "totals cover all"
     );
+    // A search ignores the open tab: "Ignored" does not hide the match.
+    set(&mut app, &|state| state.show = Show::Ignored);
+    frame(&context, &mut app, SIZE);
+    assert_eq!(
+        app.duplicate_review.view.as_ref().unwrap().shown.len(),
+        1,
+        "found across all groups whatever tab is open"
+    );
+    set(&mut app, &|state| state.show = Show::All);
     set(&mut app, &|state| {
         state.query.clear();
         state.system = Some("Game Boy".into());

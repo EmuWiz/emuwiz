@@ -145,3 +145,35 @@ fn a_linked_or_broken_choices_file_is_no_choices() {
     fs::write(&broken, b"{not json").unwrap();
     assert!(Associations::load(&broken).states.is_empty());
 }
+
+#[test]
+fn a_battery_save_is_matched_by_its_name_like_a_state() {
+    let banjo = game(1, "/roms/n64/Banjo-Kazooie (U) [!].z64");
+    let other = game(2, "/roms/n64/Yoshi's Story (U) [!].z64");
+    let save = Path::new("/saves/Banjo-Kazooie (U) [!].srm");
+    assert_eq!(
+        match_state(save, &[banjo.clone(), other.clone()]),
+        FilenameMatch::Unique(1)
+    );
+    // Not a RetroArch save or state name: nothing to match.
+    assert_eq!(
+        match_state(Path::new("/saves/notes.txt"), &[banjo, other]),
+        FilenameMatch::Unmatched
+    );
+    assert_eq!(retroarch_save_stem("A Game.SRM"), Some("A Game"));
+    assert_eq!(retroarch_save_stem(".srm"), None);
+}
+
+#[test]
+fn likely_matches_ignore_tags_and_punctuation_but_never_guess_across_games() {
+    let games = vec![
+        (1, "Banjo-Kazooie (Europe) (En,Fr,De)".to_string()),
+        (2, "Banjo-Tooie (USA)".to_string()),
+        (3, "banjo kazooie [!]".to_string()),
+    ];
+    let save = Path::new("/saves/Banjo-Kazooie (U) [!].srm");
+    assert_eq!(likely_games(save, &games), vec![1, 3]);
+    assert!(likely_games(Path::new("/saves/Other.srm"), &games).is_empty());
+    assert!(likely_games(Path::new("/saves/(U).srm"), &games).is_empty());
+    assert_eq!(plain_name("Yoshi's Story (U) [!]"), "yoshisstory");
+}

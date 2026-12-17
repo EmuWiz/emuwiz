@@ -16,7 +16,8 @@ use archivefs_core::folder_platform_check::organise::{
 use archivefs_core::retroarch_playlist_relink::{self as relink, RelinkReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// Preferences kept beside the library database. Automatic organising is
@@ -207,6 +208,55 @@ fn settle_folder_moves(journal: &Path, report: &mut Report) {
     }
 }
 
+/// What the worker has done so far, read by the page every frame. The worker
+/// writes; the page only reads, and never waits on it.
+#[derive(Default)]
+pub(super) struct Progress {
+    /// Games and game folders the approved run will move.
+    pub total: AtomicUsize,
+    /// Of those, how many have been dealt with (moved, or refused with a reason).
+    pub done: AtomicUsize,
+    /// Stop asked for: the run finishes the move it is on and goes no further.
+    pub cancel: AtomicBool,
+}
+
+impl Progress {
+    pub(super) fn counts(&self) -> (usize, usize) {
+        let total = self.total.load(Ordering::Relaxed);
+        (self.done.load(Ordering::Relaxed).min(total), total)
+    }
+}
+
+/// Plain lines for the working panel: what has happened, what is left, what
+/// comes next. Pure so it can be tested.
+pub(super) fn progress_lines(
+    moving: bool,
+    done: usize,
+    total: usize,
+    stopping: bool,
+) -> Vec<String> {
+    if !moving {
+        return vec![
+            "Step 1 of 2: working out where each game belongs. Nothing is moved in this step."
+                .into(),
+            "Next: your preview, or the moves you switched on automatic organising for.".into(),
+        ];
+    }
+    let left = total.saturating_sub(done);
+    let mut lines = vec![
+        format!("Step 2 of 2: moved {done} of {total}. {left} left."),
+        if stopping {
+            "Stopping after the move in progress. Everything already moved stays journalled, with Undo.".into()
+        } else if left == 0 {
+            "Next: checking the results and updating your library.".into()
+        } else {
+            format!("Next: the remaining {left}, then your library is updated.")
+        },
+    ];
+    lines.push("Protected: nothing is overwritten, renamed or recompressed; each move is journalled and Undo puts it back.".into());
+    lines
+}
+
 #[derive(Default)]
 pub(super) enum Phase {
     #[default]
@@ -273,6 +323,10 @@ pub(super) struct State {
     /// preview or run (read once when the page first shows, if unknown).
     pub pending_folder_moves: Option<(usize, usize)>,
     receiver: Option<Receiver<Message>>,
+    /// Counts and the stop request of the run in progress.
+    pub progress: Arc<Progress>,
+    /// The working phase is the moving step (not the preview step).
+    pub moving: bool,
 }
 
 impl State {
@@ -295,6 +349,8 @@ impl State {
             return;
         }
         self.phase = Phase::Working("Preparing the preview. Nothing is moved yet.");
+        self.moving = false;
+        self.progress = Arc::new(Progress::default());
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         crate::gui_v2::backend::spawn_worker(move || {
@@ -365,10 +421,24 @@ impl State {
 
     fn start_apply(&mut self, plans: Vec<RootPlan>, folders: FolderPreviews) {
         self.phase = Phase::Working("Moving the approved games. Each move is journalled.");
+        self.moving = true;
+        let progress = Arc::new(Progress::default());
+        progress.total.store(
+            plans
+                .iter()
+                .map(|plan| plan.plan.suggested().count())
+                .sum::<usize>()
+                + folders
+                    .iter()
+                    .filter(|(_, preview)| matches!(preview, FolderPreview::Move(_)))
+                    .count(),
+            Ordering::Relaxed,
+        );
+        self.progress = progress.clone();
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         crate::gui_v2::backend::spawn_worker(move || {
-            let (report, transactions, records) = apply_plans(&plans, &folders);
+            let (report, transactions, records) = apply_plans(&plans, &folders, &progress);
             let _ = sender.send(Message::Applied(Box::new(report), transactions, records));
         });
     }
@@ -401,6 +471,11 @@ impl State {
         match receiver.try_recv() {
             Ok(Message::Planned(result, then_apply)) => {
                 self.receiver = None;
+                if self.progress.cancel.load(Ordering::Relaxed) {
+                    // Stopped before anything moved: the preview is dropped.
+                    self.phase = Phase::Idle;
+                    return;
+                }
                 match result {
                     Ok((plans, folders, _)) if then_apply => self.start_apply(plans, folders),
                     Ok((plans, folders, excluded)) => {
@@ -545,6 +620,7 @@ impl State {
 fn apply_plans(
     plans: &[RootPlan],
     folders: &FolderPreviews,
+    progress: &Progress,
 ) -> (
     Report,
     Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
@@ -590,6 +666,15 @@ fn apply_plans(
         if approved.is_empty() {
             continue;
         }
+        if progress.cancel.load(Ordering::Relaxed) {
+            report.failed.push(format!(
+                "{}: stopped before any of its {} games moved",
+                plan.root.display(),
+                approved.len()
+            ));
+            progress.done.fetch_add(approved.len(), Ordering::Relaxed);
+            continue;
+        }
         let platforms: BTreeMap<&Path, (&Option<String>, &str)> = plan
             .plan
             .entries
@@ -601,13 +686,9 @@ fn apply_plans(
                 )
             })
             .collect();
-        let transaction = match org::apply(
-            plan,
-            &approved,
-            &database,
-            &journal,
-            &AtomicBool::new(false),
-        ) {
+        let applied = org::apply(plan, &approved, &database, &journal, &progress.cancel);
+        progress.done.fetch_add(approved.len(), Ordering::Relaxed);
+        let transaction = match applied {
             Ok(outcome) => outcome.transaction,
             Err((error, transaction)) => {
                 report
@@ -655,7 +736,17 @@ fn apply_plans(
         let FolderPreview::Move(plan) = preview else {
             continue;
         };
-        match folder_move::apply(plan, &database_path, &journal) {
+        if progress.cancel.load(Ordering::Relaxed) {
+            report.failed.push(format!(
+                "{}: stopped before this folder moved",
+                candidate.path.display()
+            ));
+            progress.done.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let moved = folder_move::apply(plan, &database_path, &journal);
+        progress.done.fetch_add(1, Ordering::Relaxed);
+        match moved {
             Ok(record) => {
                 report.organised += 1;
                 report.folders_moved += 1;
@@ -764,6 +855,23 @@ pub(super) fn chosen_games(games: &[super::library::Game]) -> Vec<ChosenGame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_says_what_is_done_left_next_and_protected() {
+        let progress = Progress::default();
+        progress.total.store(10, Ordering::Relaxed);
+        progress.done.store(25, Ordering::Relaxed);
+        assert_eq!(progress.counts(), (10, 10), "never more done than total");
+        progress.done.store(4, Ordering::Relaxed);
+        let lines = progress_lines(true, 4, 10, false);
+        assert!(lines[0].contains("moved 4 of 10") && lines[0].contains("6 left"));
+        assert!(lines[1].contains("remaining 6"));
+        assert!(lines[2].contains("journalled") && lines[2].contains("Undo"));
+        let stopping = progress_lines(true, 4, 10, true);
+        assert!(stopping[1].starts_with("Stopping after the move in progress"));
+        let preparing = progress_lines(false, 0, 0, false);
+        assert!(preparing[0].contains("Nothing is moved in this step"));
+    }
 
     #[test]
     fn automatic_organising_is_off_until_switched_on() {
