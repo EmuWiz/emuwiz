@@ -201,6 +201,7 @@ pub mod uef_tape;
 /// A disposable profile holding one production-verified synthetic game.
 #[cfg(any(test, feature = "test-support"))]
 pub mod verified_game_fixture;
+pub mod vmu_live;
 pub mod whdload_options;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
