@@ -13,6 +13,7 @@
 //! cheats are installed only through the cheat-file import, which requires the
 //! exact game file (see `user_cheat_import` and `local_cheat_install`).
 use super::launch_activation::{ActivationMethod, LaunchMethod, MAME, methods_problem, usable};
+
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -294,6 +295,10 @@ pub struct KnownLaunch {
     /// behaviour, the fixed cheat file and the written steps.
     #[serde(default)]
     pub methods: Vec<LaunchMethod>,
+    /// Memory changes Explore applies itself (verified cores only; see
+    /// `launch_memory`). Older versions ignore this field.
+    #[serde(default)]
+    pub memory: Vec<super::launch_memory::LaunchMemory>,
 }
 
 /// A recipe written with one text in place of a list of steps is still read:
@@ -1431,6 +1436,7 @@ mod tests {
                 needs: vec!["abc".into()],
                 machine: String::new(),
                 methods: vec![],
+                memory: vec![],
             };
             f(&mut launch);
             launch.validate()

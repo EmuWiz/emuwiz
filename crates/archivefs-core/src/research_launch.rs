@@ -703,11 +703,21 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     }
     let system = system_of(request.launch)?;
     let n64 = system.core == N64_CORE;
-    let cheat_text = request
-        .cheat
-        .as_ref()
-        .map(|cheat| cheat_text(cheat, !n64, !request.launch.cheat_after_boot))
-        .transpose()?;
+    let cheat_text = match (&request.cheat, request.launch.memory.is_empty()) {
+        (Some(cheat), _) => Some(cheat_text(cheat, !n64, !request.launch.cheat_after_boot)?),
+        // No code string: the discovery's memory changes, written by the
+        // same cheat-file renderer the Cheat Finder exports with.
+        (None, false) => Some(
+            crate::patch_manager::launch_memory_cht_text(
+                &request.launch.core,
+                "Explore memory change",
+                &request.launch.memory,
+                !request.launch.cheat_after_boot,
+            )
+            .map_err(Refusal::Setting)?,
+        ),
+        (None, true) => None,
+    };
     // Core settings only from the finder's fixed list; bindings from ours.
     let options = request
         .launch
@@ -1168,6 +1178,7 @@ mod tests {
             needs: vec![],
             machine: String::new(),
             methods: vec![],
+            memory: vec![],
         };
         World {
             _dir: dir,
@@ -1429,6 +1440,50 @@ mod tests {
         w.launch.core_options = Default::default();
         w.launch.rom_sha1 = hex(&Sha1::digest(&bytes));
         w
+    }
+
+    fn memory_one(address: u32, kind: &str) -> crate::patch_manager::LaunchMemory {
+        crate::patch_manager::LaunchMemory {
+            region: "ram".into(),
+            address,
+            ty: "u8".into(),
+            value: 99,
+            kind: kind.into(),
+        }
+    }
+
+    #[test]
+    fn a_memory_discovery_gets_its_cheat_file_with_no_code_string() {
+        let mut w = world_for("gambatte_libretro", "Kirby.gbc");
+        w.launch.memory = vec![memory_one(0x0f00, "freeze")];
+        let prepared = prepare(&request(&w, None)).unwrap();
+        let text =
+            std::fs::read_to_string(prepared.scratch.join("cheats/Gambatte/Kirby.cht")).unwrap();
+        assert!(text.contains("cheat0_handler = \"1\""), "{text}");
+        assert!(text.contains("cheat0_address = \"3840\""), "{text}");
+        assert!(text.contains("cheat0_enable = \"true\""), "{text}");
+        // Only the disposable copy changed; the player's game file did not.
+        assert_eq!(std::fs::read(&w.rom).unwrap().len(), 4096);
+    }
+
+    #[test]
+    fn a_memory_discovery_on_a_core_that_is_not_verified_is_refused_plainly() {
+        let mut w = world_for("snes9x_libretro", "Mario.sfc");
+        w.launch.memory = vec![memory_one(1, "freeze")];
+        let refused = prepare(&request(&w, None)).err().unwrap();
+        assert!(
+            refused.explain().contains("this emulator core"),
+            "{}",
+            refused.explain()
+        );
+        let mut w = world_for("gambatte_libretro", "Kirby.gbc");
+        w.launch.memory = vec![memory_one(1, "set-once")];
+        let refused = prepare(&request(&w, None)).err().unwrap();
+        assert!(
+            refused.explain().contains("only once"),
+            "{}",
+            refused.explain()
+        );
     }
 
     #[test]
