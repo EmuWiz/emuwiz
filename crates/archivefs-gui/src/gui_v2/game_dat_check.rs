@@ -476,6 +476,12 @@ impl State {
 /// the configured game folders as trusted roots. Run on the worker.
 pub(super) fn load_inputs() -> Result<Inputs, String> {
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
+    // A catalogue nobody has checked yet is checked now, here on the worker,
+    // instead of being left out of the choice.
+    let _ = crate::dat_catalogue_picker::check_unchecked_catalogues(
+        &AtomicBool::new(false),
+        &mut |_| {},
+    );
     let inventory =
         crate::dat_catalogue_picker::load_inventory_snapshot().map_err(|e| e.to_string())?;
     let trusted = archivefs_core::Config::load_default()
