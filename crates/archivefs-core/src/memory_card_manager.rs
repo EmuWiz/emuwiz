@@ -29,6 +29,7 @@ pub mod foreign_save;
 mod ps1;
 mod ps2;
 mod ps2_icon;
+mod psv_ps2;
 pub mod restore;
 #[cfg(test)]
 mod restore_tests;

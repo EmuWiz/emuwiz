@@ -987,9 +987,13 @@ pub(super) fn import_into_copy(
                 .into(),
         ));
     }
-    let incoming = standard.or(older).ok_or_else(|| {
-        let extension = save_file.extension().and_then(|e| e.to_str());
-        CardError::Unsupported(
+    let incoming =
+        standard
+            .or(older)
+            .or_else(|| super::psv_ps2::to_psu(&save_bytes))
+            .ok_or_else(|| {
+                let extension = save_file.extension().and_then(|e| e.to_str());
+                CardError::Unsupported(
             match super::foreign_save::identify(&save_bytes, extension) {
                 Some(found) => super::foreign_save::explain(&found),
                 None => "this is not a .psu save. Other PS2 save formats (.max, .cbs, .sps, .xps, \
@@ -997,7 +1001,7 @@ pub(super) fn import_into_copy(
                     .into(),
             },
         )
-    })?;
+            })?;
     let before = inspect_memory_card_bytes(card, card_bytes);
     let with_ecc = before
         .ps2_geometry
