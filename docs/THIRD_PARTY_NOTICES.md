@@ -56,3 +56,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+## libretro-database (optional catalogue lists, downloaded on request)
+
+EmuWiz does not ship or bundle these files. If a person chooses "Add the libretro lists" on
+the Catalogues page, EmuWiz downloads the chosen per-system lists from
+`https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/redump/` (HTTPS
+only, fixed file names, preview and confirmation first) and stores them on that person's
+computer. They are never fetched by Set up recommended, weekly updates or Update All.
+
+- Source: libretro-database, https://github.com/libretro/libretro-database
+- Licence: Creative Commons Attribution-ShareAlike 4.0 (CC-BY-SA-4.0),
+  https://creativecommons.org/licenses/by-sa/4.0/
+- In-app attribution: "libretro-database, CC-BY-SA-4.0" with a link, shown in the card.
+- The lists are a community snapshot of Redump data. They are kept separate from official
+  Redump data, labelled "via libretro (snapshot of Redump data, not Redump-verified)", and may
+  lag behind Redump. EmuWiz never downloads from redump.org game lists automatically.

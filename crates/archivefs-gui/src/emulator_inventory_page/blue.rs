@@ -500,7 +500,7 @@ impl EmulatorInventoryPageState {
 
     fn blue_availability(&self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
         let Some(report) = &self.update_report else {
-            ui.label("Not checked yet.");
+            ui.label("Not checked yet. Press Check for emulator updates.");
             return;
         };
         let Some(inventory) = &self.inventory else {
@@ -509,6 +509,16 @@ impl EmulatorInventoryPageState {
         if report.results.is_empty() {
             ui.label("No installed emulator was found to check.");
         }
+        let waiting = report
+            .results
+            .iter()
+            .filter(|r| r.status == UpdateStatus::UpdateAvailable)
+            .count();
+        ui.strong(match waiting {
+            0 => "Everything checked is up to date.".to_string(),
+            1 => "1 emulator has an update.".to_string(),
+            n => format!("{n} emulators have updates."),
+        });
         for result in &report.results {
             let installation = inventory
                 .installations
@@ -518,27 +528,49 @@ impl EmulatorInventoryPageState {
                 ui.group(|ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(result.emulator.label());
-                        ui.label(update_status_label(result.status));
-                        ui.label(format!(
-                            "Installed {} · Latest {}",
-                            result.installed_version.as_deref().unwrap_or("unknown"),
-                            result.available_version.as_deref().unwrap_or("unknown")
-                        ));
+                        if let Some(installation) = installation {
+                            // Two installs of one emulator stay clearly apart.
+                            ui.label(format!(
+                                "({})",
+                                installation_type_label(installation.installation_type)
+                            ));
+                        }
+                        ui.colored_label(
+                            status_colour(result.status),
+                            update_status_label(result.status),
+                        );
                     });
+                    ui.label(format!(
+                        "Installed {}  \u{2192}  Latest {}",
+                        result.installed_version.as_deref().unwrap_or("unknown"),
+                        result.available_version.as_deref().unwrap_or("unknown")
+                    ));
                     ui.small(result.executable_path.display().to_string());
                     if let Some(warning) = &result.warning {
                         ui.small(warning);
                     }
-                    if result.status == UpdateStatus::UpdateAvailable
-                        && let Some(installation) = installation
-                        && ui
-                            .add_enabled(!busy, egui::Button::new("Review update"))
-                            .clicked()
-                    {
-                        *intent = Some(Intent::Review(Box::new((
-                            installation.clone(),
-                            result.clone(),
-                        ))));
+                    if result.status == UpdateStatus::UpdateAvailable {
+                        let how = installation.map(|i| how_it_updates(i.update_capability));
+                        match (installation, how) {
+                            (Some(installation), Some(None)) => {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Review update"))
+                                    .on_hover_text(
+                                        "Shows exactly what will change. Nothing changes until you confirm.",
+                                    )
+                                    .clicked()
+                                {
+                                    *intent = Some(Intent::Review(Box::new((
+                                        installation.clone(),
+                                        result.clone(),
+                                    ))));
+                                }
+                            }
+                            (_, Some(Some(reason))) => {
+                                ui.small(reason);
+                            }
+                            _ => {}
+                        }
                     }
                 });
             });
@@ -724,3 +756,33 @@ impl EmulatorInventoryPageState {
 
 #[cfg(test)]
 mod tests;
+
+/// Why EmuWiz cannot replace this install itself, in plain English; `None`
+/// when it can. A package manager or Flatpak owns its own updates.
+fn how_it_updates(
+    capability: archivefs_core::emulator_inventory::UpdateCapability,
+) -> Option<&'static str> {
+    use archivefs_core::emulator_inventory::UpdateCapability::*;
+    match capability {
+        UpstreamRelease | PortableManaged => None,
+        Flatpak => Some(
+            "Installed as a Flatpak, so Flatpak updates it (for example with \"flatpak update\" or your software centre). EmuWiz leaves it alone.",
+        ),
+        PackageManager => Some(
+            "Installed by your system's package manager, which updates it with the rest of your system. EmuWiz leaves it alone.",
+        ),
+        ManualUnknown => Some(
+            "EmuWiz cannot tell how this copy was installed, so it will not replace it. Download the new version from the emulator's official site.",
+        ),
+    }
+}
+
+fn status_colour(status: UpdateStatus) -> egui::Color32 {
+    match status {
+        UpdateStatus::UpToDate | UpdateStatus::InstalledNewer => {
+            egui::Color32::from_rgb(110, 190, 120)
+        }
+        UpdateStatus::UpdateAvailable => egui::Color32::from_rgb(235, 178, 76),
+        _ => egui::Color32::GRAY,
+    }
+}

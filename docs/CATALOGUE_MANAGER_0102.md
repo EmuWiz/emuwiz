@@ -19,3 +19,9 @@ From an ordinary person's point of view, on the one Catalogues page (DATs & Veri
 Never changed: revision history, rollback, verification protections, existing evidence, game files.
 Limits: No-Intro and TOSEC only allow browser downloads (no scraping); a "newer pack may exist"
 notice needs pack age, shown as a reminder to check the provider's page.
+
+Optional libretro lists: "Add the libretro lists (optional)" on the Catalogues page lets a person
+tick Redump systems, read a preview (systems, sizes, licence CC-BY-SA-4.0 and attribution) and
+confirm before anything is downloaded. Not part of Set up recommended, weekly or Update All; shown as
+"via libretro (snapshot of Redump data, not Redump-verified)", never as official Redump data.
+See THIRD_PARTY_NOTICES.md. Hash fields come from libretro's snapshot and may lag Redump.

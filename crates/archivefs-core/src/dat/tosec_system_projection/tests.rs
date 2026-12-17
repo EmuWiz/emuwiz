@@ -76,7 +76,7 @@ fn unknown_neighbouring_and_decorated_system_text_fails_closed() {
         "Commodore C16 & Plus-4", // only the exact TOSEC spelling is reviewed
         "Sinclair ZX81",
         "Sinclair ZX80",
-        "Acorn Atom",
+        "Acorn Atom - Games",
         "Atari ST - Compilations", // a classifier quirk string, not a system
         "Amstrad PCW",
         "Apple III",
@@ -145,6 +145,8 @@ fn only_platforms_that_expect_tosec_have_a_projection() {
 fn older_computers_project_to_their_reviewed_tosec_systems() {
     for (platform, system) in [
         ("Acorn Archimedes", "Acorn Archimedes"),
+        ("Acorn Atom", "Acorn Atom"),
+        ("Acorn Risc PC", "Acorn Risc PC"),
         ("AmigaCD32", "Commodore Amiga CD32"),
         ("Commodore CDTV", "Commodore Amiga CDTV"),
         ("DOS", "IBM PC Compatibles"),
@@ -450,5 +452,17 @@ fn the_c16_plus4_list_belongs_to_both_ted_machines_and_never_to_the_c64() {
             TosecSystemsForPlatform::Systems(SYSTEMS),
             "{platform}"
         );
+    }
+}
+
+#[test]
+fn the_legacy_pc_9801_id_resolves_to_the_pc_98_row() {
+    for platform in ["PC-98", "NEC PC-9801"] {
+        match tosec_systems_for_platform(Some(platform)) {
+            TosecSystemsForPlatform::Systems(systems) => {
+                assert_eq!(systems, ["NEC PC-9801", "NEC PC-9821"], "{platform}")
+            }
+            other => panic!("{platform}: {other:?}"),
+        }
     }
 }
