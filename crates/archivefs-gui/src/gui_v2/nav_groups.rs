@@ -207,6 +207,14 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         target: route!(Route::Section(Section::Duplicates)),
     },
     NavEntry {
+        id: "game-collections",
+        label: "Game Collections",
+        purpose: "Hand-picked sets of games, such as favourites.",
+        group: NavGroup::Collection,
+        icon: NavIcon::Stack,
+        target: route!(Route::Tool(ToolPage::GameCollections)),
+    },
+    NavEntry {
         id: "collections",
         label: "Library Views",
         purpose: "Show your library as folders of links. Your games are not moved.",

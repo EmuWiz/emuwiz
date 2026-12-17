@@ -379,6 +379,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         safety: ToolSafety::AsksFirst,
     });
     organise.tools.push(Tool {
+        route: Route::Tool(ToolPage::GameCollections),
+        title: ToolPage::GameCollections.title(),
+        purpose: ToolPage::GameCollections.purpose(),
+        safety: ToolSafety::LookingOnly,
+    });
+    organise.tools.push(Tool {
         route: Route::Tool(ToolPage::ViewHistory),
         title: ToolPage::ViewHistory.title(),
         purpose: ToolPage::ViewHistory.purpose(),

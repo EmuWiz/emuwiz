@@ -488,6 +488,14 @@ impl State {
         !self.views.is_empty()
     }
 
+    /// Id, name, whether it is Favourites, and member count, for the page that lists them.
+    pub(super) fn summaries(&self) -> Vec<(i64, String, bool, usize)> {
+        self.views
+            .iter()
+            .map(|v| (v.id, v.name.clone(), v.favourites, v.members.len()))
+            .collect()
+    }
+
     fn favourites(&self) -> Option<&View> {
         self.views.iter().find(|view| view.favourites)
     }

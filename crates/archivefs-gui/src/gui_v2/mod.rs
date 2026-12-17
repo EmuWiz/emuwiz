@@ -176,6 +176,7 @@ mod rosetta_hub;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod card_picture;
+mod collections_page;
 mod computer_play;
 mod disc_play_settings;
 #[cfg(test)]

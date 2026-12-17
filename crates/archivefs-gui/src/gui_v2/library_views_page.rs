@@ -107,8 +107,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.weak("Looking for a hand-picked set of games, such as favourites?");
             if ui.button("Open Collections").clicked() {
-                self.browse_play.filters_open = true;
-                self.go(Route::Section(Section::Games));
+                self.go(Route::Tool(ToolPage::GameCollections));
             }
         });
         let workflows = self
