@@ -502,6 +502,42 @@ fn facts_section(ui: &mut egui::Ui, page: Option<&str>, current: &Route) -> Opti
     go
 }
 
+fn greeting_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_greeting_count")
+}
+
+/// "Right now": next steps worked out from the person's own library. Each
+/// button only opens a page, and none is offered for the page already open.
+fn suggestions_section(
+    ui: &mut egui::Ui,
+    suggestions: &[archivefs_core::situation::Suggestion],
+    current: &Route,
+) -> Option<Route> {
+    if suggestions.is_empty() {
+        return None;
+    }
+    let mut go = None;
+    ui.strong("Right now");
+    for suggestion in suggestions {
+        ui.label(&suggestion.text);
+        for next in &suggestion.next {
+            let route = match &next.target {
+                facts::Target::Nav(id) => nav_groups::entry(id).and_then(|entry| entry.route()),
+                facts::Target::Action(id) => super::cheat_assistant_kit::action_route(id, None),
+            };
+            if let Some(route) = route
+                && route != *current
+                && ui.button(&next.label).clicked()
+            {
+                go = Some(route);
+            }
+        }
+        ui.add_space(4.0);
+    }
+    ui.separator();
+    go
+}
+
 impl App {
     /// The floating helper: a small button, and its window when open.
     pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
@@ -559,8 +595,24 @@ impl App {
                     .clicked()
                 {
                     now_open = !open;
+                    if now_open {
+                        ctx.data_mut(|d| {
+                            *d.get_temp_mut_or_insert_with(greeting_id(), || 0usize) += 1
+                        });
+                    }
                 }
             });
+        // What Mr Wizzy knows about this library right now: counts the loaded
+        // library already holds, no scan or disk access.
+        let suggestions = if open {
+            archivefs_core::situation::suggestions(
+                &super::ask_wizzy_state::collection_summary(&self.library),
+                page.unwrap_or(""),
+            )
+        } else {
+            Vec::new()
+        };
+        let greeting_count: usize = ctx.data(|d| d.get_temp(greeting_id())).unwrap_or(0);
         if open {
             let list = answers_for(page);
             // A new page starts at its own first question.
@@ -592,6 +644,17 @@ impl App {
                     .max_height(scroll_height(screen_height))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(archivefs_core::wizzy_voice::line(
+                                archivefs_core::wizzy_voice::Moment::Greeting,
+                                greeting_count,
+                                None,
+                            ))
+                            .color(blue::DIM_TEXT),
+                        );
+                        if let Some(route) = suggestions_section(ui, &suggestions, &current) {
+                            go = Some(route);
+                        }
                         ui.label(
                             RichText::new(
                                 "I explain things and point you to the right page. I only advise.",
