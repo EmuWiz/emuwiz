@@ -8,8 +8,6 @@ use super::library::Library;
 
 /// The collection as the loaded library describes it. Before a library is
 /// loaded everything stays unset.
-// Called by the Ask page once it shows next-step advice (MORPHEUS).
-#[allow(dead_code)]
 pub(super) fn collection_summary(library: &Library) -> CollectionSummary {
     if library.games.is_empty() && library.sources == 0 {
         return CollectionSummary::default();
