@@ -48,6 +48,8 @@ pub(super) enum QuickTarget {
     Rescan,
     /// Open the folder picker and add the chosen folder.
     AddFolder,
+    /// Open Clean Up Library (shown only while its backend is available).
+    CleanUp,
     /// Shown disabled with the reason as its tooltip.
     Pending(&'static str),
 }
@@ -55,7 +57,7 @@ pub(super) enum QuickTarget {
 impl QuickAction {
     pub fn label(self) -> &'static str {
         match self {
-            Self::RescanLibrary => "Rescan Library",
+            Self::RescanLibrary => "Search for Games",
             Self::AddFolder => "Add New Folder",
             Self::AddFiles => "Add Individual Game Files",
             Self::ManageFolders => "Manage Existing Folders",
@@ -156,15 +158,16 @@ fn button_grid(ui: &mut egui::Ui, width: f32) -> Option<QuickTarget> {
     chosen
 }
 
-/// The Library's title-row actions: Rescan Library, Add New Folder and
+/// The Library's title-row actions: Search for Games, Add New Folder and
 /// Identify Games as visible labelled buttons, then the menu with all ten.
 /// Draws left to right and wraps with the title when the row is narrow.
 pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
     // A compact window (the narrow rail layout, very large scale) has no
     // height to spare for wrapped buttons: the menu alone carries all ten.
+    // Search for Games stays visible even then: it fits on the title row.
     let visible: &[QuickAction] = if crate::ui::components::blue_compact(ui) {
-        &[]
+        &[QuickAction::RescanLibrary]
     } else {
         &[
             QuickAction::RescanLibrary,
@@ -178,6 +181,14 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
         if let Some(route) = quick_button(ui, action, label_width + 64.0) {
             chosen = Some(route);
         }
+    }
+    if super::library_cleanup_ui::available()
+        && ui
+            .button("Clean Up Library")
+            .on_hover_text("Finds out-of-date records and tidies them after one backup. Your files and saves are never deleted.")
+            .clicked()
+    {
+        chosen = Some(QuickTarget::CleanUp);
     }
     if let Some(route) = quick_actions_menu(ui, "Quick actions") {
         chosen = Some(route);

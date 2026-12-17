@@ -557,6 +557,13 @@ production installation unchanged. Never manufacture a passing check.
 4. **Merge on its own when faster.** Urgent fixes, fixes to a failure shared by every
    branch, and a finished feature that would otherwise wait on unrelated work may merge
    individually.
+4a. **GitLab is the primary development test platform (owner 2026-12-17).** GitHub's CI runs
+   only for pull requests into `main`. A draft, a stacked PR or a PR into an integration
+   branch is linted, built and tested on GitLab automatically (no label to remember; see
+   `docs/GITLAB_CI.md`): read the `gitlab/lint`, `gitlab/build` and `gitlab/test` statuses on
+   the head, and use `gitlab-ci dev build|test|lint <PR or SHA>` for a one-off. Do not wait in
+   a local build queue for a result GitLab can give. The statuses are advisory; GitHub's
+   required checks still decide merges. Use the label `gitlab-skip` only to opt one PR out.
 5. **No repeated validation.** Use cheap targeted checks while developing. Do not push
    once per small change: one push per review round. Do not restart a successful run.
    Do not merge `main` into a branch just to refresh it; merge it once, together with

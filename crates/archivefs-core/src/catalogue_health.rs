@@ -364,6 +364,10 @@ pub fn storage_findings(
     gate: &crate::bounded_paths::PathGate,
 ) -> Result<Vec<FolderFinding>> {
     let mut found = Vec::new();
+    // Source folders whose storage is the recorded storage, with the folder
+    // there and holding files: a game that vanished from one of them was
+    // deleted or moved, not left on a disk that is away.
+    let mut proven_roots: Vec<PathBuf> = Vec::new();
     for source in database.initial_scan_coverage(&[])? {
         if source.state == ScanCoverageState::Removed {
             continue;
@@ -381,6 +385,8 @@ pub fn storage_findings(
         if let Some(state) = state {
             let folder = source.root.clone();
             found.push(FolderFinding { folder, state });
+        } else if root.is_some() {
+            proven_roots.push(source.root.clone());
         }
         let Some(root) = root else { continue };
         for (folder, state) in database.linked_folder_states(&source.root, gate) {
@@ -390,7 +396,8 @@ pub fn storage_findings(
             let (root, path) = (root.clone(), folder.clone());
             let state = gate.ask(&folder, move || match root.nested_state(&path) {
                 Ok(state) if state.is_mount_root() => {
-                    (expected.as_ref() != Some(&state.binding)).then_some(FolderState::NotConfirmed)
+                    (!same_nested_mount(expected.as_ref(), &state.binding))
+                        .then_some(FolderState::NotConfirmed)
                 }
                 Ok(_) if !is_empty_folder(&path) => Some(FolderState::NotConfirmed),
                 Ok(_) | Err(_) => Some(FolderState::Away),
@@ -401,14 +408,46 @@ pub fn storage_findings(
         }
     }
     for loss in database.sudden_losses()? {
-        if !found.iter().any(|known| known.folder == loss.folder) {
-            found.push(FolderFinding {
-                folder: loss.folder,
-                state: FolderState::NotConfirmed,
-            });
+        if found.iter().any(|known| known.folder == loss.folder) {
+            continue;
         }
+        // Most of a folder's games went missing at once. On storage that is
+        // provably the recorded one, with nothing else known about this
+        // folder, that is files deleted or moved: the games are Missing, not
+        // "not available now". Whether cleanup may be offered is a separate
+        // gate (`confirm_games_gone`) that this does not touch.
+        let related = found.iter().any(|known| {
+            known.folder.starts_with(&loss.folder) || loss.folder.starts_with(&known.folder)
+        });
+        if !related
+            && proven_roots
+                .iter()
+                .any(|root| loss.folder.starts_with(root))
+        {
+            continue;
+        }
+        found.push(FolderFinding {
+            folder: loss.folder,
+            state: FolderState::NotConfirmed,
+        });
     }
     Ok(found)
+}
+
+/// Whether the mount found at a remembered nested-mount place is the one
+/// remembered. A FUSE mount (a ratarmount archive view) is numbered anew by
+/// the kernel every time it starts, so its device number says nothing across
+/// a restart; the same kind of filesystem with the same root inode, at the
+/// same place, is the same mount. Display only: it never grants a scan
+/// anything.
+fn same_nested_mount(expected: Option<&SourceRootBinding>, now: &SourceRootBinding) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    expected == now
+        || expected.same_storage(now)
+        || (is_supported_area_filesystem(now.filesystem_type)
+            && (expected.filesystem_type, expected.inode) == (now.filesystem_type, now.inode))
 }
 
 pub(crate) fn source_root_identity(path: &Path) -> Option<(u64, u64)> {
@@ -900,4 +939,39 @@ pub fn preview_catalogue_health(
         sources,
         configured_roots: configured_roots.to_vec(),
     })
+}
+
+#[cfg(test)]
+mod nested_mount_tests {
+    use super::*;
+
+    fn fuse(device: u64) -> SourceRootBinding {
+        SourceRootBinding {
+            device,
+            inode: 1,
+            filesystem_type: 0x6573_5546,
+            filesystem_id: vec![0; 8],
+        }
+    }
+
+    #[test]
+    fn a_remounted_archive_view_is_the_same_mount_but_another_filesystem_is_not() {
+        // The kernel numbers a FUSE mount anew each time it starts.
+        assert!(same_nested_mount(Some(&fuse(110)), &fuse(232)));
+        // Nothing remembered, another root inode, another kind of filesystem.
+        assert!(!same_nested_mount(None, &fuse(232)));
+        let mut other_root = fuse(232);
+        other_root.inode = 2;
+        assert!(!same_nested_mount(Some(&fuse(110)), &other_root));
+        let mut disk = fuse(232);
+        disk.filesystem_type = 0xef53;
+        disk.filesystem_id = vec![1; 8];
+        assert!(!same_nested_mount(Some(&fuse(110)), &disk));
+        // A disk with an identity of its own is told by that identity.
+        let mut recorded = disk.clone();
+        recorded.device = 7;
+        assert!(same_nested_mount(Some(&recorded), &disk));
+        recorded.filesystem_id = vec![2; 8];
+        assert!(!same_nested_mount(Some(&recorded), &disk));
+    }
 }

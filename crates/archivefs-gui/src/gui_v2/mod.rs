@@ -90,6 +90,7 @@ mod known_discoveries_view;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
+mod library_cleanup_ui;
 mod library_failure;
 mod library_folders_page;
 mod library_reconciliation;

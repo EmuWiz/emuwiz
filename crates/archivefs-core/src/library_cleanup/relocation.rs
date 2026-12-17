@@ -1,0 +1,339 @@
+//! Which stale records are old locations of games that are listed elsewhere.
+//!
+//! Read-only. A record counts as stale when a complete scan found its file
+//! gone. Its *twin* is a record that is present now, in a source folder that
+//! is still in the library, with the same file name and size. The evidence is
+//! graded and always labelled for what it is:
+//!
+//! * a stored strong hash on both sides: equal makes it a clear match
+//!   ("same checksum"); different blocks the pair outright;
+//! * otherwise the same modification date and the same platform, with exactly
+//!   one such twin, is a clear match "matched by file name, size and date,
+//!   not proven" - a rename or move keeps the date;
+//! * several possible twins is ambiguous: listed, never combined here;
+//! * a twin by name and size whose date differs is name-and-size only;
+//! * no twin leaves the record alone.
+//!
+//! Nothing here reads a file or writes anything.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use crate::catalogue_reconciliation::StrongHash;
+
+/// What the classification needs to know about one catalogue record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub id: i64,
+    pub source_id: i64,
+    pub path: PathBuf,
+    pub size: Option<u64>,
+    pub modified: Option<i64>,
+    pub platform: Option<String>,
+    /// A complete scan found the file gone.
+    pub missing: bool,
+    pub hashes: Vec<StrongHash>,
+    /// An installed game: never combined.
+    pub installed: bool,
+}
+
+impl Row {
+    fn file_name(&self) -> Option<&std::ffi::OsStr> {
+        self.path.file_name()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// A stored strong hash is equal on both sides.
+    SameChecksum,
+    /// File name, size and date equal, one twin, same platform. Not proof.
+    NameSizeDate,
+}
+
+impl Basis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SameChecksum => "same checksum",
+            Self::NameSizeDate => "matched by file name, size and date, not proven",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub old: i64,
+    pub twin: i64,
+    pub basis: Basis,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Relocation {
+    /// Safe to combine after the person confirms the batch.
+    pub clear: Vec<Match>,
+    /// Several possible twins: old record, then its candidates.
+    pub ambiguous: Vec<(i64, Vec<i64>)>,
+    /// Old record and its twins found by name and size only.
+    pub name_size_only: Vec<(i64, Vec<i64>)>,
+    /// Old records with no twin; nothing is done to them.
+    pub no_twin: Vec<i64>,
+    /// Pairs a stored checksum shows to be different files.
+    pub contradicted: usize,
+}
+
+fn same_hash(a: &[StrongHash], b: &[StrongHash]) -> Option<bool> {
+    let mut compared = false;
+    for left in a {
+        for right in b {
+            if left.algorithm == right.algorithm {
+                if left.hex == right.hex {
+                    return Some(true);
+                }
+                compared = true;
+            }
+        }
+    }
+    compared.then_some(false)
+}
+
+/// Classifies every missing record in `rows` whose source is in `active`.
+/// Twins are present records in an `active` source; a record never twins
+/// itself.
+pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
+    let mut present: HashMap<(&std::ffi::OsStr, u64), Vec<&Row>> = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|r| !r.missing && !r.installed && active.contains(&r.source_id))
+    {
+        if let (Some(name), Some(size)) = (row.file_name(), row.size) {
+            present.entry((name, size)).or_default().push(row);
+        }
+    }
+    let mut out = Relocation::default();
+    let mut stale: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.missing && !r.installed && active.contains(&r.source_id))
+        .collect();
+    stale.sort_by_key(|r| r.id);
+    for old in stale {
+        let candidates = match (old.file_name(), old.size) {
+            (Some(name), Some(size)) => present.get(&(name, size)),
+            _ => None,
+        };
+        let Some(candidates) = candidates else {
+            out.no_twin.push(old.id);
+            continue;
+        };
+        // A stored checksum that differs rules a twin out; one that agrees
+        // makes it a clear match whatever the date.
+        let mut viable: Vec<&Row> = Vec::new();
+        let mut checksum: Vec<&Row> = Vec::new();
+        for twin in candidates {
+            match same_hash(&old.hashes, &twin.hashes) {
+                Some(false) => out.contradicted += 1,
+                Some(true) => {
+                    checksum.push(twin);
+                    viable.push(twin);
+                }
+                None => viable.push(twin),
+            }
+        }
+        if viable.is_empty() {
+            out.no_twin.push(old.id);
+            continue;
+        }
+        if let [only] = checksum.as_slice() {
+            out.clear.push(Match {
+                old: old.id,
+                twin: only.id,
+                basis: Basis::SameChecksum,
+            });
+            continue;
+        }
+        let dated: Vec<&Row> = viable
+            .iter()
+            .copied()
+            .filter(|t| old.modified.is_some() && t.modified == old.modified)
+            .collect();
+        let ids = |list: &[&Row]| -> Vec<i64> {
+            let mut ids: Vec<i64> = list.iter().map(|r| r.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        match dated.as_slice() {
+            [] => out.name_size_only.push((old.id, ids(&viable))),
+            [only] if old.platform.is_some() && only.platform == old.platform => {
+                out.clear.push(Match {
+                    old: old.id,
+                    twin: only.id,
+                    basis: Basis::NameSizeDate,
+                })
+            }
+            // One twin, but the platform differs or is unknown: not clear.
+            [only] => out.ambiguous.push((old.id, vec![only.id])),
+            several => out.ambiguous.push((old.id, ids(several))),
+        }
+    }
+    out
+}
+
+/// The catalogue's records as [`Row`]s, with the strong hashes it already
+/// holds, and the source folders that are still in the library.
+/// The records, the ids of the active game sources, and every source root by id.
+pub(crate) type Loaded = (Vec<Row>, HashSet<i64>, HashMap<i64, PathBuf>);
+
+pub(crate) fn load_rows(db: &crate::Database) -> crate::Result<Loaded> {
+    let hashes = db.reconciliation_row_hashes()?;
+    let sources = db.reconciliation_sources()?;
+    let active: HashSet<i64> = sources
+        .iter()
+        .filter(|source| source.games_role && !source.removed_from_config)
+        .map(|source| source.id)
+        .collect();
+    let roots = sources
+        .into_iter()
+        .map(|source| (source.id, source.path))
+        .collect();
+    let rows = db
+        .load_archives()?
+        .into_iter()
+        .map(|archive| Row {
+            id: archive.id,
+            source_id: archive.source_folder_id,
+            path: archive.absolute_path,
+            size: archive.size_bytes,
+            modified: archive.modified_time_unix_seconds,
+            platform: archive.platform,
+            missing: archive.last_verified_missing_at.is_some(),
+            hashes: hashes.get(&archive.id).cloned().unwrap_or_default(),
+            installed: archive.archive_kind == "installed_game",
+        })
+        .collect();
+    Ok((rows, active, roots))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalogue_reconciliation::StrongHashAlgorithm;
+
+    fn row(id: i64, path: &str, missing: bool) -> Row {
+        Row {
+            id,
+            source_id: 1,
+            path: PathBuf::from(path),
+            size: Some(100),
+            modified: Some(1000),
+            platform: Some("gb".into()),
+            missing,
+            hashes: Vec::new(),
+            installed: false,
+        }
+    }
+
+    fn active() -> HashSet<i64> {
+        HashSet::from([1])
+    }
+
+    #[test]
+    fn a_moved_game_with_one_twin_by_name_size_date_and_platform_is_clear_and_labelled_unproven() {
+        let rows = [row(1, "/g/gameboy/A.gb", true), row(2, "/g/gb/A.gb", false)];
+        let found = classify(&rows, &active());
+        assert_eq!(
+            found.clear,
+            [Match {
+                old: 1,
+                twin: 2,
+                basis: Basis::NameSizeDate
+            }]
+        );
+        assert_eq!(
+            found.clear[0].basis.label(),
+            "matched by file name, size and date, not proven"
+        );
+    }
+
+    #[test]
+    fn several_twins_are_ambiguous_and_never_clear() {
+        let rows = [
+            row(1, "/g/old/A.gb", true),
+            row(2, "/g/a/A.gb", false),
+            row(3, "/g/b/A.gb", false),
+        ];
+        let found = classify(&rows, &active());
+        assert!(found.clear.is_empty());
+        assert_eq!(found.ambiguous, [(1, vec![2, 3])]);
+    }
+
+    #[test]
+    fn a_twin_with_another_date_is_name_and_size_only_and_other_names_have_no_twin() {
+        let mut twin = row(2, "/g/gb/A.gb", false);
+        twin.modified = Some(2000);
+        let rows = [
+            row(1, "/g/old/A.gb", true),
+            twin,
+            row(3, "/g/old/Other.gb", true),
+        ];
+        let found = classify(&rows, &active());
+        assert_eq!(found.name_size_only, [(1, vec![2])]);
+        assert_eq!(found.no_twin, [3]);
+        assert!(found.clear.is_empty());
+    }
+
+    #[test]
+    fn a_different_platform_or_size_is_never_clear() {
+        let mut other_platform = row(2, "/g/gb/A.gb", false);
+        other_platform.platform = Some("gbc".into());
+        let mut other_size = row(4, "/g/gb/B.gb", false);
+        other_size.size = Some(101);
+        let rows = [
+            row(1, "/g/old/A.gb", true),
+            other_platform,
+            row(3, "/g/old/B.gb", true),
+            other_size,
+        ];
+        let found = classify(&rows, &active());
+        assert!(found.clear.is_empty());
+        assert_eq!(found.ambiguous, [(1, vec![2])]);
+        assert_eq!(found.no_twin, [3]);
+    }
+
+    #[test]
+    fn a_stored_checksum_decides_over_the_date() {
+        let hash = |hex: &str| StrongHash::new(StrongHashAlgorithm::Sha1, hex).unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let mut old = row(1, "/g/old/A.gb", true);
+        old.hashes = vec![hash(&a)];
+        let mut same = row(2, "/g/new/A.gb", false);
+        same.hashes = vec![hash(&a)];
+        same.modified = Some(5); // date differs, checksum agrees
+        let mut other = row(3, "/g/other/A.gb", false);
+        other.hashes = vec![hash(&b)]; // same name, size and date, other file
+        let found = classify(&[old.clone(), same, other.clone()], &active());
+        assert_eq!(
+            found.clear,
+            [Match {
+                old: 1,
+                twin: 2,
+                basis: Basis::SameChecksum
+            }]
+        );
+        assert_eq!(found.contradicted, 1);
+        // Only a contradicting twin: ruled out, nothing combined.
+        let found = classify(&[old, other], &active());
+        assert!(found.clear.is_empty());
+        assert_eq!(found.no_twin, [1]);
+        assert_eq!(found.contradicted, 1);
+    }
+
+    #[test]
+    fn records_of_removed_sources_are_neither_stale_nor_twins() {
+        let mut gone = row(1, "/g/old/A.gb", true);
+        gone.source_id = 9;
+        let mut twin = row(2, "/g/new/A.gb", false);
+        twin.source_id = 9;
+        let found = classify(&[gone, twin, row(3, "/g/x/A.gb", true)], &active());
+        assert_eq!(found.no_twin, [3]);
+        assert!(found.clear.is_empty() && found.ambiguous.is_empty());
+    }
+}
