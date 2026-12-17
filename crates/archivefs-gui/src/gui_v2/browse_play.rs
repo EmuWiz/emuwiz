@@ -674,14 +674,14 @@ impl App {
 
     /// Games whose files are known to be missing: hidden unless asked for.
     /// The two everyday maintenance actions side by side. Clean Up Library
-    /// appears only while its backend is available. A short window keeps its
-    /// room for the list.
+    /// appears only while its backend is available. The row wraps instead of
+    /// hiding on a small window.
     fn library_maintenance_row(&mut self, ui: &mut egui::Ui) {
-        if self.collections.scoped().is_some() || ui.ctx().screen_rect().height() < 800.0 {
+        if self.collections.scoped().is_some() {
             return;
         }
         let idle = self.load_job.is_none() && !self.native_catalogue_writer_busy();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(idle, egui::Button::new("Search for Games"))
                 .on_hover_text("Reads your game folders and updates EmuWiz's list. Your games are not changed.")
