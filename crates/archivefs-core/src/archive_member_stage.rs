@@ -13,9 +13,11 @@
 //! * The cache is bounded ([`trim_cache`]) and only ever removes folders
 //!   this module made.
 //!
-//! Covers ZIP, TAR and GZ. 7z and RAR are reported as [`StageError::NeedsMount`]:
-//! they have no safe stream-to-file reader yet, and keep using the read-only
-//! mount route ([`crate::archive_mount_stage`]).
+//! Covers ZIP, TAR, GZ, 7z and RAR. 7z goes through the hardened
+//! `SevenZArchiveSource::stream_member` (preflight and size, ratio and
+//! cumulative limits already applied) and RAR through the pinned-fd 7-Zip
+//! reader (`RarSession::read_member_to`); both write only into the private
+//! cache, never beside the archive.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -69,8 +71,6 @@ pub struct StagedMember {
 pub enum StageError {
     /// Not an archive: the game file itself is the thing to play.
     NotAnArchive,
-    /// 7z and RAR members are not copied out; use the read-only mount.
-    NeedsMount(Format),
     /// Refused for safety, with the reason.
     Refused(String),
     /// The member is not the catalogue's file.
@@ -93,10 +93,6 @@ impl StageError {
             Self::NotAnArchive => {
                 "This game is a plain file, so there is nothing to unpack.".into()
             }
-            Self::NeedsMount(format) => format!(
-                "{} archives are opened through a read-only view rather than unpacked.",
-                format.label()
-            ),
             Self::Refused(why) => {
                 format!("This game could not be opened safely from its archive: {why}.")
             }
@@ -143,8 +139,7 @@ pub fn stage_member(
 ) -> Result<StagedMember, StageError> {
     match request.format {
         Format::Loose => return Err(StageError::NotAnArchive),
-        Format::SevenZip | Format::Rar => return Err(StageError::NeedsMount(request.format)),
-        Format::Zip | Format::Tar | Format::Gzip => {}
+        Format::Zip | Format::Tar | Format::Gzip | Format::SevenZip | Format::Rar => {}
     }
     let member = &request.member.member;
     if member.is_dir || member.is_link || member.encrypted || !safe_member_name(&member.name) {
@@ -337,8 +332,208 @@ fn unpack(
             }
             Err(StageError::Refused("the member is no longer there".into()))
         }
-        Format::Loose | Format::SevenZip | Format::Rar => unreachable!("handled by the caller"),
+        Format::SevenZip => unpack_sevenz(request, out, cancel, progress),
+        Format::Rar => unpack_rar(request, out, cancel, progress),
+        Format::Loose => unreachable!("handled by the caller"),
     }
+}
+
+/// How long one RAR member may take through the external 7-Zip.
+const RAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Writes what an archive reader hands over to the private file, hashing it.
+struct Collector<'a> {
+    out: &'a mut File,
+    digest: Sha1,
+    done: u64,
+    declared: Option<u64>,
+    progress: &'a mut dyn FnMut(u64, Option<u64>),
+}
+
+impl Collector<'_> {
+    fn push(&mut self, chunk: &[u8]) -> io::Result<()> {
+        self.digest.update(chunk);
+        self.out.write_all(chunk)?;
+        self.done += chunk.len() as u64;
+        (self.progress)(self.done, self.declared);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(u64, String), StageError> {
+        if let Some(declared) = self.declared
+            && self.done != declared
+        {
+            return Err(StageError::Refused(format!(
+                "the member is {} bytes but the archive says {declared}",
+                self.done
+            )));
+        }
+        Ok((self.done, hex(self.digest.finalize())))
+    }
+}
+
+fn unpack_sevenz(
+    request: &StageRequest<'_>,
+    out: &mut File,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(u64, String), StageError> {
+    use crate::dat::archive::hash::MemberStreamError;
+    use crate::dat::archive::limits::ArchiveLimits;
+    use crate::dat::archive::sevenz::SevenZArchiveSource;
+
+    let member = &request.member.member;
+    let parent = request
+        .archive
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .ok_or_else(|| StageError::Unreadable("the archive's folder cannot be read".into()))?;
+    let trusted = TrustedRoots::from_paths([parent]);
+    let mut source =
+        SevenZArchiveSource::open(request.archive, &trusted, ArchiveLimits::default(), cancel)
+            .map_err(|error| StageError::Unreadable(plain_7z_error(&error)))?;
+    // The listing and this read must be of the same member.
+    let listed = source
+        .member_metadata()
+        .nth(member.index)
+        .map(|(name, size)| (name.to_string(), size));
+    if listed
+        .as_ref()
+        .map(|(name, size)| (name.as_str(), Some(*size)))
+        != Some((member.name.as_str(), member.size))
+    {
+        return Err(StageError::Refused(
+            "the archive changed since it was listed".into(),
+        ));
+    }
+    let mut collector = Collector {
+        out,
+        digest: Sha1::new(),
+        done: 0,
+        declared: member.size,
+        progress,
+    };
+    source
+        .stream_member(
+            member.index,
+            request.max_member_bytes,
+            cancel,
+            &mut |chunk| collector.push(chunk),
+        )
+        .map_err(|error| match error {
+            MemberStreamError::Cancelled => StageError::Cancelled,
+            MemberStreamError::TooLarge { limit } => StageError::TooLarge {
+                size: member.size.unwrap_or(limit),
+                limit,
+            },
+            MemberStreamError::Io(_) => {
+                StageError::Unreadable("the 7z archive could not be read while unpacking".into())
+            }
+        })?;
+    collector.finish()
+}
+
+/// A sentence for a 7z failure (the detail is not shown to the person).
+pub(crate) fn plain_7z_error(error: &crate::dat::archive::ArchiveMemberSourceError) -> String {
+    use crate::dat::archive::ArchiveMemberSourceError as E;
+    match error {
+        E::Encrypted => "the 7z archive is password-protected",
+        E::Corrupt { .. } => "the 7z archive looks damaged",
+        E::RefusedLimits {
+            reason: "compression ratio",
+        } => {
+            "the 7z archive's file list is compressed far more than normal, so EmuWiz will \
+              not open it safely; extracting it once with 7-Zip works"
+        }
+        E::RefusedLimits { .. } | E::Unsupported { .. } => {
+            "the 7z archive is larger or more complex than EmuWiz opens safely"
+        }
+        _ => "the 7z archive could not be read",
+    }
+    .to_string()
+}
+
+/// A sentence for a RAR failure; the technical detail goes to the debug log.
+pub(crate) fn plain_rar_error(error: &crate::dat::archive::rar::RarError) -> String {
+    use crate::dat::archive::rar::RarError as E;
+    log::debug!("RAR failure: {error:?}");
+    match error {
+        E::EncryptedArchive => "the RAR archive is password-protected",
+        E::InvalidSignature
+        | E::CorruptArchive { .. }
+        | E::HashMismatch
+        | E::SizeMismatch { .. } => "the RAR archive looks damaged",
+        E::Timeout => "reading the RAR archive took too long",
+        E::SelectionChanged => "the archive changed since it was listed",
+        E::UnsupportedArchive { .. } => "EmuWiz cannot open this kind of RAR archive yet",
+        _ => "the RAR archive could not be read",
+    }
+    .to_string()
+}
+
+fn unpack_rar(
+    request: &StageRequest<'_>,
+    out: &mut File,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(u64, String), StageError> {
+    use crate::dat::archive::rar::{RarError, RarProvider};
+
+    let member = &request.member.member;
+    let provider = RarProvider::discover(RAR_TIMEOUT).map_err(|_| {
+        StageError::Unreadable("opening a RAR archive needs 7-Zip to be installed".into())
+    })?;
+    let session = provider
+        .open(request.archive, RAR_TIMEOUT)
+        .map_err(|error| StageError::Unreadable(plain_rar_error(&error)))?;
+    let listed = session.members.get(member.index);
+    if listed.map(|listed| (listed.path.replace('\\', "/"), Some(listed.size)))
+        != Some((member.name.clone(), member.size))
+    {
+        return Err(StageError::Refused(
+            "the archive changed since it was listed".into(),
+        ));
+    }
+    let mut collector = Collector {
+        out,
+        digest: Sha1::new(),
+        done: 0,
+        declared: member.size,
+        progress,
+    };
+    let mut cancelled = false;
+    let result = session.read_member_to(
+        member.index,
+        request.max_member_bytes,
+        RAR_TIMEOUT,
+        &mut |chunk| {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                return Err("cancelled".to_string());
+            }
+            collector.push(chunk).map_err(|error| error.to_string())
+        },
+    );
+    if cancelled {
+        return Err(StageError::Cancelled);
+    }
+    match result {
+        Ok(_) => {}
+        Err(RarError::MemberTooLarge { declared, limit }) => {
+            return Err(StageError::TooLarge {
+                size: declared,
+                limit,
+            });
+        }
+        Err(RarError::OutputLimitExceeded { limit }) => {
+            return Err(StageError::TooLarge {
+                size: limit.saturating_add(1),
+                limit,
+            });
+        }
+        Err(error) => return Err(StageError::Unreadable(plain_rar_error(&error))),
+    }
+    collector.finish()
 }
 
 /// Copies at most `limit` bytes, hashing them; the result must be exactly
@@ -483,7 +678,7 @@ pub fn trim_cache(cache: &Path, max_bytes: u64) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive_member::{ResolveRequest, list_game_source, resolve_member};
+    use crate::archive_member::{ResolveRequest, list_game_source, list_members, resolve_member};
 
     fn sha1_of(bytes: &[u8]) -> String {
         hex(Sha1::digest(bytes))
@@ -601,14 +796,7 @@ mod tests {
         request.expected = Some(&wanted);
         let error = stage(&request).unwrap_err();
         assert!(matches!(error, StageError::HashMismatch { .. }));
-        assert!(
-            !cache.join("content").exists()
-                || std::fs::read_dir(cache.join("content"))
-                    .unwrap()
-                    .next()
-                    .is_none(),
-            "a refused member is not kept"
-        );
+        assert_nothing_kept(&cache);
     }
 
     #[test]
@@ -672,6 +860,7 @@ mod tests {
             &mut |_, _| {},
         );
         assert_eq!(result, Err(StageError::Cancelled));
+        assert_nothing_kept(&cache);
     }
 
     #[test]
@@ -736,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn a_loose_file_and_a_7z_are_not_unpacked_here() {
+    fn a_loose_file_is_not_unpacked() {
         let folder = tempfile::tempdir().unwrap();
         let plain = folder.path().join("Game.sfc");
         std::fs::write(&plain, b"plain").unwrap();
@@ -745,12 +934,389 @@ mod tests {
             stage(&spec(&plain, &cache)).unwrap_err(),
             StageError::NotAnArchive
         );
+    }
+
+    /// Nothing from a refused or stopped staging may stay in the cache: not a
+    /// finished file, not a half-written temporary one.
+    fn assert_nothing_kept(cache: &Path) {
+        for folder in ["content", "tmp"] {
+            let path = cache.join(folder);
+            if !path.exists() {
+                continue;
+            }
+            let left: Vec<_> = std::fs::read_dir(&path)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+            assert!(left.is_empty(), "{folder} still holds {left:?}");
+        }
+    }
+
+    /// Bytes that do not compress, so a fixture is not mistaken for a bomb.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn sevenz_with(dir: &Path, files: &[(&str, &[u8])]) -> PathBuf {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let path = dir.join("games.7z");
+        let mut writer = ArchiveWriter::new(File::create(&path).unwrap()).unwrap();
+        for (name, bytes) in files {
+            let mut entry = ArchiveEntry::new_file(name);
+            entry.size = bytes.len() as u64;
+            writer
+                .push_archive_entry(entry, Some(std::io::Cursor::new(*bytes)))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn a_7z_member_is_unpacked_after_the_members_before_it_and_cached() {
+        let folder = tempfile::tempdir().unwrap();
+        // A real 7-Zip archive: the readme comes before the game, solid.
+        let Some(archive) = real_7zip(folder.path(), false) else {
+            return; // NOT RUN, announced and explicitly allowed
+        };
+        let before = std::fs::read(&archive).unwrap();
+        let cache = folder.path().join("cache");
+        let first = stage(&spec(&archive, &cache)).unwrap();
+        assert_eq!(std::fs::read(&first.path).unwrap(), noise(40_000));
+        assert!(!first.from_cache);
+        assert!(first.path.starts_with(&cache));
+        let second = stage(&spec(&archive, &cache)).unwrap();
+        assert!(second.from_cache);
+        assert_eq!(second.sha1, first.sha1);
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            before,
+            "the archive is only read"
+        );
+    }
+
+    #[test]
+    fn a_7z_member_with_the_wrong_catalogue_hash_is_refused_and_leaves_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let archive = sevenz_with(folder.path(), &[("Game.sfc", b"seven zip game")]);
+        let cache = folder.path().join("cache");
+        let wanted = "0".repeat(40);
+        let mut request = spec(&archive, &cache);
+        request.expected = Some(&wanted);
+        assert!(matches!(
+            stage(&request).unwrap_err(),
+            StageError::HashMismatch { .. }
+        ));
+        assert_nothing_kept(&cache);
+    }
+
+    #[test]
+    fn a_7z_member_over_the_limit_is_refused_before_it_is_decoded() {
+        let folder = tempfile::tempdir().unwrap();
+        let archive = sevenz_with(folder.path(), &[("Game.sfc", &noise(50_000))]);
+        let cache = folder.path().join("cache");
+        let mut request = spec(&archive, &cache);
+        request.limit = 1_000;
+        assert!(matches!(
+            stage(&request).unwrap_err(),
+            StageError::TooLarge { .. }
+        ));
+        assert_nothing_kept(&cache);
+    }
+
+    /// Makes a 7z with the real 7-Zip. When 7-Zip is not installed this FAILS
+    /// (a skipped test would read as a pass); set `EMUWIZ_ALLOW_NO_7ZIP=1` to
+    /// accept that on a machine without it, which prints a NOT RUN marker and
+    /// returns `None`.
+    fn real_7zip(dir: &Path, header_compression: bool) -> Option<PathBuf> {
+        let tool = ["7z", "7zz", "7za"].into_iter().find(|tool| {
+            std::process::Command::new(tool)
+                .arg("i")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        });
+        let Some(tool) = tool else {
+            assert!(
+                std::env::var_os("EMUWIZ_ALLOW_NO_7ZIP").is_some(),
+                "7-Zip is not installed, so the real-7z tests cannot run; install it or set \
+                 EMUWIZ_ALLOW_NO_7ZIP=1 to accept NOT RUN"
+            );
+            eprintln!("NOT RUN: real 7-Zip tests (7-Zip is not installed)");
+            return None;
+        };
+        std::fs::write(dir.join("Game.sfc"), noise(40_000)).unwrap();
+        std::fs::write(dir.join("readme.txt"), noise(3_000)).unwrap();
+        let archive = dir.join(if header_compression {
+            "hc.7z"
+        } else {
+            "nohc.7z"
+        });
+        let status = std::process::Command::new(tool)
+            .current_dir(dir)
+            .args([
+                "a",
+                "-bd",
+                if header_compression {
+                    "-mhc=on"
+                } else {
+                    "-mhc=off"
+                },
+            ])
+            .arg(&archive)
+            .args(["Game.sfc", "readme.txt"])
+            .output()
+            .ok()?
+            .status;
+        status.success().then_some(archive)
+    }
+
+    #[test]
+    fn a_real_7zip_archive_with_the_default_header_compression_is_unpacked() {
+        let folder = tempfile::tempdir().unwrap();
+        let Some(archive) = real_7zip(folder.path(), true) else {
+            return; // NOT RUN, announced and explicitly allowed
+        };
+        // 7-Zip's default compressed header is decoded under hard caps.
+        let listing = list_members(&archive, &AtomicBool::new(false)).unwrap();
+        assert_eq!(listing.format, Format::SevenZip);
+        let index = listing
+            .members
+            .iter()
+            .position(|member| member.name.ends_with(".sfc") || member.name.ends_with(".bin"))
+            .unwrap_or(0);
+        let cache = folder.path().join("cache");
+        let staged = stage_forced(&archive, &listing, index, &cache).unwrap();
+        assert_eq!(std::fs::metadata(&staged.path).unwrap().len(), staged.size);
+    }
+
+    /// A genuine RAR 5 archive made by real RAR tools (libarchive's test
+    /// suite), tracked in the repository. Only ever read.
+    fn rar_fixture(name: &str) -> PathBuf {
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rar")).join(name)
+    }
+
+    /// The member a real game list would not choose by name: forced by index.
+    fn forced_member(
+        listing: &crate::archive_member::MemberListing,
+        index: usize,
+    ) -> ResolvedMember {
+        ResolvedMember {
+            member: listing.members[index].clone(),
+            confidence: Confidence::OnlyCandidate,
+            companions: Vec::new(),
+            disagrees_with_catalogue: false,
+            key: MemberKey {
+                archive_id: None,
+                member_name: listing.members[index].name.clone(),
+                sha1: None,
+            },
+        }
+    }
+
+    fn stage_forced(
+        archive: &Path,
+        listing: &crate::archive_member::MemberListing,
+        index: usize,
+        cache: &Path,
+    ) -> Result<StagedMember, StageError> {
+        stage_member(
+            &StageRequest {
+                archive,
+                format: listing.format,
+                member: &forced_member(listing, index),
+                expected_sha1: None,
+                cache_dir: cache,
+                max_member_bytes: 1 << 20,
+                max_cache_bytes: 1 << 30,
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+    }
+
+    #[test]
+    fn a_real_rar_member_is_staged_and_matches_an_independent_7zip_extraction() {
+        let archive = rar_fixture("test_read_format_rar5_multiple_files.rar");
+        let before = std::fs::read(&archive).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let cache = folder.path().join("cache");
+        let listing = list_members(&archive, &AtomicBool::new(false)).unwrap();
+        assert_eq!(listing.format, Format::Rar);
+        assert_eq!(listing.members.len(), 4);
+        let index = listing
+            .members
+            .iter()
+            .position(|member| member.name == "test3.bin")
+            .unwrap();
+        let first = stage_forced(&archive, &listing, index, &cache).unwrap();
+        assert!(!first.from_cache);
+        assert!(first.path.starts_with(&cache));
+
+        // An independent extraction of the same member by 7-Zip itself.
+        let tool = ["7z", "7zz", "7za"]
+            .into_iter()
+            .find(|tool| std::process::Command::new(tool).output().is_ok())
+            .expect("a capable 7-Zip must be installed");
+        let reference = std::process::Command::new(tool)
+            .args(["x", "-so", "-bd"])
+            .arg(&archive)
+            .arg("test3.bin")
+            .output()
+            .unwrap();
+        assert!(reference.status.success());
+        let staged = std::fs::read(&first.path).unwrap();
+        assert_eq!(staged.len(), 4096);
+        assert_eq!(
+            staged, reference.stdout,
+            "the staged bytes are 7-Zip's bytes"
+        );
+
+        let second = stage_forced(&archive, &listing, index, &cache).unwrap();
+        assert!(second.from_cache);
+        assert_eq!(second.sha1, first.sha1);
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            before,
+            "the archive is only read"
+        );
+    }
+
+    #[test]
+    fn a_real_rar_with_a_symlink_or_hardlink_never_stages_one_as_a_file() {
+        for name in [
+            "test_read_format_rar5_symlink.rar",
+            "test_read_format_rar5_hardlink.rar",
+        ] {
+            let archive = rar_fixture(name);
+            let folder = tempfile::tempdir().unwrap();
+            let cache = folder.path().join("cache");
+            match list_members(&archive, &AtomicBool::new(false)) {
+                // Refused when it is opened ...
+                Err(_) => {}
+                // ... or every link member is refused when staged.
+                Ok(listing) => {
+                    for (index, member) in listing.members.iter().enumerate() {
+                        if member.name.contains("link") {
+                            assert!(
+                                stage_forced(&archive, &listing, index, &cache).is_err(),
+                                "{name}: staged {}",
+                                member.name
+                            );
+                        }
+                    }
+                }
+            }
+            assert_nothing_kept(&cache);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_7z_unpack_leaves_nothing_behind() {
+        let folder = tempfile::tempdir().unwrap();
+        let archive = sevenz_with(folder.path(), &[("Game.sfc", &noise(400_000))]);
+        let cache = folder.path().join("cache");
+        let listing = list_game_source(&archive, &AtomicBool::new(false)).unwrap();
+        let resolved = resolve_member(
+            &listing,
+            &ResolveRequest {
+                platform: "SNES",
+                title: None,
+                catalogue: None,
+                archive_id: None,
+            },
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let error = stage_member(
+            &StageRequest {
+                archive: &archive,
+                format: listing.format,
+                member: &resolved,
+                expected_sha1: None,
+                cache_dir: &cache,
+                max_member_bytes: 1 << 20,
+                max_cache_bytes: 1 << 30,
+            },
+            &cancel,
+            &mut |_, _| cancel.store(true, Ordering::Relaxed),
+        )
+        .unwrap_err();
+        assert_eq!(error, StageError::Cancelled);
+        assert_nothing_kept(&cache);
+    }
+
+    #[test]
+    fn a_member_with_a_path_that_escapes_is_never_written_outside_the_cache() {
+        let folder = tempfile::tempdir().unwrap();
+        let archive = sevenz_with(folder.path(), &[("../../escape.sfc", b"evil")]);
+        let cache = folder.path().join("cache");
+        let listing = list_game_source(&archive, &AtomicBool::new(false)).unwrap();
+        // The resolver never chooses it ...
+        assert!(
+            resolve_member(
+                &listing,
+                &ResolveRequest {
+                    platform: "SNES",
+                    title: None,
+                    catalogue: None,
+                    archive_id: None,
+                },
+            )
+            .is_err()
+        );
+        // ... and staging it by force still refuses.
+        let forced = ResolvedMember {
+            member: listing.members[0].clone(),
+            confidence: Confidence::OnlyCandidate,
+            companions: Vec::new(),
+            disagrees_with_catalogue: false,
+            key: MemberKey {
+                archive_id: None,
+                member_name: listing.members[0].name.clone(),
+                sha1: None,
+            },
+        };
+        let error = stage_member(
+            &StageRequest {
+                archive: &archive,
+                format: listing.format,
+                member: &forced,
+                expected_sha1: None,
+                cache_dir: &cache,
+                max_member_bytes: 1 << 20,
+                max_cache_bytes: 1 << 30,
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(matches!(error, StageError::Refused(_)), "{error:?}");
+        assert!(!folder.path().parent().unwrap().join("escape.sfc").exists());
+        assert!(!folder.path().join("escape.sfc").exists());
+        assert_nothing_kept(&cache);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_rar_or_7z_is_said_so_without_a_panic() {
+        let folder = tempfile::tempdir().unwrap();
+        let junk = folder.path().join("Game.rar");
+        std::fs::write(&junk, b"this is not an archive at all").unwrap();
+        let cache = folder.path().join("cache");
         let listing = crate::archive_member::MemberListing {
-            format: Format::SevenZip,
+            format: Format::Rar,
             members: vec![crate::archive_member::MemberInfo {
                 index: 0,
                 name: "Game.sfc".into(),
-                size: Some(1),
+                size: Some(4),
                 crc32: None,
                 is_dir: false,
                 encrypted: false,
@@ -770,8 +1336,8 @@ mod tests {
         .unwrap();
         let error = stage_member(
             &StageRequest {
-                archive: &plain,
-                format: Format::SevenZip,
+                archive: &junk,
+                format: Format::Rar,
                 member: &resolved,
                 expected_sha1: None,
                 cache_dir: &cache,
@@ -782,8 +1348,7 @@ mod tests {
             &mut |_, _| {},
         )
         .unwrap_err();
-        assert_eq!(error, StageError::NeedsMount(Format::SevenZip));
-        assert!(error.explain().contains("7z"));
+        assert!(matches!(error, StageError::Unreadable(_)), "{error:?}");
     }
 
     #[test]

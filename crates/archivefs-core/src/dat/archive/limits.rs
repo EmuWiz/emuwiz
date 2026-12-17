@@ -58,6 +58,18 @@ pub const MAX_7Z_DICTIONARY_BYTES: u64 = 1024 * 1024 * 1024;
 /// research flags it UNCERTAIN); this is the placeholder ceiling.
 pub const MAX_ARCHIVE_COMPRESSION_RATIO: u64 = 1000;
 
+/// Largest packed (compressed) size of a 7z "encoded header" the reader will
+/// read. A real header packs to bytes-to-KiB.
+pub const MAX_7Z_ENCODED_HEADER_PACKED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest dictionary a 7z encoded header may declare. The decoder never
+/// allocates more than the header's own declared size, which is tiny; this
+/// refuses a header that declares a huge dictionary at all.
+pub const MAX_7Z_ENCODED_HEADER_DICTIONARY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Longest wall-clock time spent decoding one 7z encoded header.
+pub const MAX_7Z_ENCODED_HEADER_DECODE_MILLIS: u64 = 3_000;
+
 /// Compatibility name retained for the experimental 7z reader.
 pub const MAX_7Z_COMPRESSION_RATIO: u64 = MAX_ARCHIVE_COMPRESSION_RATIO;
 
@@ -124,6 +136,13 @@ pub struct ArchiveLimits {
     pub max_aggregate_decoder_memory_bytes: u64,
     /// Ceiling on the number of coders in one folder.
     pub max_coders_per_folder: usize,
+    /// Ceiling on the packed size of a 7z encoded header. Its unpacked size
+    /// is bounded by `max_header_bytes`.
+    pub max_encoded_header_packed_bytes: usize,
+    /// Ceiling on the dictionary an encoded header may declare.
+    pub max_encoded_header_dictionary_bytes: u64,
+    /// Ceiling on the time spent decoding an encoded header.
+    pub max_encoded_header_decode_millis: u64,
 }
 
 impl Default for ArchiveLimits {
@@ -139,6 +158,9 @@ impl Default for ArchiveLimits {
             max_zip_central_directory_bytes: MAX_ZIP_CENTRAL_DIRECTORY_BYTES,
             max_aggregate_decoder_memory_bytes: MAX_7Z_AGGREGATE_DECODER_MEMORY_BYTES,
             max_coders_per_folder: MAX_7Z_CODERS_PER_FOLDER,
+            max_encoded_header_packed_bytes: MAX_7Z_ENCODED_HEADER_PACKED_BYTES,
+            max_encoded_header_dictionary_bytes: MAX_7Z_ENCODED_HEADER_DICTIONARY_BYTES,
+            max_encoded_header_decode_millis: MAX_7Z_ENCODED_HEADER_DECODE_MILLIS,
         }
     }
 }
@@ -166,5 +188,17 @@ mod tests {
             MAX_7Z_AGGREGATE_DECODER_MEMORY_BYTES
         );
         assert_eq!(limits.max_coders_per_folder, MAX_7Z_CODERS_PER_FOLDER);
+        assert_eq!(
+            limits.max_encoded_header_packed_bytes,
+            MAX_7Z_ENCODED_HEADER_PACKED_BYTES
+        );
+        assert_eq!(
+            limits.max_encoded_header_dictionary_bytes,
+            MAX_7Z_ENCODED_HEADER_DICTIONARY_BYTES
+        );
+        assert_eq!(
+            limits.max_encoded_header_decode_millis,
+            MAX_7Z_ENCODED_HEADER_DECODE_MILLIS
+        );
     }
 }

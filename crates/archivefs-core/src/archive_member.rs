@@ -182,7 +182,10 @@ pub fn detect_format(path: &Path) -> Result<Format, ListError> {
 /// and the confidence work the same whichever the game is stored as.
 pub fn list_game_source(path: &Path, cancel: &AtomicBool) -> Result<MemberListing, ListError> {
     match list_members(path, cancel) {
-        Err(ListError::Unsupported(_)) if path.is_file() => {
+        // Only a file that is not an archive at all is a game by itself; an
+        // archive EmuWiz recognises but cannot open must say so, never be
+        // mistaken for a loose game file.
+        Err(ListError::Unsupported(_)) if path.is_file() && detect_format(path).is_err() => {
             let meta = std::fs::metadata(path)
                 .map_err(|error| ListError::Unreadable(error.to_string()))?;
             let name = path
@@ -312,7 +315,7 @@ fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, boo
         .ok_or_else(|| ListError::Unreadable("the archive's folder cannot be read".into()))?;
     let trusted = TrustedRoots::from_paths([parent]);
     let source = SevenZArchiveSource::open(path, &trusted, ArchiveLimits::default(), cancel)
-        .map_err(|error| ListError::Unreadable(format!("{error:?}")))?;
+        .map_err(sevenz_list_error)?;
     let mut members = Vec::new();
     let mut truncated = false;
     for (index, (name, size)) in source.member_metadata().enumerate() {
@@ -327,19 +330,54 @@ fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, boo
             crc32: None,
             is_dir: name.ends_with('/'),
             encrypted: false,
-            is_link: false,
+            is_link: source.member_is_link(index),
         });
     }
     Ok((members, truncated))
+}
+
+/// A sentence for why a 7z could not be opened, with what can be done.
+fn sevenz_list_error(error: crate::dat::archive::ArchiveMemberSourceError) -> ListError {
+    use crate::dat::archive::ArchiveMemberSourceError as E;
+    match error {
+        E::Unsupported { detail } if detail.contains("7z header form") => ListError::Unsupported(
+            "This 7z archive stores its file list in a form EmuWiz does not open. Extract \
+                 it once with 7-Zip to use it."
+                .into(),
+        ),
+        E::Unsupported { .. } => {
+            ListError::Unsupported("EmuWiz cannot open this kind of 7z archive yet.".into())
+        }
+        E::Encrypted => ListError::Unsupported(
+            "This 7z archive is password-protected, and EmuWiz never opens those.".into(),
+        ),
+        E::Cancelled => ListError::Unreadable("Opening the archive was stopped.".into()),
+        E::RefusedLimits {
+            reason: "compression ratio",
+        } => ListError::Unsupported(
+            "This 7z archive's file list is compressed far more than normal, so EmuWiz will \
+             not open it safely. Extract it once with 7-Zip to use it."
+                .into(),
+        ),
+        E::RefusedLimits { .. } => ListError::Unsupported(
+            "This 7z archive is larger or more complex than EmuWiz opens safely. Extract it \
+             once with 7-Zip to use it."
+                .into(),
+        ),
+        E::Corrupt { .. } => ListError::Unreadable(
+            "This 7z archive looks damaged, so EmuWiz did not open it.".into(),
+        ),
+        _ => ListError::Unreadable("EmuWiz could not read this 7z archive.".into()),
+    }
 }
 
 fn list_rar(path: &Path) -> Result<(Vec<MemberInfo>, bool), ListError> {
     let provider = RarProvider::discover(LIST_TIMEOUT).map_err(|_| {
         ListError::Unsupported("Opening a RAR archive needs 7-Zip to be installed.".into())
     })?;
-    let session = provider
-        .open(path, LIST_TIMEOUT)
-        .map_err(|error| ListError::Unreadable(error.to_string()))?;
+    let session = provider.open(path, LIST_TIMEOUT).map_err(|error| {
+        ListError::Unreadable(crate::archive_member_stage::plain_rar_error(&error))
+    })?;
     let truncated = session.members.len() > MAX_LISTED_MEMBERS;
     let members = session
         .members
@@ -732,6 +770,20 @@ fn companions_of(listing: &MemberListing, chosen: &MemberInfo) -> Vec<MemberInfo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_very_high_compression_ratio_is_explained_in_plain_words() {
+        let error = sevenz_list_error(
+            crate::dat::archive::ArchiveMemberSourceError::RefusedLimits {
+                reason: "compression ratio",
+            },
+        );
+        let ListError::Unsupported(text) = error else {
+            panic!("expected Unsupported");
+        };
+        assert!(text.contains("compressed far more than normal"), "{text}");
+        assert!(text.contains("Extract it once with 7-Zip"), "{text}");
+    }
+
     use super::*;
     use std::io::Write;
 
