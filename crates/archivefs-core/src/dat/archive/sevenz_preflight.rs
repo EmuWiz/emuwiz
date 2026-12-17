@@ -402,6 +402,25 @@ fn decode_encoded_header<R: Read + Seek>(
     if nid == K_UNPACK_INFO {
         parse_unpack_info(&mut cursor, limits, &mut folders, cancel)?;
         nid = cursor.read_u8()?;
+        // Some writers keep the header's checksum in a one-stream
+        // SubStreamsInfo block: `08 0A 01 <crc32> 00`.
+        if nid == K_SUB_STREAMS_INFO && folders.len() == 1 {
+            let bad = PreflightRefusal::Malformed {
+                detail: "bad encoded-header record",
+            };
+            if cursor.read_u8()? != K_CRC || cursor.read_u8()? != 1 {
+                return Err(bad);
+            }
+            let bytes = cursor.read_exact(4)?;
+            folders[0].has_crc = true;
+            folders[0].crc = u32::from_le_bytes(bytes.try_into().map_err(|_| bad)?);
+            if cursor.read_u8()? != K_END {
+                return Err(PreflightRefusal::Malformed {
+                    detail: "bad encoded-header record",
+                });
+            }
+            nid = cursor.read_u8()?;
+        }
     }
     if nid != K_END || !cursor.is_exhausted() {
         return Err(PreflightRefusal::Malformed {
@@ -412,6 +431,13 @@ fn decode_encoded_header<R: Read + Seek>(
     let ([packed_size], [folder]) = (pack_sizes.as_slice(), folders.as_slice()) else {
         return Err(unsupported("more or fewer than one packed header stream"));
     };
+    if folder
+        .coders
+        .iter()
+        .any(|coder| coder.id.as_slice() == ID_AES)
+    {
+        return Err(unsupported("encrypted"));
+    }
     let [coder] = folder.coders.as_slice() else {
         return Err(unsupported("a chain of coders for the header"));
     };

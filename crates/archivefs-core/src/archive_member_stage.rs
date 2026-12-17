@@ -654,7 +654,7 @@ pub fn trim_cache(cache: &Path, max_bytes: u64) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive_member::{ResolveRequest, list_game_source, resolve_member};
+    use crate::archive_member::{ResolveRequest, list_game_source, list_members, resolve_member};
 
     fn sha1_of(bytes: &[u8]) -> String {
         hex(Sha1::digest(bytes))
@@ -1056,17 +1056,22 @@ mod tests {
     }
 
     #[test]
-    fn a_real_7zip_archive_with_the_default_header_compression_says_why_not() {
+    fn a_real_7zip_archive_with_the_default_header_compression_is_unpacked() {
         let folder = tempfile::tempdir().unwrap();
         let Some(archive) = real_7zip(folder.path(), true) else {
             return; // NOT RUN, announced and explicitly allowed
         };
-        // The hardened reader refuses a compressed header for good (its size
-        // cannot be bounded before decoding); the person is told what to do.
-        let error = list_game_source(&archive, &AtomicBool::new(false)).unwrap_err();
-        let text = error.explain();
-        assert!(text.contains("compressed header"), "{text}");
-        assert!(text.contains("-mhc=off"), "{text}");
+        // 7-Zip's default compressed header is decoded under hard caps.
+        let listing = list_members(&archive, &AtomicBool::new(false)).unwrap();
+        assert_eq!(listing.format, Format::SevenZip);
+        let index = listing
+            .members
+            .iter()
+            .position(|member| member.name.ends_with(".sfc") || member.name.ends_with(".bin"))
+            .unwrap_or(0);
+        let cache = folder.path().join("cache");
+        let staged = stage_forced(&archive, &listing, index, &cache).unwrap();
+        assert_eq!(std::fs::metadata(&staged.path).unwrap().len(), staged.size);
     }
 
     /// A genuine RAR 5 archive made by real RAR tools (libarchive's test
