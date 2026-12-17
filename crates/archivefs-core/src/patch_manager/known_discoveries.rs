@@ -234,6 +234,11 @@ pub struct KnownDiscovery {
     /// `play` or `straight_in`: how Explore gets there.
     #[serde(default, deserialize_with = "lenient_text")]
     pub explore: String,
+    /// Set by the loader, never read from the list: the entry's launch block
+    /// was written for a newer EmuWiz and could not be read, so the entry is
+    /// shown without a button instead of being dropped.
+    #[serde(skip)]
+    pub launch_unreadable: bool,
 }
 
 /// A bare picture file name that is safe to join to the evidence folder.
@@ -589,12 +594,21 @@ impl KnownDiscovery {
         if self.verification == "emulator_verified" && !by_itself {
             return Some("Verified in the test host, not launchable yet");
         }
+        if self.launch_unreadable {
+            return Some("Needs a newer EmuWiz to open it");
+        }
         match &self.launch {
             None => Some("No launch recipe yet"),
-            Some(launch) if launch.validate().is_err() => {
-                Some("The launch recipe is incomplete (no game-file hash yet)")
-            }
-            Some(_) => None,
+            Some(launch) => match launch.validate() {
+                Ok(()) => None,
+                Err(LaunchRefusal::CoreName) => {
+                    Some("Needs an emulator this EmuWiz does not know yet")
+                }
+                Err(LaunchRefusal::RomHash) => {
+                    Some("The launch recipe is incomplete (no game-file hash yet)")
+                }
+                Err(_) => Some("The launch recipe could not be read by this EmuWiz"),
+            },
         }
     }
 
@@ -945,6 +959,16 @@ pub fn undo_refresh(dest: &Path) -> Result<(), KnownDiscoveriesError> {
     std::fs::rename(&previous, dest).map_err(io)
 }
 
+/// An entry that only fails to read because of its `launch` block, read again
+/// without it and marked `launch_unreadable`. `None` when the launch is not the
+/// cause (then the entry really is unreadable).
+fn unreadable_launch(mut value: serde_json::Value) -> Option<KnownDiscovery> {
+    value.as_object_mut()?.remove("launch")?;
+    let mut entry = serde_json::from_value::<KnownDiscovery>(value).ok()?;
+    entry.launch_unreadable = true;
+    Some(entry)
+}
+
 pub fn parse_known_discoveries(bytes: &[u8]) -> Result<KnownDiscoveries, KnownDiscoveriesError> {
     let file: DiscoveriesFile = serde_json::from_slice(bytes)
         .map_err(|error| KnownDiscoveriesError::NotADiscoveriesFile(error.to_string()))?;
@@ -954,8 +978,14 @@ pub fn parse_known_discoveries(bytes: &[u8]) -> Result<KnownDiscoveries, KnownDi
     let mut kept = Vec::new();
     let mut skipped = 0usize;
     for value in file.entries {
-        match serde_json::from_value::<KnownDiscovery>(value) {
-            Ok(entry) if entry.tier().is_some() && kept.len() < KNOWN_DISCOVERIES_MAX_ENTRIES => {
+        let entry = match serde_json::from_value::<KnownDiscovery>(value.clone()) {
+            Ok(entry) => Some(entry),
+            // A launch block in a shape this version does not know (a newer
+            // list): keep the exhibit, minus its launch, with its button off.
+            Err(_) => unreadable_launch(value),
+        };
+        match entry {
+            Some(entry) if entry.tier().is_some() && kept.len() < KNOWN_DISCOVERIES_MAX_ENTRIES => {
                 kept.push(entry)
             }
             _ => skipped += 1,
@@ -1263,6 +1293,48 @@ mod tests {
         assert_eq!(entry("").fit(Some(file)), Fit::Unchecked);
         assert_eq!(entry(&lower).fit(None), Fit::Unchecked);
         assert_eq!(entry(&lower).fit(Some("34deb427")), Fit::Unchecked);
+    }
+
+    #[test]
+    fn an_exhibit_with_a_launch_block_from_a_newer_list_stays_and_only_its_button_is_off() {
+        let sha = "3837f44cda784b466c9a2d99df70d77c322b97a0";
+        let list = parse_known_discoveries(
+            format!(
+                r#"{{"version":2,"entries":[
+              {{"id":"new","system":"s","game":"Future","tier":"verified","sha1":"{sha}","title":"Secret","launch":"a format from a later EmuWiz"}},
+              {{"id":"mu","system":"s","game":"Other","tier":"verified","sha1":"{sha}","title":"Menu","launch":{{"core":"futuremu","rom_sha1":"{sha}"}}}},
+              {{"id":"ok","system":"s","game":"Plain","tier":"verified","title":"Fine"}},
+              {{"id":"bad","system":"s","game":"Broken","tier":"verified","title":7,"launch":"x"}}
+            ]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        // The unreadable launch only costs that exhibit its button; the entry
+        // that is unreadable for another reason is still skipped.
+        assert_eq!(list.len(), 3);
+        assert_eq!(list.skipped, 1);
+        let newer = list.entries.iter().find(|e| e.id == "new").unwrap();
+        assert!(newer.launch_unreadable && newer.launch.is_none());
+        assert_eq!(
+            newer.playable_gap(),
+            Some("Needs a newer EmuWiz to open it")
+        );
+        assert!(!newer.has_kind(MuseumKind::Playable));
+        // A core this version does not know says so, not "no game-file hash".
+        let unknown = list.entries.iter().find(|e| e.id == "mu").unwrap();
+        assert_eq!(
+            unknown.playable_gap(),
+            Some("Needs an emulator this EmuWiz does not know yet")
+        );
+        assert!(
+            !list
+                .entries
+                .iter()
+                .find(|e| e.id == "ok")
+                .unwrap()
+                .launch_unreadable
+        );
     }
 
     #[test]
