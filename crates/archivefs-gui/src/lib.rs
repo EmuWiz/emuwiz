@@ -399,6 +399,7 @@ pub(crate) mod tape_analysis_page;
 #[allow(dead_code)]
 mod ui;
 mod view_mode;
+mod vmu_link;
 use view_mode::{GuiMode, load_gui_mode, save_gui_mode};
 
 use crate::romm_config::{

@@ -68,6 +68,36 @@ fn native_produces_exact_argv() {
     assert_eq!(command.selection.verified_dreamcast_product_code, "T-8109N");
 }
 
+#[test]
+fn the_live_vmu_switches_go_before_the_game_and_leave_a_plain_command_alone() {
+    let plan = build_flycast_command_plan(
+        &resolved(),
+        Some("T-8109N"),
+        &candidate(Some(PathBuf::from("/games/Crazy Taxi.iso"))),
+        &native_binding("/usr/bin/flycast"),
+    );
+    let plain = plan.command.expect("a valid native binding plans");
+    // Without the companion nothing changes: just the game.
+    assert_eq!(
+        plain.arguments,
+        vec![OsString::from("/games/Crazy Taxi.iso")]
+    );
+    let live = plain.clone().with_live_vmu_screen();
+    assert_eq!(
+        live.arguments,
+        vec![
+            OsString::from("-config"),
+            OsString::from("input:device1.1.net=1"),
+            OsString::from("-config"),
+            OsString::from("config:UsePhysicalVmuMemory=no"),
+            OsString::from("/games/Crazy Taxi.iso"),
+        ]
+    );
+    // Only the arguments differ; the game, profile and binding are the same.
+    assert_eq!(live.executable, plain.executable);
+    assert_eq!(live.selection, plain.selection);
+}
+
 // --- 2/3: spaces, shell metacharacters, unicode are inert data ----------------------------------
 
 #[test]

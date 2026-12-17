@@ -3407,6 +3407,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.mods.poll();
+        // Follow the running Flycast launch's listener (set when it starts,
+        // cleared when the game closes).
+        match crate::vmu_link::current() {
+            Some(listener) => self.vmu_window.attach(listener),
+            None => self.vmu_window.detach(),
+        }
         self.vmu_window.show(ui.ctx());
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.
