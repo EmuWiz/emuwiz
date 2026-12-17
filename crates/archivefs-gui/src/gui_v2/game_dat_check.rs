@@ -72,6 +72,9 @@ pub(super) struct Finished {
     /// What a match is called for a game on storage that cannot show every
     /// later change. `None` on ordinary storage.
     pub weak_storage: Option<&'static str>,
+    /// Catalogues skipped because they could not be read, for the details
+    /// line. Empty almost always.
+    pub skipped: Vec<String>,
 }
 
 #[derive(Default)]
@@ -117,6 +120,11 @@ pub(super) struct State {
     /// The next catalogue is being tried because the previous had no match:
     /// its preview is confirmed without asking again (the same file is read).
     auto_next: bool,
+    /// The first catalogue's clean "No match", kept while others are tried:
+    /// a catalogue that cannot be read never replaces it with an error.
+    held: Option<Box<Finished>>,
+    /// Catalogues that could not be read and were skipped.
+    skipped: Vec<String>,
     receiver: Option<Receiver<Message>>,
     cancel: Option<Arc<AtomicBool>>,
     /// Set once evidence was saved, so the library reloads current evidence.
@@ -308,6 +316,11 @@ impl State {
         if self.busy() {
             return;
         }
+        if !self.auto_next {
+            // A check the person started: nothing carries over from before.
+            self.held = None;
+            self.skipped.clear();
+        }
         self.stage = Stage::Previewing;
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
@@ -470,47 +483,105 @@ impl State {
                 Message::Preview(result) => {
                     self.receiver = None;
                     let next = std::mem::take(&mut self.auto_next);
-                    self.stage = match result {
-                        Ok(preview) => Stage::Ready(preview),
-                        Err(error) => Stage::Failed(error),
-                    };
-                    if next && matches!(self.stage, Stage::Ready(_)) {
-                        self.confirm();
+                    match result {
+                        Ok(preview) => {
+                            self.stage = Stage::Ready(preview);
+                            if next {
+                                self.confirm();
+                            }
+                        }
+                        // A fallback that cannot be read is skipped; the
+                        // first catalogue's "No match" stands.
+                        Err(_) if next && self.held.is_some() => {
+                            if let Some(name) = self.choice_name() {
+                                self.skipped.push(name);
+                            }
+                            if !self.try_next() {
+                                self.finish_held();
+                            }
+                        }
+                        Err(error) => self.stage = Stage::Failed(error),
                     }
                 }
                 Message::Done(result) => {
                     self.receiver = None;
                     self.cancel = None;
-                    self.stage = match result {
+                    match result {
                         Ok((totals, weak_storage)) => {
                             self.saved = totals.saved > 0;
                             let finding = finding(&totals);
                             self.assignable = assignable_after(&finding, self.executing.take());
-                            if matches!(finding, Finding::NoMatch) && !self.fallbacks.is_empty() {
-                                // No match here: try the next ready catalogue
-                                // for this system. The result names the one
-                                // that answered.
-                                self.choice = Some(self.fallbacks.remove(0));
-                                self.auto_next = true;
-                                self.stage = Stage::Previewing;
-                                self.preview();
-                                continue;
+                            if matches!(finding, Finding::NoMatch) {
+                                // Keep the first catalogue's no match; try
+                                // the next ready catalogue for this system.
+                                if self.held.is_none() {
+                                    self.held = Some(Box::new(Finished {
+                                        finding,
+                                        totals,
+                                        weak_storage,
+                                        skipped: Vec::new(),
+                                    }));
+                                }
+                                if !self.try_next() {
+                                    self.finish_held();
+                                }
+                            } else {
+                                self.held = None;
+                                self.stage = Stage::Finished(Box::new(Finished {
+                                    finding,
+                                    totals,
+                                    weak_storage,
+                                    skipped: std::mem::take(&mut self.skipped),
+                                }));
                             }
-                            Stage::Finished(Box::new(Finished {
-                                finding,
-                                totals,
-                                weak_storage,
-                            }))
                         }
                         // Errors and cancellation never offer an assignment.
                         Err(error) => {
                             self.executing = None;
                             self.assignable = None;
-                            Stage::Failed(error)
+                            if self.held.is_some() {
+                                // A later catalogue failed: the first one's
+                                // no match is still the honest answer.
+                                self.finish_held();
+                            } else {
+                                self.stage = Stage::Failed(error);
+                            }
                         }
-                    };
+                    }
                 }
             }
+        }
+    }
+
+    /// The catalogue now chosen, by name.
+    fn choice_name(&self) -> Option<String> {
+        self.catalogues
+            .iter()
+            .find(|row| Some(&row.reference) == self.choice.as_ref())
+            .map(|row| row.display_name.clone())
+    }
+
+    /// Starts the next ready catalogue for this system, if there is one.
+    fn try_next(&mut self) -> bool {
+        if self.fallbacks.is_empty() {
+            return false;
+        }
+        self.choice = Some(self.fallbacks.remove(0));
+        self.auto_next = true;
+        self.stage = Stage::Previewing;
+        self.preview();
+        true
+    }
+
+    /// Ends with the first catalogue's kept result.
+    fn finish_held(&mut self) {
+        self.auto_next = false;
+        match self.held.take() {
+            Some(mut held) => {
+                held.skipped = std::mem::take(&mut self.skipped);
+                self.stage = Stage::Finished(held);
+            }
+            None => self.stage = Stage::Failed("No result was produced.".into()),
         }
     }
 }
@@ -759,6 +830,12 @@ pub(super) fn show(
                 "Catalogue SHA-256: {}",
                 finished.totals.catalogue_sha256
             ));
+            if !finished.skipped.is_empty() {
+                ui.small(format!(
+                    "Skipped, could not be read: {}.",
+                    finished.skipped.join(", ")
+                ));
+            }
             if ui.button("Check again").clicked() {
                 state.stage = Stage::Choose;
             }

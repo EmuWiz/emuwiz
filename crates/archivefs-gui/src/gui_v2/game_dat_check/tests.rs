@@ -1126,3 +1126,38 @@ fn a_game_only_a_variant_catalogue_lists_is_verified_by_the_next_catalogue_that_
         "{sources:?}"
     );
 }
+
+#[test]
+fn a_fallback_catalogue_that_cannot_be_read_never_turns_no_match_into_an_error() {
+    let f = VerifiedGame::new();
+    strip_proof(&f);
+    let game = game(&f);
+    let mut state = State::default();
+    let loaded = two_catalogue_inputs(&f);
+    state.open(Target::of(&game), move || Ok(loaded));
+    wait(&mut state, |stage| !matches!(stage, Stage::Loading));
+    assert!(matches!(state.stage, Stage::Choose), "catalogues loaded");
+    // The variant catalogue disappears after the list was read.
+    std::fs::remove_file(&f.dat).unwrap();
+
+    state.preview();
+    wait(&mut state, |stage| !matches!(stage, Stage::Previewing));
+    state.confirm();
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        let Stage::Failed(error) = &state.stage else {
+            unreachable!()
+        };
+        panic!("an unreadable fallback became an error: {error}");
+    };
+    // The first catalogue's clean "No match" stands, and the skipped one is
+    // named in the details.
+    assert_eq!(finished.finding, Finding::NoMatch);
+    assert!(
+        finished.skipped.iter().any(|name| name.contains("(Flux)")),
+        "{:?}",
+        finished.skipped
+    );
+}
