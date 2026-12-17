@@ -508,13 +508,13 @@ impl Unresolved {
 }
 
 fn names_for_sentence(names: &[String]) -> String {
-    let mut shown: Vec<&str> = names
+    let shown: Vec<&str> = names
         .iter()
         .take(NAMES_IN_EXPLANATION)
         .map(String::as_str)
         .collect();
     let more = names.len().saturating_sub(shown.len());
-    let mut text = shown.drain(..).collect::<Vec<_>>().join(", ");
+    let mut text = shown.join(", ");
     if text.is_empty() {
         text.push_str("nothing");
     }
