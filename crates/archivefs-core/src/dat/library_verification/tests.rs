@@ -1909,3 +1909,6 @@ fn a_pc_engine_catalogue_checks_turbografx_16_games() {
             .is_err()
     );
 }
+
+// The member identity a game carries, read from saved evidence alone.
+mod member_keys;

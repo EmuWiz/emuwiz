@@ -174,6 +174,7 @@ impl App {
                 }
             }
             ToolPage::LibraryViews => self.library_views_page(ui),
+            ToolPage::GameCollections => self.game_collections_page(ui),
             ToolPage::ArcadeShelf => self.arcade_shelf_page(ui),
             ToolPage::ArcadeGames => {
                 let library = &self.library;

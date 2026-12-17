@@ -560,9 +560,10 @@ impl App {
             // Organisation's views share the page scroller; each starts at its top.
             let view_changed = self.organisation.view != self.scrolled_organisation_view;
             self.scrolled_organisation_view = self.organisation.view;
-            if std::mem::take(&mut self.reset_page_scroll) || view_changed {
-                super::simple_shell::reset_page_scroll(ui, self.router.current.section());
-            }
+            // Going to a page and coming back returns to where the person was
+            // (page_memory); only a view change inside one page starts at the top.
+            self.reset_page_scroll = false;
+            super::page_memory::apply(ui, &self.router.current, view_changed);
             if self.simple.all_tools_open() {
                 self.all_tools_page(ui);
                 return;
@@ -3856,6 +3857,11 @@ impl App {
         }
         ui.add_space(theme::SPACE_MD);
         ui.collapsing("Saves & Backups", |ui| {
+            // The kind of storage this console's saves live on, when it has a
+            // recognisable one.
+            if let Some(look) = super::card_picture::CardLook::for_system(&game.platform) {
+                super::card_picture::with_label(ui, look, 36.0);
+            }
             ui.label("Create a local backup of your save before making changes.");
             ui.label("Save files and save states are kept as different kinds of data.");
             ui.horizontal_wrapped(|ui| {
