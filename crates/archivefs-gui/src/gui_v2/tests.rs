@@ -6213,7 +6213,7 @@ fn sources_overview_card_never_says_ready_while_the_backend_has_open_health_issu
 
     let unknown = render(Vec::new());
     assert!(
-        has_part(&unknown, "catalogue health has not been read yet"),
+        has_part(&unknown, "have not been scanned yet"),
         "{unknown:?}"
     );
     assert!(!has_part(&unknown, "available and up to date"));

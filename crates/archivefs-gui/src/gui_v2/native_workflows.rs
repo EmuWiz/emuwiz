@@ -4264,10 +4264,10 @@ impl NativeWorkflows {
                 SourceStatus::NeedsSetup => "No game folders are configured. Browsing remains available, but no local games are indexed yet.".into(),
                 SourceStatus::Disabled => "Configured game folders are disabled.".into(),
                 SourceStatus::Ready => format!("{} configured folder(s) are available and up to date.", enabled_sources.len()),
-                SourceStatus::NotChecked => format!("{} configured folder(s) are available; their catalogue health has not been read yet.", enabled_sources.len()),
+                SourceStatus::NotChecked => format!("{} configured folder(s) are available but have not been scanned yet. Scan them to see your games.", enabled_sources.len()),
                 SourceStatus::NeedsAttention => health_attention.clone().unwrap_or_else(|| "A recent scan needs review.".into()),
                 _ => "At least one configured path is missing or cannot be read.".into(),
-            }, nature: SourceNature::Local, action: Some("Manage local folders"), target: Some(HubAction::LocalSources), advanced: roots,
+            }, nature: SourceNature::Local, action: Some(if local_status == SourceStatus::NotChecked { "Scan folders" } else { "Manage local folders" }), target: Some(HubAction::LocalSources), advanced: roots,
         });
 
         let (local_art_status, local_art_reason) = match self.app.artwork_media.es_de_media.state() {
