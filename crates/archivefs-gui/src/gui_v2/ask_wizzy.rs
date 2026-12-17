@@ -46,6 +46,24 @@ pub(super) const ANSWERS: &[Answer] = &[
         button: Some(("Open Emulators", || nav("emulators"))),
     },
     Answer {
+        pages: &["detect-systems"],
+        question: "What am I confirming on Detect Systems?",
+        answer: "You are telling EmuWiz that every game in that folder is for the system shown. Games added there later follow the same choice. Only EmuWiz's own records change: no game file is moved, renamed or changed, and Undo is on each confirmed folder.",
+        button: None,
+    },
+    Answer {
+        pages: &["detect-systems"],
+        question: "Why do some games stay as they are?",
+        answer: "A game keeps its system when it already has a better one from its own content, a catalogue match or your own choice for that game. A file in a format that system does not use is left out too. Confirming the folder never overrides them.",
+        button: None,
+    },
+    Answer {
+        pages: &["detect-systems"],
+        question: "What does \"No conflicts\" mean?",
+        answer: "Every game in that folder can be used by the suggested system and none of them already has a different system. It is safe to confirm all such folders at once.",
+        button: None,
+    },
+    Answer {
         pages: &["rosetta-museum"],
         question: "What is the Museum?",
         answer: "The Museum lists hidden menus, debug features and unused content found in games. Browsing is read-only. You can load your own discoveries list with Choose discoveries file.",

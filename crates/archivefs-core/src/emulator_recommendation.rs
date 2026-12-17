@@ -116,32 +116,21 @@ fn rejects(core: &str, game: &GameIdentity) -> Option<&'static str> {
     }
 }
 
-/// Cores that accepted cheat codes (raw RAM and Game Genie / GameShark) in
-/// BigBrain's headless tests on 2026-12-17 (core-matrix.json, schema 1). It
-/// means the code was accepted and changed the screen, not that an intended
-/// hidden screen appeared. `nestopia` is left out: on this machine that name is
-/// a symlink to the Mesen core, so it is Mesen's result. `quicknes` and
-/// `fixnes` showed no reliable effect, which is unknown, not unsupported.
-const CHEATS_ACCEPTED: &[&str] = &[
-    "snes9x",
-    "snes9x2010",
-    "snes9x2005",
-    "bsnes",
-    "bsnes_mercury_balanced",
-    "bsnes2014_balanced",
-    "mesen-s",
-    "mednafen_snes",
-    "mesen",
-    "fceumm",
-    "gambatte",
-    "mgba",
-    "gearboy",
-    "tgbdual",
-    "vbam",
-    "genesis_plus_gx",
-    "picodrive",
-    "smsplus",
-    "gearsystem",
+/// Cores whose cheat acceptance was tested directly and stands, with the
+/// source of each claim. Nothing is listed without a verified source: a core
+/// absent here is `Unknown`, never assumed. BigBrain's first multi-system
+/// matrix (core-matrix.json) was invalid (a runner bug made most rows run the
+/// default core) and is not used; the corrected run is loaded in a later PR.
+///
+/// `nestopia` is left out on purpose: the system-folder name is a symlink to
+/// the Mesen core, and the genuine (Flatpak) Nestopia rejected the raw RAM
+/// code that Mesen and FCEUmm accepted.
+const CHEATS_VERIFIED: &[(&str, &str)] = &[
+    ("mesen", "NES, tested directly by BigBrain, 2026-12-17"),
+    (
+        "fceumm",
+        "NES, Flatpak FCEUmm tested directly by BigBrain, 2026-12-17",
+    ),
 ];
 
 /// System-folder core names that are really a different core there, from
@@ -170,14 +159,15 @@ pub fn system_core_really_is(core: &str) -> Option<&'static str> {
 }
 
 /// Features a core is known to support; everything else is `Unknown`.
-/// The genuine (Flatpak) Nestopia changes the screen for Game Genie codes but
-/// ignored a raw RAM code that Mesen and FCEUmm accept, so it stays `Unknown`
-/// for cheats rather than being claimed.
 #[must_use]
 pub fn supports(core: &str, feature: &Feature) -> Support {
     match feature {
         Feature::Play => Support::Yes,
-        Feature::Cheats(_) if CHEATS_ACCEPTED.contains(&core.to_ascii_lowercase().as_str()) => {
+        Feature::Cheats(_)
+            if CHEATS_VERIFIED
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(core)) =>
+        {
             Support::Yes
         }
         _ => Support::Unknown,
@@ -346,13 +336,27 @@ mod tests {
     }
 
     #[test]
+    fn no_core_is_marked_supported_without_a_verified_source() {
+        for (core, source) in CHEATS_VERIFIED {
+            assert!(!source.trim().is_empty(), "{core} has no source");
+            assert!(source.contains("tested directly"), "{core}: {source}");
+        }
+    }
+
+    #[test]
     fn unknown_support_is_reported_as_unknown() {
         assert_eq!(supports("fceumm", &Feature::Widescreen), Support::Unknown);
         assert_eq!(
             supports("quicknes", &Feature::Cheats(None)),
             Support::Unknown
         );
-        assert_eq!(supports("gambatte", &Feature::Cheats(None)), Support::Yes);
+        // Unverified research is unknown, not supported.
+        assert_eq!(
+            supports("gambatte", &Feature::Cheats(None)),
+            Support::Unknown
+        );
+        assert_eq!(supports("snes9x", &Feature::Cheats(None)), Support::Unknown);
+        assert_eq!(supports("mesen", &Feature::Cheats(None)), Support::Yes);
         assert_eq!(
             supports("nestopia", &Feature::Cheats(None)),
             Support::Unknown
