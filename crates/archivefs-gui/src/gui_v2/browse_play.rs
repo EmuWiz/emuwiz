@@ -618,7 +618,7 @@ impl App {
                     .num_columns(2)
                     .striped(true)
                     .show(ui, |ui| {
-                        let mut row = |ui: &mut egui::Ui, label: &str, value: usize, hint: &str| {
+                        let row = |ui: &mut egui::Ui, label: &str, value: usize, hint: &str| {
                             ui.label(label).on_hover_text(hint);
                             ui.label(RichText::new(thousands(value)).monospace());
                             ui.end_row();
