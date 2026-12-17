@@ -2704,7 +2704,7 @@ mod tests {
         use archivefs_core::save_library::state_names::{Candidate, FilenameMatch, match_state};
         use archivefs_core::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey};
         let key = |id: i64, name: &str, scope| StoredMemberKey {
-            key: archivefs_core::MemberKey {
+            key: archivefs_core::archive_member::MemberKey {
                 archive_id: Some(id),
                 member_name: name.into(),
                 sha1: None,
