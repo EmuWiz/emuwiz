@@ -4,6 +4,7 @@
 //! frames. Nothing here writes emulator memory, loads or saves a state, or
 //! changes a user setting. Results are stage 1 ("address found, not tested").
 
+pub mod assistant_goals;
 pub mod banked;
 pub mod cheat_export;
 pub mod cheat_store;
