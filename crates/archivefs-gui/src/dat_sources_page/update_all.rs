@@ -237,7 +237,6 @@ impl DatSourcesPageState {
                     "Catalogues could not be updated: {error}. Nothing was changed."
                 ));
                 self.update_all.job = None;
-                self.auto_validation_looked_at = None;
                 true
             }
             Ok(Ok(results)) => {
@@ -280,7 +279,6 @@ impl DatSourcesPageState {
                 lines.sort_by(|a, b| a.label.cmp(&b.label));
                 self.update_all.report = lines;
                 self.update_all.job = None;
-                self.auto_validation_looked_at = None;
                 self.refresh_catalogue_coverage();
                 true
             }
@@ -291,7 +289,6 @@ impl DatSourcesPageState {
                         .into(),
                 );
                 self.update_all.job = None;
-                self.auto_validation_looked_at = None;
                 true
             }
         }
