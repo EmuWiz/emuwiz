@@ -11,7 +11,10 @@ use super::{App, Notice, pages::primary};
 use crate::ui::theme;
 
 pub(super) const QUESTION: &str = "Upgrade your library database?";
-/// The one-line reason shown on the prominent card.
+/// The short line beside the buttons; it keeps the safety promise.
+pub(super) const SHORT_REASON: &str =
+    "A verified backup is made first; your games are not changed.";
+/// The full reason, under Details.
 pub(super) const REASON: &str = "Your library was saved by an older EmuWiz. Until it is upgraded you can browse your games, but EmuWiz cannot save changes.";
 pub(super) const WHAT_HAPPENS: &str = "EmuWiz keeps a verified backup first (if you already have many, the oldest are moved to an archive folder, never deleted). No folders are scanned and your game files are not changed. Older EmuWiz versions can still show the upgraded library, but not change it.";
 pub(super) const UNTIL_THEN: &str = "Until the library is upgraded EmuWiz can show your games, but cannot save changes to the library.";
@@ -174,18 +177,16 @@ impl App {
                         }
                     });
                 } else {
-                    ui.label(
-                        egui::RichText::new(QUESTION)
-                            .size(theme::SECTION_TITLE_SIZE)
-                            .strong(),
-                    );
-                    ui.label(egui::RichText::new(REASON).size(theme::BODY_SIZE));
-                    ui.label(WHAT_HAPPENS);
-                    ui.label(format!(
-                        "Library format: {from} · this version uses: {}",
-                        archivefs_core::latest_schema_version()
-                    ));
+                    // One compact row: the question, the short reason and the two
+                    // choices; the long explanation sits under Details so the
+                    // Library below is never pushed down.
                     ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(QUESTION)
+                                .size(theme::BODY_SIZE)
+                                .strong(),
+                        );
+                        ui.label(SHORT_REASON);
                         ui.add_enabled_ui(ready, |ui| {
                             if primary(ui, "Upgrade library") {
                                 choice = Some(Choice::Upgrade);
@@ -194,6 +195,14 @@ impl App {
                         if ui.button("Not now").clicked() {
                             choice = Some(Choice::NotNow);
                         }
+                    });
+                    ui.collapsing("Details", |ui| {
+                        ui.label(egui::RichText::new(REASON).size(theme::BODY_SIZE));
+                        ui.label(WHAT_HAPPENS);
+                        ui.label(format!(
+                            "Library format: {from} · this version uses: {}",
+                            archivefs_core::latest_schema_version()
+                        ));
                     });
                 }
             });

@@ -1,0 +1,637 @@
+//! Ask Mr Wizzy: a small, always-available helper. It lists plain questions for
+//! the page you are on (then a few general ones), answers instantly from built-in
+//! text and offers a button to the page that does the work. It only advises: it
+//! never changes games, saves or settings, and needs no AI or network.
+use super::App;
+use super::nav_groups;
+use super::routes::{Route, Section};
+use crate::ui::theme::blue;
+use archivefs_core::ask_ai::{self, Ask, OpenAiChat, Provider};
+use archivefs_core::daedalus::redact_ai::AiRedactor;
+use eframe::egui::{self, RichText};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// A button label and where it goes.
+pub(super) type Button = (&'static str, fn() -> Route);
+
+/// One built-in answer.
+pub(super) struct Answer {
+    /// Navigation ids (see `nav_groups`) of the pages it belongs to; empty
+    /// means it applies everywhere.
+    pub pages: &'static [&'static str],
+    pub question: &'static str,
+    pub answer: &'static str,
+    /// A button to the page that does the work.
+    pub button: Option<Button>,
+}
+
+fn nav(id: &str) -> Route {
+    nav_groups::entry(id)
+        .and_then(|entry| entry.route())
+        .unwrap_or(Route::Home)
+}
+
+pub(super) const ANSWERS: &[Answer] = &[
+    Answer {
+        pages: &["home"],
+        question: "Where do I start?",
+        answer: "Press Launch Game Library to browse and play. Identify Games checks your games against trusted catalogues, and Rename Games tidies names. Nothing changes until you preview and apply it.",
+        button: Some(("Open Identify Games", || nav("identify-games"))),
+    },
+    Answer {
+        pages: &["game-library", "recently-played"],
+        question: "How do I play a game?",
+        answer: "Select a game and press Play. If it will not start, the launch check says what is missing, such as an emulator or a BIOS, and offers a fix.",
+        button: Some(("Open Emulators", || nav("emulators"))),
+    },
+    Answer {
+        pages: &["rosetta-museum"],
+        question: "What is the Museum?",
+        answer: "The Museum lists hidden menus, debug features and unused content found in games. Browsing is read-only. You can load your own discoveries list with Choose discoveries file.",
+        button: None,
+    },
+    Answer {
+        pages: &["duplicates"],
+        question: "What is a duplicate?",
+        answer: "Duplicates finds more than one copy of the same game. You review them first, so you decide what to keep.",
+        button: None,
+    },
+    Answer {
+        pages: &["collections"],
+        question: "What are collections?",
+        answer: "Collections group games your way, such as favourites or a theme. Your game files stay where they are.",
+        button: Some(("Open Game Library", || nav("game-library"))),
+    },
+    Answer {
+        pages: &["rename-games"],
+        question: "Will renaming break my game?",
+        answer: "Renaming only changes file names. You see a preview first, nothing changes until you apply it, and every rename can be undone from History & Undo.",
+        button: Some(("Open History & Undo", || nav("history"))),
+    },
+    Answer {
+        pages: &["rename-games", "history"],
+        question: "How do I undo a rename?",
+        answer: "Open History & Undo, find the rename and press Undo. The files go back to their old names.",
+        button: Some(("Open History & Undo", || nav("history"))),
+    },
+    Answer {
+        pages: &["organise-library"],
+        question: "How do I tidy my library?",
+        answer: "Organise Library shows a plan first. Nothing moves until you accept it, and Undo this organisation puts everything back.",
+        button: Some(("Open Organise Library", || nav("organise-library"))),
+    },
+    Answer {
+        pages: &["identify-games", "detect-systems", "dat-catalogues"],
+        question: "Why is my game unknown?",
+        answer: "Games are matched against catalogue lists (DATs). If a system has no catalogue, EmuWiz cannot confirm the file. Update the catalogues, then run Identify Games again. A game you cannot identify can still be played.",
+        button: Some(("Open DAT Catalogues", || nav("dat-catalogues"))),
+    },
+    Answer {
+        pages: &["identify-games"],
+        question: "What does verified mean?",
+        answer: "Verified means the file matches a known good copy in a catalogue. Anything unconfirmed is only a guess, and EmuWiz will not rename from a guess.",
+        button: None,
+    },
+    Answer {
+        pages: &["save-centre"],
+        question: "Where are my saves?",
+        answer: "Save Centre lists the saves EmuWiz knows about, per emulator. Back up or restore there instead of copying files by hand. EmuWiz never deletes saves.",
+        button: Some(("Open Save Centre", || nav("save-centre"))),
+    },
+    Answer {
+        pages: &["memory-cards"],
+        question: "How do memory cards work?",
+        answer: "Memory Cards shows the cards for PlayStation-style systems. Make a backup before you change a card; restores can be undone.",
+        button: Some(("Open Memory Cards", || nav("memory-cards"))),
+    },
+    Answer {
+        pages: &["save-centre", "emulators"],
+        question: "My save is missing after changing emulator",
+        answer: "Emulators keep saves in different places and formats, so a save may be under another emulator. Open Save Centre and review all saves, including unassigned ones, before assuming it is lost.",
+        button: Some(("Open Save Centre", || nav("save-centre"))),
+    },
+    Answer {
+        pages: &["cheats"],
+        question: "How do cheats work?",
+        answer: "Find a cheat, save it for the game, then use Play with saved cheats. Play without cheats starts the game normally. Not every emulator supports cheats.",
+        button: Some(("Open Cheats Centre", || nav("cheats"))),
+    },
+    Answer {
+        pages: &["mods"],
+        question: "Are mods safe?",
+        answer: "Mods and patches are applied to a copy where possible, and you can review and undo what was installed. Your original game file is not changed.",
+        button: Some(("Open Mods & Patches", || nav("mods"))),
+    },
+    Answer {
+        pages: &["graphics", "emulators"],
+        question: "The game looks wrong or runs slowly",
+        answer: "Start from the recommended graphics settings for the system. A slower computer may need a lower resolution. Change one setting at a time so you can go back.",
+        button: Some(("Open Graphics & Enhancements", || nav("graphics"))),
+    },
+    Answer {
+        pages: &["emulators"],
+        question: "My controller is not working",
+        answer: "Plug the controller in before starting the game, then check the controller setting in the emulator. EmuWiz does not change controller settings by itself.",
+        button: Some(("Open Emulators", || nav("emulators"))),
+    },
+    Answer {
+        pages: &["emulators", "game-library"],
+        question: "How do I set up an emulator?",
+        answer: "Open Emulators, pick the system and use Set up. EmuWiz checks it after setup, and never replaces an emulator you already have.",
+        button: Some(("Open Emulators", || nav("emulators"))),
+    },
+    Answer {
+        pages: &["emulators", "game-library"],
+        question: "A game says a BIOS is missing",
+        answer: "Add your own BIOS files with Preview BIOS setup on the emulator's page. You see what will happen first, and Undo BIOS setup reverses it. EmuWiz does not supply BIOS files.",
+        button: Some(("Open Emulators", || nav("emulators"))),
+    },
+    Answer {
+        pages: &["game-library", "identify-games"],
+        question: "My games are missing (drive not connected)",
+        answer: "Connect or mount the drive, then open Sources and refresh. Your list, notes and saves are kept while the drive is away.",
+        button: Some(("Open Sources", || Route::Section(Section::Sources))),
+    },
+    Answer {
+        pages: &["home"],
+        question: "Is it safe to try things?",
+        answer: "Yes. Browsing never changes your game files. Anything that does change files shows a preview first, keeps a backup and can be undone later from History & Undo.",
+        button: Some(("Open History & Undo", || nav("history"))),
+    },
+    Answer {
+        pages: &["home"],
+        question: "I cannot find a feature",
+        answer: "Press All Tools at the top right. It lists every page in EmuWiz, grouped by what they do, so you can open one without hunting through the menu.",
+        button: None,
+    },
+    Answer {
+        pages: &["whats-new"],
+        question: "What is this page?",
+        answer: "A short list, in plain words, of what changed in this version of EmuWiz. It only shows information; nothing here changes your games.",
+        button: None,
+    },
+    Answer {
+        pages: &["dat-catalogues"],
+        question: "What is a DAT catalogue?",
+        answer: "A DAT is a trusted list of exact game names and fingerprints. EmuWiz compares your files with it to know which game and version each one is. No-Intro and TOSEC lists must be downloaded by you in a browser; import the pack here and EmuWiz keeps the rest up to date.",
+        button: None,
+    },
+    Answer {
+        pages: &["identify-games", "game-library"],
+        question: "Do I have to identify my games first?",
+        answer: "No. You can play a game whether or not it is identified. Identifying gives it its proper name and lets cheats and discoveries match the exact version of your copy.",
+        button: Some(("Open Identify Games", || nav("identify-games"))),
+    },
+    Answer {
+        pages: &["game-library", "identify-games", "cheats"],
+        question: "Why does the version of my game matter?",
+        answer: "A game can come in several versions, such as USA, Europe or Japan. A cheat or discovery is only offered for the exact version it was found on, because a code for one version can break another.",
+        button: None,
+    },
+    Answer {
+        pages: &["emulators"],
+        question: "Which emulators do I need?",
+        answer: "Each system needs an emulator that can play it. This page shows what is ready and what is missing. Review missing emulators lists what could be added; nothing already installed is replaced, your settings are not touched, and you confirm each download first.",
+        button: None,
+    },
+    Answer {
+        pages: &["history"],
+        question: "What can be undone?",
+        answer: "History lists the changes EmuWiz made. Select an entry to see whether it can be undone, then follow the Undo option shown for it.",
+        button: None,
+    },
+    Answer {
+        pages: &["rosetta-museum"],
+        question: "Do I need AI for the Museum?",
+        answer: "No. Enjoying a discovery never needs AI, credits or a subscription. The Museum is for browsing, and browsing is read-only.",
+        button: None,
+    },
+    Answer {
+        pages: &["research-centre"],
+        question: "What is the Research Centre?",
+        answer: "An optional place for research that uses an AI model you run yourself on your own computer. EmuWiz does not start, install or choose a model server for you, and nothing runs until you press Start.",
+        button: None,
+    },
+    Answer {
+        pages: &[],
+        question: "What can Ask Mr Wizzy do?",
+        answer: "I can explain this page, what a problem means and where to press next. I only advise. I never change your games, saves or settings.",
+        button: None,
+    },
+];
+
+/// The answers for a page first, then the general ones. `page` is a
+/// navigation id, or `None` when the page has no sidebar entry.
+pub(super) fn answers_for(page: Option<&str>) -> Vec<&'static Answer> {
+    let here = |answer: &&Answer| page.is_some_and(|id| answer.pages.contains(&id));
+    let mut list: Vec<&Answer> = ANSWERS.iter().filter(here).collect();
+    list.extend(ANSWERS.iter().filter(|answer| answer.pages.is_empty()));
+    list
+}
+
+fn open_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_open")
+}
+
+fn page_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_page")
+}
+
+/// How far above the bottom edge the round icon sits: above the status bar on a
+/// tall window, inside its corner on a short one so it covers no page content.
+fn icon_lift(screen_height: f32) -> f32 {
+    if screen_height < 800.0 { -6.0 } else { -44.0 }
+}
+
+/// The height the questions and the answer may use before they scroll.
+fn scroll_height(screen_height: f32) -> f32 {
+    (screen_height - 160.0).clamp(160.0, 700.0)
+}
+
+/// The question to show: the stored one, unless the page changed (then the
+/// first), and never past the end of the list.
+fn choice_after(seen: Option<&str>, page: Option<&str>, stored: usize, len: usize) -> usize {
+    if seen.is_some_and(|seen| seen != page.unwrap_or("")) {
+        return 0;
+    }
+    stored.min(len.saturating_sub(1))
+}
+
+fn choice_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_choice")
+}
+
+/// Where the optional AI question has got to.
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    /// The redacted text the person is about to send.
+    Review(String),
+    Waiting(Arc<AtomicBool>),
+    Done(String),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct AiState {
+    input: String,
+    phase: Phase,
+}
+
+#[derive(Clone, Default)]
+struct AiBox(Arc<Mutex<AiState>>);
+
+fn ai_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_ai")
+}
+
+/// The first saved provider that needs no key (keys are kept by the research
+/// tools and never read back here).
+fn usable(
+    profiles: &[archivefs_core::rosetta_bridge::Profile],
+    local_only: bool,
+) -> Option<Provider> {
+    profiles
+        .iter()
+        .filter(|p| !local_only || ask_ai::is_local_address(&p.base_url))
+        .find(|p| !p.has_key && !p.model.trim().is_empty() && !p.base_url.trim().is_empty())
+        .map(|p| Provider {
+            base_url: p.base_url.clone(),
+            model: p.model.clone(),
+        })
+}
+
+/// The optional AI part of the window. Nothing is sent until the person has
+/// seen the redacted text and pressed Send; it is advice only and can be
+/// cancelled.
+fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox) {
+    let ctx = ui.ctx().clone();
+    let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    let state = &mut *guard;
+    let mut next: Option<Phase> = None;
+    ui.separator();
+    ui.label(RichText::new("Or ask in your own words (local AI)").strong());
+    match &state.phase {
+        Phase::Idle => {
+            let mut text = std::mem::take(&mut state.input);
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("What do you need help with?")
+                    .desired_width(f32::INFINITY),
+            );
+            let ready = !text.trim().is_empty();
+            state.input = text;
+            if ui
+                .add_enabled(ready, egui::Button::new("Show what will be sent"))
+                .clicked()
+            {
+                let redactor = AiRedactor::for_current_user();
+                next = Some(Phase::Review(ask_ai::redacted_prompt(
+                    &redactor,
+                    page,
+                    &state.input,
+                )));
+            }
+        }
+        Phase::Review(text) => {
+            ui.label("This is exactly what will be sent to your AI:");
+            // Buttons first, so Send and Edit never need a scroll to reach.
+            ui.horizontal(|ui| {
+                if ui.button("Send").clicked() {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let (prompt, worker_cancel, provider, shared) = (
+                        text.clone(),
+                        cancel.clone(),
+                        provider.clone(),
+                        shared.clone(),
+                    );
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let chat = OpenAiChat(provider);
+                        let result = ask_ai::run(&chat as &dyn Ask, &prompt, &worker_cancel);
+                        if let Some(result) = result {
+                            let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if matches!(&state.phase, Phase::Waiting(c) if Arc::ptr_eq(c, &worker_cancel))
+                            {
+                                state.phase = match result {
+                                    Ok(answer) => Phase::Done(answer),
+                                    Err(message) => Phase::Failed(message),
+                                };
+                            }
+                        }
+                        ctx.request_repaint();
+                    });
+                    next = Some(Phase::Waiting(cancel));
+                }
+                if ui.button("Edit").clicked() {
+                    next = Some(Phase::Idle);
+                }
+            });
+            ui.group(|ui| ui.label(text));
+        }
+        Phase::Waiting(cancel) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Asking… this can take a while.");
+                if ui.button("Cancel").clicked() {
+                    cancel.store(true, Ordering::SeqCst);
+                    next = Some(Phase::Idle);
+                }
+            });
+        }
+        Phase::Done(answer) => {
+            ui.label(
+                RichText::new(ask_ai::LABEL)
+                    .small()
+                    .color(blue::DIM_TEXT)
+                    .italics(),
+            );
+            ui.label(answer);
+            if ui.button("Ask something else").clicked() {
+                state.input.clear();
+                next = Some(Phase::Idle);
+            }
+        }
+        Phase::Failed(message) => {
+            ui.label(message);
+            if ui.button("Try again").clicked() {
+                next = Some(Phase::Idle);
+            }
+        }
+    }
+    if let Some(phase) = next {
+        state.phase = phase;
+    }
+}
+
+impl App {
+    /// The floating helper: a small button, and its window when open.
+    pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
+        let open: bool = ctx.data(|data| data.get_temp(open_id())).unwrap_or(false);
+        if open {
+            // Saved AI providers are read once the helper opens, not only after
+            // a visit to the research page.
+            self.rosetta.drain(ctx);
+        }
+        let page = nav_groups::entry_for(&self.router.current).map(|entry| entry.id);
+        let screen_height = ctx.content_rect().height();
+        let current = self.router.current.clone();
+        let page_label = nav_groups::entry_for(&self.router.current)
+            .map(|entry| entry.label)
+            .unwrap_or("EmuWiz");
+        let provider = usable(&self.rosetta.profiles, true);
+        let not_local = provider.is_none() && usable(&self.rosetta.profiles, false).is_some();
+        let ai_known_missing =
+            provider.is_none() && (self.rosetta.profiles_loaded || self.rosetta.bridge.is_err());
+        let ai_box: AiBox =
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
+        let mut go = None;
+        let mut set_up_ai = false;
+        let mut now_open = open;
+        // Closed, it is a small round "?" in the corner so it never covers page
+        // content; open, the same spot reads "Close".
+        egui::Area::new(egui::Id::new("ask_wizzy_button"))
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-8.0, icon_lift(screen_height)),
+            )
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                // A clear accent fill with light text; the words themselves on a
+                // wide window, a round "?" when space is short.
+                let wide = ctx.content_rect().width() >= 1500.0;
+                let text = if open {
+                    "Close"
+                } else if wide {
+                    "Ask Mr Wizzy"
+                } else {
+                    "?"
+                };
+                let label = RichText::new(text).strong().color(egui::Color32::WHITE);
+                let mut button = egui::Button::new(label)
+                    .fill(blue::VIOLET)
+                    .corner_radius(14)
+                    .wrap_mode(egui::TextWrapMode::Extend);
+                if !open && !wide {
+                    button = button.min_size(egui::vec2(30.0, 30.0));
+                }
+                if ui
+                    .add(button)
+                    .on_hover_text("Ask Mr Wizzy: plain answers about this page. I only advise.")
+                    .clicked()
+                {
+                    now_open = !open;
+                }
+            });
+        if open {
+            let list = answers_for(page);
+            // A new page starts at its own first question.
+            let seen: Option<String> = ctx.data(|data| data.get_temp(page_id()));
+            let stored: usize = ctx.data(|data| data.get_temp(choice_id())).unwrap_or(0);
+            let chosen = choice_after(seen.as_deref(), page, stored, list.len());
+            ctx.data_mut(|data| data.insert_temp(page_id(), page.unwrap_or("").to_string()));
+            let mut next = chosen;
+            egui::Window::new(
+                RichText::new("Ask Mr Wizzy")
+                    .size(crate::ui::theme::SECTION_TITLE_SIZE)
+                    .strong(),
+            )
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-8.0, icon_lift(screen_height) - 32.0),
+            )
+            .collapsible(false)
+            .resizable(true)
+            .constrain(true)
+            .default_size([460.0, 480.0])
+            .min_width(360.0)
+            .min_height(200.0)
+            .show(ctx, |ui| {
+                // The whole body scrolls, so the answer, its button and the AI
+                // controls are always reachable however small the window is.
+                egui::ScrollArea::vertical()
+                    .id_salt("ask_wizzy_scroll")
+                    .max_height(scroll_height(screen_height))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "I explain things and point you to the right page. I only advise.",
+                            )
+                            .color(blue::DIM_TEXT),
+                        );
+                        ui.add_space(4.0);
+                        for (index, answer) in list.iter().enumerate() {
+                            if ui
+                                .selectable_label(index == chosen, answer.question)
+                                .clicked()
+                            {
+                                next = index;
+                            }
+                        }
+                        if let Some(answer) = list.get(chosen) {
+                            ui.separator();
+                            ui.label(answer.answer);
+                            // Never offer a button to the page you are already on.
+                            if let Some((label, route)) = answer.button {
+                                if route() != current {
+                                    if ui.button(label).clicked() {
+                                        go = Some(route());
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("You are already on this page.")
+                                            .small()
+                                            .color(blue::DIM_TEXT),
+                                    );
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                        if let Some(provider) = &provider {
+                            ai_section(ui, provider, page_label, &ai_box);
+                        } else if ai_known_missing {
+                            ui.separator();
+                            ui.label(if not_local {
+                                ask_ai::NOT_LOCAL
+                            } else {
+                                "No local AI is set up yet. Built-in answers always work."
+                            });
+                            if ui.button("Set up a local AI").clicked() {
+                                set_up_ai = true;
+                            }
+                        }
+                    });
+            });
+            ctx.data_mut(|data| data.insert_temp(choice_id(), next));
+        }
+        ctx.data_mut(|data| data.insert_temp(open_id(), now_open && go.is_none()));
+        if set_up_ai {
+            // The existing provider settings, opened without a visit to ROSETTA.
+            self.rosetta.setup_from_research = true;
+            ctx.data_mut(|data| data.insert_temp(open_id(), false));
+            self.go(Route::Section(Section::Settings));
+        }
+        if let Some(route) = go {
+            self.go(route);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_button_lands_on_a_real_page() {
+        for answer in ANSWERS {
+            for id in answer.pages {
+                assert!(nav_groups::entry(id).is_some(), "{id} is not a nav id");
+            }
+            if let Some((label, route)) = answer.button {
+                assert!(!label.is_empty());
+                // A nav id that does not exist would silently open Home.
+                let _ = route();
+            }
+        }
+        for id in [
+            "history",
+            "dat-catalogues",
+            "organise-library",
+            "save-centre",
+            "memory-cards",
+            "cheats",
+            "mods",
+            "graphics",
+            "emulators",
+        ] {
+            assert!(
+                nav_groups::entry(id)
+                    .and_then(|entry| entry.route())
+                    .is_some(),
+                "{id} has no page"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_sees_its_own_answers_first_then_the_general_ones() {
+        let list = answers_for(Some("rename-games"));
+        assert!(list[0].question.starts_with("Will renaming"));
+        assert!(
+            list.last()
+                .unwrap()
+                .question
+                .starts_with("What can Ask Mr Wizzy")
+        );
+        // A page with nothing of its own still gets the general answer.
+        assert_eq!(answers_for(None).len(), 1);
+    }
+
+    #[test]
+    fn a_long_answer_scrolls_and_a_new_page_starts_at_its_first_question() {
+        // Short and tall windows both give the answer a bounded, scrollable area.
+        assert_eq!(scroll_height(720.0), 560.0);
+        assert_eq!(scroll_height(1080.0), 700.0);
+        assert!(scroll_height(300.0) >= 150.0);
+        // The icon moves into the status-bar corner on a short window.
+        assert!(icon_lift(720.0) > icon_lift(1080.0));
+        // The longest built-in answer is the case the scroll area exists for.
+        assert!(ANSWERS.iter().any(|a| a.answer.len() > 200));
+        // Changing page resets the choice; staying keeps it, within the list.
+        assert_eq!(choice_after(Some("save-centre"), Some("history"), 3, 5), 0);
+        assert_eq!(choice_after(Some("history"), Some("history"), 3, 5), 3);
+        assert_eq!(choice_after(Some("history"), Some("history"), 9, 5), 4);
+        assert_eq!(choice_after(None, Some("history"), 2, 5), 2);
+    }
+
+    #[test]
+    fn answers_only_advise() {
+        for answer in ANSWERS {
+            let text = answer.answer.to_lowercase();
+            assert!(!text.contains("i will delete") && !text.contains("i will change"));
+        }
+    }
+}

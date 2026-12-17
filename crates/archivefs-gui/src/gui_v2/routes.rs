@@ -105,7 +105,7 @@ impl Section {
             Self::Launch => "Launch",
             Self::Emulators => "Emulator Setup",
             Self::Firmware => "BIOS / Firmware",
-            Self::Mods => "Mods & Cheats",
+            Self::Mods => "Mods & Patches",
             Self::Artwork => "Artwork, Manuals & Extras",
             Self::Sources => "Sources",
             Self::Romm => "RomM Library",
@@ -859,7 +859,7 @@ impl ToolPage {
             Self::DatabaseStatus => "Database status",
             Self::PatchPackagePreview => "Patch-package inspection",
             Self::ProfileSettings => "Per-game settings explanation",
-            Self::Graphics => "Graphics & Enhancements",
+            Self::Graphics => "Graphics",
             Self::WhdloadOptions => "WHDLoad ToolType review",
             Self::OpticalCompare => "Compare optical layouts",
             Self::SourceImpact => "Source-location impact preview",
@@ -1054,7 +1054,7 @@ impl ToolPage {
             Self::GameRecovery => "Health & Recovery",
             Self::HexWorkshop => "Tools",
             Self::WhatsNew | Self::RecentlyPlayed => "Home",
-            Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => "Mods & Cheats",
+            Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => "Mods & Patches",
             Self::UnknownGames => "Games & collection",
         }
     }
@@ -1095,7 +1095,7 @@ pub(super) enum Route {
     },
     /// The Cheat Finder for one game ("Find a value myself"). Never saved
     /// as a place to reopen: [`migrate_route`] turns it back into the
-    /// game's Mods & Cheats page, so reopening EmuWiz never starts a game.
+    /// game's Mods & Patches page, so reopening EmuWiz never starts a game.
     CheatFinder(i64),
 }
 
@@ -1189,7 +1189,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return vec!["DATs & Verification".into(), "Quick Rename".into()];
     }
     if matches!(route, Route::CheatFinder(_)) {
-        let mut labels = vec!["Cheats & Mods".to_string(), "Mods & Cheats".to_string()];
+        let mut labels = vec!["Cheats & Mods".to_string(), "Mods & Patches".to_string()];
         if let Some(game_title) = game_title.filter(|title| !title.trim().is_empty()) {
             labels.push(game_title.to_string());
         }
@@ -1197,7 +1197,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return labels;
     }
     if matches!(route, Route::FolderSystems) {
-        return vec!["Detect Game Systems".into()];
+        return vec!["Detect Systems".into()];
     }
     if matches!(route, Route::LibraryFolders) {
         return vec!["Library".into(), "Manage Existing Folders".into()];
@@ -1285,7 +1285,7 @@ mod tests {
                 },
                 Some("Pac-Man")
             ),
-            ["Cheats & Mods", "Mods & Cheats", "Pac-Man"]
+            ["Cheats & Mods", "Mods & Patches", "Pac-Man"]
         );
         assert_eq!(
             breadcrumb_labels(&Route::QuickRename, None),
@@ -1311,7 +1311,7 @@ mod tests {
 pub(super) fn migrate_route(route: Route) -> Route {
     match route {
         Route::Section(Section::Advanced) => Route::Section(Section::Dat),
-        // Reopening EmuWiz never starts a game: back to Mods & Cheats.
+        // Reopening EmuWiz never starts a game: back to Mods & Patches.
         Route::CheatFinder(game) => Route::Task {
             section: Section::Mods,
             game,
@@ -1391,7 +1391,7 @@ pub(super) const HOME_TASKS: &[(Section, &str, &str, &str)] = &[
     ),
     (
         Section::Mods,
-        "Mods & Cheats",
+        "Mods & Patches",
         "Choose a game and explore its available improvements.",
         "Choose a game",
     ),

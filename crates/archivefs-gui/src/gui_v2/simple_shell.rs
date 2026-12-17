@@ -543,7 +543,7 @@ pub(super) fn capability_map() -> Vec<PlannedControl> {
             "Selected game and emulator context",
             Existing,
             section(Section::Mods),
-            "Mods & Cheats page with its game context.",
+            "Mods & Patches page with its game context.",
             "4a",
         ),
         control(

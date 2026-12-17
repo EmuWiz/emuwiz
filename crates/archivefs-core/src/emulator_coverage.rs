@@ -101,9 +101,9 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("Videopac", &[], &["o2em"]),
     row("Philips CD-i", &[], &["same_cdi", "cdi2015"]),
     // No emulator other than MAME plays these, and EmuWiz has no adapter.
-    row("Acorn Archimedes", &[], &[]),
-    row("Acorn Electron", &[], &[]),
-    row("CasioLoopy", &[], &[]),
+    row("Acorn Archimedes", &["MAME"], &[]),
+    row("Acorn Electron", &["MAME"], &[]),
+    row("CasioLoopy", &["MAME"], &[]),
 ];
 
 /// How well one system is served right now.
@@ -116,6 +116,9 @@ pub enum CoverageState {
     /// Nothing installed. `emulator` can be fetched automatically when
     /// `automatic`, otherwise it is a manual download.
     Available { emulator: String, automatic: bool },
+    /// The emulator is installed but the system's ROM zip is not in any of its
+    /// ROM folders, so the system cannot start yet.
+    NeedsBios { via: String, file: String },
     /// No emulator or core is known for this system.
     Unsupported,
 }
@@ -134,6 +137,9 @@ pub struct InstalledSet {
     pub standalone: BTreeSet<String>,
     pub retroarch: bool,
     pub cores: BTreeSet<String>,
+    /// Systems (lower-case names) whose required ROM zip is missing, with the
+    /// zip's file name, as found by the MAME setup check.
+    pub missing_rom_zip: BTreeMap<String, String>,
 }
 
 impl InstalledSet {
@@ -193,6 +199,15 @@ fn state_for(row: &SystemPreference, installed: &InstalledSet) -> CoverageState 
         .iter()
         .find(|id| installed.has_standalone(id))
     {
+        if let Some(file) = installed
+            .missing_rom_zip
+            .get(&row.system.to_ascii_lowercase())
+        {
+            return CoverageState::NeedsBios {
+                via: (*found).to_string(),
+                file: file.clone(),
+            };
+        }
         return if Some(*found) == first_standalone {
             CoverageState::Working {
                 via: (*found).to_string(),
@@ -328,6 +343,11 @@ pub fn manual_suggestions(
 pub fn describe(state: &CoverageState) -> String {
     match state {
         CoverageState::Working { via } => format!("Ready with {via}"),
+        CoverageState::NeedsBios { via, file } => {
+            format!(
+                "Needs BIOS: {file} ({via} is installed but cannot start this system without it)"
+            )
+        }
         CoverageState::Alternative { via, preferred } => {
             format!("Plays with {via}; {preferred} would be the recommended emulator")
         }
@@ -356,6 +376,7 @@ mod tests {
             standalone: standalone.iter().map(|s| s.to_string()).collect(),
             retroarch,
             cores: cores.iter().map(|s| s.to_string()).collect(),
+            ..InstalledSet::default()
         }
     }
 
@@ -410,11 +431,54 @@ mod tests {
     #[test]
     fn systems_nobody_plays_are_reported_not_hidden() {
         let c = coverage(
-            &library(&[("Acorn Archimedes", 882), ("Totally New System", 3)]),
+            &library(&[("Totally New System", 3), ("Another New System", 882)]),
             &installed(&[], true, &[]),
         );
         assert!(c.iter().all(|s| s.state == CoverageState::Unsupported));
         assert_eq!(c.len(), 2);
+    }
+
+    #[test]
+    fn the_rom_zip_fact_comes_from_the_real_folder_check() {
+        use crate::launch::mame_software::{machine_for_platform, missing_bios};
+        let dir = tempfile::tempdir().unwrap();
+        let folders = vec![dir.path().to_path_buf()];
+        let machine = machine_for_platform("Acorn Electron").unwrap();
+        let facts = |folders: &[std::path::PathBuf]| {
+            let mut have = installed(&["MAME"], false, &[]);
+            if let Some(zip) = missing_bios(machine, folders) {
+                have.missing_rom_zip.insert("acorn electron".into(), zip);
+            }
+            coverage(&library(&[("Acorn Electron", 1)]), &have)[0]
+                .state
+                .clone()
+        };
+        assert!(matches!(facts(&folders), CoverageState::NeedsBios { .. }));
+        std::fs::write(dir.path().join("electron.zip"), b"fixture").unwrap();
+        assert!(matches!(facts(&folders), CoverageState::Working { .. }));
+    }
+
+    #[test]
+    fn a_machine_system_is_working_only_when_its_rom_zip_exists() {
+        let lib = library(&[("Acorn Electron", 40)]);
+        let mut have = installed(&["MAME"], false, &[]);
+        have.missing_rom_zip
+            .insert("acorn electron".into(), "electron.zip".into());
+        let c = coverage(&lib, &have);
+        assert_eq!(
+            c[0].state,
+            CoverageState::NeedsBios {
+                via: "MAME".into(),
+                file: "electron.zip".into()
+            }
+        );
+        assert!(describe(&c[0].state).starts_with("Needs BIOS: electron.zip"));
+        have.missing_rom_zip.clear();
+        let c = coverage(&lib, &have);
+        assert!(matches!(c[0].state, CoverageState::Working { .. }));
+        // Without MAME nothing changes: it is simply not set up.
+        let c = coverage(&lib, &installed(&[], false, &[]));
+        assert!(matches!(c[0].state, CoverageState::Available { .. }));
     }
 
     #[test]

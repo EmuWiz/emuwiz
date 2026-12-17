@@ -155,7 +155,7 @@ impl App {
         vec![
             SetupRow {
                 name: "Emulators",
-                detail: format!("{emulators} found"),
+                detail: format!("{emulators} installed"),
                 state: if emulators > 0 {
                     "Ready".into()
                 } else {

@@ -26,7 +26,7 @@ const MAX_GAME_BYTES: u64 = 8 * 1024 * 1024;
 /// What the card asks the page to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardAction {
-    /// Open Mods & Cheats for this game (Cheat Finder lives there).
+    /// Open Mods & Patches for this game (Cheat Finder lives there).
     FindCheat,
     /// Play once without the ticked cheats.
     PlayWithoutCheats,
@@ -400,6 +400,7 @@ impl GameCheats {
                 ui.scope(|ui| {
                     // As tall as their words, not as a button.
                     ui.spacing_mut().interact_size.y = 0.0;
+                    super::live_cheats::looks_or_speed_chip(ui, &c.name);
                     if c.enabled {
                         page_kit::status_chip(ui, "On", page_kit::Chip::Good);
                     } else {

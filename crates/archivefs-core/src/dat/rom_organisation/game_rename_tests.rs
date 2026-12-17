@@ -3169,6 +3169,7 @@ fn recover_and_undo(lib: &Lib, games: &[(PathBuf, PathBuf, i64)], at: &str) {
 /// recoverable from the disk.
 #[test]
 fn a_batch_stopped_before_any_journal_write_recovers_and_undoes() {
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     use crate::dat::rename_apply::seal::{no_stop_at_journal_write, stop_dead_at_journal_write};
     let apply = |lib: &Lib, previews: &[GameRenamePreview]| {
         let refs: Vec<_> = previews.iter().collect();
@@ -3214,9 +3215,9 @@ fn a_batch_stopped_before_any_journal_write_recovers_and_undoes() {
             recover_and_undo(&lib, &games, &at);
         }
         eprintln!("undoing={undoing}: {stops} journal writes for three files");
-        // Two writes per file plus the ends would be 10 (Apply) and 8 (Undo);
-        // two of each are shared with the next file's.
-        assert_eq!(stops, if undoing { 6 } else { 8 }, "undoing={undoing}");
+        // One write for a whole window of small files, plus the ends: Apply
+        // was 8 writes for three files and Undo 6.
+        assert_eq!(stops, if undoing { 4 } else { 6 }, "undoing={undoing}");
     }
 }
 
@@ -3403,4 +3404,179 @@ fn a_reused_read_belongs_to_one_openable_file() {
     capture_identity(&path).unwrap();
     assert_eq!(full_reads(), before + 2, "a different size is read");
     drop(held);
+}
+
+/// Plain renames are journalled in flight together, one write for the window.
+/// EmuWiz stops dead after each rename inside such a window (before the
+/// journal records any of them as done): recovery settles every file from the
+/// disk and Undo puts every file and library entry back.
+#[test]
+fn a_window_stopped_after_any_rename_recovers_and_undoes() {
+    use crate::dat::rename_apply::executor::test_hook;
+    for after in 1..=3 {
+        let (lib, games, previews) = three_games();
+        let refs: Vec<_> = previews.iter().collect();
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        test_hook::after_applied(move |count, _| {
+            if count == after {
+                panic!("stopped dead after rename {after}");
+            }
+        });
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = apply_game_rename_batch(
+                &refs,
+                &approval,
+                &lib.db,
+                &lib.journal(),
+                &no_cancel(),
+                &none(),
+            );
+        }))
+        .is_err();
+        test_hook::clear();
+        assert!(stopped, "after={after}");
+        // At the stop, exactly the renames before it have happened.
+        let moved = games.iter().filter(|(old, _, _)| !old.exists()).count();
+        assert_eq!(moved, after, "after={after}");
+        recover_and_undo(&lib, &games, &format!("window after={after}"));
+    }
+}
+
+/// A cancel inside a window leaves the games it had not reached as they were,
+/// not recorded as in flight.
+#[test]
+fn a_cancel_inside_a_window_leaves_the_rest_planned() {
+    use crate::dat::rename_apply::executor::test_hook;
+    let (lib, games, previews) = three_games();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    test_hook::after_applied(|count, cancel| {
+        if count == 1 {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let _ = apply_game_rename_batch(&refs, &approval, &lib.db, &lib.journal(), &cancel, &none());
+    test_hook::clear();
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let states: Vec<_> = journals[0].entries.iter().map(|e| e.state).collect();
+    assert_eq!(
+        states,
+        vec![
+            crate::dat::rename_apply::EntryState::RolledBack,
+            crate::dat::rename_apply::EntryState::Planned,
+            crate::dat::rename_apply::EntryState::Planned
+        ]
+    );
+    assert!(games[1].0.exists() && games[2].0.exists());
+}
+
+/// The same, for Undo: EmuWiz stops dead after each reverse rename inside a
+/// window of renames put back together. Recovery settles every file from the
+/// disk and a second Undo puts the rest back.
+#[test]
+fn an_undo_window_stopped_after_any_rename_recovers_and_finishes() {
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
+    for after in 1..=3 {
+        let (lib, games, previews) = three_games();
+        let refs: Vec<_> = previews.iter().collect();
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        let mut tx = apply_game_rename_batch(
+            &refs,
+            &approval,
+            &lib.db,
+            &lib.journal(),
+            &no_cancel(),
+            &none(),
+        )
+        .unwrap()
+        .transaction;
+        crate::dat::rename_apply::rollback::set_after_reversal_hook(Some(Box::new(move |count| {
+            if count == after {
+                panic!("stopped dead after reverse rename {after}");
+            }
+        })));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ =
+                rollback_organisation_transaction(&mut tx, &lib.journal(), &no_cancel(), &lib.root);
+        }))
+        .is_err();
+        crate::dat::rename_apply::rollback::set_after_reversal_hook(None);
+        assert!(stopped, "after={after}");
+        let back = games.iter().filter(|(old, _, _)| old.exists()).count();
+        assert_eq!(back, after, "after={after}");
+        recover_and_undo(&lib, &games, &format!("undo window after={after}"));
+    }
+}
+
+/// A rename that fails inside a window (its file changed after the window was
+/// recorded): the rename before it is put back, the one after it was never
+/// reached and stays planned, and every file is where it started.
+#[test]
+fn a_failure_inside_a_window_leaves_the_rest_planned() {
+    use crate::dat::rename_apply::executor::test_hook;
+    let (lib, games, previews) = three_games();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let second = games[1].0.clone();
+    test_hook::after_applied(move |count, _| {
+        if count == 1 {
+            std::fs::write(&second, "changed after the window was recorded").unwrap();
+        }
+    });
+    let result = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    );
+    test_hook::clear();
+    assert!(result.is_err());
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let states: Vec<_> = journals[0].entries.iter().map(|e| e.state).collect();
+    assert_eq!(
+        states[2],
+        crate::dat::rename_apply::EntryState::Planned,
+        "{states:?}"
+    );
+    assert_eq!(
+        states[1],
+        crate::dat::rename_apply::EntryState::ApplyFailed,
+        "{states:?}"
+    );
+    for (old, new, _) in &games {
+        assert!(old.exists() && !new.exists(), "{}", old.display());
+    }
+}
+
+/// Two renames in one window whose new names differ only by case: the second
+/// is checked again just before it moves (the first has created its name by
+/// then), refused, and the batch puts everything back. Fails if the window skips
+/// that check.
+#[test]
+fn a_case_only_collision_between_two_windowed_renames_is_caught() {
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
+    let (lib, games, _) = three_games();
+    let previews: Vec<_> = [("Same", &games[0].0), ("SAME", &games[1].0)]
+        .iter()
+        .map(|(stem, old)| preview_game_rename(&lib.db, old, stem, 1, &none()).unwrap())
+        .collect();
+    let refs: Vec<_> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let result = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    );
+    assert!(result.is_err(), "the second rename must be refused");
+    for (old, _, _) in &games[..2] {
+        assert!(old.exists(), "{} was not put back", old.display());
+    }
+    let dir = games[0].0.parent().unwrap();
+    assert!(!dir.join("Same.nes").exists() && !dir.join("SAME.nes").exists());
 }

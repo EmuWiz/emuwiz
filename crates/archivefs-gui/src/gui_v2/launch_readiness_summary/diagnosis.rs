@@ -316,6 +316,13 @@ const SATELLAVIEW_BIOS: Wording = Wording {
     fix: Some(ReadinessAction::CheckFirmware),
 };
 
+const ZIPPED_SAVES: Wording = Wording {
+    cause: Cause::SafetyRefusal,
+    title: "RetroArch would lose this zipped game's saves",
+    why: "The game is inside a ZIP, and RetroArch's current save settings would keep its saves where they are thrown away when you quit. EmuWiz will not start it like that. Change RetroArch's save settings (the reason is shown above), or play an unzipped copy, then check again.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
 const AMIGA_SETTINGS: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The Amiga emulator has no settings EmuWiz can use",
@@ -361,6 +368,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         // Not `WhdloadProfileMissing`: it also carries every refused WHDLoad boot
         // preparation, which saving emulator settings cannot fix.
         FsUaeProfileRequired | AmiberryProfileRequired => AMIGA_SETTINGS,
+        RetroArchZippedSaveLocationUnsafe => ZIPPED_SAVES,
         _ => return None,
     })
 }

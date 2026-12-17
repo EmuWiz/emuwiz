@@ -963,8 +963,8 @@ impl App {
         let game_title = route
             .game()
             .and_then(|id| self.library.game(id))
-            .map(|game| game.title.as_str());
-        let breadcrumbs = breadcrumb_labels(&route, game_title);
+            .map(|game| game.list_title());
+        let breadcrumbs = breadcrumb_labels(&route, game_title.as_deref());
         egui::TopBottomPanel::top("v2_app_chrome").show(context, |ui| {
             ui.set_min_height(48.0);
             ui.horizontal_wrapped(|ui| {
@@ -1102,6 +1102,7 @@ impl App {
                             );
                             let field = ui.add(
                                 egui::TextEdit::singleline(&mut self.filter.search)
+                                    .id(egui::Id::new("v2_header_search"))
                                     .hint_text("Search your games or systems…")
                                     .frame(egui::Frame::NONE)
                                     .desired_width(width - 60.0),
@@ -1110,6 +1111,27 @@ impl App {
                             field
                         });
                     let response = field.inner;
+                    // Clicking into old text selects it all, so typing replaces it
+                    // instead of adding to it; Esc clears the search.
+                    if response.gained_focus() && !self.filter.search.is_empty() {
+                        let id = response.id;
+                        let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
+                            .unwrap_or_default();
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(self.filter.search.chars().count()),
+                            )));
+                        state.store(ui.ctx(), id);
+                    }
+                    if response.has_focus()
+                        && !self.filter.search.is_empty()
+                        && ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
+                        self.filter.search.clear();
+                        self.change_filter();
+                    }
                     if response.changed() {
                         self.change_filter();
                     }
@@ -1176,8 +1198,29 @@ impl App {
         let game_title = route
             .game()
             .and_then(|id| self.library.game(id))
-            .map(|game| game.title.as_str());
-        let breadcrumbs = super::simple_shell::simple_breadcrumb_labels(&route, game_title);
+            .map(|game| game.list_title());
+        let mut breadcrumbs =
+            super::simple_shell::simple_breadcrumb_labels(&route, game_title.as_deref());
+        // One header standard: every sidebar page shows "group / page", not
+        // only the contextual ones. Home and the Library keep their own top.
+        // Only where there is room: on short windows the extra row would push
+        // controls (Settings scale, paged content) out of view.
+        if breadcrumbs.len() == 1
+            && ui.ctx().content_rect().height() >= 800.0
+            && !matches!(
+                route,
+                Route::BrowsePlay | Route::Home | Route::Section(Section::Home)
+            )
+            && let Some(entry) = super::nav_groups::ENTRIES
+                .iter()
+                .find(|entry| entry.route().as_ref() == Some(&route))
+            && !matches!(
+                entry.group,
+                super::nav_groups::NavGroup::Pinned | super::nav_groups::NavGroup::Home
+            )
+        {
+            breadcrumbs.insert(0, entry.group.label().to_string());
+        }
         if breadcrumbs.len() < 2 {
             // Library: selecting a card adds the trail, which used to push
             // the chips and cards down under the pointer. Keep the row's
@@ -1464,6 +1507,10 @@ impl App {
             ui.label("Check just this game against a trusted catalogue. You see a preview first.");
         } else if matches!(self.router.current, Route::ReviewIdentity(_)) {
             ui.label("See how this game was identified and what you can do next.");
+        } else if let Route::Task { section, .. } = &self.router.current {
+            // A task page (Mods & Patches for one game, ...) says what the task
+            // is; the game's own details page has the readiness line below.
+            ui.label(section.purpose());
         } else if self.router.current.game().is_some() {
             ui.label("Your game's information, readiness and next actions, in one place.");
         } else if let Some(family) = family {
@@ -1967,7 +2014,7 @@ impl App {
         if ui
             .add_sized(
                 [ui.available_width(), 40.0],
-                egui::Button::new(&game.title).truncate(),
+                egui::Button::new(game.list_title()).truncate(),
             )
             .on_hover_text("Open game details")
             .clicked()
@@ -3567,7 +3614,7 @@ impl App {
             }
             for (icon, label, section) in [
                 (NavIcon::Picture, "Artwork, Manuals & Extras", Section::Artwork),
-                (NavIcon::Sparkle, "Mods & Cheats", Section::Mods),
+                (NavIcon::Sparkle, "Mods & Patches", Section::Mods),
                 (NavIcon::Disk, "Saves & States", Section::Saves),
                 (NavIcon::Wrench, "Fix Problems", Section::Problems),
             ] {
@@ -4397,7 +4444,7 @@ impl App {
             ui.heading("This workflow is available in the existing interface");
             ui.label("This task opens the existing interface in a separate window. GUI v2 stays open so you can return safely.");
             if let Some(game) = self.router.current.game().and_then(|id| self.library.game(id)) { ui.strong(format!("Selected game: {}", game.title)); }
-            let action = if section == Section::Launch { "Continue to Play" } else if section == Section::Mods { "Open this game's Mods & Cheats" } else { section.action() };
+            let action = if section == Section::Launch { "Continue to Play" } else if section == Section::Mods { "Open this game's Mods & Patches" } else { section.action() };
             if primary(ui, action) { self.legacy(section); }
             ui.label("Next: review what EmuWiz found. Opening the workflow does not approve changes or launch a game.");
             ui.separator();

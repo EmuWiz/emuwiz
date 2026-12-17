@@ -1488,6 +1488,40 @@ impl ReadinessSources<'_> {
             });
         }
 
+        // Acorn Archimedes, Acorn Electron and Casio Loopy play through MAME's
+        // machines. The route exists once MAME is found; Play stays blocked
+        // (naming the missing ROM zip) until the system's zip is in a ROM
+        // folder. The check is the cached background one, never a scan here.
+        if let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+            &identity_status
+            && let Some(answer) = crate::gui_v2::mame_software_setup::setup(&resolved.platform_id)
+            && let Some(executable) = crate::gui_v2::one_per_game::mame_program()
+        {
+            use archivefs_core::launch::mame_software::SoftwareSetup;
+            let firmware = match answer {
+                Some(SoftwareSetup::Ready) => {
+                    archivefs_core::launch::FirmwareReadiness::NotRequired
+                }
+                Some(SoftwareSetup::BiosMissing(_)) => {
+                    archivefs_core::launch::FirmwareReadiness::Missing
+                }
+                // Still checking, or MAME missing: no route yet.
+                _ => archivefs_core::launch::FirmwareReadiness::Unknown,
+            };
+            if matches!(
+                answer,
+                Some(SoftwareSetup::Ready | SoftwareSetup::BiosMissing(_))
+            ) {
+                standalone_profiles.push(archivefs_core::launch::StandaloneProfileInput {
+                    adapter_id: "mame_software",
+                    profile_id: format!("mame_software:{}", executable.display()),
+                    profile_path: Some(executable),
+                    eligible: true,
+                    firmware,
+                });
+            }
+        }
+
         // Fuse is a narrow, read-only ZX Spectrum adapter.  Discovery is
         // additive: no executable means no Fuse candidate, and the generic
         // planner still requires an independently resolved ZX Spectrum

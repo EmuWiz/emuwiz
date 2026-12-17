@@ -414,7 +414,7 @@ fn blue_page_introductions_scroll_away_but_the_location_stays() {
         visible(&scrolled, COMPACT, purpose).is_none(),
         "the introduction must leave the viewport at 1024x600"
     );
-    assert!(visible(&scrolled, COMPACT, "Mods & Cheats").is_some());
+    assert!(visible(&scrolled, COMPACT, "Mods & Patches").is_some());
 }
 
 #[test]

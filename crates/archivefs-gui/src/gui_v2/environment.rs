@@ -91,10 +91,12 @@ impl EnvironmentSnapshot {
     }
 
     pub fn installed_emulator_count(&self) -> usize {
+        // Emulators found, not installs: an emulator with two installs, or
+        // VICE with its several programs, is still one emulator.
         self.lifecycle
             .iter()
-            .map(|projection| projection.installations.len())
-            .sum()
+            .filter(|projection| !projection.installations.is_empty())
+            .count()
     }
 
     pub fn source_needs_attention(&self) -> bool {

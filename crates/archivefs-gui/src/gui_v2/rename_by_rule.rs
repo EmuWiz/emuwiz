@@ -1774,6 +1774,62 @@ mod tests {
         assert_eq!(follow::finish_follows(None, &journal, None), None);
     }
 
+    /// The owner's psx shape: a one-entry playlist beside its disc image, with
+    /// covers, a manual and a gamelist named after it. Renaming the game
+    /// renames all of it together, and one Undo puts it all back.
+    #[test]
+    fn a_psx_game_with_a_one_entry_playlist_keeps_its_media_and_undoes_cleanly() {
+        let (f, games) = fixture_with(
+            &[("", "Crash (USA).chd"), ("", "Crash (USA).m3u")],
+            &[("Crash (USA).m3u", "Crash (USA).chd\n")],
+        );
+        let nes = f.root.join("nes");
+        for dir in ["covers", "manuals"] {
+            std::fs::create_dir_all(nes.join(dir)).unwrap();
+        }
+        std::fs::write(nes.join("covers/Crash (USA).png"), b"cover").unwrap();
+        std::fs::write(nes.join("manuals/Crash (USA).pdf"), b"manual").unwrap();
+        let list = "<gameList><game><path>./Crash (USA).m3u</path><name>Crash</name>\
+<image>./covers/Crash (USA).png</image><manual>./manuals/Crash (USA).pdf</manual></game></gameList>";
+        std::fs::write(nes.join("gamelist.xml"), list).unwrap();
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "(USA)".into();
+        state.replace = "(Europe)".into();
+        state.start_preview(games[..1].to_vec());
+        wait(&mut state);
+        assert_eq!(
+            state.ready_count(),
+            1,
+            "{:?}",
+            state.rows[0].preview.as_ref().err()
+        );
+        state.start_apply();
+        wait(&mut state);
+        assert!(nes.join("Crash (Europe).chd").is_file());
+        assert_eq!(
+            std::fs::read_to_string(nes.join("Crash (Europe).m3u")).unwrap(),
+            "Crash (Europe).chd\n"
+        );
+        assert!(nes.join("covers/Crash (Europe).png").is_file());
+        assert!(nes.join("manuals/Crash (Europe).pdf").is_file());
+        let text = std::fs::read_to_string(nes.join("gamelist.xml")).unwrap();
+        assert!(
+            text.contains("./Crash (Europe).m3u") && !text.contains("(USA)"),
+            "{text}"
+        );
+        assert_eq!(history_files(&f), 1);
+        state.start_undo();
+        wait(&mut state);
+        assert!(nes.join("Crash (USA).chd").is_file());
+        assert!(nes.join("covers/Crash (USA).png").is_file());
+        assert!(nes.join("manuals/Crash (USA).pdf").is_file());
+        assert_eq!(
+            std::fs::read_to_string(nes.join("gamelist.xml")).unwrap(),
+            list
+        );
+    }
+
     /// A multi-disc set is one row that says what else it renames and
     /// rewrites; Apply and Undo treat it as one.
     #[test]

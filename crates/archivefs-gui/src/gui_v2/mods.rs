@@ -28,6 +28,46 @@ use crate::local_mod_package_page::{
 use crate::ui::components as widgets;
 use crate::ui::theme;
 
+/// One plain sentence for each workshop tab, shown when the pointer rests on it.
+fn tab_explanation(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Installed => "What is already applied to this game, and how to take it back.",
+        Tab::Add => {
+            "Patches, translations and fixes you can add. Each one is previewed before anything changes."
+        }
+        Tab::Stack => "Everything EmuWiz has changed for this game, with Undo for each change.",
+        Tab::Conflicts => {
+            "Changes that touch the same part of a game, so you can see which one wins."
+        }
+        Tab::Activation => "Switch an installed change on or off without removing it.",
+        Tab::TexturePacks => "Replacement pictures (HD textures) for emulators that support them.",
+        Tab::Cheats => "Cheat codes for this game, and whether each can be switched on.",
+        Tab::Catalogues => "The cheat collections EmuWiz can search, and which are up to date.",
+    }
+}
+
+#[cfg(test)]
+mod tab_explanation_tests {
+    use super::*;
+
+    #[test]
+    fn every_workshop_tab_explains_itself_in_one_sentence() {
+        for tab in [
+            Tab::Installed,
+            Tab::Add,
+            Tab::Stack,
+            Tab::Conflicts,
+            Tab::Activation,
+            Tab::TexturePacks,
+            Tab::Cheats,
+            Tab::Catalogues,
+        ] {
+            let text = tab_explanation(tab);
+            assert!(text.ends_with('.') && text.len() > 20, "{text}");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
     #[default]
@@ -698,7 +738,11 @@ pub(super) fn show_mods_page(
             ];
             ui.horizontal_wrapped(|ui| {
                 for (tab, label) in tabs {
-                    if ui.selectable_label(state.tab == tab, label).clicked() {
+                    if ui
+                        .selectable_label(state.tab == tab, label)
+                        .on_hover_text(tab_explanation(tab))
+                        .clicked()
+                    {
                         state.tab = tab;
                     }
                 }
@@ -1506,7 +1550,7 @@ fn add_package(
     let Some(game) = game else {
         widgets::card(ui, |ui| {
             ui.heading("Select a game first");
-            ui.label("Open a game from Games, then choose Mods & Cheats to inspect a compatible package.");
+            ui.label("Open a game from Games, then choose Mods & Patches to inspect a compatible package.");
             ui.label("Browsing is safe: no original files are changed by opening this page.");
         });
         return;

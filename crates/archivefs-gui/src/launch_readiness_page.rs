@@ -42,6 +42,7 @@ mod dolphin_profile_guidance;
 mod dolphin_stop;
 mod failure_notice;
 mod fbneo;
+mod mame_software;
 mod native_cd_feedback;
 mod native_cd_identity;
 mod tsugaru;
@@ -1311,6 +1312,11 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
                     StandaloneLaunchRequest::Flycast(request),
                 ));
             }
+            if let Some(request) = mame_software::offer_for(plan, candidate) {
+                return Some(TypedLaunchRequest::Standalone(
+                    StandaloneLaunchRequest::MameSoftware(request),
+                ));
+            }
             if let Some(request) = vice.as_ref().and_then(|c| c.request(plan, candidate)) {
                 return Some(TypedLaunchRequest::Standalone(
                     StandaloneLaunchRequest::Vice(request),
@@ -2461,6 +2467,7 @@ pub(crate) enum StandaloneLaunchRequest {
     #[cfg(target_os = "linux")]
     ShadPs4(crate::emulator_setup::shadps4::Request),
     Mame(MameLaunchRequest),
+    MameSoftware(mame_software::Request),
     Tsugaru(tsugaru::Request),
     Mgba(mgba::Request),
     Desmume(desmume::Request),
@@ -2531,7 +2538,7 @@ impl StandaloneLaunchRequest {
         match self {
             #[cfg(target_os = "linux")]
             Self::ShadPs4(_) => "shadPS4",
-            Self::Mame(_) => "MAME",
+            Self::Mame(_) | Self::MameSoftware(_) => "MAME",
             Self::Tsugaru(_) => "Tsugaru",
             Self::Mgba(_) => "mGBA",
             Self::Desmume(_) => "DeSmuME",
@@ -2580,6 +2587,7 @@ impl StandaloneLaunchRequest {
             #[cfg(target_os = "linux")]
             Self::ShadPs4(r) => (r.plan.game().executable().into(), "shadps4".into()),
             Self::Mame(r) => (r.selected_content.clone(), "mame".into()),
+            Self::MameSoftware(r) => r.key(),
             Self::Tsugaru(r) => r.key(),
             Self::Mgba(r) => r.key(),
             Self::Desmume(r) => r.key(),
@@ -2663,6 +2671,7 @@ impl StandaloneLaunchRequest {
             Self::AmiberryAdf(r) => archivefs_core::launch::preflight_and_launch_amiberry_adf(&r)
                 .map(|launched| StandaloneProcess::AmiberryAdf(Box::new(launched)))
                 .map_err(|error| error.reason()),
+            Self::MameSoftware(r) => r.execute().map(StandaloneProcess::Mame),
             Self::Mame(r) => archivefs_core::launch::preflight_and_launch_mame(&r)
                 .map(StandaloneProcess::Mame)
                 .map_err(|error| format!("{error:?}")),

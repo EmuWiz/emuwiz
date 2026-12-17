@@ -3462,7 +3462,7 @@ impl NativeWorkflows {
         let Some(game) = selected else {
             crate::ui::components::card(ui, |ui| {
                 ui.heading("Select a game first");
-                ui.label("Open a game from Games, then choose Mods & Cheats to review its gameplay codes.");
+                ui.label("Open a game from Games, then choose Mods & Patches to review its gameplay codes.");
                 ui.label("No cheat is changed by browsing; original game files stay untouched.");
             });
             return None;
@@ -3928,8 +3928,8 @@ impl NativeWorkflows {
             )
         });
         if undo_available {
-            ui.label("Undo is available from the reviewed result in Mods & Cheats.");
-            ui.button("Open Mods & Cheats to review undo").clicked()
+            ui.label("Undo is available from the reviewed result in Mods & Patches.");
+            ui.button("Open Mods & Patches to review undo").clicked()
         } else {
             ui.label("Undo is unavailable unless the selected adapter produced a recoverable transaction.");
             false
@@ -4265,7 +4265,7 @@ impl NativeWorkflows {
             status: SourceStatus::NotChecked,
             reason: "Optional local data; Game Library still works if artwork is missing.".into(),
             nature: SourceNature::Local,
-            action: Some("Open Artwork & Metadata"),
+            action: Some("Open Artwork"),
             target: Some(HubAction::ArtworkProviders),
             advanced: vec!["Local/project identity evidence remains authoritative.".into()],
         });
@@ -4278,16 +4278,46 @@ impl NativeWorkflows {
 
         let es_de_state = self.app.artwork_media.es_de_media.state();
         let (es_de_status, es_de_reason, es_de_advanced) = match es_de_state {
-            crate::es_de_media_state::EsDeProviderState::NotStarted => (SourceStatus::NotChecked, "ES-DE has not been checked yet. Open Artwork & Metadata to inspect the local ES-DE folder.".into(), vec!["Expected local folder: ~/ES-DE".into()]),
-            crate::es_de_media_state::EsDeProviderState::Loading => (SourceStatus::NotChecked, "Checking local ES-DE metadata and media references.".into(), Vec::new()),
+            crate::es_de_media_state::EsDeProviderState::NotStarted => (
+                SourceStatus::NotChecked,
+                "ES-DE has not been checked yet. Open Artwork to inspect the local ES-DE folder."
+                    .into(),
+                vec!["Expected local folder: ~/ES-DE".into()],
+            ),
+            crate::es_de_media_state::EsDeProviderState::Loading => (
+                SourceStatus::NotChecked,
+                "Checking local ES-DE metadata and media references.".into(),
+                Vec::new(),
+            ),
             crate::es_de_media_state::EsDeProviderState::Ready(snapshot) => {
-                let count: usize = snapshot.indexes.iter().map(|index| index.entries.len()).sum();
-                (if snapshot.warnings.is_empty() { SourceStatus::Ready } else { SourceStatus::NeedsAttention }, format!("Local ES-DE data contains {count} indexed artwork/media entries."), vec![format!("root={}", snapshot.root.display()), format!("generation={}", snapshot.generation), format!("warnings={:?}", snapshot.warnings)])
+                let count: usize = snapshot
+                    .indexes
+                    .iter()
+                    .map(|index| index.entries.len())
+                    .sum();
+                (
+                    if snapshot.warnings.is_empty() {
+                        SourceStatus::Ready
+                    } else {
+                        SourceStatus::NeedsAttention
+                    },
+                    format!("Local ES-DE data contains {count} indexed artwork/media entries."),
+                    vec![
+                        format!("root={}", snapshot.root.display()),
+                        format!("generation={}", snapshot.generation),
+                        format!("warnings={:?}", snapshot.warnings),
+                    ],
+                )
             }
             crate::es_de_media_state::EsDeProviderState::Error(error) => {
-                let status = if error.starts_with("ES-DE root is not configured") { SourceStatus::NeedsSetup } else { SourceStatus::Unavailable };
+                let status = if error.starts_with("ES-DE root is not configured") {
+                    SourceStatus::NeedsSetup
+                } else {
+                    SourceStatus::Unavailable
+                };
                 let reason = if status == SourceStatus::NeedsSetup {
-                    "The local ES-DE folder was not found. Check the path in your ES-DE setup.".into()
+                    "The local ES-DE folder was not found. Check the path in your ES-DE setup."
+                        .into()
                 } else {
                     "ES-DE data could not be read. Review the reason under Advanced details.".into()
                 };
@@ -4302,7 +4332,7 @@ impl NativeWorkflows {
             status: es_de_status,
             reason: es_de_reason,
             nature: SourceNature::Local,
-            action: Some("Check ES-DE in Artwork & Metadata"),
+            action: Some("Check ES-DE in Artwork"),
             target: Some(HubAction::ArtworkProviders),
             advanced: es_de_advanced,
         });
@@ -4383,7 +4413,7 @@ impl NativeWorkflows {
             "Stale" if romm.offline_browsing => "Using cached data. Refresh recommended.".into(),
             "Stale" => "RomM data is stale and may not be usable. Review the provider status.".into(),
             "Ready (offline)" => "Using the imported snapshot. RomM is currently unavailable; cached browsing still works.".into(),
-            "Not configured" => "RomM address and read-only token are not configured. Configure them in Artwork & Metadata.".into(),
+            "Not configured" => "RomM address and read-only token are not configured. Configure them in Artwork.".into(),
             "Disabled" => "The RomM source is disabled. Enable it in RomM setup to refresh data.".into(),
             "Enabled, nothing imported yet" => "RomM is configured. Connect in the browser to see its games; no import is needed.".into(),
             "Error" => "RomM reported a problem. Review the provider details under Advanced.".into(),
@@ -5692,7 +5722,7 @@ mod tests {
         })
     }
 
-    /// Renders one Blue Mods & Cheats frame for `game` through the real page.
+    /// Renders one Blue Mods & Patches frame for `game` through the real page.
     fn blue_frame(
         ctx: &egui::Context,
         workflows: &mut NativeWorkflows,

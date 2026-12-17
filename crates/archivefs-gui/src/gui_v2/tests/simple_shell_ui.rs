@@ -166,12 +166,12 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
         &[
             "Game Library",
             "Identify Games",
-            "Detect Game Systems",
+            "Detect Systems",
             "Rename Games",
             "Organise Library",
             "Duplicates",
             "Game Collections",
-            "Artwork & Metadata",
+            "Artwork",
         ],
     ),
     (
@@ -184,14 +184,14 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
             "Mods & Patches",
             "ROSETTA Museum",
             "Research Centre",
-            "Graphics & Enhancements",
+            "Graphics",
         ],
     ),
     (
         "MANAGE & MAINTAIN",
         &[
             "DAT Catalogues",
-            "Storage & Conversion",
+            "Storage",
             "Import & Export",
             "Repair & Recovery",
             "History & Undo",
