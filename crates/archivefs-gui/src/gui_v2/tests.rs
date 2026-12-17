@@ -182,6 +182,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         arcade_compat_panel: Default::default(),
         classic_trainers: super::classic_trainers::State::default(),
         recording_integrity: Default::default(),
+        game_enhancements: Default::default(),
         game_detail_facts: Default::default(),
         canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState::default(),
         canonical_organisation_job: None,
