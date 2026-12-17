@@ -1160,6 +1160,8 @@ const SIDEBAR_NAMED: &[&str] = &[
     "import-export",
     "repair",
     "history",
+    "save-centre",
+    "memory-cards",
 ];
 
 /// The sidebar name of `route` when it is exactly one of those destinations.
