@@ -480,12 +480,27 @@ impl ArchiveFsApp {
         // discovery (`EmulatorDownloadPageState::poll` -> `refresh`); it never
         // depends on `doctor_scan`, and the readiness checks above (and Doctor)
         // remain authoritative for whether Play is available.
+        // When RetroArch needs fixing, its card comes first so the repair is
+        // visible without scrolling past a catalogue that keeps growing.
+        let retroarch_needs_attention = matches!(
+            self.emulator_readiness.retroarch_profiles,
+            RetroArchProfilesState::Error(_)
+        ) || self
+            .emulator_readiness
+            .retroarch_core_folder_rejected_pick
+            .is_some();
+        if retroarch_needs_attention {
+            self.show_retroarch_core_folder_card(ui, context, focus_retroarch);
+            ui.add_space(theme::SECTION_GAP);
+        }
         if let Some(action) = self.emulator_download_page.show_bootstrap(ui) {
             self.emulator_download_page.handle(action, context.clone());
         }
         ui.add_space(theme::SECTION_GAP);
-        self.show_retroarch_core_folder_card(ui, context, focus_retroarch);
-        ui.add_space(theme::SECTION_GAP);
+        if !retroarch_needs_attention {
+            self.show_retroarch_core_folder_card(ui, context, focus_retroarch);
+            ui.add_space(theme::SECTION_GAP);
+        }
         #[cfg(any())]
         fn show_emulator_setup_summary(
             ui: &mut egui::Ui,
