@@ -703,12 +703,11 @@ impl KnownDiscovery {
     #[must_use]
     pub fn activation_way(&self) -> ActivationWay {
         if self.has_kind(MuseumKind::Playable) {
-            let starts_there = self.explore == "play"
-                || self.explore == "straight_in"
+            // Only a shipped starting point (or a start number) lands inside the
+            // feature; a code switched on at boot still leaves steps to the player.
+            let starts_there = self.explore == "straight_in"
                 || self.launch.as_ref().is_some_and(|l| {
-                    l.activation().is_some()
-                        || !l.state_sha256.trim().is_empty()
-                        || l.core_options.contains_key("start-number")
+                    !l.state_sha256.trim().is_empty() || l.core_options.contains_key("start-number")
                 });
             if starts_there {
                 ActivationWay::Automatic
