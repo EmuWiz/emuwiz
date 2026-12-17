@@ -168,7 +168,10 @@ impl DirectRequest {
         // if listening worked. Off or a taken port leaves the command exactly
         // as it always was.
         let command = match crate::vmu_link::start_for_launch() {
-            crate::vmu_link::Outcome::Listening => command.with_live_vmu_screen(),
+            crate::vmu_link::Outcome::Listening => {
+                crate::vmu_link::set_game(self.path.clone());
+                command.with_live_vmu_screen()
+            }
             crate::vmu_link::Outcome::Off | crate::vmu_link::Outcome::Unavailable => command,
         };
         archivefs_core::launch::spawn_flycast(command).map_err(|e| {

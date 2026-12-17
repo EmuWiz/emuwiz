@@ -16,16 +16,59 @@ use archivefs_core::vmu_live::{FIRST_PORT, StartError, VmuListener};
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static SLOT: Mutex<Option<Arc<VmuListener>>> = Mutex::new(None);
 static NOTE: Mutex<Option<String>> = Mutex::new(None);
+static GAME: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// Whether the live VMU companion is on. On by default.
+/// Remembers which game file the running launch started, so the window can
+/// show that game's own save picture while nothing is live.
+pub(crate) fn set_game(path: std::path::PathBuf) {
+    *GAME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+}
+
+pub(crate) fn game() -> Option<std::path::PathBuf> {
+    GAME.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+static PREFERENCE_READ: std::sync::Once = std::sync::Once::new();
+
+/// The player's choice is one empty file in EmuWiz's settings folder: there
+/// means off, absent means on (the default). Never read or written by tests.
+fn off_marker() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    archivefs_core::app_dirs::config_dir()
+        .ok()
+        .map(|folder| folder.join("live-vmu-off"))
+}
+
+/// Whether the live VMU companion is on. On by default; a saved "off" is read
+/// once, the first time anything asks.
 pub(crate) fn enabled() -> bool {
+    PREFERENCE_READ.call_once(|| {
+        if off_marker().is_some_and(|marker| marker.is_file()) {
+            ENABLED.store(false, Ordering::Relaxed);
+        }
+    });
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Turns the companion on or off. Off leaves every Flycast launch unchanged.
-#[allow(dead_code)]
+/// Turns the companion on or off, and remembers it. Off leaves every Flycast
+/// launch exactly as it was.
 pub(crate) fn set_enabled(on: bool) {
+    let _ = enabled();
     ENABLED.store(on, Ordering::Relaxed);
+    if let Some(marker) = off_marker() {
+        if on {
+            let _ = std::fs::remove_file(&marker);
+        } else if let Some(folder) = marker.parent() {
+            let _ = std::fs::create_dir_all(folder);
+            let _ = std::fs::write(&marker, b"");
+        }
+    }
 }
 
 /// What a launch found when it tried to listen.
@@ -71,6 +114,9 @@ fn set(listener: Option<Arc<VmuListener>>, note: Option<String>) {
 
 /// Stops listening (the game closed, or it never started).
 pub(crate) fn clear() {
+    *GAME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     set(None, None);
 }
 

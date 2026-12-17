@@ -3413,6 +3413,19 @@ impl eframe::App for App {
             Some(listener) => self.vmu_window.attach(listener),
             None => self.vmu_window.detach(),
         }
+        if self.vmu_window.wants_icon()
+            && let Some(path) = crate::vmu_link::game()
+            && let Some(game) = self
+                .library
+                .games
+                .iter()
+                .find(|game| game.archive.absolute_path == path)
+            && let Some((key, icon)) = self.tools.save_manager.picture_for_game(game.archive.id)
+        {
+            let ctx = ui.ctx().clone();
+            let (key, icon) = (key, icon.clone());
+            self.vmu_window.set_fallback_icon(&ctx, &key, &icon);
+        }
         self.vmu_window.show(ui.ctx());
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.

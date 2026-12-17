@@ -4756,6 +4756,7 @@ impl App {
                 self.amiga_hdf_storage.render(ui);
                 super::kept_copies::settings(self, ui);
                 super::disc_play_settings::show(ui, &mut self.disc_play);
+                super::vmu_window::settings(ui);
             },
         );
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {
