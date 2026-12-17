@@ -352,6 +352,13 @@ fn sevenz_list_error(error: crate::dat::archive::ArchiveMemberSourceError) -> Li
             "This 7z archive is password-protected, and EmuWiz never opens those.".into(),
         ),
         E::Cancelled => ListError::Unreadable("Opening the archive was stopped.".into()),
+        E::RefusedLimits {
+            reason: "compression ratio",
+        } => ListError::Unsupported(
+            "This 7z archive's file list is compressed far more than normal, so EmuWiz will \
+             not open it safely. Extract it once with 7-Zip to use it."
+                .into(),
+        ),
         E::RefusedLimits { .. } => ListError::Unsupported(
             "This 7z archive is larger or more complex than EmuWiz opens safely. Extract it \
              once with 7-Zip to use it."
@@ -368,9 +375,9 @@ fn list_rar(path: &Path) -> Result<(Vec<MemberInfo>, bool), ListError> {
     let provider = RarProvider::discover(LIST_TIMEOUT).map_err(|_| {
         ListError::Unsupported("Opening a RAR archive needs 7-Zip to be installed.".into())
     })?;
-    let session = provider
-        .open(path, LIST_TIMEOUT)
-        .map_err(|error| ListError::Unreadable(error.to_string()))?;
+    let session = provider.open(path, LIST_TIMEOUT).map_err(|error| {
+        ListError::Unreadable(crate::archive_member_stage::plain_rar_error(&error))
+    })?;
     let truncated = session.members.len() > MAX_LISTED_MEMBERS;
     let members = session
         .members
@@ -763,6 +770,20 @@ fn companions_of(listing: &MemberListing, chosen: &MemberInfo) -> Vec<MemberInfo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_very_high_compression_ratio_is_explained_in_plain_words() {
+        let error = sevenz_list_error(
+            crate::dat::archive::ArchiveMemberSourceError::RefusedLimits {
+                reason: "compression ratio",
+            },
+        );
+        let ListError::Unsupported(text) = error else {
+            panic!("expected Unsupported");
+        };
+        assert!(text.contains("compressed far more than normal"), "{text}");
+        assert!(text.contains("Extract it once with 7-Zip"), "{text}");
+    }
+
     use super::*;
     use std::io::Write;
 

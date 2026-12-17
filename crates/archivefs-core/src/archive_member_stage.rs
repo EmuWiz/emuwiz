@@ -439,10 +439,34 @@ fn plain_7z_error(error: &crate::dat::archive::ArchiveMemberSourceError) -> Stri
     match error {
         E::Encrypted => "the 7z archive is password-protected",
         E::Corrupt { .. } => "the 7z archive looks damaged",
+        E::RefusedLimits {
+            reason: "compression ratio",
+        } => {
+            "the 7z archive's file list is compressed far more than normal, so EmuWiz will \
+              not open it safely; extracting it once with 7-Zip works"
+        }
         E::RefusedLimits { .. } | E::Unsupported { .. } => {
             "the 7z archive is larger or more complex than EmuWiz opens safely"
         }
         _ => "the 7z archive could not be read",
+    }
+    .to_string()
+}
+
+/// A sentence for a RAR failure; the technical detail goes to the debug log.
+pub(crate) fn plain_rar_error(error: &crate::dat::archive::rar::RarError) -> String {
+    use crate::dat::archive::rar::RarError as E;
+    log::debug!("RAR failure: {error:?}");
+    match error {
+        E::EncryptedArchive => "the RAR archive is password-protected",
+        E::InvalidSignature
+        | E::CorruptArchive { .. }
+        | E::HashMismatch
+        | E::SizeMismatch { .. } => "the RAR archive looks damaged",
+        E::Timeout => "reading the RAR archive took too long",
+        E::SelectionChanged => "the archive changed since it was listed",
+        E::UnsupportedArchive { .. } => "EmuWiz cannot open this kind of RAR archive yet",
+        _ => "the RAR archive could not be read",
     }
     .to_string()
 }
@@ -461,7 +485,7 @@ fn unpack_rar(
     })?;
     let session = provider
         .open(request.archive, RAR_TIMEOUT)
-        .map_err(|error| StageError::Unreadable(error.to_string()))?;
+        .map_err(|error| StageError::Unreadable(plain_rar_error(&error)))?;
     let listed = session.members.get(member.index);
     if listed.map(|listed| (listed.path.replace('\\', "/"), Some(listed.size)))
         != Some((member.name.clone(), member.size))
@@ -507,7 +531,7 @@ fn unpack_rar(
                 limit,
             });
         }
-        Err(error) => return Err(StageError::Unreadable(error.to_string())),
+        Err(error) => return Err(StageError::Unreadable(plain_rar_error(&error))),
     }
     collector.finish()
 }

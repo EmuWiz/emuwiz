@@ -203,6 +203,10 @@ impl SevenZArchiveSource {
         let len = safe.len();
         let mut file = safe.into_file();
 
+        // What the preflight is about to see; compared again once the upstream
+        // reader has read the header on its own.
+        let snapshot = FileSnapshot::of_file(&file);
+
         // Hard resource limits BEFORE sevenz-rust2 sees the archive.
         preflight_sevenz(&mut file, len, &limits, cancel).map_err(map_preflight_refusal)?;
 
@@ -219,6 +223,15 @@ impl SevenZArchiveSource {
         let reader = construct_reader(file);
         let reader = reader.map_err(|error| classify_error(&error))?;
 
+        // The upstream reader read the header separately from the preflight.
+        // If the file changed in between, the checked header is not the one
+        // that was parsed: refuse.
+        if snapshot != FileSnapshot::of_path(path) {
+            return Err(ArchiveMemberSourceError::Corrupt {
+                detail: "the archive changed while it was being opened".to_string(),
+            });
+        }
+
         let members = collect_members(reader.archive());
         if members.len() > limits.max_members {
             return Err(ArchiveMemberSourceError::RefusedLimits {
@@ -233,6 +246,25 @@ impl SevenZArchiveSource {
             members,
             limits,
         })
+    }
+}
+
+/// Size and modification time of the archive, used to notice a change between
+/// the preflight and the upstream header read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSnapshot(Option<(u64, Option<std::time::SystemTime>)>);
+
+impl FileSnapshot {
+    fn from_metadata(meta: std::io::Result<std::fs::Metadata>) -> Self {
+        Self(meta.ok().map(|meta| (meta.len(), meta.modified().ok())))
+    }
+
+    fn of_file(file: &std::fs::File) -> Self {
+        Self::from_metadata(file.metadata())
+    }
+
+    fn of_path(path: &Path) -> Self {
+        Self::from_metadata(std::fs::metadata(path))
     }
 }
 
@@ -1392,6 +1424,25 @@ mod tests {
     //! a temp directory; no copyrighted data and no external tools are used.
 
     use super::*;
+
+    #[test]
+    fn file_snapshot_notices_a_changed_or_missing_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.7z");
+        std::fs::write(&path, b"abc").unwrap();
+        let before = FileSnapshot::of_path(&path);
+        assert_eq!(before, FileSnapshot::of_path(&path));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"more").unwrap();
+        drop(file);
+        assert_ne!(before, FileSnapshot::of_path(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert_ne!(before, FileSnapshot::of_path(&path));
+    }
     use crate::safe_read::TrustedRoots;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};

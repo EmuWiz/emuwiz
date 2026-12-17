@@ -48,6 +48,11 @@
 //! `0x0FD59B8D`, not 0 — so the all-zero start header is refused here first.
 //! Do not make that check conditional on a non-zero stored value.
 
+#[cfg(panic = "abort")]
+compile_error!(
+    "the 7z preflight needs panic = \"unwind\": it catches decoder panics with catch_unwind"
+);
+
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -528,6 +533,8 @@ fn decode_encoded_header<R: Read + Seek>(
         .min(unpacked_size.max(4096))
         .min(u64::from(u32::MAX)) as u32;
     let props = coder.props.clone();
+    // `catch_unwind` only works when panics unwind; the compile_error! at the
+    // top of this module refuses a `panic = "abort"` build.
     let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_bounded(
             &packed,
