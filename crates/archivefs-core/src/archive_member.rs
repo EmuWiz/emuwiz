@@ -312,7 +312,7 @@ fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, boo
         .ok_or_else(|| ListError::Unreadable("the archive's folder cannot be read".into()))?;
     let trusted = TrustedRoots::from_paths([parent]);
     let source = SevenZArchiveSource::open(path, &trusted, ArchiveLimits::default(), cancel)
-        .map_err(|error| ListError::Unreadable(error.to_string()))?;
+        .map_err(|error| ListError::Unreadable(format!("{error:?}")))?;
     let mut members = Vec::new();
     let mut truncated = false;
     for (index, (name, size)) in source.member_metadata().enumerate() {
