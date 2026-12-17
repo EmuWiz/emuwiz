@@ -78,6 +78,30 @@ fn text(field: &[u8]) -> String {
         .collect()
 }
 
+/// One `.gci` save file: its 0x40-byte directory entry followed by its
+/// blocks. `None` unless the size is exactly 0x40 plus the blocks the entry
+/// names. Confirmed against real Dolphin saves.
+pub fn read_gci(bytes: &[u8]) -> Option<GcSave> {
+    let entry = bytes.get(..ENTRY)?;
+    if entry[..4] == [0xFF; 4] || entry[6] != 0xFF {
+        return None;
+    }
+    let blocks = be16(entry, 0x38);
+    if blocks == 0 || bytes.len() != ENTRY + usize::from(blocks) * BLOCK {
+        return None;
+    }
+    Some(GcSave {
+        game_code: text(&entry[..4]),
+        maker_code: text(&entry[4..6]),
+        name: text(&entry[8..0x28]),
+        blocks,
+        first_block: be16(entry, 0x36),
+        modified_seconds: u32::from_be_bytes([entry[0x28], entry[0x29], entry[0x2A], entry[0x2B]]),
+        no_copy: entry[0x34] & 0x08 != 0,
+        no_move: entry[0x34] & 0x10 != 0,
+    })
+}
+
 /// The saves on a card, from its first five blocks. `None` when this is not
 /// a GameCube card image (wrong size field or unreadable header).
 pub fn read(bytes: &[u8]) -> Option<GcCard> {
@@ -301,5 +325,22 @@ pub(crate) mod tests {
         let mut odd = fixture(16, &[]);
         odd[0x22..0x24].copy_from_slice(&3u16.to_be_bytes());
         assert!(read(&odd[..FILESYSTEM_BYTES]).is_none());
+    }
+
+    #[test]
+    fn a_gci_file_reads_only_when_its_size_matches_its_blocks() {
+        let mut gci = vec![0u8; ENTRY + 3 * BLOCK];
+        gci[..4].copy_from_slice(b"GEDE");
+        gci[4..6].copy_from_slice(b"01");
+        gci[6] = 0xFF;
+        gci[8..24].copy_from_slice(b"Eternal Darkness");
+        gci[0x38..0x3A].copy_from_slice(&3u16.to_be_bytes());
+        let save = read_gci(&gci).expect("reads");
+        assert_eq!((save.game_code.as_str(), save.blocks), ("GEDE", 3));
+        assert_eq!(save.name, "Eternal Darkness");
+        assert!(read_gci(&gci[..gci.len() - 1]).is_none());
+        assert!(read_gci(&[]).is_none());
+        gci[6] = 0;
+        assert!(read_gci(&gci).is_none());
     }
 }

@@ -20,7 +20,13 @@ const GAMECUBE_SIZES: [(u64, u32); 6] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SeenDevice {
-    GameCube { blocks: u32 },
+    GameCube {
+        blocks: u32,
+    },
+    /// Dolphin's folder card: one `.gci` file per save.
+    GameCubeFolder {
+        saves: u32,
+    },
 }
 
 impl SeenDevice {
@@ -28,13 +34,16 @@ impl SeenDevice {
     pub fn label(self) -> String {
         match self {
             Self::GameCube { blocks } => format!("GameCube memory card, {blocks} blocks"),
+            Self::GameCubeFolder { saves } => {
+                format!("GameCube memory card (a folder of {saves} saves)")
+            }
         }
     }
 
     /// What EmuWiz does not do yet, and what is planned, in one line.
     pub fn plan(self) -> &'static str {
         match self {
-            Self::GameCube { .. } => {
+            Self::GameCube { .. } | Self::GameCubeFolder { .. } => {
                 "EmuWiz can see this card but cannot open it yet. Planned: list the saves on it \
                  and back it up, as for PlayStation and PlayStation 2 cards."
             }
@@ -106,6 +115,76 @@ pub fn find_seen_cards(home: &Path, data: &Path) -> Vec<SeenCard> {
         }
     }
     found.dedup_by(|a, b| a.path == b.path);
+    found.extend(find_folder_cards(home, data));
+    found
+}
+
+/// Dolphin's folder cards: `GC/<region>/Card A` (or `Card B`) holding one
+/// `.gci` file per save. Only files whose size matches their own entry count.
+fn find_folder_cards(home: &Path, data: &Path) -> Vec<SeenCard> {
+    let roots = [
+        data.join("dolphin-emu/GC"),
+        home.join(".var/app/org.DolphinEmu.dolphin-emu/data/dolphin-emu/GC"),
+    ];
+    let mut found = Vec::new();
+    for root in roots {
+        let Ok(regions) = fs::read_dir(&root) else {
+            continue;
+        };
+        let mut regions: Vec<PathBuf> = regions.flatten().map(|e| e.path()).collect();
+        regions.sort();
+        for region in regions.into_iter().take(16) {
+            for slot in ["Card A", "Card B"] {
+                let folder = region.join(slot);
+                let Ok(meta) = fs::symlink_metadata(&folder) else {
+                    continue;
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                let mut saves = Vec::new();
+                let mut size = 0u64;
+                let mut files: Vec<PathBuf> = fs::read_dir(&folder)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .collect();
+                files.sort();
+                for file in files.into_iter().take(256) {
+                    let is_gci = file
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gci"));
+                    let Ok(meta) = fs::symlink_metadata(&file) else {
+                        continue;
+                    };
+                    if !is_gci || !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+                        continue;
+                    }
+                    if let Some(save) = fs::read(&file)
+                        .ok()
+                        .and_then(|bytes| super::gamecube::read_gci(&bytes))
+                    {
+                        size += meta.len();
+                        saves.push(save);
+                    }
+                }
+                if saves.is_empty() {
+                    continue;
+                }
+                found.push(SeenCard {
+                    path: folder,
+                    emulator: "Dolphin",
+                    device: SeenDevice::GameCubeFolder {
+                        saves: saves.len() as u32,
+                    },
+                    size_bytes: size,
+                    contents: None,
+                });
+            }
+        }
+    }
     found
 }
 
@@ -165,5 +244,22 @@ mod tests {
         let contents = found[0].contents.as_ref().expect("read");
         assert_eq!(contents.saves.len(), 1);
         assert!(contents.problems.is_empty());
+    }
+
+    #[test]
+    fn a_dolphin_folder_card_is_listed_with_its_save_count() {
+        let home = tempfile::tempdir().unwrap();
+        let card = home.path().join("data/dolphin-emu/GC/USA/Card A");
+        fs::create_dir_all(&card).unwrap();
+        let mut gci = vec![0u8; 0x40 + 0x2000];
+        gci[..4].copy_from_slice(b"GEDE");
+        gci[6] = 0xFF;
+        gci[0x38..0x3A].copy_from_slice(&1u16.to_be_bytes());
+        fs::write(card.join("01-GEDE-Save.gci"), &gci).unwrap();
+        fs::write(card.join("junk.gci"), b"not a save").unwrap();
+        let found = find_seen_cards(home.path(), &home.path().join("data"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].device, SeenDevice::GameCubeFolder { saves: 1 });
+        assert!(found[0].path.ends_with("Card A"));
     }
 }
