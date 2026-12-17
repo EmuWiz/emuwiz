@@ -73,6 +73,10 @@ pub struct Fact {
     pub statement: String,
     pub source: String,
     pub kind: FactKind,
+    /// How it was confirmed, in the finder's own words, when that is recorded
+    /// (for example "CONFIRMED by a write test"). Shown so a candidate is never
+    /// presented as a proven discovery.
+    pub evidence: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +131,9 @@ struct Row {
     /// `universal` (the default), `app` or `machine`.
     #[serde(default)]
     kind: Option<String>,
+    /// How a game-specific fact was confirmed (kept as BigBrain wrote it).
+    #[serde(default)]
+    evidence: Option<String>,
     /// Game-specific facts only: the game this was confirmed for.
     #[serde(default)]
     game: Option<String>,
@@ -225,6 +232,7 @@ pub fn answer(topic: &str, ctx: &PageContext<'_>) -> Answer {
                 statement: r.text.clone(),
                 source: r.source.clone(),
                 kind: kind_of(r),
+                evidence: r.evidence.clone(),
             })
             .collect(),
         confidence: if all_verified {
@@ -305,6 +313,7 @@ pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
             statement,
             source: src.to_string(),
             kind: FactKind::ThisMachine,
+            evidence: None,
         })
     };
     if let Some(n) = summary.games {
@@ -504,6 +513,32 @@ mod tests {
             assert!(a.facts.is_empty());
             assert_eq!(a.text, "That has not been tested with this game yet.");
         }
+    }
+
+    #[test]
+    fn a_game_fact_always_says_how_it_was_confirmed() {
+        let a = answer(
+            "cheat-assistant.verified",
+            &game("Super Mario Bros. (World)"),
+        );
+        assert!(a.facts.iter().all(|f| f.evidence.is_some()));
+        let lives = a
+            .facts
+            .iter()
+            .find(|f| f.statement.contains("0x075A"))
+            .unwrap();
+        assert_eq!(lives.evidence.as_deref(), Some("CONFIRMED by a write test"));
+        let y = a
+            .facts
+            .iter()
+            .find(|f| f.statement.contains("0x00CE"))
+            .unwrap();
+        assert!(
+            y.evidence
+                .as_deref()
+                .unwrap()
+                .contains("direct write reverted")
+        );
     }
 
     #[test]
