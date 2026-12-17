@@ -271,6 +271,7 @@ pub use inspector::{
     is_inspectable, is_known_disc_companion,
 };
 
+pub mod archive_member;
 pub mod archive_member_resolver;
 pub mod archive_workflow;
 pub mod folder_platform_check;

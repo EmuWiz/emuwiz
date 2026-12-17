@@ -71,6 +71,18 @@ pub(super) struct SavesStatesState {
     pub(super) tracking: super::save_tracking::State,
 }
 
+/// What an empty tab says: the kind of record it lists, in plain words.
+fn none_found_title(filter: Filter) -> &'static str {
+    match filter {
+        Filter::All => "Nothing found yet",
+        Filter::GameSaves => "No game saves found",
+        Filter::MemoryCards => "No memory cards found",
+        Filter::SaveStates => "No save states found",
+        Filter::SystemStorage => "No system storage found",
+        Filter::NeedsAttention => "Nothing needs attention",
+    }
+}
+
 impl SavesStatesState {
     fn filters_active(&self) -> bool {
         self.filter != Filter::All || !self.search.trim().is_empty()
@@ -636,7 +648,13 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .collect();
     if records.is_empty() {
         let filtered = app.saves_states.filters_active();
-        let (title, detail) = if filtered {
+        let (title, detail) = if filtered && app.saves_states.search.trim().is_empty() {
+            // Only a tab is chosen: say what is not there, not that a filter hides it.
+            (
+                none_found_title(app.saves_states.filter),
+                "EmuWiz did not find any in the emulator folders it looked in. The other tabs show what it did find; inspection never changes anything.",
+            )
+        } else if filtered {
             (
                 "No saves match these filters",
                 "This does not mean your saves are missing. Clear the search and filters to see all records in this view.",
@@ -1174,6 +1192,8 @@ pub(super) fn name_candidates(
             |game| archivefs_core::save_library::state_names::Candidate {
                 id: game.archive.id,
                 content: game.archive.absolute_path.clone(),
+                // Member names arrive with the shared archive-member resolver.
+                members: Vec::new(),
             },
         )
         .collect()

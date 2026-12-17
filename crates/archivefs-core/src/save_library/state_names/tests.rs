@@ -5,7 +5,28 @@ fn game(id: i64, path: &str) -> Candidate {
     Candidate {
         id,
         content: PathBuf::from(path),
+        members: Vec::new(),
     }
+}
+
+#[test]
+fn a_state_named_after_the_archive_member_matches_its_archive() {
+    // RetroArch ran a staged copy of the member, so the state carries the
+    // member's name, not the archive's.
+    let mut zipped = game(4, "/roms/Sonic Collection.zip");
+    zipped.members = vec!["Sonic The Hedgehog (USA).md".into()];
+    let other = game(5, "/roms/Streets of Rage.zip");
+    let state = Path::new("/states/Sonic The Hedgehog (USA).state1");
+    assert_eq!(
+        match_state(state, &[zipped.clone(), other.clone()]),
+        FilenameMatch::Unique(4)
+    );
+    // Without the member name the state is simply unmatched, never guessed.
+    zipped.members.clear();
+    assert_eq!(
+        match_state(state, &[zipped, other]),
+        FilenameMatch::Unmatched
+    );
 }
 
 #[test]

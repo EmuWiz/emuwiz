@@ -33,6 +33,20 @@ pub struct Candidate {
     pub id: i64,
     /// The game's own file (the one RetroArch names its states after).
     pub content: PathBuf,
+    /// Names of the game file inside an archive, when the library knows them.
+    /// A state may be named after the member (a staged copy of it) rather than
+    /// after the archive. Empty when unknown; never read from the archive here.
+    pub members: Vec<String>,
+}
+
+impl Candidate {
+    fn named(&self, stem: &str) -> bool {
+        self.content.file_stem().and_then(|s| s.to_str()) == Some(stem)
+            || self
+                .members
+                .iter()
+                .any(|member| Path::new(member).file_stem().and_then(|s| s.to_str()) == Some(stem))
+    }
 }
 
 /// What a state's file name matches.
@@ -60,7 +74,7 @@ pub fn match_state(state: &Path, games: &[Candidate]) -> FilenameMatch {
     };
     let mut ids: Vec<i64> = games
         .iter()
-        .filter(|g| g.content.file_stem().and_then(|s| s.to_str()) == Some(stem))
+        .filter(|g| g.named(stem))
         .map(|g| g.id)
         .collect();
     let folder = state
