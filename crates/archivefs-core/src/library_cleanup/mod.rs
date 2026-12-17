@@ -263,70 +263,255 @@ pub fn summarize_library_cleanup(
 /// The most folders whose existence one summary checks.
 const MAX_FOLDERS_CHECKED: usize = 2000;
 
-/// What applying `group` would do. Reads only.
+/// The pairs a group would combine, from a fresh classification, in a fixed
+/// order. Only pairs the classification calls clear are ever included.
+fn pairs_for(
+    db: &Database,
+    group: CleanupGroup,
+) -> Result<(
+    Vec<crate::database::combine_records::CombinePair>,
+    Vec<CombinePair>,
+)> {
+    use crate::database::combine_records::CombinePair as Pair;
+    if !matches!(group, CleanupGroup::RelocatedClear | CleanupGroup::All) {
+        return Err(ArchiveFsError::Config(
+            "Removing records of missing files is not available here yet. Nothing was changed."
+                .into(),
+        ));
+    }
+    let (rows, active, _) = relocation::load_rows(db)?;
+    let found = relocation::classify(&rows, &active);
+    let by_id: std::collections::HashMap<i64, &relocation::Row> =
+        rows.iter().map(|row| (row.id, row)).collect();
+    let mut pairs: Vec<Pair> = found
+        .clear
+        .iter()
+        .map(|m| Pair {
+            old: m.old,
+            twin: m.twin,
+        })
+        .collect();
+    pairs.sort_by_key(|p| (p.old, p.twin));
+    let sample = found
+        .clear
+        .iter()
+        .take(SAMPLE_PAIRS)
+        .filter_map(|pair| {
+            let (old, twin) = (by_id.get(&pair.old)?, by_id.get(&pair.twin)?);
+            Some(CombinePair {
+                old_path: old.path.clone(),
+                new_path: twin.path.clone(),
+                size_bytes: twin.size.unwrap_or(0),
+                modified_unix: twin.modified.unwrap_or(0),
+                reason: pair.basis.label().to_string(),
+            })
+        })
+        .collect();
+    Ok((pairs, sample))
+}
+
+fn token_of(pairs: &[crate::database::combine_records::CombinePair]) -> PlanToken {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for pair in pairs {
+        digest.update(pair.old.to_le_bytes());
+        digest.update(pair.twin.to_le_bytes());
+    }
+    PlanToken(
+        digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// What applying `group` would do. Reads only. Today only moved games (the
+/// clear pairs) can be applied; the other groups say so.
 pub fn preview_cleanup(
-    _db: &Database,
+    db: &Database,
     _gate: &PathGate,
     group: CleanupGroup,
     _cancel: &AtomicBool,
 ) -> Result<CleanupPlan> {
+    let (pairs, sample) = pairs_for(db, group)?;
     Ok(CleanupPlan {
         group,
-        counts: CleanupCounts::default(),
-        sample: Vec::new(),
-        token: PlanToken::default(),
+        counts: CleanupCounts {
+            remove: 0,
+            combine: pairs.len(),
+            keep: 0,
+        },
+        sample,
+        token: token_of(&pairs),
     })
 }
 
 /// Applies a previewed plan: one verified backup first, batches, cancellable
-/// between batches, receipt for Undo.
+/// between batches, receipt for Undo. The plan is re-derived from the
+/// library as it is now and refused if it differs from what was reviewed.
+/// Game files, saves and archives are never touched.
 pub fn apply_cleanup(
-    _db: &mut Database,
-    _plan: &CleanupPlan,
-    _progress: &mut dyn FnMut(CleanupProgress),
-    _cancel: &AtomicBool,
+    db: &mut Database,
+    plan: &CleanupPlan,
+    progress: &mut dyn FnMut(CleanupProgress),
+    cancel: &AtomicBool,
 ) -> Result<CleanupReceipt> {
-    Err(not_available())
+    let (pairs, _) = pairs_for(db, plan.group)?;
+    if token_of(&pairs) != plan.token {
+        return Err(ArchiveFsError::Config(
+            "The library changed since you looked. Nothing was changed; look again.".into(),
+        ));
+    }
+    if pairs.is_empty() {
+        return Err(ArchiveFsError::Config(
+            "There is nothing to combine. Nothing was changed.".into(),
+        ));
+    }
+    progress(CleanupProgress {
+        done: 0,
+        total: pairs.len(),
+        step: "Making a safe copy of your library database",
+    });
+    let backup = crate::database::create_verified_library_backup(db.path(), "clean-up")?;
+    let total = pairs.len();
+    let result = db.combine_records(
+        &pairs,
+        &backup.backup_path,
+        &mut |done, total| {
+            progress(CleanupProgress {
+                done,
+                total,
+                step: "Combining records",
+            })
+        },
+        cancel,
+    )?;
+    let _ = total;
+    Ok(CleanupReceipt {
+        path: result.receipt_path,
+        backup: backup.backup_path,
+        removed: 0,
+        merged: result.combined,
+    })
 }
 
 /// Puts back what a receipt's apply changed.
 pub fn undo_cleanup(
-    _db: &mut Database,
-    _receipt: &CleanupReceipt,
+    db: &mut Database,
+    receipt: &CleanupReceipt,
     _cancel: &AtomicBool,
 ) -> Result<usize> {
-    Err(not_available())
+    db.undo_combine_records(&receipt.path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_unfinished_apply_path_refuses_and_the_page_is_told_to_hide_its_buttons() {
-        assert!(!cleanup_available());
+    /// Eight games in a folder that is then renamed, all with one platform
+    /// recorded, so every moved game has one clear twin.
+    fn renamed_folder_library() -> (tempfile::TempDir, Database, std::path::PathBuf) {
+        use crate::{Config, scan_and_persist};
+        use std::fs;
         let dir = tempfile::tempdir().unwrap();
-        let mut db = Database::open_or_create(dir.path().join("db")).unwrap();
-        let cancel = AtomicBool::new(false);
-        let plan = preview_cleanup(&db, &PathGate::new(), CleanupGroup::All, &cancel).unwrap();
-        let refused = apply_cleanup(&mut db, &plan, &mut |_| {}, &cancel).unwrap_err();
-        assert!(
-            refused.to_string().contains(CLEANUP_NOT_AVAILABLE),
-            "{refused}"
-        );
-        assert!(
-            undo_cleanup(
-                &mut db,
-                &CleanupReceipt {
-                    path: PathBuf::new(),
-                    backup: PathBuf::new(),
-                    removed: 0,
-                    merged: 0,
-                },
-                &cancel
+        let root = dir.path().canonicalize().unwrap();
+        let games = root.join("games");
+        fs::create_dir_all(games.join("old-name")).unwrap();
+        for number in 0..8 {
+            fs::write(
+                games.join("old-name").join(format!("game {number}.zip")),
+                format!("game {number}"),
             )
-            .is_err()
+            .unwrap();
+        }
+        let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        let config = Config {
+            configured_source_roots: None,
+            source_folders: vec![games.clone()],
+            mount_root: root.join("mounts"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        scan_and_persist(&mut db, &config, "first").unwrap();
+        fs::rename(games.join("old-name"), games.join("new-name")).unwrap();
+        scan_and_persist(&mut db, &config, "second").unwrap();
+        db.connection_for_tests()
+            .execute(
+                "INSERT INTO platform_assignments (archive_id,platform,source,confidence,is_current,assigned_at) \
+                 SELECT id,'gb','folder_alias','high',1,'t' FROM archives",
+                [],
+            )
+            .unwrap();
+        (dir, db, games)
+    }
+
+    #[test]
+    fn moved_games_are_combined_with_one_backup_and_undo_puts_everything_back() {
+        let (_dir, mut db, games) = renamed_folder_library();
+        let cancel = AtomicBool::new(false);
+        let gate = PathGate::new();
+        let count = |db: &Database| -> i64 {
+            db.connection_for_tests()
+                .query_row("SELECT count(*) FROM archives", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&db), 16);
+        let files_before: Vec<_> = std::fs::read_dir(games.join("new-name"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+
+        let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+        assert_eq!(summary.relocated.clear, 8, "{summary:?}");
+        let plan = preview_cleanup(&db, &gate, CleanupGroup::RelocatedClear, &cancel).unwrap();
+        assert_eq!(plan.counts.combine, 8);
+        assert!(
+            plan.sample
+                .iter()
+                .all(|pair| pair.reason.contains("not proven"))
         );
+
+        // A plan for another state of the library is refused, nothing changes.
+        let mut stale = plan.clone();
+        stale.token = PlanToken("0".repeat(64));
+        assert!(apply_cleanup(&mut db, &stale, &mut |_| {}, &cancel).is_err());
+        assert_eq!(count(&db), 16);
+
+        let mut steps = Vec::new();
+        let receipt = apply_cleanup(&mut db, &plan, &mut |p| steps.push(p), &cancel).unwrap();
+        assert_eq!(receipt.merged, 8);
+        assert_eq!(count(&db), 8);
+        assert!(receipt.backup.exists(), "the one verified backup is named");
+        assert!(steps.iter().any(|p| p.step.contains("safe copy")));
+        // The moved folder's files were never touched.
+        let files_after: Vec<_> = std::fs::read_dir(games.join("new-name"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files_before.len(), files_after.len());
+        // Nothing is left to combine.
+        let again = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+        assert_eq!(again.relocated.clear, 0);
+
+        assert_eq!(undo_cleanup(&mut db, &receipt, &cancel).unwrap(), 8);
+        assert_eq!(count(&db), 16);
+    }
+
+    #[test]
+    fn groups_that_cannot_be_applied_yet_say_so_and_change_nothing() {
+        let (_dir, mut db, _games) = renamed_folder_library();
+        let cancel = AtomicBool::new(false);
+        let err = preview_cleanup(&db, &PathGate::new(), CleanupGroup::MissingFiles, &cancel)
+            .unwrap_err();
+        assert!(err.to_string().contains("Nothing was changed"), "{err}");
+        let plan = CleanupPlan {
+            group: CleanupGroup::ObsoleteRecords,
+            counts: CleanupCounts::default(),
+            sample: Vec::new(),
+            token: PlanToken::default(),
+        };
+        assert!(apply_cleanup(&mut db, &plan, &mut |_| {}, &cancel).is_err());
     }
 
     #[test]

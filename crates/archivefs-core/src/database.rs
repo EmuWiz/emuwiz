@@ -152,8 +152,8 @@ mod collection_records;
 #[path = "database/disc_order_tests.rs"]
 mod disc_order_tests;
 pub use collection_records::{CollectionRecordRow, CollectionSourceFolder};
-pub(crate) mod forget_missing;
 pub(crate) mod combine_records;
+pub(crate) mod forget_missing;
 pub(crate) mod platform_corrections;
 pub use platform_corrections::{
     AssignmentBinding, PlatformCorrectionCandidate, PlatformCorrectionGroup,
@@ -1738,6 +1738,11 @@ impl Database {
     }
 
     /// The path this database was opened from.
+    #[cfg(test)]
+    pub(crate) fn connection_for_tests(&self) -> &Connection {
+        &self.connection
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
