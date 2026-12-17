@@ -530,6 +530,39 @@ impl DatCataloguePickerState {
     }
 }
 
+/// Gives every enabled catalogue that has no current verdict one, and saves
+/// it, so it is never left out of a check for want of a button press. Runs on
+/// the caller's worker thread (never the GUI thread). Returns what was found;
+/// a failure to read the list is not an error here, the caller's own load
+/// reports it.
+pub(crate) fn check_unchecked_catalogues(
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(&str),
+) -> Option<archivefs_core::dat::sources::auto_validate::AutoValidation> {
+    let path = default_dat_sources_config_path().ok()?;
+    archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
+        &path,
+        archivefs_core::dat::limits::DatLimits::default(),
+        cancel,
+        progress,
+    )
+    .ok()
+}
+
+/// Once per run, shortly after the app starts, checks the catalogues nobody
+/// has checked yet on a background thread.
+pub(crate) fn check_unchecked_catalogues_at_startup() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("catalogue-startup-check".into())
+            .spawn(|| {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let _ = check_unchecked_catalogues(&cancel, &mut |_| {});
+            });
+    });
+}
+
 pub(crate) fn load_inventory_snapshot() -> archivefs_core::Result<CatalogueInventorySnapshot> {
     let local_path = default_dat_sources_config_path()?;
     let local_config = load_dat_sources_config_from(&local_path)?;

@@ -37,6 +37,7 @@
 //! removes a registry entry and nothing else.
 
 pub mod audit_cache;
+pub mod auto_validate;
 pub mod audit_run;
 pub mod audit_targets;
 pub mod config;

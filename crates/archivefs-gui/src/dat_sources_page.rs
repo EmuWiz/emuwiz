@@ -3394,6 +3394,11 @@ pub(crate) struct DatSourcesPageState {
     /// run, this session. `None` until one has run at least once, and reset
     /// to `None` at the start of the next run and on Revert.
     last_validate_all_summary: Option<ValidateAllSummary>,
+    /// How many catalogues were registered when the automatic check last
+    /// looked: it looks again only when that number changes (an import).
+    auto_validation_looked_at: Option<usize>,
+    /// The running validation was started automatically (not by a button).
+    auto_validating: bool,
     audit: Option<Box<DatAuditOutcome>>,
     audit_error: Option<String>,
     /// What the last audit skipped on remote storage, and how to run that
@@ -3730,6 +3735,8 @@ impl DatSourcesPageState {
             validations: BTreeMap::new(),
             diagnostic_groups: BTreeMap::new(),
             last_validate_all_summary: None,
+            auto_validation_looked_at: None,
+            auto_validating: false,
             audit: None,
             audit_error: None,
             remote_offer: None,
@@ -4178,11 +4185,13 @@ impl DatSourcesPageState {
         // Surface (and reconcile) interrupted transactions on every frame so the
         // recovery banner appears as soon as the page is entered.
         self.refresh_recovery();
+        changed |= self.auto_validate_unchecked();
         let Some(job) = self.job.as_mut() else {
             return changed;
         };
         let mut finished = false;
         let mut arcade_setup_ready = false;
+        let mut auto_validation_ready = false;
         // Read the clock once per drain pass. Every queued message was produced
         // between this pass and the last one, so they all share one elapsed
         // value; timestamping each message afresh would make a drained backlog
@@ -4337,6 +4346,9 @@ impl DatSourcesPageState {
                         // owns the checked drafts again.
                         arcade_setup_ready = true;
                     }
+                    if std::mem::take(&mut self.auto_validating) {
+                        auto_validation_ready = true;
+                    }
                     changed = true;
                     finished = true;
                 }
@@ -4455,6 +4467,11 @@ impl DatSourcesPageState {
             self.job = None;
             if arcade_setup_ready {
                 self.finish_arcade_setup();
+            }
+            if auto_validation_ready {
+                // The check only recorded each catalogue's health; save it so
+                // verification elsewhere sees the catalogues as checked.
+                self.save();
             }
         }
         changed
@@ -6319,6 +6336,9 @@ impl DatSourcesPageState {
                 self.managed_statuses
                     .insert(managed_source_key(&message.source_id), status);
                 self.managed_job = None;
+                // A download or update finished: look again for catalogues
+                // that now need their check.
+                self.auto_validation_looked_at = None;
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
@@ -6884,6 +6904,34 @@ impl DatSourcesPageState {
             platform_display,
             bulk: None,
         });
+    }
+
+    /// Checks the catalogues that have never been checked, or changed since,
+    /// whenever the number registered changes: an unchecked catalogue cannot be used for verifying
+    /// a game, and nobody should have to know that. A failure stays visible
+    /// on its row for a person to look at. Waits while anything else runs or
+    /// unsaved edits exist.
+    fn auto_validate_unchecked(&mut self) -> bool {
+        if self.is_busy() || self.is_dirty() {
+            return false;
+        }
+        let registered = self.draft.entries().len();
+        if self.auto_validation_looked_at == Some(registered) {
+            return false;
+        }
+        self.auto_validation_looked_at = Some(registered);
+        let unchecked = self.draft.sorted_all().into_iter().any(|entry| {
+            entry.kind == DatSourceKind::File
+                && entry.enabled
+                && (entry.health.current_header().is_none()
+                    || entry.health.is_stale_for(&entry.path, entry.kind))
+        });
+        if !unchecked {
+            return false;
+        }
+        self.start_validate_matching(true);
+        self.auto_validating = self.job.is_some();
+        self.auto_validating
     }
 
     /// Validates every currently configured source, sequentially, on one
