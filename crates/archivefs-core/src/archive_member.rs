@@ -565,7 +565,7 @@ pub fn resolve_member(
                 .is_some_and(|extension| platform.accepts_extension(&extension))
         })
         .collect();
-    let playable = without_covered_tracks(playable);
+    let playable = without_covered_tracks(playable, &listing.members);
     if playable.is_empty() {
         return Err(Unresolved::NoPlayableMember {
             platform: platform.display_name.to_string(),
@@ -667,7 +667,22 @@ pub fn resolve_member(
 
 /// A playlist stands for the discs it lists, and a disc sheet for its track
 /// files, so those are not separate games.
-fn without_covered_tracks(playable: Vec<&MemberInfo>) -> Vec<&MemberInfo> {
+fn without_covered_tracks<'a>(
+    playable: Vec<&'a MemberInfo>,
+    all: &'a [MemberInfo],
+) -> Vec<&'a MemberInfo> {
+    // A playlist is not one of the platform's own extensions, but where the
+    // platform's discs are in the archive it is the game that lists them.
+    if !playable.is_empty() {
+        let playlists: Vec<&MemberInfo> = all
+            .iter()
+            .filter(|member| member.usable_file() && safe_member_name(&member.name))
+            .filter(|member| member.extension().as_deref() == Some("m3u"))
+            .collect();
+        if !playlists.is_empty() {
+            return playlists;
+        }
+    }
     let has = |extensions: &[&str]| {
         playable.iter().any(|member| {
             member
