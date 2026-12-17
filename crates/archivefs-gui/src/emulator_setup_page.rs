@@ -694,6 +694,20 @@ pub(crate) fn show(
         // `ui.horizontal`). Top-aligning the row is the actual fix: shorter
         // cards keep their own natural height, but every card's *top* edge
         // now lines up with the rest of its row.
+        // Every card in a row is as tall as the tallest one (measured on the
+        // previous frame from each card's own content, so an expanded card
+        // grows the row and collapsing it shrinks the row again).
+        let row_key = egui::Id::new((
+            "emulator-card-row",
+            row.first().map(|c| (c.adapter_id, c.platform_id)),
+        ));
+        let row_height: f32 = (0..row.len())
+            .map(|i| {
+                ui.ctx()
+                    .data(|d| d.get_temp::<f32>(row_key.with(i)))
+                    .unwrap_or(0.0)
+            })
+            .fold(96.0, f32::max);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
             // Centre each row, including a short final row, without forcing a
             // single candidate to claim the entire content width.
@@ -712,7 +726,8 @@ pub(crate) fn show(
                         if focused {
                             ui.scroll_to_cursor(Some(egui::Align::Center));
                         }
-                        widgets::aligned_card(ui, grid.card_width, 96.0, |ui| {
+                        widgets::aligned_card(ui, grid.card_width, row_height, |ui| {
+                            let natural = ui.scope(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(candidate.name).strong());
                                 let label = if simple { match candidate.state {
@@ -766,6 +781,8 @@ pub(crate) fn show(
                                 });
                             }
                             });
+                            }).response.rect.height();
+                            ui.ctx().data_mut(|d| d.insert_temp(row_key.with(index), natural));
                         });
                     },
                 );
