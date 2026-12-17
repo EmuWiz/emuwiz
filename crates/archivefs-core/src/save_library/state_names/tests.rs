@@ -61,8 +61,13 @@ fn a_unique_name_matches_and_several_games_are_ambiguous() {
         match_state(Path::new("/states/Mario.state"), &games),
         FilenameMatch::Unmatched
     );
+    // A battery save is named after its game like a state is (since #1088).
     assert_eq!(
         match_state(Path::new("/states/Zelda.srm"), &games),
+        FilenameMatch::Ambiguous(vec![1, 2])
+    );
+    assert_eq!(
+        match_state(Path::new("/states/Mario.srm"), &games),
         FilenameMatch::Unmatched
     );
 }
