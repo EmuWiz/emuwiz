@@ -19,7 +19,9 @@
 //!   another: ambiguous, so refused rather than normalised);
 //! - it contains no `*` or `?`, the characters 7-Zip's name matching treats
 //!   as wildcards, and no leading `-` (which 7-Zip would read as a switch
-//!   without `--`; the backends pass `--`, this is defence in depth);
+//!   without `--`; the backends pass `--`, this is defence in depth), and no
+//!   leading `@` (7-Zip reads that as a list file; `--` is not relied on to
+//!   stop it);
 //! - it is relative: no leading `/`, no `X:` drive prefix in any component;
 //! - every `/`-separated component is a plain name: not empty (no `//`, no
 //!   trailing `/`), not `.` and not `..`. Nothing is normalised away; a name
@@ -43,6 +45,8 @@ pub enum MemberNameRefusal {
     Backslash,
     WildcardCharacter,
     LeadingDash,
+    /// 7-Zip reads an argument starting with `@` as a list file.
+    LeadingAt,
     Absolute,
     DrivePrefix,
     EmptyComponent,
@@ -59,6 +63,7 @@ impl MemberNameRefusal {
             Self::Backslash => "the member name contains a backslash",
             Self::WildcardCharacter => "the member name contains a wildcard character (* or ?)",
             Self::LeadingDash => "the member name starts with a dash",
+            Self::LeadingAt => "the member name starts with @ (7-Zip reads that as a list file)",
             Self::Absolute => "the member name is absolute",
             Self::DrivePrefix => "the member name contains a drive prefix",
             Self::EmptyComponent => "the member name contains an empty path component",
@@ -87,6 +92,9 @@ pub fn check_member_name(name: &str) -> Result<(), MemberNameRefusal> {
     }
     if name.starts_with('-') {
         return Err(MemberNameRefusal::LeadingDash);
+    }
+    if name.starts_with('@') {
+        return Err(MemberNameRefusal::LeadingAt);
     }
     if name.starts_with('/') {
         return Err(MemberNameRefusal::Absolute);
@@ -173,6 +181,7 @@ mod tests {
             ("x?.bin", MemberNameRefusal::WildcardCharacter),
             ("*.bin", MemberNameRefusal::WildcardCharacter),
             ("-flag.bin", MemberNameRefusal::LeadingDash),
+            ("@list.txt", MemberNameRefusal::LeadingAt),
             ("/etc/passwd", MemberNameRefusal::Absolute),
             ("C:/x", MemberNameRefusal::DrivePrefix),
             ("z:x", MemberNameRefusal::DrivePrefix),

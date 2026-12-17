@@ -24,12 +24,17 @@
 //!
 //! # Encoded headers
 //!
-//! A 7z archive may store its real header in a packed/encrypted "encoded
-//! header" block whose decompressed size is not known until it is decoded.
-//! Because that expansion cannot be bounded without decoding, the probe
-//! refuses every archive with an encoded header. This is a deliberate,
-//! permanent fail-closed restriction, not a gap to be lifted later; see the
-//! module doc of `sevenz.rs`.
+//! 7-Zip's default is to store the real header LZMA/LZMA2-packed behind a
+//! small "encoded header" record. The owner approved (2026-12-17) decoding it
+//! in the probe under hard caps, and nothing else: [`decode_encoded_header`]
+//! checks every declared size (packed, unpacked, dictionary, ratio) against
+//! its cap before reading or decoding anything, decodes at most the declared
+//! size plus one byte with a time limit and cancellation, requires the CRC to
+//! match, accepts exactly one LZMA or LZMA2 stream (no encryption, no coder
+//! chain, no further encoded header inside), and the decoded bytes are then
+//! parsed and limit-checked exactly like a plain header. Anything over a cap
+//! is refused, never truncated; a refusal never leaves a decoder or the
+//! upstream parser constructed.
 //!
 //! # The start-header CRC check is load-bearing
 //!
@@ -94,8 +99,28 @@ pub enum PreflightRefusal {
         major: u8,
         minor: u8,
     },
-    /// The real header is stored packed/encrypted and cannot be bounded.
-    EncodedHeader,
+    /// The real header is stored packed, in a form the bounded decoder does
+    /// not take: encrypted, another method, several streams or folders, a
+    /// chain of coders, or an encoded header inside an encoded header.
+    EncodedHeaderUnsupported {
+        detail: &'static str,
+    },
+    /// The packed or unpacked size, or the dictionary, of the encoded header
+    /// is over its cap. Never truncated: refused.
+    EncodedHeaderTooLarge {
+        what: &'static str,
+        size: u64,
+        limit: u64,
+    },
+    /// Decoding the encoded header took longer than allowed.
+    HeaderDecodeTimeExceeded {
+        millis: u64,
+    },
+    /// The encoded header does not decode to what it declares: corrupt data,
+    /// more or fewer bytes than declared, or a checksum that does not match.
+    HeaderDecodeFailed {
+        detail: &'static str,
+    },
     /// A read went past the end of the file or the bounded header buffer.
     Truncated,
     NextHeaderTooLarge {
@@ -211,6 +236,8 @@ struct FolderInfo {
     unpack_sizes: Vec<u64>,
     num_unpack_sub_streams: usize,
     has_crc: bool,
+    /// The folder's stored CRC32, when it has one.
+    crc: u32,
 }
 
 impl FolderInfo {
@@ -302,11 +329,24 @@ pub fn preflight_sevenz<R: Read + Seek>(
         });
     }
 
-    let geometry = ArchiveGeometry {
+    let mut geometry = ArchiveGeometry {
         file_len: reader_len,
         next_header_pos,
         next_header_end: header_end,
     };
+    // A 7z written with 7-Zip's default settings keeps its real header packed
+    // behind a small "encoded header" record. It is decoded here under hard
+    // caps (packed size, unpacked size, dictionary, time, ratio) and the
+    // result is parsed and limit-checked exactly like a plain header, so
+    // nothing the upstream parser later decodes was not already bounded.
+    // One layer only: an encoded header inside the decoded one is refused.
+    if header.first() == Some(&K_ENCODED_HEADER) {
+        let decoded = decode_encoded_header(reader, &header, limits, &geometry, cancel)?;
+        // The packed header and its record are not file data: packed
+        // streams of the archive may not overlap them.
+        geometry.next_header_pos = decoded.pack_start;
+        header = decoded.bytes;
+    }
     let mut cursor = HeaderCursor::new(&header);
     let info = parse_header(&mut cursor, limits, &geometry, cancel)?;
     if !cursor.is_exhausted() {
@@ -317,6 +357,231 @@ pub fn preflight_sevenz<R: Read + Seek>(
     Ok(info)
 }
 
+/// The 7z method id of AES-256 + SHA-256.
+const ID_AES: &[u8] = &[0x06, 0xF1, 0x07, 0x01];
+
+/// An encoded header, decoded: its plain bytes and where its packed data
+/// starts in the file.
+struct DecodedHeader {
+    bytes: Vec<u8>,
+    pack_start: u64,
+}
+
+/// Reads the encoded-header record `stub`, checks every declared size against
+/// its cap BEFORE reading or decoding anything, then decodes the packed header
+/// with a hard limit on output and time and checks its CRC.
+///
+/// Refuses (never truncates) when: the record is not exactly one LZMA or LZMA2
+/// stream in one folder without a coder chain, bind pair or encryption; its
+/// packed size, unpacked size or dictionary is over its cap; it expands more
+/// than the archive-wide ratio; its packed data is outside the file or
+/// overlaps the next header; it decodes to more or fewer bytes than declared;
+/// the CRC does not match; it takes too long; or the decoder fails or panics.
+fn decode_encoded_header<R: Read + Seek>(
+    reader: &mut R,
+    stub: &[u8],
+    limits: &ArchiveLimits,
+    geometry: &ArchiveGeometry,
+    cancel: &AtomicBool,
+) -> Result<DecodedHeader, PreflightRefusal> {
+    let started = std::time::Instant::now();
+    let mut cursor = HeaderCursor::new(stub);
+    if cursor.read_u8()? != K_ENCODED_HEADER {
+        return Err(PreflightRefusal::Malformed {
+            detail: "expected an encoded header",
+        });
+    }
+    let mut nid = cursor.read_u8()?;
+    let mut pack_sizes: Vec<u64> = Vec::new();
+    let mut pack_pos = 0_u64;
+    if nid == K_PACK_INFO {
+        pack_pos = parse_pack_info(&mut cursor, limits, &mut pack_sizes, cancel)?;
+        nid = cursor.read_u8()?;
+    }
+    let mut folders: Vec<FolderInfo> = Vec::new();
+    if nid == K_UNPACK_INFO {
+        parse_unpack_info(&mut cursor, limits, &mut folders, cancel)?;
+        nid = cursor.read_u8()?;
+    }
+    if nid != K_END || !cursor.is_exhausted() {
+        return Err(PreflightRefusal::Malformed {
+            detail: "bad encoded-header record",
+        });
+    }
+    let unsupported = |detail| PreflightRefusal::EncodedHeaderUnsupported { detail };
+    let ([packed_size], [folder]) = (pack_sizes.as_slice(), folders.as_slice()) else {
+        return Err(unsupported("more or fewer than one packed header stream"));
+    };
+    let [coder] = folder.coders.as_slice() else {
+        return Err(unsupported("a chain of coders for the header"));
+    };
+    if !folder.bind_pairs.is_empty()
+        || coder.num_in_streams != 1
+        || coder.num_out_streams != 1
+        || folder.unpack_sizes.len() != 1
+    {
+        return Err(unsupported("an unusual coder layout for the header"));
+    }
+    if coder.id.as_slice() == ID_AES {
+        return Err(unsupported("encrypted"));
+    }
+    let is_lzma = coder.id.as_slice() == ID_LZMA;
+    if !is_lzma && coder.id.as_slice() != ID_LZMA2 {
+        return Err(unsupported("a header method other than LZMA or LZMA2"));
+    }
+    if !folder.has_crc {
+        return Err(unsupported("a header with no checksum"));
+    }
+    let packed_size = *packed_size;
+    let unpacked_size = folder.unpack_size();
+
+    // Caps first: nothing is read or allocated until all of them hold.
+    if packed_size == 0 || unpacked_size == 0 {
+        return Err(PreflightRefusal::Malformed {
+            detail: "an empty encoded header",
+        });
+    }
+    if packed_size > limits.max_encoded_header_packed_bytes as u64 {
+        return Err(PreflightRefusal::EncodedHeaderTooLarge {
+            what: "packed header",
+            size: packed_size,
+            limit: limits.max_encoded_header_packed_bytes as u64,
+        });
+    }
+    if unpacked_size > limits.max_header_bytes as u64 {
+        return Err(PreflightRefusal::EncodedHeaderTooLarge {
+            what: "unpacked header",
+            size: unpacked_size,
+            limit: limits.max_header_bytes as u64,
+        });
+    }
+    if ratio_exceeded(unpacked_size, packed_size, limits.max_compression_ratio) {
+        return Err(PreflightRefusal::CompressionRatioExceeded {
+            unpack: unpacked_size,
+            pack: packed_size,
+            ratio: limits.max_compression_ratio,
+        });
+    }
+    let dictionary = if is_lzma {
+        lzma_dictionary_size(&coder.props)
+    } else {
+        lzma2_dictionary_size(&coder.props)
+    }
+    .map_err(|detail| PreflightRefusal::Malformed { detail })?;
+    if u64::from(dictionary) > limits.max_encoded_header_dictionary_bytes {
+        return Err(PreflightRefusal::EncodedHeaderTooLarge {
+            what: "header dictionary",
+            size: u64::from(dictionary),
+            limit: limits.max_encoded_header_dictionary_bytes,
+        });
+    }
+    let pack_start = SIGNATURE_HEADER_SIZE
+        .checked_add(pack_pos)
+        .ok_or(PreflightRefusal::ArithmeticOverflow)?;
+    let pack_end = pack_start
+        .checked_add(packed_size)
+        .ok_or(PreflightRefusal::ArithmeticOverflow)?;
+    if pack_end > geometry.next_header_pos {
+        // Outside the file, or running into the record that names it.
+        return Err(PreflightRefusal::Malformed {
+            detail: "the packed header is not before the next header",
+        });
+    }
+
+    let mut packed = vec![0_u8; packed_size as usize];
+    match read_at_chunked(reader, pack_start, &mut packed, cancel) {
+        Ok(()) => {}
+        Err(ReadFailure::Cancelled) => return Err(PreflightRefusal::Cancelled),
+        Err(ReadFailure::Io(detail)) => return Err(PreflightRefusal::Io(detail)),
+    }
+
+    // Distances in the stream cannot exceed what was decoded so far, which is
+    // at most `unpacked_size`: a window that large is enough, so the decoder
+    // never allocates more than the header's own size.
+    let window = u64::from(dictionary)
+        .min(unpacked_size.max(4096))
+        .min(u64::from(u32::MAX)) as u32;
+    let props = coder.props.clone();
+    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_bounded(
+            &packed,
+            is_lzma,
+            &props,
+            window,
+            unpacked_size,
+            started,
+            limits.max_encoded_header_decode_millis,
+            cancel,
+        )
+    }))
+    .unwrap_or(Err(PreflightRefusal::HeaderDecodeFailed {
+        detail: "the header decoder failed",
+    }))?;
+
+    let mut crc = Crc32::new();
+    crc.update(&decoded);
+    if crc.finish() != folder.crc {
+        return Err(PreflightRefusal::HeaderDecodeFailed {
+            detail: "the decoded header does not match its checksum",
+        });
+    }
+    Ok(DecodedHeader {
+        bytes: decoded,
+        pack_start,
+    })
+}
+
+/// Decodes at most `unpacked_size + 1` bytes, in chunks, checking time and
+/// cancellation per chunk; any size other than `unpacked_size` is refused.
+#[allow(clippy::too_many_arguments)]
+fn decode_bounded(
+    packed: &[u8],
+    is_lzma: bool,
+    props: &[u8],
+    window: u32,
+    unpacked_size: u64,
+    started: std::time::Instant,
+    millis: u64,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, PreflightRefusal> {
+    let failed = |detail| PreflightRefusal::HeaderDecodeFailed { detail };
+    let input = std::io::Cursor::new(packed);
+    let mut decoder: Box<dyn Read + '_> = if is_lzma {
+        let first = *props.first().ok_or(failed("missing LZMA properties"))?;
+        Box::new(
+            lzma_rust2::LzmaReader::new_with_props(input, unpacked_size, first, window, None)
+                .map_err(|_| failed("the header is not valid LZMA data"))?,
+        )
+    } else {
+        Box::new(lzma_rust2::Lzma2Reader::new(input, window, None))
+    };
+    let mut decoder = (&mut decoder).take(unpacked_size.saturating_add(1));
+    let mut out = Vec::with_capacity(unpacked_size as usize);
+    let mut buffer = vec![0_u8; ARCHIVE_HASH_CHUNK_BYTES.min(64 * 1024)];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PreflightRefusal::Cancelled);
+        }
+        if started.elapsed() >= std::time::Duration::from_millis(millis) {
+            return Err(PreflightRefusal::HeaderDecodeTimeExceeded { millis });
+        }
+        let count = decoder
+            .read(&mut buffer)
+            .map_err(|_| failed("the header is not valid compressed data"))?;
+        if count == 0 {
+            break;
+        }
+        out.extend_from_slice(&buffer[..count]);
+        if out.len() as u64 > unpacked_size {
+            return Err(failed("the header expands to more than it declares"));
+        }
+    }
+    if out.len() as u64 != unpacked_size {
+        return Err(failed("the header is shorter than it declares"));
+    }
+    Ok(out)
+}
+
 fn parse_header(
     cursor: &mut HeaderCursor<'_>,
     limits: &ArchiveLimits,
@@ -325,7 +590,9 @@ fn parse_header(
 ) -> Result<SevenZPreflightInfo, PreflightRefusal> {
     let mut nid = cursor.read_u8()?;
     if nid == K_ENCODED_HEADER {
-        return Err(PreflightRefusal::EncodedHeader);
+        return Err(PreflightRefusal::EncodedHeaderUnsupported {
+            detail: "an encoded header inside an encoded header",
+        });
     }
     if nid != K_HEADER {
         return Err(PreflightRefusal::Malformed {
@@ -514,7 +781,8 @@ fn parse_unpack_info(
         for (index, set) in bits.iter().enumerate() {
             if *set {
                 folders[index].has_crc = true;
-                cursor.skip(4)?;
+                let bytes = cursor.read_exact(4)?;
+                folders[index].crc = u32::from_le_bytes(bytes.try_into().unwrap());
             }
         }
         nid = cursor.read_u8()?;
@@ -683,6 +951,7 @@ fn parse_folder(
         unpack_sizes: Vec::new(),
         num_unpack_sub_streams: 1,
         has_crc: false,
+        crc: 0,
     })
 }
 
@@ -1361,4 +1630,496 @@ fn read_at_chunked<R: Read + Seek>(
         position += chunk;
     }
     Ok(())
+}
+
+/// Hostile and real encoded headers. Every refusal here is a cap or a
+/// consistency check in [`decode_encoded_header`]; a version without that
+/// check would accept the archive, run the decoder past its bound, or panic.
+#[cfg(test)]
+mod encoded_header_tests {
+    use super::*;
+
+    const LZMA2_64K: &[u8] = &[0x10];
+
+    fn varint(value: u64, out: &mut Vec<u8>) {
+        if value < 0x80 {
+            out.push(value as u8);
+        } else if value < 0x4000 {
+            out.push(0x80 | (value >> 8) as u8);
+            out.push(value as u8);
+        } else if value < 0x20_0000 {
+            out.push(0xC0 | (value >> 16) as u8);
+            out.extend_from_slice(&(value as u16).to_le_bytes());
+        } else if value < 0x1000_0000 {
+            out.push(0xE0 | (value >> 24) as u8);
+            out.extend_from_slice(&(value as u32).to_le_bytes()[..3]);
+        } else if value < 0x8_0000_0000 {
+            out.push(0xF0 | (value >> 32) as u8);
+            out.extend_from_slice(&(value as u32).to_le_bytes());
+        } else {
+            out.push(0xFF);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn crc_of(bytes: &[u8]) -> u32 {
+        let mut crc = Crc32::new();
+        crc.update(bytes);
+        crc.finish()
+    }
+
+    /// `data` as an LZMA2 stream of stored (uncompressed) chunks.
+    fn lzma2_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (index, chunk) in data.chunks(60_000).enumerate() {
+            out.push(if index == 0 { 0x01 } else { 0x02 });
+            out.extend_from_slice(&((chunk.len() - 1) as u16).to_be_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out.push(0x00);
+        out
+    }
+
+    struct Record<'a> {
+        pack_pos: u64,
+        pack_size: u64,
+        method: &'a [u8],
+        props: &'a [u8],
+        unpack: u64,
+        crc: Option<u32>,
+    }
+
+    fn stub(record: &Record<'_>) -> Vec<u8> {
+        let mut out = vec![K_ENCODED_HEADER, K_PACK_INFO];
+        varint(record.pack_pos, &mut out);
+        varint(1, &mut out);
+        out.push(K_SIZE);
+        varint(record.pack_size, &mut out);
+        out.push(K_END);
+        out.extend_from_slice(&[K_UNPACK_INFO, K_FOLDER]);
+        varint(1, &mut out);
+        out.push(0); // not external
+        varint(1, &mut out); // one coder
+        out.push(record.method.len() as u8 | 0x20);
+        out.extend_from_slice(record.method);
+        varint(record.props.len() as u64, &mut out);
+        out.extend_from_slice(record.props);
+        out.push(K_CODERS_UNPACK_SIZE);
+        varint(record.unpack, &mut out);
+        if let Some(crc) = record.crc {
+            out.extend_from_slice(&[K_CRC, 1]);
+            out.extend_from_slice(&crc.to_le_bytes());
+        }
+        out.extend_from_slice(&[K_END, K_END]);
+        out
+    }
+
+    /// A 7z file: start header, `packed`, then `next_header`.
+    fn archive(packed: &[u8], next_header: &[u8]) -> Vec<u8> {
+        let mut file = Vec::new();
+        file.extend_from_slice(SEVEN_Z_SIGNATURE);
+        file.extend_from_slice(&[0, 4]);
+        file.extend_from_slice(&[0; 4]);
+        file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        file.extend_from_slice(&(next_header.len() as u64).to_le_bytes());
+        file.extend_from_slice(&crc_of(next_header).to_le_bytes());
+        file.extend_from_slice(packed);
+        file.extend_from_slice(next_header);
+        let start = crc_of(&file[12..32]);
+        file[8..12].copy_from_slice(&start.to_le_bytes());
+        file
+    }
+
+    fn run(file: &[u8], limits: &ArchiveLimits) -> Result<SevenZPreflightInfo, PreflightRefusal> {
+        let mut reader = std::io::Cursor::new(file.to_vec());
+        preflight_sevenz(
+            &mut reader,
+            file.len() as u64,
+            limits,
+            &AtomicBool::new(false),
+        )
+    }
+
+    /// An archive whose real header is `decoded`, packed as stored LZMA2.
+    fn encoded(decoded: &[u8]) -> Vec<u8> {
+        let packed = lzma2_stored(decoded);
+        archive(
+            &packed,
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: packed.len() as u64,
+                method: ID_LZMA2,
+                props: LZMA2_64K,
+                unpack: decoded.len() as u64,
+                crc: Some(crc_of(decoded)),
+            }),
+        )
+    }
+
+    #[test]
+    fn a_header_that_expands_past_its_declared_size_is_refused() {
+        let real = vec![7_u8; 2_000];
+        let packed = lzma2_stored(&real);
+        let file = archive(
+            &packed,
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: packed.len() as u64,
+                method: ID_LZMA2,
+                props: LZMA2_64K,
+                unpack: 100, // lies: it is 2000
+                crc: Some(crc_of(&real[..100])),
+            }),
+        );
+        assert_eq!(
+            run(&file, &ArchiveLimits::default()),
+            Err(PreflightRefusal::HeaderDecodeFailed {
+                detail: "the header expands to more than it declares"
+            })
+        );
+    }
+
+    #[test]
+    fn a_header_shorter_than_it_declares_is_refused() {
+        let real = vec![7_u8; 50];
+        let packed = lzma2_stored(&real);
+        let file = archive(
+            &packed,
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: packed.len() as u64,
+                method: ID_LZMA2,
+                props: LZMA2_64K,
+                unpack: 100,
+                crc: Some(0),
+            }),
+        );
+        assert!(matches!(
+            run(&file, &ArchiveLimits::default()),
+            Err(PreflightRefusal::HeaderDecodeFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_header_whose_checksum_does_not_match_is_refused() {
+        let real = vec![1_u8; 64];
+        let packed = lzma2_stored(&real);
+        let file = archive(
+            &packed,
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: packed.len() as u64,
+                method: ID_LZMA2,
+                props: LZMA2_64K,
+                unpack: 64,
+                crc: Some(crc_of(&real) ^ 1),
+            }),
+        );
+        assert_eq!(
+            run(&file, &ArchiveLimits::default()),
+            Err(PreflightRefusal::HeaderDecodeFailed {
+                detail: "the decoded header does not match its checksum"
+            })
+        );
+    }
+
+    #[test]
+    fn a_header_declaring_more_than_the_cap_is_refused_before_anything_is_decoded() {
+        let limits = ArchiveLimits::default();
+        let packed = lzma2_stored(&[1, 2, 3]);
+        let file = archive(
+            &packed,
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: packed.len() as u64,
+                method: ID_LZMA2,
+                props: LZMA2_64K,
+                unpack: limits.max_header_bytes as u64 + 1,
+                crc: Some(0),
+            }),
+        );
+        assert!(matches!(
+            run(&file, &limits),
+            Err(PreflightRefusal::EncodedHeaderTooLarge {
+                what: "unpacked header",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_header_bomb_of_a_tiny_packed_stream_and_a_huge_declared_size_is_refused() {
+        let limits = ArchiveLimits::default();
+        let packed = lzma2_stored(&[0; 8]);
+        let file = archive(
+            &packed,
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: packed.len() as u64,
+                method: ID_LZMA2,
+                props: LZMA2_64K,
+                unpack: limits.max_header_bytes as u64, // within the cap, far over the ratio
+                crc: Some(0),
+            }),
+        );
+        assert!(matches!(
+            run(&file, &limits),
+            Err(PreflightRefusal::CompressionRatioExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn an_oversized_header_dictionary_is_refused() {
+        let packed = lzma2_stored(&[1; 32]);
+        let file = archive(
+            &packed,
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: packed.len() as u64,
+                method: ID_LZMA2,
+                props: &[0x28], // a 4 GiB dictionary
+                unpack: 32,
+                crc: Some(0),
+            }),
+        );
+        assert!(matches!(
+            run(&file, &ArchiveLimits::default()),
+            Err(PreflightRefusal::EncodedHeaderTooLarge {
+                what: "header dictionary",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_packed_header_over_the_cap_is_refused() {
+        let limits = ArchiveLimits::default();
+        let file = archive(
+            &[0, 0, 0, 0],
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: limits.max_encoded_header_packed_bytes as u64 + 1,
+                method: ID_LZMA2,
+                props: LZMA2_64K,
+                unpack: 10,
+                crc: Some(0),
+            }),
+        );
+        assert!(matches!(
+            run(&file, &limits),
+            Err(PreflightRefusal::EncodedHeaderTooLarge {
+                what: "packed header",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn packed_header_data_outside_the_file_or_over_the_next_header_is_refused() {
+        for pack_pos in [1_u64 << 40, 4] {
+            let packed = lzma2_stored(&[1; 16]);
+            let file = archive(
+                &packed,
+                &stub(&Record {
+                    pack_pos,
+                    pack_size: packed.len() as u64,
+                    method: ID_LZMA2,
+                    props: LZMA2_64K,
+                    unpack: 16,
+                    crc: Some(0),
+                }),
+            );
+            assert!(
+                matches!(
+                    run(&file, &ArchiveLimits::default()),
+                    Err(PreflightRefusal::Malformed { .. })
+                        | Err(PreflightRefusal::ArithmeticOverflow)
+                ),
+                "pack_pos {pack_pos}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_compressed_data_is_refused_without_a_panic() {
+        let garbage = [0xFF_u8, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88];
+        for method in [(ID_LZMA2, LZMA2_64K), (ID_LZMA, &[0x5D, 0, 0, 1, 0][..])] {
+            let file = archive(
+                &garbage,
+                &stub(&Record {
+                    pack_pos: 0,
+                    pack_size: garbage.len() as u64,
+                    method: method.0,
+                    props: method.1,
+                    unpack: 64,
+                    crc: Some(0),
+                }),
+            );
+            assert!(matches!(
+                run(&file, &ArchiveLimits::default()),
+                Err(PreflightRefusal::HeaderDecodeFailed { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn an_encoded_header_inside_an_encoded_header_is_refused() {
+        let file = encoded(&[K_ENCODED_HEADER, 0, 0, 0]);
+        assert_eq!(
+            run(&file, &ArchiveLimits::default()),
+            Err(PreflightRefusal::EncodedHeaderUnsupported {
+                detail: "an encoded header inside an encoded header"
+            })
+        );
+    }
+
+    #[test]
+    fn a_decoded_header_with_an_entry_count_bomb_is_refused() {
+        let mut header = vec![K_HEADER, K_FILES_INFO];
+        varint(1 << 40, &mut header);
+        header.push(K_END);
+        let file = encoded(&header);
+        assert!(matches!(
+            run(&file, &ArchiveLimits::default()),
+            Err(PreflightRefusal::TooManyFiles { .. })
+        ));
+    }
+
+    #[test]
+    fn encrypted_and_other_method_headers_are_refused() {
+        let packed = lzma2_stored(&[1; 16]);
+        for (method, expected) in [
+            (ID_AES, "encrypted"),
+            (&[0x04][..], "a header method other than LZMA or LZMA2"),
+        ] {
+            let file = archive(
+                &packed,
+                &stub(&Record {
+                    pack_pos: 0,
+                    pack_size: packed.len() as u64,
+                    method,
+                    props: &[0],
+                    unpack: 16,
+                    crc: Some(0),
+                }),
+            );
+            assert_eq!(
+                run(&file, &ArchiveLimits::default()),
+                Err(PreflightRefusal::EncodedHeaderUnsupported { detail: expected })
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_with_no_checksum_is_refused() {
+        let packed = lzma2_stored(&[1; 16]);
+        let file = archive(
+            &packed,
+            &stub(&Record {
+                pack_pos: 0,
+                pack_size: packed.len() as u64,
+                method: ID_LZMA2,
+                props: LZMA2_64K,
+                unpack: 16,
+                crc: None,
+            }),
+        );
+        assert!(matches!(
+            run(&file, &ArchiveLimits::default()),
+            Err(PreflightRefusal::EncodedHeaderUnsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn decoding_stops_when_time_runs_out_or_the_person_cancels() {
+        let real = vec![3_u8; 128];
+        let file = encoded(&real);
+        let no_time = ArchiveLimits {
+            max_encoded_header_decode_millis: 0,
+            ..ArchiveLimits::default()
+        };
+        assert_eq!(
+            run(&file, &no_time),
+            Err(PreflightRefusal::HeaderDecodeTimeExceeded { millis: 0 })
+        );
+        let packed = lzma2_stored(&real);
+        assert_eq!(
+            decode_bounded(
+                &packed,
+                false,
+                LZMA2_64K,
+                65_536,
+                128,
+                std::time::Instant::now(),
+                60_000,
+                &AtomicBool::new(true),
+            ),
+            Err(PreflightRefusal::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_real_encoded_header_from_the_archive_writer_is_decoded_and_checked() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.7z");
+        let mut writer = ArchiveWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
+        for (name, bytes) in [
+            ("a.sfc", &b"first game"[..]),
+            ("b.sfc", &b"second game"[..]),
+        ] {
+            let mut entry = ArchiveEntry::new_file(name);
+            entry.size = bytes.len() as u64;
+            writer
+                .push_archive_entry(entry, Some(std::io::Cursor::new(bytes)))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let info = run(&file, &ArchiveLimits::default()).unwrap();
+        assert_eq!(info.member_count, 2);
+        // And the upstream reader opens it afterwards.
+        let trusted = crate::safe_read::TrustedRoots::from_paths([dir.path()]);
+        let source = crate::dat::archive::sevenz::SevenZArchiveSource::open(
+            &path,
+            &trusted,
+            ArchiveLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(source.member_metadata().count(), 2);
+    }
+
+    #[test]
+    fn the_default_7zip_header_compression_is_opened_when_7zip_is_present() {
+        let Some(tool) = ["7z", "7zz", "7za"].into_iter().find(|tool| {
+            std::process::Command::new(tool)
+                .arg("i")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }) else {
+            assert!(
+                std::env::var_os("EMUWIZ_ALLOW_NO_7ZIP").is_some(),
+                "7-Zip is not installed; install it or set EMUWIZ_ALLOW_NO_7ZIP=1 to accept NOT RUN"
+            );
+            eprintln!("NOT RUN: real 7-Zip header test (7-Zip is not installed)");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Game.sfc"), vec![5_u8; 30_000]).unwrap();
+        std::fs::write(dir.path().join("readme.txt"), b"hello").unwrap();
+        let archive_path = dir.path().join("hc.7z");
+        let made = std::process::Command::new(tool)
+            .current_dir(dir.path())
+            .args(["a", "-bd", "-mhc=on"])
+            .arg(&archive_path)
+            .args(["Game.sfc", "readme.txt"])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let file = std::fs::read(&archive_path).unwrap();
+        assert_eq!(&file[..6], SEVEN_Z_SIGNATURE);
+        let info = run(&file, &ArchiveLimits::default()).unwrap();
+        assert_eq!(info.member_count, 2);
+    }
 }

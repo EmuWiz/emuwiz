@@ -391,7 +391,7 @@ fn unpack_sevenz(
     let trusted = TrustedRoots::from_paths([parent]);
     let mut source =
         SevenZArchiveSource::open(request.archive, &trusted, ArchiveLimits::default(), cancel)
-            .map_err(|error| StageError::Unreadable(format!("{error:?}")))?;
+            .map_err(|error| StageError::Unreadable(plain_7z_error(&error)))?;
     // The listing and this read must be of the same member.
     let listed = source
         .member_metadata()
@@ -426,9 +426,25 @@ fn unpack_sevenz(
                 size: member.size.unwrap_or(limit),
                 limit,
             },
-            MemberStreamError::Io(detail) => StageError::Unreadable(detail),
+            MemberStreamError::Io(_) => {
+                StageError::Unreadable("the 7z archive could not be read while unpacking".into())
+            }
         })?;
     collector.finish()
+}
+
+/// A sentence for a 7z failure (the detail is not shown to the person).
+fn plain_7z_error(error: &crate::dat::archive::ArchiveMemberSourceError) -> String {
+    use crate::dat::archive::ArchiveMemberSourceError as E;
+    match error {
+        E::Encrypted => "the 7z archive is password-protected",
+        E::Corrupt { .. } => "the 7z archive looks damaged",
+        E::RefusedLimits { .. } | E::Unsupported { .. } => {
+            "the 7z archive is larger or more complex than EmuWiz opens safely"
+        }
+        _ => "the 7z archive could not be read",
+    }
+    .to_string()
 }
 
 fn unpack_rar(
@@ -756,14 +772,7 @@ mod tests {
         request.expected = Some(&wanted);
         let error = stage(&request).unwrap_err();
         assert!(matches!(error, StageError::HashMismatch { .. }));
-        assert!(
-            !cache.join("content").exists()
-                || std::fs::read_dir(cache.join("content"))
-                    .unwrap()
-                    .next()
-                    .is_none(),
-            "a refused member is not kept"
-        );
+        assert_nothing_kept(&cache);
     }
 
     #[test]
@@ -827,6 +836,7 @@ mod tests {
             &mut |_, _| {},
         );
         assert_eq!(result, Err(StageError::Cancelled));
+        assert_nothing_kept(&cache);
     }
 
     #[test]
@@ -902,6 +912,23 @@ mod tests {
         );
     }
 
+    /// Nothing from a refused or stopped staging may stay in the cache: not a
+    /// finished file, not a half-written temporary one.
+    fn assert_nothing_kept(cache: &Path) {
+        for folder in ["content", "tmp"] {
+            let path = cache.join(folder);
+            if !path.exists() {
+                continue;
+            }
+            let left: Vec<_> = std::fs::read_dir(&path)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+            assert!(left.is_empty(), "{folder} still holds {left:?}");
+        }
+    }
+
     /// Bytes that do not compress, so a fixture is not mistaken for a bomb.
     fn noise(len: usize) -> Vec<u8> {
         let mut state = 0x2545_F491_4F6C_DD1D_u64;
@@ -935,7 +962,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         // A real 7-Zip archive: the readme comes before the game, solid.
         let Some(archive) = real_7zip(folder.path(), false) else {
-            return; // no 7-Zip here
+            return; // NOT RUN, announced and explicitly allowed
         };
         let before = std::fs::read(&archive).unwrap();
         let cache = folder.path().join("cache");
@@ -965,11 +992,7 @@ mod tests {
             stage(&request).unwrap_err(),
             StageError::HashMismatch { .. }
         ));
-        let content = cache.join("content");
-        assert!(
-            !content.exists() || std::fs::read_dir(&content).unwrap().next().is_none(),
-            "nothing is kept for a refused file"
-        );
+        assert_nothing_kept(&cache);
     }
 
     #[test]
@@ -983,16 +1006,29 @@ mod tests {
             stage(&request).unwrap_err(),
             StageError::TooLarge { .. }
         ));
+        assert_nothing_kept(&cache);
     }
 
-    /// Makes a 7z with the real 7-Zip, when it is installed (`None` if not).
+    /// Makes a 7z with the real 7-Zip. When 7-Zip is not installed this FAILS
+    /// (a skipped test would read as a pass); set `EMUWIZ_ALLOW_NO_7ZIP=1` to
+    /// accept that on a machine without it, which prints a NOT RUN marker and
+    /// returns `None`.
     fn real_7zip(dir: &Path, header_compression: bool) -> Option<PathBuf> {
         let tool = ["7z", "7zz", "7za"].into_iter().find(|tool| {
             std::process::Command::new(tool)
                 .arg("i")
                 .output()
                 .is_ok_and(|output| output.status.success())
-        })?;
+        });
+        let Some(tool) = tool else {
+            assert!(
+                std::env::var_os("EMUWIZ_ALLOW_NO_7ZIP").is_some(),
+                "7-Zip is not installed, so the real-7z tests cannot run; install it or set \
+                 EMUWIZ_ALLOW_NO_7ZIP=1 to accept NOT RUN"
+            );
+            eprintln!("NOT RUN: real 7-Zip tests (7-Zip is not installed)");
+            return None;
+        };
         std::fs::write(dir.join("Game.sfc"), noise(40_000)).unwrap();
         std::fs::write(dir.join("readme.txt"), noise(3_000)).unwrap();
         let archive = dir.join(if header_compression {
@@ -1023,7 +1059,7 @@ mod tests {
     fn a_real_7zip_archive_with_the_default_header_compression_says_why_not() {
         let folder = tempfile::tempdir().unwrap();
         let Some(archive) = real_7zip(folder.path(), true) else {
-            return; // no 7-Zip here
+            return; // NOT RUN, announced and explicitly allowed
         };
         // The hardened reader refuses a compressed header for good (its size
         // cannot be bounded before decoding); the person is told what to do.
@@ -1065,8 +1101,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, StageError::Cancelled);
-        let content = cache.join("content");
-        assert!(!content.exists() || std::fs::read_dir(&content).unwrap().next().is_none());
+        assert_nothing_kept(&cache);
     }
 
     #[test]
@@ -1117,6 +1152,7 @@ mod tests {
         assert!(matches!(error, StageError::Refused(_)), "{error:?}");
         assert!(!folder.path().parent().unwrap().join("escape.sfc").exists());
         assert!(!folder.path().join("escape.sfc").exists());
+        assert_nothing_kept(&cache);
     }
 
     #[test]

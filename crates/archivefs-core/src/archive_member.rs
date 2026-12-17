@@ -330,7 +330,7 @@ fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, boo
             crc32: None,
             is_dir: name.ends_with('/'),
             encrypted: false,
-            is_link: false,
+            is_link: source.member_is_link(index),
         });
     }
     Ok((members, truncated))
@@ -340,22 +340,27 @@ fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, boo
 fn sevenz_list_error(error: crate::dat::archive::ArchiveMemberSourceError) -> ListError {
     use crate::dat::archive::ArchiveMemberSourceError as E;
     match error {
-        E::Unsupported { detail } if detail.contains("encoded 7z header") => {
-            ListError::Unsupported(
-                "This 7z archive keeps its file list in a compressed header, which EmuWiz \
-                 does not open yet for safety. Extract it once, or re-save it with header \
-                 compression turned off (7-Zip: -mhc=off)."
-                    .into(),
-            )
+        E::Unsupported { detail } if detail.contains("7z header form") => ListError::Unsupported(
+            "This 7z archive stores its file list in a form EmuWiz does not open. Extract \
+                 it once with 7-Zip to use it."
+                .into(),
+        ),
+        E::Unsupported { .. } => {
+            ListError::Unsupported("EmuWiz cannot open this kind of 7z archive yet.".into())
         }
-        E::Unsupported { detail } => ListError::Unsupported(format!(
-            "EmuWiz cannot open this kind of 7z archive yet ({detail})."
-        )),
         E::Encrypted => ListError::Unsupported(
             "This 7z archive is password-protected, and EmuWiz never opens those.".into(),
         ),
         E::Cancelled => ListError::Unreadable("Opening the archive was stopped.".into()),
-        other => ListError::Unreadable(format!("{other:?}")),
+        E::RefusedLimits { .. } => ListError::Unsupported(
+            "This 7z archive is larger or more complex than EmuWiz opens safely. Extract it \
+             once with 7-Zip to use it."
+                .into(),
+        ),
+        E::Corrupt { .. } => ListError::Unreadable(
+            "This 7z archive looks damaged, so EmuWiz did not open it.".into(),
+        ),
+        _ => ListError::Unreadable("EmuWiz could not read this 7z archive.".into()),
     }
 }
 

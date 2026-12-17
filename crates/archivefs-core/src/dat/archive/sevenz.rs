@@ -11,11 +11,15 @@
 //! hard resource ceilings: next-header size, file/folder/coder/pack-stream
 //! counts, LZMA/LZMA2 dictionary declarations, per-folder solid-decode budget,
 //! decompression ratio, and the cumulative logical-byte budget. Archives that
-//! declare hostile values — including any archive with an **encoded header**
-//! (whose expansion cannot be bounded) — are refused **before** any large
-//! allocation inside `sevenz-rust2`, and cancellation is checked during the
-//! probe. The probe is deliberately not a complete decoder; it extracts only
-//! the resource-relevant facts.
+//! declare hostile values are refused **before** any large allocation inside
+//! `sevenz-rust2`, and cancellation is checked during the probe. An **encoded
+//! header** (7-Zip's default: the real header is stored LZMA/LZMA2-packed) is
+//! decoded by the probe itself under hard caps (packed size, unpacked size,
+//! dictionary, expansion ratio, time; output limited while decoding; CRC
+//! checked; one layer only; encrypted or exotic forms refused) and the
+//! decoded bytes are then limit-checked like a plain header. The probe is
+//! deliberately not a complete decoder; it extracts only the
+//! resource-relevant facts.
 //!
 //! After preflight passes, `ArchiveReader::new` runs with every
 //! attacker-controlled allocation already bounded by the configured limits
@@ -135,6 +139,8 @@ struct MemberMeta {
     name: String,
     logical_size: u64,
     is_nested: bool,
+    /// A symbolic link or reparse point (never staged as a regular file).
+    is_link: bool,
 }
 
 /// A bounded, read-only `.7z` archive source.
@@ -160,6 +166,12 @@ impl SevenZArchiveSource {
     /// Returns bounded member metadata without decoding member bytes.  This
     /// is used by universal ingestion to expose archive-member provenance;
     /// the same preflight and structural limits as verification still apply.
+    /// Whether member `index` (as listed by [`Self::member_metadata`]) is a
+    /// symbolic link.
+    pub fn member_is_link(&self, index: usize) -> bool {
+        self.members.get(index).is_some_and(|member| member.is_link)
+    }
+
     pub fn member_metadata(&self) -> impl Iterator<Item = (&str, u64)> {
         self.members
             .iter()
@@ -254,9 +266,22 @@ fn construct_reader(file: std::fs::File) -> Result<ArchiveReader<std::fs::File>,
 fn map_preflight_refusal(refusal: PreflightRefusal) -> ArchiveMemberSourceError {
     match refusal {
         PreflightRefusal::Cancelled => ArchiveMemberSourceError::Cancelled,
-        PreflightRefusal::EncodedHeader => ArchiveMemberSourceError::Unsupported {
-            detail: "encoded 7z header is not supported (its expansion cannot be bounded)"
-                .to_string(),
+        PreflightRefusal::EncodedHeaderUnsupported {
+            detail: "encrypted",
+        } => ArchiveMemberSourceError::Encrypted,
+        PreflightRefusal::EncodedHeaderUnsupported { detail } => {
+            ArchiveMemberSourceError::Unsupported {
+                detail: format!("7z header form not supported: {detail}"),
+            }
+        }
+        PreflightRefusal::EncodedHeaderTooLarge { .. }
+        | PreflightRefusal::HeaderDecodeTimeExceeded { .. } => {
+            ArchiveMemberSourceError::RefusedLimits {
+                reason: refusal_reason(&refusal),
+            }
+        }
+        PreflightRefusal::HeaderDecodeFailed { detail } => ArchiveMemberSourceError::Corrupt {
+            detail: detail.to_string(),
         },
         PreflightRefusal::NextHeaderTooLarge { .. }
         | PreflightRefusal::TooManyFiles { .. }
@@ -300,8 +325,11 @@ fn refusal_reason(refusal: &PreflightRefusal) -> &'static str {
         PreflightRefusal::LogicalBytesExceeded { .. } => "total logical budget",
         PreflightRefusal::MemberCountExceeded { .. } => "member count",
         PreflightRefusal::ArithmeticOverflow => "arithmetic overflow",
+        PreflightRefusal::EncodedHeaderTooLarge { what, .. } => what,
+        PreflightRefusal::HeaderDecodeTimeExceeded { .. } => "header decode time",
         PreflightRefusal::Cancelled
-        | PreflightRefusal::EncodedHeader
+        | PreflightRefusal::EncodedHeaderUnsupported { .. }
+        | PreflightRefusal::HeaderDecodeFailed { .. }
         | PreflightRefusal::BadSignature
         | PreflightRefusal::UnsupportedVersion { .. }
         | PreflightRefusal::Truncated
@@ -1174,8 +1202,19 @@ fn collect_members(archive: &Archive) -> Vec<MemberMeta> {
             name: file.name.clone(),
             logical_size: file.size,
             is_nested: is_nested_name(&file.name),
+            is_link: is_link_attributes(file.has_windows_attributes, file.windows_attributes),
         })
         .collect()
+}
+
+/// Whether 7z attributes mark a symlink: the Windows reparse-point bit, or
+/// the Unix extension (`0x8000` flag, mode in the high 16 bits) saying so.
+fn is_link_attributes(present: bool, attributes: u32) -> bool {
+    const REPARSE_POINT: u32 = 0x400;
+    const UNIX_EXTENSION: u32 = 0x8000;
+    present
+        && (attributes & REPARSE_POINT != 0
+            || (attributes & UNIX_EXTENSION != 0 && (attributes >> 16) & 0o170_000 == 0o120_000))
 }
 
 /// Whether a member name looks like a nested archive (by extension only).
@@ -2289,7 +2328,7 @@ mod tests {
     }
 
     #[test]
-    fn encoded_header_is_refused() {
+    fn a_garbage_encoded_header_is_refused_as_malformed() {
         let dir = tempdir().unwrap();
         let mut h = Vec::new();
         h.push(0x17); // K_ENCODED_HEADER
@@ -2297,15 +2336,18 @@ mod tests {
         let path = write_archive_bytes(dir.path(), "encoded.7z", &[], &h);
         let before = reader_new_calls();
         let err = preflight(&path, &ArchiveLimits::default()).unwrap_err();
-        assert_eq!(
-            err,
-            crate::dat::archive::sevenz_preflight::PreflightRefusal::EncodedHeader
+        assert!(
+            matches!(
+                err,
+                crate::dat::archive::sevenz_preflight::PreflightRefusal::Malformed { .. }
+            ),
+            "{err:?}"
         );
         assert_eq!(reader_new_calls(), before);
     }
 
     #[test]
-    fn encoded_header_archive_open_is_unsupported() {
+    fn a_garbage_encoded_header_archive_open_is_corrupt() {
         let dir = tempdir().unwrap();
         let mut h = Vec::new();
         h.push(0x17);
@@ -2315,7 +2357,10 @@ mod tests {
         let err =
             SevenZArchiveSource::open(&path, &trusted, ArchiveLimits::default(), &TEST_NO_CANCEL)
                 .unwrap_err();
-        assert!(matches!(err, ArchiveMemberSourceError::Unsupported { .. }));
+        assert!(
+            matches!(err, ArchiveMemberSourceError::Corrupt { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -2640,7 +2685,9 @@ mod tests {
 
         assert_eq!(
             preflight(&archive_path, &ArchiveLimits::default()).unwrap_err(),
-            crate::dat::archive::sevenz_preflight::PreflightRefusal::EncodedHeader
+            crate::dat::archive::sevenz_preflight::PreflightRefusal::EncodedHeaderUnsupported {
+                detail: "encrypted"
+            }
         );
 
         let trusted = trusted_for(dir.path());
@@ -2653,7 +2700,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, ArchiveMemberSourceError::Unsupported { .. }),
+            matches!(err, ArchiveMemberSourceError::Encrypted),
             "unexpected error: {err:?}"
         );
         assert_eq!(
@@ -4059,5 +4106,22 @@ mod tests {
 
             assert_eq!(results_a, results_b);
         }
+    }
+}
+
+#[cfg(test)]
+mod link_attribute_tests {
+    use super::is_link_attributes;
+
+    #[test]
+    fn symlink_and_reparse_attributes_are_links_and_plain_files_are_not() {
+        // Unix extension: flag 0x8000, mode S_IFLNK (0o120000) in the high half.
+        assert!(is_link_attributes(true, (0o120_777 << 16) | 0x8000));
+        // Windows reparse point.
+        assert!(is_link_attributes(true, 0x400));
+        // A regular file (S_IFREG) and no attributes at all.
+        assert!(!is_link_attributes(true, (0o100_644 << 16) | 0x8000));
+        assert!(!is_link_attributes(true, 0x20));
+        assert!(!is_link_attributes(false, (0o120_777 << 16) | 0x8000));
     }
 }
