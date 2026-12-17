@@ -32,6 +32,7 @@ fn egui_id_shift_diagnostic_uses_an_unbounded_clip_in_debug_builds() {
             .any(|shape| shape.clip_rect == egui::Rect::EVERYTHING),
         cfg!(debug_assertions)
     );
+    #[cfg(debug_assertions)]
     context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
     let application = render(0);
     assert_viewport_is(&context, &application, size);
@@ -94,6 +95,7 @@ pub(in crate::gui_v2) fn scroll_to_text(
 ) -> egui::FullOutput {
     // Check application clips as in release builds, not egui's unbounded
     // ID-shift diagnostic overlay (proved by the test above).
+    #[cfg(debug_assertions)]
     context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
     frame(context, app, size);
     wheel_gesture(context, app, size, 10000.0);
@@ -142,6 +144,7 @@ fn organise_my_games_reaches_its_last_results_section_from_the_page() {
     ];
     let size = [1280.0, 720.0];
     let wanted = "Probable (heuristic) (2)";
+    #[cfg(debug_assertions)]
     context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
     let middle = egui::pos2(size[0] / 2.0, size[1] / 2.0);
     for _ in 0..40 {

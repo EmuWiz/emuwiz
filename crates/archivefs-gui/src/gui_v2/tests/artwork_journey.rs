@@ -249,6 +249,7 @@ fn job36_complete_gallery_keeps_the_details_side_column_inside_the_viewport() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.simple.enabled = true;
+    #[cfg(debug_assertions)]
     context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
     app.library = Arc::new(Library::new(vec![archive(
         36,
@@ -337,6 +338,7 @@ fn job36_narrow_browse_filters_do_not_overlap_the_entry_controls() {
         app.artwork.index = Some(Arc::new(MediaIndex::default()));
         app.filter.search = query.into();
         app.router.current = Route::BrowsePlay;
+        #[cfg(debug_assertions)]
         context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
         let size = [620.0, 480.0];
         frame(&context, &mut app, size);

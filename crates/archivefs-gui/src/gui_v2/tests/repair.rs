@@ -5,6 +5,7 @@ use super::*;
 fn blue_dat_name_review_keeps_primary_navigation_visible_and_clickable() {
     for size in [[1920.0, 1080.0], [1440.0, 900.0], [1024.0, 600.0]] {
         let ctx = egui::Context::default();
+        #[cfg(debug_assertions)]
         ctx.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
         let mut app = organisation_app(&ctx);
         frame(&ctx, &mut app, size);
@@ -70,6 +71,7 @@ fn blue_repair_navigation_embeds_review_and_history_at_supported_sizes() {
         // egui's debug-only ID-shift overlay paints with Rect::EVERYTHING
         // when async loading gives way to content. Check the application's
         // viewport, with the same diagnostic setting as a release build.
+        #[cfg(debug_assertions)]
         ctx.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
         let mut app = organisation_app(&ctx);
         frame(&ctx, &mut app, size);

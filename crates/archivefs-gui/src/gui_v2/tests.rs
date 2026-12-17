@@ -5719,6 +5719,8 @@ fn gui_v2_real_catalogue_timings() {
         eprintln!("EMUWIZ_V2_PERF_DB is not set; skipping");
         return;
     };
+    // Before anything resolves the library database, as `fixture` expects.
+    let _isolated = archivefs_core::test_environment::isolate_test_data();
     fn tick(context: &egui::Context, app: &mut App, size: [f32; 2]) -> Duration {
         let start = Instant::now();
         let _ = context.run(

@@ -171,6 +171,7 @@ fn visual_polish_compact_selection_keeps_other_games_reachable() {
     let context = egui::Context::default();
     let mut app = populated(&context);
     app.router.current = Route::BrowsePlayGame(2);
+    #[cfg(debug_assertions)]
     context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
     // A coarse page-sized wheel jump can skip the title in a nested shelf.
     // Inspect fine wheel movement using the application's real clip rectangle.

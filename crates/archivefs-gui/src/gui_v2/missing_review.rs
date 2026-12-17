@@ -684,6 +684,7 @@ mod tests {
     fn opening_review_does_not_start_a_filesystem_preview() {
         for size in [[1024.0, 600.0], [1440.0, 900.0]] {
             let context = egui::Context::default();
+            #[cfg(debug_assertions)]
             context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
             let mut app = super::super::tests::fixture(&context);
             panel_frame(&context, &mut app, size);
@@ -705,6 +706,7 @@ mod tests {
         plan.checked_at = "2026-10-26 10:00:00 UTC".into();
         for size in [[1024.0, 600.0], [1440.0, 900.0]] {
             let context = egui::Context::default();
+            #[cfg(debug_assertions)]
             context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
             let mut app = super::super::tests::fixture(&context);
             app.missing.plan = Some(Box::new(plan.clone()));
@@ -862,6 +864,7 @@ mod tests {
         let (f, _) = fixture();
         let plan = preview_at(&f.db_path(), &f.roots).unwrap();
         let context = egui::Context::default();
+        #[cfg(debug_assertions)]
         context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
         let mut app = super::super::tests::fixture(&context);
         app.missing.undoable_loaded = true;
@@ -944,6 +947,7 @@ mod tests {
 
         // A fresh app, as after a restart: only what the worker read from disk.
         let context = egui::Context::default();
+        #[cfg(debug_assertions)]
         context.style_mut(|style| style.debug.warn_if_rect_changes_id = false);
         let mut app = super::super::tests::fixture(&context);
         app.missing.receipts_inflight = true;
