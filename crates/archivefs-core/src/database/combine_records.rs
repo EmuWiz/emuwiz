@@ -16,6 +16,7 @@
 //! One verified database backup is taken by the caller and named in the
 //! receipt.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,6 +111,23 @@ fn read_receipt(path: &Path) -> Result<CombineReceipt> {
 /// missing, the twin present, both in a source that is in the library, with
 /// the same file name and size.
 fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
+    // A stored checksum that differs shows two different files: never combine.
+    let hashes = |id: i64| -> Result<(String, String)> {
+        tx.query_row(
+            "SELECT coalesce(content_hash,''), coalesce(archive_hash,'') FROM archives WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| db_error("read stored checksums", e))
+    };
+    let (old_hashes, twin_hashes) = (hashes(pair.old)?, hashes(pair.twin)?);
+    let differs = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
+    if differs(&old_hashes.0, &twin_hashes.0) || differs(&old_hashes.1, &twin_hashes.1) {
+        return Err(error(
+            "combine",
+            "a pair has different stored checksums, so it is not the same file; preview again",
+        ));
+    }
     let row = |id: i64| -> Result<Option<(Option<String>, Option<i64>, Vec<u8>, bool, String)>> {
         tx.query_row(
             "SELECT a.last_verified_missing_at, a.size_bytes, a.file_name_cached, \
@@ -151,31 +169,19 @@ fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
 /// Copies `table`'s rows of `old` to `twin`. Returns the new rowids.
 fn copy_rows(
     tx: &Transaction<'_>,
-    table: &str,
+    table: &'static str,
     pair: CombinePair,
     union: bool,
+    has: &mut HashMap<&'static str, HashSet<i64>>,
 ) -> Result<Vec<i64>> {
-    let has_old: i64 = tx
-        .query_row(
-            &format!("SELECT count(*) FROM {table} WHERE archive_id=?1"),
-            [pair.old],
-            |r| r.get(0),
-        )
-        .map_err(|e| db_error("count rows to carry", e))?;
-    if has_old == 0 {
+    let rows_of = |id: i64, has: &HashMap<&'static str, HashSet<i64>>| {
+        has.get(table).is_some_and(|set| set.contains(&id))
+    };
+    if !rows_of(pair.old, has) {
         return Ok(Vec::new());
     }
-    if !union {
-        let has_twin: i64 = tx
-            .query_row(
-                &format!("SELECT count(*) FROM {table} WHERE archive_id=?1"),
-                [pair.twin],
-                |r| r.get(0),
-            )
-            .map_err(|e| db_error("count the twin's rows", e))?;
-        if has_twin > 0 {
-            return Ok(Vec::new());
-        }
+    if !union && rows_of(pair.twin, has) {
+        return Ok(Vec::new());
     }
     let columns: Vec<(String, bool)> = {
         let mut stmt = tx
@@ -205,36 +211,54 @@ fn copy_rows(
             other => other.to_string(),
         });
     }
-    let twin_rows = |tx: &Transaction<'_>| -> Result<Vec<i64>> {
-        let mut stmt = tx
-            .prepare(&format!("SELECT rowid FROM {table} WHERE archive_id=?1"))
-            .map_err(|e| db_error("list the twin's rows", e))?;
-        stmt.query_map([pair.twin], |r| r.get(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<i64>>>())
-            .map_err(|e| db_error("list the twin's rows", e))
+    // A table keyed by archive_id alone: the new row's rowid is the twin's id.
+    let keyed_by_archive = {
+        let keys: Vec<&str> = columns
+            .iter()
+            .filter(|(_, pk)| *pk)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        keys == ["archive_id"]
     };
-    let before = twin_rows(tx)?;
-    tx.execute(
-        &format!(
-            "INSERT OR IGNORE INTO {table} ({}) SELECT {} FROM {table} WHERE archive_id=?2{}",
-            names.join(","),
-            values.join(","),
-            if union {
-                // Only collections the twin is not already in.
-                " AND NOT EXISTS (SELECT 1 FROM game_collection_items g \
+    let before: i64 = tx
+        .query_row(
+            &format!("SELECT coalesce(max(rowid),0) FROM {table}"),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_error("note the last row", e))?;
+    let inserted = tx
+        .execute(
+            &format!(
+                "INSERT OR IGNORE INTO {table} ({}) SELECT {} FROM {table} WHERE archive_id=?2{}",
+                names.join(","),
+                values.join(","),
+                if union {
+                    // Only collections the twin is not already in.
+                    " AND NOT EXISTS (SELECT 1 FROM game_collection_items g \
                  WHERE g.archive_id=?1 AND g.collection_id=game_collection_items.collection_id)"
-            } else {
-                ""
-            }
-        ),
-        rusqlite::params![pair.twin, pair.old],
-    )
-    .map_err(|e| db_error("carry rows to the twin", e))?;
-    let after = twin_rows(tx)?;
-    Ok(after
-        .into_iter()
-        .filter(|id| !before.contains(id))
-        .collect())
+                } else {
+                    ""
+                }
+            ),
+            rusqlite::params![pair.twin, pair.old],
+        )
+        .map_err(|e| db_error("carry rows to the twin", e))?;
+    if inserted == 0 {
+        return Ok(Vec::new());
+    }
+    has.entry(table).or_default().insert(pair.twin);
+    if keyed_by_archive {
+        return Ok(vec![pair.twin]);
+    }
+    let mut stmt = tx
+        .prepare(&format!(
+            "SELECT rowid FROM {table} WHERE rowid>?1 ORDER BY rowid"
+        ))
+        .map_err(|e| db_error("list carried rows", e))?;
+    stmt.query_map([before], |r| r.get(0))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<i64>>>())
+        .map_err(|e| db_error("list carried rows", e))
 }
 
 impl Database {
@@ -306,17 +330,32 @@ impl Database {
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(|e| db_error("begin combine records", e))?;
                 let mut copied = Vec::new();
+                // Which records have rows in each table, read once for the chunk.
+                let mut has: HashMap<&'static str, HashSet<i64>> = HashMap::new();
+                for table in child_tables() {
+                    let mut stmt = tx
+                        .prepare(&format!("SELECT DISTINCT archive_id FROM {table}"))
+                        .map_err(|e| db_error("list records with rows", e))?;
+                    let ids = stmt
+                        .query_map([], |r| r.get::<_, i64>(0))
+                        .and_then(|rows| rows.collect::<rusqlite::Result<HashSet<_>>>())
+                        .map_err(|e| db_error("list records with rows", e))?;
+                    has.insert(table, ids);
+                }
                 for pair in chunk {
                     still_a_pair(&tx, *pair)?;
                     for table in COPIED_WHEN_TWIN_LACKS {
-                        for rowid in copy_rows(&tx, table, *pair, false)? {
+                        for rowid in copy_rows(&tx, table, *pair, false, &mut has)? {
                             copied.push((table.to_string(), rowid));
                         }
                     }
-                    for rowid in copy_rows(&tx, UNION, *pair, true)? {
+                    for rowid in copy_rows(&tx, UNION, *pair, true, &mut has)? {
                         copied.push((UNION.to_string(), rowid));
                     }
                     for table in child_tables() {
+                        if !has.get(table).is_some_and(|set| set.contains(&pair.old)) {
+                            continue;
+                        }
                         tx.execute(
                             &format!("DELETE FROM {table} WHERE archive_id=?1"),
                             [pair.old],
@@ -612,6 +651,33 @@ mod tests {
         assert_eq!(meta_of(&db, pairs[0].old).as_deref(), Some("old"));
         // A second undo is refused.
         assert!(db.undo_combine_records(&result.receipt_path).is_err());
+    }
+
+    #[test]
+    fn a_stored_checksum_that_differs_blocks_the_pair_and_changes_nothing() {
+        let (_dir, mut db, pairs, _path) = moved_library();
+        db.connection
+            .execute(
+                "UPDATE archives SET content_hash='sha256:aa' WHERE id=?1",
+                [pairs[0].old],
+            )
+            .unwrap();
+        db.connection
+            .execute(
+                "UPDATE archives SET content_hash='sha256:bb' WHERE id=?1",
+                [pairs[0].twin],
+            )
+            .unwrap();
+        let before = count(&db, "SELECT count(*) FROM archives");
+        let cancel = AtomicBool::new(false);
+        let err = db
+            .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("different stored checksums"),
+            "{err}"
+        );
+        assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
     }
 
     #[test]

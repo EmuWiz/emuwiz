@@ -3,9 +3,10 @@
 //!
 //! **UNFINISHED.** This file is the agreed API (owner via ORACLE 2026-12-17)
 //! so the page can be built against it. The summary is empty and
-//! [`apply_cleanup`] and [`undo_cleanup`] refuse with
-//! [`CLEANUP_NOT_AVAILABLE`] until the real implementation is wired; the page
-//! must hide its buttons while [`cleanup_available`] is false.
+//! [`apply_cleanup`] and [`undo_cleanup`] work for the moved-games group
+//! ([`group_available`]); the other groups are summarised and refuse to apply
+//! with a plain message until they are wired. The page shows an action only
+//! for a group whose [`group_available`] is true.
 //!
 //! Rules that the implementation keeps (owner, permanent):
 //! * Nothing is removed merely because a drive, share or archive mount is
@@ -33,7 +34,13 @@ pub const CLEANUP_NOT_AVAILABLE: &str = "Clean Up Library is not available yet."
 
 /// Whether the apply path is wired. The page hides its buttons while false.
 pub const fn cleanup_available() -> bool {
-    false
+    true
+}
+
+/// Whether `group` can be applied today. The page shows an action only for
+/// groups that answer true; the others are summarised but not yet applicable.
+pub const fn group_available(group: CleanupGroup) -> bool {
+    matches!(group, CleanupGroup::RelocatedClear)
 }
 
 /// How many example pairs a summary and a plan carry.
@@ -273,7 +280,7 @@ fn pairs_for(
     Vec<CombinePair>,
 )> {
     use crate::database::combine_records::CombinePair as Pair;
-    if !matches!(group, CleanupGroup::RelocatedClear | CleanupGroup::All) {
+    if !group_available(group) {
         return Err(ArchiveFsError::Config(
             "Removing records of missing files is not available here yet. Nothing was changed."
                 .into(),
@@ -566,5 +573,106 @@ mod tests {
         assert_eq!(summary.missing_directories, 1);
         assert!(summary.temporarily_unavailable.is_empty());
         assert!(summary.relocated.sample.len() <= SAMPLE_PAIRS);
+    }
+
+    /// Trial on a COPY of a real library: `EMUWIZ_CLEANUP_TRIAL_DB=<copy> cargo test
+    /// ... -- --ignored cleanup_trial_on_a_copy --nocapture`. Refuses any path
+    /// that is not inside the scratch folder. Prints counts only.
+    #[test]
+    #[ignore = "needs a scratch copy of a real library"]
+    fn cleanup_trial_on_a_copy_of_a_real_library() {
+        let path = std::path::PathBuf::from(std::env::var("EMUWIZ_CLEANUP_TRIAL_DB").unwrap());
+        let scratch =
+            std::path::PathBuf::from(std::env::var("EMUWIZ_CLEANUP_TRIAL_SCRATCH").unwrap())
+                .canonicalize()
+                .unwrap();
+        let path = path.canonicalize().unwrap();
+        assert!(
+            path.starts_with(&scratch),
+            "the database must be inside the scratch folder"
+        );
+        let mut db = Database::open_or_create(&path).unwrap();
+        let tables = [
+            "archives",
+            "game_collection_items",
+            "library_dat_identities",
+            "verified_identity_facts",
+            "screenscraper_enrichments",
+            "platform_assignments",
+            "library_dat_identity_history",
+            "discovery_import_records",
+        ];
+        let snapshot = |db: &Database| -> Vec<(String, i64, i64)> {
+            tables
+                .iter()
+                .map(|t| {
+                    let (n, sum): (i64, Option<i64>) = db
+                        .connection_for_tests()
+                        .query_row(&format!("SELECT count(*), sum(rowid) FROM {t}"), [], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .unwrap();
+                    (t.to_string(), n, sum.unwrap_or(0))
+                })
+                .collect()
+        };
+        let cancel = AtomicBool::new(false);
+        let gate = PathGate::new();
+        let before = snapshot(&db);
+        let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+        println!("SUMMARY {summary:?}");
+        let plan = preview_cleanup(&db, &gate, CleanupGroup::RelocatedClear, &cancel).unwrap();
+        println!(
+            "PLAN combine={} sample={}",
+            plan.counts.combine,
+            plan.sample.len()
+        );
+        for pair in plan.sample.iter().take(3) {
+            println!(
+                "PAIR {} -> {} ({})",
+                pair.old_path.display(),
+                pair.new_path.display(),
+                pair.reason
+            );
+        }
+        let started = std::time::Instant::now();
+        let receipt = apply_cleanup(&mut db, &plan, &mut |_| {}, &cancel).unwrap();
+        println!(
+            "APPLIED merged={} in {:?} backup={}",
+            receipt.merged,
+            started.elapsed(),
+            receipt.backup.display()
+        );
+        let after = snapshot(&db);
+        for ((t, n0, _), (_, n1, _)) in before.iter().zip(&after) {
+            println!("TABLE {t}: {n0} -> {n1}");
+        }
+        let integrity: String = db
+            .connection_for_tests()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        println!("INTEGRITY after apply: {integrity}");
+        let orphans: i64 = db
+            .connection_for_tests()
+            .query_row(
+                "SELECT (SELECT count(*) FROM game_collection_items WHERE archive_id NOT IN (SELECT id FROM archives)) \
+                 + (SELECT count(*) FROM library_dat_identities WHERE archive_id NOT IN (SELECT id FROM archives)) \
+                 + (SELECT count(*) FROM platform_assignments WHERE archive_id NOT IN (SELECT id FROM archives))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        println!("ORPHAN rows after apply: {orphans}");
+        let again = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+        println!("SUMMARY after apply {again:?}");
+        let started = std::time::Instant::now();
+        let restored = undo_cleanup(&mut db, &receipt, &cancel).unwrap();
+        println!("UNDONE restored={restored} in {:?}", started.elapsed());
+        let undone = snapshot(&db);
+        println!(
+            "UNDO EXACT (counts and row-id sums equal): {}",
+            undone == before
+        );
+        assert_eq!(undone, before);
     }
 }
