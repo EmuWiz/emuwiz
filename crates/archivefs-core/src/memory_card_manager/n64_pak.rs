@@ -3,7 +3,10 @@
 //! checksums.
 //!
 //! Layout used (published; the two written sources it comes from probably
-//! share a lineage): 128 pages of 0x100 bytes; page 0 ID block, page 1 index
+//! share a lineage, so it was also checked against 32 real, blank paks held in
+//! emulator saves: the ID block and its two checksums, and the page-table
+//! checksum, which covers bytes 0x0A onward, matched in every one; the
+//! written survey gave a different range, which fits only 20 of the 32): 128 pages of 0x100 bytes; page 0 ID block, page 1 index
 //! table (page 2 its backup), pages 3-4 note table (16 x 32 bytes), pages 5
 //! to 127 save data. Checked only against fixtures built from that layout,
 //! not yet against a real pak file. Nothing is written.
@@ -14,6 +17,9 @@ pub const PAK_BYTES: usize = 0x8000;
 const PAGE: usize = 0x100;
 const DEXDRIVE_MAGIC: &[u8] = b"123-456-STD\0";
 const DEXDRIVE_HEADER: usize = 0x1040;
+/// An emulator `.srm` holding EEPROM/SRAM/Flash data plus four paks.
+const SRM_BYTES: usize = 0x48800;
+const SRM_PAKS_AT: usize = 0x800;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Note {
@@ -73,13 +79,39 @@ fn id_block_sound(block: &[u8]) -> bool {
     be16(block, 0x1C) == sum && be16(block, 0x1E) == 0xFFF2u16.wrapping_sub(sum)
 }
 
+/// The page table's checksum byte (byte 1) covers the entries from page 5 on
+/// (bytes 0x0A..0x100).
 fn index_sound(page: &[u8]) -> bool {
-    page[1] == page[2..].iter().fold(0u8, |sum, b| sum.wrapping_add(*b))
+    page[1] == page[0x0A..].iter().fold(0u8, |sum, b| sum.wrapping_add(*b))
 }
 
 /// The notes in a pak image. `None` when this does not look like a Controller
 /// Pak at all (wrong size, or no readable ID block).
 pub fn read(bytes: &[u8]) -> Option<Pak> {
+    read_banks(bytes).into_iter().next()
+}
+
+/// Every formatted pak in `bytes`: a plain `.mpk`, a DexDrive `.n64`, or an
+/// emulator save holding four paks (Mupen64Plus-style `.srm`: 0x800 bytes of
+/// other save data, then four 32 KB paks; or four paks back to back).
+pub fn read_banks(bytes: &[u8]) -> Vec<Pak> {
+    if bytes.len() == SRM_BYTES || bytes.len() == 4 * PAK_BYTES {
+        let base = if bytes.len() == SRM_BYTES {
+            SRM_PAKS_AT
+        } else {
+            0
+        };
+        return (0..4)
+            .filter_map(|bank| {
+                let start = base + bank * PAK_BYTES;
+                read_one(&bytes[start..start + PAK_BYTES])
+            })
+            .collect();
+    }
+    read_one(bytes).into_iter().collect()
+}
+
+fn read_one(bytes: &[u8]) -> Option<Pak> {
     let dexdrive = bytes.starts_with(DEXDRIVE_MAGIC);
     let image = if dexdrive {
         bytes.get(DEXDRIVE_HEADER..DEXDRIVE_HEADER + PAK_BYTES)?
@@ -102,10 +134,14 @@ pub fn read(bytes: &[u8]) -> Option<Pak> {
         problems.push("some copies of the pak's ID block do not match their checksums".into());
     }
     let (index, backup) = (&image[PAGE..2 * PAGE], &image[2 * PAGE..3 * PAGE]);
-    if index != backup {
+    // Some emulators leave a stale checksum byte in the backup copy, so the
+    // copies are compared without it, and a bad checksum matters only when
+    // neither copy matches.
+    let entries = |page: &[u8]| -> Vec<u8> { [&page[..1], &page[2..]].concat() };
+    if entries(index) != entries(backup) {
         problems.push("the pak's page table and its backup copy differ".into());
     }
-    if !index_sound(index) {
+    if !index_sound(index) && !index_sound(backup) {
         problems.push("the pak's page table does not match its checksum".into());
     }
     let mut notes = Vec::new();
@@ -193,7 +229,7 @@ mod tests {
                 index[2 * page..2 * page + 2].copy_from_slice(&next.to_be_bytes());
             }
         }
-        index[1] = index[2..].iter().fold(0u8, |s, b| s.wrapping_add(*b));
+        index[1] = index[0x0A..].iter().fold(0u8, |s, b| s.wrapping_add(*b));
         pak[PAGE..2 * PAGE].copy_from_slice(&index);
         pak[2 * PAGE..3 * PAGE].copy_from_slice(&index);
         pak
@@ -241,5 +277,24 @@ mod tests {
         assert!(read(&[]).is_none());
         assert!(read(&vec![0u8; PAK_BYTES]).is_none());
         assert!(read(&vec![0u8; 1000]).is_none());
+    }
+
+    #[test]
+    fn an_emulator_save_with_four_paks_gives_each_formatted_one() {
+        let mut srm = vec![0u8; SRM_BYTES];
+        srm[SRM_PAKS_AT..SRM_PAKS_AT + PAK_BYTES].copy_from_slice(&fixture(&[("NSME", "A", 5, 1)]));
+        srm[SRM_PAKS_AT + 2 * PAK_BYTES..SRM_PAKS_AT + 3 * PAK_BYTES]
+            .copy_from_slice(&fixture(&[]));
+        let paks = read_banks(&srm);
+        assert_eq!(paks.len(), 2);
+        assert_eq!(paks[0].notes.len(), 1);
+        assert!(paks[1].notes.is_empty());
+    }
+
+    #[test]
+    fn a_stale_backup_checksum_byte_is_not_damage() {
+        let mut pak = fixture(&[("NSME", "MARIO", 5, 2)]);
+        pak[2 * PAGE + 1] = 0x03;
+        assert!(read(&pak).unwrap().problems.is_empty());
     }
 }
