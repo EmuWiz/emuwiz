@@ -4131,6 +4131,19 @@ impl NativeWorkflows {
         });
         ui.add_space(8.0);
 
+        // The provider rows show real state, not "not checked": the same
+        // background readers the Artwork page uses start here, and only when
+        // they have not run yet (both are no-ops otherwise).
+        let provider_context = ui.ctx().clone();
+        self.app
+            .artwork_media
+            .es_de_media
+            .start(provider_context.clone());
+        self.app.artwork_media.es_de_media.poll();
+        if self.app.romm_ui.snapshot.is_none() && self.app.romm_ui.operation.is_none() {
+            self.app.start_romm_status_load(provider_context);
+        }
+
         let mut cards = Vec::new();
         let dat = self
             .app
@@ -4257,13 +4270,37 @@ impl NativeWorkflows {
             }, nature: SourceNature::Local, action: Some("Manage local folders"), target: Some(HubAction::LocalSources), advanced: roots,
         });
 
+        let (local_art_status, local_art_reason) = match self.app.artwork_media.es_de_media.state() {
+            crate::es_de_media_state::EsDeProviderState::Ready(snapshot)
+                if snapshot.indexes.iter().any(|index| !index.entries.is_empty()) =>
+            {
+                let count: usize = snapshot
+                    .indexes
+                    .iter()
+                    .map(|index| index.entries.len())
+                    .sum();
+                (
+                    SourceStatus::Ready,
+                    format!("{count} local artwork entries found and reused. Missing artwork can be filled from ScreenScraper or RomM when set up."),
+                )
+            }
+            crate::es_de_media_state::EsDeProviderState::NotStarted
+            | crate::es_de_media_state::EsDeProviderState::Loading => (
+                SourceStatus::NotChecked,
+                "Looking for artwork already in your collection.".into(),
+            ),
+            _ => (
+                SourceStatus::Ready,
+                "No local artwork found beside your games yet. Game Library still works; missing artwork can be filled from ScreenScraper or RomM when set up.".into(),
+            ),
+        };
         cards.push(ProviderCard {
             id: "local-artwork",
             group: SourceGroup::Artwork,
             name: "Local artwork & metadata".into(),
             purpose: "Reuse media and metadata already present in your local collection.".into(),
-            status: SourceStatus::NotChecked,
-            reason: "Optional local data; Game Library still works if artwork is missing.".into(),
+            status: local_art_status,
+            reason: local_art_reason,
             nature: SourceNature::Local,
             action: Some("Open Artwork"),
             target: Some(HubAction::ArtworkProviders),
