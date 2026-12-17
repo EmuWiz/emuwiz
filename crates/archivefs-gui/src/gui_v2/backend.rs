@@ -1351,9 +1351,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::PersistentStateInventory {
             mut roots,
             snes9x_keys,
-            mut games,
+            games,
             generation,
         } => {
+            #[allow(unused_mut)]
+            let mut games = games;
             // Names of games inside archives, from what the library already
             // saved (no archive is opened here); a failure just means fewer
             // name matches, never a wrong one.
