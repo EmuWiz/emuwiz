@@ -65,6 +65,8 @@ pub(crate) fn append_dat_attention(
             "Read-only evidence; use the existing DAT review and verification workflows.".into();
         item.provenance = "Recorded DAT inventory, catalogue identity and set-audit evidence; no filesystem scan or automatic fix.".into();
         item.affected_count = row.counts.local;
+        item.why_it_matters = "Games on this system are only checked against a catalogue EmuWiz can trust. Until this is sorted out, results for these games may be incomplete.".into();
+        item.action_required = severity != AttentionSeverity::Warning;
         snapshot.insert(item);
     }
     for authority in data
@@ -84,6 +86,8 @@ pub(crate) fn append_dat_attention(
         item.source_records.push(authority.source.id.clone());
         item.recommended_action = "Review platform assignment in DAT Sources".into();
         item.recoverability = "No changes made; authority assignment requires review.".into();
+        item.why_it_matters =
+            "A catalogue that is not linked to a system cannot be used to check any games.".into();
         item.provenance =
             "Recorded DAT source configuration and imported inventory metadata.".into();
         snapshot.insert(item);
