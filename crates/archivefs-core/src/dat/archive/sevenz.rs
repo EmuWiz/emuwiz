@@ -959,7 +959,6 @@ impl SevenZArchiveSource {
                 }
                 return Ok(true);
             }
-            let mut stream = stream;
             let mut buffer = vec![0_u8; ARCHIVE_HASH_CHUNK_BYTES];
             let mut total: u64 = 0;
             loop {
