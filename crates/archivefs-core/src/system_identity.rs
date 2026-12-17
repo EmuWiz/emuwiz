@@ -56,7 +56,9 @@ const fn s(id: &'static str, maker: &'static str, year: u16, kind: SystemKind) -
 pub const SYSTEM_IDENTITIES: &[SystemIdentity] = &[
     s("3DO", "Panasonic / The 3DO Company", 1993, Co),
     s("Acorn Archimedes", "Acorn Computers", 1987, Pc),
+    s("Acorn Atom", "Acorn Computers", 1980, Pc),
     s("Acorn Electron", "Acorn Computers", 1983, Pc),
+    s("Acorn Risc PC", "Acorn Computers", 1994, Pc),
     s("AmigaCD32", "Commodore", 1993, Co),
     s("Amstrad CPC", "Amstrad", 1984, Pc),
     s("AmstradGX4000", "Amstrad", 1990, Co),
