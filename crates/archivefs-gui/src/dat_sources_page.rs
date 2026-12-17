@@ -130,6 +130,7 @@ use crate::{
 };
 
 mod custom;
+mod family_status_panel;
 mod libretro_card;
 mod native_verification;
 mod platform_corrections_panel;
@@ -2286,6 +2287,11 @@ pub(crate) enum DatSourcesPageAction {
     /// name is validated by core; no remote endpoint is configurable here.
     AddManagedMameSoftwareList {
         authoritative_name: String,
+    },
+    /// One click: sets up an automatic catalogue family (the default MAME
+    /// software lists, or the Redump BIOS lists) as automatic sources.
+    SetUpCatalogueFamily {
+        family: archivefs_core::dat::catalogue_status::Family,
     },
     /// Removes only the managed-source configuration. Downloaded state and
     /// immutable objects are deliberately retained by core for later cleanup.
@@ -4617,6 +4623,9 @@ impl DatSourcesPageState {
             DatSourcesPageAction::AddManagedMameSoftwareList { authoritative_name } => {
                 self.add_managed_mame_software_list(authoritative_name);
             }
+            DatSourcesPageAction::SetUpCatalogueFamily { family } => {
+                self.set_up_catalogue_family(family);
+            }
             DatSourcesPageAction::RemoveManagedMameSoftwareList { authoritative_name } => {
                 self.remove_managed_mame_software_list(&authoritative_name);
             }
@@ -5699,6 +5708,40 @@ impl DatSourcesPageState {
             return false;
         }
         true
+    }
+
+    fn set_up_catalogue_family(&mut self, family: archivefs_core::dat::catalogue_status::Family) {
+        use archivefs_core::dat::catalogue_status::Family;
+        if !self.can_change_managed_sources() {
+            return;
+        }
+        let mut next = self.managed_sources.clone();
+        let result = match family {
+            Family::MameLists => next.add_default_mame_software_lists().map(|_| ()),
+            Family::RedumpBios => [
+                RedumpBiosSystem::PlayStation,
+                RedumpBiosSystem::PlayStation2,
+                RedumpBiosSystem::Xbox,
+            ]
+            .into_iter()
+            .try_for_each(|system| {
+                match next.add_redump_bios(system, ManagedDatUpdatePolicy::Automatic) {
+                    Err(archivefs_core::ArchiveFsError::Config(message))
+                        if message.contains("already configured") =>
+                    {
+                        Ok(())
+                    }
+                    other => other,
+                }
+            }),
+            // The other families are supplied by the person; nothing to set up.
+            _ => return,
+        };
+        if let Err(error) = result {
+            self.managed_action_error = Some(error.to_string());
+            return;
+        }
+        self.save_managed_sources(next);
     }
 
     fn add_managed_redump_bios(&mut self, system: RedumpBiosSystem) {
@@ -9468,6 +9511,9 @@ pub(crate) fn show_dat_sources_page(
 
     if let Some(all_action) = update_all::show(ui, view) {
         action = Some(all_action);
+    }
+    if let Some(family_action) = family_status_panel::show(ui, view) {
+        action = Some(family_action);
     }
     if let Some(health_action) = update_health::show(ui, view) {
         action = Some(health_action);
