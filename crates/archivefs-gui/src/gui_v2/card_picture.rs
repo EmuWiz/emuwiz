@@ -14,6 +14,54 @@ pub(super) enum CardLook {
     Vmu,
     /// Anything else EmuWiz can open: a neutral card.
     Other,
+    /// Consoles whose cards EmuWiz can show but not open yet.
+    GameCube,
+    N64Pak,
+    Saturn,
+    Xbox,
+    Handheld,
+}
+
+impl CardLook {
+    /// Every look, for tests.
+    #[cfg(test)]
+    pub(super) const ALL: [CardLook; 9] = [
+        Self::Ps1,
+        Self::Ps2,
+        Self::Vmu,
+        Self::Other,
+        Self::GameCube,
+        Self::N64Pak,
+        Self::Saturn,
+        Self::Xbox,
+        Self::Handheld,
+    ];
+
+    /// The look for a console named the way the Save Centre names it
+    /// (`None` when there is no recognisable device for it).
+    pub(super) fn for_system(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        let has = |word: &str| name.contains(word);
+        Some(if has("playstation 2") || has("ps2") {
+            Self::Ps2
+        } else if has("playstation") || has("ps1") || has("psx") {
+            Self::Ps1
+        } else if has("dreamcast") {
+            Self::Vmu
+        } else if has("gamecube") {
+            Self::GameCube
+        } else if has("nintendo 64") || has("n64") {
+            Self::N64Pak
+        } else if has("saturn") {
+            Self::Saturn
+        } else if has("xbox") {
+            Self::Xbox
+        } else if has("3ds") || has("vita") {
+            Self::Handheld
+        } else {
+            return None;
+        })
+    }
 }
 
 impl CardLook {
@@ -36,6 +84,11 @@ impl CardLook {
             Self::Ps2 => "PlayStation 2 memory card",
             Self::Vmu => "Dreamcast VMU",
             Self::Other => "Memory card",
+            Self::GameCube => "GameCube memory card",
+            Self::N64Pak => "Nintendo 64 Controller Pak",
+            Self::Saturn => "Saturn backup cartridge",
+            Self::Xbox => "Xbox memory unit",
+            Self::Handheld => "3DS / Vita game card",
         }
     }
 }
@@ -52,7 +105,11 @@ fn cut_corner_body(painter: &Painter, rect: Rect, fill: Color32, edge: Color32) 
         pos2(rect.left(), rect.bottom()),
         pos2(rect.left(), rect.top() + cut),
     ];
-    painter.add(Shape::convex_polygon(points, fill, Stroke::new(1.0, edge)));
+    painter.add(Shape::convex_polygon(
+        points,
+        fill,
+        Stroke::new(1.0_f32, edge),
+    ));
 }
 
 fn contacts(painter: &Painter, body: Rect) {
@@ -132,7 +189,7 @@ pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
                 body,
                 body.width() * 0.16,
                 Color32::from_rgb(220, 230, 242),
-                Stroke::new(1.0, Color32::from_rgb(120, 140, 170)),
+                Stroke::new(1.0_f32, Color32::from_rgb(120, 140, 170)),
                 egui::StrokeKind::Inside,
             );
             // The little screen.
@@ -177,6 +234,95 @@ pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
                     ink,
                 );
             }
+        }
+        CardLook::GameCube => {
+            // Small indigo card, a notch in the top edge, contacts below.
+            let body = fit(rect, 0.9);
+            painter.rect_filled(body, 4.0_f32, Color32::from_rgb(92, 86, 150));
+            painter.rect_stroke(
+                body,
+                4.0_f32,
+                Stroke::new(1.0_f32, Color32::from_rgb(170, 165, 215)),
+                egui::StrokeKind::Inside,
+            );
+            let notch = Rect::from_center_size(
+                pos2(body.center().x, body.top() + body.height() * 0.06),
+                Vec2::new(body.width() * 0.3, body.height() * 0.12),
+            );
+            painter.rect_filled(notch, 2.0_f32, Color32::from_rgb(40, 38, 70));
+            painter.circle_filled(
+                pos2(body.center().x, body.center().y - body.height() * 0.05),
+                body.width() * 0.17,
+                Color32::from_rgb(200, 196, 235),
+            );
+            contacts(painter, body);
+        }
+        CardLook::N64Pak => {
+            // Grey block with a ridged label panel and a connector at the foot.
+            let body = fit(rect, 0.82);
+            painter.rect_filled(body, 3.0_f32, Color32::from_rgb(140, 142, 148));
+            let label = Rect::from_min_size(
+                pos2(
+                    body.left() + body.width() * 0.14,
+                    body.top() + body.height() * 0.12,
+                ),
+                Vec2::new(body.width() * 0.72, body.height() * 0.4),
+            );
+            painter.rect_filled(label, 2.0_f32, Color32::from_rgb(214, 216, 222));
+            for i in 0..3 {
+                let y = body.top() + body.height() * (0.6 + 0.07 * i as f32);
+                painter.line_segment(
+                    [
+                        pos2(body.left() + body.width() * 0.14, y),
+                        pos2(body.right() - body.width() * 0.14, y),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgb(100, 102, 108)),
+                );
+            }
+            let connector = Rect::from_center_size(
+                pos2(body.center().x, body.bottom() - body.height() * 0.05),
+                Vec2::new(body.width() * 0.5, body.height() * 0.1),
+            );
+            painter.rect_filled(connector, 1.0_f32, GOLD);
+        }
+        CardLook::Saturn => {
+            // A wide dark cartridge with a label stripe.
+            let body = fit(rect, 1.35);
+            painter.rect_filled(body, 3.0_f32, Color32::from_rgb(58, 60, 72));
+            let stripe = Rect::from_min_size(
+                pos2(
+                    body.left() + body.width() * 0.1,
+                    body.top() + body.height() * 0.2,
+                ),
+                Vec2::new(body.width() * 0.8, body.height() * 0.3),
+            );
+            painter.rect_filled(stripe, 2.0_f32, Color32::from_rgb(200, 70, 60));
+            contacts(painter, body);
+        }
+        CardLook::Xbox => {
+            // Dark body with a green X.
+            let body = fit(rect, 0.95);
+            painter.rect_filled(body, 3.0_f32, Color32::from_rgb(32, 36, 32));
+            let green = Stroke::new(2.5_f32, Color32::from_rgb(110, 190, 70));
+            let inset = body.shrink(body.width() * 0.24);
+            painter.line_segment([inset.left_top(), inset.right_bottom()], green);
+            painter.line_segment([inset.right_top(), inset.left_bottom()], green);
+        }
+        CardLook::Handheld => {
+            // A tiny game card: dark, one cut corner, a label dot.
+            let body = fit(rect, 0.8);
+            cut_corner_body(
+                painter,
+                body,
+                Color32::from_rgb(52, 62, 84),
+                Color32::from_rgb(120, 140, 175),
+            );
+            painter.circle_filled(
+                pos2(body.center().x, body.center().y),
+                body.width() * 0.12,
+                Color32::from_rgb(235, 140, 60),
+            );
+            contacts(painter, body);
         }
         CardLook::Other => {
             let body = fit(rect, 0.74);
@@ -225,8 +371,7 @@ mod tests {
 
     #[test]
     fn the_looks_are_told_apart_by_label_and_by_what_is_drawn() {
-        let labels =
-            [CardLook::Ps1, CardLook::Ps2, CardLook::Vmu, CardLook::Other].map(CardLook::label);
+        let labels = CardLook::ALL.map(CardLook::label);
         for (i, a) in labels.iter().enumerate() {
             for b in &labels[i + 1..] {
                 assert_ne!(a, b);
@@ -234,7 +379,7 @@ mod tests {
         }
         // Each look draws something, and no two looks draw the same thing.
         let mut drawn = Vec::new();
-        for look in [CardLook::Ps1, CardLook::Ps2, CardLook::Vmu, CardLook::Other] {
+        for look in CardLook::ALL {
             let ctx = egui::Context::default();
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -257,5 +402,24 @@ mod tests {
                 assert_ne!(a, b, "two card looks drew the same picture");
             }
         }
+    }
+
+    #[test]
+    fn consoles_named_in_the_save_centre_get_their_own_device() {
+        assert_eq!(CardLook::for_system("PlayStation 2"), Some(CardLook::Ps2));
+        assert_eq!(CardLook::for_system("PlayStation"), Some(CardLook::Ps1));
+        assert_eq!(CardLook::for_system("Sega Dreamcast"), Some(CardLook::Vmu));
+        assert_eq!(
+            CardLook::for_system("Nintendo GameCube"),
+            Some(CardLook::GameCube)
+        );
+        assert_eq!(CardLook::for_system("Nintendo 64"), Some(CardLook::N64Pak));
+        assert_eq!(CardLook::for_system("Sega Saturn"), Some(CardLook::Saturn));
+        assert_eq!(CardLook::for_system("Microsoft Xbox"), Some(CardLook::Xbox));
+        assert_eq!(
+            CardLook::for_system("Nintendo 3DS"),
+            Some(CardLook::Handheld)
+        );
+        assert_eq!(CardLook::for_system("ZX Spectrum"), None);
     }
 }

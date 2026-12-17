@@ -72,6 +72,8 @@ pub(super) struct State {
     busy: Option<&'static str>,
     cards: Vec<FoundCard>,
     unavailable: Vec<String>,
+    /// Cards of consoles EmuWiz can see but not open yet.
+    seen: Vec<archivefs_core::memory_card_manager::seen_cards::SeenCard>,
     tools: Vec<ExternalTool>,
     backups: Vec<CardBackup>,
     checks: HashMap<PathBuf, String>,
@@ -146,6 +148,7 @@ impl State {
             } => {
                 self.cards = search.cards;
                 self.unavailable = search.unavailable;
+                self.seen = search.seen;
                 self.tools = tools;
                 self.backups = backups;
             }
@@ -228,6 +231,7 @@ impl State {
                     CardSearch {
                         cards: discovery::find_cards_in(&folder, None),
                         unavailable: Vec::new(),
+                        seen: Vec::new(),
                     },
                     Vec::new(),
                 ),
@@ -486,6 +490,37 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 ui.label(format!("Folder: {folder}"));
                 ui.label(found.path.display().to_string());
             });
+        });
+    }
+    for card in &state.seen {
+        let name = card
+            .path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let subtitle = format!("{}  ·  {}", card.emulator, card.device.label());
+        ui.push_id(&card.path, |ui| {
+            page_kit::list_row(
+                ui,
+                &page_kit::ListRow {
+                    name: &name,
+                    subtitle: &subtitle,
+                    date: "",
+                    actions: &[],
+                    icon: Some(&|painter, rect, _| {
+                        super::card_picture::paint(
+                            painter,
+                            rect,
+                            super::card_picture::CardLook::GameCube,
+                        )
+                    }),
+                },
+            );
+            ui.label(
+                egui::RichText::new(card.device.plan())
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
         });
     }
     for line in &state.unavailable {
