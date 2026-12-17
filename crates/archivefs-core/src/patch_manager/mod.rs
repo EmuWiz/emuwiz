@@ -173,6 +173,7 @@ mod stella_local;
 mod three_ds_cheat;
 mod tsugaru_local;
 mod user_cheat_import;
+mod user_exhibit;
 mod vice_c64_cheat;
 mod vice_local;
 mod vita3k_local;
@@ -1173,6 +1174,10 @@ pub use user_cheat_import::{
     UserCheatImportLimits, UserCheatImportReport, UserCheatLibraryGame, UserCheatMatch,
     UserCheatMatchState, UserCheatProvenance, UserCheatSourceOrigin, scan_user_cheat_directory,
     scan_user_cheat_directory_with_limits, scan_user_cheat_file, scan_user_cheat_file_with_limits,
+};
+pub use user_exhibit::{
+    BEHAVIOUR_VERIFIED, CheatExport, ExhibitRefusal, MemoryWrite, VerificationRun,
+    exhibit_from_export,
 };
 pub use vice_c64_cheat::{
     ViceCheatCommand, ViceCheatIdentity, ViceCheatIssue, ViceCheatProjection, ViceCheatReadiness,

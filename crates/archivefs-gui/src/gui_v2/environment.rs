@@ -189,6 +189,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             Err(error) => (0, 0, Vec::new(), Some(error.to_string())),
         };
 
+    crate::dat_catalogue_picker::check_unchecked_catalogues_at_startup();
     let dat_setup = crate::dat_catalogue_picker::load_inventory_snapshot()
         .ok()
         .map(|snapshot| {

@@ -1,0 +1,396 @@
+{
+ "_meta": {
+  "schema": 1,
+  "generated": "2026-12-17",
+  "presets": {
+   "original": "Original experience",
+   "enhanced": "Enhanced graphics",
+   "smooth": "Smooth performance",
+   "maximum": "Maximum quality",
+   "custom": "Custom settings"
+  },
+  "descriptions": {
+   "original": "Exactly how the console showed the game. Restores the core's own defaults for everything the other presets change.",
+   "enhanced": "Sharper and cleaner, with little risk: higher resolution and texture sharpness. No widescreen, so no stretched menus.",
+   "smooth": "Favours steady speed on modest hardware: native resolution, no anti-aliasing, fewer extras.",
+   "maximum": "Highest resolution, smoothing and texture quality the core offers. Does not change screen shape (widescreen is a separate switch). Needs a strong graphics card.",
+   "custom": "You choose each option yourself; nothing is applied until you change it."
+  },
+  "rules": [
+   "Two separate actions: \"Original experience\" applies the core defaults; \"Restore my previous settings\" replays the journal and returns the player's exact earlier file. Never merge them.",
+   "Resource cost: relative_gpu_pixel_work_vs_original is an ESTIMATE of rendered pixel work (resolution squared); it is not a frame-rate prediction.",
+   "Original = core defaults for all keys any preset touches, so Restore is exact.",
+   "Enhanced never turns widescreen on (stretched menus, HUD) and avoids unsafe/hack options.",
+   "Maximum does NOT include widescreen; widescreen is a separate, independent per-game toggle (owner 2026-12-17).",
+   "Smooth is a floor: native resolution, no AA, frameskip only where the core offers it.",
+   "Custom has no values; it is the state after the player edits individual options.",
+   "A preset only touches keys the installed core build actually publishes; missing keys are skipped and shown as \"not available in this version\".",
+   "Presets are capability, not proof: a game shows \"Not tested with this game\" until a recorded test exists."
+  ],
+  "hardware_gating": "see docs/HARDWARE-AWARE-RECOMMENDATIONS.md: the Enhanced and Maximum resolution steps are capped by the detected tier; suggestions, never promises."
+ },
+ "cores": {
+  "dolphin@fp": {
+   "presets": {
+    "original": {
+     "values": {
+      "dolphin_anti_aliasing": "0",
+      "dolphin_efb_scale": "1",
+      "dolphin_max_anisotropy": "0",
+      "dolphin_shader_compilation_mode": "0"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "enhanced": {
+     "values": {
+      "dolphin_efb_scale": "2",
+      "dolphin_max_anisotropy": "2"
+     },
+     "relative_gpu_pixel_work_vs_original": 4.0
+    },
+    "smooth": {
+     "values": {
+      "dolphin_efb_scale": "1",
+      "dolphin_anti_aliasing": "0",
+      "dolphin_shader_compilation_mode": "3"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "maximum": {
+     "values": {
+      "dolphin_efb_scale": "4",
+      "dolphin_anti_aliasing": "2",
+      "dolphin_max_anisotropy": "4"
+     },
+     "relative_gpu_pixel_work_vs_original": 16.0
+    }
+   },
+   "keys_touched": [
+    "dolphin_anti_aliasing",
+    "dolphin_efb_scale",
+    "dolphin_max_anisotropy",
+    "dolphin_shader_compilation_mode"
+   ],
+   "widescreen": {
+    "option_key": "dolphin_widescreen_hack",
+    "value_on": "enabled",
+    "value_off": "disabled",
+    "independent_of_presets": true,
+    "risk": "Can stretch menus or HUD, crop effects, or break individual games. Never switched on by a preset.",
+    "restart_needed": false
+   },
+   "restart_keys": []
+  },
+  "mupen64plus_next@fp": {
+   "presets": {
+    "original": {
+     "values": {
+      "mupen64plus-43screensize": "640x480",
+      "mupen64plus-FXAA": "0",
+      "mupen64plus-Framerate": "Original",
+      "mupen64plus-MultiSampling": "0"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "enhanced": {
+     "values": {
+      "mupen64plus-43screensize": "1280x960",
+      "mupen64plus-FXAA": "1"
+     },
+     "relative_gpu_pixel_work_vs_original": 4.0
+    },
+    "smooth": {
+     "values": {
+      "mupen64plus-43screensize": "640x480",
+      "mupen64plus-Framerate": "Fullspeed"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "maximum": {
+     "values": {
+      "mupen64plus-43screensize": "1920x1440",
+      "mupen64plus-MultiSampling": "4"
+     },
+     "relative_gpu_pixel_work_vs_original": 9.0
+    }
+   },
+   "keys_touched": [
+    "mupen64plus-43screensize",
+    "mupen64plus-FXAA",
+    "mupen64plus-Framerate",
+    "mupen64plus-MultiSampling"
+   ],
+   "widescreen": {
+    "option_key": "mupen64plus-aspect",
+    "value_on": "16:9 adjusted",
+    "value_off": "4:3",
+    "independent_of_presets": true,
+    "risk": "Can stretch menus or HUD, crop effects, or break individual games. Never switched on by a preset.",
+    "restart_needed": false
+   },
+   "restart_keys": []
+  },
+  "parallel_n64": {
+   "presets": {
+    "original": {
+     "values": {
+      "parallel-n64-parallel-rdp-upscaling": "1x",
+      "parallel-n64-parallel-rdp-vi-aa": "enabled"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "enhanced": {
+     "values": {
+      "parallel-n64-parallel-rdp-upscaling": "2x"
+     },
+     "relative_gpu_pixel_work_vs_original": 4.0
+    },
+    "smooth": {
+     "values": {
+      "parallel-n64-parallel-rdp-upscaling": "1x",
+      "parallel-n64-parallel-rdp-vi-aa": "disabled"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "maximum": {
+     "values": {
+      "parallel-n64-parallel-rdp-upscaling": "4x"
+     },
+     "relative_gpu_pixel_work_vs_original": 16.0
+    }
+   },
+   "keys_touched": [
+    "parallel-n64-parallel-rdp-upscaling",
+    "parallel-n64-parallel-rdp-vi-aa"
+   ],
+   "widescreen": {
+    "option_key": "parallel-n64-aspectratiohint",
+    "value_on": "widescreen",
+    "value_off": "normal",
+    "independent_of_presets": true,
+    "risk": "Can stretch menus or HUD, crop effects, or break individual games. Never switched on by a preset.",
+    "restart_needed": false
+   },
+   "restart_keys": [
+    "parallel-n64-parallel-rdp-upscaling"
+   ]
+  },
+  "flycast": {
+   "presets": {
+    "original": {
+     "values": {
+      "reicast_anisotropic_filtering": "4",
+      "reicast_frame_skipping": "disabled",
+      "reicast_internal_resolution": "640x480",
+      "reicast_texupscale": "1"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "enhanced": {
+     "values": {
+      "reicast_internal_resolution": "1280x960",
+      "reicast_anisotropic_filtering": "8"
+     },
+     "relative_gpu_pixel_work_vs_original": 4.0
+    },
+    "smooth": {
+     "values": {
+      "reicast_internal_resolution": "640x480",
+      "reicast_frame_skipping": "1"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "maximum": {
+     "values": {
+      "reicast_internal_resolution": "1440x1080",
+      "reicast_anisotropic_filtering": "16",
+      "reicast_texupscale": "2"
+     },
+     "relative_gpu_pixel_work_vs_original": 5.06
+    }
+   },
+   "keys_touched": [
+    "reicast_anisotropic_filtering",
+    "reicast_frame_skipping",
+    "reicast_internal_resolution",
+    "reicast_texupscale"
+   ],
+   "widescreen": {
+    "option_key": "reicast_widescreen_hack",
+    "value_on": "enabled",
+    "value_off": "disabled",
+    "independent_of_presets": true,
+    "risk": "Can stretch menus or HUD, crop effects, or break individual games. Never switched on by a preset.",
+    "restart_needed": false
+   },
+   "restart_keys": []
+  },
+  "swanstation": {
+   "presets": {
+    "original": {
+     "values": {
+      "swanstation_GPU_MSAA": "1",
+      "swanstation_GPU_PGXPTextureCorrection": "true",
+      "swanstation_GPU_ResolutionScale": "1"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "enhanced": {
+     "values": {
+      "swanstation_GPU_ResolutionScale": "3",
+      "swanstation_GPU_PGXPTextureCorrection": "true"
+     },
+     "relative_gpu_pixel_work_vs_original": 9.0
+    },
+    "smooth": {
+     "values": {
+      "swanstation_GPU_ResolutionScale": "1",
+      "swanstation_GPU_MSAA": "1"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "maximum": {
+     "values": {
+      "swanstation_GPU_ResolutionScale": "5",
+      "swanstation_GPU_MSAA": "4"
+     },
+     "relative_gpu_pixel_work_vs_original": 25.0
+    }
+   },
+   "keys_touched": [
+    "swanstation_GPU_MSAA",
+    "swanstation_GPU_PGXPTextureCorrection",
+    "swanstation_GPU_ResolutionScale"
+   ],
+   "widescreen": {
+    "option_key": "swanstation_GPU_WidescreenHack",
+    "value_on": "true",
+    "value_off": "false",
+    "independent_of_presets": true,
+    "risk": "Can stretch menus or HUD, crop effects, or break individual games. Never switched on by a preset.",
+    "restart_needed": false
+   },
+   "restart_keys": []
+  },
+  "pcsx2": {
+   "presets": {
+    "original": {
+     "values": {
+      "pcsx2_anisotropic_filtering": "disabled",
+      "pcsx2_upscale_multiplier": "1x Native (PS2)"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "enhanced": {
+     "values": {
+      "pcsx2_upscale_multiplier": "3x Native (~1080p)",
+      "pcsx2_anisotropic_filtering": "8x"
+     },
+     "relative_gpu_pixel_work_vs_original": 9.0
+    },
+    "smooth": {
+     "values": {
+      "pcsx2_upscale_multiplier": "1x Native (PS2)"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "maximum": {
+     "values": {
+      "pcsx2_upscale_multiplier": "4x Native (~1440p/2K)",
+      "pcsx2_anisotropic_filtering": "16x"
+     },
+     "relative_gpu_pixel_work_vs_original": 16.0
+    }
+   },
+   "keys_touched": [
+    "pcsx2_anisotropic_filtering",
+    "pcsx2_upscale_multiplier"
+   ],
+   "widescreen": {
+    "option_key": "pcsx2_widescreen_hint",
+    "value_on": "enabled (16:9)",
+    "value_off": "disabled",
+    "independent_of_presets": true,
+    "risk": "Can stretch menus or HUD, crop effects, or break individual games. Never switched on by a preset.",
+    "restart_needed": true
+   },
+   "restart_keys": [
+    "pcsx2_upscale_multiplier"
+   ]
+  },
+  "mednafen_psx_hw": {
+   "presets": {
+    "original": {
+     "values": {},
+     "relative_gpu_pixel_work_vs_original": null
+    }
+   },
+   "keys_touched": [],
+   "widescreen": {
+    "option_key": "beetle_psx_widescreen_hack",
+    "value_on": "enabled",
+    "value_off": "disabled",
+    "independent_of_presets": true,
+    "risk": "Can stretch menus or HUD, crop effects, or break individual games. Never switched on by a preset.",
+    "restart_needed": false
+   },
+   "restart_keys": []
+  },
+  "melonds": {
+   "presets": {
+    "original": {
+     "values": {
+      "melonds_opengl_resolution": "1x native (256x192)"
+     },
+     "relative_gpu_pixel_work_vs_original": 1.0
+    },
+    "enhanced": {
+     "values": {
+      "melonds_opengl_resolution": "2x native (512x384)"
+     },
+     "relative_gpu_pixel_work_vs_original": 4.0
+    },
+    "maximum": {
+     "values": {
+      "melonds_opengl_resolution": "4x native (1024x768)"
+     },
+     "relative_gpu_pixel_work_vs_original": 16.0
+    }
+   },
+   "keys_touched": [
+    "melonds_opengl_resolution"
+   ],
+   "restart_keys": []
+  },
+  "snes9x": {
+   "presets": {
+    "original": {
+     "values": {
+      "snes9x_overclock_cycles": "disabled"
+     },
+     "relative_gpu_pixel_work_vs_original": null
+    },
+    "smooth": {
+     "values": {
+      "snes9x_overclock_cycles": "disabled"
+     },
+     "relative_gpu_pixel_work_vs_original": null
+    }
+   },
+   "keys_touched": [
+    "snes9x_overclock_cycles"
+   ],
+   "restart_keys": []
+  },
+  "genesis_plus_gx": {
+   "presets": {
+    "original": {
+     "values": {},
+     "relative_gpu_pixel_work_vs_original": null
+    }
+   },
+   "keys_touched": [],
+   "restart_keys": []
+  }
+ }
+}
