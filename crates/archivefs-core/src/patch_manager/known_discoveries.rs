@@ -432,6 +432,77 @@ pub enum Fit {
     Other,
 }
 
+/// How much of the way into a discovery EmuWiz does for the player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ActivationWay {
+    /// Explore switches the code on, starts the game and opens the feature.
+    Automatic,
+    /// Explore switches the code on and starts the game; the player takes the
+    /// last steps shown on the card.
+    Assisted,
+    /// Steps to follow in the player's own emulator; Explore is not offered.
+    Manual,
+}
+
+impl ActivationWay {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::Assisted, Self::Manual];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::Assisted => "Assisted",
+            Self::Manual => "Manual",
+        }
+    }
+
+    /// One plain sentence for a card or a filter tooltip.
+    #[must_use]
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::Automatic => "Explore does everything: it opens the feature for you.",
+            Self::Assisted => "Explore starts the game with the code on; you take the last steps.",
+            Self::Manual => "You follow the steps in your own emulator.",
+        }
+    }
+}
+
+/// The numbers the Museum quotes, always counted the same way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuseumCounts {
+    /// Every discovery in the list, however far it is established.
+    pub documented: usize,
+    /// Those that were tested and shown to work.
+    pub verified: usize,
+    /// Those Explore can open (verified, with a recipe this EmuWiz can run).
+    pub launchable: usize,
+    /// Verified for the exact file the player owns.
+    pub verified_for_you: usize,
+    /// Of those, the ones Explore can open.
+    pub playable_for_you: usize,
+    /// Same game or a partial hash match, not yet shown to fit the player's copy.
+    pub possible_for_you: usize,
+    /// Entries to be followed by hand.
+    pub manual: usize,
+    /// Entries Explore starts (Automatic or Assisted).
+    pub needs_no_manual_start: usize,
+}
+
+impl MuseumCounts {
+    /// The one sentence for the top of the Museum.
+    #[must_use]
+    pub fn sentence(&self) -> String {
+        format!(
+            "{} discoveries are documented; {} are verified and {} of those can be opened by Explore. {} are verified for your own copies ({} playable now).",
+            self.documented,
+            self.verified,
+            self.launchable,
+            self.verified_for_you,
+            self.playable_for_you
+        )
+    }
+}
+
 /// How a discovery can be experienced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -623,6 +694,48 @@ impl KnownDiscovery {
             Access::Guided
         } else {
             Access::Documented
+        }
+    }
+
+    /// How much of the way into this discovery EmuWiz does for the player, in
+    /// the words the Museum shows. Explore uses the same rule, so the label
+    /// never promises more than the button does.
+    #[must_use]
+    pub fn activation_way(&self) -> ActivationWay {
+        if self.has_kind(MuseumKind::Playable) {
+            // Only a shipped starting point (or a start number) lands inside the
+            // feature; a code switched on at boot still leaves steps to the player.
+            let starts_there = self.explore == "straight_in"
+                || self.launch.as_ref().is_some_and(|l| {
+                    !l.state_sha256.trim().is_empty() || l.core_options.contains_key("start-number")
+                });
+            if starts_there {
+                ActivationWay::Automatic
+            } else {
+                ActivationWay::Assisted
+            }
+        } else {
+            ActivationWay::Manual
+        }
+    }
+
+    /// The label for this machine: a saved starting point only loads in the
+    /// core build it was made with, so with a different (or unknown) installed
+    /// core an exhibit that is Automatic elsewhere is Assisted here, and Explore
+    /// then says plainly that the game starts from the beginning.
+    #[must_use]
+    pub fn activation_way_on(&self, installed_core_sha256: Option<&str>) -> ActivationWay {
+        let way = self.activation_way();
+        let Some(launch) = self.launch.as_ref() else {
+            return way;
+        };
+        let by_state = !launch.state_sha256.trim().is_empty();
+        let core_fits = installed_core_sha256
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case(launch.core_sha256.trim()));
+        if way == ActivationWay::Automatic && by_state && !core_fits {
+            ActivationWay::Assisted
+        } else {
+            way
         }
     }
 
@@ -1043,6 +1156,34 @@ impl KnownDiscoveries {
     /// `query` (any order, any case). An empty query lists the first `limit`.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&KnownDiscovery> {
         self.browse(query, None, limit)
+    }
+
+    /// The numbers every Museum page quotes, from one place. `fits` is each
+    /// entry's fit with the player's library (entries not in it: `Other`).
+    pub fn counts(&self, fits: &dyn Fn(&KnownDiscovery) -> Fit) -> MuseumCounts {
+        let mut c = MuseumCounts {
+            documented: self.entries.len(),
+            ..MuseumCounts::default()
+        };
+        for e in &self.entries {
+            let verified = e.tier() == Some(Tier::Verified);
+            c.verified += usize::from(verified);
+            let launchable = e.has_kind(MuseumKind::Playable);
+            c.launchable += usize::from(launchable);
+            match fits(e) {
+                Fit::Exact if verified => {
+                    c.verified_for_you += 1;
+                    c.playable_for_you += usize::from(launchable);
+                }
+                Fit::Partial | Fit::Unchecked => c.possible_for_you += 1,
+                _ => {}
+            }
+            match e.activation_way() {
+                ActivationWay::Manual => c.manual += 1,
+                _ => c.needs_no_manual_start += 1,
+            }
+        }
+        c
     }
 
     /// How many entries fall in each Museum group.
@@ -1813,6 +1954,92 @@ mod tests {
             Some("Verified in the test host, not launchable yet")
         );
         assert!(list.entries[1].has_kind(MuseumKind::Playable));
+    }
+
+    #[test]
+    fn every_exhibit_is_labelled_automatic_assisted_or_manual_and_the_counts_agree() {
+        let state = "a".repeat(64);
+        let list = list_of(&[
+            // Explore opens the feature by itself: a saved starting point.
+            entry_json(
+                "auto",
+                "Zoom",
+                "S",
+                "verified",
+                &format!(
+                    r#"{},"verification":"retroarch_verified""#,
+                    GOOD_LAUNCH.replace(
+                        r#""verified_with""#,
+                        &format!(r#""state_sha256":"{state}","verified_with""#)
+                    )
+                ),
+            ),
+            // Explore starts the game with the code; the player takes the last steps.
+            entry_json(
+                "assist",
+                "Zoom",
+                "S",
+                "verified",
+                &format!(r#"{GOOD_LAUNCH},"verification":"retroarch_verified""#),
+            ),
+            // Only written steps.
+            entry_json("manual", "Zoom", "S", "research_note", ""),
+        ]);
+        let way = |i: usize| list.entries[i].activation_way();
+        assert_eq!(way(0), ActivationWay::Automatic);
+        assert_eq!(way(1), ActivationWay::Assisted);
+        assert_eq!(way(2), ActivationWay::Manual);
+        // The same rule everywhere: no label promises more than Explore does.
+        assert_eq!(
+            [way(0), way(1), way(2)].map(ActivationWay::label),
+            ["Automatic", "Assisted", "Manual"]
+        );
+        let c = list.counts(&|e| {
+            if e.id == "auto" {
+                Fit::Exact
+            } else {
+                Fit::Unchecked
+            }
+        });
+        assert_eq!(c.documented, 3);
+        assert_eq!(c.verified, 2);
+        assert_eq!(c.launchable, 2);
+        assert_eq!(c.verified_for_you, 1);
+        assert_eq!(c.playable_for_you, 1);
+        assert_eq!(c.possible_for_you, 2);
+        assert_eq!((c.manual, c.needs_no_manual_start), (1, 2));
+        assert!(
+            c.sentence()
+                .starts_with("3 discoveries are documented; 2 are verified and 2 of those")
+        );
+    }
+
+    #[test]
+    fn a_saved_start_is_automatic_only_on_the_core_build_it_was_made_with() {
+        let core = "b".repeat(64);
+        let list = list_of(&[entry_json(
+            "auto",
+            "Zoom",
+            "S",
+            "verified",
+            &format!(
+                r#"{},"verification":"retroarch_verified""#,
+                GOOD_LAUNCH.replace(
+                    r#""verified_with""#,
+                    &format!(
+                        r#""core_sha256":"{core}","state_sha256":"{}","verified_with""#,
+                        "a".repeat(64)
+                    )
+                )
+            ),
+        )]);
+        let e = &list.entries[0];
+        assert_eq!(e.activation_way(), ActivationWay::Automatic);
+        assert_eq!(e.activation_way_on(Some(&core)), ActivationWay::Automatic);
+        let other = "c".repeat(64);
+        assert_eq!(e.activation_way_on(Some(&other)), ActivationWay::Assisted);
+        // Not knowing the installed build is never promised as Automatic.
+        assert_eq!(e.activation_way_on(None), ActivationWay::Assisted);
     }
 
     #[test]
