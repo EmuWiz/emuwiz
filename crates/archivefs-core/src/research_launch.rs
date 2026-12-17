@@ -115,27 +115,10 @@ const SYSTEMS: [System; 8] = [
 /// and a headerless one of the same game both match; the emulator is still
 /// given the file as it is. Every other system hashes the whole file.
 fn game_sha1(core: &str, rom: &[u8]) -> String {
-    let hashed = match rom {
-        [
-            b'N',
-            b'E',
-            b'S',
-            0x1a,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            rest @ ..,
-        ] if core == NES_CORE && !rest.is_empty() => rest,
-        _ => rom,
+    let hashed = if is_nes(core) && rom.len() > 16 && rom.starts_with(b"NES\x1a") {
+        &rom[16..]
+    } else {
+        rom
     };
     hex(&Sha1::digest(hashed))
 }
@@ -1128,7 +1111,7 @@ mod tests {
         let message = stage_zipped_game("Nintendo - Game Boy", &two).unwrap_err();
         assert!(message.contains("multiple candidate"), "{message}");
         let message = stage_zipped_game("Sony - PlayStation", &two).unwrap_err();
-        assert!(message.contains("cannot open zipped games"), "{message}");
+        assert!(message.contains("cannot open archived games"), "{message}");
     }
 
     #[test]
