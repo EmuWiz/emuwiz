@@ -70,6 +70,8 @@ impl FactKind {
 /// One claim and where it comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
+    /// Stable id, so an answer can cite exactly which fact it used.
+    pub id: String,
     pub statement: String,
     pub source: String,
     pub kind: FactKind,
@@ -229,6 +231,7 @@ pub fn answer(topic: &str, ctx: &PageContext<'_>) -> Answer {
         facts: solid
             .iter()
             .map(|r| Fact {
+                id: r.id.clone(),
                 statement: r.text.clone(),
                 source: r.source.clone(),
                 kind: kind_of(r),
@@ -308,8 +311,9 @@ fn next_of(row: &Row) -> Vec<Next> {
 pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
     let src = "your library, as EmuWiz currently sees it";
     let mut out = Vec::new();
-    let mut add = |statement: String| {
+    let mut add = |id: &str, statement: String| {
         out.push(Fact {
+            id: format!("collection.{id}"),
             statement,
             source: src.to_string(),
             kind: FactKind::ThisMachine,
@@ -317,24 +321,30 @@ pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
         })
     };
     if let Some(n) = summary.games {
-        add(format!("You have {n} games in your collection."));
+        add("games", format!("You have {n} games in your collection."));
     }
     if let Some(n) = summary.verified_games {
-        add(format!("{n} of them are confirmed against a catalogue."));
+        add(
+            "verified",
+            format!("{n} of them are confirmed against a catalogue."),
+        );
     }
     if summary.installed_emulators.is_empty() {
-        add("No emulators were found yet.".to_string());
+        add("emulators", "No emulators were found yet.".to_string());
     } else {
-        add(format!(
-            "Emulators found: {}.",
-            summary.installed_emulators.join(", ")
-        ));
+        add(
+            "emulators",
+            format!(
+                "Emulators found: {}.",
+                summary.installed_emulators.join(", ")
+            ),
+        );
     }
     if !summary.missing_bios.is_empty() {
-        add(format!(
-            "Missing system files: {}.",
-            summary.missing_bios.join(", ")
-        ));
+        add(
+            "missing-bios",
+            format!("Missing system files: {}.", summary.missing_bios.join(", ")),
+        );
     }
     out
 }
@@ -554,7 +564,12 @@ mod tests {
     fn a_verified_fact_gives_a_known_answer_with_its_source() {
         let a = answer("nes-core", &ctx(Some("nes")));
         assert_eq!(a.confidence, Confidence::Known);
-        assert!(a.facts.iter().all(|f| !f.source.is_empty()));
+        assert!(
+            a.facts
+                .iter()
+                .all(|f| !f.source.is_empty() && !f.id.is_empty())
+        );
+        assert!(a.facts.iter().any(|f| f.id == "core.fceumm-is-mesen"));
         assert!(a.text.contains("Mesen"));
         assert_eq!(a.next[0].target, Target::Nav("emulators".into()));
     }
