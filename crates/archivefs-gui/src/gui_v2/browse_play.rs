@@ -502,6 +502,7 @@ impl App {
         // view switch never sit flush against the window edge.
         let page_width = ui.available_width() - theme::SPACE_MD;
 
+        self.library_maintenance_row(ui);
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
         if library_compact(ui.ctx()) {
@@ -672,6 +673,33 @@ impl App {
     }
 
     /// Games whose files are known to be missing: hidden unless asked for.
+    /// The two everyday maintenance actions side by side. Clean Up Library
+    /// appears only while its backend is available. A short window keeps its
+    /// room for the list.
+    fn library_maintenance_row(&mut self, ui: &mut egui::Ui) {
+        if self.collections.scoped().is_some() || ui.ctx().screen_rect().height() < 800.0 {
+            return;
+        }
+        let idle = self.load_job.is_none() && !self.native_catalogue_writer_busy();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(idle, egui::Button::new("Search for Games"))
+                .on_hover_text("Reads your game folders and updates EmuWiz's list. Your games are not changed.")
+                .clicked()
+            {
+                self.confirm_scan = true;
+            }
+            if super::library_cleanup_ui::available()
+                && ui
+                    .add_enabled(idle, egui::Button::new("Clean Up Library"))
+                    .on_hover_text("Finds out-of-date records and tidies them after one backup. Your files and saves are never deleted.")
+                    .clicked()
+            {
+                super::library_cleanup_ui::open(ui.ctx());
+            }
+        });
+    }
+
     fn missing_games_bar(&mut self, ui: &mut egui::Ui, library: &super::library::Library) {
         if self.collections.scoped().is_some() {
             return;
