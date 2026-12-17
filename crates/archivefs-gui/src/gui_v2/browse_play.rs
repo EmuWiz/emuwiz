@@ -200,6 +200,10 @@ pub(super) struct BrowsePlayState {
     /// Plain-language reason some covers are missing, taken from the covers
     /// drawn last frame, so it is said once instead of on every card.
     cover_note: Option<String>,
+    /// "How your library adds up" is open.
+    pub(super) breakdown_open: bool,
+    /// The list's length before and after One per Game grouping, as last drawn.
+    pub(super) list_counts: Option<(usize, usize)>,
     /// The selected game and when it was first shown, for the settle delay.
     settling: Option<(i64, f64)>,
     /// The compact layout's "Collections, systems and view" panel is open.
@@ -526,7 +530,9 @@ impl App {
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
         }
         let indices = self.browse_play_indices();
+        let before_grouping = indices.len();
         let indices = self.one_per_game_rows(ui.ctx(), indices);
+        self.browse_play.list_counts = Some((before_grouping, indices.len()));
         self.library_selection_shortcuts(ui.ctx(), &indices);
         self.browse_play_sort_note(ui, &library, &indices);
         self.library_selection_bar(ui, &indices);
@@ -579,7 +585,73 @@ impl App {
         self.collection_dialogs(ui.ctx());
         self.surprise_me_window(ui.ctx());
         self.edition_counts_window(ui.ctx());
+        self.library_breakdown_window(ui.ctx());
         self.systems_review_window(ui.ctx());
+    }
+
+    /// One plain account of the library's numbers, so every total reconciles.
+    fn library_breakdown_window(&mut self, context: &egui::Context) {
+        if !self.browse_play.breakdown_open {
+            return;
+        }
+        let library = self.library.clone();
+        let scoped = self.collections.scoped().is_some();
+        let (before, shown) = self
+            .browse_play
+            .list_counts
+            .unwrap_or((library.games.len(), library.games.len()));
+        let b = library.breakdown(before, shown, self.filter.shows_missing());
+        let mut open = true;
+        egui::Window::new("How your library adds up")
+            .id(egui::Id::new("v2_library_breakdown"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .show(context, |ui| {
+                ui.label("Every record EmuWiz keeps is counted once below. Nothing here has been deleted, and your game files are unchanged.");
+                if scoped {
+                    ui.small("A collection is open, so the list shows only its games. Close it to see the whole library.");
+                }
+                ui.add_space(theme::SPACE_SM);
+                egui::Grid::new("v2_library_breakdown_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        let mut row = |ui: &mut egui::Ui, label: &str, value: usize, hint: &str| {
+                            ui.label(label).on_hover_text(hint);
+                            ui.label(RichText::new(thousands(value)).monospace());
+                            ui.end_row();
+                        };
+                        row(ui, "Games and archives shown now", b.shown, "The list on the Games page right now.");
+                        row(ui, "Extra versions grouped under one game", b.grouped, "One per Game shows a single row for several versions of a game. Turn it off in View to list every file.");
+                        row(ui, "Hidden by your system, search or filters", b.filtered, "Choose All systems and clear the search to list them.");
+                        row(ui, "Missing games, hidden", b.missing_hidden, "Their files were gone at the last scan. The records and saved information are kept. Use Show missing games to list them.");
+                        row(ui, "Older versions replaced by a current game", b.older_versions, "Kept for history. A current record replaces each of them.");
+                        row(ui, "Records of removed folders", b.removed_locations, "Their folder was removed from the library and the files are no longer there. Kept, not deleted.");
+                        ui.strong("Total records");
+                        ui.label(RichText::new(thousands(b.records)).monospace().strong());
+                        ui.end_row();
+                    });
+                ui.add_space(theme::SPACE_SM);
+                if b.unreachable > 0 {
+                    ui.label(format!(
+                        "{} of the games above can't be reached right now (storage not connected or not responding). They stay listed.",
+                        thousands(b.unreachable)
+                    ));
+                    if ui.button("Check storage").clicked()
+                        && let Some(route) = super::nav_groups::entry("storage").and_then(|e| e.route())
+                    {
+                        self.go(route);
+                    }
+                }
+                if b.accounted() != b.records {
+                    ui.colored_label(ui.visuals().warn_fg_color, "These lines do not add up yet: the list is still being worked out.");
+                }
+            });
+        if !open {
+            self.browse_play.breakdown_open = false;
+        }
     }
 
     /// The compact layout: collections, systems and the view choices under one
@@ -1794,6 +1866,15 @@ impl App {
                     .clicked()
             {
                 self.filter.select_platform(String::new());
+            }
+            if ui
+                .small_button("How your library adds up")
+                .on_hover_text(
+                    "See where every record is: shown, grouped, hidden, missing, older or removed.",
+                )
+                .clicked()
+            {
+                self.browse_play.breakdown_open = true;
             }
             if let Some((note, detail)) = retired_note(&self.library) {
                 ui.label(
