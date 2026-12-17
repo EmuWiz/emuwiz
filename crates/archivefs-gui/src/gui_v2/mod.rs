@@ -152,6 +152,7 @@ mod amiga_display;
 mod amiga_hdf_storage;
 mod optical_patch_apply;
 mod pages;
+mod plays_best;
 mod patch_composition;
 mod patch_package_preview;
 mod platform_aliases_page;
