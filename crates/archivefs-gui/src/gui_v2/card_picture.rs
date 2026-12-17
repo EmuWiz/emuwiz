@@ -52,7 +52,11 @@ fn cut_corner_body(painter: &Painter, rect: Rect, fill: Color32, edge: Color32) 
         pos2(rect.left(), rect.bottom()),
         pos2(rect.left(), rect.top() + cut),
     ];
-    painter.add(Shape::convex_polygon(points, fill, Stroke::new(1.0, edge)));
+    painter.add(Shape::convex_polygon(
+        points,
+        fill,
+        Stroke::new(1.0_f32, edge),
+    ));
 }
 
 fn contacts(painter: &Painter, body: Rect) {
@@ -132,7 +136,7 @@ pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
                 body,
                 body.width() * 0.16,
                 Color32::from_rgb(220, 230, 242),
-                Stroke::new(1.0, Color32::from_rgb(120, 140, 170)),
+                Stroke::new(1.0_f32, Color32::from_rgb(120, 140, 170)),
                 egui::StrokeKind::Inside,
             );
             // The little screen.
