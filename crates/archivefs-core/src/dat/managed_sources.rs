@@ -28,6 +28,13 @@ type ResolvedFbneoSource = (
     Option<ManagedDatReadOnlySource>,
 );
 
+/// The MAME software lists the one-click set-up adds: the home consoles and
+/// handhelds people most often keep ROMs for. Each is a `hash/<name>.xml`
+/// file in MAME's own repository.
+pub const DEFAULT_MAME_SOFTWARE_LISTS: &[&str] = &[
+    "nes", "snes", "megadriv", "sms", "gameboy", "gbcolor", "gba", "n64",
+];
+
 /// The complete managed-DAT configuration.  A named table is used rather than
 /// a provider discriminator: MAME software lists, Redump's fixed datasets,
 /// and the single local FBNeo source are the only supported entry types, so
@@ -237,6 +244,21 @@ impl ManagedDatSources {
         self.entries
             .sort_by(|left, right| left.authoritative_name.cmp(&right.authoritative_name));
         Ok(())
+    }
+
+    /// The one-click set-up: adds the commonly used MAME software lists that
+    /// are not configured yet, as automatic sources. Returns how many were
+    /// added. A name that is already configured is skipped, not an error.
+    pub fn add_default_mame_software_lists(&mut self) -> Result<usize> {
+        let mut added = 0;
+        for name in DEFAULT_MAME_SOFTWARE_LISTS {
+            match self.add_mame_software_list(*name, ManagedDatUpdatePolicy::Automatic) {
+                Ok(()) => added += 1,
+                Err(ArchiveFsError::Config(message)) if message.contains("already configured") => {}
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(added)
     }
 
     /// Removes configuration only.  Existing downloaded snapshots and state
@@ -705,6 +727,25 @@ mod tests {
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn one_click_set_up_adds_the_default_mame_lists_once() {
+        let mut sources = ManagedDatSources::new();
+        sources
+            .add_mame_software_list("nes", ManagedDatUpdatePolicy::Manual)
+            .unwrap();
+        let added = sources.add_default_mame_software_lists().unwrap();
+        assert_eq!(added, DEFAULT_MAME_SOFTWARE_LISTS.len() - 1);
+        // Pressed again: nothing more to add, and no error.
+        assert_eq!(sources.add_default_mame_software_lists().unwrap(), 0);
+        // The one that was already there keeps its own policy.
+        let nes = sources
+            .entries()
+            .iter()
+            .find(|entry| entry.authoritative_name == "nes")
+            .unwrap();
+        assert_eq!(nes.update_policy, ManagedDatUpdatePolicy::Manual);
+    }
 
     fn manual_sources() -> ManagedDatSources {
         let mut sources = ManagedDatSources::new();
