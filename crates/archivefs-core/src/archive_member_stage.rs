@@ -434,7 +434,7 @@ fn unpack_sevenz(
 }
 
 /// A sentence for a 7z failure (the detail is not shown to the person).
-fn plain_7z_error(error: &crate::dat::archive::ArchiveMemberSourceError) -> String {
+pub(crate) fn plain_7z_error(error: &crate::dat::archive::ArchiveMemberSourceError) -> String {
     use crate::dat::archive::ArchiveMemberSourceError as E;
     match error {
         E::Encrypted => "the 7z archive is password-protected",

@@ -136,7 +136,7 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
             ArchiveLimits::default(),
             &AtomicBool::new(false),
         )
-        .map_err(|error| format!("the 7z archive could not be read safely: {error:?}"))?;
+        .map_err(|error| crate::archive_member_stage::plain_7z_error(&error))?;
         let mut games = source
             .member_metadata()
             .filter(|(name, _)| is_game(Path::new(name), platform_id));
