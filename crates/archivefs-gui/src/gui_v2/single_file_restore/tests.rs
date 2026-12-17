@@ -605,6 +605,7 @@ fn a_state_matched_by_file_name_never_becomes_verified() {
     let games = [archivefs_core::save_library::state_names::Candidate {
         id: 7,
         content: w.dir.path().join("roms/other.gb"),
+        members: Vec::new(),
     }];
     assert_eq!(
         Associations::load(&path).game_for(&state, &games),
