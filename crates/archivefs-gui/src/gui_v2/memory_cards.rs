@@ -72,6 +72,8 @@ pub(super) struct State {
     busy: Option<&'static str>,
     cards: Vec<FoundCard>,
     unavailable: Vec<String>,
+    /// Show the cards as a plain list instead of picture tiles.
+    list_view: bool,
     /// Cards of consoles EmuWiz can see but not open yet.
     seen: Vec<archivefs_core::memory_card_manager::seen_cards::SeenCard>,
     tools: Vec<ExternalTool>,
@@ -439,7 +441,24 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
              elsewhere.",
         );
     }
-    for found in &state.cards {
+    if !state.cards.is_empty() {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.list_view, false, "Tiles");
+            ui.selectable_value(&mut state.list_view, true, "List");
+        });
+    }
+    if !state.list_view {
+        ui.horizontal_wrapped(|ui| {
+            for found in &state.cards {
+                let selected = state.selected.as_ref() == Some(&found.path);
+                if card_tile(ui, found, selected) && idle {
+                    open = Some(found.path.clone());
+                }
+            }
+        });
+    }
+    let listed: &[FoundCard] = if state.list_view { &state.cards } else { &[] };
+    for found in listed {
         let name = found
             .path
             .file_stem()
@@ -792,3 +811,43 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
 #[cfg(test)]
 #[path = "memory_cards_tests.rs"]
 pub(super) mod tests;
+
+/// One card as a tile: its picture, name, console and size, and an Open
+/// button. Returns true when Open was clicked.
+fn card_tile(ui: &mut egui::Ui, found: &FoundCard, selected: bool) -> bool {
+    let name = found
+        .path
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let look = super::card_picture::CardLook::of(found.format);
+    let mut open = false;
+    ui.push_id(&found.path, |ui| {
+        ui.allocate_ui(egui::vec2(196.0, 0.0), |ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(180.0);
+                ui.vertical_centered(|ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::Vec2::splat(72.0), egui::Sense::hover());
+                    super::card_picture::paint(ui.painter(), rect, look);
+                    response.on_hover_text(look.label());
+                    ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate())
+                        .on_hover_text(found.path.display().to_string());
+                    ui.weak(found.emulator.as_deref().unwrap_or("Folder"));
+                    ui.weak(format!(
+                        "{} · {} KB",
+                        look.label(),
+                        found.size_bytes.div_ceil(1024)
+                    ));
+                    if ui
+                        .button(if selected { "Showing" } else { "Open" })
+                        .clicked()
+                    {
+                        open = true;
+                    }
+                });
+            });
+        });
+    });
+    open
+}
