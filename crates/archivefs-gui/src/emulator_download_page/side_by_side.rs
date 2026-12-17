@@ -190,7 +190,14 @@ mod tests {
                 "rpcs3",
                 "duckstation",
                 "xemu",
-                "amiberry"
+                "amiberry",
+                // Added with the Update Centre: curated review lanes only.
+                // The bootstrap policy below is unchanged.
+                "flycast",
+                "cemu",
+                "rmg",
+                "snes9x",
+                "mgba"
             ]
         );
         assert_eq!(
