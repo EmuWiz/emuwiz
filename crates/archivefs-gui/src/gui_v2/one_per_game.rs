@@ -49,10 +49,11 @@ pub(super) struct ViewPreferences {
 }
 
 impl Default for ViewPreferences {
-    /// One per Game, from verified files only.
+    /// Every game listed as it is: grouping happens only when the player asks
+    /// for One per Game (then from verified files only).
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             suggested: false,
             prefer_english_translations: false,
             across_systems: false,
