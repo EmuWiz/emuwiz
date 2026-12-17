@@ -1074,3 +1074,147 @@ fn a_catalogue_that_was_never_checked_is_checked_and_then_offered() {
         "after the pass the catalogue is offered"
     );
 }
+
+/// The profile's catalogues for a system that has two: a plain catalogue that
+/// lists a different game (so this file has no match in it) and the fixture
+/// catalogue, named as a variant, that does list it.
+fn two_catalogue_inputs(f: &VerifiedGame) -> Inputs {
+    let platform = f
+        .game()
+        .and_then(|game| archivefs_core::canonical_platform_for_alias(&game.platform))
+        .expect("fixture game has a known system")
+        .to_string();
+    let decoy_dat = f.dat.with_file_name("decoy.dat");
+    std::fs::write(
+        &decoy_dat,
+        format!(
+            "<?xml version=\"1.0\"?><datafile><header>\
+             <name>Nintendo - Super Nintendo Entertainment System</name>\
+             <description>Nintendo - Super Nintendo Entertainment System</description>\
+             <version>2</version><author>No-Intro</author><homepage>No-Intro</homepage>\
+             </header><game name=\"Another Game\"><description>Another Game</description>\
+             <rom name=\"Another Game.sfc\" size=\"1\" crc=\"00000000\" sha1=\"{}\"/></game></datafile>",
+            "0".repeat(40)
+        ),
+    )
+    .unwrap();
+    let mut registry = DatSourceRegistry::new();
+    for (id, name, path) in [
+        ("decoy-snes", "Fixture No-Intro SNES", decoy_dat),
+        (
+            super::super::verified_game_fixture::DAT_SOURCE_ID,
+            "Fixture No-Intro SNES (Flux)",
+            f.dat.clone(),
+        ),
+    ] {
+        let mut entry = archivefs_core::dat::sources::DatSourceEntry::new(
+            id.into(),
+            name.into(),
+            path,
+            archivefs_core::dat::sources::DatSourceKind::File,
+        );
+        entry.platform = Some(platform.clone());
+        entry.health = archivefs_core::dat::sources::validation::validate_dat_source(
+            &entry,
+            Default::default(),
+        )
+        .0
+        .to_health(&entry.path, entry.kind);
+        registry.add(entry).unwrap();
+    }
+    Inputs {
+        database: f.database.clone(),
+        inventory: CatalogueInventorySnapshot {
+            local_registry: registry,
+            managed_sources: Default::default(),
+            managed_root: f.profile.join("managed-dats"),
+        },
+        trusted: TrustedRoots::none(),
+    }
+}
+
+#[test]
+fn a_game_only_a_variant_catalogue_lists_is_verified_by_the_next_catalogue_that_answers() {
+    let f = VerifiedGame::new();
+    strip_proof(&f);
+    let game = game(&f);
+    let mut state = State::default();
+    let loaded = two_catalogue_inputs(&f);
+    state.open(Target::of(&game), move || Ok(loaded));
+    wait(&mut state, |stage| !matches!(stage, Stage::Loading));
+    assert!(matches!(state.stage, Stage::Choose), "catalogues loaded");
+    assert_eq!(state.catalogues.len(), 2);
+    // The plain catalogue is chosen without asking; the variant is held back.
+    let chosen = state.choice.clone().expect("a catalogue is preselected");
+    assert_ne!(
+        chosen,
+        CatalogueRef::local(super::super::verified_game_fixture::DAT_SOURCE_ID.to_owned())
+    );
+
+    state.preview();
+    wait(&mut state, |stage| !matches!(stage, Stage::Previewing));
+    state.confirm();
+    // No match in the plain catalogue moves on to the variant by itself.
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("the check did not finish");
+    };
+    assert_eq!(finished.finding, Finding::Verified, "variant-only game");
+    // The result names the catalogue that answered, and so does the saved
+    // evidence: never the plain one that had no match.
+    assert!(
+        finished.totals.catalogue.contains("(Flux)"),
+        "{}",
+        finished.totals.catalogue
+    );
+    let conn = rusqlite::Connection::open(&f.database).unwrap();
+    let sources: Vec<String> = conn
+        .prepare("SELECT dat_source_id FROM library_dat_identities")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(sources.contains(&super::super::verified_game_fixture::DAT_SOURCE_ID.to_owned()));
+    assert!(
+        !sources.iter().any(|source| source == "decoy-snes"),
+        "{sources:?}"
+    );
+}
+
+#[test]
+fn a_fallback_catalogue_that_cannot_be_read_never_turns_no_match_into_an_error() {
+    let f = VerifiedGame::new();
+    strip_proof(&f);
+    let game = game(&f);
+    let mut state = State::default();
+    let loaded = two_catalogue_inputs(&f);
+    state.open(Target::of(&game), move || Ok(loaded));
+    wait(&mut state, |stage| !matches!(stage, Stage::Loading));
+    assert!(matches!(state.stage, Stage::Choose), "catalogues loaded");
+    // The variant catalogue disappears after the list was read.
+    std::fs::remove_file(&f.dat).unwrap();
+
+    state.preview();
+    wait(&mut state, |stage| !matches!(stage, Stage::Previewing));
+    state.confirm();
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        let Stage::Failed(error) = &state.stage else {
+            unreachable!()
+        };
+        panic!("an unreadable fallback became an error: {error}");
+    };
+    // The first catalogue's clean "No match" stands, and the skipped one is
+    // named in the details.
+    assert_eq!(finished.finding, Finding::NoMatch);
+    assert!(
+        finished.skipped.iter().any(|name| name.contains("(Flux)")),
+        "{:?}",
+        finished.skipped
+    );
+}
