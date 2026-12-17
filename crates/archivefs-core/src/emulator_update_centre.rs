@@ -211,6 +211,27 @@ pub fn check_all() -> Vec<UpdateCentreRow> {
     )
 }
 
+/// True when the installation's program is in use right now, so the Update
+/// Centre can warn before an update would interrupt a game. `install_id` is
+/// the installation's executable path. Unknown (processes EmuWiz may not
+/// inspect) counts as "maybe running": the caller must not update silently.
+#[must_use]
+pub fn running_games_for(install_id: &str) -> bool {
+    !matches!(
+        crate::emulator_update::probe_executable_quiescence(std::path::Path::new(install_id)),
+        crate::emulator_update::QuiescenceEvidence::Stopped
+    )
+}
+
+/// What an update in progress reports; the UI reads it every frame.
+#[derive(Debug, Default)]
+pub struct UpdateProgress {
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub total: std::sync::atomic::AtomicU64,
+    /// 0 idle, 1 downloading, 2 verifying, 3 installing, 4 done, 5 failed.
+    pub state: std::sync::atomic::AtomicU8,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +255,14 @@ mod tests {
         }])
         .installations
         .remove(0)
+    }
+
+    #[test]
+    fn a_program_nobody_runs_is_not_reported_as_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("emu");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!running_games_for(file.to_str().unwrap()));
     }
 
     #[test]
