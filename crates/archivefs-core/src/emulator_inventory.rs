@@ -532,7 +532,10 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
                         _ => (),
                     }
                 }
-                if safe_executable(&path) && seen.insert(path.clone()) {
+                // `/bin` is `/usr/bin` on merged-usr systems: one program must be
+                // listed once, whichever PATH entry reached it first.
+                let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if safe_executable(&path) && seen.insert(identity) {
                     let version_output = if probe_versions {
                         probe_version(&path, emulator)
                     } else {
@@ -588,6 +591,27 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn one_program_reached_through_two_path_entries_is_listed_once() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("usr-bin");
+        std::fs::create_dir(&real).unwrap();
+        let program = real.join("atari800");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let alias = dir.path().join("bin");
+        symlink(&real, &alias).unwrap();
+        let inventory = discover_in_path_entries(vec![alias, real], false);
+        let found: Vec<_> = inventory
+            .installations
+            .iter()
+            .filter(|i| i.emulator == InventoryEmulator::Atari800)
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_stella_on_path_is_found_by_name_and_never_executed() {

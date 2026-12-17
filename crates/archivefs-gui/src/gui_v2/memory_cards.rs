@@ -341,22 +341,6 @@ impl State {
     }
 }
 
-/// A small memory-card glyph for the list rows.
-fn paint_card_icon(painter: &egui::Painter, rect: egui::Rect, colour: egui::Color32) {
-    let body = rect.shrink(rect.width() * 0.16);
-    painter.rect_stroke(
-        body,
-        3.0,
-        egui::Stroke::new(2.0_f32, colour),
-        egui::StrokeKind::Inside,
-    );
-    let notch = egui::Rect::from_min_size(
-        egui::pos2(body.left() + body.width() * 0.2, body.top()),
-        egui::vec2(body.width() * 0.6, body.height() * 0.28),
-    );
-    painter.rect_filled(notch, 1.0, colour.gamma_multiply(0.6));
-}
-
 fn file_stem(path: &Path) -> String {
     path.file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -485,7 +469,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                     subtitle: &subtitle,
                     date: "",
                     actions: &[action],
-                    icon: Some(&paint_card_icon),
+                    icon: Some(&|painter, rect, _| {
+                        super::card_picture::paint(
+                            painter,
+                            rect,
+                            super::card_picture::CardLook::of(found.format),
+                        )
+                    }),
                 },
             ) == Some(0)
                 && idle
@@ -523,6 +513,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 );
             }
             Ok(report) => {
+                super::card_picture::with_label(
+                    ui,
+                    super::card_picture::CardLook::of(report.format),
+                    56.0,
+                );
                 ui.heading(
                     path.file_name()
                         .map(|name| name.to_string_lossy().into_owned())

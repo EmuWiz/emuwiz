@@ -2168,11 +2168,8 @@ pub fn official_metadata_url(
     }
     match emulator {
         InventoryEmulator::Mame
-        | InventoryEmulator::ShadPs4
-        | InventoryEmulator::Flycast
         | InventoryEmulator::Hatari
         | InventoryEmulator::FsUae
-        | InventoryEmulator::Azahar
         | InventoryEmulator::Vice
         | InventoryEmulator::Atari800
         | InventoryEmulator::ScummVm
@@ -2197,6 +2194,15 @@ pub fn official_metadata_url(
         }
         InventoryEmulator::Xemu => {
             Some("https://api.github.com/repos/xemu-project/xemu/releases/latest")
+        }
+        InventoryEmulator::ShadPs4 => {
+            Some("https://api.github.com/repos/shadps4-emu/shadPS4/releases/latest")
+        }
+        InventoryEmulator::Flycast => {
+            Some("https://api.github.com/repos/flyinghead/flycast/releases/latest")
+        }
+        InventoryEmulator::Azahar => {
+            Some("https://api.github.com/repos/azahar-emu/azahar/releases/latest")
         }
     }
 }
