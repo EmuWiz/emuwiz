@@ -251,7 +251,9 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if summary.resolvable_total > 0
+                        // Shown only once every group can really be applied.
+                        if backend::group_available(CleanupGroup::All)
+                            && summary.resolvable_total > 0
                             && ui.button(format!("Clean all resolvable items ({})", summary.resolvable_total)).clicked()
                         {
                             let summary = summary.clone();
