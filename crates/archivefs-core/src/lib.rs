@@ -203,6 +203,7 @@ pub mod uef_tape;
 /// A disposable profile holding one production-verified synthetic game.
 #[cfg(any(test, feature = "test-support"))]
 pub mod verified_game_fixture;
+pub mod vmu_live;
 pub mod whdload_options;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
