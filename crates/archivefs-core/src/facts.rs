@@ -17,6 +17,8 @@ use serde::Deserialize;
 const INDEX: &str = include_str!("../data/wizzy_facts.jsonl");
 /// Facts confirmed for one particular game, each naming that game and system.
 const GAMES: &str = include_str!("../data/wizzy_game_facts.jsonl");
+/// Ways to try again when the first search finds nothing (content from BigBrain).
+const FALLBACKS: &str = include_str!("../data/wizzy_search_fallback.jsonl");
 /// Step-by-step cheat-finding scripts (content from BigBrain, reviewed here).
 const GOALS: &str = include_str!("../data/wizzy_goal_scripts.jsonl");
 
@@ -167,6 +169,7 @@ fn rows() -> &'static [Row] {
             .lines()
             .chain(GOALS.lines())
             .chain(GAMES.lines())
+            .chain(FALLBACKS.lines())
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str::<Row>(l).ok())
             .collect()
@@ -377,6 +380,7 @@ mod tests {
             .lines()
             .chain(GOALS.lines())
             .chain(GAMES.lines())
+            .chain(FALLBACKS.lines())
             .filter(|l| !l.trim().is_empty())
             .count();
         assert_eq!(
@@ -562,6 +566,37 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("direct write reverted")
+        );
+    }
+
+    #[test]
+    fn fallback_tips_keep_bigbrains_status_and_stay_with_their_game() {
+        let topic = "cheat-assistant.search-fallback";
+        let general = answer(topic, &ctx(Some("nes")));
+        assert!(!general.facts.is_empty());
+        assert!(
+            general
+                .facts
+                .iter()
+                .all(|f| f.kind != FactKind::ThisGame && !f.statement.contains("Mario")),
+            "a game's own tip must not show for no game"
+        );
+        // Some tips are only technique ideas, so the answer is not "known".
+        assert_eq!(general.confidence, Confidence::Partial);
+        let mario = answer(topic, &game("Super Mario Bros. (World)"));
+        assert!(mario.facts.iter().any(|f| f.statement.contains("Mario")));
+        assert!(
+            mario
+                .facts
+                .iter()
+                .all(|f| !f.statement.contains("Mega Man"))
+        );
+        assert!(
+            mario
+                .facts
+                .iter()
+                .filter(|f| f.kind == FactKind::ThisGame)
+                .all(|f| f.evidence.is_some())
         );
     }
 
