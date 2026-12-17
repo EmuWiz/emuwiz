@@ -583,6 +583,33 @@ pub(super) fn candidate_text(candidate: &Candidate) -> String {
     parts.join(" · ")
 }
 
+/// The games a folder's confirmation leaves alone, each with its reason.
+fn review_samples_ui(ui: &mut egui::Ui, samples: &folders::ReviewSamples) {
+    for (title, list) in [
+        ("Keep the system they already have", &samples.conflicts),
+        ("Left out: not this system's format", &samples.left_out),
+        ("Look like another system's files", &samples.mixed),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        ui.strong(title);
+        for game in list {
+            let name = game
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| game.path.display().to_string());
+            let instead = game
+                .other_platform
+                .as_deref()
+                .map(|p| format!(" ({})", archivefs_core::platform::display_name_for(p)))
+                .unwrap_or_default();
+            ui.label(format!("{name}{instead}: {}", game.evidence.plain()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +702,7 @@ mod tests {
             }],
             inactive: Vec::new(),
             own_folder: vec![PathBuf::from("/games/C64/C128/D.d71")],
+            cancelled: false,
         };
         let note = confirmed_note(1, &applied);
         assert!(note.contains("5 games will play as your choice"), "{note}");
@@ -687,32 +715,5 @@ mod tests {
         );
         assert!(!note.to_lowercase().contains("verified"), "{note}");
         assert!(state_text(RuleState::OtherStorage).contains("different drive"));
-    }
-}
-
-/// The games a folder's confirmation leaves alone, each with its reason.
-fn review_samples_ui(ui: &mut egui::Ui, samples: &folders::ReviewSamples) {
-    for (title, list) in [
-        ("Keep the system they already have", &samples.conflicts),
-        ("Left out: not this system's format", &samples.left_out),
-        ("Look like another system's files", &samples.mixed),
-    ] {
-        if list.is_empty() {
-            continue;
-        }
-        ui.strong(title);
-        for game in list {
-            let name = game
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| game.path.display().to_string());
-            let instead = game
-                .other_platform
-                .as_deref()
-                .map(|p| format!(" ({})", archivefs_core::platform::display_name_for(p)))
-                .unwrap_or_default();
-            ui.label(format!("{name}{instead}: {}", game.evidence.plain()));
-        }
     }
 }

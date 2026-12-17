@@ -49,7 +49,17 @@ struct System {
 
 const N64_CORE: &str = "parallel_n64_libretro";
 
-const SYSTEMS: [System; 6] = [
+const NES_CORE: &str = "fceumm_libretro";
+const MESEN_CORE: &str = "mesen_libretro";
+
+/// The two NES cores. A recipe names the one its code was proven on: FCEUmm
+/// needs the 16-byte iNES header in the file, Mesen also takes a headerless
+/// file (the usual library copy) through its own game database.
+fn is_nes(core: &str) -> bool {
+    core == NES_CORE || core == MESEN_CORE
+}
+
+const SYSTEMS: [System; 8] = [
     System {
         core: N64_CORE,
         cheat_folder: "ParaLLEl N64",
@@ -81,12 +91,37 @@ const SYSTEMS: [System; 6] = [
         disc: false,
     },
     System {
+        core: NES_CORE,
+        cheat_folder: "FCEUmm",
+        extensions: &["nes"],
+        disc: false,
+    },
+    System {
+        core: MESEN_CORE,
+        cheat_folder: "Mesen",
+        extensions: &["nes", "unh"],
+        disc: false,
+    },
+    System {
         core: "pcsx_rearmed_libretro",
         cheat_folder: "PCSX-ReARMed",
         extensions: &["chd"],
         disc: true,
     },
 ];
+
+/// The SHA-1 a recipe names for a game file. A NES file with the 16-byte
+/// iNES header is hashed without it, as the catalogues do, so a headered copy
+/// and a headerless one of the same game both match; the emulator is still
+/// given the file as it is. Every other system hashes the whole file.
+fn game_sha1(core: &str, rom: &[u8]) -> String {
+    let hashed = if is_nes(core) && rom.len() > 16 && rom.starts_with(b"NES\x1a") {
+        &rom[16..]
+    } else {
+        rom
+    };
+    hex(&Sha1::digest(hashed))
+}
 
 /// The largest disc image hashed (a dual-layer DVD).
 const MAX_DISC_BYTES: u64 = 9 * 1024 * 1024 * 1024;
@@ -349,10 +384,11 @@ fn zip_platform(system: &str) -> Option<&'static str> {
 }
 
 /// A game inside a ZIP, taken out into a private temporary folder for one
-/// session (the ZIP is never changed). The folder goes away when the result
-/// is dropped, so keep it until the game has closed. The caller still
-/// checks the file's SHA-1 against the recipe, so a different game or
-/// version in the ZIP is refused there.
+/// session (the ZIP is never changed), or inside a 7z, read through the same
+/// read-only mount Play uses (nothing is unpacked). The folder or mount goes
+/// away when the result is dropped, so keep it until the game has closed. The
+/// caller still checks the file's SHA-1 against the recipe, so a different
+/// game or version in the archive is refused there.
 pub fn stage_zipped_game(
     system: &str,
     zip: &Path,
@@ -360,10 +396,24 @@ pub fn stage_zipped_game(
     use crate::zip_cartridge_stage::{StageZipError, stage_zip_cartridge_for_launch};
     let Some(platform) = zip_platform(system) else {
         return Err(format!(
-            "Explore cannot open zipped games for {system} yet. Extract the game next to the \
+            "Explore cannot open archived games for {system} yet. Extract the game next to the \
              archive, then try again."
         ));
     };
+    if zip
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("7z"))
+    {
+        return crate::archive_mount_stage::stage_archive_mount_for_launch(zip, platform, |_| true)
+            .map_err(|error| match error {
+                StageZipError::Refused(why) => {
+                    format!("This 7z cannot be opened for Explore: {why}")
+                }
+                _ => "This 7z does not hold one game file Explore can open. Extract the game \
+                      next to it, then try again."
+                    .to_string(),
+            });
+    }
     stage_zip_cartridge_for_launch(zip, platform).map_err(|error| match error {
         StageZipError::Refused(why) => format!("This ZIP cannot be opened for Explore: {why}"),
         _ => "This ZIP does not hold one game file Explore can open. Extract the game next to it, \
@@ -692,10 +742,22 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
             let rom =
                 to_z64(raw).ok_or_else(|| Refusal::RomUnreadable("not an N64 game file".into()))?;
             (rom, "z64".to_string())
+        } else if is_nes(system.core) {
+            // FCEUmm cannot read a file without its iNES header and says
+            // nothing useful; refuse here in plain words. Mesen takes either.
+            if system.core == NES_CORE && !raw.starts_with(b"NES\x1a") {
+                return Err(Refusal::Setting(
+                    "This copy of the game has no iNES header, which the FCEUmm core needs. \
+                     Use a headered copy, or an exhibit made for the Mesen core."
+                        .into(),
+                ));
+            }
+            // The session's copy is always `.nes`, whatever the library calls it.
+            (raw, "nes".to_string())
         } else {
             (raw, extension)
         };
-        let found = hex(&Sha1::digest(&rom));
+        let found = game_sha1(system.core, &rom);
         (Some(rom), extension, found)
     };
     if found != request.launch.rom_sha1.trim().to_ascii_lowercase() {
@@ -930,6 +992,73 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_nes_file_matches_with_or_without_its_ines_header() {
+        let body = vec![7u8; 64];
+        let mut headered = b"NES\x1a".to_vec();
+        headered.extend_from_slice(&[0u8; 12]);
+        headered.extend_from_slice(&body);
+        let bare = game_sha1(NES_CORE, &body);
+        assert_eq!(game_sha1(NES_CORE, &headered), bare);
+        // Another system never drops bytes, and a different game differs.
+        assert_ne!(game_sha1("snes9x_libretro", &headered), bare);
+        headered[20] ^= 1;
+        assert_ne!(game_sha1(NES_CORE, &headered), bare);
+    }
+
+    #[test]
+    fn nes_is_a_system_explore_can_start_on_either_core() {
+        let nes = SYSTEMS.iter().find(|s| s.core == NES_CORE).unwrap();
+        assert_eq!(nes.cheat_folder, "FCEUmm");
+        assert!(nes.extensions.contains(&"nes") && !nes.disc);
+        let mesen = SYSTEMS.iter().find(|s| s.core == MESEN_CORE).unwrap();
+        assert_eq!(mesen.cheat_folder, "Mesen");
+        // The library's headerless copies are named .unh.
+        assert!(mesen.extensions.contains(&"unh") && !mesen.disc);
+        assert!(is_nes(NES_CORE) && is_nes(MESEN_CORE) && !is_nes("snes9x_libretro"));
+    }
+
+    #[test]
+    fn mesen_hashes_a_nes_file_after_its_header_too() {
+        let body = vec![9u8; 48];
+        let mut headered = b"NES\x1a".to_vec();
+        headered.extend_from_slice(&[0u8; 12]);
+        headered.extend_from_slice(&body);
+        assert_eq!(
+            game_sha1(MESEN_CORE, &headered),
+            game_sha1(MESEN_CORE, &body)
+        );
+    }
+
+    #[test]
+    fn every_system_explore_stages_from_a_zip_is_one_the_7z_mount_takes() {
+        for system in [
+            "Game Boy Advance",
+            "Game Boy Color",
+            "Game Boy",
+            "Sega Mega Drive",
+            "Sega Master System",
+            "Sega Game Gear",
+            "Sega 32X",
+            "Nintendo 64",
+            "Virtual Boy",
+            "Super Nintendo",
+            "Nintendo Entertainment System",
+        ] {
+            let hint = zip_platform(system).unwrap_or_else(|| panic!("{system}"));
+            assert!(
+                crate::archive_mount_stage::is_archive_mount_request(Path::new("g.7z"), hint),
+                "{system} ({hint})"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_system_in_a_7z_is_explained() {
+        let why = stage_zipped_game("Imaginary 9000", Path::new("/g/pm.7z")).unwrap_err();
+        assert!(why.contains("archived games for Imaginary 9000"), "{why}");
+    }
+
     use super::*;
 
     fn zip_of(dir: &Path, name: &str, members: &[(&str, &[u8])]) -> PathBuf {
@@ -982,7 +1111,7 @@ mod tests {
         let message = stage_zipped_game("Nintendo - Game Boy", &two).unwrap_err();
         assert!(message.contains("multiple candidate"), "{message}");
         let message = stage_zipped_game("Sony - PlayStation", &two).unwrap_err();
-        assert!(message.contains("cannot open zipped games"), "{message}");
+        assert!(message.contains("cannot open archived games"), "{message}");
     }
 
     #[test]

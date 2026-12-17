@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::catalogue_health::SourceRootBinding;
-use crate::database::confirmed_folders::{ConfirmOutcome, FolderGame, format_fits};
+use crate::database::confirmed_folders::{
+    BATCH_PAUSE, ConfirmOutcome, FolderGame, WRITE_BATCH, format_fits,
+};
 use crate::database::{CONFIRMED_FOLDER_SOURCE, Database};
 
 pub const FILE_NAME: &str = "confirmed-platform-folders.json";
@@ -256,7 +258,7 @@ pub fn undo(database: &mut Database, store: &Path, folders: &[PathBuf]) -> crate
     let mut rules = load(store)?;
     let before = rules.clone();
     rules.rules.retain(|rule| !folders.contains(&rule.folder));
-    let mut changed = 0;
+    let mut undone_games = Vec::new();
     for folder in folders {
         // Games marked missing too: one that comes back has no confirmation
         // left from a rule that was undone.
@@ -264,14 +266,12 @@ pub fn undo(database: &mut Database, store: &Path, folders: &[PathBuf]) -> crate
             // A game a nearer folder that stays confirmed covers keeps it.
             let undone = nearest(&before.rules, &game.path)
                 .is_none_or(|rule| folders.contains(&rule.folder));
-            if !undone {
-                continue;
-            }
-            if database.unconfirm_folder_platform(game.archive_id)? {
-                changed += 1;
+            if undone {
+                undone_games.push(game.archive_id);
             }
         }
     }
+    let changed = unconfirm_in_batches(database, &undone_games)?;
     if rules != before {
         save(store, &rules)?;
     }
@@ -314,34 +314,23 @@ fn apply_rules_with(
             other => {
                 // Another drive at this path: what was confirmed is not its.
                 if other == RuleState::OtherStorage {
+                    let mut covered_games = Vec::new();
                     for game in database.games_in_folder_with_missing(&rule.folder)? {
                         let covered = nearest(rules, &game.path)
                             .is_some_and(|nearest| nearest.folder == rule.folder);
                         if covered {
-                            database.unconfirm_folder_platform(game.archive_id)?;
+                            covered_games.push(game.archive_id);
                         }
                     }
+                    unconfirm_in_batches(database, &covered_games)?;
                 }
                 applied.inactive.push((rule.folder.clone(), other));
             }
         }
     }
     for rule in &active {
-        let games = database.games_in_folder(&rule.folder)?;
-        total += games.len();
-        for game in games {
-            if let Some((cancel, report)) = watch.as_mut() {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    applied.cancelled = true;
-                    return Ok(applied);
-                }
-                done += 1;
-                report(ConfirmProgress {
-                    done,
-                    total,
-                    confirmed: applied.confirmed,
-                });
-            }
+        let mut to_confirm = Vec::new();
+        for game in database.games_in_folder(&rule.folder)? {
             if nearest(rules, &game.path).is_none_or(|nearest| nearest.folder != rule.folder) {
                 continue;
             }
@@ -353,19 +342,76 @@ fn apply_rules_with(
                 applied.left_out.push(game.path);
                 continue;
             }
-            match database.confirm_folder_platform(game.archive_id, &rule.platform)? {
-                ConfirmOutcome::Confirmed => applied.confirmed += 1,
-                ConfirmOutcome::Already => applied.already += 1,
-                ConfirmOutcome::OwnChoice => applied.own_choice += 1,
-                ConfirmOutcome::Conflict { platform, source } => applied.conflicts.push(Conflict {
-                    path: game.path,
-                    platform,
-                    source,
-                }),
+            to_confirm.push(game);
+        }
+        // Written a batch at a time: one commit per game would take minutes
+        // on a large folder and keep every other screen from reading the
+        // library meanwhile.
+        total += to_confirm.len();
+        for (index, batch) in to_confirm.chunks(WRITE_BATCH).enumerate() {
+            // A cancel takes effect between batches: what was written so far
+            // is reported, so the caller can take exactly that back.
+            if let Some((cancel, _)) = watch.as_mut()
+                && cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                applied.cancelled = true;
+                return Ok(applied);
+            }
+            if index > 0 {
+                std::thread::sleep(BATCH_PAUSE);
+            }
+            let outcomes = database.write_batch(|database| {
+                batch
+                    .iter()
+                    .map(|game| database.confirm_folder_platform(game.archive_id, &rule.platform))
+                    .collect::<crate::Result<Vec<_>>>()
+            })?;
+            for (game, outcome) in batch.iter().zip(outcomes) {
+                match outcome {
+                    ConfirmOutcome::Confirmed => applied.confirmed += 1,
+                    ConfirmOutcome::Already => applied.already += 1,
+                    ConfirmOutcome::OwnChoice => applied.own_choice += 1,
+                    ConfirmOutcome::Conflict { platform, source } => {
+                        applied.conflicts.push(Conflict {
+                            path: game.path.clone(),
+                            platform,
+                            source,
+                        })
+                    }
+                }
+            }
+            done += batch.len();
+            if let Some((_, report)) = watch.as_mut() {
+                report(ConfirmProgress {
+                    done,
+                    total,
+                    confirmed: applied.confirmed,
+                });
             }
         }
     }
     Ok(applied)
+}
+
+/// Takes the confirmation back for these games, a batch at a time. Returns
+/// how many games' systems changed.
+fn unconfirm_in_batches(database: &mut Database, games: &[i64]) -> crate::Result<usize> {
+    let mut changed = 0;
+    for (index, batch) in games.chunks(WRITE_BATCH).enumerate() {
+        if index > 0 {
+            std::thread::sleep(BATCH_PAUSE);
+        }
+        changed += database.write_batch(|database| {
+            let mut changed = 0;
+            for id in batch {
+                if database.unconfirm_folder_platform(*id)? {
+                    changed += 1;
+                }
+            }
+            Ok(changed)
+        })?;
+    }
+    Ok(changed)
 }
 
 /// One folder that could be confirmed in bulk, from the systems the library

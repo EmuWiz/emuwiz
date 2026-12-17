@@ -329,9 +329,13 @@ configurations, and useful backups and rollback versions. None of it is ever dis
 5. **Preserve valuable research immediately** in permanent storage (versioned scripts,
    recipes and notes; large evidence in a private, backed-up folder with a checksum
    manifest). No permanent feature or recipe may depend on a temporary scratchpad path.
-6. **No duplicate test environments.** Do not keep several copies of the same program
-   bundle, profile clone or extracted game copy. Keep one preserved program set per
-   accepted head and one scratch profile per active task, and record what remains.
+6. **Pin an active line's cache.** While a line is actively developing, pin its cache with
+   `emuwiz-cargo-retention pin --reason active-development` and release the pin when the line
+   stops. Only disposable compiler output is ever cleaned automatically; nothing else.
+7. **No duplicate test environments.** Do not keep several copies of the same program
+   bundle, profile clone or extracted game copy. Reuse a test profile instead of copying it
+   again. Keep one preserved program set per accepted head and one scratch profile per
+   active task, and record what remains.
 
 ## Commits
 
@@ -527,6 +531,47 @@ was run from the worktree (quote its result and the `worktree-check` verdict), o
 the target is intentionally kept (open PR, unmerged or dirty work, pin) with the
 reason. Unreleased targets are never auto-retired and are the main cause of the
 Saltbox SSD filling up (2026-11-05 incident: 114 GB of IDLE targets unreleased).
+
+## Batched development and CI efficiency (owner 2026-12-17, permanent)
+
+Batched development with stacked pull requests is the default for every agent and
+every new session. Its aim is more finished functionality with fewer redundant builds,
+fewer CI cycles and less waiting. It adds no approval gate and keeps every required
+check, CodeQL, branch protection, data protection and the owner's approval for
+production installation unchanged. Never manufacture a passing check.
+
+1. **Batch related work.** Group related improvements (GUI wording, icons, compatible
+   data additions, one feature's follow-ups) into one coherent batch. Keep each commit
+   meaningful and separately identifiable so a problem can be isolated and reverted.
+2. **Stack dependent stages.** Build the next stage on the previous stage's branch and
+   make that branch the PR base. Open a stacked PR that waits on its base as a DRAFT
+   (drafts skip the expensive test jobs), mark it ready when its base merges, and
+   retarget it to `main`. A PR whose base is not `main` is never armed with `--auto`.
+   Never idle waiting for a base: start the next stage.
+3. **Integration branches for independent changes.** Compatible independent changes go
+   into one `integration/<theme>-<n>` branch cut from `main`. A PR into an integration
+   branch needs only the cheap checks (formatting, scope, `scripts/security-scan.sh`)
+   and merges at once (the pinned form without `--auto`). One PR from the integration
+   branch to `main` then runs the full required CI and CodeQL once on the combined
+   candidate and merges on green by the pinned `--auto` form.
+4. **Merge on its own when faster.** Urgent fixes, fixes to a failure shared by every
+   branch, and a finished feature that would otherwise wait on unrelated work may merge
+   individually.
+5. **No repeated validation.** Use cheap targeted checks while developing. Do not push
+   once per small change: one push per review round. Do not restart a successful run.
+   Do not merge `main` into a branch just to refresh it; merge it once, together with
+   your next real change, when you need a shared fix. Fox and GitLab are optional tools
+   and never a mandatory twin of GitHub's validation of the same unchanged code.
+6. **Failures.** Find the failing commit, not just the failing PR. Fix a shared failure
+   centrally once (the owner of that registry or table, or ORACLE), then tell every
+   affected developer in the same turn. Split healthy work away from a failing change,
+   keep validated work, and rerun only the failed jobs for an infrastructure failure
+   (`gh run rerun <run-id> --failed`). A rerun reuses the old merge ref, so a branch
+   that needs a fix merged to `main` since then must merge `main` once, not only rerun.
+7. **Measure.** ORACLE keeps the baseline and the current figures (CI runs, runner
+   minutes, cancelled runs, queue waits, time from implementation to merge, time between
+   preview builds) in `~/emuwiz-audit-ledger/2026-12-17-batching/`, produced by the
+   `ci-usage-report.py` kept there.
 
 ## AI Agent Efficiency and Usage Policy
 

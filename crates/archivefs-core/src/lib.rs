@@ -97,6 +97,7 @@ pub mod enhancements;
 /// readiness evidence. This derived layer never mutates the catalogue.
 pub mod evidence_resolution;
 pub mod external_tools;
+pub mod game_enhancements;
 /// Adapter evidence for per-game firmware guidance; never changes Launch.
 pub mod game_firmware_adapters;
 /// Structured, read-only per-game firmware readiness projection over an
@@ -120,6 +121,7 @@ pub mod host_capability_readiness;
 mod http_agent;
 pub mod research_launch;
 pub mod research_launch_mame;
+pub mod retroarch_game_options;
 pub mod system_identity;
 pub use http_agent::log_record_may_quote_addresses;
 pub mod identity_attention;
@@ -268,6 +270,7 @@ pub use inspector::{
     is_inspectable, is_known_disc_companion,
 };
 
+pub mod archive_member;
 pub mod archive_member_resolver;
 pub mod archive_workflow;
 /// Mr Wizzy's sourced knowledge index and grounded answers.
