@@ -103,6 +103,65 @@ pub(super) struct ProviderStats {
     pub esde_near_miss_by_platform: std::collections::BTreeMap<String, usize>,
 }
 
+/// The answer to "Find missing artwork". Nothing here was downloaded or
+/// written.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(super) struct MissingArtwork {
+    pub indexed: bool,
+    pub total: usize,
+    pub have: usize,
+    pub missing: usize,
+    /// RomM lists the game, but has no picture for it.
+    pub romm_lists_without_picture: usize,
+    /// ES-DE lists the game, but its picture file is absent.
+    pub esde_lists_without_picture: usize,
+    /// RomM found competing records and EmuWiz refused to guess.
+    pub romm_refused: usize,
+    /// No configured provider knows the game.
+    pub nobody_knows: usize,
+    /// `(games, missing)` per system.
+    pub by_platform: std::collections::BTreeMap<String, (usize, usize)>,
+}
+
+impl MissingArtwork {
+    /// Plain-English lines for the page.
+    pub fn lines(&self) -> Vec<String> {
+        if !self.indexed {
+            return vec!["Artwork has not been looked up yet. Try again in a moment.".into()];
+        }
+        let mut lines = vec![format!(
+            "{} of {} games have artwork. {} do not.",
+            self.have, self.total, self.missing
+        )];
+        let mut push = |count: usize, text: &str| {
+            if count > 0 {
+                lines.push(format!("{count} {text}"));
+            }
+        };
+        push(
+            self.romm_lists_without_picture,
+            "are on your RomM server, but RomM has no picture for them.",
+        );
+        push(
+            self.esde_lists_without_picture,
+            "are in ES-DE, but their picture files are missing.",
+        );
+        push(
+            self.romm_refused,
+            "match more than one RomM game, so EmuWiz left them alone.",
+        );
+        push(
+            self.nobody_knows,
+            "are not known to RomM or ES-DE. Their artwork can be added by hand on Game Details.",
+        );
+        lines.push(
+            "Nothing was downloaded or changed. Pictures from RomM or ES-DE appear on their own once those providers have them."
+                .into(),
+        );
+        lines
+    }
+}
+
 /// Provider data kept so "why does this game have no cover?" can be answered
 /// for one game on demand, instead of building text for every game up front.
 pub(super) struct ProviderData {
@@ -292,6 +351,51 @@ impl MediaIndex {
                 .unwrap_or_else(|| "Result: no cover candidate from any provider".into()),
         );
         notes.join(" | ")
+    }
+
+    /// "Find missing artwork": how many games have a picture, and for each
+    /// one without, which configured provider knows the game. Reads only what
+    /// the index already holds; downloads and writes nothing.
+    pub fn missing_artwork(&self, library: &Library) -> MissingArtwork {
+        let mut report = MissingArtwork {
+            indexed: self.providers.is_some(),
+            ..MissingArtwork::default()
+        };
+        for game in &library.games {
+            report.total += 1;
+            let row = report.by_platform.entry(game.platform.clone()).or_default();
+            row.0 += 1;
+            if self.covers.contains_key(&game.archive.id) {
+                report.have += 1;
+                continue;
+            }
+            row.1 += 1;
+            report.missing += 1;
+            let Some(data) = &self.providers else {
+                report.nobody_knows += 1;
+                continue;
+            };
+            let path = &game.archive.absolute_path;
+            if data.ambiguous.contains(path) {
+                report.romm_refused += 1;
+            } else if data.records.contains_key(path)
+                || data
+                    .wrapper_matches
+                    .get(path)
+                    .is_some_and(|key| data.records.contains_key(key))
+            {
+                report.romm_lists_without_picture += 1;
+            } else if data
+                .esde_collections
+                .iter()
+                .any(|provider| provider.lookup_path(&game.platform, path).is_some())
+            {
+                report.esde_lists_without_picture += 1;
+            } else {
+                report.nobody_knows += 1;
+            }
+        }
+        report
     }
 
     /// RomM covers chosen for games: (already in the local artwork cache, needing
@@ -1711,6 +1815,43 @@ mod tests {
     }
 
     // --- diagnostics ----------------------------------------------------
+
+    #[test]
+    fn missing_artwork_counts_what_each_provider_knows_and_changes_nothing() {
+        let library = library(vec![
+            row(1, "SNES", "/g/snes/Has.zip"),
+            row(2, "SNES", "/g/snes/ListedNoPicture.zip"),
+            row(3, "SNES", "/g/snes/Unknown.zip"),
+        ]);
+        let mut index = MediaIndex::default();
+        assert!(!index.missing_artwork(&library).indexed);
+        index.providers = Some(Arc::new(ProviderData {
+            esde_collections: Vec::new(),
+            esde_root_count: 0,
+            records: records(vec![record(
+                "9",
+                "/g/snes/ListedNoPicture.zip",
+                "SNES",
+                false,
+            )]),
+            wrapper_matches: HashMap::new(),
+            ambiguous: HashSet::new(),
+        }));
+        index
+            .covers
+            .insert(1, Source::Local(PathBuf::from("/art/has.png")));
+        let report = index.missing_artwork(&library);
+        assert_eq!((report.total, report.have, report.missing), (3, 1, 2));
+        assert_eq!(report.romm_lists_without_picture, 1);
+        assert_eq!(report.nobody_knows, 1);
+        assert_eq!(report.by_platform["SNES"], (3, 2));
+        assert!(
+            report
+                .lines()
+                .iter()
+                .any(|line| line.contains("1 of 3") || line.contains("1 of 3 games"))
+        );
+    }
 
     #[test]
     fn explain_cover_says_what_each_provider_had_without_guessing() {
