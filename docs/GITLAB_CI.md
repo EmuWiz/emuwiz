@@ -13,7 +13,13 @@ optional development tester. One coordinating machine ("Saltbox") moves work bet
 | Extra full build, tests or lint | GitLab, only when labelled `gitlab-build`, `gitlab-test` or `gitlab-lint` |
 | Rust CodeQL of `main`, releases | GitHub only |
 
-Nothing goes to GitLab unless a label asks. Add `gitlab-codeql` before pushing, or while the pull
+Development pull requests are dispatched automatically (owner 2026-12-17): every open pull
+request from this repository that is a draft, or targets an integration or stacked branch (any
+base other than `main`), gets `gitlab-lint`, `gitlab-build` and `gitlab-test` without a label,
+because GitHub runs no CI for it (CI runs only for pull requests into `main`). A ready pull request
+into `main` is not sent again: GitHub's required CI already runs the same work. The label
+`gitlab-skip` excludes one pull request; `GITLAB_ROUTE_AUTO=0` on the coordinator turns the
+automatic part off. Otherwise nothing goes to GitLab unless a label asks. Add `gitlab-codeql` before pushing, or while the pull
 request is still a draft: added after `Analyze (rust)` has started, GitHub scans anyway and the
 GitLab minutes are wasted. Only branches of this repository are dispatched,
 never forks. GitLab results other than CodeQL are advisory commit statuses and cannot
