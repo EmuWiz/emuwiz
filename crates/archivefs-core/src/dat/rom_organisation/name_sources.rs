@@ -345,7 +345,7 @@ pub const NAME_UNCHANGED: &str = "The name stays as it is.";
 /// The reason for a game the catalogue source cannot name: it has no current
 /// check. Checking the game again is what can fix it, so the Rename page
 /// offers that (it finds these rows by this text).
-pub const NO_VERIFIED_NAME: &str = "No verified catalogue name for this game yet: it has not been checked against a catalogue, or its check is out of date.";
+pub const NO_VERIFIED_NAME: &str = "No verified catalogue name for this game yet. EmuWiz only uses a catalogue match it has proved against the file itself, and it drops that proof when the file or the catalogue changes. This game has not been checked, or something changed since. Check it and EmuWiz reads the file again.";
 
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
