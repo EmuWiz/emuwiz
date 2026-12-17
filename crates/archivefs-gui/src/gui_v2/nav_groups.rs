@@ -353,6 +353,11 @@ pub(super) fn entry(id: &str) -> Option<&'static NavEntry> {
 /// The entry that a location belongs to (highlighted in the sidebar): the one
 /// that opens exactly this route, else the first of the same section.
 pub(super) fn entry_for(route: &Route) -> Option<&'static NavEntry> {
+    // Emulator Setup is its own section but belongs to the Emulators row, not
+    // to Graphics (which shares the section and used to win the fallback).
+    if matches!(route, Route::Section(Section::Emulators)) {
+        return entry("emulators");
+    }
     ENTRIES
         .iter()
         .find(|entry| entry.route().as_ref() == Some(route))
@@ -1086,6 +1091,14 @@ mod tests {
                 .iter()
                 .all(|e| e.route() != Some(Route::Section(Section::OrganisationFamily)))
         );
+    }
+
+    #[test]
+    fn emulator_setup_highlights_emulators_not_graphics() {
+        let entry = entry_for(&Route::Section(Section::Emulators)).expect("entry");
+        assert_eq!(entry.id, "emulators");
+        let saves = super::super::routes::sidebar_name(&Route::Section(Section::Saves));
+        assert_eq!(saves, Some("Save Centre"));
     }
 
     #[test]

@@ -607,3 +607,18 @@ fn nw2_b01_interrupted_update_shows_recovery_on_first_open_without_check() {
     assert!(!fresh.blue_busy());
     assert!(fresh.error.is_none(), "{:?}", fresh.error);
 }
+
+#[test]
+fn only_installs_emuwiz_owns_get_a_review_button_others_get_a_plain_reason() {
+    use super::how_it_updates;
+    assert!(how_it_updates(UpdateCapability::UpstreamRelease).is_none());
+    assert!(how_it_updates(UpdateCapability::PortableManaged).is_none());
+    for other in [
+        UpdateCapability::Flatpak,
+        UpdateCapability::PackageManager,
+        UpdateCapability::ManualUnknown,
+    ] {
+        let reason = how_it_updates(other).expect("reason");
+        assert!(reason.contains("EmuWiz"), "{reason}");
+    }
+}
