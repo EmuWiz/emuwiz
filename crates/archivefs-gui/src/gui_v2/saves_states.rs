@@ -815,6 +815,13 @@ fn filename_match_note(ui: &mut egui::Ui, app: &mut super::App, record: &Persist
     choose_game_for_state(ui, app, record);
 }
 
+/// Whether `haystack` contains `needle`, ignoring case, without allocating
+/// (this runs over the whole library while a person types).
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// A RetroArch battery save with no game yet: the game its name points to
 /// (or reads like) as a likely match, confirmed in one click and undone in
 /// one. Never verified, never blocked for lack of proof.
@@ -892,6 +899,42 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
                 }
             }
         }
+    }
+    // Any game, by name: for a save nothing above could place.
+    if remembered.is_none() && chosen.is_none() {
+        ui.collapsing("Search all games…", |ui| {
+            let id = ui.id().with(("save-game-search", &record.path));
+            let mut text: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("Type part of the game's name")
+                    .desired_width(260.0),
+            );
+            ui.data_mut(|d| d.insert_temp(id, text.clone()));
+            let needle = text.trim();
+            if needle.len() >= 2 {
+                let mut shown = 0;
+                for game in &app.library.games {
+                    if !contains_ignore_case(&game.title, needle) {
+                        continue;
+                    }
+                    if ui
+                        .button(format!("Use {} · {}", game.title, game.platform))
+                        .clicked()
+                    {
+                        chosen = Some(game.archive.id);
+                    }
+                    shown += 1;
+                    if shown == 8 {
+                        ui.weak("More games match: type more of the name.");
+                        break;
+                    }
+                }
+                if shown == 0 {
+                    ui.weak("No game's name contains that.");
+                }
+            }
+        });
     }
     if chosen.is_none() && !undo {
         return;
@@ -2629,5 +2672,13 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_game_search_ignores_case_and_needs_the_whole_text() {
+        assert!(contains_ignore_case("Banjo-Kazooie (U) [!]", "kazooie"));
+        assert!(contains_ignore_case("Banjo-Kazooie", "BANJO-K"));
+        assert!(!contains_ignore_case("Banjo", "banjo-tooie"));
+        assert!(!contains_ignore_case("Banjo", ""));
     }
 }
