@@ -290,11 +290,25 @@ impl EmulatorInventoryPageState {
             return;
         };
         let backend = self.backend();
+        // Each install follows the release channel the person chose for it
+        // (stable, beta, nightly...), if any; otherwise its own.
+        let prefs = archivefs_core::emulator_channel_prefs::ChannelPrefs::default_path()
+            .map(|path| archivefs_core::emulator_channel_prefs::ChannelPrefs::load(&path))
+            .unwrap_or_default();
         self.spawn(
             ctx,
             PathBuf::new(),
             "Asking each emulator's official release source for its latest version…",
-            move |_| JobDone::Checked(backend.check(&inventory.installations)),
+            move |_| {
+                let mut installations = inventory.installations.clone();
+                for installation in &mut installations {
+                    installation.channel = prefs.effective(
+                        &installation.executable_path.to_string_lossy(),
+                        installation.channel,
+                    );
+                }
+                JobDone::Checked(backend.check(&installations))
+            },
         );
     }
 
