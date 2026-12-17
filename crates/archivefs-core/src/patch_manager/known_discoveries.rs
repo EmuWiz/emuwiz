@@ -719,6 +719,26 @@ impl KnownDiscovery {
         }
     }
 
+    /// The label for this machine: a saved starting point only loads in the
+    /// core build it was made with, so with a different (or unknown) installed
+    /// core an exhibit that is Automatic elsewhere is Assisted here, and Explore
+    /// then says plainly that the game starts from the beginning.
+    #[must_use]
+    pub fn activation_way_on(&self, installed_core_sha256: Option<&str>) -> ActivationWay {
+        let way = self.activation_way();
+        let Some(launch) = self.launch.as_ref() else {
+            return way;
+        };
+        let by_state = !launch.state_sha256.trim().is_empty();
+        let core_fits = installed_core_sha256
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case(launch.core_sha256.trim()));
+        if way == ActivationWay::Automatic && by_state && !core_fits {
+            ActivationWay::Assisted
+        } else {
+            way
+        }
+    }
+
     /// The compatibility limit, when Explore must not be offered.
     pub fn compat_limit(&self) -> Option<&str> {
         Some(self.compat_issue.trim()).filter(|s| !s.is_empty())
@@ -1992,6 +2012,34 @@ mod tests {
             c.sentence()
                 .starts_with("3 discoveries are documented; 2 are verified and 2 of those")
         );
+    }
+
+    #[test]
+    fn a_saved_start_is_automatic_only_on_the_core_build_it_was_made_with() {
+        let core = "b".repeat(64);
+        let list = list_of(&[entry_json(
+            "auto",
+            "Zoom",
+            "S",
+            "verified",
+            &format!(
+                r#"{},"verification":"retroarch_verified""#,
+                GOOD_LAUNCH.replace(
+                    r#""verified_with""#,
+                    &format!(
+                        r#""core_sha256":"{core}","state_sha256":"{}","verified_with""#,
+                        "a".repeat(64)
+                    )
+                )
+            ),
+        )]);
+        let e = &list.entries[0];
+        assert_eq!(e.activation_way(), ActivationWay::Automatic);
+        assert_eq!(e.activation_way_on(Some(&core)), ActivationWay::Automatic);
+        let other = "c".repeat(64);
+        assert_eq!(e.activation_way_on(Some(&other)), ActivationWay::Assisted);
+        // Not knowing the installed build is never promised as Automatic.
+        assert_eq!(e.activation_way_on(None), ActivationWay::Assisted);
     }
 
     #[test]
