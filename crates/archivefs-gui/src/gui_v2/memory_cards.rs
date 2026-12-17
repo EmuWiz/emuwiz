@@ -808,10 +808,6 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
 }
 
-#[cfg(test)]
-#[path = "memory_cards_tests.rs"]
-pub(super) mod tests;
-
 /// One card as a tile: its picture, name, console and size, and an Open
 /// button. Returns true when Open was clicked.
 fn card_tile(ui: &mut egui::Ui, found: &FoundCard, selected: bool) -> bool {
@@ -851,3 +847,7 @@ fn card_tile(ui: &mut egui::Ui, found: &FoundCard, selected: bool) -> bool {
     });
     open
 }
+
+#[cfg(test)]
+#[path = "memory_cards_tests.rs"]
+pub(super) mod tests;
