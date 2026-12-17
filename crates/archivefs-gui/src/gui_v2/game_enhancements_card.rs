@@ -310,12 +310,14 @@ struct Scope {
     stem: String,
 }
 
+type ActionReply = (Result<String, String>, Vec<Install>);
+
 #[derive(Default)]
 pub(super) struct State {
     scope: Option<Scope>,
     installs: Option<Vec<Install>>,
     loading: Option<Receiver<Vec<Install>>>,
-    working: Option<Receiver<(Result<String, String>, Vec<Install>)>>,
+    working: Option<Receiver<ActionReply>>,
     message: Option<Result<String, String>>,
 }
 
