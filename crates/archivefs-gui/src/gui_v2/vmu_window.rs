@@ -300,7 +300,7 @@ impl VmuWindow {
 mod tests {
     use super::*;
 
-    fn shapes_of(paint: impl FnOnce(&Painter, Rect)) -> String {
+    fn shapes_of(mut paint: impl FnMut(&Painter, Rect)) -> String {
         let ctx = egui::Context::default();
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {

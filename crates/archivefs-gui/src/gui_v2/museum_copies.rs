@@ -59,6 +59,8 @@ pub(super) fn exhibit_explorable(entry: &KnownDiscovery) -> bool {
 }
 
 /// What an exhibit is to the player, before any copy is looked at.
+// Superseded on screen by the core's ActivationWay; kept for its tests.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Way {
     /// Opens inside the discovery.
@@ -70,6 +72,7 @@ pub(super) enum Way {
     Read,
 }
 
+#[allow(dead_code)]
 impl Way {
     pub(super) fn of(entry: &KnownDiscovery) -> Self {
         let starts_there = |launch: &archivefs_core::patch_manager::KnownLaunch| {
@@ -161,6 +164,16 @@ impl Copies {
                 away: game.not_here(),
             });
         }
+    }
+
+    /// How well the player's best copy fits this exhibit: an exact copy beats a
+    /// possible one beats the same title; no copy is `Other`.
+    pub(super) fn best_fit(&self, entry: &KnownDiscovery) -> KnownFit {
+        let all = self.0.get(&key(entry)).map_or(&[][..], Vec::as_slice);
+        [KnownFit::Exact, KnownFit::Partial, KnownFit::Unchecked]
+            .into_iter()
+            .find(|wanted| all.iter().any(|copy| copy.fit == *wanted))
+            .unwrap_or(KnownFit::Other)
     }
 
     /// Where an exhibit goes in its room: what can be opened now comes first,

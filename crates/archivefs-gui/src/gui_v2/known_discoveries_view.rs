@@ -17,7 +17,7 @@ use eframe::egui;
 
 use super::library::Game;
 use super::museum_copies::{
-    Copies, Offer, Reach, Way, checked_thing, exhibit_explorable, explorable, reach,
+    Copies, Offer, Reach, checked_thing, exhibit_explorable, explorable, reach,
 };
 use super::museum_explore::Explore;
 
@@ -962,7 +962,9 @@ fn row(
             wrap_chip(ui, tier.label(), chip);
             for kind in entry.kinds() {
                 match kind {
-                    MuseumKind::Playable => wrap_chip(ui, Way::of(entry).label(), Chip::Good),
+                    MuseumKind::Playable => {
+                        wrap_chip(ui, entry.activation_way().label(), Chip::Good)
+                    }
                     MuseumKind::Documented => wrap_chip(ui, "Documented", Chip::Neutral),
                     MuseumKind::Mystery => wrap_chip(ui, "Unsolved mystery", Chip::Attention),
                     MuseumKind::Limited => wrap_chip(ui, "Emulator limit", Chip::Problem),

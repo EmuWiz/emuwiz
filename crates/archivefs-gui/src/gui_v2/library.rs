@@ -69,6 +69,77 @@ pub(crate) fn project_platforms(
     platforms
 }
 
+/// How the numbers on the library pages add up: every record the library
+/// holds is either listed, or accounted for by exactly one of the other lines.
+/// One shared function so no page counts the library its own way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LibraryBreakdown {
+    /// Every record: games + older versions + removed locations.
+    pub(super) records: usize,
+    /// Rows the list shows now.
+    pub(super) shown: usize,
+    /// Extra versions grouped under another row by One per Game.
+    pub(super) grouped: usize,
+    /// Hidden by the chosen system, search or other filters.
+    pub(super) filtered: usize,
+    /// Games whose files were gone at the last scan, hidden until asked for.
+    pub(super) missing_hidden: usize,
+    /// Older records a current game replaces.
+    pub(super) older_versions: usize,
+    /// Records of removed library locations, kept but not listed.
+    pub(super) removed_locations: usize,
+    /// Of the games, how many sit on storage that can't be reached (these stay listed).
+    pub(super) unreachable: usize,
+    /// Of the games, how many are known missing (listed only on request).
+    pub(super) missing: usize,
+}
+
+impl LibraryBreakdown {
+    /// The lines that must add up to `records`.
+    pub(super) fn accounted(&self) -> usize {
+        self.shown
+            + self.grouped
+            + self.filtered
+            + self.missing_hidden
+            + self.older_versions
+            + self.removed_locations
+    }
+}
+
+impl Library {
+    /// `before_grouping` is the list length before One per Game folds versions
+    /// together, `shown` the list the page shows, `missing_listed` whether
+    /// missing games are included in the list.
+    pub(super) fn breakdown(
+        &self,
+        before_grouping: usize,
+        shown: usize,
+        missing_listed: bool,
+    ) -> LibraryBreakdown {
+        let games = self.games.len();
+        let missing: usize = self.known_missing.values().sum();
+        let unreachable: usize = self.unavailable.values().sum();
+        let missing_hidden = if missing_listed {
+            0
+        } else {
+            missing.min(games)
+        };
+        let before_grouping = before_grouping.min(games - missing_hidden);
+        let shown = shown.min(before_grouping);
+        LibraryBreakdown {
+            records: games + self.historical.len() + self.retired.len(),
+            shown,
+            grouped: before_grouping - shown,
+            filtered: games - missing_hidden - before_grouping,
+            missing_hidden,
+            older_versions: self.historical.len(),
+            removed_locations: self.retired.len(),
+            unreachable,
+            missing,
+        }
+    }
+}
+
 /// Resolves a persisted platform ID or alias without rewriting the stored
 /// catalogue. Unknown assigned IDs remain visible verbatim; only an absent
 /// assignment becomes the explicit unknown bucket.
@@ -1387,6 +1458,45 @@ mod tests {
         canonical_platform_name,
     };
     use archivefs_core::PersistedArchive;
+
+    #[test]
+    fn the_breakdown_lines_always_add_up_to_every_record() {
+        let mut library = super::Library::default();
+        for id in 0..10 {
+            let mut archive = fixture_archive();
+            archive.id = id;
+            library.games.push(Game::from_archive(archive));
+        }
+        for id in 10..13 {
+            let mut archive = fixture_archive();
+            archive.id = id;
+            library.historical.push(Game::from_archive(archive));
+        }
+        let mut removed = fixture_archive();
+        removed.id = 20;
+        library.retired.push(Game::from_archive(removed));
+        library.known_missing.insert("NES".into(), 2);
+        library.unavailable.insert("NES".into(), 1);
+        // Missing hidden (2), search/system hid 3, grouping folded 1, 4 shown.
+        let hidden = library.breakdown(5, 4, false);
+        assert_eq!(hidden.records, 14);
+        assert_eq!(hidden.missing_hidden, 2);
+        assert_eq!(hidden.filtered, 3);
+        assert_eq!(hidden.grouped, 1);
+        assert_eq!(hidden.shown, 4);
+        assert_eq!(hidden.accounted(), hidden.records);
+        // Showing missing games: nothing is hidden for that reason.
+        let listed = library.breakdown(10, 10, true);
+        assert_eq!(
+            (listed.missing_hidden, listed.filtered, listed.grouped),
+            (0, 0, 0)
+        );
+        assert_eq!(listed.accounted(), listed.records);
+        assert_eq!(listed.unreachable, 1);
+        // Impossible inputs never make a line negative or break the sum.
+        let odd = library.breakdown(99, 200, false);
+        assert_eq!(odd.accounted(), odd.records);
+    }
 
     #[test]
     fn card_titles_lose_extensions_tags_and_whdload_versions_only() {

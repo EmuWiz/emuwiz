@@ -4,12 +4,13 @@
 use std::sync::Arc;
 
 use archivefs_core::patch_manager::{
-    KnownDiscoveries, KnownDiscovery, KnownTier, MuseumKind, RestorationOrigin,
+    KnownActivationWay as ActivationWay, KnownDiscoveries, KnownDiscovery, KnownFit, KnownTier,
+    MuseumKind, RestorationOrigin,
 };
 use eframe::egui;
 
 use super::{KnownView, Load, RowEnv, Thumbs, Want, row};
-use crate::gui_v2::museum_copies::{Copies, Offer, Way, exhibit_explorable};
+use crate::gui_v2::museum_copies::{Copies, Offer, exhibit_explorable};
 use crate::ui::neon;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
@@ -41,8 +42,22 @@ enum Tab {
     Everything,
 }
 
+/// Which exhibits to show by how they fit the player's own games.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Mine {
+    #[default]
+    All,
+    /// Verified on the exact file the player owns.
+    Exact,
+    /// The same game or a partial match, not shown to fit their copy yet.
+    Possible,
+}
+
 #[derive(Default)]
 pub(super) struct Gallery {
+    /// Filter: how the exhibit is switched on.
+    way: Option<ActivationWay>,
+    mine: Mine,
     tab: Tab,
     /// The Vault's own filter: whose work it is.
     origin: Option<RestorationOrigin>,
@@ -91,8 +106,36 @@ fn can_explore(entry: &KnownDiscovery) -> bool {
 }
 
 impl Gallery {
-    fn filters(&self) -> (Option<String>, Option<String>, Option<RestorationOrigin>) {
-        (self.room.clone(), self.system.clone(), self.origin)
+    #[allow(clippy::type_complexity)]
+    fn filters(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<RestorationOrigin>,
+        Option<ActivationWay>,
+        Mine,
+    ) {
+        (
+            self.room.clone(),
+            self.system.clone(),
+            self.origin,
+            self.way,
+            self.mine,
+        )
+    }
+
+    /// The way and fit filters; with neither chosen everything passes.
+    fn keeps_for(&self, entry: &KnownDiscovery, copies: Option<&Copies>) -> bool {
+        if self.way.is_some_and(|way| entry.activation_way() != way) {
+            return false;
+        }
+        let fit = copies.map_or(KnownFit::Other, |copies| copies.best_fit(entry));
+        match self.mine {
+            Mine::All => true,
+            Mine::Exact => fit == KnownFit::Exact && entry.tier() == Some(KnownTier::Verified),
+            Mine::Possible => matches!(fit, KnownFit::Partial | KnownFit::Unchecked),
+        }
     }
 
     /// The open tab's own filter: the origin in the Vault, the room elsewhere.
@@ -194,6 +237,20 @@ impl KnownView {
             .vault
             .get_or_insert_with(|| Arc::new(restorations(&list)))
             .clone();
+        let copies = self.in_library.copies();
+        let fits = |entry: &KnownDiscovery| {
+            copies
+                .as_deref()
+                .map_or(KnownFit::Other, |copies| copies.best_fit(entry))
+        };
+        ui.label(egui::RichText::new(list.counts(&fits).sentence()).size(kit::BODY));
+        ui.label(
+            egui::RichText::new(
+                "Counts follow the list you have and your library: they change when you refresh the list or your games change.",
+            )
+            .size(kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
         let counts = list.kind_counts();
         let tiles: Vec<(MuseumKind, usize)> = MuseumKind::ALL.into_iter().zip(counts).collect();
         let columns = kit::columns_for(ui.available_width(), 180.0).min(4);
@@ -305,12 +362,48 @@ impl KnownView {
                     ui.selectable_value(&mut self.gallery.system, Some((*name).to_string()), *name);
                 }
             });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Show")
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+            for (mine, label) in [
+                (Mine::All, "Everything"),
+                (Mine::Exact, "Playable with my exact games"),
+                (Mine::Possible, "Possible matches"),
+            ] {
+                if ui
+                    .selectable_label(self.gallery.mine == mine, label)
+                    .clicked()
+                {
+                    self.gallery.mine = mine;
+                }
+            }
+            ui.separator();
+            if ui
+                .selectable_label(self.gallery.way.is_none(), "Any way")
+                .clicked()
+            {
+                self.gallery.way = None;
+            }
+            for way in ActivationWay::ALL {
+                if ui
+                    .selectable_label(self.gallery.way == Some(way), way.label())
+                    .on_hover_text(way.explain())
+                    .clicked()
+                {
+                    self.gallery.way = Some(way);
+                }
+            }
+        });
         if before != self.gallery.filters() {
             self.gallery.shown = 0;
         }
         let mut chosen: Vec<&KnownDiscovery> = exhibits
             .iter()
             .filter(|e| self.gallery.keeps(e))
+            .filter(|e| self.gallery.keeps_for(e, copies))
             .filter(|e| self.gallery.system.as_ref().is_none_or(|s| *s == e.system))
             .collect();
         // The player's own come first; each group keeps its order.
@@ -412,20 +505,22 @@ impl KnownView {
                 Chip::Attention
             },
         );
-        let way = if entry.section == MYSTERIES {
-            Way::Read
-        } else {
-            Way::of(entry)
-        };
-        // A restoration's own chip already says what it is.
+        // A restoration's own chip already says what it is. The others say
+        // how they are switched on: by Explore, with the last steps yours, or
+        // by hand.
         if entry.restoration.is_none() {
+            let way = if entry.section == MYSTERIES {
+                ActivationWay::Manual
+            } else {
+                entry.activation_way()
+            };
             kit::status_chip(
                 ui,
                 way.label(),
                 match way {
-                    Way::Direct | Way::Restoration => Chip::Good,
-                    Way::Guided => Chip::Attention,
-                    Way::Read => Chip::Neutral,
+                    ActivationWay::Automatic => Chip::Good,
+                    ActivationWay::Assisted => Chip::Attention,
+                    ActivationWay::Manual => Chip::Neutral,
                 },
             );
         }

@@ -164,6 +164,7 @@ mod whdload_trainer_storage;
 // ScummVM’s documented gameplay options stay separate from memory-write cheats.
 mod known_discoveries;
 mod launch_activation;
+mod launch_memory;
 mod scummvm_trainer;
 mod shared_preview;
 mod shared_transaction;
@@ -782,18 +783,20 @@ pub use import_safety::{
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
 };
 pub use known_discoveries::{
-    Access as KnownAccess, DiscoveryMatch, ExplorationLevel as KnownExploration, Fit as KnownFit,
-    KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
-    KnownGame, KnownLaunch, KnownMystery, KnownProvenance, KnownRestoration,
-    LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES,
-    MatchGap as KnownGap, MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME,
-    RefreshReport as KnownRefreshReport, RestorationOrigin, RestorationRoom, RestorationVersion,
-    Tier as KnownTier, TrySaves, discovery_serial, load_known_discoveries, parse_known_discoveries,
-    refresh_known_discoveries, session_state_name, undo_refresh,
+    Access as KnownAccess, ActivationWay as KnownActivationWay, DiscoveryMatch,
+    ExplorationLevel as KnownExploration, Fit as KnownFit, KNOWN_DISCOVERIES_MAX_BYTES,
+    KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery, KnownGame, KnownLaunch, KnownMystery,
+    KnownProvenance, KnownRestoration, LaunchRefusal as KnownLaunchRefusal,
+    LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES, MatchGap as KnownGap, MuseumCounts,
+    MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME, RefreshReport as KnownRefreshReport,
+    RestorationOrigin, RestorationRoom, RestorationVersion, Tier as KnownTier, TrySaves,
+    discovery_serial, load_known_discoveries, parse_known_discoveries, refresh_known_discoveries,
+    session_state_name, undo_refresh,
 };
 pub use launch_activation::{
     ActivationMethod, ActivationStep, LaunchMethod, MAME as EXPLORE_MAME, MAX_FRAME, runner_can,
 };
+pub use launch_memory::{LaunchMemory, cht_text as launch_memory_cht_text, memory_support};
 pub use local_cheat_install::{
     LOCAL_CHEAT_SOURCE_NAME, LocalCheatFileDiscovery, LocalCheatFileError, LocalCheatFileLocation,
     discover_local_retroarch_cheat_file,

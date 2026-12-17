@@ -212,6 +212,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         doctor_picker: Default::default(),
         guidance: super::guidance::GuidanceState::default(),
         saves_states: super::saves_states::SavesStatesState::default(),
+        vmu_window: super::vmu_window::VmuWindow::default(),
         converter: crate::optical_conversion_page::OpticalConversionPageState::default(),
         archive_inspector: super::archive_inspector::ArchiveInspectorPageState::default(),
         bezel: super::bezel::BezelPanelState::default(),

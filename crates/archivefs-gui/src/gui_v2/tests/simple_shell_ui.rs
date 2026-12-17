@@ -171,6 +171,7 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
             "Organise Library",
             "Duplicates",
             "Game Collections",
+            "Library Views",
             "Artwork",
         ],
     ),
