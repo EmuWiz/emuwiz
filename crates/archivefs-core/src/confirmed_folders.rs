@@ -348,6 +348,144 @@ pub fn reach(prober: &crate::source_availability::SourceProber, folder: &Path) -
     reach_of(prober.stat_bounded(folder, true))
 }
 
+/// Why a folder cannot be reached now, in terms a person can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnreachableReason {
+    /// The drive it lives on is not connected or not mounted (the mount root).
+    DriveNotConnected(PathBuf),
+    /// The drive is there but the folder is not: moved, renamed or deleted.
+    FolderMissing,
+    /// A folder with the same name but different capitals is there instead.
+    PathChanged(String),
+    /// This copy of EmuWiz runs in a sandbox that cannot see that path.
+    NotVisibleToSandbox,
+    /// The system refused access.
+    PermissionDenied,
+    /// The storage did not answer in time.
+    StorageNotAnswering,
+    /// Anything else, with the system's own words.
+    Other(String),
+}
+
+impl UnreachableReason {
+    /// A plain sentence for the page.
+    pub fn plain(&self) -> String {
+        match self {
+            Self::DriveNotConnected(root) => format!(
+                "The drive for {} is not connected. Connect it and check again.",
+                root.display()
+            ),
+            Self::FolderMissing => {
+                "The drive is there but this folder is not. It may have been moved, renamed or deleted."
+                    .into()
+            }
+            Self::PathChanged(name) => format!(
+                "A folder called \u{201c}{name}\u{201d} is there with different capital letters. Point EmuWiz at it."
+            ),
+            Self::NotVisibleToSandbox => {
+                "This copy of EmuWiz runs in a sandbox that cannot see that folder. The folder may be fine in the normal app."
+                    .into()
+            }
+            Self::PermissionDenied => {
+                "The computer refused access to this folder. Check its permissions.".into()
+            }
+            Self::StorageNotAnswering => {
+                "The storage is not answering right now. Try again in a moment.".into()
+            }
+            Self::Other(why) => format!("The folder could not be read: {why}"),
+        }
+    }
+}
+
+/// Whether this process runs somewhere that hides most of the file system
+/// (a Flatpak, a container, or a preview sandbox that says so).
+pub fn in_sandbox() -> bool {
+    Path::new("/.flatpak-info").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::env::var_os("EMUWIZ_SANDBOX").is_some()
+}
+
+/// The reason a folder cannot be reached, given what the bounded reader
+/// answered, the text of `/proc/mounts` and whether this process is in a
+/// sandbox. `None` when the answer is a folder. Pure so each case is tested.
+pub fn unreachable_reason(
+    folder: &Path,
+    answer: &crate::source_availability::Bounded<crate::source_availability::FileFacts>,
+    mounts: &str,
+    sandboxed: bool,
+) -> Option<UnreachableReason> {
+    use crate::source_availability::Bounded;
+    match answer {
+        Bounded::Answered(facts) if facts.is_dir() => None,
+        Bounded::Stalled | Bounded::BudgetSpent | Bounded::NotStarted => {
+            Some(UnreachableReason::StorageNotAnswering)
+        }
+        Bounded::Unreadable(why) if why.to_ascii_lowercase().contains("permission denied") => {
+            Some(UnreachableReason::PermissionDenied)
+        }
+        Bounded::Answered(_) => Some(UnreachableReason::Other("it is not a folder".into())),
+        Bounded::Unreadable(why) => Some(UnreachableReason::Other(why.clone())),
+        Bounded::Absent => {
+            if let Some(root) = removable_root(folder)
+                && !mounts
+                    .lines()
+                    .filter_map(|line| line.split_whitespace().nth(1))
+                    .any(|mount| Path::new(mount) == root)
+            {
+                return Some(UnreachableReason::DriveNotConnected(root));
+            }
+            // In a sandbox a whole top-level folder (/mnt, /srv) can be hidden.
+            if sandboxed
+                && let Some(top) = folder.components().nth(1)
+                && !Path::new("/").join(top.as_os_str()).exists()
+            {
+                return Some(UnreachableReason::NotVisibleToSandbox);
+            }
+            if let (Some(parent), Some(name)) = (folder.parent(), folder.file_name())
+                && let Ok(entries) = std::fs::read_dir(parent)
+            {
+                let wanted = name.to_string_lossy().to_lowercase();
+                for entry in entries.flatten().take(5000) {
+                    let found = entry.file_name().to_string_lossy().to_string();
+                    if found.to_lowercase() == wanted && found != name.to_string_lossy() {
+                        return Some(UnreachableReason::PathChanged(found));
+                    }
+                }
+            }
+            Some(UnreachableReason::FolderMissing)
+        }
+    }
+}
+
+/// The mount root of removable-looking storage a path lives under
+/// (`/mnt/X`, `/media/X`, `/run/media/USER/X`).
+fn removable_root(folder: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = folder.components().collect();
+    let depth = match parts
+        .get(1..3)?
+        .iter()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()[..]
+    {
+        [Some("mnt"), Some(_)] | [Some("media"), Some(_)] => 3,
+        [Some("run"), Some("media")] => 5,
+        _ => return None,
+    };
+    let root: PathBuf = parts.get(..depth)?.iter().collect();
+    Some(root)
+}
+
+/// [`unreachable_reason`] for the real machine: asks the bounded reader and
+/// reads `/proc/mounts`. For a worker thread.
+pub fn why_unreachable(
+    prober: &crate::source_availability::SourceProber,
+    folder: &Path,
+) -> Option<UnreachableReason> {
+    let answer = prober.stat_bounded(folder, true);
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    unreachable_reason(folder, &answer, &mounts, in_sandbox())
+}
+
 /// The folders the library's folder-based systems came from, each with what
 /// confirming it would do. Read-only; reads no game file.
 pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate>> {
@@ -427,6 +565,118 @@ pub fn preview_with(
         }
     }
     Ok(found.into_values().collect())
+}
+
+/// The most games listed per kind for one folder's review: enough to see what
+/// is in the way, never the whole of a very large folder.
+pub const SAMPLE_LIMIT: usize = 20;
+
+/// Why a game is in the way of confirming its folder, in terms a person
+/// recognises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// The file's format is not one this system uses.
+    FileFormat,
+    /// Its folder's name points at another system.
+    FolderName,
+    /// The person chose a system for this game alone.
+    OwnChoice,
+    /// A verified catalogue (DAT) entry matched it to another system.
+    VerifiedCatalogue,
+    /// The file's own structure or header says another system.
+    FileHeader,
+    /// Another source (such as a RomM library) names another system.
+    OtherSource,
+}
+
+impl Evidence {
+    /// A plain sentence fragment for the review list.
+    pub fn plain(self) -> &'static str {
+        match self {
+            Self::FileFormat => "its file format is not used by this system",
+            Self::FolderName => "its folder is named for another system",
+            Self::OwnChoice => "you chose another system for this game",
+            Self::VerifiedCatalogue => "a verified catalogue matched it to another system",
+            Self::FileHeader => "the file itself says it belongs to another system",
+            Self::OtherSource => "another source names a different system",
+        }
+    }
+
+    pub(crate) fn of(source: &str) -> Self {
+        match source {
+            crate::database::MANUAL_PLATFORM_SOURCE => Self::OwnChoice,
+            crate::database::VERIFIED_DAT_PLATFORM_SOURCE
+            | crate::database::DAT_ROMM_AGREEMENT_SOURCE => Self::VerifiedCatalogue,
+            crate::database::ARCHIVE_MEMBER_PLATFORM_SOURCE => Self::FileHeader,
+            s if from_folder(s) => Self::FolderName,
+            s if s.contains("header") || s.contains("structure") => Self::FileHeader,
+            _ => Self::OtherSource,
+        }
+    }
+}
+
+/// One game named in a folder's review, with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleGame {
+    pub path: PathBuf,
+    /// The system it has instead, when it has one.
+    pub other_platform: Option<String>,
+    pub evidence: Evidence,
+}
+
+/// A bounded sample of the games a folder's confirmation leaves alone, each
+/// kind capped at [`SAMPLE_LIMIT`]; the counts in [`Candidate`] stay the full
+/// totals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewSamples {
+    /// Left as they are: stronger evidence, or the person's own choice.
+    pub conflicts: Vec<SampleGame>,
+    /// Left out: the file format does not fit the system.
+    pub left_out: Vec<SampleGame>,
+    /// In a folder named for another system: not offered.
+    pub mixed: Vec<SampleGame>,
+}
+
+/// Reads the games under `folder` and names up to [`SAMPLE_LIMIT`] of each
+/// kind that confirming `platform` would not change, with the evidence for
+/// each. Read-only; reads no game file. It reads the folder's rows, so call
+/// it from a worker, never the GUI thread.
+pub fn review_samples(
+    database: &Database,
+    folder: &Path,
+    platform: &str,
+) -> crate::Result<ReviewSamples> {
+    let mut samples = ReviewSamples::default();
+    for game in database.games_in_folder(folder)? {
+        let Some((other, source)) = &game.current else {
+            continue;
+        };
+        if other == platform {
+            if !format_fits(game.direct, &game.path, platform)
+                && samples.left_out.len() < SAMPLE_LIMIT
+            {
+                samples.left_out.push(SampleGame {
+                    path: game.path,
+                    other_platform: None,
+                    evidence: Evidence::FileFormat,
+                });
+            }
+            continue;
+        }
+        let target = match (from_folder(source), in_own_folder(&game, folder, platform)) {
+            (true, true) => continue,
+            (true, false) => &mut samples.mixed,
+            (false, _) => &mut samples.conflicts,
+        };
+        if target.len() < SAMPLE_LIMIT {
+            target.push(SampleGame {
+                path: game.path,
+                other_platform: Some(other.clone()),
+                evidence: Evidence::of(source),
+            });
+        }
+    }
+    Ok(samples)
 }
 
 /// Whether a system came from a folder: its name, a person's own name for
