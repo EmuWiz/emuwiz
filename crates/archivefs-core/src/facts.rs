@@ -110,12 +110,15 @@ pub struct PageContext<'a> {
 pub struct CollectionSummary {
     pub games: Option<usize>,
     pub verified_games: Option<usize>,
+    /// Whether the emulator list below was actually read. When false, nothing
+    /// is said about emulators: an unread list is not an empty one.
+    pub emulators_known: bool,
     pub installed_emulators: Vec<String>,
     pub missing_bios: Vec<String>,
     /// Games whose files cannot be reached right now.
     pub unavailable_games: Option<usize>,
-    /// Catalogues the library needs that are not downloaded or imported yet.
-    pub catalogues_missing: Option<usize>,
+    /// Systems in the library that have no catalogue installed yet.
+    pub systems_without_catalogue: Option<usize>,
     /// Saves found that are not linked to a game.
     pub unmatched_saves: Option<usize>,
 }
@@ -335,7 +338,8 @@ pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
             format!("{n} of them are confirmed against a catalogue."),
         );
     }
-    if summary.installed_emulators.is_empty() {
+    if !summary.emulators_known {
+    } else if summary.installed_emulators.is_empty() {
         add("emulators", "No emulators were found yet.".to_string());
     } else {
         add(
@@ -471,7 +475,11 @@ mod tests {
         let a = answer("nes-core", &ctx(Some("nes")));
         assert!(a.facts.iter().any(|f| f.kind == FactKind::ThisMachine));
         assert!(a.facts.iter().any(|f| f.kind == FactKind::Universal));
-        assert!(about_collection(&CollectionSummary::default())
+        let given = CollectionSummary {
+            games: Some(3),
+            ..Default::default()
+        };
+        assert!(about_collection(&given)
             .iter()
             .all(|f| f.kind == FactKind::ThisMachine));
     }
@@ -612,12 +620,14 @@ mod tests {
     #[test]
     fn the_collection_summary_states_only_what_it_was_given() {
         let none = about_collection(&CollectionSummary::default());
-        assert_eq!(none.len(), 1);
+        assert!(none.is_empty(), "nothing given, nothing said");
         let some = about_collection(&CollectionSummary {
             games: Some(12),
             verified_games: Some(5),
+            emulators_known: true,
             installed_emulators: vec!["RetroArch".into()],
             missing_bios: vec!["PS2 BIOS".into()],
+            ..Default::default()
         });
         assert_eq!(some.len(), 4);
         assert!(some[0].statement.contains("12"));

@@ -76,16 +76,18 @@ pub fn suggestions(summary: &CollectionSummary, page_id: &str) -> Vec<Suggestion
             nav("Check my storage", "storage"),
         ));
     }
-    if let Some(n) = summary.catalogues_missing.filter(|n| *n > 0) {
-        let what = plural(n, "catalogue", "catalogues");
+    if let Some(n) = summary.systems_without_catalogue.filter(|n| *n > 0) {
+        let what = plural(n, "system has", "systems have");
         out.push(one(
             "situation.catalogues-missing",
-            format!("{what} still need to be downloaded or imported."),
-            format!("{what} still need to be downloaded or imported before games can be checked against them."),
+            format!("{what} no catalogue installed yet."),
+            format!(
+                "{what} no catalogue installed yet, so those games can't be checked against one."
+            ),
             nav("Open Catalogues", "dat-catalogues"),
         ));
     }
-    if summary.installed_emulators.is_empty() {
+    if summary.emulators_known && summary.installed_emulators.is_empty() {
         out.push(one(
             "situation.no-emulators",
             "No emulators were found yet.".to_string(),
@@ -124,6 +126,7 @@ mod tests {
     fn summary() -> CollectionSummary {
         CollectionSummary {
             games: Some(40),
+            emulators_known: true,
             installed_emulators: vec!["RetroArch".into()],
             ..Default::default()
         }
@@ -135,7 +138,7 @@ mod tests {
         // A count of zero is not a problem either.
         let zero = CollectionSummary {
             unavailable_games: Some(0),
-            catalogues_missing: Some(0),
+            systems_without_catalogue: Some(0),
             unmatched_saves: Some(0),
             ..summary()
         };
@@ -158,10 +161,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_emulator_list_is_never_reported_as_no_emulators() {
+        let unread = CollectionSummary {
+            unavailable_games: Some(1),
+            ..Default::default()
+        };
+        assert!(suggestions(&unread, "emulators")
+            .iter()
+            .all(|s| s.id != "situation.no-emulators"));
+        assert!(crate::facts::about_collection(&CollectionSummary::default()).is_empty());
+    }
+
+    #[test]
     fn the_page_you_are_on_comes_first() {
         let s = CollectionSummary {
             unavailable_games: Some(12),
-            catalogues_missing: Some(3),
+            systems_without_catalogue: Some(3),
             unmatched_saves: Some(5),
             ..summary()
         };
@@ -180,7 +195,8 @@ mod tests {
     fn at_most_three_and_every_button_opens_a_real_page() {
         let s = CollectionSummary {
             unavailable_games: Some(2),
-            catalogues_missing: Some(2),
+            systems_without_catalogue: Some(2),
+            emulators_known: true,
             installed_emulators: vec![],
             missing_bios: vec!["PS2 BIOS".into()],
             unmatched_saves: Some(2),
