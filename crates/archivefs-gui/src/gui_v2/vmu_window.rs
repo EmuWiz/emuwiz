@@ -170,8 +170,28 @@ pub(super) struct VmuWindow {
     shell: Shell,
     on_top: bool,
     listener: Option<Arc<VmuListener>>,
-    /// The save's own picture, shown when nothing is live.
-    fallback: Option<egui::TextureHandle>,
+    /// The save's own picture (first frame), shown when nothing is live, and
+    /// which save it came from.
+    fallback: Option<(String, egui::TextureHandle)>,
+}
+
+/// The Settings switch: whether a Dreamcast game started from EmuWiz also
+/// opens the live VMU screen link. Off changes nothing about how games start.
+pub(super) fn settings(ui: &mut egui::Ui) {
+    ui.collapsing("Dreamcast live VMU screen", |ui| {
+        let mut on = crate::vmu_link::enabled();
+        if ui
+            .checkbox(&mut on, "Show the VMU's screen while I play Dreamcast")
+            .changed()
+        {
+            crate::vmu_link::set_enabled(on);
+        }
+        ui.weak(
+            "A small window can show the game's VMU screen live. It only displays: \
+             your saves and memory cards are never touched. Turn it off and Dreamcast \
+             games start exactly as before.",
+        );
+    });
 }
 
 // The listener and the icon are handed over by the Flycast launch, which is
@@ -186,10 +206,35 @@ impl VmuWindow {
     /// The game ended: the window shows "Not live" until closed.
     pub(super) fn detach(&mut self) {
         self.listener = None;
+        self.fallback = None;
     }
 
-    pub(super) fn set_fallback_icon(&mut self, icon: Option<egui::TextureHandle>) {
-        self.fallback = icon;
+    /// Gives the window the picture of the playing game's own save (its first
+    /// frame), once per save: `key` names which save it is.
+    pub(super) fn set_fallback_icon(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        icon: &archivefs_core::memory_card_manager::vmu::VmuIcon,
+    ) {
+        if self.fallback.as_ref().is_some_and(|(have, _)| have == key) {
+            return;
+        }
+        self.fallback = icon.frames.first().map(|rgba| {
+            (
+                key.to_string(),
+                ctx.load_texture(
+                    format!("vmu-window-icon:{key}"),
+                    egui::ColorImage::from_rgba_unmultiplied([(rgba.len() / 4).isqrt(); 2], rgba),
+                    egui::TextureOptions::NEAREST,
+                ),
+            )
+        });
+    }
+
+    /// Whether the window still wants a picture of the playing game's save.
+    pub(super) fn wants_icon(&self) -> bool {
+        self.open && self.fallback.is_none()
     }
 
     /// Whether there is a game's screen to show.
@@ -284,7 +329,7 @@ impl VmuWindow {
     /// The save's own icon on the dark screen, as a quiet stand-in.
     fn paint_not_live(&self, ui: &egui::Ui, area: Rect) {
         let lcd = lcd_rect(shell_rect(area));
-        if let Some(icon) = &self.fallback {
+        if let Some((_, icon)) = &self.fallback {
             let side = lcd.height() * 0.7;
             ui.painter().image(
                 icon.id(),
@@ -343,6 +388,24 @@ mod tests {
         assert!(window.available() && window.open() && window.is_open());
         window.detach();
         assert!(!window.available());
+    }
+
+    #[test]
+    fn the_games_own_save_picture_is_taken_once_and_dropped_with_the_game() {
+        let icon = archivefs_core::memory_card_manager::vmu::VmuIcon {
+            save_name: "SAVE".into(),
+            frames: vec![vec![255u8; 32 * 32 * 4]],
+            speed: 0,
+        };
+        let ctx = egui::Context::default();
+        let mut window = VmuWindow::default();
+        window.attach(Arc::new(VmuListener::start(0).expect("starts")));
+        assert!(window.open() && window.wants_icon());
+        window.set_fallback_icon(&ctx, "card:SAVE", &icon);
+        assert!(!window.wants_icon());
+        window.set_fallback_icon(&ctx, "card:SAVE", &icon);
+        window.detach();
+        assert!(window.wants_icon() || !window.available());
     }
 
     #[test]
