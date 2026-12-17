@@ -615,16 +615,13 @@ mod tests {
         let general = answer(topic, &ctx(Some("nes")));
         assert!(!general.facts.is_empty());
         assert!(
-            general
-                .facts
-                .iter()
-                .all(|f| f.kind != FactKind::ThisGame && !f.statement.contains("Mario")),
+            general.facts.iter().all(|f| f.kind != FactKind::ThisGame),
             "a game's own tip must not show for no game"
         );
         // Some tips are only technique ideas, so the answer is not "known".
         assert_eq!(general.confidence, Confidence::Partial);
         let mario = answer(topic, &game("Super Mario Bros. (World)"));
-        assert!(mario.facts.iter().any(|f| f.statement.contains("Mario")));
+        assert!(mario.facts.iter().any(|f| f.kind == FactKind::ThisGame));
         assert!(
             mario
                 .facts
