@@ -119,6 +119,8 @@ mod chd_redump_tests;
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
+mod member_key;
+pub use member_key::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 mod dat_inventory;
 #[cfg(test)]
 #[path = "database/disc_sheet_tests.rs"]

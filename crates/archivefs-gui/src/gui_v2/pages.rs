@@ -560,9 +560,10 @@ impl App {
             // Organisation's views share the page scroller; each starts at its top.
             let view_changed = self.organisation.view != self.scrolled_organisation_view;
             self.scrolled_organisation_view = self.organisation.view;
-            if std::mem::take(&mut self.reset_page_scroll) || view_changed {
-                super::simple_shell::reset_page_scroll(ui, self.router.current.section());
-            }
+            // Going to a page and coming back returns to where the person was
+            // (page_memory); only a view change inside one page starts at the top.
+            self.reset_page_scroll = false;
+            super::page_memory::apply(ui, &self.router.current, view_changed);
             if self.simple.all_tools_open() {
                 self.all_tools_page(ui);
                 return;
@@ -4046,6 +4047,33 @@ impl App {
         }
     }
 
+    /// "Find missing artwork": counts what has a picture and which configured
+    /// provider knows each game without one. Reads only; nothing is
+    /// downloaded or written.
+    fn show_find_missing_artwork(&mut self, ui: &mut egui::Ui) {
+        let id = egui::Id::new("find-missing-artwork-report");
+        crate::ui::components::card(ui, |ui| {
+            ui.strong("Find missing artwork");
+            ui.label("See which games have no picture, and whether RomM or ES-DE knows them.");
+            if ui.button("Find missing artwork").clicked() {
+                let report = self
+                    .artwork
+                    .index
+                    .as_ref()
+                    .map(|index| index.missing_artwork(&self.library))
+                    .unwrap_or_default();
+                ui.ctx().data_mut(|data| data.insert_temp(id, report));
+            }
+            let shown: Option<super::media_sources::MissingArtwork> =
+                ui.ctx().data(|data| data.get_temp(id));
+            if let Some(report) = shown {
+                for line in report.lines() {
+                    ui.label(line);
+                }
+            }
+        });
+    }
+
     fn sources(&mut self, ui: &mut egui::Ui) {
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
@@ -4055,6 +4083,8 @@ impl App {
         if let Some(route) = workflows.show_sources(ui, &mut self.activity) {
             self.go(route);
         }
+        ui.separator();
+        self.show_find_missing_artwork(ui);
         ui.separator();
         self.hackhash.show(ui);
         ui.separator();

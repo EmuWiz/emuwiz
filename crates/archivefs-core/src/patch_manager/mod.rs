@@ -173,6 +173,7 @@ mod stella_local;
 mod three_ds_cheat;
 mod tsugaru_local;
 mod user_cheat_import;
+mod user_exhibit;
 mod vice_c64_cheat;
 mod vice_local;
 mod vita3k_local;
@@ -781,14 +782,15 @@ pub use import_safety::{
     automatic_execution_allowed, classify_active_content, trust_after_inspection,
 };
 pub use known_discoveries::{
-    Access as KnownAccess, DiscoveryMatch, ExplorationLevel as KnownExploration, Fit as KnownFit,
-    KNOWN_DISCOVERIES_MAX_BYTES, KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery,
-    KnownGame, KnownLaunch, KnownMystery, KnownProvenance, KnownRestoration,
-    LaunchRefusal as KnownLaunchRefusal, LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES,
-    MatchGap as KnownGap, MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME,
-    RefreshReport as KnownRefreshReport, RestorationOrigin, RestorationRoom, RestorationVersion,
-    Tier as KnownTier, TrySaves, discovery_serial, load_known_discoveries, parse_known_discoveries,
-    refresh_known_discoveries, session_state_name, undo_refresh,
+    Access as KnownAccess, ActivationWay as KnownActivationWay, DiscoveryMatch,
+    ExplorationLevel as KnownExploration, Fit as KnownFit, KNOWN_DISCOVERIES_MAX_BYTES,
+    KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery, KnownGame, KnownLaunch, KnownMystery,
+    KnownProvenance, KnownRestoration, LaunchRefusal as KnownLaunchRefusal,
+    LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES, MatchGap as KnownGap, MuseumCounts,
+    MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME, RefreshReport as KnownRefreshReport,
+    RestorationOrigin, RestorationRoom, RestorationVersion, Tier as KnownTier, TrySaves,
+    discovery_serial, load_known_discoveries, parse_known_discoveries, refresh_known_discoveries,
+    session_state_name, undo_refresh,
 };
 pub use launch_activation::{
     ActivationMethod, ActivationStep, LaunchMethod, MAME as EXPLORE_MAME, MAX_FRAME, runner_can,
@@ -1173,6 +1175,10 @@ pub use user_cheat_import::{
     UserCheatImportLimits, UserCheatImportReport, UserCheatLibraryGame, UserCheatMatch,
     UserCheatMatchState, UserCheatProvenance, UserCheatSourceOrigin, scan_user_cheat_directory,
     scan_user_cheat_directory_with_limits, scan_user_cheat_file, scan_user_cheat_file_with_limits,
+};
+pub use user_exhibit::{
+    BEHAVIOUR_VERIFIED, CheatExport, ExhibitRefusal, MemoryWrite, VerificationRun,
+    exhibit_from_export,
 };
 pub use vice_c64_cheat::{
     ViceCheatCommand, ViceCheatIdentity, ViceCheatIssue, ViceCheatProjection, ViceCheatReadiness,

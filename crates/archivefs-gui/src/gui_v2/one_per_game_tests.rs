@@ -170,9 +170,12 @@ fn press(context: &egui::Context, app: &mut App, label: &str) {
 fn all_games_lists_exactly_what_it_did() {
     let context = egui::Context::default();
     let folder = tempfile::tempdir().unwrap();
-    // A fresh start: one per game, verified only.
-    assert_eq!(ViewPreferences::default(), ON);
-    assert_eq!(crate::gui_v2::one_per_game::State::default().view, ON);
+    // A fresh start lists every game; nothing is grouped unasked.
+    assert_eq!(ViewPreferences::default(), ALL_GAMES);
+    assert_eq!(
+        crate::gui_v2::one_per_game::State::default().view,
+        ALL_GAMES
+    );
     let mut app = app_at(&context, &folder.path().join("p.json"), ALL_GAMES);
     let base = app.browse_play_indices();
     let shown = app.one_per_game_rows(&context, base.clone());
@@ -386,7 +389,7 @@ fn the_view_is_remembered_and_settings_without_one_start_one_per_game() {
         assert_eq!(back.one_per_game, view);
     }
     let back: Preferences = serde_json::from_str("{}").unwrap();
-    assert_eq!(back.one_per_game, ON);
+    assert_eq!(back.one_per_game, ALL_GAMES);
     let back: Preferences = serde_json::from_str(r#"{"one_per_game":{"later":1}}"#).unwrap();
     assert_eq!(back.one_per_game, ViewPreferences::default());
 }
@@ -732,18 +735,18 @@ fn the_versions_button_is_reached_and_pressed_with_the_keyboard() {
 fn a_fresh_start_opens_one_per_game_and_a_choice_is_restored() {
     let context = egui::Context::default();
     let folder = tempfile::tempdir().unwrap();
-    let mut app = app_at(&context, &folder.path().join("p.json"), Default::default());
+    let mut app = app_at(&context, &folder.path().join("p.json"), ON);
     let mut ids = rows(&mut app, &context);
     ids.sort();
     assert_eq!(ids, [1, 4, 5, 6], "verified groups only");
     press(&context, &mut app, "All Games");
     assert_eq!(rows(&mut app, &context).len(), 6);
     let text = serde_json::to_string(&app.saved_preferences()).unwrap();
-    let mut again = app_at(&context, &folder.path().join("p.json"), Default::default());
+    let mut again = app_at(&context, &folder.path().join("p.json"), ON);
     again.restore_preferences(serde_json::from_str(&text).unwrap());
     assert_eq!(rows(&mut again, &context).len(), 6);
     // A choice made before settings finish loading stands.
-    let mut early = app_at(&context, &folder.path().join("p.json"), Default::default());
+    let mut early = app_at(&context, &folder.path().join("p.json"), ON);
     press(&context, &mut early, "All Games");
     early.restore_preferences(Preferences::default());
     assert!(!early.one_per_game.view.enabled);
