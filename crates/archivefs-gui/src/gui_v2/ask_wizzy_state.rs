@@ -4,7 +4,7 @@
 //! left unset, so Mr Wizzy says nothing about it instead of guessing.
 use archivefs_core::facts::CollectionSummary;
 
-use super::library::{IdentityContext, Library};
+use super::library::Library;
 
 /// The collection as the loaded library describes it. Before a library is
 /// loaded everything stays unset.
@@ -43,6 +43,7 @@ fn systems_without_catalogue(library: &Library) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::library::IdentityContext;
     use super::*;
     use archivefs_core::identity_attention::ReferenceInventory;
 
