@@ -1216,10 +1216,6 @@ pub(super) fn reset_scroll(ui: &egui::Ui, salt: impl std::hash::Hash) {
     }
 }
 
-pub(super) fn reset_page_scroll(ui: &egui::Ui, section: Section) {
-    reset_scroll(ui, page_scroll_salt(section));
-}
-
 pub(super) fn page_scroll_salt(section: Section) -> (&'static str, Section) {
     ("v2_page_content", section)
 }
