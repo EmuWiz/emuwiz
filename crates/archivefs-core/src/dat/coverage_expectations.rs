@@ -168,6 +168,11 @@ pub(crate) const TOSEC_PRIMARY_PLATFORMS: &[&str] = &[
     "Oric",
     "NEC PC-8801",
     "Sharp X68000",
+    // Reviewed 2026-12 (0.10.3): TOSEC publishes real system groups for each.
+    "Acorn Atom",
+    "Acorn Risc PC",
+    "PC-98",
+    "NEC PC-9801",
 ];
 
 fn tosec_primary_platform(platform: &str) -> bool {
@@ -609,8 +614,6 @@ mod tests {
             "Thomson MO",
             "Thomson TO",
             "Enterprise",
-            "PC-98",
-            "NEC PC-9801",
             "FM Towns",
         ] {
             assert!(
@@ -635,6 +638,10 @@ mod tests {
             "Oric",
             "NEC PC-8801",
             "Sharp X68000",
+            "Acorn Atom",
+            "Acorn Risc PC",
+            "PC-98",
+            "NEC PC-9801",
         ] {
             single_source(
                 Some(platform),
@@ -729,7 +736,7 @@ mod tests {
             }
         ));
         // Known to the registry but still without a reviewed source.
-        for platform in ["Thomson MO", "PC-98", "FM Towns", "Enterprise"] {
+        for platform in ["Thomson MO", "FM Towns", "Enterprise"] {
             assert!(
                 matches!(
                     expected_authoritative_coverage(Some(platform)),
