@@ -235,6 +235,31 @@ impl RarSession {
         max_output: u64,
         timeout: Duration,
     ) -> Result<RarReadResult, RarError> {
+        self.read_member_inner(stable_index, max_output, timeout, None)
+    }
+
+    /// [`Self::read_member_hashes`], also handing every received chunk to
+    /// `sink` (for writing the member to a private file). Everything the sink
+    /// received is PROVISIONAL: it is only the member once this returns `Ok`
+    /// (the backend exited 0, the exact declared size arrived, the archive
+    /// relisted identically); on any `Err` the caller must discard it.
+    pub fn read_member_to(
+        &self,
+        stable_index: usize,
+        max_output: u64,
+        timeout: Duration,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<RarReadResult, RarError> {
+        self.read_member_inner(stable_index, max_output, timeout, Some(sink))
+    }
+
+    fn read_member_inner(
+        &self,
+        stable_index: usize,
+        max_output: u64,
+        timeout: Duration,
+        mut sink: Option<&mut dyn FnMut(&[u8]) -> Result<(), String>>,
+    ) -> Result<RarReadResult, RarError> {
         let selected = self
             .members
             .get(stable_index)
@@ -295,6 +320,9 @@ impl RarSession {
                     return Err(format!("output exceeded {max_output} bytes"));
                 }
                 hasher.update(chunk);
+                if let Some(sink) = sink.as_mut() {
+                    sink(chunk)?;
+                }
                 Ok(())
             },
             Some(pin_fd_pre_exec(fd)),

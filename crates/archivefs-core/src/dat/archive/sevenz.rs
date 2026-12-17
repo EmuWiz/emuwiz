@@ -866,6 +866,124 @@ impl SevenZArchiveSource {
         let truncated = stop || results.len() < members.len();
         (results, truncated)
     }
+
+    /// Streams the bytes of ONE member (by its position in
+    /// [`Self::member_metadata`]) to `sink`, in order, without ever
+    /// holding the whole member in memory.
+    ///
+    /// The same bounds as every other pass over this archive: the preflight
+    /// and structural limits already ran in [`Self::open`]; the member's own
+    /// declared size must not exceed `max_bytes` or the archive's per-member
+    /// limit (refused before decoding it); members before it are decoded and
+    /// discarded (a solid block cannot be entered otherwise) within the
+    /// archive's cumulative logical-byte budget; the target is cut off if it
+    /// produces more than it declared. `cancel` is checked per chunk. The
+    /// archive file is only ever read. Returns the number of bytes written.
+    pub fn stream_member(
+        &mut self,
+        index: usize,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<u64, MemberStreamError> {
+        let Some(target) = self.members.get(index).cloned() else {
+            return Err(MemberStreamError::Io(
+                "that member is not in this archive".to_string(),
+            ));
+        };
+        let limit = max_bytes.min(self.limits.max_member_logical_bytes);
+        if target.is_nested || target.logical_size > limit {
+            return Err(MemberStreamError::TooLarge { limit });
+        }
+        let members: Vec<MemberMeta> = self.members.clone();
+        let budget = self.limits.max_archive_logical_bytes;
+        let mut cursor: usize = 0;
+        let mut consumed: u64 = 0;
+        let mut written: Option<u64> = None;
+        let mut failure: Option<MemberStreamError> = None;
+
+        let result = self.reader.for_each_entries(|entry, stream| {
+            let Some(meta) = members.get(cursor) else {
+                return Ok(true);
+            };
+            if meta.name != entry.name() {
+                failure = Some(MemberStreamError::Io(format!(
+                    "member order mismatch at index {cursor}"
+                )));
+                return Ok(false);
+            }
+            let here = cursor;
+            cursor += 1;
+            let Some(after) = consumed.checked_add(meta.logical_size) else {
+                failure = Some(MemberStreamError::TooLarge { limit: budget });
+                return Ok(false);
+            };
+            if after > budget {
+                failure = Some(MemberStreamError::TooLarge { limit: budget });
+                return Ok(false);
+            }
+            consumed = after;
+            if here < index {
+                // Keep a solid block aligned: decode and discard.
+                if let Err(error) = drain_member(stream, meta.logical_size, cancel) {
+                    failure = Some(error);
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            let mut stream = stream;
+            let mut buffer = vec![0_u8; ARCHIVE_HASH_CHUNK_BYTES];
+            let mut total: u64 = 0;
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    failure = Some(MemberStreamError::Cancelled);
+                    return Ok(false);
+                }
+                let read = match stream.read(&mut buffer) {
+                    Ok(read) => read,
+                    Err(error) => {
+                        failure = Some(MemberStreamError::Io(error.kind().to_string()));
+                        return Ok(false);
+                    }
+                };
+                if read == 0 {
+                    break;
+                }
+                total = total.saturating_add(read as u64);
+                if total > meta.logical_size {
+                    // More than the archive declared: refuse, write no more.
+                    failure = Some(MemberStreamError::TooLarge {
+                        limit: meta.logical_size,
+                    });
+                    return Ok(false);
+                }
+                if let Err(error) = sink(&buffer[..read]) {
+                    failure = Some(MemberStreamError::Io(error.kind().to_string()));
+                    return Ok(false);
+                }
+            }
+            written = Some(total);
+            // Stop here: nothing after the target is decoded.
+            Ok(false)
+        });
+
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        match (result, written) {
+            (_, Some(total)) if total == target.logical_size => Ok(total),
+            (_, Some(_)) => Err(MemberStreamError::Io(
+                "the member ended before its declared size".to_string(),
+            )),
+            (Err(error), None) => Err(MemberStreamError::Io(format!(
+                "{:?}",
+                classify_error(&error)
+            ))),
+            (Ok(()), None) => Err(MemberStreamError::Io(
+                "the member was not found while reading".to_string(),
+            )),
+        }
+    }
 }
 
 /// Maps a mid-drain stream failure onto a

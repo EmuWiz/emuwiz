@@ -182,7 +182,10 @@ pub fn detect_format(path: &Path) -> Result<Format, ListError> {
 /// and the confidence work the same whichever the game is stored as.
 pub fn list_game_source(path: &Path, cancel: &AtomicBool) -> Result<MemberListing, ListError> {
     match list_members(path, cancel) {
-        Err(ListError::Unsupported(_)) if path.is_file() => {
+        // Only a file that is not an archive at all is a game by itself; an
+        // archive EmuWiz recognises but cannot open must say so, never be
+        // mistaken for a loose game file.
+        Err(ListError::Unsupported(_)) if path.is_file() && detect_format(path).is_err() => {
             let meta = std::fs::metadata(path)
                 .map_err(|error| ListError::Unreadable(error.to_string()))?;
             let name = path
@@ -312,7 +315,7 @@ fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, boo
         .ok_or_else(|| ListError::Unreadable("the archive's folder cannot be read".into()))?;
     let trusted = TrustedRoots::from_paths([parent]);
     let source = SevenZArchiveSource::open(path, &trusted, ArchiveLimits::default(), cancel)
-        .map_err(|error| ListError::Unreadable(format!("{error:?}")))?;
+        .map_err(sevenz_list_error)?;
     let mut members = Vec::new();
     let mut truncated = false;
     for (index, (name, size)) in source.member_metadata().enumerate() {
@@ -331,6 +334,29 @@ fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, boo
         });
     }
     Ok((members, truncated))
+}
+
+/// A sentence for why a 7z could not be opened, with what can be done.
+fn sevenz_list_error(error: crate::dat::archive::ArchiveMemberSourceError) -> ListError {
+    use crate::dat::archive::ArchiveMemberSourceError as E;
+    match error {
+        E::Unsupported { detail } if detail.contains("encoded 7z header") => {
+            ListError::Unsupported(
+                "This 7z archive keeps its file list in a compressed header, which EmuWiz \
+                 does not open yet for safety. Extract it once, or re-save it with header \
+                 compression turned off (7-Zip: -mhc=off)."
+                    .into(),
+            )
+        }
+        E::Unsupported { detail } => ListError::Unsupported(format!(
+            "EmuWiz cannot open this kind of 7z archive yet ({detail})."
+        )),
+        E::Encrypted => ListError::Unsupported(
+            "This 7z archive is password-protected, and EmuWiz never opens those.".into(),
+        ),
+        E::Cancelled => ListError::Unreadable("Opening the archive was stopped.".into()),
+        other => ListError::Unreadable(format!("{other:?}")),
+    }
 }
 
 fn list_rar(path: &Path) -> Result<(Vec<MemberInfo>, bool), ListError> {
