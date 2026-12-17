@@ -611,9 +611,18 @@ pub(crate) fn show_needs_attention_page(
                                 },
                             );
                             ui.strong(&item.title);
+                            if let Some(platform) = &item.platform {
+                                ui.weak(format!("· {platform}"));
+                            }
                         });
                         if !item.summary.is_empty() {
                             ui.label(&item.summary);
+                        }
+                        if !item.why_it_matters.is_empty() {
+                            ui.label(format!("Why it matters: {}", item.why_it_matters));
+                        }
+                        if !item.action_required {
+                            ui.weak("Nothing for you to do; this is for information.");
                         }
                         if item.affected_count > 0 {
                             ui.label(format!(
@@ -621,6 +630,18 @@ pub(crate) fn show_needs_attention_page(
                                 item.affected_count,
                                 if item.affected_count == 1 { "" } else { "s" }
                             ));
+                        }
+                        if !item.sample.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "Which ones ({} shown)",
+                                item.sample.len()
+                            ))
+                            .id_salt(("attention-sample", &item.id))
+                            .show(ui, |ui| {
+                                for name in &item.sample {
+                                    ui.label(name);
+                                }
+                            });
                         }
                         if !item.recommended_action.is_empty() {
                             ui.label(
