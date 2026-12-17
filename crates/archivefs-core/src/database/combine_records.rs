@@ -74,6 +74,9 @@ pub struct CombineResult {
     pub carried: usize,
     /// Stopped between chunks by the caller; what was applied is in the receipt.
     pub cancelled: bool,
+    /// A later chunk failed after earlier ones were applied: why. The receipt
+    /// covers what was applied, so Undo stays possible.
+    pub failed: Option<String>,
     pub receipt_path: PathBuf,
 }
 
@@ -88,6 +91,19 @@ struct CombineReceipt {
     tables: Vec<TableSnapshot>,
     /// `(table, rowid)` of every row copied to a twin.
     copied: Vec<(String, i64)>,
+    /// The chunk being applied when the receipt was last written. If the
+    /// program stopped between the commit and the next write, Undo uses this
+    /// to find the copies without a list of them.
+    #[serde(default)]
+    pending: Option<PendingChunk>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingChunk {
+    olds: Vec<i64>,
+    twins: Vec<i64>,
+    /// `(table, rowid)` of the twins' own rows before the chunk.
+    twin_rows: Vec<(String, i64)>,
 }
 
 fn error(what: &str, detail: impl std::fmt::Display) -> ArchiveFsError {
@@ -97,14 +113,53 @@ fn error(what: &str, detail: impl std::fmt::Display) -> ArchiveFsError {
 fn write_receipt(path: &Path, receipt: &CombineReceipt) -> Result<()> {
     let bytes = serde_json::to_vec(receipt).map_err(|e| error("encode the receipt", e))?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)
-        .and_then(|_| fs::rename(&tmp, path))
-        .map_err(|e| error("write the receipt", e))
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| error("write the receipt", e))?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| error("write the receipt", e))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| error("write the receipt", e))
 }
 
 fn read_receipt(path: &Path) -> Result<CombineReceipt> {
     let bytes = fs::read(path).map_err(|e| error("read the receipt", e))?;
     serde_json::from_slice(&bytes).map_err(|e| error("parse the receipt", e))
+}
+
+/// The twins' own rows (table, rowid) in the tables a combine copies into,
+/// before a chunk.
+fn twin_rows_before(
+    connection: &rusqlite::Connection,
+    chunk: &[CombinePair],
+) -> Result<Vec<(String, i64)>> {
+    let ids = chunk
+        .iter()
+        .map(|p| p.twin.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut out = Vec::new();
+    for table in COPIED_WHEN_TWIN_LACKS.into_iter().chain([UNION]) {
+        let mut stmt = connection
+            .prepare(&format!(
+                "SELECT rowid FROM {table} WHERE archive_id IN ({ids})"
+            ))
+            .map_err(|e| db_error("note the twins' rows", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|e| db_error("note the twins' rows", e))?;
+        out.extend(rows.into_iter().map(|rowid| (table.to_string(), rowid)));
+    }
+    Ok(out)
 }
 
 /// Re-reads both records inside the transaction: the old one still marked
@@ -159,6 +214,17 @@ fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
     }
     if old.1 != twin.1 || old.2 != twin.2 {
         return Err(stale("a pair no longer has the same name and size"));
+    }
+    let modified = |id: i64| -> Result<Option<i64>> {
+        tx.query_row(
+            "SELECT modified_time_unix_seconds FROM archives WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_error("read a modification date", e))
+    };
+    if modified(pair.old)? != modified(pair.twin)? {
+        return Err(stale("a pair no longer has the same date"));
     }
     if old.4 == "installed_game" || twin.4 == "installed_game" {
         return Err(stale("an installed game is never combined"));
@@ -274,6 +340,17 @@ impl Database {
         progress: &mut dyn FnMut(usize, usize),
         cancel: &AtomicBool,
     ) -> Result<CombineResult> {
+        self.combine_records_in_chunks(pairs, backup, progress, cancel, CHUNK)
+    }
+
+    fn combine_records_in_chunks(
+        &mut self,
+        pairs: &[CombinePair],
+        backup: &Path,
+        progress: &mut dyn FnMut(usize, usize),
+        cancel: &AtomicBool,
+        chunk_size: usize,
+    ) -> Result<CombineResult> {
         let name = self
             .path
             .file_name()
@@ -297,9 +374,10 @@ impl Database {
             pairs: Vec::new(),
             tables: Vec::new(),
             copied: Vec::new(),
+            pending: None,
         };
         let (mut combined, mut carried, mut cancelled) = (0, 0, false);
-        for chunk in pairs.chunks(CHUNK) {
+        for chunk in pairs.chunks(chunk_size) {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
@@ -322,6 +400,11 @@ impl Database {
                 }
             }
             receipt.pairs.extend(chunk.iter().map(|p| (p.old, p.twin)));
+            receipt.pending = Some(PendingChunk {
+                olds: chunk.iter().map(|p| p.old).collect(),
+                twins: chunk.iter().map(|p| p.twin).collect(),
+                twin_rows: twin_rows_before(&self.connection, chunk)?,
+            });
             write_receipt(&receipt_path, &receipt)?;
 
             let outcome = (|| -> Result<Vec<(String, i64)>> {
@@ -378,8 +461,11 @@ impl Database {
                     carried += copied.len();
                     combined += chunk.len();
                     receipt.copied.extend(copied);
+                    receipt.pending = None;
                     receipt.state = ReceiptState::Applied;
-                    write_receipt(&receipt_path, &receipt)?;
+                    // Committed already: a failure to write the update must not hide
+                    // the receipt. The pre-chunk receipt still lets Undo find the copies.
+                    let _ = write_receipt(&receipt_path, &receipt);
                     progress(combined, pairs.len());
                 }
                 Err(failure) => {
@@ -387,10 +473,19 @@ impl Database {
                     // receipt for what was applied before it, or drop it.
                     if combined == 0 {
                         let _ = fs::remove_file(&receipt_path);
-                    } else {
-                        write_receipt(&receipt_path, &kept)?;
+                        return Err(failure);
                     }
-                    return Err(failure);
+                    write_receipt(&receipt_path, &kept)?;
+                    return Ok(CombineResult {
+                        combined,
+                        carried,
+                        cancelled: false,
+                        failed: Some(format!(
+                            "Stopped early after {combined} of {} pairs: {failure}",
+                            pairs.len()
+                        )),
+                        receipt_path,
+                    });
                 }
             }
         }
@@ -401,19 +496,71 @@ impl Database {
             combined,
             carried,
             cancelled,
+            failed: None,
             receipt_path,
         })
     }
 
     /// Puts the old records back exactly as they were and removes only the
     /// rows that were copied to their twins. All or nothing.
-    pub fn undo_combine_records(&mut self, receipt_path: &Path) -> Result<usize> {
+    pub fn undo_combine_records(
+        &mut self,
+        receipt_path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<usize> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(error(
+                "undo",
+                "it was cancelled before anything was put back",
+            ));
+        }
         let mut receipt = read_receipt(receipt_path)?;
         if receipt.database_path != self.path {
             return Err(error("undo", "the receipt belongs to another database"));
         }
         if receipt.state == ReceiptState::Undone {
             return Err(error("undo", "this was already undone"));
+        }
+        // The receipt is data on disk, not trusted SQL: every table and column
+        // name in it must be one this feature writes, and a real column.
+        let allowed: HashSet<&str> = ["archives"].into_iter().chain(child_tables()).collect();
+        let named = |table: &str| -> Result<()> {
+            if allowed.contains(table) {
+                Ok(())
+            } else {
+                Err(error("undo", "the receipt names a table it must not touch"))
+            }
+        };
+        for (table, _) in &receipt.copied {
+            named(table)?;
+        }
+        if let Some(pending) = &receipt.pending {
+            for (table, _) in &pending.twin_rows {
+                named(table)?;
+            }
+        }
+        for table in &receipt.tables {
+            named(&table.table)?;
+            let real: HashSet<String> = {
+                let mut stmt = self
+                    .connection
+                    .prepare(&format!("PRAGMA table_info({})", table.table))
+                    .map_err(|e| db_error("read table layout", e))?;
+                stmt.query_map([], |r| r.get::<_, String>(1))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<HashSet<_>>>())
+                    .map_err(|e| db_error("read table layout", e))?
+            };
+            if table.columns.iter().any(|c| !real.contains(c))
+                || table
+                    .rows
+                    .iter()
+                    .any(|row| row.len() != table.columns.len())
+            {
+                return Err(error(
+                    "undo",
+                    "the receipt does not match the library layout",
+                ));
+            }
         }
         let tx = self
             .connection
@@ -433,8 +580,60 @@ impl Database {
         ) else {
             return Err(error("undo", "the receipt is malformed"));
         };
+        // A chunk that was being applied when the program stopped: if its old
+        // records are still there it never committed (nothing to put back);
+        // if they are gone it did, and the twins' new rows are found by
+        // comparing with the twins' own rows noted before it.
+        let mut skip: HashSet<i64> = HashSet::new();
+        if let Some(pending) = &receipt.pending {
+            let still_there = match pending.olds.first() {
+                Some(id) => tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM archives WHERE id=?1)",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(|e| db_error("check the pending chunk", e))?,
+                None => false,
+            };
+            if still_there {
+                skip.extend(pending.olds.iter().copied());
+            } else {
+                let keep: HashSet<(&str, i64)> = pending
+                    .twin_rows
+                    .iter()
+                    .map(|(t, r)| (t.as_str(), *r))
+                    .collect();
+                let twins = pending
+                    .twins
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                for table in COPIED_WHEN_TWIN_LACKS.into_iter().chain([UNION]) {
+                    let rowids: Vec<i64> = {
+                        let mut stmt = tx
+                            .prepare(&format!(
+                                "SELECT rowid FROM {table} WHERE archive_id IN ({twins})"
+                            ))
+                            .map_err(|e| db_error("find the carried rows", e))?;
+                        stmt.query_map([], |r| r.get(0))
+                            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                            .map_err(|e| db_error("find the carried rows", e))?
+                    };
+                    for rowid in rowids.into_iter().filter(|r| !keep.contains(&(table, *r))) {
+                        tx.execute(&format!("DELETE FROM {table} WHERE rowid=?1"), [rowid])
+                            .map_err(|e| db_error("remove a carried row", e))?;
+                    }
+                }
+            }
+        }
+        let mut restored = 0;
         for row in &archives.rows {
             let id = row[id_i].as_i64().unwrap_or(-1);
+            if skip.contains(&id) {
+                continue;
+            }
             let source = row[src_i].as_i64().unwrap_or(-1);
             let (rel, abs) = (decode_blob(&row[rel_i]), decode_blob(&row[abs_i]));
             let taken: bool = tx
@@ -454,12 +653,20 @@ impl Database {
                     ),
                 ));
             }
+            restored += 1;
         }
         for (table, rowid) in &receipt.copied {
             tx.execute(&format!("DELETE FROM {table} WHERE rowid=?1"), [rowid])
                 .map_err(|e| db_error("remove a carried row", e))?;
         }
         for table in &receipt.tables {
+            let owner = table.columns.iter().position(|c| {
+                c == if table.table == "archives" {
+                    "id"
+                } else {
+                    "archive_id"
+                }
+            });
             let marks = vec!["?"; table.columns.len()].join(",");
             let sql = format!(
                 "INSERT INTO {} ({}) VALUES ({marks})",
@@ -467,12 +674,14 @@ impl Database {
                 table.columns.join(",")
             );
             for row in &table.rows {
+                if owner.is_some_and(|i| row[i].as_i64().is_some_and(|id| skip.contains(&id))) {
+                    continue;
+                }
                 let values: Vec<rusqlite::types::Value> = row.iter().map(to_sql).collect();
                 tx.execute(&sql, rusqlite::params_from_iter(values))
                     .map_err(|e| db_error("restore the old records", e))?;
             }
         }
-        let restored = archives.rows.len();
         tx.commit()
             .map_err(|e| db_error("commit undo combine records", e))?;
         receipt.state = ReceiptState::Undone;
@@ -621,7 +830,11 @@ mod tests {
         assert_eq!(meta_of(&db, pairs[2].twin), None);
 
         // Undo puts the old records back and removes only the copies.
-        assert_eq!(db.undo_combine_records(&result.receipt_path).unwrap(), 3);
+        assert_eq!(
+            db.undo_combine_records(&result.receipt_path, &cancel)
+                .unwrap(),
+            3
+        );
         assert_eq!(count(&db, "SELECT count(*) FROM archives"), before_archives);
         assert_eq!(count(&db, "SELECT count(*) FROM game_collection_items"), 3);
         for p in &pairs {
@@ -650,7 +863,10 @@ mod tests {
         assert_eq!(meta_of(&db, pairs[1].twin).as_deref(), Some("twin own"));
         assert_eq!(meta_of(&db, pairs[0].old).as_deref(), Some("old"));
         // A second undo is refused.
-        assert!(db.undo_combine_records(&result.receipt_path).is_err());
+        assert!(
+            db.undo_combine_records(&result.receipt_path, &cancel)
+                .is_err()
+        );
     }
 
     #[test]
@@ -677,6 +893,90 @@ mod tests {
             err.to_string().contains("different stored checksums"),
             "{err}"
         );
+        assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+    }
+
+    #[test]
+    fn a_failure_after_earlier_chunks_returns_the_receipt_so_undo_stays_possible() {
+        let (_dir, mut db, mut pairs, _path) = moved_library();
+        let other = pairs[1].twin;
+        pairs[2].twin = other; // the third pair no longer holds
+        let before = count(&db, "SELECT count(*) FROM archives");
+        let cancel = AtomicBool::new(false);
+        let result = db
+            .combine_records_in_chunks(&pairs, Path::new("b"), &mut |_, _| {}, &cancel, 1)
+            .unwrap();
+        assert_eq!(result.combined, 2);
+        assert!(result.failed.as_deref().unwrap().contains("Stopped early"));
+        assert_eq!(count(&db, "SELECT count(*) FROM archives"), before - 2);
+        assert_eq!(
+            db.undo_combine_records(&result.receipt_path, &cancel)
+                .unwrap(),
+            2
+        );
+        assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+    }
+
+    #[test]
+    fn undo_finds_the_copies_even_if_the_receipt_was_never_updated_after_the_commit() {
+        let (_dir, mut db, pairs, _path) = moved_library();
+        for (i, p) in pairs.iter().enumerate() {
+            for (id, text) in [(p.old, "old"), (p.twin, "twin own")] {
+                if id == p.old || i == 1 {
+                    db.connection
+                        .execute(
+                            "INSERT INTO screenscraper_enrichments (archive_id,values_json,receipt_json,updated_at) VALUES (?1,?2,'r','t')",
+                            rusqlite::params![id, text],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        let before = count(&db, "SELECT count(*) FROM archives");
+        let cancel = AtomicBool::new(false);
+        let result = db
+            .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+            .unwrap();
+        // As if the program stopped right after the commit: the receipt still
+        // says "pending" and lists no copies.
+        let mut receipt = read_receipt(&result.receipt_path).unwrap();
+        receipt.copied.clear();
+        receipt.pending = Some(PendingChunk {
+            olds: pairs.iter().map(|p| p.old).collect(),
+            twins: pairs.iter().map(|p| p.twin).collect(),
+            twin_rows: vec![("screenscraper_enrichments".into(), pairs[1].twin)],
+        });
+        write_receipt(&result.receipt_path, &receipt).unwrap();
+        assert_eq!(
+            db.undo_combine_records(&result.receipt_path, &cancel)
+                .unwrap(),
+            3
+        );
+        assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+        assert_eq!(
+            meta_of(&db, pairs[0].twin),
+            None,
+            "the carried copy is gone"
+        );
+        assert_eq!(meta_of(&db, pairs[1].twin).as_deref(), Some("twin own"));
+        assert_eq!(meta_of(&db, pairs[0].old).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_receipt_that_names_another_table_is_refused() {
+        let (_dir, mut db, pairs, _path) = moved_library();
+        let cancel = AtomicBool::new(false);
+        let result = db
+            .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+            .unwrap();
+        let mut receipt = read_receipt(&result.receipt_path).unwrap();
+        receipt.tables[0].table = "source_folders".into();
+        write_receipt(&result.receipt_path, &receipt).unwrap();
+        let before = count(&db, "SELECT count(*) FROM archives");
+        let err = db
+            .undo_combine_records(&result.receipt_path, &cancel)
+            .unwrap_err();
+        assert!(err.to_string().contains("must not touch"), "{err}");
         assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
     }
 

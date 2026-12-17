@@ -51,6 +51,17 @@ static STATE: Mutex<State> = Mutex::new(State {
     reload: false,
 });
 
+/// The last clean-up of this session, so Undo stays reachable after Close.
+static LAST: Mutex<Option<CleanupReceipt>> = Mutex::new(None);
+
+fn last_receipt() -> Option<CleanupReceipt> {
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_last_receipt(receipt: Option<CleanupReceipt>) {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = receipt;
+}
+
 /// Whether the Clean Up Library button may be shown at all.
 pub(super) fn available() -> bool {
     backend::cleanup_available()
@@ -157,11 +168,13 @@ fn poll(state: &mut State) {
             }
             Msg::Progress(progress) => state.progress = Some(progress),
             Msg::Applied(Ok(receipt)) => {
+                set_last_receipt(Some(receipt.clone()));
                 state.stage = Stage::Done(receipt);
                 state.job = None;
                 state.reload = true;
             }
             Msg::Undone(Ok(count)) => {
+                set_last_receipt(None);
                 state.stage = Stage::Undone(count);
                 state.job = None;
                 state.reload = true;
@@ -221,11 +234,24 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     if summary.resolvable_total == 0 && summary.temporarily_unavailable.is_empty() {
                         ui.strong("Your library is tidy. Nothing needs cleaning up.");
                     } else {
-                        ui.strong(format!("{} items can be cleaned up", summary.resolvable_total));
+                        if relocated > 0 {
+                            ui.strong(format!(
+                                "{relocated} moved games can be combined with their new location"
+                            ));
+                        } else {
+                            ui.strong("Nothing can be cleaned up automatically yet");
+                        }
+                        let listed = summary.missing_directories
+                            + summary.missing_files
+                            + summary.obsolete_records
+                            + summary.empty_or_removed_sources;
+                        if listed > 0 {
+                            ui.add_space(4.0);
+                            ui.weak("Also found (listed only, not changed by this window yet):");
+                        }
                         line(ui, summary.missing_directories, "folders that no longer exist");
                         line(ui, summary.missing_files, "game files that are really gone");
                         line(ui, summary.obsolete_records, "old or duplicate records");
-                        line(ui, relocated, "moved games that can be combined with their new location");
                         line(ui, summary.empty_or_removed_sources, "empty or removed game folders");
                         let r = &summary.relocated;
                         if r.ambiguous + r.name_size_only > 0 {
@@ -248,6 +274,17 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                                     ));
                                 }
                             });
+                    }
+                    if let Some(last) = last_receipt() {
+                        ui.add_space(6.0);
+                        ui.weak(format!(
+                            "Your last clean-up combined {} records. Backup: {}",
+                            last.merged,
+                            last.backup.display()
+                        ));
+                        if ui.button("Undo the last clean-up").clicked() {
+                            next = Some(Box::new(move |s, c| undo(s, c, last)));
+                        }
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -321,6 +358,9 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         "{} records removed and {} combined. Your files and saves were not touched.",
                         receipt.removed, receipt.merged
                     ));
+                    if let Some(stopped) = &receipt.stopped {
+                        ui.colored_label(ui.visuals().warn_fg_color, stopped);
+                    }
                     ui.weak(format!("Backup: {}", receipt.backup.display()));
                     ui.horizontal(|ui| {
                         if ui.button("Undo").clicked() {

@@ -138,6 +138,9 @@ pub struct CleanupReceipt {
     pub backup: PathBuf,
     pub removed: usize,
     pub merged: usize,
+    /// Why the clean-up stopped before it was finished (a failure or a cancel); what was
+    /// done up to then is in the receipt and can be undone.
+    pub stopped: Option<String>,
 }
 
 fn not_available() -> ArchiveFsError {
@@ -154,7 +157,7 @@ pub fn summarize_library_cleanup(
     use std::sync::atomic::Ordering;
 
     let (rows, active, roots) = relocation::load_rows(db)?;
-    let found = relocation::classify(&rows, &active);
+    let mut found = relocation::classify(&rows, &active);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
 
     // Storage that is not connected, not answering or not confirmed: its
@@ -170,6 +173,12 @@ pub fn summarize_library_cleanup(
         })
         .collect();
     let under_away = |path: &std::path::Path| away.iter().any(|f| path.starts_with(&f.folder));
+    // A pair with either side on storage that is away is never offered.
+    found.clear.retain(|m| {
+        [m.old, m.twin]
+            .iter()
+            .all(|id| by_id.get(id).is_some_and(|row| !under_away(&row.path)))
+    });
     let temporarily_unavailable: Vec<UnavailableGroup> = away
         .iter()
         .map(|finding| UnavailableGroup {
@@ -274,6 +283,7 @@ const MAX_FOLDERS_CHECKED: usize = 2000;
 /// order. Only pairs the classification calls clear are ever included.
 fn pairs_for(
     db: &Database,
+    gate: &PathGate,
     group: CleanupGroup,
 ) -> Result<(
     Vec<crate::database::combine_records::CombinePair>,
@@ -287,9 +297,22 @@ fn pairs_for(
         ));
     }
     let (rows, active, _) = relocation::load_rows(db)?;
-    let found = relocation::classify(&rows, &active);
+    let mut found = relocation::classify(&rows, &active);
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
+    // A pair with either side on storage that is away is never offered.
+    let away: Vec<PathBuf> = crate::catalogue_health::storage_findings(db, gate)?
+        .into_iter()
+        .filter(|f| !matches!(f.state, FolderState::FolderGone | FolderState::FolderEmpty))
+        .map(|f| f.folder)
+        .collect();
+    found.clear.retain(|m| {
+        [m.old, m.twin].iter().all(|id| {
+            by_id
+                .get(id)
+                .is_some_and(|row| !away.iter().any(|folder| row.path.starts_with(folder)))
+        })
+    });
     let mut pairs: Vec<Pair> = found
         .clear
         .iter()
@@ -337,11 +360,11 @@ fn token_of(pairs: &[crate::database::combine_records::CombinePair]) -> PlanToke
 /// clear pairs) can be applied; the other groups say so.
 pub fn preview_cleanup(
     db: &Database,
-    _gate: &PathGate,
+    gate: &PathGate,
     group: CleanupGroup,
     _cancel: &AtomicBool,
 ) -> Result<CleanupPlan> {
-    let (pairs, sample) = pairs_for(db, group)?;
+    let (pairs, sample) = pairs_for(db, gate, group)?;
     Ok(CleanupPlan {
         group,
         counts: CleanupCounts {
@@ -364,7 +387,7 @@ pub fn apply_cleanup(
     progress: &mut dyn FnMut(CleanupProgress),
     cancel: &AtomicBool,
 ) -> Result<CleanupReceipt> {
-    let (pairs, _) = pairs_for(db, plan.group)?;
+    let (pairs, _) = pairs_for(db, &PathGate::new(), plan.group)?;
     if token_of(&pairs) != plan.token {
         return Err(ArchiveFsError::Config(
             "The library changed since you looked. Nothing was changed; look again.".into(),
@@ -381,7 +404,6 @@ pub fn apply_cleanup(
         step: "Making a safe copy of your library database",
     });
     let backup = crate::database::create_verified_library_backup(db.path(), "clean-up")?;
-    let total = pairs.len();
     let result = db.combine_records(
         &pairs,
         &backup.backup_path,
@@ -394,12 +416,23 @@ pub fn apply_cleanup(
         },
         cancel,
     )?;
-    let _ = total;
+    // A failure or a cancel after some chunks still returns the receipt, so
+    // what was done can be undone.
+    let stopped = result.failed.clone().or_else(|| {
+        result.cancelled.then(|| {
+            format!(
+                "Stopped early: {} of {} moved games were combined; the rest stay as they were.",
+                result.combined,
+                pairs.len()
+            )
+        })
+    });
     Ok(CleanupReceipt {
         path: result.receipt_path,
         backup: backup.backup_path,
         removed: 0,
         merged: result.combined,
+        stopped,
     })
 }
 
@@ -407,9 +440,9 @@ pub fn apply_cleanup(
 pub fn undo_cleanup(
     db: &mut Database,
     receipt: &CleanupReceipt,
-    _cancel: &AtomicBool,
+    cancel: &AtomicBool,
 ) -> Result<usize> {
-    db.undo_combine_records(&receipt.path)
+    db.undo_combine_records(&receipt.path, cancel)
 }
 
 #[cfg(test)]

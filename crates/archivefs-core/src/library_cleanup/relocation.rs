@@ -33,6 +33,8 @@ pub struct Row {
     /// A complete scan found the file gone.
     pub missing: bool,
     pub hashes: Vec<StrongHash>,
+    /// An installed game: never combined.
+    pub installed: bool,
 }
 
 impl Row {
@@ -101,7 +103,7 @@ pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
     let mut present: HashMap<(&std::ffi::OsStr, u64), Vec<&Row>> = HashMap::new();
     for row in rows
         .iter()
-        .filter(|r| !r.missing && active.contains(&r.source_id))
+        .filter(|r| !r.missing && !r.installed && active.contains(&r.source_id))
     {
         if let (Some(name), Some(size)) = (row.file_name(), row.size) {
             present.entry((name, size)).or_default().push(row);
@@ -110,7 +112,7 @@ pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
     let mut out = Relocation::default();
     let mut stale: Vec<&Row> = rows
         .iter()
-        .filter(|r| r.missing && active.contains(&r.source_id))
+        .filter(|r| r.missing && !r.installed && active.contains(&r.source_id))
         .collect();
     stale.sort_by_key(|r| r.id);
     for old in stale {
@@ -203,6 +205,7 @@ pub(crate) fn load_rows(
             platform: archive.platform,
             missing: archive.last_verified_missing_at.is_some(),
             hashes: hashes.get(&archive.id).cloned().unwrap_or_default(),
+            installed: archive.archive_kind == "installed_game",
         })
         .collect();
     Ok((rows, active, roots))
@@ -223,6 +226,7 @@ mod tests {
             platform: Some("gb".into()),
             missing,
             hashes: Vec::new(),
+            installed: false,
         }
     }
 
