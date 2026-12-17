@@ -164,8 +164,8 @@ pub fn row_for(installation: &EmulatorInstallation, result: UpdateResult) -> Upd
             },
             arch: arch().into(),
             instructions: format!(
-                "Download that file, then use \"Choose a downloaded file\" so EmuWiz can \
-                 replace {} and keep the old one for undo.",
+                "Download that file and install it the way you normally install {}. EmuWiz \
+                 will pick up the new version the next time it checks.",
                 installation.emulator.label()
             ),
         })
