@@ -9,8 +9,9 @@
 use super::{game_detail_blue::side_card, library::Game};
 use archivefs_core::game_enhancements::{self as presets, Preset, Widescreen};
 use archivefs_core::retroarch_game_options as writer;
+use archivefs_core::retroarch_game_options::OptionFormat as _;
 use eframe::egui;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -88,6 +89,8 @@ struct Install {
     widescreen: Option<Widescreen>,
     /// Changes EmuWiz made to this game's file that Undo would put back.
     undoable: usize,
+    /// Why nothing can be offered for this core yet (and nothing is written).
+    note: Option<String>,
 }
 
 impl Install {
@@ -113,6 +116,8 @@ impl Install {
 
 /// Where RetroArch keeps its files, and how to tell which installs exist.
 struct Roots {
+    home: PathBuf,
+    system_info_dirs: Vec<PathBuf>,
     native: PathBuf,
     flatpak: PathBuf,
     system_core_dirs: Vec<PathBuf>,
@@ -127,6 +132,11 @@ impl Roots {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
         Some(Self {
+            system_info_dirs: ["/usr/share/libretro/info", "/usr/lib/libretro/info"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            home: home.clone(),
             native: config.join("retroarch"),
             flatpak: home.join(".var/app/org.libretro.RetroArch/config/retroarch"),
             system_core_dirs: [
@@ -160,33 +170,98 @@ fn safe_name(text: &str) -> String {
     format!("{clean}-{hash:016x}")
 }
 
-/// The `config/<folder>` name RetroArch uses for this core: a folder that
-/// already exists wins, then the core's own info file, then the usual name.
-fn core_folder(retroarch: &Path, info: &CoreInfo) -> String {
-    let config = retroarch.join("config");
-    let mut names: Vec<String> = Vec::new();
-    for dir in [
-        retroarch.join("info"),
-        PathBuf::from("/usr/share/libretro/info"),
-    ] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(format!("{}_libretro.info", info.stem)))
-            && let Some(name) = text.lines().find_map(|line| {
-                let (key, value) = line.split_once('=')?;
-                (key.trim() == "corename").then(|| value.trim().trim_matches('"').to_string())
-            })
-            && !name.is_empty()
-        {
-            names.push(name);
-            break;
+/// A plain, small file's text; `None` for a missing file, a link or a big one.
+fn read_small(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.file_type().is_file() && meta.len() <= 512 * 1024)
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
+}
+
+/// The last assignment of `key` in a `retroarch.cfg`.
+fn cfg_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim() == key).then(|| value.trim().trim_matches('"').to_string())
+        })
+        .next_back()
+}
+
+/// Expands a leading `~`; only an absolute result is usable.
+fn absolute(value: &str, home: &Path) -> Option<PathBuf> {
+    let path = match value.strip_prefix('~') {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(value),
+    };
+    path.is_absolute().then_some(path)
+}
+
+/// Where this RetroArch keeps its per-core and per-game option folders: its
+/// own `rgui_config_directory` when `retroarch.cfg` sets one, otherwise the
+/// `config` folder beside it. `None` when it names a place EmuWiz cannot use.
+fn config_root(retroarch: &Path, cfg: &str, home: &Path) -> Option<PathBuf> {
+    match cfg_value(cfg, "rgui_config_directory").as_deref() {
+        None | Some("" | "default") => Some(retroarch.join("config")),
+        Some(value) => absolute(value, home),
+    }
+}
+
+/// The core's own name from its `.info` file (`corename`): RetroArch names
+/// the core's option folder after it.
+fn core_name(info_dirs: &[PathBuf], stem: &str) -> Option<String> {
+    info_dirs.iter().find_map(|dir| {
+        let text = read_small(&dir.join(format!("{stem}_libretro.info")))?;
+        let name = cfg_value(&text, "corename")?;
+        (!name.is_empty()).then_some(name)
+    })
+}
+
+/// A folder of `config` that matches `name`, ignoring letter case.
+fn existing_folder(config: &Path, name: &str) -> Option<String> {
+    std::fs::read_dir(config)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .find(|folder| folder.eq_ignore_ascii_case(name))
+}
+
+/// The `config/<folder>` this core uses. The core's own name wins; a folder
+/// that already exists is only used to keep its spelling, or when the core's
+/// info file is missing. `None`: unknown, and then nothing is written.
+fn core_folder(config: &Path, info_dirs: &[PathBuf], info: &CoreInfo) -> Option<String> {
+    match core_name(info_dirs, info.stem) {
+        Some(name) => Some(existing_folder(config, &name).unwrap_or(name)),
+        None => info
+            .folders
+            .iter()
+            .find_map(|candidate| existing_folder(config, candidate)),
+    }
+}
+
+/// The option names this core really publishes, read from option files that
+/// already exist for it: the core's own, its other games' and the old shared
+/// file. Empty when the core has not saved any options yet.
+fn published_keys(retroarch: &Path, config: &Path, folder: &str) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let format = writer::RetroArchOpt;
+    let mut files: Vec<PathBuf> = vec![retroarch.join("retroarch-core-options.cfg")];
+    if let Ok(entries) = std::fs::read_dir(config.join(folder)) {
+        files.extend(
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "opt"))
+                .take(300),
+        );
+    }
+    for file in files {
+        if let Some(text) = read_small(&file) {
+            keys.extend(format.parse(text.as_bytes()).into_keys());
         }
     }
-    names.extend(info.folders.iter().map(|f| (*f).to_string()));
-    names
-        .iter()
-        .find(|name| is_dir(&config.join(name)))
-        .or_else(|| names.first())
-        .cloned()
-        .unwrap_or_default()
+    keys
 }
 
 /// Looks only: which installed cores can do something for this game, and
@@ -197,6 +272,15 @@ fn discover(roots: &Roots, platform: &str, stem: &str) -> Vec<Install> {
         if !is_dir(retroarch) {
             continue;
         }
+        let cfg = read_small(&retroarch.join("retroarch.cfg")).unwrap_or_default();
+        let mut info_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(dir) =
+            cfg_value(&cfg, "libretro_info_path").and_then(|v| absolute(&v, &roots.home))
+        {
+            info_dirs.push(dir);
+        }
+        info_dirs.push(retroarch.join("info"));
+        info_dirs.extend(roots.system_info_dirs.iter().cloned());
         for core_stem in stems_for(platform) {
             let Some(info) = CORES.iter().find(|c| c.stem == *core_stem) else {
                 continue;
@@ -219,36 +303,105 @@ fn discover(roots: &Roots, platform: &str, stem: &str) -> Vec<Install> {
             if offered.len() < 2 && widescreen.is_none() {
                 continue;
             }
-            let core_folder = core_folder(retroarch, info);
-            let config_dir = retroarch.join("config");
-            let Ok(current) = writer::current_values(&config_dir, &core_folder, stem) else {
+            let install = |config_dir: PathBuf,
+                           core_folder: String,
+                           current,
+                           presets: Vec<Preset>,
+                           widescreen,
+                           note: Option<String>| {
+                let journal_dir = roots
+                    .data_root
+                    .join(if flatpak {
+                        "retroarch-flatpak"
+                    } else {
+                        "retroarch"
+                    })
+                    .join(core_stem)
+                    .join(safe_name(stem));
+                let undoable = writer::pending(&journal_dir).map_or(0, |p| p.len());
+                Install {
+                    label: format!(
+                        "RetroArch, {}{}",
+                        if core_folder.is_empty() {
+                            info.stem
+                        } else {
+                            &core_folder
+                        },
+                        if flatpak { " (Flatpak)" } else { "" }
+                    ),
+                    key: key.clone(),
+                    config_dir,
+                    core_folder,
+                    stem: stem.to_string(),
+                    journal_dir,
+                    current,
+                    presets,
+                    widescreen,
+                    undoable,
+                    note,
+                }
+            };
+            let Some(config_dir) = config_root(retroarch, &cfg, &roots.home) else {
+                found.push(install(
+                    PathBuf::new(),
+                    String::new(),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    None,
+                    Some(
+                        "EmuWiz cannot tell where RetroArch keeps its per-game settings, so it changed nothing."
+                            .into(),
+                    ),
+                ));
                 continue;
             };
-            let journal_dir = roots
-                .data_root
-                .join(if flatpak {
-                    "retroarch-flatpak"
-                } else {
-                    "retroarch"
+            let Some(folder) = core_folder(&config_dir, &info_dirs, info) else {
+                found.push(install(
+                    config_dir,
+                    String::new(),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    None,
+                    Some(
+                        "EmuWiz cannot tell what RetroArch calls this emulator's settings folder, so it changed nothing."
+                            .into(),
+                    ),
+                ));
+                continue;
+            };
+            let Ok(current) = writer::current_values(&config_dir, &folder, stem) else {
+                continue;
+            };
+            let published = published_keys(retroarch, &config_dir, &folder);
+            if published.is_empty() {
+                found.push(install(
+                    config_dir,
+                    folder,
+                    current,
+                    Vec::new(),
+                    None,
+                    Some(
+                        "Open a game with this emulator in RetroArch once, so EmuWiz can see which options it has."
+                            .into(),
+                    ),
+                ));
+                continue;
+            }
+            // Only what this installed core really has.
+            let usable: Vec<Preset> = offered
+                .into_iter()
+                .filter(|preset| {
+                    presets::plan(&key, *preset, &BTreeMap::new())
+                        .is_some_and(|p| p.changes.keys().all(|k| published.contains(k)))
                 })
-                .join(core_stem)
-                .join(safe_name(stem));
-            let undoable = writer::pending(&journal_dir).map_or(0, |p| p.len());
-            found.push(Install {
-                label: format!(
-                    "RetroArch, {core_folder}{}",
-                    if flatpak { " (Flatpak)" } else { "" }
-                ),
-                key,
-                config_dir,
-                core_folder,
-                stem: stem.to_string(),
-                journal_dir,
-                current,
-                presets: offered,
-                widescreen,
-                undoable,
-            });
+                .collect();
+            let widescreen = widescreen.filter(|w| published.contains(&w.option_key));
+            if usable.iter().all(|p| *p == Preset::Original) && widescreen.is_none() {
+                continue;
+            }
+            found.push(install(
+                config_dir, folder, current, usable, widescreen, None,
+            ));
         }
     }
     found
@@ -454,6 +607,10 @@ impl State {
             for install in &installs {
                 ui.add_space(6.0);
                 ui.strong(&install.label);
+                if let Some(note) = &install.note {
+                    ui.label(note);
+                    continue;
+                }
                 ui.label(format!("Now: {}", install.state_line()));
                 ui.small("Not tested with this game");
                 ui.horizontal_wrapped(|ui| {
@@ -528,6 +685,8 @@ mod tests {
 
     fn roots(dir: &Path) -> Roots {
         Roots {
+            home: dir.join("home"),
+            system_info_dirs: Vec::new(),
             native: dir.join("home/.config/retroarch"),
             flatpak: dir.join("home/.var/flatpak/retroarch"),
             system_core_dirs: Vec::new(),
@@ -546,7 +705,18 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(roots.native.join("config")).unwrap();
+        std::fs::create_dir_all(roots.native.join("info")).unwrap();
+        std::fs::write(
+            roots
+                .native
+                .join("info")
+                .join(format!("{stem}_libretro.info")),
+            b"corename = \"Flycast\"\n",
+        )
+        .unwrap();
     }
+
+    const FLYCAST_KEYS: &str = "reicast_anisotropic_filtering = \"4\"\nreicast_frame_skipping = \"disabled\"\nreicast_internal_resolution = \"640x480\"\nreicast_texupscale = \"1\"\nreicast_widescreen_hack = \"disabled\"\n";
 
     #[test]
     fn nothing_is_offered_without_an_installed_core() {
@@ -564,11 +734,7 @@ mod tests {
         with_core(&roots, "flycast");
         let folder = roots.native.join("config/Flycast");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(
-            folder.join("Flycast.opt"),
-            b"reicast_internal_resolution = \"640x480\"\n",
-        )
-        .unwrap();
+        std::fs::write(folder.join("Flycast.opt"), FLYCAST_KEYS.as_bytes()).unwrap();
         std::fs::write(
             roots.native.join("retroarch.cfg"),
             b"video_vsync = \"true\"\n",
@@ -609,5 +775,67 @@ mod tests {
         std::fs::create_dir_all(roots.native.join("config/Flycast")).unwrap();
         let found = discover(&roots, "Dreamcast", "../evil");
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn a_core_without_a_known_folder_name_is_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        with_core(&roots, "flycast");
+        std::fs::remove_file(roots.native.join("info/flycast_libretro.info")).unwrap();
+        let found = discover(&roots, "Dreamcast", "Crazy Taxi");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].note.is_some() && found[0].presets.is_empty());
+        assert!(!roots.native.join("config/Flycast").exists());
+    }
+
+    #[test]
+    fn presets_need_the_options_the_core_really_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        with_core(&roots, "flycast");
+        let folder = roots.native.join("config/Flycast");
+        std::fs::create_dir_all(&folder).unwrap();
+        // The core has saved no options yet: nothing is offered, with a reason.
+        assert!(discover(&roots, "Dreamcast", "G")[0].note.is_some());
+        // A build that only has the resolution option: no preset needs more.
+        std::fs::write(
+            folder.join("Flycast.opt"),
+            b"reicast_internal_resolution = \"640x480\"\n",
+        )
+        .unwrap();
+        assert!(discover(&roots, "Dreamcast", "G").is_empty());
+        std::fs::write(folder.join("Flycast.opt"), FLYCAST_KEYS.as_bytes()).unwrap();
+        let found = discover(&roots, "Dreamcast", "G");
+        assert!(found[0].note.is_none() && found[0].presets.len() > 1);
+        assert!(found[0].widescreen.is_some());
+    }
+
+    #[test]
+    fn the_configured_option_folder_is_used_not_an_assumed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        with_core(&roots, "flycast");
+        let elsewhere = dir.path().join("elsewhere");
+        let folder = elsewhere.join("Flycast");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Flycast.opt"), FLYCAST_KEYS.as_bytes()).unwrap();
+        std::fs::write(
+            roots.native.join("retroarch.cfg"),
+            format!("rgui_config_directory = \"{}\"\n", elsewhere.display()),
+        )
+        .unwrap();
+        let found = discover(&roots, "Dreamcast", "Crazy Taxi");
+        assert_eq!(found[0].config_dir, elsewhere);
+        run(&found[0], &Action::Preset(Preset::Maximum)).unwrap();
+        assert!(folder.join("Crazy Taxi.opt").exists());
+        assert!(!roots.native.join("config/Flycast/Crazy Taxi.opt").exists());
+        // A folder setting EmuWiz cannot use means nothing is written.
+        std::fs::write(
+            roots.native.join("retroarch.cfg"),
+            b"rgui_config_directory = \":\\\\config\"\n",
+        )
+        .unwrap();
+        assert!(discover(&roots, "Dreamcast", "Other")[0].note.is_some());
     }
 }
