@@ -6336,6 +6336,9 @@ impl DatSourcesPageState {
                 self.managed_statuses
                     .insert(managed_source_key(&message.source_id), status);
                 self.managed_job = None;
+                // A download or update finished: look again for catalogues
+                // that now need their check.
+                self.auto_validation_looked_at = None;
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
