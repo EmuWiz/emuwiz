@@ -400,6 +400,7 @@ impl GameCheats {
                 ui.scope(|ui| {
                     // As tall as their words, not as a button.
                     ui.spacing_mut().interact_size.y = 0.0;
+                    super::live_cheats::looks_or_speed_chip(ui, &c.name);
                     if c.enabled {
                         page_kit::status_chip(ui, "On", page_kit::Chip::Good);
                     } else {

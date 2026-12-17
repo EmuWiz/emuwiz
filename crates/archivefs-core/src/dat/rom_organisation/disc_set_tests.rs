@@ -1070,6 +1070,47 @@ mod never_split {
         set_at_source(&s);
     }
 
+    /// A Cancel inside a window of plain renames that follows a started set:
+    /// the set is finished, the window's unreached renames stay planned (not
+    /// left recorded in flight) and their files are where they were.
+    #[test]
+    fn cancel_in_a_window_after_a_set_leaves_the_unreached_planned() {
+        let mut lib = Lib::new();
+        let (cue, one, two) = cue_set(&mut lib);
+        let others: Vec<PathBuf> = ["Zed1.iso", "Zed2.iso", "Zed3.iso"]
+            .iter()
+            .map(|name| lib.game(name, "another game", "PSX"))
+            .collect();
+        let mut order: Vec<&Path> = vec![&cue, &one, &two];
+        order.extend(others.iter().map(|path| path.as_path()));
+        let plan = lib.preview(OrganisationMode::MoveRealFile, &order);
+        test_hook::after_applied(|count, cancel| {
+            // The set's three files, then the first plain rename.
+            if count == 4 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let tx = lib.apply(&plan, &all_of(&plan)).unwrap();
+        test_hook::clear();
+        assert_eq!(tx.state, TransactionState::ApplyFailed);
+        let state_of = |path: &Path| {
+            tx.entries
+                .iter()
+                .find(|entry| entry.source_path == path)
+                .unwrap()
+                .state
+        };
+        assert!(!others[0].exists(), "the one in flight finished");
+        for waiting in &others[1..] {
+            assert!(waiting.exists(), "{waiting:?} must not move after Cancel");
+            assert_eq!(
+                state_of(waiting),
+                crate::dat::rename_apply::EntryState::Planned,
+                "{waiting:?}"
+            );
+        }
+    }
+
     /// The not-yet-moved files of the set, in `count`'s hook.
     fn waiting(set: &[PathBuf; 3]) -> Vec<PathBuf> {
         set.iter().filter(|path| path.exists()).cloned().collect()

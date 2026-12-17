@@ -972,6 +972,7 @@ pub fn apply_game_rename_batch_in_group(
     group: Option<&RenameGroup>,
 ) -> Result<ApplyOutcome, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let Some(first) = previews.first() else {
         return Err("There is nothing to rename. Nothing was changed.".into());
     };
@@ -1190,6 +1191,7 @@ pub fn undo_rename_by_id(
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let found = journals
         .into_iter()
@@ -1266,6 +1268,7 @@ pub fn undo_rename_group(
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
+    let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let Some(found) = journals
         .iter()

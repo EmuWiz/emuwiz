@@ -239,6 +239,18 @@ impl CheatsCentre {
     }
 }
 
+/// What the picker offers before anything is typed: the games just opened
+/// (most recent first), then the ones with a cover, each game once.
+fn opened_then_covered(opened: &[i64], covered: &[i64]) -> Vec<i64> {
+    let mut first: Vec<i64> = Vec::with_capacity(opened.len() + covered.len());
+    for id in opened.iter().chain(covered) {
+        if !first.contains(id) {
+            first.push(*id);
+        }
+    }
+    first
+}
+
 /// 0 when the title starts with what was typed, 1 when it holds it as typed,
 /// 2 when it only holds all of its words.
 fn match_rank(game: &super::library::Game, wanted: &str) -> u8 {
@@ -646,10 +658,12 @@ impl App {
             ui.scroll_to_rect(at.expand2(vec2(0.0, 240.0)), None);
         }
         ui.add_space(kit::GAP);
-        let first = self
+        let opened = self.imagery.recently_opened().to_vec();
+        let covered = self
             .imagery
             .showcase(library, self.artwork.index.as_ref())
             .to_vec();
+        let first = opened_then_covered(&opened, &covered);
         let games: Vec<Game> = self
             .cheats_centre
             .matching(library, &first)
@@ -975,5 +989,15 @@ mod tests {
         let root = folder.path().join("cheat-workshop");
         assert!(games_with_cheats(&root, &Library::default()).is_empty());
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn the_picker_offers_just_opened_games_before_covered_ones() {
+        assert_eq!(
+            opened_then_covered(&[7, 3], &[3, 9, 7, 4]),
+            vec![7, 3, 9, 4]
+        );
+        assert_eq!(opened_then_covered(&[], &[5, 6]), vec![5, 6]);
+        assert!(opened_then_covered(&[], &[]).is_empty());
     }
 }

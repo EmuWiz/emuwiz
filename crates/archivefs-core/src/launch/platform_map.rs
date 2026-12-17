@@ -412,6 +412,26 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         retroarch_core_hints: &["mame", "mame2003_plus", "fbneo"],
         confidence: MappingConfidence::Exact,
     },
+    // MAME plays these through a machine plus a ROM zip the player supplies
+    // (see `mame_software`); no libretro core exists for them.
+    LaunchCompatibility {
+        platform_id: "Acorn Archimedes",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
+        platform_id: "Acorn Electron",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
+        platform_id: "CasioLoopy",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
     LaunchCompatibility {
         platform_id: "WiiU",
         standalone_adapters: &["cemu"],

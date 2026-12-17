@@ -548,6 +548,9 @@ impl DatSourcesPageState {
         for descriptor in descriptors {
             if descriptor.update_policy() == ManagedDatUpdatePolicy::Disabled
                 || !ManagedDatUpdatePolicy::automatic_possible(descriptor.source_id().provider)
+                || descriptor.redump_games_system().is_some_and(|system| {
+                    !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
+                })
             {
                 continue;
             }
@@ -565,6 +568,23 @@ impl DatSourcesPageState {
     }
 }
 
+/// An alternative for Redump systems, offered as a guided download only:
+/// libretro-database (CC-BY-SA-4.0, by the libretro community) keeps a
+/// periodic snapshot of Redump data. It may lag behind Redump and is not
+/// Redump-verified, so EmuWiz never fetches it by itself.
+pub(crate) const LIBRETRO_NOTE: &str = "Another route for the Redump systems below: the libretro community keeps a snapshot of Redump data (CC-BY-SA-4.0, not Redump-verified, may lag behind). Download a system's file in your browser, then Import it.";
+pub(crate) const LIBRETRO_REDUMP_LINK: &str =
+    "https://github.com/libretro/libretro-database/tree/master/metadat/redump";
+
+/// Redump game lists are never downloaded automatically (Redump does not
+/// allow it), so they are not counted as automatic sources.
+fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
+    row.provider == ManagedDatProvider::RedumpGames
+        && redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
+            !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
+        })
+}
+
 /// The compact catalogue overview at the top of the page.
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
@@ -575,12 +595,15 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             .chain(&view.redump_game_rows)
             .chain(&view.fbneo_rows)
     };
-    let counts = count_catalogues(rows());
+    // Redump game lists are added by hand, so they are not part of the
+    // "EmuWiz downloads for you" figures.
+    let counts = count_catalogues(rows().filter(|row| !is_manual_redump_games(row)));
     let fetchable: Vec<_> = rows()
         .filter(|row| {
             row.configured
                 && row.update_policy != ManagedDatUpdatePolicy::Disabled
                 && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+                && !is_manual_redump_games(row)
         })
         .collect();
     let automatic = fetchable
@@ -588,13 +611,14 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         .filter(|row| row.update_policy == ManagedDatUpdatePolicy::Automatic)
         .count();
     widgets::full_width_card(ui, |ui| {
-        ui.strong("Catalogues EmuWiz keeps up to date for you");
+        ui.strong("Catalogues EmuWiz downloads for you");
+        ui.weak("Only the lists EmuWiz can fetch itself are counted here. Lists you imported by hand are counted below.");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
-                ("installed", counts.installed),
+                ("downloaded", counts.installed),
                 ("up to date", counts.up_to_date),
                 ("outdated", counts.outdated),
-                ("missing", counts.missing),
+                ("not downloaded yet", counts.missing),
                 ("failed", counts.failed),
             ] {
                 ui.label(format!("{value} {label}"));
@@ -615,7 +639,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             if ui
                 .add_enabled(
                     can_run,
-                    egui::Checkbox::new(&mut weekly, "Update all automatically every week (also sources not installed yet: they download at the next weekly run)"),
+                    egui::Checkbox::new(&mut weekly, "Update all automatically every week (catalogues you add later join the weekly run; Redump lists are added by hand)"),
                 )
                 .changed()
             {
@@ -766,10 +790,26 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
                 CatalogueSupport::FailedSource | CatalogueSupport::AvailableNotInstalled
             ))
             .show(ui, |ui| {
+                let has_redump = state == CatalogueSupport::ManualImportOnly
+                    && rows.iter().any(|row| {
+                        row.support
+                            .ecosystems
+                            .contains(&archivefs_core::dat::model::DatEcosystem::Redump)
+                    });
+                if has_redump {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(LIBRETRO_NOTE);
+                        ui.hyperlink_to("libretro-database (Redump folder)", LIBRETRO_REDUMP_LINK);
+                    });
+                }
                 for row in rows {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&row.support.platform);
-                        ui.weak(format!("{} games", row.games));
+                        ui.weak(if row.games == 1 {
+                            "1 game".to_owned()
+                        } else {
+                            format!("{} games", row.games)
+                        });
                         ui.label(&row.support.explanation);
                         if let Some(link) = row.support.source_link {
                             ui.hyperlink_to("Open the provider's page", link);
