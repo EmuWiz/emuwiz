@@ -190,12 +190,12 @@ fn read_one(bytes: &[u8]) -> Option<Pak> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A pak built from the published layout (not from a real file):
     /// `(game code, name, start page, pages)` per note.
-    fn fixture(notes: &[(&str, &str, u16, u16)]) -> Vec<u8> {
+    pub(crate) fn fixture(notes: &[(&str, &str, u16, u16)]) -> Vec<u8> {
         let mut pak = vec![0u8; PAK_BYTES];
         for at in [0x20usize, 0x60, 0x80, 0xC0] {
             pak[at + 0x19] = 1;

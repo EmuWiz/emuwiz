@@ -508,11 +508,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                     date: "",
                     actions: &[],
                     icon: Some(&|painter, rect, _| {
-                        super::card_picture::paint(
-                            painter,
-                            rect,
-                            super::card_picture::CardLook::GameCube,
-                        )
+                        use archivefs_core::memory_card_manager::seen_cards::SeenDevice;
+                        let look = match card.device {
+                            SeenDevice::N64Pak { .. } => super::card_picture::CardLook::N64Pak,
+                            _ => super::card_picture::CardLook::GameCube,
+                        };
+                        super::card_picture::paint(painter, rect, look)
                     }),
                 },
             );
@@ -521,6 +522,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                     .small()
                     .color(ui.visuals().weak_text_color()),
             );
+            if !card.lines.is_empty() {
+                ui.collapsing(format!("Saves on it ({})", card.lines.len()), |ui| {
+                    for line in &card.lines {
+                        ui.label(line);
+                    }
+                });
+            }
         });
     }
     for line in &state.unavailable {

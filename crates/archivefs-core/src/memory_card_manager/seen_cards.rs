@@ -27,6 +27,10 @@ pub enum SeenDevice {
     GameCubeFolder {
         saves: u32,
     },
+    /// Controller Pak data inside an emulator save.
+    N64Pak {
+        notes: u32,
+    },
 }
 
 impl SeenDevice {
@@ -37,12 +41,17 @@ impl SeenDevice {
             Self::GameCubeFolder { saves } => {
                 format!("GameCube memory card (a folder of {saves} saves)")
             }
+            Self::N64Pak { notes } => format!("Nintendo 64 Controller Pak, {notes} notes"),
         }
     }
 
     /// What EmuWiz does not do yet, and what is planned, in one line.
     pub fn plan(self) -> &'static str {
         match self {
+            Self::N64Pak { .. } => {
+                "EmuWiz can see this Controller Pak data but cannot open it yet. Planned: list \
+                 the notes with their names, and back them up."
+            }
             Self::GameCube { .. } | Self::GameCubeFolder { .. } => {
                 "EmuWiz can see this card but cannot open it yet. Planned: list the saves on it \
                  and back it up, as for PlayStation and PlayStation 2 cards."
@@ -60,6 +69,12 @@ pub struct SeenCard {
     /// The saves on it, read from its first five blocks (read only), when
     /// the file reads as a GameCube card.
     pub contents: Option<super::gamecube::GcCard>,
+    /// One plain line per save on it ("Eternal Darkness (GEDE), 3 blocks").
+    pub lines: Vec<String>,
+}
+
+fn gc_line(save: &super::gamecube::GcSave) -> String {
+    format!("{} ({}), {} blocks", save.name, save.game_code, save.blocks)
 }
 
 fn read_start(path: &Path) -> Option<Vec<u8>> {
@@ -104,8 +119,13 @@ pub fn find_seen_cards(home: &Path, data: &Path) -> Vec<SeenCard> {
             }
             if let Some(device) = gamecube_card(meta.len()) {
                 let contents = read_start(&path).and_then(|b| super::gamecube::read(&b));
+                let lines = contents
+                    .iter()
+                    .flat_map(|card| card.saves.iter().map(gc_line))
+                    .collect();
                 found.push(SeenCard {
                     contents,
+                    lines,
                     path,
                     emulator: "Dolphin",
                     device,
@@ -116,6 +136,61 @@ pub fn find_seen_cards(home: &Path, data: &Path) -> Vec<SeenCard> {
     }
     found.dedup_by(|a, b| a.path == b.path);
     found.extend(find_folder_cards(home, data));
+    found.extend(find_n64_paks(home));
+    found
+}
+
+/// N64 Controller Paks held inside RetroArch saves (`.srm` with four paks):
+/// listed only when a pak actually holds notes, so blank ones add no rows.
+fn find_n64_paks(home: &Path) -> Vec<SeenCard> {
+    let folders = [
+        home.join(".config/retroarch/saves"),
+        home.join(".var/app/org.libretro.RetroArch/config/retroarch/saves"),
+    ];
+    let mut found = Vec::new();
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for path in files.into_iter().take(4096) {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let sized = meta.len() == 0x48800 || meta.len() == 4 * super::n64_pak::PAK_BYTES as u64;
+            let named = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("srm") || e.eq_ignore_ascii_case("mpk"));
+            if !meta.is_file() || !sized || !named {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let notes: Vec<_> = super::n64_pak::read_banks(&bytes)
+                .into_iter()
+                .flat_map(|pak| pak.notes)
+                .collect();
+            if notes.is_empty() {
+                continue;
+            }
+            found.push(SeenCard {
+                path,
+                emulator: "RetroArch",
+                device: SeenDevice::N64Pak {
+                    notes: notes.len() as u32,
+                },
+                size_bytes: meta.len(),
+                contents: None,
+                lines: notes
+                    .iter()
+                    .map(|n| format!("{} ({}), {} pages", n.name, n.game_code, n.pages))
+                    .collect(),
+            });
+        }
+    }
     found
 }
 
@@ -181,6 +256,7 @@ fn find_folder_cards(home: &Path, data: &Path) -> Vec<SeenCard> {
                     },
                     size_bytes: size,
                     contents: None,
+                    lines: saves.iter().map(gc_line).collect(),
                 });
             }
         }
@@ -261,5 +337,24 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].device, SeenDevice::GameCubeFolder { saves: 1 });
         assert!(found[0].path.ends_with("Card A"));
+    }
+
+    #[test]
+    fn an_emulator_save_with_pak_notes_lists_them_and_blank_ones_are_left_out() {
+        let home = tempfile::tempdir().unwrap();
+        let saves = home.path().join(".config/retroarch/saves");
+        fs::create_dir_all(&saves).unwrap();
+        let mut with_notes = vec![0u8; 0x48800];
+        let pak = super::super::n64_pak::tests::fixture(&[("NSME", "MARIO", 5, 2)]);
+        with_notes[0x800..0x800 + pak.len()].copy_from_slice(&pak);
+        fs::write(saves.join("Game.srm"), &with_notes).unwrap();
+        let mut blank = vec![0u8; 0x48800];
+        let empty = super::super::n64_pak::tests::fixture(&[]);
+        blank[0x800..0x800 + empty.len()].copy_from_slice(&empty);
+        fs::write(saves.join("Blank.srm"), &blank).unwrap();
+        let found = find_seen_cards(home.path(), &home.path().join("data"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].device, SeenDevice::N64Pak { notes: 1 });
+        assert_eq!(found[0].lines, vec!["MARIO (NSME), 2 pages".to_string()]);
     }
 }
