@@ -1351,9 +1351,21 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::PersistentStateInventory {
             mut roots,
             snes9x_keys,
-            games,
+            mut games,
             generation,
         } => {
+            // Names of games inside archives, from what the library already
+            // saved (no archive is opened here); a failure just means fewer
+            // name matches, never a wrong one.
+            #[cfg(not(test))]
+            if let Ok(path) = default_database_path()
+                && let Ok(database) = Database::open_read_only(&path)
+            {
+                let ids: Vec<i64> = games.iter().map(|game| game.id).collect();
+                if let Ok(keys) = database.stored_member_keys_for_archives(&ids) {
+                    super::saves_states::fill_member_names(&mut games, &keys);
+                }
+            }
             roots.extend(super::saves_states::configured_roots());
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
             let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);

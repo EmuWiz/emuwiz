@@ -1352,6 +1352,23 @@ pub(super) fn name_candidates(
         .collect()
 }
 
+/// Adds each archive game's member name (as the library saved it) so a state
+/// named after the file inside the archive finds its game. Loose files add
+/// nothing: their name is already the game's own.
+pub(super) fn fill_member_names(
+    games: &mut [archivefs_core::save_library::state_names::Candidate],
+    keys: &std::collections::HashMap<i64, archivefs_core::StoredMemberKey>,
+) {
+    for game in games {
+        if let Some(stored) = keys.get(&game.id)
+            && stored.scope == archivefs_core::MemberKeyScope::ArchiveMember
+            && !game.members.contains(&stored.key.member_name)
+        {
+            game.members.push(stored.key.member_name.clone());
+        }
+    }
+}
+
 /// For an existing RetroArch save state with no recorded identity: the game
 /// its file name (or the person's remembered choice) points to.
 pub(super) fn state_name_match(
@@ -2680,5 +2697,44 @@ mod tests {
         assert!(contains_ignore_case("Banjo-Kazooie", "BANJO-K"));
         assert!(!contains_ignore_case("Banjo", "banjo-tooie"));
         assert!(!contains_ignore_case("Banjo", ""));
+    }
+
+    #[test]
+    fn a_state_named_after_the_file_inside_an_archive_finds_its_game() {
+        use archivefs_core::save_library::state_names::{Candidate, FilenameMatch, match_state};
+        use archivefs_core::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey};
+        let key = |id: i64, name: &str, scope| StoredMemberKey {
+            key: archivefs_core::MemberKey {
+                archive_id: Some(id),
+                member_name: name.into(),
+                sha1: None,
+            },
+            evidence: MemberKeyEvidence::NameOnly,
+            scope,
+        };
+        let candidate = |id: i64, path: &str| Candidate {
+            id,
+            content: path.into(),
+            members: Vec::new(),
+        };
+        let mut games = vec![
+            candidate(1, "/roms/Pack 7.zip"),
+            candidate(2, "/roms/Other.sfc"),
+        ];
+        let state = std::path::Path::new("/saves/Hero Quest (USA).srm");
+        assert_eq!(match_state(state, &games), FilenameMatch::Unmatched);
+        let keys = std::collections::HashMap::from([
+            (
+                1,
+                key(1, "Hero Quest (USA).sfc", MemberKeyScope::ArchiveMember),
+            ),
+            // A loose file adds nothing: its name is already the game's own.
+            (2, key(2, "Other.sfc", MemberKeyScope::WholeFile)),
+        ]);
+        fill_member_names(&mut games, &keys);
+        fill_member_names(&mut games, &keys);
+        assert_eq!(games[0].members, ["Hero Quest (USA).sfc"]);
+        assert!(games[1].members.is_empty());
+        assert_eq!(match_state(state, &games), FilenameMatch::Unique(1));
     }
 }
