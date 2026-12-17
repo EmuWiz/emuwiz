@@ -276,6 +276,8 @@ pub use inspector::{
 pub mod archive_member;
 pub mod archive_member_resolver;
 pub mod archive_workflow;
+/// Mr Wizzy's sourced knowledge index and grounded answers.
+pub mod facts;
 pub mod folder_platform_check;
 pub mod memory_card_inventory;
 pub mod memory_card_manager;
