@@ -543,13 +543,34 @@ pub fn list_installed_catalogues(
 /// that leaves exactly one; two equally good catalogues, or none, return
 /// `None` and the person is asked.
 pub fn preferred_catalogue(platform: &str, rows: &[InstalledCatalogueSummary]) -> Option<usize> {
+    if rows.len() == 1 {
+        return Some(0);
+    }
+    let tiers = catalogue_tiers(platform, rows);
+    tiers
+        .into_iter()
+        .find(|tier| !tier.is_empty())
+        .filter(|tier| tier.len() == 1)
+        .map(|tier| tier[0])
+}
+
+/// Every ready catalogue for a system in the order to try them: the primary
+/// provider's plain catalogues first, then its variants, then other
+/// providers' plain catalogues, then their variants. Within a group the
+/// order is the list's own. Used to try the next one when the first has no
+/// match.
+pub fn ranked_catalogues(platform: &str, rows: &[InstalledCatalogueSummary]) -> Vec<usize> {
+    catalogue_tiers(platform, rows)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn catalogue_tiers(platform: &str, rows: &[InstalledCatalogueSummary]) -> [Vec<usize>; 4] {
     use crate::dat::coverage_expectations::{
         CoverageSourceRole, ExpectedAuthoritativeSource, PlatformCoverageExpectation,
         expected_authoritative_coverage,
     };
-    if rows.len() == 1 {
-        return Some(0);
-    }
     let sources = match expected_authoritative_coverage(Some(platform)) {
         PlatformCoverageExpectation::ExpectedAuthoritativeSource { source, .. } => {
             vec![source.source]
@@ -568,29 +589,18 @@ pub fn preferred_catalogue(platform: &str, rows: &[InstalledCatalogueSummary]) -
             _ => None,
         })
         .collect();
-    let mut candidates: Vec<usize> = (0..rows.len()).collect();
-    let from_primary: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|&i| {
-            rows[i]
-                .ecosystem
-                .confirmed()
-                .is_some_and(|e| primary.contains(e))
-        })
-        .collect();
-    if !from_primary.is_empty() {
-        candidates = from_primary;
+    let mut tiers: [Vec<usize>; 4] = Default::default();
+    for (index, row) in rows.iter().enumerate() {
+        let is_primary = row
+            .ecosystem
+            .confirmed()
+            .is_some_and(|e| primary.contains(e));
+        let variant = is_variant_name(&row.display_name);
+        tiers[usize::from(!is_primary) * 2 + usize::from(variant)].push(index);
     }
-    let plain: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|&i| !is_variant_name(&rows[i].display_name))
-        .collect();
-    if !plain.is_empty() {
-        candidates = plain;
-    }
-    (candidates.len() == 1).then(|| candidates[0])
+    // No primary catalogue at all: the first two groups are empty and the
+    // rest are used as they are.
+    tiers
 }
 
 /// Whether a catalogue's title carries a variant in brackets, ignoring a

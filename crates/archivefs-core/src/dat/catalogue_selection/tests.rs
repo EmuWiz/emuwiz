@@ -1279,3 +1279,36 @@ fn several_ready_catalogues_are_narrowed_to_the_obvious_one_or_left_to_the_perso
     // One only is simply used.
     assert_eq!(preferred_catalogue("Atari ST", &rows[1..]), Some(0));
 }
+
+#[test]
+fn catalogues_are_ranked_primary_plain_first_then_variants() {
+    let make = |id: &str, name: &str| InstalledCatalogueSummary {
+        reference: CatalogueRef::local(id.to_owned()),
+        store: CatalogueStore::LocalRegistry,
+        display_name: name.to_owned(),
+        platform: EvidenceValue::Confirmed("Super Nintendo Entertainment System".into()),
+        platform_origin: crate::dat::sources::PlatformProvenance::NotSet,
+        ecosystem: EvidenceValue::Confirmed(DatEcosystem::NoIntro),
+        variant: EvidenceValue::Unknown,
+        revision: None,
+        imported_or_retrieved_at: None,
+        content_sha256: None,
+        provenance: CatalogueProvenance::UserRegistered,
+        availability: CatalogueAvailability::Ready,
+        enabled: true,
+        capabilities: CatalogueCapabilities::NONE,
+        technical_path: None,
+    };
+    let rows = vec![
+        make("v", "No-Intro: Nintendo - SNES (Flux)"),
+        make("p", "No-Intro: Nintendo - SNES"),
+    ];
+    assert_eq!(
+        ranked_catalogues("Super Nintendo Entertainment System", &rows),
+        vec![1, 0]
+    );
+    assert_eq!(
+        preferred_catalogue("Super Nintendo Entertainment System", &rows),
+        Some(1)
+    );
+}

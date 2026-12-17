@@ -111,6 +111,12 @@ pub(super) struct State {
     /// Offered after a Verified result only; nothing is saved until Yes.
     pub assignable: Option<(String, String, String)>,
     pub choice: Option<CatalogueRef>,
+    /// The other ready catalogues for this system, in the order to try them
+    /// when the one just used has no match.
+    fallbacks: Vec<CatalogueRef>,
+    /// The next catalogue is being tried because the previous had no match:
+    /// its preview is confirmed without asking again (the same file is read).
+    auto_next: bool,
     receiver: Option<Receiver<Message>>,
     cancel: Option<Arc<AtomicBool>>,
     /// Set once evidence was saved, so the library reloads current evidence.
@@ -437,6 +443,22 @@ impl State {
                             } else {
                                 None
                             };
+                            // The others, to try one at a time if the chosen
+                            // one has no match. Only when EmuWiz made the
+                            // choice, never after a person's own pick.
+                            self.fallbacks = match &self.choice {
+                                Some(chosen) => {
+                                    archivefs_core::dat::catalogue_selection::ranked_catalogues(
+                                        &platform,
+                                        &self.catalogues,
+                                    )
+                                    .into_iter()
+                                    .map(|index| self.catalogues[index].reference.clone())
+                                    .filter(|reference| reference != chosen)
+                                    .collect()
+                                }
+                                None => Vec::new(),
+                            };
                             self.inputs = Some(inputs);
                             self.stage = Stage::Choose;
                         }
@@ -447,10 +469,14 @@ impl State {
                 }
                 Message::Preview(result) => {
                     self.receiver = None;
+                    let next = std::mem::take(&mut self.auto_next);
                     self.stage = match result {
                         Ok(preview) => Stage::Ready(preview),
                         Err(error) => Stage::Failed(error),
                     };
+                    if next && matches!(self.stage, Stage::Ready(_)) {
+                        self.confirm();
+                    }
                 }
                 Message::Done(result) => {
                     self.receiver = None;
@@ -460,6 +486,16 @@ impl State {
                             self.saved = totals.saved > 0;
                             let finding = finding(&totals);
                             self.assignable = assignable_after(&finding, self.executing.take());
+                            if matches!(finding, Finding::NoMatch) && !self.fallbacks.is_empty() {
+                                // No match here: try the next ready catalogue
+                                // for this system. The result names the one
+                                // that answered.
+                                self.choice = Some(self.fallbacks.remove(0));
+                                self.auto_next = true;
+                                self.stage = Stage::Previewing;
+                                self.preview();
+                                continue;
+                            }
                             Stage::Finished(Box::new(Finished {
                                 finding,
                                 totals,
