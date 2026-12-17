@@ -289,7 +289,12 @@ fn root_or_unavailable(
     root: PersistentStateRoot,
     profile: &str,
 ) {
-    if root.path.is_absolute() && Path::new(&root.path).exists() {
+    if roots
+        .iter()
+        .any(|known| known.emulator == root.emulator && known.path == root.path)
+    {
+        // Two profiles that resolve to one folder list it once.
+    } else if root.path.is_absolute() && Path::new(&root.path).exists() {
         roots.push(root);
     } else {
         unavailable.push(UnavailableStateRoot {
@@ -301,15 +306,14 @@ fn root_or_unavailable(
     }
 }
 
+/// Every profile discovery found. This inventory only reads: it lists what
+/// each install keeps in its own folders, and each record names the install it
+/// came from (`profile:<id>`), so two installs of one emulator (a native one
+/// and a Flatpak, say) are listed side by side and never merged. Taking only a
+/// lone profile left such a machine with none of that emulator's saves, cards
+/// or states in the Save Centre.
 fn selected_profiles<T>(profiles: &[T]) -> Vec<&T> {
-    // The lifecycle contract is explicit selection, never an implicit merge.
-    // Until a caller supplies a selected binding, discovery is only safe when
-    // it produced one profile.
-    if profiles.len() == 1 {
-        profiles.iter().collect()
-    } else {
-        Vec::new()
-    }
+    profiles.iter().collect()
 }
 
 fn origin(provenance: &str) -> StatePathOrigin {
@@ -416,6 +420,71 @@ mod tests {
             xemu: Err(not_under_test()),
             rpcs3: Err(not_under_test()),
         }
+    }
+
+    fn profiles_for_roots(roots: &[&Path]) -> DiscoveredProfiles {
+        let home = roots[0].parent().unwrap().to_path_buf();
+        let discovery = discover_duckstation_profiles(&DuckStationProfileDiscoveryRoots {
+            home: home.clone(),
+            xdg_config_home: home.clone(),
+            xdg_data_home: home.join("data"),
+            xdg_config_home_explicit: true,
+            explicit_configuration_roots: roots.iter().map(|r| r.to_path_buf()).collect(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: BTreeMap::new(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        });
+        let profiles: Vec<_> = discovery
+            .profiles
+            .into_iter()
+            .filter(|profile| {
+                roots.contains(&profile.configuration_path.as_path()) && profile.eligible
+            })
+            .collect();
+        let not_under_test = || "not under test".to_string();
+        DiscoveredProfiles {
+            dolphin: Err(not_under_test()),
+            preferred_dolphin: None,
+            pcsx2: Err(not_under_test()),
+            xenia: None,
+            ppsspp: Err(not_under_test()),
+            duckstation: Ok(DuckStationProfileDiscovery {
+                profiles,
+                complete: true,
+            }),
+            xemu: Err(not_under_test()),
+            rpcs3: Err(not_under_test()),
+        }
+    }
+
+    /// A machine with two installs of one emulator (native and Flatpak, say)
+    /// used to list nothing from either: only a lone profile was read.
+    #[test]
+    fn two_installs_of_one_emulator_are_both_listed_not_neither() {
+        let temp = tempfile::tempdir().unwrap();
+        let native = temp.path().join("native");
+        let other = temp.path().join("flatpak");
+        let mut cards = Vec::new();
+        for root in [&native, &other] {
+            fs::create_dir_all(root.join("memcards")).unwrap();
+            fs::write(
+                root.join("settings.ini"),
+                "[MemoryCards]\nCard1Type = PerGameTitle\n",
+            )
+            .unwrap();
+            let card = root.join("memcards").join("Game_1.mcd");
+            fs::write(&card, ps1_card()).unwrap();
+            cards.push(card);
+        }
+        let profiles = profiles_for_roots(&[native.as_path(), other.as_path()]);
+        assert!(matches!(&profiles.duckstation, Ok(d) if d.profiles.len() == 2));
+        let inventory = inventory_discovered_profiles(&profiles);
+        let mut found = duckstation_cards(&inventory);
+        found.sort();
+        cards.sort();
+        assert_eq!(found, cards);
     }
 
     fn duckstation_cards(inventory: &ConfiguredStateInventory) -> Vec<PathBuf> {
