@@ -287,6 +287,54 @@ fn bulk_preview_lists_folder_systems_with_exclusions_and_conflicts() {
 }
 
 #[test]
+fn a_bulk_confirmation_reports_progress_and_a_cancel_takes_everything_back() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut lib = Lib::new();
+    let ids: Vec<i64> = (0..10)
+        .map(|n| lib.game(&format!("C64/G{n}.tap"), Some((C64, "folder_alias"))))
+        .collect();
+    let folder = lib.root.join("C64");
+    let cancel = AtomicBool::new(false);
+
+    // A full run reports every game and ends at the total.
+    let mut seen = Vec::new();
+    let done = confirm_with_progress(
+        &mut lib.db,
+        &lib.store,
+        &[(folder.clone(), C64.into())],
+        &cancel,
+        &mut |p| seen.push(p),
+    )
+    .unwrap();
+    assert_eq!((done.confirmed, done.cancelled), (10, false));
+    assert_eq!(seen.len(), 10);
+    assert_eq!((seen[9].done, seen[9].total), (10, 10));
+    undo(&mut lib.db, &lib.store, &[folder.clone()]).unwrap();
+
+    // Cancelled part-way: nothing stays confirmed, no rule is kept.
+    let mut count = 0;
+    let stopped = confirm_with_progress(
+        &mut lib.db,
+        &lib.store,
+        &[(folder.clone(), C64.into())],
+        &cancel,
+        &mut |_| {
+            count += 1;
+            if count == 4 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+    assert!(stopped.cancelled);
+    assert_eq!(stopped.confirmed, 0);
+    for id in ids {
+        assert_eq!(lib.current(id), pair(C64, "folder_alias"));
+    }
+    assert!(load(&lib.store).unwrap().rules.is_empty());
+}
+
+#[test]
 fn the_launch_page_offers_the_nearest_folder_named_for_the_system() {
     let game = Path::new("/games/Commodore/C64/Disks/Archon (1984).d64");
     assert_eq!(
