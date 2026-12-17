@@ -103,6 +103,8 @@ pub enum VersionConfidence {
     VerifiedCommand,
     PackageMetadata,
     ProfileEvidence,
+    /// Read from the file's own name; the file was not run or opened.
+    FileName,
     Unknown,
 }
 
@@ -111,6 +113,7 @@ pub enum VersionSource {
     VersionCommand,
     PackageMetadata,
     Profile,
+    FileName,
     Unknown,
 }
 
@@ -190,6 +193,36 @@ pub struct InventoryCandidate {
     pub installation_type: InstallationType,
     pub update_capability: UpdateCapability,
     pub preferred: Option<bool>,
+}
+
+/// The version in a downloaded program's file name, without opening or
+/// running it: `Amiberry-8.5.0-x86_64.AppImage` is `8.5.0`. Only a dotted
+/// number (`2.6`, `0.10.5`, optionally `v`-prefixed) or a build number of four
+/// or more digits (`2609b`) counts, so architecture words (`x86_64`, `x64`)
+/// are never mistaken for one.
+#[must_use]
+pub fn version_from_file_name(file_name: &str) -> Option<String> {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".appimage").unwrap_or(&lower);
+    stem.split(['-', '_', ' '])
+        .map(|token| token.strip_prefix('v').unwrap_or(token))
+        .find(|token| {
+            let mut chars = token.chars();
+            let Some(first) = chars.next() else {
+                return false;
+            };
+            if !first.is_ascii_digit() {
+                return false;
+            }
+            let trimmed = token.trim_end_matches(|c: char| c.is_ascii_lowercase());
+            let dotted = trimmed.contains('.')
+                && trimmed
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+            let build = trimmed.len() >= 4 && trimmed.chars().all(|c| c.is_ascii_digit());
+            dotted || build
+        })
+        .map(str::to_string)
 }
 
 pub fn parse_version_output(output: &str) -> Option<String> {
@@ -665,6 +698,26 @@ mod tests {
             );
         }
         assert!(!marker.exists(), "discovery must not start these emulators");
+    }
+
+    #[test]
+    fn a_version_is_read_from_a_download_file_name_without_running_it() {
+        for (name, want) in [
+            ("Amiberry-8.5.0-x86_64.AppImage", Some("8.5.0")),
+            ("Cemu-2.6-x86_64.AppImage", Some("2.6")),
+            ("flycast-x86_64-2.7.AppImage", Some("2.7")),
+            ("RMG-Portable-Linux64-v0.9.1.AppImage", Some("0.9.1")),
+            ("mGBA-0.10.5-appimage-x64.appimage", Some("0.10.5")),
+            (
+                "Dolphin_Emulator-2609b-anylinux-x86_64.AppImage",
+                Some("2609b"),
+            ),
+            ("PPSSPP-v2.0-anylinux-x86_64.AppImage", Some("2.0")),
+            ("Vita3K-x86_64.AppImage", None),
+            ("PCSX2.AppImage", None),
+        ] {
+            assert_eq!(version_from_file_name(name).as_deref(), want, "{name}");
+        }
     }
 
     #[test]
