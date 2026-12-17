@@ -209,8 +209,28 @@ pub fn exhibit_from_export(export: &CheatExport) -> Result<KnownDiscovery, Exhib
         }
     }
     let rom_sha1 = export.rom_sha1.to_ascii_lowercase();
+    // Memory writes Explore can apply by itself (a held value on a core it knows).
+    let writes: Vec<super::launch_memory::LaunchMemory> = serde_json::from_value(
+        serde_json::to_value(
+            export
+                .memory
+                .iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "region": w.region, "address": w.address, "ty": w.ty,
+                        "value": w.value, "kind": w.kind,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| ExhibitRefusal::Field("memory writes"))?,
+    )
+    .map_err(|_| ExhibitRefusal::Field("memory writes"))?;
+    let by_memory = code.is_empty()
+        && !writes.is_empty()
+        && super::launch_memory::memory_support(&export.core, &writes).is_ok();
     // The exact game and the exact core, so a button only ever opens what was shown.
-    let launch_json = serde_json::json!({
+    let mut launch_json = serde_json::json!({
         "core": export.core,
         "core_sha256": export.core_sha256.to_ascii_lowercase(),
         "rom_sha1": rom_sha1,
@@ -218,12 +238,24 @@ pub fn exhibit_from_export(export: &CheatExport) -> Result<KnownDiscovery, Exhib
         "steps": export.steps,
         "cheat_after_boot": export.code_applied != "power-on",
     });
+    if by_memory {
+        launch_json["memory"] = serde_json::json!(
+            export
+                .memory
+                .iter()
+                .map(|w| serde_json::json!({
+                    "region": w.region, "address": w.address, "ty": w.ty,
+                    "value": w.value, "kind": w.kind,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     let launch: KnownLaunch =
         serde_json::from_value(launch_json.clone()).map_err(|_| ExhibitRefusal::Core)?;
     launch.validate().map_err(|_| ExhibitRefusal::Core)?;
-    // A cheat string can be launched today; memory writes get their button when
-    // Explore can render them (they are kept in `text` meanwhile).
-    let button = !code.is_empty();
+    // A cheat string can be launched, and so can memory writes Explore knows how to
+    // apply; any other memory write is kept in `text` and opens from the Cheat Finder.
+    let button = !code.is_empty() || by_memory;
     let mut text = String::new();
     if !export.restore.trim().is_empty() {
         text.push_str(&format!("To undo: {}\n", export.restore.trim()));
@@ -255,7 +287,7 @@ pub fn exhibit_from_export(export: &CheatExport) -> Result<KnownDiscovery, Exhib
         "sha1": rom_sha1,
         "title": export.short_title,
         "tier": "verified",
-        "kind": if button { "code" } else { "memory" },
+        "kind": if code.is_empty() { "memory" } else { "code" },
         "category": export.category,
         "section": section_of(&export.category),
         "unlocks": export.unlocks,
@@ -266,12 +298,20 @@ pub fn exhibit_from_export(export: &CheatExport) -> Result<KnownDiscovery, Exhib
         "loading": "retroarch",
         "exploration": "verified",
         "verification": "retroarch_verified",
-        "activation_kind": if button { "cheat_code" } else { "manual_steps" },
+        "activation_kind": if !code.is_empty() {
+            "cheat_code"
+        } else if by_memory {
+            "memory_write"
+        } else {
+            "manual_steps"
+        },
         "explore": "play",
         "enabled_by_default": false,
     });
     if button {
-        entry["native"] = serde_json::json!({"format": "retroarch_cht", "code": code});
+        if !code.is_empty() {
+            entry["native"] = serde_json::json!({"format": "retroarch_cht", "code": code});
+        }
         entry["launch"] = launch_json;
     }
     serde_json::from_value(entry).map_err(|_| ExhibitRefusal::Field("entry"))

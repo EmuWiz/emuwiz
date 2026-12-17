@@ -708,9 +708,16 @@ impl KnownDiscovery {
     #[must_use]
     pub fn activation_way(&self) -> ActivationWay {
         if self.has_kind(MuseumKind::Playable) {
+            // Memory changes Explore applies itself, with nothing left for the player to do.
+            let by_memory = self.launch.as_ref().is_some_and(|l| {
+                !l.memory.is_empty()
+                    && l.steps.is_empty()
+                    && super::launch_memory::memory_support(&l.core, &l.memory).is_ok()
+            });
             // Only a shipped starting point (or a start number) lands inside the
             // feature; a code switched on at boot still leaves steps to the player.
-            let starts_there = self.explore == "straight_in"
+            let starts_there = by_memory
+                || self.explore == "straight_in"
                 || self.launch.as_ref().is_some_and(|l| {
                     !l.state_sha256.trim().is_empty() || l.core_options.contains_key("start-number")
                 });
@@ -2046,6 +2053,21 @@ mod tests {
         assert_eq!(e.activation_way_on(Some(&other)), ActivationWay::Assisted);
         // Not knowing the installed build is never promised as Automatic.
         assert_eq!(e.activation_way_on(None), ActivationWay::Assisted);
+    }
+
+    #[test]
+    fn a_supported_memory_recipe_with_nothing_left_to_do_is_automatic() {
+        let nes = |steps: &str| {
+            format!(
+                r#","launch":{{"core":"fceumm_libretro","rom_sha1":"3837f44cda784b466c9a2d99df70d77c322b97a0","verified_with":"RetroArch 1.22.2","steps":{steps},"memory":[{{"region":"ram","address":117,"ty":"u8","value":9,"kind":"freeze"}}]}},"verification":"retroarch_verified""#
+            )
+        };
+        let list = list_of(&[
+            entry_json("none", "Zoom", "S", "verified", &nes("[]")),
+            entry_json("steps", "Zoom", "S", "verified", &nes(r#"["Walk right."]"#)),
+        ]);
+        assert_eq!(list.entries[0].activation_way(), ActivationWay::Automatic);
+        assert_eq!(list.entries[1].activation_way(), ActivationWay::Assisted);
     }
 
     #[test]
