@@ -1734,7 +1734,7 @@ fn counts_table(ui: &mut egui::Ui, index: &EditionIndex) {
             systems.sort_by_key(|(name, counts)| (std::cmp::Reverse(counts.files), *name));
             for (name, counts) in systems {
                 ui.label(name).on_hover_text(format!(
-                    "{} not available now: storage not connected, not responding or not confirmed",
+                    "{} can't be reached right now: storage not connected, not responding or not confirmed",
                     count(counts.unavailable, "file", "files")
                 ));
                 let grouped = |evidence| counts.grouped.get(&evidence).copied().unwrap_or(0);
