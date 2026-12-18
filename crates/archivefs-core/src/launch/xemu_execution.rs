@@ -778,6 +778,87 @@ pub struct XemuChoice {
     pub drive: Option<PathBuf>,
 }
 
+/// One xemu that could be started, with the virtual hard drive named in its
+/// own settings (where its Xbox saves are).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XemuInstall {
+    pub profile_id: String,
+    pub program: PathBuf,
+    pub flatpak: bool,
+    pub drive: Option<PathBuf>,
+}
+
+/// Every xemu that could be started from `roots`, each with its own drive,
+/// the one in use (`in_use`, a profile id) first. Reads settings files only.
+pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) -> Vec<XemuInstall> {
+    let discovered = discover_xemu_profiles(roots);
+    let mut installs: Vec<XemuInstall> = discovered
+        .profiles
+        .iter()
+        .filter_map(|profile| {
+            let binding = crate::patch_manager::resolve_xemu_native_launch_binding(profile).ok()?;
+            let drive = crate::patch_manager::inspect_xemu_game(
+                profile,
+                &crate::patch_manager::XemuGameRequest::default(),
+            )
+            .config
+            .system_files
+            .into_iter()
+            .find(|file| file.kind == crate::patch_manager::XemuSystemFileKind::HddImage)
+            .and_then(|file| file.configured_path);
+            Some(XemuInstall {
+                profile_id: profile.profile_id.clone(),
+                program: binding.executable,
+                flatpak: profile.installation_type
+                    == crate::patch_manager::XemuInstallationType::FlatpakUser,
+                drive,
+            })
+        })
+        .collect();
+    in_use_first(&mut installs, in_use);
+    installs
+}
+
+/// Puts the xemu in use first; the rest keep their order.
+fn in_use_first(installs: &mut [XemuInstall], in_use: Option<&str>) {
+    installs.sort_by_key(|install| Some(install.profile_id.as_str()) != in_use);
+}
+
+#[cfg(test)]
+mod install_list_tests {
+    use super::*;
+
+    fn install(id: &str, flatpak: bool, drive: &str) -> XemuInstall {
+        XemuInstall {
+            profile_id: id.into(),
+            program: "/p/xemu".into(),
+            flatpak,
+            drive: Some(drive.into()),
+        }
+    }
+
+    #[test]
+    fn the_xemu_in_use_comes_first_and_each_keeps_its_own_drive() {
+        let mut all = vec![
+            install("flatpak", true, "/f/xbox_hdd.qcow2"),
+            install("native", false, "/n/xbox_hdd.qcow2"),
+        ];
+        in_use_first(&mut all, Some("native"));
+        assert_eq!(all[0].profile_id, "native");
+        assert_eq!(
+            all[0].drive.as_deref(),
+            Some(Path::new("/n/xbox_hdd.qcow2"))
+        );
+        assert_eq!(
+            all[1].drive.as_deref(),
+            Some(Path::new("/f/xbox_hdd.qcow2"))
+        );
+        // Nothing in use: the order found is kept.
+        in_use_first(&mut all, None);
+        assert_eq!(all[0].profile_id, "native");
+    }
+}
+
 /// [`xemu_for_disc`], with the drive. Reads settings files; changes nothing.
 pub fn xemu_choice(
     roots: &XemuProfileDiscoveryRoots,
