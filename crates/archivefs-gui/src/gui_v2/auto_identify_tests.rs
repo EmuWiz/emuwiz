@@ -7,6 +7,7 @@ fn ready() -> Frame {
         ready: true,
         loading: false,
         others_busy: false,
+        gaming: false,
     }
 }
 
@@ -468,4 +469,67 @@ fn another_reload_drops_the_kept_plans_and_a_running_pass_cannot_restore_them() 
         !shared.lock().unwrap().is_kept(),
         "plans from before the reload are not put back"
     );
+}
+
+#[test]
+fn a_running_game_holds_identification_back_and_it_says_why() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.tick(now, ready());
+    state.gaming = Some("retroarch".into());
+    let later = now + FIRST_DELAY + Duration::from_secs(1);
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    assert!(!state.tick(later, playing), "no pass starts while playing");
+    assert!(state.waiting_for_other_work);
+    assert!(
+        state.status_line().contains("retroarch"),
+        "{}",
+        state.status_line()
+    );
+    // It carries on by itself once the game has closed.
+    assert!(state.tick(later, ready()));
+}
+
+#[test]
+fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let counts = CollectionCounts {
+        archive_records: 12,
+        historical_records: 2,
+        all: Buckets {
+            current_games: 10,
+            verified: 6,
+            checked_no_match: 1,
+            ready_to_check: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    assert!(line.contains("10 current games"), "{line}");
+    assert!(line.contains("6 verified"), "{line}");
+    assert!(line.contains("1 checked, no catalogue entry"), "{line}");
+    assert!(line.contains("3 not checked yet and ready"), "{line}");
+    assert!(line.contains("2 old locations"), "{line}");
+}
+
+#[test]
+fn an_extras_list_is_only_ever_used_after_the_persons_own_request() {
+    let mut state = State::default();
+    assert!(
+        state.extras_request.is_none(),
+        "nothing is requested by itself"
+    );
+    state.note_extras_answer("list", "Game Boy Advance", Ok("Saved".into()));
+    assert!(state.counts_stale, "an applied list is counted again");
+    assert_eq!(state.extras_applied.len(), 1);
+    // Taking it back removes it from the applied list.
+    state.note_extras_answer("list", "", Ok("Saved".into()));
+    assert!(state.extras_applied.is_empty());
+    // A refusal changes nothing it tracks.
+    state.note_extras_answer("other", "NES", Err("Not saved".into()));
+    assert!(state.extras_applied.is_empty());
 }

@@ -1367,3 +1367,46 @@ fn catalogues_are_ranked_primary_plain_first_then_variants() {
         Some(1)
     );
 }
+
+// ---------------------------------------------------------------------------
+// The catalogue digest cache never serves a stale digest
+// ---------------------------------------------------------------------------
+
+/// An unchanged catalogue gives the same digest every time; a catalogue whose
+/// content changes (even to the same length) or that is replaced by another
+/// file gets a new digest, never the remembered one.
+#[test]
+fn the_catalogue_digest_cache_never_serves_a_stale_digest() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("catalogue.dat");
+    let sha = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(&path, b"first content").unwrap();
+    let limit = 1 << 20;
+    let first = bounded_sha256(&path, limit).unwrap();
+    assert_eq!(first, sha(b"first content"));
+    assert_eq!(bounded_sha256(&path, limit).unwrap(), first);
+
+    // Same length, different bytes, rewritten in place.
+    wait();
+    fs::write(&path, b"other  content").unwrap();
+    wait();
+    fs::write(&path, b"first_content").unwrap();
+    assert_eq!(bounded_sha256(&path, limit).unwrap(), sha(b"first_content"));
+    assert_ne!(bounded_sha256(&path, limit).unwrap(), first);
+
+    // Replaced by a different file at the same path.
+    wait();
+    let other = temp.path().join("other.dat");
+    fs::write(&other, b"replacement!!").unwrap();
+    fs::rename(&other, &path).unwrap();
+    assert_eq!(bounded_sha256(&path, limit).unwrap(), sha(b"replacement!!"));
+
+    // A file over a smaller limit is still refused even if it was hashed before.
+    assert!(bounded_sha256(&path, 4).is_err());
+}

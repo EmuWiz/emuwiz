@@ -218,7 +218,18 @@ pub fn resolve_configured_catalogue(
     source_id: &str,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<super::catalogue_selection::ResolvedCatalogue, String> {
-    let rows = configured_catalogues(inputs);
+    resolve_configured_catalogue_in(&configured_catalogues(inputs), source_id, inputs)
+}
+
+/// [`resolve_configured_catalogue`] against an already computed set of
+/// configured catalogues. Building that set hashes every installed catalogue
+/// file, so a run that looks up many catalogues builds it once and passes it
+/// here; the answer is the same as long as `rows` came from the same `inputs`.
+pub fn resolve_configured_catalogue_in(
+    rows: &HashMap<String, ConfiguredCatalogue>,
+    source_id: &str,
+    inputs: CatalogueInventoryInputs<'_>,
+) -> Result<super::catalogue_selection::ResolvedCatalogue, String> {
     let row = rows.get(source_id).ok_or_else(|| {
         "the catalogue is disabled, removed, unavailable or ambiguous".to_string()
     })?;

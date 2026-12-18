@@ -769,7 +769,11 @@ fn while_another_emuwiz_takes_the_backup_this_one_waits_and_takes_none() {
 fn automatic_passes_skip_definitive_answers_and_wait_a_day_after_failures_that_can_pass() {
     let f = world();
     let sha = f.spectrum_sha();
-    f.tried_before_because(10, &sha, "The catalogues disagree: A says x; B says y");
+    f.tried_before_because(
+        10,
+        &sha,
+        "The catalogues name it differently: A says x; B says y",
+    );
     f.tried_before_because(11, &sha, "Could not read content: input/output error");
     let report = pass(&f, limits(100, 2));
     assert_eq!(report.held, None);
@@ -785,10 +789,21 @@ fn automatic_passes_skip_definitive_answers_and_wait_a_day_after_failures_that_c
     );
     assert!(!report.more_to_do());
 
+    // A disagreement saved under the old rule (before exact hashes settled
+    // names) is read once more.
+    let old = world();
+    old.tried_before_because(10, &old.spectrum_sha(), "The catalogues disagree: A says x");
+    let again = pass(&old, limits(100, 2));
+    assert_eq!(again.settled_before, 0, "{again:#?}");
+
     // New catalogue bytes: the earlier answers no longer apply.
     let g = world();
     let other = "0".repeat(64);
-    g.tried_before_because(10, &other, "The catalogues disagree: A says x; B says y");
+    g.tried_before_because(
+        10,
+        &other,
+        "The catalogues name it differently: A says x; B says y",
+    );
     g.tried_before_because(11, &other, "Could not read content: input/output error");
     let fresh = pass(&g, limits(100, 2));
     assert_eq!((fresh.settled_before, fresh.retry_later), (0, 0));
@@ -800,7 +815,11 @@ fn automatic_passes_skip_definitive_answers_and_wait_a_day_after_failures_that_c
 
     // The file changed after the check: read again.
     let h = world();
-    h.tried_before_because(10, &h.spectrum_sha(), "The catalogues disagree: A says x");
+    h.tried_before_because(
+        10,
+        &h.spectrum_sha(),
+        "The catalogues name it differently: A says x",
+    );
     std::thread::sleep(std::time::Duration::from_millis(1_100));
     let path = h.root.join("new.tap");
     let content = std::fs::read(&path).unwrap();
@@ -830,7 +849,7 @@ fn an_earlier_attempt_is_settled_only_for_definitive_answers_and_retried_after_a
     let at =
         |reason: &str, sha: Option<&str>, when: i64| prior_attempt(&note(reason), sha, &path, when);
     for definitive in [
-        "The catalogues disagree: A says x; B says y",
+        "The catalogues name it differently: A says x; B says y",
         "Synthetic TOSEC lists it more than once, or only in part",
         "Only a CRC match; not verified",
         "No catalogue of the system could give a definitive result for it",

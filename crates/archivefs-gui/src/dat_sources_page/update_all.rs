@@ -759,7 +759,6 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             ui.label(notice);
         }
         show_coverage(ui, view);
-        ui.weak("No-Intro and TOSEC are downloaded by you in a browser (they do not allow automatic downloads); import the pack below and EmuWiz keeps the rest up to date. Check the provider's site now and then for a newer pack.");
     });
     action
 }

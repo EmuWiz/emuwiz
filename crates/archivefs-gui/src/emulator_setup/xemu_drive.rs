@@ -12,6 +12,8 @@ use crate::emulator_setup_overrides::OverridableEmulator;
 pub(crate) struct XemuDriveNote {
     /// Read once, then kept until the choice changes.
     now: Option<Result<(PathBuf, Option<PathBuf>), String>>,
+    /// Every other xemu that could be started, each with its own drive.
+    others: Vec<archivefs_core::launch::XemuInstall>,
     /// What the last change of program did to the save location.
     changed: Option<String>,
 }
@@ -39,11 +41,46 @@ fn what_changed(before: Option<&Path>, after: Option<&Path>) -> String {
 }
 
 impl EmulatorReadinessState {
+    /// The xemu program the player chose: in Emulator Setup, or the
+    /// installation choice every page shares. A Flatpak choice has no program
+    /// path; Play then uses the Flatpak by default.
+    fn chosen_xemu(&self) -> Option<PathBuf> {
+        self.emulator_setup_overrides
+            .executable(OverridableEmulator::Xemu)
+            .map(Path::to_path_buf)
+            .or_else(|| crate::emulator_install_choice::chosen_program("xemu"))
+    }
+
+    /// The xemu installs Play is not using, each with its own virtual hard
+    /// drive. Reads settings files only.
+    fn read_other_xemus(&self) -> Vec<archivefs_core::launch::XemuInstall> {
+        let Some(roots) = super::readiness_input::xemu_launch_roots(None, Vec::new()) else {
+            return Vec::new();
+        };
+        let in_use = self.read_xemu_profile();
+        let mut all = archivefs_core::launch::xemu_installs(&roots, in_use.as_deref());
+        if !all.is_empty() && in_use.is_some() {
+            all.remove(0);
+        }
+        all
+    }
+
+    fn read_xemu_profile(&self) -> Option<String> {
+        let roots =
+            super::readiness_input::xemu_launch_roots(self.chosen_xemu().as_deref(), Vec::new())?;
+        let remembered = self
+            .remembered_emulator_profiles
+            .iter()
+            .find(|profile| profile.adapter == "xemu")
+            .map(|profile| profile.profile_id.as_str());
+        archivefs_core::launch::xemu_choice(&roots, remembered)
+            .ok()
+            .map(|choice| choice.profile_id)
+    }
+
     fn read_xemu(&self) -> Result<(PathBuf, Option<PathBuf>), String> {
-        let chosen = self
-            .emulator_setup_overrides
-            .executable(OverridableEmulator::Xemu);
-        let roots = super::readiness_input::xemu_launch_roots(chosen, Vec::new())
+        let chosen = self.chosen_xemu();
+        let roots = super::readiness_input::xemu_launch_roots(chosen.as_deref(), Vec::new())
             .ok_or("the home folder could not be read")?;
         let remembered = self
             .remembered_emulator_profiles
@@ -79,12 +116,14 @@ impl EmulatorReadinessState {
         let after = now.as_ref().ok().and_then(|(_, drive)| drive.as_deref());
         self.xemu_drive.changed = Some(what_changed(before.as_deref(), after));
         self.xemu_drive.now = Some(now);
+        self.xemu_drive.others = self.read_other_xemus();
     }
 
     /// The xemu in use and where its saves are.
     pub(crate) fn show_xemu_drive(&mut self, ui: &mut egui::Ui) {
         if self.xemu_drive.now.is_none() {
             self.xemu_drive.now = Some(self.read_xemu());
+            self.xemu_drive.others = self.read_other_xemus();
         }
         match &self.xemu_drive.now {
             Some(Ok((program, drive))) => {
@@ -106,6 +145,29 @@ impl EmulatorReadinessState {
                 ui.label(format!("Original Xbox: {why}."));
             }
             None => {}
+        }
+        for other in &self.xemu_drive.others {
+            let name = if other.flatpak {
+                "the Flatpak xemu".to_string()
+            } else {
+                format!("xemu at {}", other.program.display())
+            };
+            let drive = other.drive.as_ref().map_or_else(
+                || "no virtual hard drive named in its settings".to_string(),
+                |drive| drive.display().to_string(),
+            );
+            ui.label(format!(
+                "Also found: {name}, not used by Play. Its own drive: {drive}"
+            ));
+        }
+        if !self.xemu_drive.others.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "Each xemu keeps its Xbox saves in its own drive. Choose which one Play \
+                     uses in Emulator Setup; nothing is moved or merged between drives.",
+                )
+                .weak(),
+            );
         }
         if let Some(changed) = &self.xemu_drive.changed {
             ui.label(egui::RichText::new(changed).strong());
