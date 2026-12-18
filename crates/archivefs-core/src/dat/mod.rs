@@ -39,6 +39,7 @@ pub mod archive;
 pub mod audit;
 pub mod authority;
 pub mod auto_identify;
+pub mod bulk_verify;
 pub mod catalogue_recognition;
 pub mod catalogue_selection;
 pub mod catalogue_status;

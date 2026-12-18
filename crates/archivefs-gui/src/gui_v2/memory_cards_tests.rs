@@ -226,3 +226,79 @@ fn page_shows_the_card_its_saves_and_the_actions() {
     }
     assert!(!visible.contains("gba.srm"));
 }
+
+/// Where the tile headings land when the page is `width` wide.
+fn tile_positions(scene: &mut Scene, width: f32) -> (Vec<(String, egui::Pos2)>, String) {
+    fn collect(shape: &egui::epaint::Shape, found: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::epaint::Shape::Text(text) => {
+                found.push((text.galley.text().to_string(), text.pos));
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                shapes.iter().for_each(|shape| collect(shape, found))
+            }
+            _ => {}
+        }
+    }
+    scene.state.started = true;
+    let output = scene.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 1600.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut scene.state));
+        },
+    );
+    let mut found = Vec::new();
+    for clipped in output.shapes {
+        collect(&clipped.shape, &mut found);
+    }
+    let all = found
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (found, all)
+}
+
+#[test]
+fn tiles_wrap_into_rows_and_say_what_is_on_each_card() {
+    let mut scene = scene();
+    scene.state.refresh(&scene.ctx);
+    wait(&mut scene.state);
+    let row_of = |found: &[(String, egui::Pos2)], name: &str| {
+        found
+            .iter()
+            .find(|(text, _)| text == name)
+            .unwrap_or_else(|| panic!("no tile named {name}"))
+            .1
+    };
+    let (wide, text) = tile_positions(&mut scene, 1400.0);
+    assert!(text.contains("PlayStation (2)"), "{text}");
+    assert!(text.contains("1 save · 128 KB"), "{text}");
+    assert!(text.contains("Empty · 128 KB"), "{text}");
+    assert_eq!(
+        row_of(&wide, "empty").y,
+        row_of(&wide, "Test Save").y,
+        "two tiles fit side by side on a wide page"
+    );
+    let (narrow, _) = tile_positions(&mut scene, 330.0);
+    assert!(
+        row_of(&narrow, "Test Save").y > row_of(&narrow, "empty").y,
+        "a narrow page wraps the second tile onto its own row"
+    );
+}
+
+#[test]
+fn a_console_filter_hides_the_other_consoles_cards() {
+    let mut scene = scene();
+    scene.state.refresh(&scene.ctx);
+    wait(&mut scene.state);
+    scene.state.filter = Some(super::super::card_picture::CardLook::Vmu);
+    let (_, text) = tile_positions(&mut scene, 1400.0);
+    assert!(!text.contains("empty") && !text.contains("game"), "{text}");
+}
