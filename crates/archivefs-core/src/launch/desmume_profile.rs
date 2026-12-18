@@ -138,6 +138,9 @@ pub fn discover_desmume_profiles(roots: &DesmumeProfileDiscoveryRoots) -> Desmum
     }
     paths.sort();
     paths.dedup();
+    let paths =
+        crate::emulator_install_choice::prefer_chosen("DeSmuME", paths, |entry| entry.0.as_path());
+
     DesmumeProfileDiscovery {
         profiles: paths
             .into_iter()
@@ -284,5 +287,65 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(found.profiles.iter().filter(|p| p.eligible).count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod chosen_installation_tests {
+    use super::*;
+    use std::fs;
+
+    /// With two installations found, the one the player chose in Emulator
+    /// Setup is the only one a launch profile is offered for.
+    #[test]
+    fn the_chosen_installation_alone_is_offered_for_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut programs = Vec::new();
+        for name in ["first", "second"] {
+            let folder = directory.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("desmume");
+            fs::write(&program, b"x").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            programs.push(program);
+        }
+        let mut roots = DesmumeProfileDiscoveryRoots::from_environment();
+        roots.path_env = None;
+        roots.explicit_executables = programs.clone();
+        let offered = |roots: &DesmumeProfileDiscoveryRoots| -> Vec<String> {
+            discover_desmume_profiles(roots)
+                .profiles
+                .into_iter()
+                .map(|profile| profile.profile_id)
+                .collect()
+        };
+        let mentions = |ids: &[String], program: &Path| {
+            ids.iter()
+                .any(|id| id.contains(&program.display().to_string()))
+        };
+        let before = offered(&roots);
+        assert!(programs.iter().all(|program| mentions(&before, program)));
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "DeSmuME",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: programs[1].clone(),
+            }),
+        );
+        let chosen = offered(&roots);
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "DeSmuME",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: directory.path().join("gone"),
+            }),
+        );
+        let fallback = offered(&roots);
+        crate::emulator_install_choice::set_in_memory_for_test("DeSmuME", None);
+        assert_eq!(chosen.len(), 1);
+        assert!(mentions(&chosen, &programs[1]));
+        assert_eq!(fallback, before);
     }
 }

@@ -717,7 +717,17 @@ fn find_profile_paths(
     output.sort();
     output
 }
+/// The installation the player chose in Emulator Setup wins over every other
+/// one found; see [`crate::emulator_install_choice::prefer_chosen`].
 fn discover_executables(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExecutable> {
+    crate::emulator_install_choice::prefer_chosen(
+        "Amiberry",
+        discover_executables_all(roots),
+        |executable| &executable.path,
+    )
+}
+
+fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExecutable> {
     let mut values = roots.explicit_executables.clone();
     if let Some(path) = env::var_os("PATH") {
         for directory in env::split_paths(&path).take(128) {
@@ -1402,5 +1412,59 @@ mod tests {
         };
         assert!(partition.discovered.is_none());
         assert!(partition.warning.unwrap().contains("detection-only"));
+    }
+}
+
+#[cfg(test)]
+mod chosen_installation_tests {
+    use super::*;
+    use std::fs;
+
+    /// With two installations found, the one the player chose in Emulator
+    /// Setup is the only executable the launch is built for.
+    #[test]
+    fn the_chosen_installation_alone_is_offered_for_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut programs = Vec::new();
+        for name in ["first", "second"] {
+            let folder = directory.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("amiberry");
+            fs::write(&program, b"x").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            programs.push(program);
+        }
+        let mut roots = AmigaProfileDiscoveryRoots::from_environment().unwrap();
+        roots.explicit_executables = programs.clone();
+        let paths = |roots: &AmigaProfileDiscoveryRoots| -> Vec<PathBuf> {
+            discover_executables(roots)
+                .into_iter()
+                .map(|executable| executable.path)
+                .collect()
+        };
+        let before = paths(&roots);
+        assert!(programs.iter().all(|program| before.contains(program)));
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "Amiberry",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: programs[1].clone(),
+            }),
+        );
+        let chosen = paths(&roots);
+        // A chosen installation that has gone falls back to the adapter's rules.
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "Amiberry",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: directory.path().join("gone"),
+            }),
+        );
+        let fallback = paths(&roots);
+        crate::emulator_install_choice::set_in_memory_for_test("Amiberry", None);
+        assert_eq!(chosen, vec![programs[1].clone()]);
+        assert_eq!(fallback, before);
     }
 }
