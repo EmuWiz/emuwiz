@@ -385,6 +385,23 @@ pub fn plan_reaudit_for_game(
     Ok(plan_from_rows(rows, catalogues, true))
 }
 
+/// [`plan_reaudit_for_game`] for several library games, read once.
+pub fn plan_reaudit_for_games(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    archive_ids: &BTreeSet<i64>,
+) -> Result<ReauditPlan, String> {
+    let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    for id in archive_ids {
+        rows.extend(
+            db.saved_dat_evidence_status_for(catalogues, *id)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(plan_from_rows(rows, catalogues, true))
+}
+
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
@@ -501,6 +518,10 @@ pub struct FirstMatchScope<'a> {
     /// Only this library game. The person chose it, so it is read wherever
     /// it is, and although an earlier run listed it in no catalogue.
     pub game: Option<i64>,
+    /// Only these library games, chosen by the person (so read wherever they
+    /// are). Unlike `game`, a game already listed in no catalogue of the
+    /// current set, unchanged since, is not read again.
+    pub games: Option<&'a BTreeSet<i64>>,
     /// Plan games on network and archive-mounted storage too: only for a
     /// person who then confirms [`ReauditPlan::remote_included`].
     pub include_remote: bool,
@@ -542,6 +563,10 @@ pub struct FirstMatchPlan {
     /// Games without a saved result that cannot be matched now, by system
     /// and reason, in a stable order.
     pub waiting: Vec<FirstMatchWaiting>,
+    /// The same games one by one: `(system if known, reason)` per library id.
+    pub waiting_games: BTreeMap<i64, (Option<String>, FirstMatchWait)>,
+    /// The games counted in [`Self::not_listed`], by library id.
+    pub not_listed_games: BTreeSet<i64>,
     /// Games already checked against every catalogue of their system's
     /// current catalogue set and listed in none, unchanged since. Not read.
     pub not_listed: usize,
@@ -751,7 +776,10 @@ pub fn plan_first_matching_in(
     let old_locations = old_location_rows(&db, database_path, &archives)?;
     archives.retain(|archive| {
         let old = old_locations.contains(&archive.id);
-        if old && scope.game.is_none_or(|only| only == archive.id) {
+        if old
+            && scope.game.is_none_or(|only| only == archive.id)
+            && scope.games.is_none_or(|only| only.contains(&archive.id))
+        {
             first.old_locations += 1;
         }
         !old
@@ -766,16 +794,19 @@ pub fn plan_first_matching_in(
             .and_then(crate::canonical_platform_for_alias);
         if scope.platform.is_some_and(|only| platform != Some(only))
             || scope.game.is_some_and(|only| archive.id != only)
+            || scope.games.is_some_and(|only| !only.contains(&archive.id))
         {
             continue;
         }
         let saved_here = saved.get(&archive.id);
         // A game with any saved result that cannot be planned now is left to
         // the re-check; it is not "waiting" for a first match.
+        let game_id = archive.id;
         let mut wait = |key: (Option<String>, FirstMatchWait)| {
             if saved_here.is_some() {
                 first.already_checked += 1;
             } else {
+                first.waiting_games.insert(game_id, key.clone());
                 *waiting.entry(key).or_insert(0) += 1;
             }
         };
@@ -839,15 +870,20 @@ pub fn plan_first_matching_in(
             })
         {
             first.not_listed += 1;
+            first.not_listed_games.insert(archive.id);
             continue;
         }
         // Last, so what is left out here is exactly what including it reads.
-        let include_remote = scope.include_remote || scope.game.is_some();
+        let include_remote = scope.include_remote || scope.game.is_some() || scope.games.is_some();
         let cost = remote_cost(&archive.absolute_path, include_remote);
         let remote = cost.is_some();
         let size_bytes = cost.or(archive.size_bytes).or(on_disk.map(|m| m.len()));
         if remote && !include_remote {
             first.remote_skipped.add(size_bytes.unwrap_or(0));
+            first.waiting_games.insert(
+                archive.id,
+                (Some(platform.to_string()), FirstMatchWait::RemoteStorage),
+            );
             *waiting
                 .entry((Some(platform.to_string()), FirstMatchWait::RemoteStorage))
                 .or_insert(0) += 1;
