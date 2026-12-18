@@ -32,6 +32,14 @@ fn key(name: &str) -> String {
         "gba" => "gameboyadvance".into(),
         "gbc" => "gameboycolor".into(),
         "gb" => "gameboy".into(),
+        "ps2" => "playstation2".into(),
+        "ps3" => "playstation3".into(),
+        "psp" => "playstationportable".into(),
+        "vita" | "psvita" => "playstationvita".into(),
+        "3ds" => "nintendo3ds".into(),
+        "nds" | "ds" => "nintendods".into(),
+        "32x" => "sega32x".into(),
+        "gcn" | "gc" => "nintendogamecube".into(),
         "pcengine" | "turbografx16" => "pcengine".into(),
         _ => flat,
     }
@@ -51,10 +59,23 @@ pub(super) fn coverage(
     automated: &[String],
 ) -> Coverage {
     let auto_keys: Vec<String> = automated.iter().map(|s| key(s)).collect();
-    let is_auto = |name: &str| auto_keys.contains(&key(&short_of(name)));
+    let is_auto = |name: &str| {
+        let k = key(&short_of(name));
+        auto_keys.iter().any(|a| a == &k)
+    };
     let mut out = Coverage::default();
     let mut shown: Vec<String> = Vec::new();
+    // Two names are the same system when one is the other's start ("PC Engine" and
+    // "PC Engine - TurboGrafx 16"); long enough that "NES" can never match "SNES".
+    let same = |a: &str, b: &str| {
+        a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
+    };
     for (system, count) in known {
+        // Entries that name no real system ("all", a tool's info line) are not systems.
+        let name = system.trim();
+        if name.is_empty() || name.starts_with('[') || name.eq_ignore_ascii_case("all") {
+            continue;
+        }
         let short = short_of(system);
         if is_auto(system) {
             out.automated.push(short.clone());
@@ -71,11 +92,11 @@ pub(super) fn coverage(
     let mut seen: Vec<String> = Vec::new();
     for platform in library {
         let k = key(platform);
-        if k.is_empty() || seen.contains(&k) {
+        if k.is_empty() || k.starts_with("unknown") || seen.contains(&k) {
             continue;
         }
         seen.push(k.clone());
-        let covered = shown.contains(&k) || auto_keys.contains(&k);
+        let covered = shown.iter().any(|s| same(s, &k)) || auto_keys.iter().any(|a| same(a, &k));
         if !covered {
             out.manual.push(platform.clone());
         }
