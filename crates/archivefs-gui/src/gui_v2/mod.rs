@@ -3415,6 +3415,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        archivefs_core::identity_source::hashing::mark_interface_thread();
         self.mods.poll();
         copy_button::deliver_pending(ui.ctx());
         // Follow the running Flycast launch's listener (set when it starts,
