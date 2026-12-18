@@ -240,10 +240,14 @@ impl VmuListener {
         self.shared.connected.load(Ordering::Relaxed)
     }
 
-    /// "Live" only while pictures are arriving: never a made-up screen.
+    /// "Live" while a game is connected and has sent a picture (a game sets
+    /// the VMU screen once and leaves it, so the last picture is what the VMU
+    /// shows), or for a moment after one arrived. Never a made-up screen:
+    /// with no picture received, or the game gone, it is not live.
     pub fn live(&self, now: Instant) -> bool {
-        self.newest()
-            .is_some_and(|(_, at)| now.saturating_duration_since(at) <= LIVE_WITHIN)
+        self.newest().is_some_and(|(_, at)| {
+            self.connected() || now.saturating_duration_since(at) <= LIVE_WITHIN
+        })
     }
 }
 
@@ -446,8 +450,16 @@ mod tests {
         assert_eq!(listener.frames_received(), 2);
         let (newest, at) = listener.newest().unwrap();
         assert_eq!(newest, captured_frame());
+        // A game that set the screen once and keeps running is still live.
+        assert!(listener.live(at + Duration::from_secs(10)) && listener.connected());
+        // Once the game is gone the picture goes stale.
+        drop(link);
+        let gone = Instant::now() + Duration::from_secs(5);
+        while listener.connected() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!listener.connected());
         assert!(listener.live(at) && !listener.live(at + Duration::from_secs(10)));
-        assert!(listener.connected());
     }
 
     #[test]
@@ -465,5 +477,43 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!listener.connected() && listener.frames_received() == 0);
+    }
+
+    /// Manual check against a real running emulator, never run by default:
+    /// `VMU_PROBE_SECONDS=40 cargo test -p archivefs-core vmu_live::tests::real_emulator_probe -- --ignored --nocapture`
+    /// inside the emulator sandbox, with the emulator started as the launch
+    /// does (live screen switches on). Reports how many pictures arrived,
+    /// how many were different, and prints the last one.
+    #[test]
+    #[ignore = "needs a real emulator running in the sandbox"]
+    fn real_emulator_probe() {
+        let seconds: u64 = std::env::var("VMU_PROBE_SECONDS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(40);
+        let listener = VmuListener::start(FIRST_PORT).expect("port free");
+        let mut seen = std::collections::HashSet::new();
+        let end = Instant::now() + Duration::from_secs(seconds);
+        let mut live_at = None;
+        while Instant::now() < end {
+            if let Some((frame, at)) = listener.newest() {
+                seen.insert(frame.0);
+                if listener.live(Instant::now()) && live_at.is_none() {
+                    live_at = Some(at);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!(
+            "PROBE frames_received={} distinct_seen={} connected={} live_now={}",
+            listener.frames_received(),
+            seen.len(),
+            listener.connected(),
+            listener.live(Instant::now()),
+        );
+        if let Some((frame, _)) = listener.newest() {
+            println!("PROBE last picture:\n{}", frame.rows().join("\n"));
+        }
+        assert!(listener.frames_received() > 0, "no picture arrived");
     }
 }
