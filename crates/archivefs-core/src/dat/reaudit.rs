@@ -72,6 +72,11 @@ pub struct PoolCatalogue {
     pub source_id: String,
     pub display_name: String,
     pub sha256: String,
+    /// How authoritative its names are for naming: 0 for the primary
+    /// providers (No-Intro, Redump), 1 for the others, 2 added when the list
+    /// is a variant (Flux, Bitstream, ...). Lower names the game when
+    /// catalogues name one exact file differently.
+    pub rank: u8,
 }
 
 /// At most this many catalogues are matched together for one system. A
@@ -525,6 +530,9 @@ pub struct FirstMatchScope<'a> {
     /// Plan games on network and archive-mounted storage too: only for a
     /// person who then confirms [`ReauditPlan::remote_included`].
     pub include_remote: bool,
+    /// Also plan games inside archive mounts (Ratarmount) that are backed by
+    /// local archives. Real network storage and other FUSE mounts stay out.
+    pub archive_mounts: bool,
 }
 
 /// Games that wait for the same reason on the same system.
@@ -676,7 +684,7 @@ impl FirstMatchPlan {
 /// `Library::with_history_retiring` in the GUI, which applies the same two
 /// rules). Reads EmuWiz's own rename journals beside the database and, for
 /// rows of removed sources only, whether their old path still exists.
-fn old_location_rows(
+pub(crate) fn old_location_rows(
     db: &Database,
     database_path: &Path,
     archives: &[crate::PersistedArchive],
@@ -784,6 +792,12 @@ pub fn plan_first_matching_in(
         }
         !old
     });
+    // Archive mounts backed by local archives, looked at once for this plan.
+    let archive_mounts = scope.archive_mounts.then(|| {
+        let mut mounts = super::archive_mounts::ArchiveMounts::load();
+        mounts.probe(std::time::Duration::from_secs(3));
+        mounts
+    });
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
@@ -874,7 +888,12 @@ pub fn plan_first_matching_in(
             continue;
         }
         // Last, so what is left out here is exactly what including it reads.
-        let include_remote = scope.include_remote || scope.game.is_some() || scope.games.is_some();
+        let include_remote = scope.include_remote
+            || scope.game.is_some()
+            || scope.games.is_some()
+            || archive_mounts
+                .as_ref()
+                .is_some_and(|mounts| mounts.readable(&archive.absolute_path));
         let cost = remote_cost(&archive.absolute_path, include_remote);
         let remote = cost.is_some();
         let size_bytes = cost.or(archive.size_bytes).or(on_disk.map(|m| m.len()));
@@ -1054,10 +1073,12 @@ fn catalogues_for(
             not_eligible.push((platform.to_string(), name, why));
             continue;
         }
+        let rank = naming_rank(resolved.ecosystem, &name);
         pool.push(PoolCatalogue {
             source_id,
             display_name: name,
             sha256,
+            rank,
         });
     }
     pool.sort_by(|a, b| a.source_id.cmp(&b.source_id));
@@ -1615,7 +1636,10 @@ impl Seen {
 }
 
 const LISTED_MORE_THAN_ONCE: &str = " lists it more than once, or only in part";
-const CATALOGUES_DISAGREE: &str = "The catalogues disagree: ";
+/// A new wording on purpose: a disagreement saved before catalogues that name
+/// one exact file differently were settled by hash is not a definitive answer
+/// now, so those games are read once more.
+const CATALOGUES_DISAGREE: &str = "The catalogues name it differently: ";
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
@@ -1713,7 +1737,51 @@ enum Settled {
     Unsettled(String),
 }
 
-fn settle(seen: &[Seen], names: &[String]) -> Settled {
+/// See [`PoolCatalogue::rank`].
+fn naming_rank(ecosystem: super::model::DatEcosystem, name: &str) -> u8 {
+    use super::model::DatEcosystem as E;
+    let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
+    base + 2 * u8::from(name.contains('('))
+}
+
+/// When every catalogue that named the file matched it by SHA-1 or SHA-256 on
+/// the same read, the file is one exact dump whatever each list calls it: the
+/// names differ by naming convention, not identity. Then the catalogue of the
+/// best rank names it. Two equally ranked catalogues that name it differently
+/// stay a disagreement.
+fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
+    let mut best: Option<(u8, usize, &str)> = None;
+    let mut tied = false;
+    for (index, answer) in seen.iter().enumerate() {
+        match answer {
+            Seen::Verified(identity) => {
+                let DatVerificationState::VerifiedSingleMatch { algorithm } =
+                    &identity.verification_state
+                else {
+                    return None;
+                };
+                let name = identity.canonical.canonical_dat_name.as_deref()?;
+                if !["SHA-1", "SHA-256"].contains(&algorithm.as_str()) {
+                    return None;
+                }
+                let rank = *ranks.get(index)?;
+                match best {
+                    Some((r, _, other)) if r == rank => tied |= other != name,
+                    Some((r, ..)) if r < rank => {}
+                    _ => {
+                        best = Some((rank, index, name));
+                        tied = false;
+                    }
+                }
+            }
+            Seen::Probable(_) => return None,
+            _ => {}
+        }
+    }
+    best.filter(|_| !tied).map(|(_, index, _)| index)
+}
+
+fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     if let Some((index, Seen::Unsettled(why))) = seen
         .iter()
         .enumerate()
@@ -1737,6 +1805,23 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         })
         .collect();
     let distinct: BTreeSet<&Option<String>> = named.iter().map(|(_, name)| *name).collect();
+    if !distinct.contains(&None)
+        && distinct.len() > 1
+        && !one_release(seen)
+        && let Some(best) = best_named_by_exact_hash(seen, ranks)
+    {
+        let Seen::Verified(identity) = &seen[best] else {
+            unreachable!("only a verified answer is chosen");
+        };
+        let others_same_read = seen.iter().all(|s| match s {
+            Seen::Verified(other) => same_read(other, identity),
+            _ => true,
+        });
+        if !others_same_read {
+            return Settled::Unsettled("The file changed while it was being checked".into());
+        }
+        return Settled::Match(vec![best]);
+    }
     if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
             "{CATALOGUES_DISAGREE}{}",
@@ -2041,6 +2126,7 @@ fn run_pool_set(
         settled_notes: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
+    let ranks: Vec<u8> = group.pool.iter().map(|c| c.rank).collect();
     let remote: BTreeSet<i64> = set
         .iter()
         .filter(|item| item.remote)
@@ -2146,7 +2232,7 @@ fn run_pool_set(
     let mut not_listed = Vec::new();
     for (id, seen) in &screen.seen {
         let path = rows[id].clone();
-        match settle(seen, &names) {
+        match settle(seen, &names, &ranks) {
             Settled::Match(verified) => {
                 for index in verified {
                     to_save.entry(index).or_default().insert(*id, path.clone());

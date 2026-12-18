@@ -2441,6 +2441,34 @@ mod first_matching {
             );
         }
 
+        /// The same exact file under names that mean different releases to a
+        /// person (region, revision): the content is identical by SHA-1, so it
+        /// is verified, named by the primary provider's catalogue (No-Intro
+        /// before TOSEC). Two equally ranked catalogues stay a disagreement.
+        #[test]
+        fn one_exact_file_is_named_by_the_primary_catalogue_when_names_differ() {
+            let mut c = c64();
+            let one = |name: &str| vec![(name.to_string(), tape("same bytes"))];
+            c.dats[0].2 = one("Racer (USA)");
+            c.dats[1].2 = one("Racer (1991)(Pub)(JP)");
+            c.dats[2].2 = vec![("Unrelated Misc".to_string(), tape("misc"))];
+            c.dats[3].2 = vec![("Unrelated Sports".to_string(), tape("sports"))];
+            c.write();
+            // The second catalogue is the No-Intro one.
+            let second = c.f.dir.path().join("c64-arcade.dat");
+            let listing = std::fs::read_to_string(&second).unwrap();
+            std::fs::write(&second, listing.replace("TOSEC", "No-Intro")).unwrap();
+            c.f.add(31, "racer.tap", Some(&tape("same bytes")), Some(C64));
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let rows: Vec<(i64, String)> = c
+                .identity_rows()
+                .into_iter()
+                .filter(|(id, ..)| *id == 31)
+                .map(|(id, source, ..)| (id, source))
+                .collect();
+            assert_eq!(rows, vec![(31, "c64-arcade".into())], "{rows:?}");
+        }
+
         /// One file listed by two catalogues under different names: verified
         /// as the same file only when the names cannot mean different
         /// releases. Each catalogue's row keeps its own name, and the name to
@@ -2938,5 +2966,7 @@ fn one_game_recheck_after_a_rename_and_its_undo_keeps_only_matching_proof() {
 mod auto_pass;
 #[path = "reaudit/bulk.rs"]
 mod bulk;
+#[path = "reaudit/counts.rs"]
+mod counts;
 #[path = "reaudit/remote.rs"]
 mod remote;
