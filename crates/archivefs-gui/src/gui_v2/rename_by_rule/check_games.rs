@@ -30,6 +30,36 @@ pub(super) struct Summary {
     /// Plain reasons a game could not be checked, with how many.
     pub waiting: Vec<(String, usize)>,
     pub stopped: bool,
+    /// What the check found for each game that is still not named, so its row
+    /// can say plainly which case it is.
+    pub per_game: Vec<(PathBuf, GameOutcome)>,
+}
+
+/// Why a game is still without a catalogue name after a check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum GameOutcome {
+    /// Checked against its catalogue: no entry matches the file.
+    NotInCatalogue,
+    /// The file fits more than one catalogue entry; EmuWiz never guesses.
+    FitsSeveral,
+    /// Could not be checked, in plain words (a catalogue is missing, the
+    /// drive is away, ...).
+    Waiting(String),
+}
+
+impl GameOutcome {
+    /// The row's plain sentence.
+    pub fn row_text(&self) -> String {
+        match self {
+            Self::NotInCatalogue => {
+                "Checked: no catalogue entry matches this file, so it is not renamed".into()
+            }
+            Self::FitsSeveral => {
+                "Checked: the file fits more than one catalogue entry, so it is not renamed".into()
+            }
+            Self::Waiting(why) => format!("Could not be checked: {why}"),
+        }
+    }
 }
 
 impl Summary {
@@ -93,6 +123,16 @@ impl CheckGames {
         self.running
             .as_ref()
             .map(|r| (r.done.load(Ordering::Relaxed), r.total))
+    }
+
+    /// What the last check found for this game, if it was checked.
+    pub fn outcome_of(&self, path: &Path) -> Option<&GameOutcome> {
+        self.summary
+            .as_ref()?
+            .per_game
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, outcome)| outcome)
     }
 
     pub fn cancel(&self) {
@@ -222,16 +262,25 @@ fn check_now(
         asked: paths.len(),
         ..Default::default()
     };
-    for (_, id) in &ids {
+    for (path, id) in &ids {
         if cancel.load(Ordering::Relaxed) {
             summary.stopped = true;
             break;
         }
         done.fetch_add(1, Ordering::Relaxed);
         let Some(id) = *id else {
-            note_waiting(&mut summary, "it is not in the library".into());
+            let why = "it is not in the library".to_owned();
+            summary
+                .per_game
+                .push((path.clone(), GameOutcome::Waiting(why.clone())));
+            note_waiting(&mut summary, why);
             continue;
         };
+        let before = (
+            summary.verified,
+            summary.not_in_catalogue,
+            summary.need_choice,
+        );
         let first = plan_first_matching_in(
             database,
             &configured,
@@ -265,7 +314,21 @@ fn check_now(
             && first.already_checked == 0
             && let Some(waiting) = first.waiting.first()
         {
-            note_waiting(&mut summary, waiting_text(&waiting.wait));
+            let why = waiting_text(&waiting.wait);
+            summary
+                .per_game
+                .push((path.clone(), GameOutcome::Waiting(why.clone())));
+            note_waiting(&mut summary, why);
+        } else if summary.verified == before.0 {
+            if summary.need_choice > before.2 {
+                summary
+                    .per_game
+                    .push((path.clone(), GameOutcome::FitsSeveral));
+            } else if summary.not_in_catalogue > before.1 {
+                summary
+                    .per_game
+                    .push((path.clone(), GameOutcome::NotInCatalogue));
+            }
         }
     }
     Ok(summary)
@@ -375,6 +438,38 @@ mod tests {
             Summary::default().line(),
             "Nothing new was found for these games."
         );
+    }
+
+    #[test]
+    fn each_checked_game_says_which_case_it_is() {
+        let mut checks = CheckGames::default();
+        let missing = PathBuf::from("/g/a.dsk");
+        let none = PathBuf::from("/g/b.dsk");
+        checks.summary = Some(Summary {
+            per_game: vec![
+                (
+                    missing.clone(),
+                    GameOutcome::Waiting("no catalogue is set up for its system".into()),
+                ),
+                (none.clone(), GameOutcome::NotInCatalogue),
+            ],
+            ..Default::default()
+        });
+        assert!(
+            checks
+                .outcome_of(&missing)
+                .unwrap()
+                .row_text()
+                .contains("no catalogue is set up")
+        );
+        assert!(
+            checks
+                .outcome_of(&none)
+                .unwrap()
+                .row_text()
+                .starts_with("Checked: no catalogue entry matches")
+        );
+        assert!(checks.outcome_of(Path::new("/g/other.dsk")).is_none());
     }
 
     #[test]
