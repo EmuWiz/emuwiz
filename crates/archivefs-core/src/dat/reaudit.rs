@@ -525,6 +525,9 @@ pub struct FirstMatchScope<'a> {
     /// Plan games on network and archive-mounted storage too: only for a
     /// person who then confirms [`ReauditPlan::remote_included`].
     pub include_remote: bool,
+    /// Also plan games inside archive mounts (Ratarmount) that are backed by
+    /// local archives. Real network storage and other FUSE mounts stay out.
+    pub archive_mounts: bool,
 }
 
 /// Games that wait for the same reason on the same system.
@@ -784,6 +787,12 @@ pub fn plan_first_matching_in(
         }
         !old
     });
+    // Archive mounts backed by local archives, looked at once for this plan.
+    let archive_mounts = scope.archive_mounts.then(|| {
+        let mut mounts = super::archive_mounts::ArchiveMounts::load();
+        mounts.probe(std::time::Duration::from_secs(3));
+        mounts
+    });
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
@@ -874,7 +883,12 @@ pub fn plan_first_matching_in(
             continue;
         }
         // Last, so what is left out here is exactly what including it reads.
-        let include_remote = scope.include_remote || scope.game.is_some() || scope.games.is_some();
+        let include_remote = scope.include_remote
+            || scope.game.is_some()
+            || scope.games.is_some()
+            || archive_mounts
+                .as_ref()
+                .is_some_and(|mounts| mounts.readable(&archive.absolute_path));
         let cost = remote_cost(&archive.absolute_path, include_remote);
         let remote = cost.is_some();
         let size_bytes = cost.or(archive.size_bytes).or(on_disk.map(|m| m.len()));
