@@ -1167,6 +1167,32 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
             }
         }
     })?;
+    // An unchanged catalogue is hashed once per run of the program, not on
+    // every lookup. The key comes from the OPEN file (so it describes the
+    // bytes about to be read) and includes its inode, size, modification AND
+    // status-change times: ctime cannot be set by a program, so a file whose
+    // content changed cannot keep the same key. Any difference re-hashes.
+    let fingerprint = file.metadata().ok().map(|meta| {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    });
+    if let Some(key) = fingerprint
+        && key.2 <= max_bytes
+        && let Some(hex) = catalogue_digest_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+    {
+        return Ok(hex);
+    }
     let mut reader = file.take(max_bytes.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -1198,7 +1224,28 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
     }
+    if let Some(key) = fingerprint
+        && key.2 == total
+        && let Ok(mut cache) = catalogue_digest_cache().lock()
+    {
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, hex.clone());
+    }
     Ok(hex)
+}
+
+/// (device, inode, size, mtime s/ns, ctime s/ns) of a catalogue file -> its
+/// SHA-256, for files read in full. See [`bounded_sha256`].
+type CatalogueFingerprint = (u64, u64, u64, i64, i64, i64, i64);
+
+fn catalogue_digest_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<CatalogueFingerprint, String>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<CatalogueFingerprint, String>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 /// Resolve one explicit [`CatalogueRef`] to revalidated, parsed bytes.
