@@ -10,10 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use archivefs_core::dat::reaudit::{
-    FirstMatchScope, FirstMatchWait, ReauditCatalogues, ReauditLimits, ReauditReport,
-    plan_first_matching_in, plan_reaudit_for_game, run_reaudit,
-};
+use archivefs_core::dat::bulk_verify::GameVerdict;
 use archivefs_core::dat::rom_organisation::name_sources::{NO_VERIFIED_NAME, RuleRow};
 use eframe::egui;
 
@@ -45,6 +42,10 @@ pub(super) enum GameOutcome {
     /// Could not be checked, in plain words (a catalogue is missing, the
     /// drive is away, ...).
     Waiting(String),
+    /// No installed catalogue can check this game's system yet.
+    NeedsCatalogue(String),
+    /// An earlier check is out of date and could not be refreshed now.
+    Outdated(String),
 }
 
 impl GameOutcome {
@@ -58,6 +59,8 @@ impl GameOutcome {
                 "Checked: the file fits more than one catalogue entry, so it is not renamed".into()
             }
             Self::Waiting(why) => format!("Could not be checked: {why}"),
+            Self::NeedsCatalogue(why) => format!("Needs a catalogue: {why}"),
+            Self::Outdated(why) => format!("Check out of date: {why}. Check again"),
         }
     }
 }
@@ -200,28 +203,6 @@ pub(super) fn unchecked_paths(
         .collect()
 }
 
-/// A catalogue-less waiting reason in plain words.
-fn waiting_text(wait: &FirstMatchWait) -> String {
-    match wait {
-        FirstMatchWait::SystemUnknown => "its system is not known".into(),
-        FirstMatchWait::NoCatalogue => "no catalogue is set up for its system".into(),
-        FirstMatchWait::NeedsChoice { .. } => {
-            "more than one catalogue fits its system; choose one in Identify Games".into()
-        }
-        FirstMatchWait::CatalogueUnusable(_) => "its catalogue cannot be used right now".into(),
-        FirstMatchWait::FileUnavailable => {
-            "the file is missing or its drive is not connected".into()
-        }
-        FirstMatchWait::RemoteStorage => "it is on network storage".into(),
-    }
-}
-
-fn add_report(summary: &mut Summary, report: &ReauditReport) {
-    summary.verified += report.verified;
-    summary.not_in_catalogue += report.no_match;
-    summary.need_choice += report.ambiguous;
-}
-
 fn note_waiting(summary: &mut Summary, why: String) {
     match summary.waiting.iter_mut().find(|(w, _)| *w == why) {
         Some((_, n)) => *n += 1,
@@ -229,22 +210,19 @@ fn note_waiting(summary: &mut Summary, why: String) {
     }
 }
 
-/// The worker: for each game, first-time matching and the re-check of out of
-/// date saved results, through the ordinary engines. Reads the games, writes
-/// only the saved check results, and stops between games when cancelled.
+/// The worker: one bulk verification of exactly these games through the
+/// engine Identify Games uses. Each game is read against every usable
+/// installed catalogue together, games with current results are not read
+/// again, and only exact content matches are saved. It stops between sets
+/// when cancelled.
 fn check_now(
     database: &Path,
     paths: &[PathBuf],
     cancel: &AtomicBool,
     done: &AtomicUsize,
 ) -> Result<Summary, String> {
-    let catalogues = ReauditCatalogues::load_default()?;
-    let configured = catalogues.configured();
-    let trusted = archivefs_core::Config::load_default()
-        .ok()
-        .as_ref()
-        .map(archivefs_core::safe_read::TrustedRoots::from_config)
-        .unwrap_or_else(archivefs_core::safe_read::TrustedRoots::none);
+    let inputs = crate::gui_v2::game_dat_check::load_inputs()?;
+    let trusted = inputs.trusted.clone();
     let ids: Vec<(PathBuf, Option<i64>)> = {
         let db = archivefs_core::Database::open_read_only(database)
             .map_err(|error| error.to_string())?;
@@ -262,75 +240,56 @@ fn check_now(
         asked: paths.len(),
         ..Default::default()
     };
-    for (path, id) in &ids {
-        if cancel.load(Ordering::Relaxed) {
-            summary.stopped = true;
-            break;
-        }
-        done.fetch_add(1, Ordering::Relaxed);
-        let Some(id) = *id else {
-            let why = "it is not in the library".to_owned();
-            summary
-                .per_game
-                .push((path.clone(), GameOutcome::Waiting(why.clone())));
-            note_waiting(&mut summary, why);
-            continue;
-        };
-        let before = (
-            summary.verified,
-            summary.not_in_catalogue,
-            summary.need_choice,
-        );
-        let first = plan_first_matching_in(
-            database,
-            &configured,
-            &|platform| catalogues.for_platform(platform),
-            &|source| catalogues.resolve(source),
-            FirstMatchScope {
-                game: Some(id),
-                include_remote: true,
-                ..Default::default()
-            },
-        )?;
-        let again = plan_reaudit_for_game(database, &configured, id)?;
-        let mut ran = false;
-        for plan in [&first.plan, &again] {
-            if plan.games() == 0 {
-                continue;
-            }
-            ran = true;
-            let report = run_reaudit(
-                database,
-                plan,
-                &|source| catalogues.resolve(source),
-                &trusted,
-                cancel,
-                ReauditLimits::default(),
-                &|_| {},
-            )?;
-            add_report(&mut summary, &report);
-        }
-        if !ran
-            && first.already_checked == 0
-            && let Some(waiting) = first.waiting.first()
+    let wanted: std::collections::BTreeSet<i64> = ids.iter().filter_map(|(_, id)| *id).collect();
+    let progress = |event: archivefs_core::dat::reaudit::ReauditProgress| {
+        if let archivefs_core::dat::reaudit::ReauditProgress::SetStarted {
+            done: finished, ..
+        } = event
         {
-            let why = waiting_text(&waiting.wait);
-            summary
-                .per_game
-                .push((path.clone(), GameOutcome::Waiting(why.clone())));
-            note_waiting(&mut summary, why);
-        } else if summary.verified == before.0 {
-            if summary.need_choice > before.2 {
-                summary
-                    .per_game
-                    .push((path.clone(), GameOutcome::FitsSeveral));
-            } else if summary.not_in_catalogue > before.1 {
-                summary
-                    .per_game
-                    .push((path.clone(), GameOutcome::NotInCatalogue));
+            done.store(finished, Ordering::Relaxed);
+        }
+    };
+    let result = archivefs_core::dat::bulk_verify::verify_games(
+        database,
+        &wanted,
+        inputs.inventory.inputs(),
+        &trusted,
+        cancel,
+        &progress,
+    )?;
+    summary.stopped = result.stopped;
+    for (path, id) in &ids {
+        let outcome = match id.and_then(|id| result.games.get(&id)) {
+            None => Some(GameOutcome::Waiting("it is not in the library".into())),
+            Some(GameVerdict::Verified { .. }) => {
+                summary.verified += 1;
+                None
             }
+            Some(GameVerdict::NoMatchInInstalled) => {
+                summary.not_in_catalogue += 1;
+                Some(GameOutcome::NotInCatalogue)
+            }
+            Some(GameVerdict::NeedsChoice) => {
+                summary.need_choice += 1;
+                Some(GameOutcome::FitsSeveral)
+            }
+            Some(GameVerdict::NeedsCatalogue { reason }) => {
+                Some(GameOutcome::NeedsCatalogue(reason.clone()))
+            }
+            Some(GameVerdict::Outdated { reason }) => Some(GameOutcome::Outdated(reason.clone())),
+            Some(GameVerdict::NotChecked { reason }) => Some(GameOutcome::Waiting(reason.clone())),
+        };
+        if let Some(outcome) = outcome {
+            if let GameOutcome::Waiting(why)
+            | GameOutcome::NeedsCatalogue(why)
+            | GameOutcome::Outdated(why) = &outcome
+            {
+                note_waiting(&mut summary, why.clone());
+            }
+            summary.per_game.push((path.clone(), outcome));
         }
     }
+    done.store(paths.len(), Ordering::Relaxed);
     Ok(summary)
 }
 
