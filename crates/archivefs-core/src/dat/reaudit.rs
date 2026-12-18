@@ -77,6 +77,8 @@ pub struct PoolCatalogue {
     /// is a variant (Flux, Bitstream, ...). Lower names the game when
     /// catalogues name one exact file differently.
     pub rank: u8,
+    /// Lower-case file extensions of the entries the list holds.
+    pub kinds: BTreeSet<String>,
 }
 
 /// At most this many catalogues are matched together for one system. A
@@ -837,17 +839,27 @@ pub fn plan_first_matching_in(
                 &mut first.not_eligible,
             )
         });
-        let (source_id, catalogue_name, catalogue_sha, pool) = match catalogue {
+        let (source_id, catalogue_name, catalogue_sha, pool, kinds) = match catalogue {
             Ok(Choice::One {
                 source_id,
                 name,
                 sha256,
-            }) => (source_id.clone(), name.clone(), sha256.clone(), Vec::new()),
+                kinds,
+            }) => (
+                source_id.clone(),
+                name.clone(),
+                sha256.clone(),
+                Vec::new(),
+                kinds.clone(),
+            ),
             Ok(Choice::Set { pool, set_sha256 }) => (
                 catalogue_set_key(platform),
                 format!("{} catalogues for {platform}", pool.len()),
                 set_sha256.clone(),
                 pool.clone(),
+                pool.iter()
+                    .flat_map(|c| c.kinds.iter().cloned())
+                    .collect::<BTreeSet<String>>(),
             ),
             Err(why) => {
                 wait((Some(platform.to_string()), why.clone()));
@@ -860,6 +872,14 @@ pub fn plan_first_matching_in(
             sources.contains(&source_id) || pool.iter().any(|c| sources.contains(&c.source_id))
         }) {
             first.already_checked += 1;
+            continue;
+        }
+        // Nothing is read when no installed catalogue of the system could
+        // match this kind of file (a hard-disk image or an Amiga archive when
+        // the lists hold floppy images only): it waits as 'no catalogue
+        // available', with the import action, instead of costing a read.
+        if no_catalogue_lists_kind(&archive.absolute_path, &kinds) {
+            wait((Some(platform.to_string()), FirstMatchWait::NoCatalogue));
             continue;
         }
         // Disconnected storage, a deleted file, or a row the last scan found
@@ -967,6 +987,7 @@ enum Choice {
         source_id: String,
         name: String,
         sha256: String,
+        kinds: BTreeSet<String>,
     },
     /// Two or more, sorted by source id; `set_sha256` is their
     /// [`crate::database::CatalogueSet`] digest.
@@ -1027,6 +1048,7 @@ fn catalogues_for(
                 source_id,
                 name,
                 sha256,
+                kinds: rom_kinds(&resolved),
             });
         }
         Err(CatalogueResolveError::NoCatalogueForPlatform { .. }) => {
@@ -1074,11 +1096,13 @@ fn catalogues_for(
             continue;
         }
         let rank = naming_rank(resolved.ecosystem, &name);
+        let kinds = rom_kinds(&resolved);
         pool.push(PoolCatalogue {
             source_id,
             display_name: name,
             sha256,
             rank,
+            kinds,
         });
     }
     pool.sort_by(|a, b| a.source_id.cmp(&b.source_id));
@@ -1092,6 +1116,7 @@ fn catalogues_for(
                 source_id: only.source_id,
                 name: only.display_name,
                 sha256: only.sha256,
+                kinds: only.kinds,
             })
         }
         _ => {
@@ -1735,6 +1760,73 @@ enum Settled {
     NotListed(Box<PersistedLibraryDatIdentity>),
     /// No definitive answer; nothing is saved.
     Unsettled(String),
+}
+
+/// The lower-case extensions of the entries a catalogue lists.
+fn rom_kinds(resolved: &ResolvedCatalogue) -> BTreeSet<String> {
+    resolved
+        .parsed
+        .games
+        .iter()
+        .flat_map(|game| &game.roms)
+        .filter_map(|rom| {
+            Path::new(&rom.name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// File kinds that hold a whole installed game or a set of disks and that no
+/// floppy or cartridge list covers: when a system's lists name none of them,
+/// reading such a file can only end undecided. Other kinds are never refused
+/// here: a list may name a ROM `.gb` where the file is `.gbc`, and matching
+/// is by content.
+const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
+    "hdf", "lha", "lzh", "dim", "xdf", "d88", "d77", "hdm", "2hd",
+];
+
+/// Whether `path` is of a kind no catalogue of its system lists (see
+/// [`KINDS_NEEDING_THEIR_OWN_LIST`]); `kinds` are the extensions the lists
+/// hold. An empty set (a list read no entries) refuses nothing.
+pub(crate) fn no_catalogue_lists_kind(path: &Path, kinds: &BTreeSet<String>) -> bool {
+    let Some(ext) = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if kinds.is_empty() {
+        return false;
+    }
+    if ext == "zip" {
+        // Only the directory at the end of the zip is read, not its members.
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        let Ok(zip) = zip::ZipArchive::new(std::io::BufReader::new(file)) else {
+            return false;
+        };
+        let mut seen = false;
+        for name in zip.file_names() {
+            // A member name that cannot be read is not judged: read the file.
+            let Ok(name) = name else {
+                return false;
+            };
+            let Some(member) = Path::new(&*name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            else {
+                return false;
+            };
+            if kinds.contains(&member) || !KINDS_NEEDING_THEIR_OWN_LIST.contains(&member.as_str()) {
+                return false;
+            }
+            seen = true;
+        }
+        return seen;
+    }
+    KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext)
 }
 
 /// See [`PoolCatalogue::rank`].

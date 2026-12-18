@@ -715,7 +715,9 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     for (why, n) in &a.waiting {
         let why = match why {
             WaitingFor::SystemKnown => "system not known yet",
-            WaitingFor::Catalogue => "no usable catalogue for their system",
+            WaitingFor::Catalogue => {
+                "no catalogue available for this kind of game, nothing is read"
+            }
             WaitingFor::FileAccess => "file not reachable now",
             WaitingFor::NetworkStorage => "on network storage or an archive mount not ready",
         };
@@ -757,7 +759,7 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         }
         if let Some(n) = b.waiting.get(&WaitingFor::Catalogue) {
             why.push(format!(
-                "{} need a catalogue: add one under Sources and Providers",
+                "{} have no catalogue available for their system or kind of file: import one under Sources and Providers (nothing is read until one lists them)",
                 count(*n)
             ));
         }
