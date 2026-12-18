@@ -39,6 +39,7 @@ pub mod archive;
 pub mod audit;
 pub mod authority;
 pub mod auto_identify;
+pub mod bulk_verify;
 pub mod catalogue_recognition;
 pub mod catalogue_selection;
 pub mod catalogue_status;
@@ -81,7 +82,6 @@ pub mod parser;
 pub mod parsers;
 pub mod platform_discovery;
 pub mod policy;
-pub mod bulk_verify;
 pub mod reaudit;
 #[cfg(test)]
 mod regression;
