@@ -51,6 +51,7 @@ mod environment;
 mod equivalent_duplicates;
 mod error_summary;
 mod folder_check;
+mod frame_watch;
 mod game_cheats;
 mod game_dat_check;
 mod game_detail_blue;
@@ -541,6 +542,7 @@ pub(super) struct App {
     artwork: Artwork,
     imagery: imagery::Imagery,
     load_job: Option<u64>,
+    frame_watch: Option<frame_watch::FrameWatch>,
     /// The `load_job` when it is a folder scan (a catalogue writer), so the
     /// native Sources page refuses its own writers meanwhile (Night Watch S06-04).
     scan_job: Option<u64>,
@@ -750,6 +752,7 @@ impl App {
             artwork: Artwork::start(context),
             imagery: imagery::Imagery::default(),
             load_job: None,
+            frame_watch: None,
             scan_job: None,
             artwork_job: None,
             artwork_totals: activity::ArtworkTotals::default(),
@@ -3416,6 +3419,28 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         archivefs_core::identity_source::hashing::mark_interface_thread();
+        // A frame that stalls says where it was (never in tests).
+        if !cfg!(test) {
+            let action = ui.input(|input| {
+                if input.pointer.any_released() {
+                    Some("click")
+                } else if input.viewport().close_requested() {
+                    Some("close")
+                } else if input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+                {
+                    Some("key press")
+                } else {
+                    None
+                }
+            });
+            let section = self.router.current.section();
+            self.frame_watch
+                .get_or_insert_with(frame_watch::FrameWatch::of_this_thread)
+                .begin(|| format!("{section:?}"), action);
+        }
         self.mods.poll();
         copy_button::deliver_pending(ui.ctx());
         // Follow the running Flycast launch's listener (set when it starts,
@@ -3526,6 +3551,9 @@ impl eframe::App for App {
         self.simple.paint_focus_ring(ui.ctx());
         self.ask_wizzy(ui.ctx());
         self.finish_frame();
+        if let Some(watch) = &self.frame_watch {
+            watch.end();
+        }
     }
 }
 
