@@ -511,6 +511,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/combine_records.rs", 11),
     // Read-only count of games per system for the Catalogues page; it plans nothing.
     ("database/library_platforms.rs", 1),
+    // Title-only changes: every statement reads BY ID; an installed game is refused before
+    // any change (a library load takes its title from the install record).
+    ("database/library_titles.rs", 3),
     ("database/tosec_disk_identity.rs", 1),
     ("lib.rs", 1),
 ];

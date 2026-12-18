@@ -192,6 +192,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         database_recovery: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
+        title_history: Default::default(),
         link_repair_history: Default::default(),
         recently_played: Default::default(),
         play_history: Default::default(),

@@ -82,6 +82,7 @@ pub mod confirmed_folders;
 mod discovery_import;
 mod installed_games;
 mod library_platforms;
+pub mod library_titles;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
