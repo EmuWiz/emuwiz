@@ -138,6 +138,11 @@ impl AmigaProfileDiscoveryRoots {
             explicit_executables: crate::emulator_install_choice::chosen_programs("Amiberry")
                 .into_iter()
                 .map(|path| (AmigaEmulatorKind::Amiberry, path))
+                .chain(
+                    crate::emulator_install_choice::chosen_programs("FS-UAE")
+                        .into_iter()
+                        .map(|path| (AmigaEmulatorKind::FsUae, path)),
+                )
                 .collect(),
             known_version_outputs: BTreeMap::new(),
         })
@@ -723,11 +728,21 @@ fn find_profile_paths(
 /// The installation the player chose in Emulator Setup wins over every other
 /// one found; see [`crate::emulator_install_choice::prefer_chosen`].
 fn discover_executables(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExecutable> {
-    crate::emulator_install_choice::prefer_chosen(
-        "Amiberry",
-        discover_executables_all(roots),
+    // Each emulator has its own choice: choosing an Amiberry must never take
+    // FS-UAE away, and the other way round.
+    let (amiberry, fs_uae): (Vec<_>, Vec<_>) = discover_executables_all(roots)
+        .into_iter()
+        .partition(|executable| executable_kind(executable) == AmigaEmulatorKind::Amiberry);
+    let mut executables =
+        crate::emulator_install_choice::prefer_chosen("Amiberry", amiberry, |executable| {
+            &executable.path
+        });
+    executables.extend(crate::emulator_install_choice::prefer_chosen(
+        "FS-UAE",
+        fs_uae,
         |executable| &executable.path,
-    )
+    ));
+    executables
 }
 
 fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExecutable> {
@@ -1451,6 +1466,8 @@ mod chosen_installation_tests {
             discover_executables(roots)
                 .into_iter()
                 .map(|executable| executable.path)
+                // An FS-UAE found on the system is not Amiberry's to remove.
+                .filter(|path| path.ends_with("amiberry"))
                 .collect()
         };
         let before = paths(&roots);
@@ -1473,5 +1490,75 @@ mod chosen_installation_tests {
         crate::emulator_install_choice::set_in_memory_for_test("Amiberry", None);
         assert_eq!(chosen, vec![programs[1].clone()]);
         assert_eq!(fallback, before);
+    }
+}
+
+#[cfg(test)]
+mod chosen_per_emulator_tests {
+    use super::*;
+    use std::fs;
+
+    /// Choosing an Amiberry or an FS-UAE narrows only that emulator.
+    #[test]
+    fn a_choice_for_one_amiga_emulator_leaves_the_other_usable() {
+        let _guard = crate::emulator_install_choice::test_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let programs: Vec<PathBuf> = ["a/amiberry", "b/amiberry", "a/fs-uae", "b/fs-uae"]
+            .iter()
+            .map(|name| {
+                let program = directory.path().join(name);
+                fs::create_dir_all(program.parent().unwrap()).unwrap();
+                fs::write(&program, b"x").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                program
+            })
+            .collect();
+        let mut roots = AmigaProfileDiscoveryRoots::from_environment().unwrap();
+        roots.explicit_executables = programs
+            .iter()
+            .enumerate()
+            .map(|(index, program)| {
+                let kind = if index < 2 {
+                    AmigaEmulatorKind::Amiberry
+                } else {
+                    AmigaEmulatorKind::FsUae
+                };
+                (kind, program.clone())
+            })
+            .collect();
+        let offered = |roots: &AmigaProfileDiscoveryRoots| -> Vec<PathBuf> {
+            discover_executables(roots)
+                .into_iter()
+                .map(|executable| executable.path)
+                .filter(|path| programs.contains(path))
+                .collect()
+        };
+        let choose = |emulator: &str, program: Option<&PathBuf>| {
+            crate::emulator_install_choice::set_in_memory_for_test(
+                emulator,
+                program.map(|path| crate::emulator_install_choice::Choice::Path {
+                    path: path.clone(),
+                }),
+            );
+        };
+        choose("Amiberry", Some(&programs[1]));
+        let amiberry_chosen = offered(&roots);
+        choose("FS-UAE", Some(&programs[3]));
+        let both_chosen = offered(&roots);
+        choose("Amiberry", None);
+        choose("FS-UAE", None);
+        assert_eq!(
+            amiberry_chosen,
+            vec![
+                programs[1].clone(),
+                programs[2].clone(),
+                programs[3].clone()
+            ]
+        );
+        assert_eq!(both_chosen, vec![programs[1].clone(), programs[3].clone()]);
     }
 }
