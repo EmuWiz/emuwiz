@@ -206,6 +206,11 @@ impl App {
                     open_setup = true;
                 }
             });
+            // The automated tools being unavailable never hides what else can be done.
+            ui.add_space(kit::GAP);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.research_coverage_panel(ui));
             if open_setup {
                 self.open_ai_providers();
             }
@@ -321,22 +326,11 @@ impl App {
                 }
             }
         });
-        let others: Vec<&str> = r
-            .systems
-            .iter()
-            .filter(|(id, supported, _)| !*supported || !SYSTEMS.iter().any(|s| s.0 == id))
-            .map(|(id, _, _)| id.as_str())
-            .collect();
-        if !others.is_empty() {
-            wrapped(
-                ui,
-                format!("Not supported yet: {}.", others.join(", ")),
-                kit::SMALL,
-            );
-        }
+        self.research_coverage_panel(ui);
+        let r = &mut self.rosetta;
         wrapped(
             ui,
-            "Choose the system above. Only systems with a disassembler and emulator tools can be researched; the others are not wired in yet.",
+            "Choose a system above for automated investigation. Every other system is listed below with the best help available.",
             kit::SMALL,
         );
 
