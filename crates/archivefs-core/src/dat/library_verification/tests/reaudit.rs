@@ -2938,5 +2938,7 @@ fn one_game_recheck_after_a_rename_and_its_undo_keeps_only_matching_proof() {
 mod auto_pass;
 #[path = "reaudit/bulk.rs"]
 mod bulk;
+#[path = "reaudit/counts.rs"]
+mod counts;
 #[path = "reaudit/remote.rs"]
 mod remote;
