@@ -2189,7 +2189,7 @@ fn slice2a_tab_reveals_every_settings_control_at_the_hardest_setting() {
             let (context, mut app, size) = settings_2a(blue, SMALL, 1.6, hints);
             let mut seen = 0;
             let mut last = None;
-            for step in 0..48 {
+            for step in 0..56 {
                 if reverse {
                     shift_tab(&context, &mut app, size);
                 } else {
