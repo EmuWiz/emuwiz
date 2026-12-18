@@ -644,6 +644,8 @@ pub(super) struct App {
     duckstation_history: history_duckstation::State,
     /// Boxed: `App` values are large and some tests hold several on one stack.
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
+    /// Library title changes, listed on History with their own Undo.
+    title_history: Box<rename_by_rule::titles::TitleHistory>,
     /// Link repairs (Library files check → Repair links), with Undo.
     link_repair_history: Box<history_link_repair::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
@@ -835,6 +837,7 @@ impl App {
             database_recovery: Default::default(),
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
+            title_history: Default::default(),
             link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),

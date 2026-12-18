@@ -237,6 +237,8 @@ pub(super) struct RuleState {
     /// Games taken out of this rename with their checkbox; Apply and its
     /// approval cover only the others.
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
+    /// Title-only changes for games in read-only collection archives.
+    pub(super) titles: titles::Titles,
     /// The page of the preview on show (rows are drawn a page at a time).
     pub page: usize,
     /// The "Rename N files?" question is open.
@@ -329,6 +331,7 @@ impl RuleState {
             || self.rechecking.is_some()
             || self.permissions.busy()
             || self.check_games.busy()
+            || self.titles.busy()
     }
 
     fn locations(
@@ -367,7 +370,10 @@ impl RuleState {
         let source = self.source();
         let overrides = self.overrides.clone();
         let with_folder = self.with_folder;
-        let control = std::sync::Arc::new(PreviewControl::default());
+        let control = std::sync::Arc::new(PreviewControl {
+            collection_mounts: archivefs_core::dat::archive_mounts::ArchiveMounts::load(),
+            ..Default::default()
+        });
         self.control = Some(control.clone());
         self.total = games.len();
         self.page = 0;
@@ -620,11 +626,17 @@ impl RuleState {
         if let Some(line) = self.poll_permissions() {
             self.message = Some(line);
         }
+        if let Some(changed) = self.poll_title_changes() {
+            return Some(changed);
+        }
         if let Some(receiver) = &self.previewing {
             let mut finished = false;
             loop {
                 match receiver.try_recv() {
-                    Ok(PreviewMsg::Rows(chunk)) => self.rows.extend(chunk),
+                    Ok(PreviewMsg::Rows(mut chunk)) => {
+                        chunk.iter_mut().for_each(titles::hold_back_file_rename);
+                        self.rows.extend(chunk);
+                    }
                     Ok(PreviewMsg::Done) | Err(TryRecvError::Disconnected) => {
                         finished = true;
                         break;
@@ -1227,6 +1239,7 @@ fn needs_review(row: &RuleRow) -> bool {
 
 mod check_games;
 mod permissions;
+pub(super) mod titles;
 mod view;
 pub(super) use view::{setup_open, show_rule_card};
 
@@ -1381,6 +1394,60 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         panic!("worker did not finish");
+    }
+
+    /// A game in a collection archive is never offered a file rename; its
+    /// title can be changed, the file stays, and the change is recorded.
+    #[test]
+    fn a_collection_archive_game_gets_a_title_and_keeps_its_file() {
+        use archivefs_core::library_titles::{TitleState, title_receipts};
+        let (f, games) = fixture(&[("ratarmount", "gamez.nes"), ("", "plain_FINAL.nes")]);
+        let inside = games[0].path.clone();
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "z".into();
+        state.replace = " Z".into();
+        state.start_preview(games);
+        wait(&mut state);
+        let row = state.rows.iter().find(|r| r.source == inside).unwrap();
+        assert!(row.preview.is_err(), "no file rename is offered");
+        assert_eq!(state.ready_count(), 0);
+        // The rule itself offers a bulk title; no file is offered for rename.
+        let pending = titles::pending(&state.rows, &state.excluded, state.kind, &state.titles);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].2.text(), "game Z");
+
+        state
+            .titles
+            .typed
+            .insert(inside.clone(), "Game Z (USA)".into());
+        state.start_title_changes();
+        // The changed games are reported on the poll that collects the change,
+        // while the refreshed preview is still being built.
+        let mut changed = None;
+        for _ in 0..2400 {
+            changed = changed.or(state.poll());
+            if !state.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(changed, Some(vec![inside.clone()]));
+        assert!(inside.exists());
+        let db = archivefs_core::Database::open_read_only(&f.database).unwrap();
+        let title = db
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.absolute_path == inside)
+            .unwrap()
+            .display_name;
+        assert_eq!(title, "Game Z (USA)");
+        let row = state.rows.iter().find(|r| r.source == inside).unwrap();
+        assert_eq!(row.title, "Game Z (USA)");
+        let receipts = title_receipts(&f.temp.path().join("title-changes"));
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].state, TitleState::Applied);
     }
 
     fn state_for(f: &Fixture) -> RuleState {

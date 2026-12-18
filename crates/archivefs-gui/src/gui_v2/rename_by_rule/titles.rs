@@ -1,0 +1,521 @@
+//! Library titles for games whose files cannot be renamed because they are
+//! read in place from a collection archive. Only the title EmuWiz shows
+//! changes; the archive, the file name inside it, saves, artwork and launch
+//! paths stay. History keeps each change and can undo it.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use archivefs_core::dat::archive_mounts::ArchiveMounts;
+use archivefs_core::dat::rom_organisation::name_sources::{
+    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NO_VERIFIED_NAME, RuleRow,
+};
+use archivefs_core::library_titles::{
+    TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
+    default_title_receipt_dir, title_receipts,
+};
+use eframe::egui;
+
+use super::{RuleKind, RuleState};
+use crate::ui::neon;
+use crate::ui::page_kit;
+use crate::ui::theme::blue;
+
+/// Whether `path` is inside an archive mount. The mount list is re-read at
+/// most every 30 seconds, not for every row of every frame.
+pub(super) fn inside_collection_archive(path: &Path) -> bool {
+    #[cfg(test)]
+    if path.to_string_lossy().contains("/ratarmount/") {
+        return true;
+    }
+    static MOUNTS: Mutex<Option<(Instant, ArchiveMounts)>> = Mutex::new(None);
+    let mut guard = MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(30))
+    {
+        *guard = Some((Instant::now(), ArchiveMounts::load()));
+    }
+    guard.as_ref().is_some_and(|(_, m)| m.covers(path))
+}
+
+/// A game in a collection archive is never offered a file rename. A game
+/// still waiting for a catalogue check keeps saying so, so it can be checked.
+pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
+    if inside_collection_archive(&row.source)
+        && row.preview.as_ref().err().map(String::as_str) != Some(NO_VERIFIED_NAME)
+    {
+        row.preview = Err(IN_COLLECTION_ARCHIVE.into());
+    }
+}
+
+/// The one catalogue name proved against the game's own file, if exactly one.
+fn verified_name(row: &RuleRow) -> Option<&CandidateName> {
+    // The row's own recheck reads the file and hands back a proved candidate.
+    if let Some(rechecked) = row
+        .proposed
+        .as_ref()
+        .filter(|c| c.status == CandidateStatus::Applicable && c.audited.is_some())
+    {
+        return Some(rechecked);
+    }
+    let mut proved = row
+        .candidates
+        .iter()
+        .filter(|c| c.status == CandidateStatus::Applicable);
+    let first = proved.next()?;
+    proved
+        .all(|other| other.stem == first.stem)
+        .then_some(first)
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum NewTitle {
+    /// Typed by the person for this game.
+    Typed(String),
+    /// Made by the person's rule (find and replace, template, tidy).
+    Rule(String),
+    /// An exact catalogue name proved against the file.
+    Verified(CandidateName),
+    /// A catalogue name not proved against the file, accepted by the person.
+    Suggested(CandidateName),
+}
+
+impl NewTitle {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Typed(title) | Self::Rule(title) => title,
+            Self::Verified(candidate) | Self::Suggested(candidate) => &candidate.stem,
+        }
+    }
+
+    pub(super) fn source_words(&self) -> &'static str {
+        match self {
+            Self::Typed(_) => "typed by you",
+            Self::Rule(_) => "made by your rule",
+            Self::Verified(_) => "verified catalogue name",
+            Self::Suggested(_) => "suggested catalogue name, not verified",
+        }
+    }
+}
+
+/// The one catalogue name for a game that is not proved against its file.
+pub(super) fn suggestion(row: &RuleRow) -> Option<&CandidateName> {
+    if verified_name(row).is_some() {
+        return None;
+    }
+    let first = row.candidates.first()?;
+    row.candidates
+        .iter()
+        .all(|other| other.stem == first.stem)
+        .then_some(first)
+        .filter(|c| c.stem != row.title)
+}
+
+/// What would change for one row, if anything. A typed title wins, then the
+/// person's rule, then a verified name, then a suggestion they accepted.
+pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Option<NewTitle> {
+    if !inside_collection_archive(&row.source) {
+        return None;
+    }
+    // A catalogue candidate carries its audit; a rule's result does not.
+    let rule = row
+        .proposed
+        .as_ref()
+        .filter(|c| kind != RuleKind::Catalogue && c.audited.is_none());
+    let new = if let Some(title) = titles.typed.get(&row.source) {
+        NewTitle::Typed(title.clone())
+    } else if let Some(candidate) = rule {
+        NewTitle::Rule(candidate.stem.clone())
+    } else if let Some(candidate) = verified_name(row) {
+        NewTitle::Verified(candidate.clone())
+    } else if titles.accepted.contains(&row.source) {
+        NewTitle::Suggested(suggestion(row)?.clone())
+    } else {
+        return None;
+    };
+    (new.text() != row.title).then_some(new)
+}
+
+#[derive(Default)]
+pub(super) struct Titles {
+    pub typed: HashMap<PathBuf, String>,
+    /// Rows whose unverified catalogue suggestion the person chose to use.
+    pub accepted: HashSet<PathBuf>,
+    /// The row whose title is being typed, and the text so far.
+    pub editing: Option<(PathBuf, String)>,
+    pub confirming: bool,
+    running: Option<Receiver<Result<(TitleApplied, Vec<(PathBuf, String)>), String>>>,
+}
+
+impl Titles {
+    pub fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+}
+
+/// The rows a title change would touch now.
+pub(super) fn pending(
+    rows: &[RuleRow],
+    excluded: &HashSet<PathBuf>,
+    kind: RuleKind,
+    titles: &Titles,
+) -> Vec<(PathBuf, String, NewTitle)> {
+    rows.iter()
+        .filter(|row| !excluded.contains(&row.source))
+        .filter_map(|row| {
+            Some((
+                row.source.clone(),
+                row.title.clone(),
+                new_title(row, kind, titles)?,
+            ))
+        })
+        .collect()
+}
+
+fn receipt_dir(journals: &Path) -> PathBuf {
+    // Beside the rename journals, in the same data folder.
+    journals.parent().map_or_else(
+        || journals.join("title-changes"),
+        |p| p.join("title-changes"),
+    )
+}
+
+/// Applies on a worker. No game file is opened: a title needs none.
+fn apply(
+    database: &Path,
+    receipts: &Path,
+    changes: Vec<(PathBuf, String, NewTitle)>,
+) -> Result<(TitleApplied, Vec<(PathBuf, String)>), String> {
+    let requests: Vec<TitleRequest> = changes
+        .into_iter()
+        .map(|(path, seen_title, new)| {
+            let new_title = new.text().to_owned();
+            let origin = match new {
+                NewTitle::Typed(_) | NewTitle::Rule(_) => TitleOrigin::Manual,
+                NewTitle::Verified(c) => TitleOrigin::VerifiedCatalogue(c.label),
+                NewTitle::Suggested(c) => TitleOrigin::SuggestedCatalogue(c.label),
+            };
+            TitleRequest {
+                path,
+                seen_title,
+                new_title,
+                origin,
+            }
+        })
+        .collect();
+    let mut db = archivefs_core::Database::open_or_create(database).map_err(|e| e.to_string())?;
+    let done = db.apply_title_changes(receipts, &requests)?;
+    let applied = requests
+        .into_iter()
+        .filter(|r| !done.skipped.iter().any(|(path, _)| *path == r.path))
+        .map(|r| (r.path, r.new_title))
+        .collect();
+    Ok((done, applied))
+}
+
+impl RuleState {
+    pub(super) fn start_title_changes(&mut self) {
+        let changes = pending(&self.rows, &self.excluded, self.kind, &self.titles);
+        if changes.is_empty() || self.busy() {
+            return;
+        }
+        let (database, journals, _) = match self.locations() {
+            Ok(paths) => paths,
+            Err(reason) => {
+                self.message = Some(reason);
+                return;
+            }
+        };
+        let receipts = receipt_dir(&journals);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send(apply(&database, &receipts, changes));
+        });
+        self.titles.running = Some(receiver);
+    }
+
+    /// Collects a finished title change; returns the games whose titles
+    /// changed (the caller reloads the library).
+    pub(super) fn poll_title_changes(&mut self) -> Option<Vec<PathBuf>> {
+        let result = match self.titles.running.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("The title change stopped unexpectedly.".into()),
+        };
+        self.titles.running = None;
+        match result {
+            Ok((done, applied)) => {
+                let mut line = format!(
+                    "Changed {} library title{}. Files were not touched. Undo is in History.",
+                    done.changed,
+                    if done.changed == 1 { "" } else { "s" }
+                );
+                if let Some((_, why)) = done.skipped.first() {
+                    line += &format!(" {} left as they were: {why}", done.skipped.len());
+                }
+                for (path, title) in &applied {
+                    self.titles.typed.remove(path);
+                    self.titles.accepted.remove(path);
+                    for game in self.last_games.iter_mut().filter(|g| g.path == *path) {
+                        game.title = title.clone();
+                    }
+                }
+                let games = self.last_games.clone();
+                self.start_preview(games);
+                self.message = Some(line);
+                Some(applied.into_iter().map(|(path, _)| path).collect())
+            }
+            Err(reason) => {
+                self.message = Some(reason);
+                None
+            }
+        }
+    }
+}
+
+/// The "New name" cell of a game in a collection archive. Returns true when
+/// the person asked to type a title.
+pub(super) fn cell(
+    ui: &mut egui::Ui,
+    row: &RuleRow,
+    new: Option<&NewTitle>,
+    checked: Option<&str>,
+) -> bool {
+    ui.vertical(|ui| {
+        match new {
+            Some(new) => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Title: {}", new.text()))
+                            .size(page_kit::BODY)
+                            .strong()
+                            .color(blue::PRIMARY_TEXT),
+                    )
+                    .wrap(),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Title only, the file keeps its name ({})",
+                        new.source_words()
+                    ))
+                    .size(page_kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+                );
+            }
+            None => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Title: {}. {IN_COLLECTION_ARCHIVE}",
+                            row.title
+                        ))
+                        .size(page_kit::SMALL)
+                        .color(blue::DIM_TEXT),
+                    )
+                    .wrap(),
+                );
+                if let Some(candidate) = suggestion(row) {
+                    ui.label(
+                        egui::RichText::new(format!("Suggested, not verified: {}", candidate.stem))
+                            .size(page_kit::SMALL),
+                    );
+                }
+                if let Some(checked) = checked {
+                    ui.label(egui::RichText::new(checked).size(page_kit::SMALL));
+                }
+            }
+        }
+        ui.small_button("Edit title").clicked()
+    })
+    .inner
+}
+
+/// The toolbar button, the typing box and the confirmation.
+pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
+    let count = pending(&state.rows, &state.excluded, state.kind, &state.titles).len();
+    let suggested: Vec<PathBuf> = state
+        .rows
+        .iter()
+        .filter(|row| {
+            inside_collection_archive(&row.source)
+                && !state.titles.accepted.contains(&row.source)
+                && new_title(row, state.kind, &state.titles).is_none()
+                && suggestion(row).is_some()
+        })
+        .map(|row| row.source.clone())
+        .collect();
+    if !suggested.is_empty()
+        && ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(format!("Use {} suggested titles", suggested.len())),
+            )
+            .on_hover_text("Catalogue names not verified against the files. Shown as suggestions.")
+            .clicked()
+    {
+        state.titles.accepted.extend(suggested);
+    }
+    let titles = format!("{count} library title{}", if count == 1 { "" } else { "s" });
+    if count > 0
+        && ui
+            .add_enabled(!busy, egui::Button::new(format!("Change {titles}")))
+            .on_hover_text("Changes only the title EmuWiz shows. No file is renamed.")
+            .clicked()
+    {
+        state.titles.confirming = true;
+    }
+    if let Some((path, mut text)) = state.titles.editing.take() {
+        let modal = egui::Modal::new(egui::Id::new("edit-library-title")).show(ui.ctx(), |ui| {
+            ui.label(egui::RichText::new("Library title").size(page_kit::H3));
+            ui.label("Only the title EmuWiz shows. The file keeps its name.");
+            ui.add(egui::TextEdit::singleline(&mut text).desired_width(360.0));
+            let problem = clean_new_title(&text).err();
+            if let Some(problem) = &problem {
+                ui.label(egui::RichText::new(problem).color(blue::WARN));
+            }
+            ui.horizontal(|ui| {
+                let ok = ui
+                    .add_enabled_ui(problem.is_none(), |ui| {
+                        neon::primary_button(ui, None, "Use this title").clicked()
+                    })
+                    .inner;
+                (ok, ui.button("Cancel").clicked())
+            })
+            .inner
+        });
+        let (ok, cancel) = modal.inner;
+        if ok && let Ok(title) = clean_new_title(&text) {
+            state.titles.typed.insert(path, title);
+        } else if !cancel && !modal.should_close() {
+            state.titles.editing = Some((path, text));
+        }
+    }
+    if state.titles.confirming {
+        let modal = egui::Modal::new(egui::Id::new("confirm-title-change")).show(ui.ctx(), |ui| {
+            ui.label(egui::RichText::new(format!("Change {titles}?")).size(page_kit::H3));
+            ui.label(
+                "Only the titles EmuWiz shows change. No file is renamed, and saves, artwork \
+                 and launching stay as they are. You can Undo in History.",
+            );
+            ui.horizontal(|ui| {
+                (
+                    neon::primary_button(ui, None, &format!("Yes, change {titles}")).clicked(),
+                    ui.button("Cancel").clicked(),
+                )
+            })
+            .inner
+        });
+        let (yes, no) = modal.inner;
+        if yes {
+            state.start_title_changes();
+        }
+        if yes || no || modal.should_close() {
+            state.titles.confirming = false;
+        }
+    }
+}
+
+/// The title changes listed on the History page.
+#[derive(Default)]
+pub(in crate::gui_v2) struct TitleHistory {
+    receipts: Vec<TitleReceipt>,
+    read_at: Option<Instant>,
+    confirm: Option<String>,
+    undoing: Option<Receiver<Result<String, String>>>,
+    notice: Option<String>,
+}
+
+impl TitleHistory {
+    /// Draws the section; true once an Undo has changed the library.
+    pub(in crate::gui_v2) fn show(&mut self, ui: &mut egui::Ui, database: Option<&Path>) -> bool {
+        let Ok(dir) = default_title_receipt_dir() else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(receiver) = &self.undoing
+            && let Ok(result) = receiver.try_recv()
+        {
+            changed = result.is_ok();
+            self.notice = Some(result.unwrap_or_else(|why| why));
+            self.undoing = None;
+            self.read_at = None;
+        }
+        // Not under test: the folder is the person's real data folder.
+        if !cfg!(test)
+            && self
+                .read_at
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+        {
+            self.receipts = title_receipts(&dir);
+            self.read_at = Some(Instant::now());
+        }
+        if self.receipts.is_empty() {
+            return changed;
+        }
+        ui.add_space(8.0);
+        ui.heading("Library title changes");
+        if let Some(notice) = &self.notice {
+            ui.label(notice);
+        }
+        let mut undo = None;
+        for receipt in self.receipts.iter().take(20) {
+            ui.horizontal_wrapped(|ui| {
+                let count = receipt.changes.len();
+                let first = receipt.changes.first().map_or_else(String::new, |c| {
+                    format!(": {} is now {}", c.old_title, c.new_title)
+                });
+                ui.label(format!(
+                    "{count} title{}{first}{}",
+                    if count == 1 { "" } else { "s" },
+                    if count > 1 { " and more" } else { "" }
+                ));
+                if receipt.state == TitleState::Undone {
+                    ui.label(egui::RichText::new("Undone").color(blue::DIM_TEXT));
+                } else if self.confirm.as_ref() == Some(&receipt.id) {
+                    if ui.button("Yes, put the old titles back").clicked() {
+                        undo = Some(receipt.id.clone());
+                    }
+                } else if ui
+                    .add_enabled(self.undoing.is_none(), egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.confirm = Some(receipt.id.clone());
+                }
+            });
+        }
+        if let Some(id) = undo {
+            let database = database
+                .map(Path::to_path_buf)
+                .or_else(|| archivefs_core::default_database_path().ok());
+            if let Some(database) = database {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                crate::gui_v2::backend::spawn_worker(move || {
+                    let result = archivefs_core::Database::open_or_create(&database)
+                        .map_err(|e| e.to_string())
+                        .and_then(|mut db| db.undo_title_changes(&dir, &id))
+                        .map(|done| {
+                            let mut line = format!("{} titles put back.", done.restored);
+                            if done.kept > 0 {
+                                line += &format!(
+                                    " {} were changed again since and were left alone.",
+                                    done.kept
+                                );
+                            }
+                            line
+                        });
+                    let _ = sender.send(result);
+                });
+                self.undoing = Some(receiver);
+                self.confirm = None;
+            }
+        }
+        if self.undoing.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        changed
+    }
+}
