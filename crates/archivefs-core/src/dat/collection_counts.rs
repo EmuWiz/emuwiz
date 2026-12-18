@@ -105,6 +105,9 @@ pub struct CollectionCounts {
     pub all: Buckets,
     /// The same, for each system (`"(no system)"` for games without one).
     pub by_system: BTreeMap<String, Buckets>,
+    /// Installed extras lists that name games the person has but are not
+    /// used for their system yet; a proposal only.
+    pub extras: Vec<super::extras_lists::ExtrasProposal>,
 }
 
 impl std::ops::Deref for CollectionCounts {
@@ -207,10 +210,17 @@ pub fn collection_counts(
             plan: &plan,
             arcade: arcade_sets.contains(&archive.id),
             reason: reasons.get(&archive.id).map(String::as_str),
+            ext: archive
+                .absolute_path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default(),
         };
         place(&mut counts.all, &facts);
         place(counts.by_system.entry(system).or_default(), &facts);
     }
+    counts.extras =
+        super::extras_lists::extras_proposals(database_path, inputs).unwrap_or_default();
     Ok(counts)
 }
 
@@ -221,6 +231,8 @@ struct Facts<'a> {
     plan: &'a super::reaudit::FirstMatchPlan,
     arcade: bool,
     reason: Option<&'a str>,
+    /// The game file's extension, lower case.
+    ext: String,
 }
 
 fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, String> {
@@ -263,14 +275,23 @@ fn audited_sets(database_path: &Path) -> Result<HashSet<i64>, String> {
 }
 
 /// What an undecided check said, in a few plain words per kind.
+/// [`plain_unsettled_reason`], knowing the file type: a 3DS installer package
+/// can never match a ROM list of another system, whatever platform it sits in.
+pub fn unsettled_text(raw: &str, ext: &str) -> String {
+    if ext == "cia" && raw.trim().starts_with("Format not represented") {
+        return "a 3DS installer package, not a ROM for this system (open it in a 3DS list or move it)".into();
+    }
+    plain_unsettled_reason(raw)
+}
+
 pub fn plain_unsettled_reason(raw: &str) -> String {
     let raw = raw.trim();
     if raw.starts_with("No catalogue of the system could give a definitive result") {
         "no installed catalogue lists it in a way that can be matched".into()
     } else if raw.starts_with("Archive member evidence") {
         "its archive's contents could not be matched to a catalogue entry".into()
-    } else if raw.contains("catalogues disagree") {
-        "the catalogues disagree about it".into()
+    } else if raw.contains("catalogues disagree") || raw.contains("name it differently") {
+        "the catalogues give it different names and none ranks first".into()
     } else if raw.contains("lists it more than once") {
         "the catalogue lists it more than once".into()
     } else if raw.starts_with("Not settled by") {
@@ -291,7 +312,9 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         plan,
         arcade,
         reason,
-    } = *facts;
+        ext,
+    } = facts;
+    let (id, rows, ready, plan, arcade, reason) = (*id, *rows, *ready, *plan, *arcade, *reason);
     buckets.current_games += 1;
     let current = |verdict: &dyn Fn(&str) -> bool| {
         rows.iter()
@@ -325,7 +348,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         buckets.checked_unsettled += 1;
         *buckets
             .unsettled_reasons
-            .entry(plain_unsettled_reason(reason.unwrap_or("")))
+            .entry(unsettled_text(reason.unwrap_or(""), ext))
             .or_insert(0) += 1;
     } else if ready.contains(&id) {
         buckets.ready_to_check += 1;

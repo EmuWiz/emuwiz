@@ -207,6 +207,7 @@ mod emulator_download_page;
 mod emulator_readiness_state;
 mod emulator_setup;
 use emulator_setup::*;
+mod emulator_install_choice;
 mod emulator_inventory_page;
 mod emulator_setup_overrides;
 mod emulator_setup_page;

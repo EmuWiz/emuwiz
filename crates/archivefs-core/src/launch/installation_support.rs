@@ -14,7 +14,8 @@ use crate::emulator_lifecycle::ExactBinding;
 use crate::launch::installation::{InstallationKind, LaunchInstallation};
 use crate::launch::installation_known::{
     DOLPHIN, DUCKSTATION, FLYCAST, FOLDER_PROGRAMS, KnownEmulator, KnownInstallRoots, LISTED_ONLY,
-    MELONDS, PCSX2, PPSSPP, RPCS3, discover_appimages, discover_folder_program,
+    LOOSE_PROGRAMS, MELONDS, PCSX2, PPSSPP, RPCS3, discover_appimages, discover_folder_program,
+    discover_loose_program,
 };
 use crate::patch_manager::{
     DolphinLocalDiscoveryRoots, DuckStationProfileDiscoveryRoots, MelonDsProfileDiscoveryRoots,
@@ -250,6 +251,15 @@ pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
     }
     for (id, folder, program) in FOLDER_PROGRAMS {
         if let Some(path) = discover_folder_program(folder, program, &roots.known) {
+            out.appimages.push(KnownAppImage {
+                emulator_id: id,
+                path,
+                portable_marker: None,
+            });
+        }
+    }
+    for (id, file) in LOOSE_PROGRAMS {
+        if let Some(path) = discover_loose_program(file, &roots.known) {
             out.appimages.push(KnownAppImage {
                 emulator_id: id,
                 path,

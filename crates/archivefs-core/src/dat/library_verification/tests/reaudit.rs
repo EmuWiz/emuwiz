@@ -2396,7 +2396,7 @@ mod first_matching {
                     .map(|n| (n.archive_id, n.reason))
                     .collect();
             assert!(
-                notes[&3].contains("disagree") && notes[&3].contains("Clash"),
+                notes[&3].contains("name it differently") && notes[&3].contains("Clash"),
                 "{notes:?}"
             );
             assert!(notes[&4].contains("more than once"), "{notes:?}");
@@ -2439,6 +2439,46 @@ mod first_matching {
                 next.retry.iter().copied().collect::<Vec<_>>(),
                 vec![3, 4, 6]
             );
+        }
+
+        /// A hard-disk image on a system whose lists name tapes only is not
+        /// read: it waits as 'no catalogue available'. A tape and a disk image
+        /// of the same system are still planned.
+        #[test]
+        fn a_kind_no_installed_list_covers_is_not_read() {
+            let c = c64();
+            c.f.add(51, "install.hdf", Some(b"hard disk image"), Some(C64));
+            let plan = c.plan();
+            let set = group(&plan, "catalogue-set:Commodore 64");
+            assert_eq!(ids(set), vec![1, 2, 3, 4, 5, 6]);
+            assert!(matches!(
+                plan.waiting_games.get(&51),
+                Some((_, FirstMatchWait::NoCatalogue))
+            ));
+        }
+
+        /// An X68000-shaped zip of `.dim` disk images, where the installed
+        /// lists name flux dumps only, is never read; a zip holding a kind a
+        /// list does name still is.
+        #[test]
+        fn an_x68000_zip_of_dim_images_is_not_read_when_the_lists_name_flux_only() {
+            use crate::dat::reaudit::no_catalogue_lists_kind;
+            use std::io::Write;
+            let c = c64();
+            let make = |name: &str, member: &str| {
+                let path = c.f.dir.path().join(name);
+                let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+                zip.start_file(member, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(b"disk").unwrap();
+                zip.finish().unwrap();
+                path
+            };
+            let dim = make("game.zip", "game.dim");
+            let tap = make("tape.zip", "only.tap");
+            assert!(no_catalogue_lists_kind(&dim, &["tap".to_string()].into()));
+            assert!(!no_catalogue_lists_kind(&tap, &["tap".to_string()].into()));
+            assert!(!no_catalogue_lists_kind(&dim, &["dim".to_string()].into()));
         }
 
         /// The same exact file under names that mean different releases to a
@@ -2562,7 +2602,10 @@ mod first_matching {
                     .map(|n| (n.archive_id, n.reason))
                     .collect();
             for id in 12..=19 {
-                assert!(notes[&id].contains("disagree"), "{id}: {notes:?}");
+                assert!(
+                    notes[&id].contains("name it differently"),
+                    "{id}: {notes:?}"
+                );
             }
             let registry = c.registry();
             let configured = crate::dat::configured_catalogues::configured_catalogues(inputs_for(

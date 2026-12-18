@@ -6704,7 +6704,10 @@ impl DatSourcesPageState {
         if self.load_error.is_some() {
             return Err("Not saved: the existing catalogue list could not be read.".into());
         }
-        if archivefs_core::canonical_platform_for_alias(platform) != Some(platform) {
+        // An empty system takes back a choice the person made here: the
+        // catalogue goes back to having no system.
+        let clearing = platform.is_empty();
+        if !clearing && archivefs_core::canonical_platform_for_alias(platform) != Some(platform) {
             return Err(format!("Not saved: {platform} is not a known system."));
         }
         let mut next = self.saved.clone();
@@ -6714,6 +6717,22 @@ impl DatSourcesPageState {
                     .into(),
             );
         };
+        if clearing {
+            if !entry.platform_chosen_by_person {
+                return Err(
+                    "Nothing to undo: you did not choose a system for this catalogue.".into(),
+                );
+            }
+            entry.set_platform_by_person(None);
+            let name = entry.display_name.clone();
+            self.save_checked(&next)
+                .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+            self.saved = next;
+            if let Some(draft) = self.draft.get_mut(id) {
+                draft.set_platform_by_person(None);
+            }
+            return Ok(format!("Saved: {name} is no longer used for a system."));
+        }
         if entry.platform.as_deref().is_some_and(|current| {
             archivefs_core::canonical_platform_for_alias(current) != Some(platform)
         }) {

@@ -57,6 +57,7 @@ pub mod disk_audit;
 pub mod divergence;
 pub mod duel;
 pub mod expected_inventory;
+pub mod extras_lists;
 pub mod firmware_evidence;
 pub mod format_advice;
 pub mod gaming_guard;
