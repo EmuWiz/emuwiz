@@ -4413,8 +4413,10 @@ impl NativeWorkflows {
             status: scraper_status,
             reason: scraper_reason,
             nature: SourceNature::Remote,
-            action: Some("Configure ScreenScraper"),
-            target: Some(HubAction::ArtworkProviders),
+            // Set-up is on this page, straight below (it used to send people
+            // to the Artwork page, which sent them back here).
+            action: None,
+            target: None,
             advanced: vec![
                 "provider_id=screenscraper".into(),
                 "endpoint=https://www.screenscraper.fr/api2".into(),
@@ -4484,6 +4486,19 @@ impl NativeWorkflows {
             }
             None => None,
         };
+        crate::ui::components::card(ui, |ui| {
+            egui::CollapsingHeader::new(
+                "ScreenScraper: enter your credentials, test them and see the status",
+            )
+            .default_open(!self.app.screenscraper_page.is_configured())
+            .show(ui, |ui| {
+                crate::screenscraper_page::show_screen_scraper_settings(
+                    ui,
+                    &mut self.app.screenscraper_page,
+                    self.app.screenscraper_enrichment.is_running(),
+                );
+            });
+        });
         if self.native_romm.is_open() && self.app.romm_ui.config_draft.is_some() {
             if let Some(request) = self.app.show_romm_configuration_window(ui.ctx()) {
                 self.app.handle_romm_config_request(ui.ctx(), request);
