@@ -81,6 +81,7 @@ pub mod parser;
 pub mod parsers;
 pub mod platform_discovery;
 pub mod policy;
+pub mod bulk_verify;
 pub mod reaudit;
 #[cfg(test)]
 mod regression;
