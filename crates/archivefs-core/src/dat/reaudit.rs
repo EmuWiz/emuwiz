@@ -72,6 +72,11 @@ pub struct PoolCatalogue {
     pub source_id: String,
     pub display_name: String,
     pub sha256: String,
+    /// How authoritative its names are for naming: 0 for the primary
+    /// providers (No-Intro, Redump), 1 for the others, 2 added when the list
+    /// is a variant (Flux, Bitstream, ...). Lower names the game when
+    /// catalogues name one exact file differently.
+    pub rank: u8,
 }
 
 /// At most this many catalogues are matched together for one system. A
@@ -1054,10 +1059,12 @@ fn catalogues_for(
             not_eligible.push((platform.to_string(), name, why));
             continue;
         }
+        let rank = naming_rank(resolved.ecosystem, &name);
         pool.push(PoolCatalogue {
             source_id,
             display_name: name,
             sha256,
+            rank,
         });
     }
     pool.sort_by(|a, b| a.source_id.cmp(&b.source_id));
@@ -1713,7 +1720,51 @@ enum Settled {
     Unsettled(String),
 }
 
-fn settle(seen: &[Seen], names: &[String]) -> Settled {
+/// See [`PoolCatalogue::rank`].
+fn naming_rank(ecosystem: super::model::DatEcosystem, name: &str) -> u8 {
+    use super::model::DatEcosystem as E;
+    let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
+    base + 2 * u8::from(name.contains('('))
+}
+
+/// When every catalogue that named the file matched it by SHA-1 or SHA-256 on
+/// the same read, the file is one exact dump whatever each list calls it: the
+/// names differ by naming convention, not identity. Then the catalogue of the
+/// best rank names it. Two equally ranked catalogues that name it differently
+/// stay a disagreement.
+fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
+    let mut best: Option<(u8, usize, &str)> = None;
+    let mut tied = false;
+    for (index, answer) in seen.iter().enumerate() {
+        match answer {
+            Seen::Verified(identity) => {
+                let DatVerificationState::VerifiedSingleMatch { algorithm } =
+                    &identity.verification_state
+                else {
+                    return None;
+                };
+                let name = identity.canonical.canonical_dat_name.as_deref()?;
+                if !["SHA-1", "SHA-256"].contains(&algorithm.as_str()) {
+                    return None;
+                }
+                let rank = *ranks.get(index)?;
+                match best {
+                    Some((r, _, other)) if r == rank => tied |= other != name,
+                    Some((r, ..)) if r < rank => {}
+                    _ => {
+                        best = Some((rank, index, name));
+                        tied = false;
+                    }
+                }
+            }
+            Seen::Probable(_) => return None,
+            _ => {}
+        }
+    }
+    best.filter(|_| !tied).map(|(_, index, _)| index)
+}
+
+fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     if let Some((index, Seen::Unsettled(why))) = seen
         .iter()
         .enumerate()
@@ -1737,6 +1788,21 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         })
         .collect();
     let distinct: BTreeSet<&Option<String>> = named.iter().map(|(_, name)| *name).collect();
+    if !distinct.contains(&None) && distinct.len() > 1 && !one_release(seen) {
+        if let Some(best) = best_named_by_exact_hash(seen, ranks) {
+            let Seen::Verified(identity) = &seen[best] else {
+                unreachable!("only a verified answer is chosen");
+            };
+            let others_same_read = seen.iter().all(|s| match s {
+                Seen::Verified(other) => same_read(other, identity),
+                _ => true,
+            });
+            if !others_same_read {
+                return Settled::Unsettled("The file changed while it was being checked".into());
+            }
+            return Settled::Match(vec![best]);
+        }
+    }
     if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
             "{CATALOGUES_DISAGREE}{}",
@@ -2041,6 +2107,7 @@ fn run_pool_set(
         settled_notes: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
+    let ranks: Vec<u8> = group.pool.iter().map(|c| c.rank).collect();
     let remote: BTreeSet<i64> = set
         .iter()
         .filter(|item| item.remote)
@@ -2146,7 +2213,7 @@ fn run_pool_set(
     let mut not_listed = Vec::new();
     for (id, seen) in &screen.seen {
         let path = rows[id].clone();
-        match settle(seen, &names) {
+        match settle(seen, &names, &ranks) {
             Settled::Match(verified) => {
                 for index in verified {
                     to_save.entry(index).or_default().insert(*id, path.clone());
