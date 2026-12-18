@@ -2396,7 +2396,7 @@ mod first_matching {
                     .map(|n| (n.archive_id, n.reason))
                     .collect();
             assert!(
-                notes[&3].contains("disagree") && notes[&3].contains("Clash"),
+                notes[&3].contains("name it differently") && notes[&3].contains("Clash"),
                 "{notes:?}"
             );
             assert!(notes[&4].contains("more than once"), "{notes:?}");
@@ -2602,7 +2602,10 @@ mod first_matching {
                     .map(|n| (n.archive_id, n.reason))
                     .collect();
             for id in 12..=19 {
-                assert!(notes[&id].contains("disagree"), "{id}: {notes:?}");
+                assert!(
+                    notes[&id].contains("name it differently"),
+                    "{id}: {notes:?}"
+                );
             }
             let registry = c.registry();
             let configured = crate::dat::configured_catalogues::configured_catalogues(inputs_for(

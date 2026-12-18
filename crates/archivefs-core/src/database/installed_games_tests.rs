@@ -472,6 +472,9 @@ fn one_of_the_players_own_game_folders_is_never_listed_as_an_installation() {
 /// checked the same way before its file's count is changed here: it must
 /// not be able to plan a change to an installed game.
 const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
+    // Counts the games a list of extras could name, for a card that plans no change; read-only,
+    // excludes archive_kind 'installed_game', and the card's apply path writes only the catalogue setup.
+    ("dat/extras_lists.rs", 1),
     // Test-only helpers that list a scratch library's scanned games to build rule games.
     // (3 with the ignored scale benchmark, which reads a scratch library.)
     ("dat/rom_organisation/name_sources.rs", 3),

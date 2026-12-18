@@ -96,6 +96,7 @@ pub fn extras_proposals(
                  JOIN archives a ON a.id = i.archive_id \
                  WHERE p.platform = ?1 AND i.verification_state = 'no_match' \
                    AND a.last_verified_missing_at IS NULL \
+                   AND a.archive_kind <> 'installed_game' \
                    AND i.archive_id NOT IN (SELECT archive_id FROM library_dat_identities \
                                             WHERE verification_state = 'verified_single_match')",
             )

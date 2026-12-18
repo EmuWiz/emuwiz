@@ -1809,7 +1809,7 @@ pub(crate) fn no_catalogue_lists_kind(path: &Path, kinds: &BTreeSet<String>) -> 
         };
         let mut seen = false;
         for name in zip.file_names() {
-            let Some(member) = Path::new(name)
+            let Some(member) = Path::new(&name)
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
             else {
