@@ -571,6 +571,16 @@ impl State {
         if let Some(line) = self.counts_line() {
             ui.weak(line);
         }
+        if let Some(counts) = &self.counts {
+            let lines = system_lines(counts);
+            if !lines.is_empty() {
+                ui.collapsing("Why some games are not verified yet, by system", |ui| {
+                    for line in &lines {
+                        ui.weak(line);
+                    }
+                });
+            }
+        }
         if let Some(details) = &self.problem_details {
             ui.collapsing("Advanced: technical details", |ui| {
                 ui.label(details);
@@ -593,39 +603,58 @@ fn gate_plain_text(why: &str) -> Option<String> {
 
 /// One plain sentence of the counts, each game in exactly one part.
 pub(super) fn counts_text(c: &CollectionCounts) -> String {
-    let mut parts = vec![format!("{} verified", count(c.verified))];
-    if c.checked_no_match > 0 {
+    let a = &c.all;
+    let mut parts = vec![format!("{} verified", count(a.verified))];
+    if a.verified_unconfirmed > 0 {
+        parts.push(format!(
+            "{} of those previously matched, content unconfirmed",
+            count(a.verified_unconfirmed)
+        ));
+    }
+    if a.arcade_sets_checked > 0 {
+        parts.push(format!(
+            "{} arcade sets checked",
+            count(a.arcade_sets_checked)
+        ));
+    }
+    if a.checked_no_match > 0 {
         parts.push(format!(
             "{} checked with no catalogue match",
-            count(c.checked_no_match)
+            count(a.checked_no_match)
         ));
     }
-    if c.needs_choice > 0 {
-        parts.push(format!("{} need your choice", count(c.needs_choice)));
+    if a.checked_unsettled > 0 {
+        parts.push(format!(
+            "{} checked but not settled",
+            count(a.checked_unsettled)
+        ));
     }
-    if c.needs_checking_again > 0 {
+    if a.needs_choice > 0 {
+        parts.push(format!("{} need your choice", count(a.needs_choice)));
+    }
+    if a.needs_checking_again > 0 {
         parts.push(format!(
             "{} need checking again",
-            count(c.needs_checking_again)
+            count(a.needs_checking_again)
         ));
     }
-    if c.ready_to_check > 0 {
+    if a.ready_to_check > 0 {
         parts.push(format!(
             "{} not checked yet and ready",
-            count(c.ready_to_check)
+            count(a.ready_to_check)
         ));
     }
-    for (why, n) in &c.waiting {
+    for (why, n) in &a.waiting {
         let why = match why {
             WaitingFor::SystemKnown => "system not known yet",
             WaitingFor::Catalogue => "no usable catalogue for their system",
             WaitingFor::FileAccess => "file not reachable now",
-            WaitingFor::NetworkStorage => "on network storage",
+            WaitingFor::NetworkStorage => "on network storage or an archive mount not ready",
         };
         parts.push(format!("{} waiting ({why})", count(*n)));
     }
-    if c.unplaced > 0 {
-        parts.push(format!("{} not placed", count(c.unplaced)));
+    if a.unplaced > 0 {
+        parts.push(format!("{} not placed", count(a.unplaced)));
     }
     let history = if c.historical_records > 0 {
         format!(
@@ -637,9 +666,55 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     };
     format!(
         "Your collection: {} current games: {}.{history}",
-        count(c.current_games),
+        count(a.current_games),
         parts.join(", ")
     )
+}
+
+/// One line per system that still has games without a result, saying why
+/// and what to do. Systems fully settled are left out.
+pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    for (system, b) in &c.by_system {
+        let open = b.unchecked() + b.checked_unsettled;
+        if open == 0 {
+            continue;
+        }
+        let mut why: Vec<String> = Vec::new();
+        if b.ready_to_check > 0 {
+            why.push(format!(
+                "{} queued for automatic checking",
+                count(b.ready_to_check)
+            ));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::Catalogue) {
+            why.push(format!(
+                "{} need a catalogue: add one under Sources and Providers",
+                count(*n)
+            ));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::SystemKnown) {
+            why.push(format!("{} need their system set", count(*n)));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::FileAccess) {
+            why.push(format!("{} not reachable now", count(*n)));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::NetworkStorage) {
+            why.push(format!("{} on storage read only when you ask", count(*n)));
+        }
+        if b.needs_checking_again > 0 {
+            why.push(format!(
+                "{} need checking again",
+                count(b.needs_checking_again)
+            ));
+        }
+        for (reason, n) in &b.unsettled_reasons {
+            why.push(format!("{} checked but not settled: {reason}", count(*n)));
+        }
+        lines.push((open, format!("{system}: {}.", why.join("; "))));
+    }
+    lines.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    lines.into_iter().map(|(_, line)| line).take(12).collect()
 }
 
 fn count(n: usize) -> String {

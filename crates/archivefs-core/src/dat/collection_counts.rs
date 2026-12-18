@@ -34,19 +34,33 @@ pub enum WaitingFor {
     Catalogue,
     /// The file is missing or its storage is not connected.
     FileAccess,
-    /// On network or archive-mounted storage; read only when asked.
+    /// On network storage, an archive mount that is not ready, or other
+    /// storage that is read only when asked.
     NetworkStorage,
 }
 
+/// Every current game in exactly one part. Used for the whole collection and
+/// for each system.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CollectionCounts {
-    pub archive_records: usize,
-    pub historical_records: usize,
+pub struct Buckets {
     pub current_games: usize,
-    /// Current exact match in at least one installed catalogue.
+    /// Current exact match in at least one installed catalogue, or matched
+    /// before on storage that cannot show whether the file changed since
+    /// (counted in `verified_unconfirmed` too).
     pub verified: usize,
+    /// Of `verified`: matched earlier, on storage (an archive mount) that
+    /// cannot confirm the file is unchanged. Never shown as fully verified.
+    pub verified_unconfirmed: usize,
+    /// Arcade set directories audited by the MAME collection tools.
+    pub arcade_sets_checked: usize,
     /// Checked against the installed catalogues and listed in none.
     pub checked_no_match: usize,
+    /// Read, but the catalogues could not settle it (several entries fit,
+    /// the catalogues disagree, the archive's contents cannot be matched).
+    /// Not tried again until the file or a catalogue changes.
+    pub checked_unsettled: usize,
+    /// Why, in plain words, and how many.
+    pub unsettled_reasons: BTreeMap<String, usize>,
     /// More than one catalogue entry fits; waits for a choice.
     pub needs_choice: usize,
     /// An earlier result is no longer current (file or catalogue changed).
@@ -60,7 +74,7 @@ pub struct CollectionCounts {
     pub unplaced: usize,
 }
 
-impl CollectionCounts {
+impl Buckets {
     pub fn waiting_total(&self) -> usize {
         self.waiting.values().sum()
     }
@@ -70,17 +84,52 @@ impl CollectionCounts {
         self.ready_to_check + self.waiting_total() + self.needs_checking_again
     }
 
-    /// Whether the parts add up to the current games.
-    pub fn is_consistent(&self) -> bool {
+    fn parts(&self) -> usize {
         self.verified
+            + self.arcade_sets_checked
             + self.checked_no_match
+            + self.checked_unsettled
             + self.needs_choice
             + self.needs_checking_again
             + self.ready_to_check
             + self.waiting_total()
             + self.unplaced
-            == self.current_games
-            && self.archive_records == self.current_games + self.historical_records
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectionCounts {
+    pub archive_records: usize,
+    pub historical_records: usize,
+    /// The whole collection.
+    pub all: Buckets,
+    /// The same, for each system (`"(no system)"` for games without one).
+    pub by_system: BTreeMap<String, Buckets>,
+}
+
+impl std::ops::Deref for CollectionCounts {
+    type Target = Buckets;
+    fn deref(&self) -> &Buckets {
+        &self.all
+    }
+}
+
+impl CollectionCounts {
+    /// Whether the parts add up to the current games, for the collection and
+    /// for every system.
+    pub fn is_consistent(&self) -> bool {
+        self.all.parts() == self.all.current_games
+            && self.archive_records == self.all.current_games + self.historical_records
+            && self
+                .by_system
+                .values()
+                .all(|system| system.parts() == system.current_games)
+            && self
+                .by_system
+                .values()
+                .map(|system| system.current_games)
+                .sum::<usize>()
+                == self.all.current_games
     }
 }
 
@@ -107,12 +156,24 @@ pub fn collection_counts(
     {
         rows_by_game.entry(row.archive_id).or_default().push(row);
     }
+    let reasons: HashMap<i64, String> = db
+        .dat_recheck_attempts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|attempt| (attempt.archive_id, attempt.reason))
+        .collect();
+    let arcade_sets = audited_sets(database_path)?;
+    // The same view the background pass has, so what is counted ready is
+    // what the pass will read.
     let plan = plan_first_matching_in(
         database_path,
         &configured,
         &for_platform,
         &resolve,
-        FirstMatchScope::default(),
+        FirstMatchScope {
+            archive_mounts: true,
+            ..Default::default()
+        },
     )?;
     let ready: HashSet<i64> = plan
         .plan
@@ -120,6 +181,7 @@ pub fn collection_counts(
         .iter()
         .flat_map(|group| group.items.iter().map(|item| item.archive_id))
         .collect();
+    let platforms = current_platforms(database_path)?;
 
     let mut counts = CollectionCounts {
         archive_records: archives.len(),
@@ -130,47 +192,143 @@ pub fn collection_counts(
             counts.historical_records += 1;
             continue;
         }
-        counts.current_games += 1;
+        let system = platforms
+            .get(&archive.id)
+            .cloned()
+            .unwrap_or_else(|| "(no system)".to_string());
         let rows = rows_by_game
             .get(&archive.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        place(&mut counts, archive.id, rows, &ready, &plan);
+        let facts = Facts {
+            id: archive.id,
+            rows,
+            ready: &ready,
+            plan: &plan,
+            arcade: arcade_sets.contains(&archive.id),
+            reason: reasons.get(&archive.id).map(String::as_str),
+        };
+        place(&mut counts.all, &facts);
+        place(counts.by_system.entry(system).or_default(), &facts);
     }
     Ok(counts)
 }
 
-fn place(
-    counts: &mut CollectionCounts,
+struct Facts<'a> {
     id: i64,
-    rows: &[SavedDatEvidenceRow],
-    ready: &HashSet<i64>,
-    plan: &super::reaudit::FirstMatchPlan,
-) {
+    rows: &'a [SavedDatEvidenceRow],
+    ready: &'a HashSet<i64>,
+    plan: &'a super::reaudit::FirstMatchPlan,
+    arcade: bool,
+    reason: Option<&'a str>,
+}
+
+fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut statement = conn
+        .prepare("SELECT archive_id, platform FROM platform_assignments WHERE is_current = 1")
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(rows)
+}
+
+fn audited_sets(database_path: &Path) -> Result<HashSet<i64>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut statement = match conn.prepare("SELECT DISTINCT archive_id FROM dat_set_audit_results")
+    {
+        Ok(statement) => statement,
+        // A library from before set audits has none.
+        Err(_) => return Ok(HashSet::new()),
+    };
+    let ids = statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(ids)
+}
+
+/// What an undecided check said, in a few plain words per kind.
+pub fn plain_unsettled_reason(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with("No catalogue of the system could give a definitive result") {
+        "no installed catalogue lists it in a way that can be matched".into()
+    } else if raw.starts_with("Archive member evidence") {
+        "its archive's contents could not be matched to a catalogue entry".into()
+    } else if raw.contains("catalogues disagree") {
+        "the catalogues disagree about it".into()
+    } else if raw.contains("lists it more than once") {
+        "the catalogue lists it more than once".into()
+    } else if raw.starts_with("Not settled by") {
+        "the catalogue has no usable content evidence for it".into()
+    } else if raw.starts_with("Format not represented") {
+        "its format is not covered by the catalogue".into()
+    } else {
+        "the catalogues could not settle it".into()
+    }
+}
+
+fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
     use SavedDatEvidenceStatus as S;
+    let Facts {
+        id,
+        rows,
+        ready,
+        plan,
+        arcade,
+        reason,
+    } = *facts;
+    buckets.current_games += 1;
     let current = |verdict: &dyn Fn(&str) -> bool| {
         rows.iter()
             .any(|row| row.status == S::Current && verdict(&row.saved_verdict))
     };
-    if current(&|v| v == "verified_single_match") {
-        counts.verified += 1;
+    if arcade {
+        buckets.arcade_sets_checked += 1;
+    } else if current(&|v| v == "verified_single_match") {
+        buckets.verified += 1;
+    } else if rows.iter().any(|row| {
+        row.status == S::ContentUnconfirmed && row.saved_verdict == "verified_single_match"
+    }) {
+        buckets.verified += 1;
+        buckets.verified_unconfirmed += 1;
     } else if current(&|v| matches!(v, "conflicting" | "ambiguous_multiple_candidates")) {
-        counts.needs_choice += 1;
+        buckets.needs_choice += 1;
     } else if current(&|v| v == "no_match") || plan.not_listed_games.contains(&id) {
-        counts.checked_no_match += 1;
+        buckets.checked_no_match += 1;
     } else if rows.iter().any(|row| {
         matches!(
             row.status,
             S::MissingProof | S::FileChanged | S::ContentUnconfirmed | S::CatalogueChanged
         )
     }) {
-        counts.needs_checking_again += 1;
+        buckets.needs_checking_again += 1;
     } else if rows.iter().any(|row| row.status == S::FileUnavailable) {
-        *counts.waiting.entry(WaitingFor::FileAccess).or_insert(0) += 1;
+        *buckets.waiting.entry(WaitingFor::FileAccess).or_insert(0) += 1;
     } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {
-        *counts.waiting.entry(WaitingFor::Catalogue).or_insert(0) += 1;
+        *buckets.waiting.entry(WaitingFor::Catalogue).or_insert(0) += 1;
+    } else if plan.settled_before.contains(&id) {
+        buckets.checked_unsettled += 1;
+        *buckets
+            .unsettled_reasons
+            .entry(plain_unsettled_reason(reason.unwrap_or("")))
+            .or_insert(0) += 1;
     } else if ready.contains(&id) {
-        counts.ready_to_check += 1;
+        buckets.ready_to_check += 1;
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {
         let key = match wait {
             FirstMatchWait::SystemUnknown => WaitingFor::SystemKnown,
@@ -180,11 +338,11 @@ fn place(
             FirstMatchWait::FileUnavailable => WaitingFor::FileAccess,
             FirstMatchWait::RemoteStorage => WaitingFor::NetworkStorage,
         };
-        *counts.waiting.entry(key).or_insert(0) += 1;
+        *buckets.waiting.entry(key).or_insert(0) += 1;
     } else if !rows.is_empty() {
         // Only results that do not apply to this game: it needs its own.
-        counts.needs_checking_again += 1;
+        buckets.needs_checking_again += 1;
     } else {
-        counts.unplaced += 1;
+        buckets.unplaced += 1;
     }
 }

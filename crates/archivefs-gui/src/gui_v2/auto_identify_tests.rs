@@ -495,14 +495,17 @@ fn a_running_game_holds_identification_back_and_it_says_why() {
 
 #[test]
 fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
-    use archivefs_core::dat::collection_counts::CollectionCounts;
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
     let counts = CollectionCounts {
         archive_records: 12,
         historical_records: 2,
-        current_games: 10,
-        verified: 6,
-        checked_no_match: 1,
-        ready_to_check: 3,
+        all: Buckets {
+            current_games: 10,
+            verified: 6,
+            checked_no_match: 1,
+            ready_to_check: 3,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let line = counts_text(&counts);

@@ -71,3 +71,17 @@ fn archive_records_are_current_games_plus_historical_records() {
     let c = counts(&f);
     assert_eq!(c.archive_records, c.current_games + c.historical_records);
 }
+
+#[test]
+fn every_system_adds_up_and_names_why_games_wait() {
+    let f = library();
+    let c = counts(&f);
+    assert!(c.is_consistent());
+    let spectrum = &c.by_system["ZX Spectrum"];
+    assert_eq!(spectrum.current_games, 3);
+    assert_eq!(spectrum.ready_to_check, 3);
+    let nes = &c.by_system["NES"];
+    assert_eq!(nes.waiting.get(&WaitingFor::Catalogue), Some(&1));
+    let none = &c.by_system["(no system)"];
+    assert_eq!(none.waiting.get(&WaitingFor::SystemKnown), Some(&1));
+}
