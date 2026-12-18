@@ -240,10 +240,14 @@ impl VmuListener {
         self.shared.connected.load(Ordering::Relaxed)
     }
 
-    /// "Live" only while pictures are arriving: never a made-up screen.
+    /// "Live" while a game is connected and has sent a picture (a game sets
+    /// the VMU screen once and leaves it, so the last picture is what the VMU
+    /// shows), or for a moment after one arrived. Never a made-up screen:
+    /// with no picture received, or the game gone, it is not live.
     pub fn live(&self, now: Instant) -> bool {
-        self.newest()
-            .is_some_and(|(_, at)| now.saturating_duration_since(at) <= LIVE_WITHIN)
+        self.newest().is_some_and(|(_, at)| {
+            self.connected() || now.saturating_duration_since(at) <= LIVE_WITHIN
+        })
     }
 }
 
@@ -446,8 +450,16 @@ mod tests {
         assert_eq!(listener.frames_received(), 2);
         let (newest, at) = listener.newest().unwrap();
         assert_eq!(newest, captured_frame());
+        // A game that set the screen once and keeps running is still live.
+        assert!(listener.live(at + Duration::from_secs(10)) && listener.connected());
+        // Once the game is gone the picture goes stale.
+        drop(link);
+        let gone = Instant::now() + Duration::from_secs(5);
+        while listener.connected() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!listener.connected());
         assert!(listener.live(at) && !listener.live(at + Duration::from_secs(10)));
-        assert!(listener.connected());
     }
 
     #[test]
