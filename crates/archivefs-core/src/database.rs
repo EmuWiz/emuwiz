@@ -119,6 +119,8 @@ mod chd_redump_tests;
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
+mod member_key;
+pub use member_key::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 mod dat_inventory;
 #[cfg(test)]
 #[path = "database/disc_sheet_tests.rs"]
@@ -150,6 +152,7 @@ mod collection_records;
 #[path = "database/disc_order_tests.rs"]
 mod disc_order_tests;
 pub use collection_records::{CollectionRecordRow, CollectionSourceFolder};
+pub(crate) mod combine_records;
 pub(crate) mod forget_missing;
 pub(crate) mod platform_corrections;
 pub use platform_corrections::{
@@ -1735,6 +1738,11 @@ impl Database {
     }
 
     /// The path this database was opened from.
+    #[cfg(test)]
+    pub(crate) fn connection_for_tests(&self) -> &Connection {
+        &self.connection
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

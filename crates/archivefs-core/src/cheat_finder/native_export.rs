@@ -544,10 +544,16 @@ fn render_entry(rule: &ExportRule, i: usize, c: &SavedCheat) -> String {
 
 /// One entry's lines at index `i`, turned off.
 fn entry_text(i: usize, name: &str, w: &ChtWrite) -> String {
+    entry_text_in(i, name, w, false)
+}
+
+/// [`entry_text`] switched on or off (Explore's disposable session turns its
+/// entries on; the exports above are always off).
+pub(crate) fn entry_text_in(i: usize, name: &str, w: &ChtWrite, enabled: bool) -> String {
     let rows: [(&str, String); 20] = [
         ("desc", name.to_string()),
         ("code", String::new()),
-        ("enable", "false".into()),
+        ("enable", enabled.to_string()),
         ("handler", "1".into()),
         ("memory_search_size", w.size.to_string()),
         ("cheat_type", "1".into()),

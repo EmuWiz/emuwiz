@@ -433,7 +433,7 @@ fn a_notice_stays_in_view_while_the_page_is_scrolled() {
 }
 
 #[test]
-fn a_new_visit_starts_at_the_top_and_back_keeps_the_place() {
+fn leaving_and_returning_keeps_the_place_by_link_or_back() {
     let context = egui::Context::default();
     let mut app = ready(&context, Section::Mods, true, 1.);
     let purpose = MODS_PURPOSE;
@@ -451,7 +451,12 @@ fn a_new_visit_starts_at_the_top_and_back_keeps_the_place() {
     settled(&context, &mut app, COMPACT);
     app.go(Route::Section(Section::Mods));
     let revisited = settled(&context, &mut app, COMPACT);
-    assert!(visible(&revisited, COMPACT, purpose).is_some());
+    // Page memory (finding 29): coming back by a link also returns to the
+    // earlier place instead of the top.
+    assert!(
+        visible(&revisited, COMPACT, purpose).is_none(),
+        "a revisit by link returns to the remembered position"
+    );
 }
 
 #[test]
@@ -654,7 +659,7 @@ fn pages_without_an_inner_scroller_page_and_navigate_in_both_views() {
 
 /// Classic keeps its pinned introduction, so only the body moves.
 #[test]
-fn classic_keeps_its_pinned_title_and_restores_a_fresh_visit() {
+fn classic_keeps_its_pinned_title_and_returns_a_revisit_to_its_place() {
     let context = egui::Context::default();
     let mut app = ready(&context, Section::Mods, false, 1.);
     let text = "Choose a game and inspect compatibility before reviewing a change. Browsing this workshop does not change game or emulator files.";
@@ -666,5 +671,8 @@ fn classic_keeps_its_pinned_title_and_restores_a_fresh_visit() {
     settled(&context, &mut app, COMPACT);
     app.go(Route::Section(Section::Mods));
     let revisited = settled(&context, &mut app, COMPACT);
-    assert!(visible(&revisited, COMPACT, text).is_some());
+    // Page memory (finding 29): the body returns to where it was; the pinned
+    // title is still there.
+    assert!(visible(&revisited, COMPACT, text).is_none());
+    assert!(visible(&revisited, COMPACT, MODS_PURPOSE).is_some());
 }

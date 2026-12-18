@@ -239,7 +239,10 @@ fn plan_run(database_path: &Path, inputs: &AutoPassInputs<'_>) -> Result<AutoPas
         inputs.configured,
         inputs.for_platform,
         inputs.resolve,
-        FirstMatchScope::default(),
+        FirstMatchScope {
+            archive_mounts: true,
+            ..Default::default()
+        },
     )?;
     let (first_settled, first_later) = first.for_automatic_run();
     Ok(AutoPassPlans {

@@ -11,6 +11,7 @@ mod archive_unsupported;
 mod artwork;
 mod artwork_fallback;
 mod ask_wizzy;
+mod ask_wizzy_state;
 mod auto_identify;
 pub(crate) mod backend;
 mod backups_panel;
@@ -28,6 +29,7 @@ pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
 mod confirmed_folders_page;
+mod copy_button;
 mod dat_auto_update;
 #[cfg(test)]
 mod dat_exact_tests;
@@ -85,10 +87,12 @@ mod imagery;
 mod installed_look;
 mod job_card;
 mod known_discoveries_view;
+mod research_coverage;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;
+mod library_cleanup_ui;
 mod library_failure;
 mod library_folders_page;
 mod library_reconciliation;
@@ -176,14 +180,17 @@ mod rosetta_hub;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod card_picture;
+mod collections_page;
 mod computer_play;
 mod disc_play_settings;
+mod game_enhancements_card;
 #[cfg(test)]
 mod installed_game_guard_tests;
 mod keep_progress_view;
 mod kept_copies;
 mod mods_patches;
 mod nav_groups;
+mod page_memory;
 mod play_history_settings;
 mod quick_actions;
 mod recently_played;
@@ -242,6 +249,7 @@ mod verify_journey_tests;
 pub(crate) mod vice_evidence;
 mod view_history_page;
 mod visual_pages;
+mod vmu_window;
 mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
@@ -623,6 +631,7 @@ pub(super) struct App {
     arcade_compat_panel: arcade_compat_panel::State,
     classic_trainers: classic_trainers::State,
     recording_integrity: recording_integrity::State,
+    game_enhancements: game_enhancements_card::State,
     game_detail_facts: game_detail_facts::State,
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
@@ -668,6 +677,8 @@ pub(super) struct App {
     doctor_picker: doctor_launch_check::Picker,
     guidance: guidance::GuidanceState,
     saves_states: saves_states::SavesStatesState,
+    /// The live Dreamcast VMU window (shown once a Flycast session attaches).
+    vmu_window: vmu_window::VmuWindow,
     archive_inspector: archive_inspector::ArchiveInspectorPageState,
     converter: OpticalConversionPageState,
     bezel: bezel::BezelPanelState,
@@ -808,6 +819,7 @@ impl App {
             arcade_compat_panel: arcade_compat_panel::State::default(),
             classic_trainers: classic_trainers::State::default(),
             recording_integrity: recording_integrity::State::default(),
+            game_enhancements: Default::default(),
             game_detail_facts: game_detail_facts::State::default(),
             // The candidate walk runs on the worker at the first Preview, never
             // on the GUI thread at start-up (Night Watch S06-02).
@@ -842,6 +854,7 @@ impl App {
             doctor_picker: Default::default(),
             guidance: guidance::GuidanceState::default(),
             saves_states: saves_states::SavesStatesState::default(),
+            vmu_window: vmu_window::VmuWindow::default(),
             archive_inspector: archive_inspector::ArchiveInspectorPageState::default(),
             converter: OpticalConversionPageState::default(),
             bezel: bezel::BezelPanelState::default(),
@@ -1081,6 +1094,7 @@ impl App {
         }
         self.collections.library_changed(&self.library);
         self.recording_integrity.clear();
+        self.game_enhancements.clear();
         // Remembered pages may name a game by an older catalogue
         // entry; point them at the current copy.
         let before = self.router.current.game();
@@ -1474,7 +1488,7 @@ impl App {
             self.active_game = Some(id);
         }
         self.router.go(resolved);
-        // Back alone returns to where the person was on a page.
+        // The page scroller position is remembered per page (page_memory).
         self.reset_page_scroll = true;
         self.handoff_status = None;
         self.navigation_changed();
@@ -3396,6 +3410,27 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.mods.poll();
+        copy_button::deliver_pending(ui.ctx());
+        // Follow the running Flycast launch's listener (set when it starts,
+        // cleared when the game closes).
+        match crate::vmu_link::current() {
+            Some(listener) => self.vmu_window.attach(listener),
+            None => self.vmu_window.detach(),
+        }
+        if self.vmu_window.wants_icon()
+            && let Some(path) = crate::vmu_link::game()
+            && let Some(game) = self
+                .library
+                .games
+                .iter()
+                .find(|game| game.archive.absolute_path == path)
+            && let Some((key, icon)) = self.tools.save_manager.picture_for_game(game.archive.id)
+        {
+            let ctx = ui.ctx().clone();
+            let (key, icon) = (key, icon.clone());
+            self.vmu_window.set_fallback_icon(&ctx, &key, &icon);
+        }
+        self.vmu_window.show(ui.ctx());
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.
         self.poll_finder_and_report();
