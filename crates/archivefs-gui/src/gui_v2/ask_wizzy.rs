@@ -425,6 +425,9 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
     }
 }
 
+/// Ways to try again, shown one per line: each is a separate thing to do.
+const SEARCH_FALLBACK: &str = "cheat-assistant.search-fallback";
+
 /// The topics of Mr Wizzy's sourced facts that fit a page, with their
 /// plain labels. Pages with none show no such section.
 fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
@@ -437,6 +440,7 @@ fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
         ],
         Some("cheats" | "mods") => &[
             ("cheat-finder", "Finding cheats yourself"),
+            (SEARCH_FALLBACK, "My search found nothing"),
             ("cheats-safety", "Are cheats safe?"),
             ("cheats-install", "Installing cheats"),
         ],
@@ -479,7 +483,13 @@ fn facts_section(ui: &mut egui::Ui, page: Option<&str>, current: &Route) -> Opti
         ..Default::default()
     };
     let answer = facts::answer(&topic, &ctx);
-    ui.label(&answer.text);
+    if topic == SEARCH_FALLBACK {
+        for fact in &answer.facts {
+            ui.label(format!("• {}", fact.statement));
+        }
+    } else {
+        ui.label(&answer.text);
+    }
     if !answer.facts.is_empty() {
         ui.collapsing("Where this comes from", |ui| {
             for fact in &answer.facts {
@@ -810,7 +820,9 @@ mod tests {
                 assert!(!answer.text.is_empty(), "{topic}");
                 // Nothing is claimed without a source.
                 assert!(answer.facts.iter().all(|f| !f.source.is_empty()));
-                for next in &answer.next {
+                // A step button runs a Finder search, which is not wired yet; the
+                // page shows no button for it.
+                for next in answer.next.iter().filter(|next| next.op.is_none()) {
                     let route = match &next.target {
                         facts::Target::Nav(id) => {
                             nav_groups::entry(id).and_then(|entry| entry.route())
