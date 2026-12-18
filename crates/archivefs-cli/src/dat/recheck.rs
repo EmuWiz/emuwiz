@@ -763,6 +763,7 @@ fn run_first_time(
             platform,
             game,
             include_remote,
+            games: None,
         },
     )?;
     if let Some(limit) = limit {
