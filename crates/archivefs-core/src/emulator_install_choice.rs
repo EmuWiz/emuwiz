@@ -265,7 +265,10 @@ mod adapter_tests {
             "Amiberry",
             &AmigaProfileDiscoveryRoots::from_environment()
                 .unwrap()
-                .explicit_executables,
+                .explicit_executables
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>(),
         );
         for id in ids {
             set_in_memory_for_test(id, None);
