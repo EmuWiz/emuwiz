@@ -3106,6 +3106,80 @@ mod tests {
         }
     }
 
+    /// The Dreamcast and Atari ST shapes of the real library: flat "(Disc N)"
+    /// files with no playlist, and "(Disk N of M)[tags]" files, each with
+    /// covers and manuals named by stem and a gamelist beside them.
+    #[test]
+    fn flat_disc_sets_and_tagged_disks_keep_their_media_and_undo_restores_every_byte() {
+        let entry = |file: &str, art: &str| {
+            format!(
+                "<game><path>./{file}</path><thumbnail>./covers/{art}.png</thumbnail>\
+                 <manual>./manuals/{art}.pdf</manual></game>"
+            )
+        };
+        let dc = ["Quest (USA) (Disc 1).chd", "Quest (USA) (Disc 2).rvz"];
+        let st = [
+            "Gem (Europe) (Disk 1 of 2)[cr TLC].st",
+            "Gem (Europe) (Disk 2 of 2)[cr TLC].st",
+        ];
+        let stems: Vec<String> = dc
+            .iter()
+            .chain(st.iter())
+            .map(|file| file.rsplit_once('.').unwrap().0.to_string())
+            .collect();
+        let list = format!(
+            "<gameList>{}</gameList>",
+            dc.iter()
+                .chain(st.iter())
+                .zip(&stems)
+                .map(|(file, stem)| entry(file, stem))
+                .collect::<String>()
+        );
+        let mut files: Vec<(String, String)> = Vec::new();
+        for file in dc.iter().chain(st.iter()) {
+            files.push((format!("psx/{file}"), "disc".into()));
+        }
+        for stem in &stems {
+            files.push((format!("psx/covers/{stem}.png"), "art".into()));
+            files.push((format!("psx/manuals/{stem}.pdf"), "pdf".into()));
+        }
+        files.push(("psx/gamelist.xml".into(), list));
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        let games: Vec<String> = dc
+            .iter()
+            .chain(st.iter())
+            .map(|file| format!("psx/{file}"))
+            .collect();
+        let games: Vec<&str> = games.iter().map(String::as_str).collect();
+        let (f, rows) = library_with(&refs, &games);
+        let before = tree(&f.root);
+        let mut state = apply(&f, rows, " (", " [r] (", 250);
+        let message = state.message.clone().unwrap();
+        for file in [
+            "psx/Quest [r] (USA) [r] (Disc 1).chd",
+            "psx/Quest [r] (USA) [r] (Disc 2).rvz",
+            "psx/Gem [r] (Europe) [r] (Disk 1 of 2)[cr TLC].st",
+            "psx/Gem [r] (Europe) [r] (Disk 2 of 2)[cr TLC].st",
+            "psx/covers/Quest [r] (USA) [r] (Disc 2).png",
+            "psx/manuals/Quest [r] (USA) [r] (Disc 1).pdf",
+            "psx/covers/Gem [r] (Europe) [r] (Disk 1 of 2)[cr TLC].png",
+            "psx/manuals/Gem [r] (Europe) [r] (Disk 2 of 2)[cr TLC].pdf",
+        ] {
+            assert!(
+                f.root.join(file).is_file(),
+                "{file}: {message} {:?}",
+                tree(&f.root).keys().collect::<Vec<_>>()
+            );
+        }
+        assert!(dangling(&f.root).is_empty(), "{:?}", dangling(&f.root));
+        state.start_undo();
+        wait(&mut state);
+        assert_eq!(tree(&f.root), before, "{:?}", state.message);
+    }
+
     /// Real layouts: a one-line playlist beside its same-named image, numbered
     /// discs under one playlist, and "(Disk N of M)" files.
     #[test]

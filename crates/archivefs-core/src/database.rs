@@ -2365,6 +2365,26 @@ fn upgrade_stage(_stage: &str, _path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Proves the library can take a write lock now, without changing it.
+fn require_writable_now(path: &Path) -> Result<()> {
+    let refuse = |why: String| {
+        ArchiveFsError::Database(format!(
+            "The library cannot be written right now, so it was not upgraded and no backup was \
+             made: {why}"
+        ))
+    };
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| refuse(error.to_string()))?;
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|error| refuse(error.to_string()))?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .and_then(|()| connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK;"))
+        .map_err(|error| refuse(error.to_string()))
+}
+
 fn upgrade_library_database_with_migrations(
     path: &Path,
     migrations: &[Migration],
@@ -2412,6 +2432,12 @@ fn upgrade_library_database_with_migrations(
              changed: {error}"
         ))
     })?;
+    // Refused before a backup is made, not after: a library whose history this
+    // build does not recognise, or that cannot be written now (read-only, held
+    // by another writer, no room), must not leave a full backup behind each
+    // time the upgrade is tried.
+    verify_migration_lineage(&source, migrations)?;
+    require_writable_now(path)?;
     let source_metadata = fs::metadata(path).map_err(|error| {
         ArchiveFsError::Database(format!(
             "could not snapshot pre-upgrade database metadata. Nothing was changed: {error}"
