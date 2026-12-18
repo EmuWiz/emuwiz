@@ -1788,20 +1788,22 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         })
         .collect();
     let distinct: BTreeSet<&Option<String>> = named.iter().map(|(_, name)| *name).collect();
-    if !distinct.contains(&None) && distinct.len() > 1 && !one_release(seen) {
-        if let Some(best) = best_named_by_exact_hash(seen, ranks) {
-            let Seen::Verified(identity) = &seen[best] else {
-                unreachable!("only a verified answer is chosen");
-            };
-            let others_same_read = seen.iter().all(|s| match s {
-                Seen::Verified(other) => same_read(other, identity),
-                _ => true,
-            });
-            if !others_same_read {
-                return Settled::Unsettled("The file changed while it was being checked".into());
-            }
-            return Settled::Match(vec![best]);
+    if !distinct.contains(&None)
+        && distinct.len() > 1
+        && !one_release(seen)
+        && let Some(best) = best_named_by_exact_hash(seen, ranks)
+    {
+        let Seen::Verified(identity) = &seen[best] else {
+            unreachable!("only a verified answer is chosen");
+        };
+        let others_same_read = seen.iter().all(|s| match s {
+            Seen::Verified(other) => same_read(other, identity),
+            _ => true,
+        });
+        if !others_same_read {
+            return Settled::Unsettled("The file changed while it was being checked".into());
         }
+        return Settled::Match(vec![best]);
     }
     if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
