@@ -1442,7 +1442,10 @@ mod chosen_installation_tests {
             programs.push(program);
         }
         let mut roots = AmigaProfileDiscoveryRoots::from_environment().unwrap();
-        roots.explicit_executables = programs.clone();
+        roots.explicit_executables = programs
+            .iter()
+            .map(|program| (AmigaEmulatorKind::Amiberry, program.clone()))
+            .collect();
         let paths = |roots: &AmigaProfileDiscoveryRoots| -> Vec<PathBuf> {
             discover_executables(roots)
                 .into_iter()
