@@ -1187,14 +1187,28 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
             );
         }
         Err(why) => {
-            ui.add(
+            // The same long explanation on every row buries the list: say it
+            // in one line and keep the full wording a hover away.
+            const NOT_CHECKED: &str = "No verified catalogue name for this game yet";
+            let (text, full) = if why.starts_with(NOT_CHECKED) {
+                (
+                    "Not renamed: not checked against a catalogue yet".to_string(),
+                    Some(why.to_string()),
+                )
+            } else {
+                (format!("Not renamed: {why}"), None)
+            };
+            let response = ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!("Not renamed: {why}"))
+                    egui::RichText::new(text)
                         .size(page_kit::SMALL)
                         .color(blue::WARN),
                 )
                 .wrap(),
             );
+            if let Some(full) = full {
+                response.on_hover_text(full);
+            }
         }
     }
 }
