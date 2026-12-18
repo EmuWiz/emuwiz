@@ -949,3 +949,34 @@ fn a_repeated_failed_upgrade_keeps_one_backup() {
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(Path::new(&backups[0].backup_path).is_file());
 }
+
+/// A library another writer holds is refused before any backup is made, however
+/// often the upgrade is tried.
+#[test]
+fn an_upgrade_that_cannot_write_makes_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    without_the_path_index(&path);
+    let backups = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("schema-31-before-32")
+            })
+            .count()
+    };
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for _ in 0..3 {
+        assert!(crate::upgrade_library_database(&path).is_err());
+    }
+    assert_eq!(backups(), 0);
+    other.execute_batch("ROLLBACK").unwrap();
+    drop(other);
+    crate::upgrade_library_database(&path).unwrap();
+    assert!(backups() > 0, "it upgrades once the writer has let go");
+}
