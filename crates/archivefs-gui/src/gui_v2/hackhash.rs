@@ -29,6 +29,9 @@ use archivefs_core::standalone_patch::{StandalonePatchInspection, inspect_standa
 use eframe::egui;
 use std::path::PathBuf;
 
+/// A chosen patch, read and inspected, or why it could not be.
+type ReadPatch = Result<(PathBuf, HackHashObservedHashes, StandalonePatchInspection), String>;
+
 #[derive(Default)]
 pub(super) struct HackHashPageState {
     store: Option<HackHashStore>,
@@ -44,11 +47,7 @@ pub(super) struct HackHashPageState {
     selected_patch_hashes: Option<HackHashObservedHashes>,
     selected_patch_inspection: Option<StandalonePatchInspection>,
     /// A chosen patch still being read in the background.
-    pending_patch: Option<
-        std::sync::mpsc::Receiver<
-            Result<(PathBuf, HackHashObservedHashes, StandalonePatchInspection), String>,
-        >,
-    >,
+    pending_patch: Option<std::sync::mpsc::Receiver<ReadPatch>>,
     selected_output: Option<PathBuf>,
     apply_plan: Option<HackHashPatchApplyPlan>,
     apply_result: Option<HackHashPatchApplyResult>,
