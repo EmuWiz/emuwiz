@@ -102,7 +102,7 @@ impl App {
             .cheats_centre
             .known
             .list()
-            .map(|list| list.systems())
+            .map(|list| list.systems().into_iter().collect::<BTreeMap<_, _>>())
             .unwrap_or_default();
         let library: Vec<String> = self
             .library
