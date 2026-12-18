@@ -4145,6 +4145,9 @@ impl NativeWorkflows {
         }
 
         let mut cards = Vec::new();
+        if let Some(page) = self.app.sources_ui.dat_sources_page.as_mut() {
+            page.take_up_background_check();
+        }
         let dat = self
             .app
             .sources_ui
