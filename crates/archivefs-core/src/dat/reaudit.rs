@@ -1636,7 +1636,10 @@ impl Seen {
 }
 
 const LISTED_MORE_THAN_ONCE: &str = " lists it more than once, or only in part";
-const CATALOGUES_DISAGREE: &str = "The catalogues disagree: ";
+/// A new wording on purpose: a disagreement saved before catalogues that name
+/// one exact file differently were settled by hash is not a definitive answer
+/// now, so those games are read once more.
+const CATALOGUES_DISAGREE: &str = "The catalogues name it differently: ";
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
