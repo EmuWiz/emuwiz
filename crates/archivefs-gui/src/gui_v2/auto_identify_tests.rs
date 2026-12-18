@@ -511,7 +511,7 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
     let line = counts_text(&counts);
     assert!(line.contains("10 current games"), "{line}");
     assert!(line.contains("6 verified"), "{line}");
-    assert!(line.contains("1 checked with no catalogue match"), "{line}");
+    assert!(line.contains("1 checked, no catalogue entry"), "{line}");
     assert!(line.contains("3 not checked yet and ready"), "{line}");
     assert!(line.contains("2 old locations"), "{line}");
 }

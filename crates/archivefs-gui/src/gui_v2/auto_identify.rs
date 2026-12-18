@@ -619,7 +619,7 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     }
     if a.checked_no_match > 0 {
         parts.push(format!(
-            "{} checked with no catalogue match",
+            "{} checked, no catalogue entry",
             count(a.checked_no_match)
         ));
     }

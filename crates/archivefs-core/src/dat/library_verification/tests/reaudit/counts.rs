@@ -85,3 +85,15 @@ fn every_system_adds_up_and_names_why_games_wait() {
     let none = &c.by_system["(no system)"];
     assert_eq!(none.waiting.get(&WaitingFor::SystemKnown), Some(&1));
 }
+
+#[test]
+fn a_3ds_installer_is_named_as_one_and_other_reasons_keep_their_words() {
+    use crate::dat::collection_counts::unsettled_text;
+    let raw = "Format not represented by this catalogue or unsupported container";
+    assert!(unsettled_text(raw, "cia").contains("3DS installer package"));
+    assert!(!unsettled_text(raw, "gbc").contains("3DS"));
+    assert!(
+        unsettled_text("The catalogues name it differently: A says x", "n64")
+            .contains("catalogues")
+    );
+}
