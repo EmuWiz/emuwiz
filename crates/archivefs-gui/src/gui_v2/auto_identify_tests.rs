@@ -515,3 +515,21 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
     assert!(line.contains("3 not checked yet and ready"), "{line}");
     assert!(line.contains("2 old locations"), "{line}");
 }
+
+#[test]
+fn an_extras_list_is_only_ever_used_after_the_persons_own_request() {
+    let mut state = State::default();
+    assert!(
+        state.extras_request.is_none(),
+        "nothing is requested by itself"
+    );
+    state.note_extras_answer("list", "Game Boy Advance", Ok("Saved".into()));
+    assert!(state.counts_stale, "an applied list is counted again");
+    assert_eq!(state.extras_applied.len(), 1);
+    // Taking it back removes it from the applied list.
+    state.note_extras_answer("list", "", Ok("Saved".into()));
+    assert!(state.extras_applied.is_empty());
+    // A refusal changes nothing it tracks.
+    state.note_extras_answer("other", "NES", Err("Not saved".into()));
+    assert!(state.extras_applied.is_empty());
+}

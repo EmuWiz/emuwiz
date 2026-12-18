@@ -105,6 +105,9 @@ pub struct CollectionCounts {
     pub all: Buckets,
     /// The same, for each system (`"(no system)"` for games without one).
     pub by_system: BTreeMap<String, Buckets>,
+    /// Installed extras lists that name games the person has but are not
+    /// used for their system yet; a proposal only.
+    pub extras: Vec<super::extras_lists::ExtrasProposal>,
 }
 
 impl std::ops::Deref for CollectionCounts {
@@ -211,6 +214,8 @@ pub fn collection_counts(
         place(&mut counts.all, &facts);
         place(counts.by_system.entry(system).or_default(), &facts);
     }
+    counts.extras =
+        super::extras_lists::extras_proposals(database_path, inputs).unwrap_or_default();
     Ok(counts)
 }
 

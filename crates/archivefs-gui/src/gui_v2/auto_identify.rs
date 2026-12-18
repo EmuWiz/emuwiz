@@ -134,6 +134,12 @@ pub(super) struct State {
     pub counts: Option<CollectionCounts>,
     counts_error: Option<String>,
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
+    /// An extras list the person asked to use (source id, system), and the
+    /// last answer about one. Never set by the program itself.
+    pub(super) extras_request: Option<(String, String)>,
+    pub(super) extras_answer: Option<Result<String, String>>,
+    /// The lists the person has applied here, so each can be taken back.
+    extras_applied: Vec<(String, String)>,
     /// The library or the results changed since the last count.
     counts_stale: bool,
 }
@@ -164,6 +170,9 @@ impl Default for State {
             counts: None,
             counts_error: None,
             counts_receiver: None,
+            extras_request: None,
+            extras_answer: None,
+            extras_applied: Vec::new(),
             counts_stale: true,
         }
     }
@@ -315,6 +324,25 @@ impl State {
 
     /// Whether a count should be started now: the library is loaded, nothing
     /// else is reading it, and the last count is out of date.
+    /// Records the answer to the person's request, and counts again when a
+    /// list was applied or taken back.
+    pub(super) fn note_extras_answer(
+        &mut self,
+        source_id: &str,
+        platform: &str,
+        answer: Result<String, String>,
+    ) {
+        if answer.is_ok() {
+            self.extras_applied.retain(|(id, _)| id != source_id);
+            if !platform.is_empty() {
+                self.extras_applied
+                    .push((source_id.to_string(), platform.to_string()));
+            }
+            self.counts_stale = true;
+        }
+        self.extras_answer = Some(answer);
+    }
+
     pub(super) fn counts_wanted(&self, frame: Frame) -> bool {
         frame.ready
             && !frame.loading
@@ -572,6 +600,46 @@ impl State {
             ui.weak(line);
         }
         if let Some(counts) = &self.counts {
+            for proposal in &counts.extras {
+                if self
+                    .extras_applied
+                    .iter()
+                    .any(|(id, _)| *id == proposal.source_id)
+                {
+                    continue;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{} more games match \"{}\", a list you have installed that is not used for {} yet. Using it names those games from that list; nothing else changes and you can take it back.",
+                        count(proposal.games),
+                        proposal.list_name,
+                        proposal.platform
+                    ));
+                    if ui
+                        .small_button(format!("Use it for {}", proposal.platform))
+                        .clicked()
+                    {
+                        self.extras_request =
+                            Some((proposal.source_id.clone(), proposal.platform.clone()));
+                    }
+                });
+            }
+            for (id, platform) in self.extras_applied.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!(
+                        "A list is used for {platform} because you chose it."
+                    ));
+                    if ui.small_button("Stop using it").clicked() {
+                        self.extras_request = Some((id.clone(), String::new()));
+                    }
+                });
+            }
+            if let Some(answer) = &self.extras_answer {
+                match answer {
+                    Ok(text) => ui.weak(text),
+                    Err(text) => ui.colored_label(ui.visuals().warn_fg_color, text),
+                };
+            }
             let lines = system_lines(counts);
             if !lines.is_empty() {
                 ui.collapsing("Why some games are not verified yet, by system", |ui| {
@@ -840,6 +908,12 @@ impl super::App {
     pub(super) fn show_auto_identify(&mut self, ui: &mut egui::Ui) {
         if self.auto_identify.show(ui, Instant::now()).is_some() {
             self.preferences_dirty = Some(Instant::now());
+        }
+        // The person's own click is the choice; nothing here runs by itself.
+        if let Some((source_id, platform)) = self.auto_identify.extras_request.take() {
+            let answer = self.assign_catalogue_platform(&source_id, &platform);
+            self.auto_identify
+                .note_extras_answer(&source_id, &platform, answer);
         }
     }
 }
