@@ -100,7 +100,7 @@ pub struct StellaProfileDiscoveryRoots {
 impl StellaProfileDiscoveryRoots {
     pub fn from_environment() -> Self {
         Self {
-            explicit_executables: Vec::new(),
+            explicit_executables: crate::emulator_install_choice::chosen_programs("Stella"),
             path_env: env::var_os("PATH"),
             known_version_outputs: std::collections::BTreeMap::new(),
         }

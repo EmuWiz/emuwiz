@@ -88,6 +88,7 @@ pub mod emulator_archive_support;
 pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
+pub mod emulator_install_choice;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;

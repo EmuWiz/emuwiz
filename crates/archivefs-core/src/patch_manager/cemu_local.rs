@@ -69,7 +69,7 @@ impl CemuProfileDiscoveryRoots {
             xdg_config_home,
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
-            explicit_executables: Vec::new(),
+            explicit_executables: crate::emulator_install_choice::chosen_programs("Cemu"),
             known_version_outputs: BTreeMap::new(),
             appimage_directory,
         })

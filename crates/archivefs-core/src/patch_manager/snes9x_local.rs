@@ -76,7 +76,10 @@ pub struct Snes9xProfileDiscoveryRoots {
 
 impl Snes9xProfileDiscoveryRoots {
     pub fn from_environment() -> Self {
-        Self::default()
+        Self {
+            explicit_executables: crate::emulator_install_choice::chosen_programs("Snes9x"),
+            ..Self::default()
+        }
     }
 }
 
