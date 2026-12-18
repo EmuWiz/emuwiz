@@ -1183,6 +1183,30 @@ fn one_line(row: &RuleRow, keep_title: bool) -> bool {
     }
 }
 
+/// Row wording for a game that lives inside an archive mounted in place.
+const IN_COLLECTION_ARCHIVE: &str =
+    "Inside a collection archive that EmuWiz keeps read-only, so its file name can't be changed";
+
+/// Whether `path` is inside an archive mount. The mount list is re-read at
+/// most every 30 seconds, not for every row of every frame.
+fn inside_collection_archive(path: &std::path::Path) -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static MOUNTS: Mutex<Option<(Instant, archivefs_core::dat::archive_mounts::ArchiveMounts)>> =
+        Mutex::new(None);
+    let mut guard = MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(30))
+    {
+        *guard = Some((
+            Instant::now(),
+            archivefs_core::dat::archive_mounts::ArchiveMounts::load(),
+        ));
+    }
+    guard.as_ref().is_some_and(|(_, m)| m.covers(path))
+}
+
 fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool, checked: Option<&str>) {
     match &row.preview {
         Ok(preview) => {
@@ -1201,6 +1225,19 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool, checked: Op
             for line in &lines[..lines.len().saturating_sub(1)] {
                 ui.label(egui::RichText::new(line).size(page_kit::SMALL));
             }
+        }
+        Err(_) if inside_collection_archive(&row.source) => {
+            let response = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(IN_COLLECTION_ARCHIVE)
+                        .size(page_kit::SMALL)
+                        .color(blue::WARN),
+                )
+                .wrap(),
+            );
+            response.on_hover_text(
+                "The game is read in place from a collection archive, and source archives are never changed.",
+            );
         }
         Err(why) if unchanged(row) => {
             ui.label(
