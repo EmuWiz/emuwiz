@@ -206,6 +206,11 @@ impl App {
                     open_setup = true;
                 }
             });
+            // The automated tools being unavailable never hides what else can be done.
+            ui.add_space(kit::GAP);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.research_coverage_panel(ui));
             if open_setup {
                 self.open_ai_providers();
             }
