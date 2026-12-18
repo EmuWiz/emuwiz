@@ -57,6 +57,7 @@ pub mod duel;
 pub mod expected_inventory;
 pub mod firmware_evidence;
 pub mod format_advice;
+pub mod gaming_guard;
 pub mod hash;
 pub mod header_match;
 pub mod identity;
