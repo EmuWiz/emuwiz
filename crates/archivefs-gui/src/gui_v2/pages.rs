@@ -314,6 +314,7 @@ impl App {
     }
     pub(super) fn show(&mut self, context: &egui::Context) {
         self.recording_integrity.retain_route(&self.router.current);
+        self.game_enhancements.retain_route(&self.router.current);
         // Presentation only: a no-op unless the Simple v1 preference changed.
         if self.simple.apply_zoom_shortcuts(context) {
             self.preferences_dirty = Some(std::time::Instant::now());
@@ -560,9 +561,10 @@ impl App {
             // Organisation's views share the page scroller; each starts at its top.
             let view_changed = self.organisation.view != self.scrolled_organisation_view;
             self.scrolled_organisation_view = self.organisation.view;
-            if std::mem::take(&mut self.reset_page_scroll) || view_changed {
-                super::simple_shell::reset_page_scroll(ui, self.router.current.section());
-            }
+            // Going to a page and coming back returns to where the person was
+            // (page_memory); only a view change inside one page starts at the top.
+            self.reset_page_scroll = false;
+            super::page_memory::apply(ui, &self.router.current, view_changed);
             if self.simple.all_tools_open() {
                 self.all_tools_page(ui);
                 return;
@@ -859,6 +861,9 @@ impl App {
                 if ui.button("Cancel — keep browsing").clicked() { self.confirm_scan = false; }
             });
         }
+        if super::library_cleanup_ui::show(context) {
+            self.load(false);
+        }
         self.text_was_focused = context.text_edit_focused();
     }
 
@@ -947,7 +952,15 @@ impl App {
         Some(context)
     }
 
+    /// The live VMU screen, offered only while a listener is attached.
+    fn vmu_entry(&mut self, ui: &mut egui::Ui) {
+        if self.vmu_window.available() && ui.button("Show live VMU screen").clicked() {
+            self.vmu_window.open();
+        }
+    }
+
     fn saves_states(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
+        self.vmu_entry(ui);
         if self.saves_states.inventory.is_none() && !self.saves_states.loading {
             self.start_saves_inventory();
         }
@@ -1488,7 +1501,11 @@ impl App {
                 return;
             }
             if let Some(target) = chosen {
-                self.quick_target(target);
+                if target == super::quick_actions::QuickTarget::CleanUp {
+                    super::library_cleanup_ui::open(ui.ctx());
+                } else {
+                    self.quick_target(target);
+                }
             }
         } else {
             ui.heading(title);
@@ -2929,6 +2946,7 @@ impl App {
         // drawn above it, which pushed the title and Play off small windows.
         // The shared page scroller carries this page, so its title scrolls too.
         ui.vertical(|ui| {
+            self.vmu_entry(ui);
             if self.moved_game == Some(id) {
                 ui.group(|ui| {
                     ui.strong("This game has moved");
@@ -3002,6 +3020,7 @@ impl App {
                                 self.detail_readiness(ui, game);
                             });
                             super::satellaview_card::show(ui, game);
+                            self.game_enhancements.show(ui, game);
                             self.detail_museum(ui, game);
                             super::game_detail_blue::side_card(ui, "", |ui| {
                                 self.detail_readiness_notes(ui, game, latest_verification.as_deref());
@@ -3112,6 +3131,7 @@ impl App {
                 });
             }
             if blue {
+                self.game_enhancements.show(ui, game);
                 super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
             }
             self.detail_body(ui, game, &key);
@@ -3847,6 +3867,11 @@ impl App {
         }
         ui.add_space(theme::SPACE_MD);
         ui.collapsing("Saves & Backups", |ui| {
+            // The kind of storage this console's saves live on, when it has a
+            // recognisable one.
+            if let Some(look) = super::card_picture::CardLook::for_system(&game.platform) {
+                super::card_picture::with_label(ui, look, 36.0);
+            }
             ui.label("Create a local backup of your save before making changes.");
             ui.label("Save files and save states are kept as different kinds of data.");
             ui.horizontal_wrapped(|ui| {
@@ -4046,6 +4071,33 @@ impl App {
         }
     }
 
+    /// "Find missing artwork": counts what has a picture and which configured
+    /// provider knows each game without one. Reads only; nothing is
+    /// downloaded or written.
+    fn show_find_missing_artwork(&mut self, ui: &mut egui::Ui) {
+        let id = egui::Id::new("find-missing-artwork-report");
+        crate::ui::components::card(ui, |ui| {
+            ui.strong("Find missing artwork");
+            ui.label("See which games have no picture, and whether RomM or ES-DE knows them.");
+            if ui.button("Find missing artwork").clicked() {
+                let report = self
+                    .artwork
+                    .index
+                    .as_ref()
+                    .map(|index| index.missing_artwork(&self.library))
+                    .unwrap_or_default();
+                ui.ctx().data_mut(|data| data.insert_temp(id, report));
+            }
+            let shown: Option<super::media_sources::MissingArtwork> =
+                ui.ctx().data(|data| data.get_temp(id));
+            if let Some(report) = shown {
+                for line in report.lines() {
+                    ui.label(line);
+                }
+            }
+        });
+    }
+
     fn sources(&mut self, ui: &mut egui::Ui) {
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
@@ -4055,6 +4107,8 @@ impl App {
         if let Some(route) = workflows.show_sources(ui, &mut self.activity) {
             self.go(route);
         }
+        ui.separator();
+        self.show_find_missing_artwork(ui);
         ui.separator();
         self.hackhash.show(ui);
         ui.separator();
@@ -4709,6 +4763,7 @@ impl App {
                 self.amiga_hdf_storage.render(ui);
                 super::kept_copies::settings(self, ui);
                 super::disc_play_settings::show(ui, &mut self.disc_play);
+                super::vmu_window::settings(ui);
             },
         );
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {

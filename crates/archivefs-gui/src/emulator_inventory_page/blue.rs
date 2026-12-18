@@ -23,6 +23,7 @@ use archivefs_core::emulator_update::{
     plan_staged_update, probe_executable_quiescence, probe_update_quiescence, recover_update,
     rollback_staged_update,
 };
+use archivefs_core::emulator_update_centre as update_centre;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -538,16 +539,19 @@ impl EmulatorInventoryPageState {
                 .installations
                 .iter()
                 .find(|i| i.executable_path == result.executable_path);
+            // The same row the Update Centre uses: install method in words,
+            // and the plain reason when EmuWiz cannot update it itself.
+            let row = installation.map(|i| update_centre::row_for(i, result.clone()));
             ui.push_id(("blue_update", &result.executable_path), |ui| {
                 ui.group(|ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(result.emulator.label());
-                        if let Some(installation) = installation {
+                        if let Some(row) = &row {
                             // Two installs of one emulator stay clearly apart.
-                            ui.label(format!(
-                                "({})",
-                                installation_type_label(installation.installation_type)
-                            ));
+                            ui.label(format!("({})", row.install_label));
+                        }
+                        if installation.is_some_and(|i| i.preferred == Some(true)) {
+                            ui.colored_label(egui::Color32::from_rgb(110, 190, 120), "Your preferred install");
                         }
                         ui.colored_label(
                             status_colour(result.status),
@@ -556,17 +560,18 @@ impl EmulatorInventoryPageState {
                     });
                     ui.label(format!(
                         "Installed {}  \u{2192}  Latest {}",
-                        result.installed_version.as_deref().unwrap_or("unknown"),
+                        result.installed_version.as_deref().unwrap_or("version unknown"),
                         result.available_version.as_deref().unwrap_or("unknown")
                     ));
                     ui.small(result.executable_path.display().to_string());
                     if let Some(warning) = &result.warning {
                         ui.small(warning);
                     }
-                    if result.status == UpdateStatus::UpdateAvailable {
-                        let how = installation.map(|i| how_it_updates(i.update_capability));
-                        match (installation, how) {
-                            (Some(installation), Some(None)) => {
+                    if result.status == UpdateStatus::UpdateAvailable
+                        && let (Some(installation), Some(row)) = (installation, &row)
+                    {
+                        match &row.auto_unavailable_reason {
+                            None => {
                                 if ui
                                     .add_enabled(!busy, egui::Button::new("Review update"))
                                     .on_hover_text(
@@ -580,10 +585,15 @@ impl EmulatorInventoryPageState {
                                     ))));
                                 }
                             }
-                            (_, Some(Some(reason))) => {
+                            Some(reason) => {
                                 ui.small(reason);
+                                if let Some(manual) = &row.manual {
+                                    ui.small(format!(
+                                        "Official download: {} ({}, {}).",
+                                        manual.url, manual.package_name, manual.arch
+                                    ));
+                                }
                             }
-                            _ => {}
                         }
                     }
                 });
@@ -770,26 +780,6 @@ impl EmulatorInventoryPageState {
 
 #[cfg(test)]
 mod tests;
-
-/// Why EmuWiz cannot replace this install itself, in plain English; `None`
-/// when it can. A package manager or Flatpak owns its own updates.
-fn how_it_updates(
-    capability: archivefs_core::emulator_inventory::UpdateCapability,
-) -> Option<&'static str> {
-    use archivefs_core::emulator_inventory::UpdateCapability::*;
-    match capability {
-        UpstreamRelease | PortableManaged => None,
-        Flatpak => Some(
-            "Installed as a Flatpak, so Flatpak updates it (for example with \"flatpak update\" or your software centre). EmuWiz leaves it alone.",
-        ),
-        PackageManager => Some(
-            "Installed by your system's package manager, which updates it with the rest of your system. EmuWiz leaves it alone.",
-        ),
-        ManualUnknown => Some(
-            "EmuWiz cannot tell how this copy was installed, so it will not replace it. Download the new version from the emulator's official site.",
-        ),
-    }
-}
 
 fn status_colour(status: UpdateStatus) -> egui::Color32 {
     match status {

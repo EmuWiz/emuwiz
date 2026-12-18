@@ -182,6 +182,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         arcade_compat_panel: Default::default(),
         classic_trainers: super::classic_trainers::State::default(),
         recording_integrity: Default::default(),
+        game_enhancements: Default::default(),
         game_detail_facts: Default::default(),
         canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState::default(),
         canonical_organisation_job: None,
@@ -212,6 +213,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         doctor_picker: Default::default(),
         guidance: super::guidance::GuidanceState::default(),
         saves_states: super::saves_states::SavesStatesState::default(),
+        vmu_window: super::vmu_window::VmuWindow::default(),
         converter: crate::optical_conversion_page::OpticalConversionPageState::default(),
         archive_inspector: super::archive_inspector::ArchiveInspectorPageState::default(),
         bezel: super::bezel::BezelPanelState::default(),
@@ -6213,7 +6215,7 @@ fn sources_overview_card_never_says_ready_while_the_backend_has_open_health_issu
 
     let unknown = render(Vec::new());
     assert!(
-        has_part(&unknown, "catalogue health has not been read yet"),
+        has_part(&unknown, "have not been scanned yet"),
         "{unknown:?}"
     );
     assert!(!has_part(&unknown, "available and up to date"));

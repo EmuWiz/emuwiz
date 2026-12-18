@@ -171,6 +171,7 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
             "Organise Library",
             "Duplicates",
             "Game Collections",
+            "Library Views",
             "Artwork",
         ],
     ),
@@ -212,7 +213,7 @@ fn blue_shows_exactly_the_approved_groups_and_entries_with_all_tools_last() {
         .collect();
     let actual: Vec<&str> = ENTRIES.iter().map(|entry| entry.label()).collect();
     assert_eq!(actual, expected);
-    assert_eq!(ENTRIES.len(), 26);
+    assert_eq!(ENTRIES.len(), 27);
     let group_labels: Vec<_> = [
         NavGroup::Home,
         NavGroup::Collection,
@@ -2188,7 +2189,7 @@ fn slice2a_tab_reveals_every_settings_control_at_the_hardest_setting() {
             let (context, mut app, size) = settings_2a(blue, SMALL, 1.6, hints);
             let mut seen = 0;
             let mut last = None;
-            for step in 0..48 {
+            for step in 0..56 {
                 if reverse {
                     shift_tab(&context, &mut app, size);
                 } else {

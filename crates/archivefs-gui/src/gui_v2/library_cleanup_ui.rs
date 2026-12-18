@@ -1,0 +1,405 @@
+//! "Clean Up Library": one summary of what is out of date in the library and
+//! one reviewed, backed-up, undoable way to resolve it. All work runs on a
+//! worker thread through `archivefs_core::library_cleanup`; this file only
+//! draws the summary, the 20-pair sample, the one bulk confirmation, progress
+//! and Undo. The button and dialog stay hidden while the backend reports it is
+//! not available. Only library records ever change: game files and saves are
+//! never written, moved or deleted.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+
+use archivefs_core::library_cleanup::{
+    self as backend, CleanupGroup, CleanupPlan, CleanupProgress, CleanupReceipt, CleanupSummary,
+};
+use eframe::egui;
+
+type Next = Box<dyn FnOnce(&mut State, &egui::Context)>;
+
+enum Stage {
+    Closed,
+    Summarising,
+    Summary(CleanupSummary),
+    Previewing,
+    Confirm(CleanupPlan),
+    Applying,
+    Done(CleanupReceipt),
+    Undoing,
+    Undone(usize),
+    Failed(String),
+}
+
+enum Msg {
+    Summary(Result<CleanupSummary, String>),
+    Plan(Result<CleanupPlan, String>),
+    Progress(CleanupProgress),
+    Applied(Result<CleanupReceipt, String>),
+    Undone(Result<usize, String>),
+}
+
+struct State {
+    stage: Stage,
+    job: Option<Receiver<Msg>>,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: Option<CleanupProgress>,
+    reload: bool,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    stage: Stage::Closed,
+    job: None,
+    cancel: None,
+    progress: None,
+    reload: false,
+});
+
+/// The last clean-up of this session, so Undo stays reachable after Close.
+static LAST: Mutex<Option<CleanupReceipt>> = Mutex::new(None);
+
+fn last_receipt() -> Option<CleanupReceipt> {
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_last_receipt(receipt: Option<CleanupReceipt>) {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = receipt;
+}
+
+/// Whether the Clean Up Library button may be shown at all.
+pub(super) fn available() -> bool {
+    backend::cleanup_available()
+}
+
+fn database_path() -> Result<std::path::PathBuf, String> {
+    archivefs_core::default_database_path().map_err(|e| e.to_string())
+}
+
+fn gate() -> archivefs_core::bounded_paths::PathGate {
+    archivefs_core::bounded_paths::PathGate::new()
+}
+
+fn start(
+    state: &mut State,
+    ctx: &egui::Context,
+    work: impl FnOnce(Arc<AtomicBool>, &dyn Fn(Msg)) + Send + 'static,
+) {
+    let (send, receive) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.cancel = Some(cancel.clone());
+    state.job = Some(receive);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let say = |msg: Msg| {
+            let _ = send.send(msg);
+            ctx.request_repaint();
+        };
+        work(cancel, &say);
+    });
+}
+
+/// Opens the dialog and starts the summary.
+pub(super) fn open(ctx: &egui::Context) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !backend::cleanup_available() || !matches!(state.stage, Stage::Closed) {
+        return;
+    }
+    state.stage = Stage::Summarising;
+    start(&mut state, ctx, |cancel, say| {
+        let result = (|| {
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            backend::summarize_library_cleanup(&db, &gate(), &cancel).map_err(|e| e.to_string())
+        })();
+        say(Msg::Summary(result));
+    });
+}
+
+fn preview(state: &mut State, ctx: &egui::Context, group: CleanupGroup) {
+    state.stage = Stage::Previewing;
+    start(state, ctx, move |cancel, say| {
+        let result = (|| {
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            backend::preview_cleanup(&db, &gate(), group, &cancel).map_err(|e| e.to_string())
+        })();
+        say(Msg::Plan(result));
+    });
+}
+
+fn apply(state: &mut State, ctx: &egui::Context, plan: CleanupPlan) {
+    state.stage = Stage::Applying;
+    state.progress = None;
+    start(state, ctx, move |cancel, say| {
+        let result = (|| {
+            let mut db = archivefs_core::Database::open_existing(database_path()?)
+                .map_err(|e| e.to_string())?;
+            backend::apply_cleanup(&mut db, &plan, &mut |p| say(Msg::Progress(p)), &cancel)
+                .map_err(|e| e.to_string())
+        })();
+        say(Msg::Applied(result));
+    });
+}
+
+fn undo(state: &mut State, ctx: &egui::Context, receipt: CleanupReceipt) {
+    state.stage = Stage::Undoing;
+    start(state, ctx, move |cancel, say| {
+        let result = (|| {
+            let mut db = archivefs_core::Database::open_existing(database_path()?)
+                .map_err(|e| e.to_string())?;
+            backend::undo_cleanup(&mut db, &receipt, &cancel).map_err(|e| e.to_string())
+        })();
+        say(Msg::Undone(result));
+    });
+}
+
+fn poll(state: &mut State) {
+    let mut messages = Vec::new();
+    if let Some(job) = &state.job {
+        while let Ok(msg) = job.try_recv() {
+            messages.push(msg);
+        }
+    }
+    for msg in messages {
+        match msg {
+            Msg::Summary(Ok(summary)) => {
+                state.stage = Stage::Summary(summary);
+                state.job = None;
+            }
+            Msg::Plan(Ok(plan)) => {
+                state.stage = Stage::Confirm(plan);
+                state.job = None;
+            }
+            Msg::Progress(progress) => state.progress = Some(progress),
+            Msg::Applied(Ok(receipt)) => {
+                set_last_receipt(Some(receipt.clone()));
+                state.stage = Stage::Done(receipt);
+                state.job = None;
+                state.reload = true;
+            }
+            Msg::Undone(Ok(count)) => {
+                set_last_receipt(None);
+                state.stage = Stage::Undone(count);
+                state.job = None;
+                state.reload = true;
+            }
+            Msg::Summary(Err(e))
+            | Msg::Plan(Err(e))
+            | Msg::Applied(Err(e))
+            | Msg::Undone(Err(e)) => {
+                state.stage = Stage::Failed(e);
+                state.job = None;
+            }
+        }
+    }
+}
+
+const NEVER: &str = "Your game files and saves are never deleted or moved. Only EmuWiz's own library records change, after one backup, and you can undo it.";
+
+fn line(ui: &mut egui::Ui, count: usize, what: &str) {
+    if count > 0 {
+        ui.label(format!("{count} {what}"));
+    }
+}
+
+/// Draws the dialog. True when the library should be read again.
+pub(super) fn show(ctx: &egui::Context) -> bool {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(state.stage, Stage::Closed) {
+        return false;
+    }
+    poll(&mut state);
+    let mut close = false;
+    let mut next: Option<Next> = None;
+    let mut cancel_job = false;
+    egui::Window::new("Clean Up Library")
+        .collapsible(false)
+        .resizable(true)
+        .default_width(520.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            match &state.stage {
+                Stage::Closed => {}
+                Stage::Summarising | Stage::Previewing | Stage::Undoing => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking your library…");
+                    });
+                    if ui.button("Cancel").clicked() {
+                        cancel_job = true;
+                        close = true;
+                    }
+                }
+                Stage::Summary(summary) => {
+                    ui.label(NEVER);
+                    ui.add_space(6.0);
+                    let relocated = summary.relocated.clear;
+                    if summary.resolvable_total == 0 && summary.temporarily_unavailable.is_empty() {
+                        ui.strong("Your library is tidy. Nothing needs cleaning up.");
+                    } else {
+                        if relocated > 0 {
+                            ui.strong(format!(
+                                "{relocated} moved games can be combined with their new location"
+                            ));
+                        } else {
+                            ui.strong("Nothing can be cleaned up automatically yet");
+                        }
+                        let listed = summary.missing_directories
+                            + summary.missing_files
+                            + summary.obsolete_records
+                            + summary.empty_or_removed_sources;
+                        if listed > 0 {
+                            ui.add_space(4.0);
+                            ui.weak("Also found (listed only, not changed by this window yet):");
+                        }
+                        line(ui, summary.missing_directories, "folders that no longer exist");
+                        line(ui, summary.missing_files, "game files that are really gone");
+                        line(ui, summary.obsolete_records, "old or duplicate records");
+                        line(ui, summary.empty_or_removed_sources, "empty or removed game folders");
+                        let r = &summary.relocated;
+                        if r.ambiguous + r.name_size_only > 0 {
+                            ui.weak(format!(
+                                "{} possible matches are not certain; they stay listed for you to review.",
+                                r.ambiguous + r.name_size_only
+                            ));
+                        }
+                    }
+                    if !summary.temporarily_unavailable.is_empty() {
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new("Temporarily unavailable (drive or share not connected): nothing will be touched")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                for group in &summary.temporarily_unavailable {
+                                    ui.label(format!(
+                                        "{}: {} games",
+                                        group.folder.display(),
+                                        group.games
+                                    ));
+                                }
+                            });
+                    }
+                    if let Some(last) = last_receipt() {
+                        ui.add_space(6.0);
+                        ui.weak(format!(
+                            "Your last clean-up combined {} records. Backup: {}",
+                            last.merged,
+                            last.backup.display()
+                        ));
+                        if ui.button("Undo the last clean-up").clicked() {
+                            next = Some(Box::new(move |s, c| undo(s, c, last)));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        // Shown only once every group can really be applied.
+                        if backend::group_available(CleanupGroup::All)
+                            && summary.resolvable_total > 0
+                            && ui.button(format!("Clean all resolvable items ({})", summary.resolvable_total)).clicked()
+                        {
+                            next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::All)));
+                        }
+                        if summary.relocated.clear > 0 && ui.button("Combine records only").clicked() {
+                            next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::RelocatedClear)));
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                Stage::Confirm(plan) => {
+                    ui.label(NEVER);
+                    ui.add_space(6.0);
+                    ui.strong("Review before anything changes");
+                    ui.label(format!(
+                        "{} records will be removed and {} combined with their new location. {} stay as they are.",
+                        plan.counts.remove, plan.counts.combine, plan.counts.keep
+                    ));
+                    if !plan.sample.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(format!("Sample of {} combined pairs:", plan.sample.len()));
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            for pair in &plan.sample {
+                                ui.label(format!(
+                                    "{}  ->  {}",
+                                    pair.old_path.display(),
+                                    pair.new_path.display()
+                                ));
+                                ui.weak(&pair.reason);
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        // The default, first button leaves everything as it is.
+                        if ui.button("Keep them listed").clicked() {
+                            close = true;
+                        }
+                        let n = plan.counts.remove + plan.counts.combine;
+                        if n > 0 && ui.button(format!("Clean up {n} records")).clicked() {
+                            let plan = plan.clone();
+                            next = Some(Box::new(move |s, c| apply(s, c, plan)));
+                        }
+                    });
+                }
+                Stage::Applying => {
+                    ui.label("Cleaning up. One backup was taken first.");
+                    if let Some(p) = &state.progress {
+                        let fraction = if p.total == 0 { 0.0 } else { p.done as f32 / p.total as f32 };
+                        ui.add(egui::ProgressBar::new(fraction).text(format!("{} of {}: {}", p.done, p.total, p.step)));
+                    } else {
+                        ui.spinner();
+                    }
+                    if ui.button("Stop after this batch").clicked() {
+                        cancel_job = true;
+                    }
+                }
+                Stage::Done(receipt) => {
+                    ui.strong("Done");
+                    ui.label(format!(
+                        "{} records removed and {} combined. Your files and saves were not touched.",
+                        receipt.removed, receipt.merged
+                    ));
+                    if let Some(stopped) = &receipt.stopped {
+                        ui.colored_label(ui.visuals().warn_fg_color, stopped);
+                    }
+                    ui.weak(format!("Backup: {}", receipt.backup.display()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Undo").clicked() {
+                            let receipt = receipt.clone();
+                            next = Some(Box::new(move |s, c| undo(s, c, receipt)));
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                Stage::Undone(count) => {
+                    ui.label(format!("{count} records were put back."));
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                }
+                Stage::Failed(message) => {
+                    ui.label("Clean Up could not finish. Nothing was deleted from your games or saves.");
+                    ui.weak(message);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                }
+            }
+        });
+    if cancel_job && let Some(cancel) = &state.cancel {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    if let Some(run) = next {
+        run(&mut state, ctx);
+    }
+    if close {
+        if let Some(cancel) = &state.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        state.stage = Stage::Closed;
+        state.job = None;
+        state.progress = None;
+    }
+    std::mem::take(&mut state.reload)
+}

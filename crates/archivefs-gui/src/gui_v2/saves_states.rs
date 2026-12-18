@@ -199,8 +199,16 @@ pub(super) type NameMatches = std::collections::BTreeMap<
 
 fn matched_by_name(record: &PersistentStateRecord) -> bool {
     record.emulator == StateEmulator::RetroArch
-        && record.state_type == PersistentStateType::SaveState
         && record.game_identity.is_empty()
+        && match record.state_type {
+            PersistentStateType::SaveState => true,
+            // A battery save is listed by name only until its content is
+            // proved to be the game's (then it is Confirmed, not by name).
+            PersistentStateType::NativeSave => record.sram_origin.as_ref().is_none_or(|origin| {
+                origin.state != archivefs_core::sram_provenance::OriginState::Associated
+            }),
+            _ => false,
+        }
 }
 
 /// Worker: the file-name match of every existing RetroArch state that has
@@ -769,6 +777,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             target.as_ref().map_err(|reason| *reason),
                         );
                     } else {
+                        suggest_game_for_save(ui, app, record);
                         choose_game_for_state(ui, app, record);
                         if matches!(
                             record.state_type,
@@ -804,6 +813,150 @@ fn filename_match_note(ui: &mut egui::Ui, app: &mut super::App, record: &Persist
         "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo.",
     );
     choose_game_for_state(ui, app, record);
+}
+
+/// Whether `haystack` contains `needle`, ignoring case, without allocating
+/// (this runs over the whole library while a person types).
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// A RetroArch battery save with no game yet: the game its name points to
+/// (or reads like) as a likely match, confirmed in one click and undone in
+/// one. Never verified, never blocked for lack of proof.
+fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
+    use archivefs_core::save_library::state_names::{self, FilenameMatch};
+    if record.state_type != PersistentStateType::NativeSave || !matched_by_name(record) {
+        return;
+    }
+    let remembered = app
+        .saves_states
+        .state_names
+        .states
+        .get(&record.path)
+        .copied();
+    let found = listed_name_match(
+        record,
+        &app.library.games,
+        &app.saves_states.state_names,
+        &app.saves_states.name_matches,
+    );
+    let label = |app: &super::App, id: i64| {
+        app.library
+            .games
+            .iter()
+            .find(|g| g.archive.id == id)
+            .map(|g| format!("{} · {}", g.title, g.platform))
+    };
+    let mut chosen = None;
+    let mut undo = false;
+    if let Some(id) = remembered
+        && let Some(text) = label(app, id)
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Matched to {text} by your choice."));
+            undo = ui.button("Undo").clicked();
+        });
+    } else if let Some(FilenameMatch::Unique(id)) = found
+        && let Some(text) = label(app, id)
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                theme::warning(ui),
+                format!("Likely match: {text} (same file name; not confirmed)."),
+            );
+            if ui.button("Yes, this is its save").clicked() {
+                chosen = Some(id);
+            }
+        });
+    } else if matches!(found, Some(FilenameMatch::Unmatched) | None) {
+        let games: Vec<(i64, String)> = app
+            .library
+            .games
+            .iter()
+            .flat_map(|g| {
+                let stem = g
+                    .archive
+                    .absolute_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                [(g.archive.id, stem), (g.archive.id, g.title.clone())]
+            })
+            .collect();
+        let likely = state_names::likely_games(&record.path, &games);
+        if !likely.is_empty() {
+            ui.colored_label(
+                theme::warning(ui),
+                "Possible games (the name reads alike once tags are ignored; not confirmed):",
+            );
+            for id in likely.into_iter().take(5) {
+                if let Some(text) = label(app, id)
+                    && ui.button(format!("Use {text}")).clicked()
+                {
+                    chosen = Some(id);
+                }
+            }
+        }
+    }
+    // Any game, by name: for a save nothing above could place.
+    if remembered.is_none() && chosen.is_none() {
+        ui.collapsing("Search all games…", |ui| {
+            let id = ui.id().with(("save-game-search", &record.path));
+            let mut text: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("Type part of the game's name")
+                    .desired_width(260.0),
+            );
+            ui.data_mut(|d| d.insert_temp(id, text.clone()));
+            let needle = text.trim();
+            if needle.len() >= 2 {
+                let mut shown = 0;
+                for game in &app.library.games {
+                    if !contains_ignore_case(&game.title, needle) {
+                        continue;
+                    }
+                    if ui
+                        .button(format!("Use {} · {}", game.title, game.platform))
+                        .clicked()
+                    {
+                        chosen = Some(game.archive.id);
+                    }
+                    shown += 1;
+                    if shown == 8 {
+                        ui.weak("More games match: type more of the name.");
+                        break;
+                    }
+                }
+                if shown == 0 {
+                    ui.weak("No game's name contains that.");
+                }
+            }
+        });
+    }
+    if chosen.is_none() && !undo {
+        return;
+    }
+    if app.saves_states.tracking.job.is_some() {
+        app.saves_states.error =
+            Some("EmuWiz is finishing another save step. Try again in a moment.".into());
+        return;
+    }
+    let names = &mut app.saves_states.state_names;
+    if let Some(id) = chosen {
+        names.choose(&record.path, id);
+    }
+    if undo {
+        names.forget(&record.path);
+    }
+    let now = names.game_for_listed(&record.path, &name_candidates(&app.library.games));
+    app.saves_states
+        .name_matches
+        .insert(record.path.clone(), now);
+    let names = app.saves_states.state_names.clone();
+    app.start_save_tracking(super::save_tracking::Job::RememberStateChoices(names));
 }
 
 /// "Choose game…" for an existing RetroArch state matched by file name to
@@ -1197,6 +1350,23 @@ pub(super) fn name_candidates(
             },
         )
         .collect()
+}
+
+/// Adds each archive game's member name (as the library saved it) so a state
+/// named after the file inside the archive finds its game. Loose files add
+/// nothing: their name is already the game's own.
+pub(super) fn fill_member_names(
+    games: &mut [archivefs_core::save_library::state_names::Candidate],
+    keys: &std::collections::HashMap<i64, archivefs_core::StoredMemberKey>,
+) {
+    for game in games {
+        if let Some(stored) = keys.get(&game.id)
+            && stored.scope == archivefs_core::MemberKeyScope::ArchiveMember
+            && !game.members.contains(&stored.key.member_name)
+        {
+            game.members.push(stored.key.member_name.clone());
+        }
+    }
 }
 
 /// For an existing RetroArch save state with no recorded identity: the game
@@ -2519,5 +2689,52 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_game_search_ignores_case_and_needs_the_whole_text() {
+        assert!(contains_ignore_case("Banjo-Kazooie (U) [!]", "kazooie"));
+        assert!(contains_ignore_case("Banjo-Kazooie", "BANJO-K"));
+        assert!(!contains_ignore_case("Banjo", "banjo-tooie"));
+        assert!(!contains_ignore_case("Banjo", ""));
+    }
+
+    #[test]
+    fn a_state_named_after_the_file_inside_an_archive_finds_its_game() {
+        use archivefs_core::save_library::state_names::{Candidate, FilenameMatch, match_state};
+        use archivefs_core::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey};
+        let key = |id: i64, name: &str, scope| StoredMemberKey {
+            key: archivefs_core::archive_member::MemberKey {
+                archive_id: Some(id),
+                member_name: name.into(),
+                sha1: None,
+            },
+            evidence: MemberKeyEvidence::NameOnly,
+            scope,
+        };
+        let candidate = |id: i64, path: &str| Candidate {
+            id,
+            content: path.into(),
+            members: Vec::new(),
+        };
+        let mut games = vec![
+            candidate(1, "/roms/Pack 7.zip"),
+            candidate(2, "/roms/Other.sfc"),
+        ];
+        let state = std::path::Path::new("/saves/Hero Quest (USA).srm");
+        assert_eq!(match_state(state, &games), FilenameMatch::Unmatched);
+        let keys = std::collections::HashMap::from([
+            (
+                1,
+                key(1, "Hero Quest (USA).sfc", MemberKeyScope::ArchiveMember),
+            ),
+            // A loose file adds nothing: its name is already the game's own.
+            (2, key(2, "Other.sfc", MemberKeyScope::WholeFile)),
+        ]);
+        fill_member_names(&mut games, &keys);
+        fill_member_names(&mut games, &keys);
+        assert_eq!(games[0].members, ["Hero Quest (USA).sfc"]);
+        assert!(games[1].members.is_empty());
+        assert_eq!(match_state(state, &games), FilenameMatch::Unique(1));
     }
 }
