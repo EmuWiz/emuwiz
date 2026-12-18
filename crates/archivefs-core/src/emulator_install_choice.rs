@@ -111,6 +111,25 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
     chosen_program(emulator_id).into_iter().collect()
 }
 
+/// Keeps only the installation the player chose, when it is among `items`.
+/// When no choice is saved, or the chosen program is no longer among the
+/// usable ones (it was uninstalled or moved), every item is returned and the
+/// adapter's own selection rules apply, exactly as before; the player's
+/// choice is never silently replaced by a guess while it still exists.
+#[must_use]
+pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -> &Path) -> Vec<T> {
+    let Some(chosen) = chosen_program(emulator_id) else {
+        return items;
+    };
+    if !items.iter().any(|item| path_of(item) == chosen) {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|item| path_of(item) == chosen)
+        .collect()
+}
+
 /// Saves (or, for `None`, clears) the choice for one emulator.
 pub fn set(emulator_id: &str, choice: Option<Choice>) {
     let mut cache = CACHE
@@ -128,10 +147,15 @@ pub fn set(emulator_id: &str, choice: Option<Choice>) {
 }
 
 #[cfg(test)]
-pub(crate) fn replace_saved_for_test(choices: BTreeMap<String, Choice>) {
-    *CACHE
+pub(crate) fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
+    let mut cache = CACHE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(choices);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let choices = cache.get_or_insert_with(BTreeMap::new);
+    match choice {
+        Some(choice) => choices.insert(key(emulator_id), choice),
+        None => choices.remove(&key(emulator_id)),
+    };
 }
 
 #[cfg(test)]
@@ -148,16 +172,14 @@ mod adapter_tests {
             "Cemu", "melonDS", "RMG", "SameBoy", "mGBA", "Flycast", "Stella", "Hatari", "Vita3K",
             "openMSX", "xemu", "Snes9x", "VICE", "Mesen", "Amiberry",
         ];
-        let mut choices = BTreeMap::new();
         for id in ids {
-            choices.insert(
-                id.to_ascii_lowercase(),
-                Choice::Path {
+            set_in_memory_for_test(
+                id,
+                Some(Choice::Path {
                     path: format!("/nonexistent-emuwiz-choice/{id}").into(),
-                },
+                }),
             );
         }
-        replace_saved_for_test(choices);
         let expect = |id: &str, got: &[PathBuf]| {
             assert_eq!(
                 got,
@@ -248,7 +270,9 @@ mod adapter_tests {
                 .map(|(_, path)| path.clone())
                 .collect::<Vec<_>>(),
         );
-        replace_saved_for_test(BTreeMap::new());
+        for id in ids {
+            set_in_memory_for_test(id, None);
+        }
     }
 }
 
