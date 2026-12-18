@@ -540,13 +540,34 @@ pub(crate) fn check_unchecked_catalogues(
     progress: &mut dyn FnMut(&str),
 ) -> Option<archivefs_core::dat::sources::auto_validate::AutoValidation> {
     let path = default_dat_sources_config_path().ok()?;
-    archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
+    let result = archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
         &path,
         archivefs_core::dat::limits::DatLimits::default(),
         cancel,
         progress,
     )
-    .ok()
+    .ok();
+    // Pages that loaded this list earlier learn it changed on disk.
+    note_check_finished(&path);
+    result
+}
+
+static CHECK_GENERATIONS: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn note_check_finished(path: &std::path::Path) {
+    let mut all = CHECK_GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|(p, _)| p == path) {
+        Some((_, n)) => *n += 1,
+        None => all.push((path.to_path_buf(), 1)),
+    }
+}
+
+/// How many background checks have finished for this catalogue list, so a
+/// page that read the list before one finished can take up what it saved.
+pub(crate) fn checks_finished_for(path: &std::path::Path) -> u64 {
+    let all = CHECK_GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().find(|(p, _)| p == path).map_or(0, |(_, n)| *n)
 }
 
 /// Once per run, shortly after the app starts, checks the catalogues nobody

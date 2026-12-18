@@ -363,12 +363,17 @@ impl App {
                     }
                 }
                 let ready = offered.iter().filter(|c| offerable(c)).count();
-                let away_count = offered
-                    .iter()
-                    .filter(|c| !c.reachable() && c.games > 0 && c.mixed == 0 && !c.already_confirmed)
-                    .count();
+                // Folders on a drive that is not connected are not offered, so
+                // they stay out of the grid: one tidy fold lists them instead of
+                // a wall of identical "not reachable" cards.
+                let is_away =
+                    |c: &Candidate| !c.reachable() && c.games > 0 && c.mixed == 0 && !c.already_confirmed;
+                let away: Vec<Candidate> = offered.iter().filter(|c| is_away(c)).cloned().collect();
+                let offered: Vec<Candidate> =
+                    offered.into_iter().filter(|c| !is_away(c)).collect();
+                let away_count = away.len();
                 if away_count > 0 {
-                    ui.label(format!(
+                    ui.weak(format!(
                         "{away_count} folder{} cannot be reached now (drive not connected, not answering, or the folder moved). {} not offered until {} back.",
                         plural(away_count),
                         if away_count == 1 { "It is" } else { "They are" },
@@ -488,6 +493,30 @@ impl App {
                         });
                     });
                 });
+                if !away.is_empty() {
+                    egui::CollapsingHeader::new(format!(
+                        "{} folder{} waiting for a drive to come back",
+                        away.len(),
+                        plural(away.len())
+                    ))
+                    .id_salt("detect-away")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.weak("Nothing here is lost: the games stay listed and these folders are offered again when their drive is connected.");
+                        for candidate in &away {
+                            let name =
+                                archivefs_core::platform::display_name_for(&candidate.platform);
+                            ui.label(format!(
+                                "{} · {} · {} game{}",
+                                folder_name(&candidate.folder),
+                                name,
+                                candidate.games,
+                                plural(candidate.games)
+                            ))
+                            .on_hover_text(candidate.folder.display().to_string());
+                        }
+                    });
+                }
                 ui.add_space(10.0);
                 page_kit::section_title(ui, "Confirmed folders");
                 if state.rules.is_empty() {

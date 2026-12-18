@@ -4545,6 +4545,9 @@ impl App {
 
     fn activities(&mut self, ui: &mut egui::Ui) {
         ui.label("Work continues when you leave this page. No estimated completion time is shown unless it is known.");
+        // Automatic identification: its status, Pause and Resume, and the
+        // collection counts, where background work is looked at.
+        self.show_auto_identify(ui);
         if self.activity.jobs.is_empty()
             && empty_state(
                 ui,

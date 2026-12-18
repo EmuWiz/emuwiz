@@ -13,6 +13,7 @@ use archivefs_core::dat::auto_identify::{
     AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassPlans, AutoPassProgress, AutoPassReport,
     AutoPhase, lower_this_thread_priority, run_background_pass_reusing,
 };
+use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
@@ -35,6 +36,9 @@ pub(super) const NEXT_PASS: Duration = Duration::from_secs(2);
 pub(super) const AFTER_OTHER_WORK: Duration = Duration::from_secs(30);
 /// After the journal-writer gate was closed, or a pass could not run.
 pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
+
+/// How often the running programs are looked at for a game or a stream.
+pub(super) const GAMING_LOOK: Duration = Duration::from_secs(5);
 
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
 
@@ -122,6 +126,16 @@ pub(super) struct State {
     own_reload: bool,
     was_loading: bool,
     seen_first_load: bool,
+    /// A game, emulator or stream is running: nothing is read meanwhile.
+    pub gaming: Option<String>,
+    gaming_checked: Option<Instant>,
+    /// The collection counted once (see [`CollectionCounts`]); kept while a
+    /// newer count is being made so the line never blinks away.
+    pub counts: Option<CollectionCounts>,
+    counts_error: Option<String>,
+    counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
+    /// The library or the results changed since the last count.
+    counts_stale: bool,
 }
 
 impl Default for State {
@@ -145,6 +159,12 @@ impl Default for State {
             own_reload: false,
             was_loading: false,
             seen_first_load: false,
+            gaming: None,
+            gaming_checked: None,
+            counts: None,
+            counts_error: None,
+            counts_receiver: None,
+            counts_stale: true,
         }
     }
 }
@@ -156,6 +176,8 @@ pub(super) struct Frame {
     pub ready: bool,
     pub loading: bool,
     pub others_busy: bool,
+    /// A game, emulator or stream is running (its name is `State::gaming`).
+    pub gaming: bool,
 }
 
 impl State {
@@ -195,6 +217,11 @@ impl State {
     /// Notes what happened this frame and says whether a pass should start
     /// now. Stops a running pass as soon as other work begins.
     pub(super) fn tick(&mut self, now: Instant, frame: Frame) -> bool {
+        // Somebody playing counts as other work: nothing is read meanwhile.
+        let frame = Frame {
+            others_busy: frame.others_busy || frame.gaming,
+            ..frame
+        };
         self.others_busy.store(frame.others_busy, Ordering::Relaxed);
         if frame.ready && !self.seen_first_load {
             self.seen_first_load = true;
@@ -202,6 +229,7 @@ impl State {
         }
         if self.was_loading && !frame.loading && self.seen_first_load {
             // A scan, a catalogue change or another page reloaded the library.
+            self.counts_stale = true;
             if !std::mem::take(&mut self.own_reload) {
                 self.forget_plans();
                 self.ask(now + FIRST_DELAY);
@@ -285,6 +313,66 @@ impl State {
         self.ask(now);
     }
 
+    /// Whether a count should be started now: the library is loaded, nothing
+    /// else is reading it, and the last count is out of date.
+    pub(super) fn counts_wanted(&self, frame: Frame) -> bool {
+        frame.ready
+            && !frame.loading
+            && !frame.others_busy
+            && !frame.gaming
+            && !self.busy()
+            && self.counts_receiver.is_none()
+            && self.counts_stale
+    }
+
+    pub(super) fn start_counts(
+        &mut self,
+        work: impl FnOnce() -> Result<CollectionCounts, String> + Send + 'static,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        self.counts_receiver = Some(receiver);
+        self.counts_stale = false;
+        crate::gui_v2::backend::spawn_worker(move || {
+            lower_this_thread_priority();
+            let _ = sender.send(work());
+        });
+    }
+
+    pub(super) fn poll_counts(&mut self) {
+        let Some(receiver) = self.counts_receiver.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            Ok(Ok(counts)) => {
+                self.counts = Some(counts);
+                self.counts_error = None;
+                self.counts_receiver = None;
+            }
+            Ok(Err(error)) => {
+                self.counts_error = Some(error);
+                self.counts_receiver = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.counts_receiver = None;
+            }
+        }
+    }
+
+    /// The collection in plain words: current games only, never old
+    /// locations or the several results one game may have.
+    pub(super) fn counts_line(&self) -> Option<String> {
+        if let Some(counts) = &self.counts {
+            return Some(counts_text(counts));
+        }
+        if self.counts_receiver.is_some() {
+            return Some("Counting your collection…".into());
+        }
+        self.counts_error
+            .as_ref()
+            .map(|error| format!("The collection could not be counted: {error}"))
+    }
+
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
         self.enabled = enabled;
         if enabled {
@@ -350,6 +438,7 @@ impl State {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
                 self.saved |= report.saved() > 0;
+                self.counts_stale |= report.saved() > 0;
                 self.totals.read += report.read();
                 self.totals.verified += report.verified();
                 self.totals.no_match += report.no_match();
@@ -430,6 +519,11 @@ impl State {
             return format!("Waiting to try again: {problem}");
         }
         if self.waiting_for_other_work {
+            if let Some(game) = &self.gaming {
+                return format!(
+                    "Paused while {game} is running, so nothing slows your game. It carries on by itself when it stops."
+                );
+            }
             return "Waiting for other library work to finish.".into();
         }
         let backup = self
@@ -474,6 +568,19 @@ impl State {
             }
             ui.weak(self.status_line());
         });
+        if let Some(line) = self.counts_line() {
+            ui.weak(line);
+        }
+        if let Some(counts) = &self.counts {
+            let lines = system_lines(counts);
+            if !lines.is_empty() {
+                ui.collapsing("Why some games are not verified yet, by system", |ui| {
+                    for line in &lines {
+                        ui.weak(line);
+                    }
+                });
+            }
+        }
         if let Some(details) = &self.problem_details {
             ui.collapsing("Advanced: technical details", |ui| {
                 ui.label(details);
@@ -492,6 +599,122 @@ fn gate_plain_text(why: &str) -> Option<String> {
     why.contains("cannot inspect running process").then(|| {
         "EmuWiz cannot check whether another copy of it is running from here (this often happens inside a restricted test sandbox). It is waiting rather than risk your library. Nothing was changed.".to_string()
     })
+}
+
+/// One plain sentence of the counts, each game in exactly one part.
+pub(super) fn counts_text(c: &CollectionCounts) -> String {
+    let a = &c.all;
+    let mut parts = vec![format!("{} verified", count(a.verified))];
+    if a.verified_unconfirmed > 0 {
+        parts.push(format!(
+            "{} of those previously matched, content unconfirmed",
+            count(a.verified_unconfirmed)
+        ));
+    }
+    if a.arcade_sets_checked > 0 {
+        parts.push(format!(
+            "{} arcade sets checked",
+            count(a.arcade_sets_checked)
+        ));
+    }
+    if a.checked_no_match > 0 {
+        parts.push(format!(
+            "{} checked with no catalogue match",
+            count(a.checked_no_match)
+        ));
+    }
+    if a.checked_unsettled > 0 {
+        parts.push(format!(
+            "{} checked but not settled",
+            count(a.checked_unsettled)
+        ));
+    }
+    if a.needs_choice > 0 {
+        parts.push(format!("{} need your choice", count(a.needs_choice)));
+    }
+    if a.needs_checking_again > 0 {
+        parts.push(format!(
+            "{} need checking again",
+            count(a.needs_checking_again)
+        ));
+    }
+    if a.ready_to_check > 0 {
+        parts.push(format!(
+            "{} not checked yet and ready",
+            count(a.ready_to_check)
+        ));
+    }
+    for (why, n) in &a.waiting {
+        let why = match why {
+            WaitingFor::SystemKnown => "system not known yet",
+            WaitingFor::Catalogue => "no usable catalogue for their system",
+            WaitingFor::FileAccess => "file not reachable now",
+            WaitingFor::NetworkStorage => "on network storage or an archive mount not ready",
+        };
+        parts.push(format!("{} waiting ({why})", count(*n)));
+    }
+    if a.unplaced > 0 {
+        parts.push(format!("{} not placed", count(a.unplaced)));
+    }
+    let history = if c.historical_records > 0 {
+        format!(
+            " {} old locations kept from renames and moves are not counted.",
+            count(c.historical_records)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Your collection: {} current games: {}.{history}",
+        count(a.current_games),
+        parts.join(", ")
+    )
+}
+
+/// One line per system that still has games without a result, saying why
+/// and what to do. Systems fully settled are left out.
+pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    for (system, b) in &c.by_system {
+        let open = b.unchecked() + b.checked_unsettled;
+        if open == 0 {
+            continue;
+        }
+        let mut why: Vec<String> = Vec::new();
+        if b.ready_to_check > 0 {
+            why.push(format!(
+                "{} queued for automatic checking",
+                count(b.ready_to_check)
+            ));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::Catalogue) {
+            why.push(format!(
+                "{} need a catalogue: add one under Sources and Providers",
+                count(*n)
+            ));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::SystemKnown) {
+            why.push(format!("{} need their system set", count(*n)));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::FileAccess) {
+            why.push(format!("{} not reachable now", count(*n)));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::NetworkStorage) {
+            why.push(format!("{} on storage read only when you ask", count(*n)));
+        }
+        if b.needs_checking_again > 0 {
+            why.push(format!(
+                "{} need checking again",
+                count(b.needs_checking_again)
+            ));
+        }
+        for (reason, n) in &b.unsettled_reasons {
+            why.push(format!("{} checked but not settled: {reason}", count(*n)));
+        }
+        lines.push((open, format!("{system}: {}.", why.join("; "))));
+    }
+    lines.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    lines.into_iter().map(|(_, line)| line).take(12).collect()
 }
 
 fn count(n: usize) -> String {
@@ -573,11 +796,36 @@ impl super::App {
         if let Some(after) = self.auto_identify.wake_after(now) {
             ctx.request_repaint_after(after);
         }
+        // Looked at calmly (a few small reads), never every frame.
+        if cfg!(test) {
+            self.auto_identify.gaming_checked = Some(now);
+        } else if self
+            .auto_identify
+            .gaming_checked
+            .is_none_or(|at| now.duration_since(at) >= GAMING_LOOK)
+        {
+            self.auto_identify.gaming_checked = Some(now);
+            self.auto_identify.gaming = archivefs_core::dat::gaming_guard::gaming_activity();
+        }
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
             others_busy: self.other_library_work(),
+            gaming: self.auto_identify.gaming.is_some(),
         };
+        self.auto_identify.poll_counts();
+        if self.auto_identify.counts_wanted(frame) && !cfg!(test) {
+            self.auto_identify.start_counts(|| {
+                let database =
+                    archivefs_core::default_database_path().map_err(|e| e.to_string())?;
+                let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
+                    .map_err(|e| e.to_string())?;
+                archivefs_core::dat::collection_counts::collection_counts(
+                    &database,
+                    snapshot.inputs(),
+                )
+            });
+        }
         // Tests never read the person's library: they start passes explicitly.
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();

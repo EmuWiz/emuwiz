@@ -781,6 +781,33 @@ impl KnownDiscovery {
         }
     }
 
+    /// Where to put the code, in plain words, for the formats the Cheats side does not
+    /// already explain (ZX Spectrum POKEs, WHDLoad settings, the VICE monitor). RetroArch,
+    /// GameShark, Action Replay and memory codes are explained by `cheat_placement`.
+    pub fn where_it_goes_here(&self) -> Option<&'static str> {
+        let format = self.native.as_ref()?.format.as_str();
+        match format {
+            "zx_poke" => Some(
+                "In your ZX Spectrum emulator, load the game, then open its Poke or Cheat \
+                 window (in Fuse: Machine, then Poke Memory) and enter each POKE line. \
+                 Some games need the POKE entered after the loading screen.",
+            ),
+            "whdload_tooltype" => Some(
+                "Add this to the game's WHDLoad launcher as a tool type: select the game's \
+                 icon, choose Information, then New under Tool Types, and type it in as one line.",
+            ),
+            "whdload_ws_config" => Some(
+                "Add this line to the game's WHDLoad configuration (the .slave settings \
+                 file the launcher reads), then start the game again.",
+            ),
+            "vice_monitor" => Some(
+                "In VICE, open the monitor (Alt+H), type these commands one line at a time, \
+                 then leave the monitor to carry on playing.",
+            ),
+            _ => None,
+        }
+    }
+
     /// The code text, when there is one (some entries are notes only).
     pub fn code(&self) -> Option<&str> {
         self.native
@@ -2053,6 +2080,34 @@ mod tests {
         assert_eq!(e.activation_way_on(Some(&other)), ActivationWay::Assisted);
         // Not knowing the installed build is never promised as Automatic.
         assert_eq!(e.activation_way_on(None), ActivationWay::Assisted);
+    }
+
+    #[test]
+    fn formats_the_cheats_side_does_not_explain_say_where_their_code_goes() {
+        let with = |format: &str| format!(r#","native":{{"format":"{format}","code":"POKE 1,2"}}"#);
+        let list = list_of(&[
+            entry_json("zx", "G", "S", "verified", &with("zx_poke")),
+            entry_json("wh", "G", "S", "verified", &with("whdload_tooltype")),
+            entry_json("ra", "G", "S", "verified", &with("retroarch_cht")),
+            entry_json("none", "G", "S", "verified", ""),
+        ]);
+        assert!(
+            list.entries[0]
+                .where_it_goes_here()
+                .unwrap()
+                .contains("Poke")
+        );
+        assert!(
+            list.entries[1]
+                .where_it_goes_here()
+                .unwrap()
+                .contains("tool type")
+        );
+        assert!(
+            list.entries[2].where_it_goes_here().is_none(),
+            "RetroArch is explained elsewhere"
+        );
+        assert!(list.entries[3].where_it_goes_here().is_none());
     }
 
     #[test]
