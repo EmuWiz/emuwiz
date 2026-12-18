@@ -3405,6 +3405,12 @@ impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::shutdown::window_closing();
+        // Ask the identification passes to stop at their next chunk (about a
+        // quarter of a megabyte) so they are not mid-read when the process
+        // ends. Asking is all this does: nothing waits for them here, and a
+        // set they give up saves nothing, so no half-written result remains.
+        self.auto_identify.stop_for_session();
+        self.saved_recheck.stop();
         self.mods.shutdown_finder();
     }
 

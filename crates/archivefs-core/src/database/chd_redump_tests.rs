@@ -399,6 +399,44 @@ fn a_chd_whose_track_list_could_lose_a_track_is_never_verified() {
 }
 
 #[test]
+fn many_discs_screened_against_two_catalogues_are_each_read_once() {
+    use crate::dat::chd_track_audit::{DECODED, audit_chd_tracks};
+    let lib = library(&game("Orbit (USA)", &TRACKS));
+    let parsed =
+        crate::dat::parsers::parse_dat_file(&lib.root.join("redump.dat"), DatLimits::default())
+            .unwrap()
+            .dat;
+    let index = crate::dat::index::DatIndex::build(&parsed);
+    // More discs than the old list of eight remembered reads.
+    let discs: Vec<std::path::PathBuf> = (0..12)
+        .map(|n| {
+            let path = lib.chd.with_file_name(format!("Orbit {n}.chd"));
+            fs::copy(&lib.chd, &path).unwrap();
+            path
+        })
+        .collect();
+    let cancel = AtomicBool::new(false);
+    for _catalogue in 0..2 {
+        for disc in &discs {
+            audit_chd_tracks(
+                disc,
+                &TrustedRoots::none(),
+                &parsed.games,
+                &index,
+                &cancel,
+                true,
+            )
+            .unwrap();
+        }
+    }
+    let reads = DECODED.lock().unwrap();
+    for disc in &discs {
+        let n = reads.iter().filter(|p| *p == disc).count();
+        assert_eq!(n, 1, "{} was read {n} times", disc.display());
+    }
+}
+
+#[test]
 fn a_remembered_read_is_not_used_for_a_changed_file() {
     use crate::dat::chd_track_audit::audit_chd_tracks;
     let lib = library(&game("Orbit (USA)", &TRACKS));
