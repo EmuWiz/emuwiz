@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::catalogue_selection::CatalogueInventoryInputs;
 use super::configured_catalogues::{
-    ConfiguredCatalogue, configured_catalogues, resolve_configured_catalogue,
+    ConfiguredCatalogue, configured_catalogues, resolve_configured_catalogue_in,
 };
 use super::reaudit::{
     FirstMatchScope, FirstMatchWait, ReauditBlock, ReauditLimits, ReauditProgress, ReauditReport,
@@ -104,7 +104,7 @@ pub fn verify_games(
     let for_platform = |platform: &str| {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
     };
-    let resolve = |source: &str| resolve_configured_catalogue(source, inputs);
+    let resolve = |source: &str| resolve_configured_catalogue_in(&configured, source, inputs);
 
     let before = saved_rows(database_path, &configured, games)?;
     result.already_current = games

@@ -529,6 +529,11 @@ fn rename_button(ui: &mut egui::Ui, ready: usize, busy: bool, actions: &mut Card
             actions.confirm = true;
         }
     });
+}
+
+/// Why Rename cannot be pressed, on its own line so it never overlaps the
+/// buttons beside it.
+fn rename_reason(ui: &mut egui::Ui, ready: usize, busy: bool) {
     if let Some(why) = rename_blocked_reason(ready, busy) {
         ui.label(
             egui::RichText::new(why)
@@ -655,6 +660,12 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 choices(ui, state, &listed, "all listed");
             }
         });
+        if matches!(state.kind, super::RuleKind::Catalogue) {
+            let unchecked = super::check_games::unchecked_paths(&state.rows, &state.excluded);
+            if super::check_games::toolbar_button(ui, state, unchecked.len(), busy) {
+                actions.check_games = true;
+            }
+        }
         if wide {
             let ready = state.ready_count();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -664,6 +675,14 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     });
     if !wide {
         rename_button(ui, state.ready_count(), busy, actions);
+    }
+    rename_reason(ui, state.ready_count(), busy);
+    if let Some(summary) = &state.check_games.summary {
+        ui.label(
+            egui::RichText::new(summary.line())
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
     }
 }
 
@@ -990,6 +1009,12 @@ fn row(
     let left_out = state.excluded.contains(&row.source);
     let open = state.open.as_ref() == Some(&row.source);
     let keep_title = state.keep_title;
+    // What the last check found for this game, in plain words.
+    let checked = state
+        .check_games
+        .outcome_of(&row.source)
+        .map(|outcome| outcome.row_text());
+    let checked = checked.as_deref();
     let mut toggle = false;
     ui.push_id(&row.source, |ui| {
         let edge = if needs_review(row) {
@@ -1016,9 +1041,9 @@ fn row(
                         cell(ui, c.current, |ui| current_name(ui, row, size));
                         middle(ui, 28.0, neon::arrow);
                         if one_line(row, keep_title) {
-                            middle(ui, c.new, |ui| proposed_name(ui, row, keep_title));
+                            middle(ui, c.new, |ui| proposed_name(ui, row, keep_title, checked));
                         } else {
-                            cell(ui, c.new, |ui| proposed_name(ui, row, keep_title));
+                            cell(ui, c.new, |ui| proposed_name(ui, row, keep_title, checked));
                         }
                         middle(ui, SYSTEM, |ui| {
                             if !platform.is_empty() {
@@ -1034,7 +1059,7 @@ fn row(
                     } else {
                         ui.vertical(|ui| {
                             current_name(ui, row, size);
-                            proposed_name(ui, row, keep_title);
+                            proposed_name(ui, row, keep_title, checked);
                             ui.horizontal_wrapped(|ui| {
                                 let (word, tone) = row_chip(row, left_out);
                                 page_kit::status_chip(ui, word, tone);
@@ -1154,7 +1179,7 @@ fn one_line(row: &RuleRow, keep_title: bool) -> bool {
     }
 }
 
-fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
+fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool, checked: Option<&str>) {
     match &row.preview {
         Ok(preview) => {
             ui.add(
@@ -1184,7 +1209,12 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
             // The same long explanation on every row buries the list: say it
             // in one line and keep the full wording a hover away.
             const NOT_CHECKED: &str = "No verified catalogue name for this game yet";
-            let (text, full) = if why.starts_with(NOT_CHECKED) {
+            let (text, full) = if why.starts_with(NOT_CHECKED) && checked.is_some() {
+                (
+                    checked.unwrap_or_default().to_string(),
+                    Some(why.to_string()),
+                )
+            } else if why.starts_with(NOT_CHECKED) {
                 (
                     "Not renamed: not checked against a catalogue yet".to_string(),
                     Some(why.to_string()),
