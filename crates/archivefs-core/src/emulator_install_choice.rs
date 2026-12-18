@@ -243,7 +243,10 @@ mod adapter_tests {
             "Amiberry",
             &AmigaProfileDiscoveryRoots::from_environment()
                 .unwrap()
-                .explicit_executables,
+                .explicit_executables
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>(),
         );
         replace_saved_for_test(BTreeMap::new());
     }
