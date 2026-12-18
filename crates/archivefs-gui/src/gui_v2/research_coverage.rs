@@ -119,6 +119,7 @@ impl App {
     /// Every system, under the best way EmuWiz can help with it: automated investigation, documented
     /// discoveries (the Museum), or research by hand. Nothing is left out for lack of one backend.
     pub(super) fn research_coverage_panel(&mut self, ui: &mut egui::Ui) {
+        self.cheats_centre.known.ensure_loaded(ui.ctx());
         let known = self
             .cheats_centre
             .known

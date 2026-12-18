@@ -339,6 +339,11 @@ impl KnownView {
     /// repeated heading and blurb are left out and the list starts higher.
     /// One chosen game's exhibits come first; otherwise the rooms, with the
     /// whole list one tab away.
+    /// Starts reading the list if nobody has yet, for pages that summarise it without showing the Museum.
+    pub(super) fn ensure_loaded(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+    }
+
     pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
