@@ -182,7 +182,12 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
             chosen = Some(route);
         }
     }
-    if super::library_cleanup_ui::available()
+    // Clean Up Library sits beside Search for Games when the row has room; in a
+    // compact window it is in the Quick actions menu instead, so the title row
+    // keeps its height and nothing is pushed out of view.
+    let compact = crate::ui::components::blue_compact(ui);
+    if !compact
+        && super::library_cleanup_ui::available()
         && ui
             .button("Clean Up Library")
             .on_hover_text("Finds out-of-date records and tidies them after one backup. Your files and saves are never deleted.")
@@ -190,7 +195,7 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
     {
         chosen = Some(QuickTarget::CleanUp);
     }
-    if let Some(route) = quick_actions_menu(ui, "Quick actions") {
+    if let Some(route) = quick_actions_menu_with(ui, "Quick actions", compact) {
         chosen = Some(route);
     }
     chosen
@@ -199,6 +204,14 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
 /// A "Quick actions" menu button for a title row: costs no height, works at
 /// every scale. The popup is the same wrapped grid of ten buttons.
 pub(super) fn quick_actions_menu(ui: &mut egui::Ui, label: &str) -> Option<QuickTarget> {
+    quick_actions_menu_with(ui, label, false)
+}
+
+fn quick_actions_menu_with(
+    ui: &mut egui::Ui,
+    label: &str,
+    with_cleanup: bool,
+) -> Option<QuickTarget> {
     let mut chosen = None;
     let width = (ui.ctx().content_rect().width() - 96.0).clamp(220.0, 960.0);
     let button = egui::Button::new(egui::RichText::new(label).size(18.0))
@@ -208,6 +221,12 @@ pub(super) fn quick_actions_menu(ui: &mut egui::Ui, label: &str) -> Option<Quick
     egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         ui.set_width(width);
         chosen = button_grid(ui, width);
+        if with_cleanup
+            && super::library_cleanup_ui::available()
+            && ui.button("Clean Up Library").clicked()
+        {
+            chosen = Some(QuickTarget::CleanUp);
+        }
     });
     chosen
 }
