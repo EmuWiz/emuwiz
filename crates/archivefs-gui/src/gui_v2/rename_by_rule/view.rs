@@ -661,7 +661,11 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             }
         });
         if matches!(state.kind, super::RuleKind::Catalogue) {
-            let unchecked = super::check_games::unchecked_paths(&state.rows, &state.excluded);
+            let unchecked = super::check_games::unchecked_paths(
+                &state.rows,
+                &state.excluded,
+                &state.check_games,
+            );
             if super::check_games::toolbar_button(ui, state, unchecked.len(), busy) {
                 actions.check_games = true;
             }
@@ -1258,7 +1262,8 @@ fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut
 
 /// Mr Wizzy's line, from the counts on this page.
 fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
-    let unchecked = super::check_games::unchecked_paths(&state.rows, &state.excluded);
+    let unchecked =
+        super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games);
     let ready = state.ready_count();
     let review = count(state, RowFilter::Review);
     let words = match (ready, review) {

@@ -39,7 +39,7 @@ pub(crate) struct Request(AzaharHomebrewLaunchRequest);
 
 pub(crate) fn roots_from_environment() -> AzaharDiscoveryRoots {
     AzaharDiscoveryRoots {
-        explicit_executable: None,
+        explicit_executable: crate::emulator_install_choice::chosen_program("Azahar"),
         path: std::env::var_os("PATH"),
         config_root: std::env::var_os("HOME")
             .map(|home| PathBuf::from(home).join(".config/azahar")),

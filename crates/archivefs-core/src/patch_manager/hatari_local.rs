@@ -177,7 +177,7 @@ impl HatariProfileDiscoveryRoots {
             xdg_data_home,
             explicit_config_roots: Vec::new(),
             portable_config_roots: Vec::new(),
-            explicit_executables: Vec::new(),
+            explicit_executables: crate::emulator_install_choice::chosen_programs("Hatari"),
             known_version_outputs: BTreeMap::new(),
             appimage_directory: env::var_os("APPIMAGE")
                 .map(PathBuf::from)
@@ -564,7 +564,17 @@ fn config_file(path: PathBuf) -> PathBuf {
     }
 }
 
+/// The installation the player chose in Emulator Setup wins over every other
+/// one found; see [`crate::emulator_install_choice::prefer_chosen`].
 fn discover_executables(roots: &HatariProfileDiscoveryRoots) -> Vec<HatariExecutable> {
+    crate::emulator_install_choice::prefer_chosen(
+        "Hatari",
+        discover_executables_all(roots),
+        |executable| &executable.path,
+    )
+}
+
+fn discover_executables_all(roots: &HatariProfileDiscoveryRoots) -> Vec<HatariExecutable> {
     let mut paths = roots.explicit_executables.clone();
     if let Some(dir) = &roots.appimage_directory {
         paths.extend([
@@ -1634,5 +1644,59 @@ mod tests {
         );
         let _ = assess_hatari_readiness(&profile, &inspection);
         assert_eq!(fs::read(config).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod chosen_installation_tests {
+    use super::*;
+    use std::fs;
+
+    /// With two installations found, the one the player chose in Emulator
+    /// Setup is the only executable the launch is built for.
+    #[test]
+    fn the_chosen_installation_alone_is_offered_for_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut programs = Vec::new();
+        for name in ["first", "second"] {
+            let folder = directory.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("hatari");
+            fs::write(&program, b"x").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            programs.push(program);
+        }
+        let mut roots = HatariProfileDiscoveryRoots::from_environment().unwrap();
+        roots.explicit_executables = programs.clone();
+        let paths = |roots: &HatariProfileDiscoveryRoots| -> Vec<PathBuf> {
+            discover_executables(roots)
+                .into_iter()
+                .map(|executable| executable.path)
+                .collect()
+        };
+        let before = paths(&roots);
+        assert!(programs.iter().all(|program| before.contains(program)));
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "Hatari",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: programs[1].clone(),
+            }),
+        );
+        let chosen = paths(&roots);
+        // A chosen installation that has gone falls back to the adapter's rules.
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "Hatari",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: directory.path().join("gone"),
+            }),
+        );
+        let fallback = paths(&roots);
+        crate::emulator_install_choice::set_in_memory_for_test("Hatari", None);
+        assert_eq!(chosen, vec![programs[1].clone()]);
+        assert_eq!(fallback, before);
     }
 }

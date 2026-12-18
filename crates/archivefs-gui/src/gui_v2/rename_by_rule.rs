@@ -315,7 +315,7 @@ impl RuleState {
     /// Checks exactly the games waiting for a check, on a worker. The
     /// preview is rebuilt when it finishes ([`Self::poll`]).
     pub fn start_check_games(&mut self) {
-        let paths = check_games::unchecked_paths(&self.rows, &self.excluded);
+        let paths = check_games::unchecked_paths(&self.rows, &self.excluded, &self.check_games);
         match self.locations() {
             Ok((database, _, _)) => self.check_games.start(database, paths),
             Err(reason) => self.message = Some(reason),

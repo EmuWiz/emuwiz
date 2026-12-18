@@ -1919,7 +1919,7 @@ impl ReadinessSources<'_> {
         }
         if let Some(home) = std::env::var_os("HOME") {
             let roots = archivefs_core::patch_manager::AzaharDiscoveryRoots {
-                explicit_executable: None,
+                explicit_executable: crate::emulator_install_choice::chosen_program("Azahar"),
                 path: std::env::var_os("PATH"),
                 config_root: Some(PathBuf::from(home).join(".config/azahar")),
             };

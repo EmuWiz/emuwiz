@@ -342,6 +342,7 @@ fn lifecycle_projections() -> Vec<EmulatorLifecycleProjection> {
             ));
         }
     }
+    crate::emulator_install_choice::apply(&mut projections, &crate::emulator_install_choice::all());
     projections.sort_by(|left, right| left.emulator_id.cmp(&right.emulator_id));
     projections
 }
