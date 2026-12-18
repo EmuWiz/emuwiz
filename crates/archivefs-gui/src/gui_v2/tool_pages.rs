@@ -195,7 +195,12 @@ impl App {
             }
             ToolPage::UnknownGames => self.unknown_games_page(ui),
             ToolPage::OpenRct2 => self.openrct2_page(ui),
-            ToolPage::MemoryCards => super::memory_cards::show(ui, &mut self.tools.memory_cards),
+            ToolPage::MemoryCards => {
+                self.ensure_artwork_index();
+                let state = &mut self.tools.memory_cards;
+                state.follow(&self.library);
+                super::memory_cards::show(ui, state, Some(&mut self.artwork));
+            }
             ToolPage::SaveManager => {
                 use super::save_manager::{Request, show};
                 let wanted = self

@@ -180,6 +180,7 @@ mod research_centre;
 mod rosetta_hub;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
+mod card_art;
 mod card_picture;
 mod collections_page;
 mod computer_play;
