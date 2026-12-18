@@ -2441,6 +2441,22 @@ mod first_matching {
             );
         }
 
+        /// A hard-disk image on a system whose lists name tapes only is not
+        /// read: it waits as 'no catalogue available'. A tape and a disk image
+        /// of the same system are still planned.
+        #[test]
+        fn a_kind_no_installed_list_covers_is_not_read() {
+            let c = c64();
+            c.f.add(51, "install.hdf", Some(b"hard disk image"), Some(C64));
+            let plan = c.plan();
+            let set = group(&plan, "catalogue-set:Commodore 64");
+            assert_eq!(ids(set), vec![1, 2, 3, 4, 5, 6]);
+            assert!(matches!(
+                plan.waiting_games.get(&51),
+                Some((_, FirstMatchWait::NoCatalogue))
+            ));
+        }
+
         /// The same exact file under names that mean different releases to a
         /// person (region, revision): the content is identical by SHA-1, so it
         /// is verified, named by the primary provider's catalogue (No-Intro
