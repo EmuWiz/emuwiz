@@ -102,7 +102,7 @@ impl Vita3kProfileDiscoveryRoots {
             xdg_data_home,
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
-            explicit_executables: Vec::new(),
+            explicit_executables: crate::emulator_install_choice::chosen_programs("Vita3K"),
             known_version_outputs: BTreeMap::new(),
         })
     }

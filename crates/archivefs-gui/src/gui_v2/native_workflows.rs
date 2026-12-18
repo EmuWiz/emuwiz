@@ -6390,6 +6390,9 @@ fn lifecycle_setup_panel(
                             .unwrap_or("Latest version unknown")
                     ));
                     ui.label(installation.launch_support.label());
+                    if projection.emulator_id == "xemu" {
+                        ui.label(xemu_drive_note(&installation.exact_binding));
+                    }
                     let launchable = lifecycle_choice_is_launchable(&installation.launch_support);
                     if !installation.selected
                         && ui
@@ -6568,6 +6571,19 @@ fn update_status_label(status: archivefs_core::emulator_update::UpdateStatus) ->
         ChannelMismatch => "Channel mismatch",
         ComparisonUnsupported => "Cannot compare versions",
         Offline => "Offline",
+    }
+}
+
+/// Each xemu setup has its own virtual hard drive, and Xbox saves are inside
+/// it, so the card says which drive this installation uses.
+fn xemu_drive_note(binding: &archivefs_core::emulator_lifecycle::ExactBinding) -> &'static str {
+    match binding {
+        archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { .. } => {
+            "Xbox drive and saves: the Flatpak's own (~/.var/app/app.xemu.xemu)"
+        }
+        _ => {
+            "Xbox drive and saves: the program's own (~/.local/share/xemu/xemu), or the Flatpak's if this is a wrapper for it"
+        }
     }
 }
 

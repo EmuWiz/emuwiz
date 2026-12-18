@@ -177,7 +177,7 @@ impl HatariProfileDiscoveryRoots {
             xdg_data_home,
             explicit_config_roots: Vec::new(),
             portable_config_roots: Vec::new(),
-            explicit_executables: Vec::new(),
+            explicit_executables: crate::emulator_install_choice::chosen_programs("Hatari"),
             known_version_outputs: BTreeMap::new(),
             appimage_directory: env::var_os("APPIMAGE")
                 .map(PathBuf::from)
