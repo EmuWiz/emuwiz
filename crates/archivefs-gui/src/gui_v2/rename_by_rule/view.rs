@@ -655,6 +655,12 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 choices(ui, state, &listed, "all listed");
             }
         });
+        if matches!(state.kind, super::RuleKind::Catalogue) {
+            let unchecked = super::check_games::unchecked_paths(&state.rows, &state.excluded);
+            if super::check_games::toolbar_button(ui, state, unchecked.len(), busy) {
+                actions.check_games = true;
+            }
+        }
         if wide {
             let ready = state.ready_count();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -286,6 +286,37 @@ pub(super) fn wizzy_line(unchecked: usize, platform: Option<&str>) -> String {
     )
 }
 
+/// The same check as a compact button for the toolbar above the list, so the
+/// action sits right where the "needs review" games are. Returns true when pressed.
+pub(super) fn toolbar_button(
+    ui: &mut egui::Ui,
+    state: &RuleState,
+    unchecked: usize,
+    busy: bool,
+) -> bool {
+    if let Some((done, total)) = state.check_games.progress() {
+        ui.spinner();
+        ui.label(format!("Checking game {} of {total}...", done.max(1)));
+        if ui.button("Stop").clicked() {
+            state.check_games.cancel();
+        }
+        return false;
+    }
+    if unchecked == 0 {
+        return false;
+    }
+    let label = if unchecked == 1 {
+        "Check this game".to_owned()
+    } else {
+        format!("Check these {unchecked} games")
+    };
+    ui.add_enabled(!busy, egui::Button::new(label))
+        .on_hover_text(
+            "Compares only the games that have no catalogue name yet with your catalogue, here, then shows the new names. Nothing is renamed.",
+        )
+        .clicked()
+}
+
 /// The Check button and progress, drawn under Mr Wizzy's line. Returns true
 /// when it was pressed.
 pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy: bool) -> bool {

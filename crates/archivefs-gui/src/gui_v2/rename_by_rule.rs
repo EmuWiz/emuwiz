@@ -1482,6 +1482,7 @@ mod tests {
                 actions.apply |= found.apply;
                 actions.undo |= found.undo;
                 actions.rechoose |= found.rechoose;
+                actions.check_games |= found.check_games;
             });
         });
         (output, actions)
@@ -1622,6 +1623,7 @@ mod tests {
             total.preview |= found.preview;
             total.apply |= found.apply;
             total.undo |= found.undo;
+            total.check_games |= found.check_games;
         }
         total
     }
@@ -2125,6 +2127,62 @@ mod tests {
             candidates,
             preview: Err("Not renamed in this synthetic list.".into()),
         }
+    }
+
+    /// Games with no catalogue name yet get the check right above the list, not
+    /// only under Mr Wizzy's line: pressing it asks for exactly those games.
+    #[test]
+    fn the_check_button_sits_in_the_toolbar_and_asks_for_the_unchecked_games() {
+        let mut rows: Vec<RuleRow> = (0..3).map(|n| synthetic_row(n, Vec::new())).collect();
+        for row in &mut rows[..2] {
+            row.preview =
+                Err(archivefs_core::dat::rom_organisation::name_sources::NO_VERIFIED_NAME.into());
+        }
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            rows,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(
+            text_rect(&output, "Check these 2 games").is_some(),
+            "the check is offered where the games are listed"
+        );
+        let bounds = output
+            .platform_output
+            .accesskit_update
+            .expect("an accessibility tree")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Check these 2 games"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("the check button is a button on the page");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, first) = card_frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(at), button(true)],
+        );
+        let (_, second) = card_frame(&ctx, &mut state, vec![button(false)]);
+        assert!(
+            first.check_games || second.check_games,
+            "pressing the button asks for the check"
+        );
+        // A rule that is not the catalogue never offers it.
+        state.kind = RuleKind::FindReplace;
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Check these").is_none());
     }
 
     /// 20,000 games: every one has a row (no cap), the page draws only a
