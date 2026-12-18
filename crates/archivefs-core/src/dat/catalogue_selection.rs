@@ -1241,27 +1241,6 @@ static HASH_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, (HashKey, String)>>,
 > = std::sync::LazyLock::new(Default::default);
 
-#[cfg(test)]
-mod hash_cache_tests {
-    use super::*;
-
-    #[test]
-    fn a_catalogue_is_hashed_again_when_it_changes_even_by_one_byte() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.dat");
-        std::fs::write(&path, b"<datafile>one</datafile>").unwrap();
-        let first = bounded_sha256(&path, 1 << 20).unwrap();
-        assert_eq!(first, bounded_sha256(&path, 1 << 20).unwrap());
-        // Same length, different content.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(&path, b"<datafile>two</datafile>").unwrap();
-        let second = bounded_sha256(&path, 1 << 20).unwrap();
-        assert_ne!(first, second);
-        // The limit is part of the question.
-        assert!(bounded_sha256(&path, 4).is_err());
-    }
-}
-
 /// Resolve one explicit [`CatalogueRef`] to revalidated, parsed bytes.
 ///
 /// Fail-closed on: missing backing file, changed managed-snapshot bytes,
@@ -1552,4 +1531,25 @@ fn canonical_platform_id(name: &str) -> Option<&'static str> {
             .find(|platform| platform.display_name.eq_ignore_ascii_case(name))
             .map(|platform| platform.id)
     })
+}
+
+#[cfg(test)]
+mod hash_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_catalogue_is_hashed_again_when_it_changes_even_by_one_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.dat");
+        std::fs::write(&path, b"<datafile>one</datafile>").unwrap();
+        let first = bounded_sha256(&path, 1 << 20).unwrap();
+        assert_eq!(first, bounded_sha256(&path, 1 << 20).unwrap());
+        // Same length, different content.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, b"<datafile>two</datafile>").unwrap();
+        let second = bounded_sha256(&path, 1 << 20).unwrap();
+        assert_ne!(first, second);
+        // The limit is part of the question.
+        assert!(bounded_sha256(&path, 4).is_err());
+    }
 }
