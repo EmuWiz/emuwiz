@@ -367,9 +367,6 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy:
             pressed = true;
         }
     }
-    if let Some(summary) = &state.check_games.summary {
-        ui.label(summary.line());
-    }
     page_kit::advanced_section(ui, "check-games-details", |ui| {
         ui.label("The check uses the same catalogue matching as Identify Games. A game is named only when its content matches a catalogue entry exactly.");
     });

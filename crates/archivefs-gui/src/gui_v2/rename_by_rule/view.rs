@@ -529,6 +529,11 @@ fn rename_button(ui: &mut egui::Ui, ready: usize, busy: bool, actions: &mut Card
             actions.confirm = true;
         }
     });
+}
+
+/// Why Rename cannot be pressed, on its own line so it never overlaps the
+/// buttons beside it.
+fn rename_reason(ui: &mut egui::Ui, ready: usize, busy: bool) {
     if let Some(why) = rename_blocked_reason(ready, busy) {
         ui.label(
             egui::RichText::new(why)
@@ -670,6 +675,14 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     });
     if !wide {
         rename_button(ui, state.ready_count(), busy, actions);
+    }
+    rename_reason(ui, state.ready_count(), busy);
+    if let Some(summary) = &state.check_games.summary {
+        ui.label(
+            egui::RichText::new(summary.line())
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
     }
 }
 
