@@ -122,6 +122,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         artwork: Artwork::with_indexer(context.clone(), None, Arc::new(|_| MediaIndex::default())),
         imagery: super::imagery::Imagery::default(),
         load_job: None,
+        frame_watch: None,
         scan_job: None,
         artwork_job: None,
         artwork_totals: super::activity::ArtworkTotals::default(),
