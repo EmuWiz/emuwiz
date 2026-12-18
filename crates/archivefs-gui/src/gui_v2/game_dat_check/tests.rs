@@ -1174,10 +1174,15 @@ fn a_game_only_a_variant_catalogue_lists_is_verified_by_the_next_catalogue_that_
         .map(Result::unwrap)
         .collect();
     assert!(sources.contains(&super::super::verified_game_fixture::DAT_SOURCE_ID.to_owned()));
+    // Evidence is kept per catalogue, so the plain catalogue's honest "no
+    // match" is recorded beside the variant's match. What matters is that the
+    // game's overall answer is the match, not the earlier no-match.
+    let fresh = f.game().expect("fixture game in library");
     assert!(
-        !sources.iter().any(|source| source == "decoy-snes"),
-        "{sources:?}"
+        fresh.has_current_dat_verification(),
+        "a no-match in one catalogue must not outweigh a match in another: {sources:?}"
     );
+    assert_eq!(panel(&f, &fresh).reason, "Verified");
 }
 
 #[test]

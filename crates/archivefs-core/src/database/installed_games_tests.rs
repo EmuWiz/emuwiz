@@ -499,6 +499,13 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/restore.rs", 2),
     // Counts games that vanished at once to hold back removals; installed games excluded.
     ("database/storage_away.rs", 1),
+    // Combine Records and Clean Up: every statement reads or removes rows BY ID, for a pair that
+    // classification produced and that `still_a_pair` re-read in the same transaction: classify
+    // never puts an installed_game record on either side, and `still_a_pair` refuses a pair
+    // where either record has archive_kind 'installed_game'. Statements: the pair re-read (3),
+    // the twin's path/name/date sub-selects for the copies (4, by twin id), the delete of the
+    // old record (1) and Undo's collision checks (3, read only).
+    ("database/combine_records.rs", 11),
     // Read-only count of games per system for the Catalogues page; it plans nothing.
     ("database/library_platforms.rs", 1),
     ("database/tosec_disk_identity.rs", 1),
