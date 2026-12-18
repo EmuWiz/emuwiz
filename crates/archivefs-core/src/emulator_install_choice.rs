@@ -128,6 +128,128 @@ pub fn set(emulator_id: &str, choice: Option<Choice>) {
 }
 
 #[cfg(test)]
+pub(crate) fn replace_saved_for_test(choices: BTreeMap<String, Choice>) {
+    *CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(choices);
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+    use crate::patch_manager::*;
+
+    /// Every adapter below must hand the chosen program to its own discovery,
+    /// so that the launch command is built for that program. The paths do not
+    /// exist, so no other test is affected by them.
+    #[test]
+    fn each_wired_adapter_takes_the_chosen_program() {
+        let ids = [
+            "Cemu", "melonDS", "RMG", "SameBoy", "mGBA", "Flycast", "Stella", "Hatari", "Vita3K",
+            "openMSX", "xemu", "Snes9x", "VICE", "Mesen", "Amiberry",
+        ];
+        let mut choices = BTreeMap::new();
+        for id in ids {
+            choices.insert(
+                id.to_ascii_lowercase(),
+                Choice::Path {
+                    path: format!("/nonexistent-emuwiz-choice/{id}").into(),
+                },
+            );
+        }
+        replace_saved_for_test(choices);
+        let expect = |id: &str, got: &[PathBuf]| {
+            assert_eq!(
+                got,
+                [PathBuf::from(format!("/nonexistent-emuwiz-choice/{id}"))],
+                "{id} ignored the chosen program"
+            );
+        };
+        expect(
+            "Cemu",
+            &CemuProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "melonDS",
+            &MelonDsProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "RMG",
+            &RmgProfileDiscoveryRoots::from_environment().explicit_executables,
+        );
+        expect(
+            "SameBoy",
+            &SameBoyProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "mGBA",
+            &MgbaProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "Flycast",
+            &FlycastProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "Stella",
+            &StellaProfileDiscoveryRoots::from_environment().explicit_executables,
+        );
+        expect(
+            "Hatari",
+            &HatariProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "Vita3K",
+            &Vita3kProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "openMSX",
+            &OpenMsxProfileDiscoveryRoots::from_environment().explicit_executables,
+        );
+        expect(
+            "xemu",
+            &XemuProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "Snes9x",
+            &Snes9xProfileDiscoveryRoots::from_environment().explicit_executables,
+        );
+        expect(
+            "VICE",
+            &ViceProfileDiscoveryRoots::from_environment().explicit_executables,
+        );
+        expect(
+            "Mesen",
+            &MesenProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        expect(
+            "Amiberry",
+            &AmigaProfileDiscoveryRoots::from_environment()
+                .unwrap()
+                .explicit_executables,
+        );
+        replace_saved_for_test(BTreeMap::new());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
