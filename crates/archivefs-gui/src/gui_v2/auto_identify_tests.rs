@@ -7,7 +7,7 @@ fn ready() -> Frame {
         ready: true,
         loading: false,
         others_busy: false,
-        gaming: None,
+        gaming: false,
     }
 }
 
@@ -476,9 +476,10 @@ fn a_running_game_holds_identification_back_and_it_says_why() {
     let now = Instant::now();
     let mut state = State::default();
     state.tick(now, ready());
+    state.gaming = Some("retroarch".into());
     let later = now + FIRST_DELAY + Duration::from_secs(1);
     let playing = Frame {
-        gaming: Some("retroarch".into()),
+        gaming: true,
         ..ready()
     };
     assert!(!state.tick(later, playing), "no pass starts while playing");

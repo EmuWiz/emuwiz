@@ -170,14 +170,14 @@ impl Default for State {
 }
 
 /// What the rest of the application looks like this frame.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Frame {
     /// The library has loaded once and the saved preferences have been read.
     pub ready: bool,
     pub loading: bool,
     pub others_busy: bool,
-    /// The program that looks like a game, emulator or stream, if one runs.
-    pub gaming: Option<String>,
+    /// A game, emulator or stream is running (its name is `State::gaming`).
+    pub gaming: bool,
 }
 
 impl State {
@@ -218,9 +218,8 @@ impl State {
     /// now. Stops a running pass as soon as other work begins.
     pub(super) fn tick(&mut self, now: Instant, frame: Frame) -> bool {
         // Somebody playing counts as other work: nothing is read meanwhile.
-        self.gaming = frame.gaming.clone();
         let frame = Frame {
-            others_busy: frame.others_busy || frame.gaming.is_some(),
+            others_busy: frame.others_busy || frame.gaming,
             ..frame
         };
         self.others_busy.store(frame.others_busy, Ordering::Relaxed);
@@ -320,7 +319,7 @@ impl State {
         frame.ready
             && !frame.loading
             && !frame.others_busy
-            && frame.gaming.is_none()
+            && !frame.gaming
             && !self.busy()
             && self.counts_receiver.is_none()
             && self.counts_stale
@@ -737,10 +736,10 @@ impl super::App {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
             others_busy: self.other_library_work(),
-            gaming: self.auto_identify.gaming.clone(),
+            gaming: self.auto_identify.gaming.is_some(),
         };
         self.auto_identify.poll_counts();
-        if self.auto_identify.counts_wanted(frame.clone()) && !cfg!(test) {
+        if self.auto_identify.counts_wanted(frame) && !cfg!(test) {
             self.auto_identify.start_counts(|| {
                 let database =
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
