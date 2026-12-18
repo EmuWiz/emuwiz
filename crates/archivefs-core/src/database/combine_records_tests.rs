@@ -1,0 +1,304 @@
+//! Tests of Combine Records (a child module of `combine_records`, kept in its own file).
+
+use super::*;
+use crate::{Config, scan_and_persist};
+
+fn meta_of(db: &Database, id: i64) -> Option<String> {
+    db.connection
+        .query_row(
+            "SELECT CAST(values_json AS TEXT) FROM screenscraper_enrichments WHERE archive_id=?1",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+}
+
+fn count(db: &Database, sql: &str) -> i64 {
+    db.connection.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// A folder is renamed (old rows go missing, new rows appear), the old rows
+/// carry a favourite and metadata, one twin already has its own metadata.
+fn moved_library() -> (tempfile::TempDir, Database, Vec<CombinePair>, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let games = root.join("games");
+    std::fs::create_dir_all(games.join("old")).unwrap();
+    for n in 0..3 {
+        std::fs::write(
+            games.join("old").join(format!("g{n}.zip")),
+            format!("game {n}"),
+        )
+        .unwrap();
+    }
+    let db_path = root.join("library.sqlite3");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![games.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    std::fs::rename(games.join("old"), games.join("new")).unwrap();
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    let ids = |missing: bool| -> Vec<(i64, String)> {
+        let sql = format!(
+            "SELECT id, file_name_cached FROM archives WHERE last_verified_missing_at IS {} NULL ORDER BY file_name_cached",
+            if missing { "NOT" } else { "" }
+        );
+        let mut stmt = db.connection.prepare(&sql).unwrap();
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Vec<u8>>(1)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())?,
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    };
+    let (old, new) = (ids(true), ids(false));
+    assert_eq!((old.len(), new.len()), (3, 3));
+    let pairs = old
+        .iter()
+        .zip(&new)
+        .map(|(o, n)| {
+            assert_eq!(o.1, n.1);
+            CombinePair {
+                old: o.0,
+                twin: n.0,
+            }
+        })
+        .collect();
+    (dir, db, pairs, db_path)
+}
+
+#[test]
+fn combining_carries_the_old_records_data_to_the_twin_and_undo_restores_exactly() {
+    let (_dir, mut db, pairs, _path) = moved_library();
+    let c = &db.connection;
+    c.execute(
+            "INSERT OR IGNORE INTO game_collections (id,kind,name,name_key,created_at,updated_at) VALUES (1,'favourites','Favourites','favourites','t','t')",
+            [],
+        )
+        .unwrap();
+    for p in &pairs {
+        c.execute(
+                "INSERT INTO game_collection_items (collection_id,archive_id,archive_created_at,source_folder_id,relative_path,absolute_path,size_bytes,title,platform,added_at) \
+                 SELECT 1,id,created_at,source_folder_id,relative_path,absolute_path_cached,size_bytes,'T',NULL,'t' FROM archives WHERE id=?1",
+                [p.old],
+            )
+            .unwrap();
+    }
+    // Old records 0 and 1 have metadata; twin 1 has its own already.
+    for (i, p) in pairs.iter().enumerate().take(2) {
+        c.execute("INSERT INTO screenscraper_enrichments (archive_id,values_json,receipt_json,updated_at) VALUES (?1,'old','r','t')", [p.old]).unwrap();
+        if i == 1 {
+            c.execute("INSERT INTO screenscraper_enrichments (archive_id,values_json,receipt_json,updated_at) VALUES (?1,'twin own','r','t')", [p.twin]).unwrap();
+        }
+    }
+    let before_archives = count(&db, "SELECT count(*) FROM archives");
+    let backup = Path::new("backup-placeholder");
+    let cancel = AtomicBool::new(false);
+    let result = db
+        .combine_records(&pairs, backup, &mut |_, _| {}, &cancel)
+        .unwrap();
+    assert_eq!(result.combined, 3);
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM archives"),
+        before_archives - 3
+    );
+    // The favourite moved to every twin; the old records are gone.
+    for p in &pairs {
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*) FROM game_collection_items WHERE archive_id={} AND collection_id=1",
+                    p.twin
+                )
+            ),
+            1
+        );
+    }
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM game_collection_items WHERE archive_id NOT IN (SELECT id FROM archives)"
+        ),
+        0
+    );
+    // Metadata: carried where the twin lacked it, never over the twin's own.
+
+    assert_eq!(meta_of(&db, pairs[0].twin).as_deref(), Some("old"));
+    assert_eq!(meta_of(&db, pairs[1].twin).as_deref(), Some("twin own"));
+    assert_eq!(meta_of(&db, pairs[2].twin), None);
+
+    // Undo puts the old records back and removes only the copies.
+    assert_eq!(
+        db.undo_combine_records(&result.receipt_path, &cancel)
+            .unwrap(),
+        3
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM archives"), before_archives);
+    assert_eq!(count(&db, "SELECT count(*) FROM game_collection_items"), 3);
+    for p in &pairs {
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*) FROM game_collection_items WHERE archive_id={}",
+                    p.old
+                )
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*) FROM game_collection_items WHERE archive_id={}",
+                    p.twin
+                )
+            ),
+            0
+        );
+    }
+    assert_eq!(meta_of(&db, pairs[0].twin), None);
+    assert_eq!(meta_of(&db, pairs[1].twin).as_deref(), Some("twin own"));
+    assert_eq!(meta_of(&db, pairs[0].old).as_deref(), Some("old"));
+    // A second undo is refused.
+    assert!(
+        db.undo_combine_records(&result.receipt_path, &cancel)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_stored_checksum_that_differs_blocks_the_pair_and_changes_nothing() {
+    let (_dir, mut db, pairs, _path) = moved_library();
+    db.connection
+        .execute(
+            "UPDATE archives SET content_hash='sha256:aa' WHERE id=?1",
+            [pairs[0].old],
+        )
+        .unwrap();
+    db.connection
+        .execute(
+            "UPDATE archives SET content_hash='sha256:bb' WHERE id=?1",
+            [pairs[0].twin],
+        )
+        .unwrap();
+    let before = count(&db, "SELECT count(*) FROM archives");
+    let cancel = AtomicBool::new(false);
+    let err = db
+        .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("different stored checksums"),
+        "{err}"
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+}
+
+#[test]
+fn a_failure_after_earlier_chunks_returns_the_receipt_so_undo_stays_possible() {
+    let (_dir, mut db, mut pairs, _path) = moved_library();
+    let other = pairs[1].twin;
+    pairs[2].twin = other; // the third pair no longer holds
+    let before = count(&db, "SELECT count(*) FROM archives");
+    let cancel = AtomicBool::new(false);
+    let result = db
+        .combine_records_in_chunks(&pairs, Path::new("b"), &mut |_, _| {}, &cancel, 1)
+        .unwrap();
+    assert_eq!(result.combined, 2);
+    assert!(result.failed.as_deref().unwrap().contains("Stopped early"));
+    assert_eq!(count(&db, "SELECT count(*) FROM archives"), before - 2);
+    assert_eq!(
+        db.undo_combine_records(&result.receipt_path, &cancel)
+            .unwrap(),
+        2
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+}
+
+#[test]
+fn undo_finds_the_copies_even_if_the_receipt_was_never_updated_after_the_commit() {
+    let (_dir, mut db, pairs, _path) = moved_library();
+    for (i, p) in pairs.iter().enumerate() {
+        for (id, text) in [(p.old, "old"), (p.twin, "twin own")] {
+            if id == p.old || i == 1 {
+                db.connection
+                        .execute(
+                            "INSERT INTO screenscraper_enrichments (archive_id,values_json,receipt_json,updated_at) VALUES (?1,?2,'r','t')",
+                            rusqlite::params![id, text],
+                        )
+                        .unwrap();
+            }
+        }
+    }
+    let before = count(&db, "SELECT count(*) FROM archives");
+    let cancel = AtomicBool::new(false);
+    let result = db
+        .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+        .unwrap();
+    // As if the program stopped right after the commit: the receipt still
+    // says "pending" and lists no copies.
+    let mut receipt = read_receipt(&result.receipt_path).unwrap();
+    receipt.copied.clear();
+    receipt.pending = Some(PendingChunk {
+        olds: pairs.iter().map(|p| p.old).collect(),
+        twins: pairs.iter().map(|p| p.twin).collect(),
+        twin_rows: vec![("screenscraper_enrichments".into(), pairs[1].twin)],
+    });
+    write_receipt(&result.receipt_path, &receipt).unwrap();
+    assert_eq!(
+        db.undo_combine_records(&result.receipt_path, &cancel)
+            .unwrap(),
+        3
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+    assert_eq!(
+        meta_of(&db, pairs[0].twin),
+        None,
+        "the carried copy is gone"
+    );
+    assert_eq!(meta_of(&db, pairs[1].twin).as_deref(), Some("twin own"));
+    assert_eq!(meta_of(&db, pairs[0].old).as_deref(), Some("old"));
+}
+
+#[test]
+fn a_receipt_that_names_another_table_is_refused() {
+    let (_dir, mut db, pairs, _path) = moved_library();
+    let cancel = AtomicBool::new(false);
+    let result = db
+        .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+        .unwrap();
+    let mut receipt = read_receipt(&result.receipt_path).unwrap();
+    receipt.tables[0].table = "source_folders".into();
+    write_receipt(&result.receipt_path, &receipt).unwrap();
+    let before = count(&db, "SELECT count(*) FROM archives");
+    let err = db
+        .undo_combine_records(&result.receipt_path, &cancel)
+        .unwrap_err();
+    assert!(err.to_string().contains("must not touch"), "{err}");
+    assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+}
+
+#[test]
+fn a_pair_that_no_longer_holds_changes_nothing() {
+    let (_dir, mut db, mut pairs, _path) = moved_library();
+    // Pair the first old record with a twin of another name.
+    let other = pairs[1].twin;
+    pairs[0].twin = other;
+    let before = count(&db, "SELECT count(*) FROM archives");
+    let cancel = AtomicBool::new(false);
+    let err = db
+        .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+        .unwrap_err();
+    assert!(err.to_string().contains("preview again"), "{err}");
+    assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+}
