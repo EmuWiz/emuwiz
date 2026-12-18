@@ -2457,6 +2457,30 @@ mod first_matching {
             ));
         }
 
+        /// An X68000-shaped zip of `.dim` disk images, where the installed
+        /// lists name flux dumps only, is never read; a zip holding a kind a
+        /// list does name still is.
+        #[test]
+        fn an_x68000_zip_of_dim_images_is_not_read_when_the_lists_name_flux_only() {
+            use crate::dat::reaudit::no_catalogue_lists_kind;
+            use std::io::Write;
+            let c = c64();
+            let make = |name: &str, member: &str| {
+                let path = c.f.dir.path().join(name);
+                let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+                zip.start_file(member, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(b"disk").unwrap();
+                zip.finish().unwrap();
+                path
+            };
+            let dim = make("game.zip", "game.dim");
+            let tap = make("tape.zip", "only.tap");
+            assert!(no_catalogue_lists_kind(&dim, &["tap".to_string()].into()));
+            assert!(!no_catalogue_lists_kind(&tap, &["tap".to_string()].into()));
+            assert!(!no_catalogue_lists_kind(&dim, &["dim".to_string()].into()));
+        }
+
         /// The same exact file under names that mean different releases to a
         /// person (region, revision): the content is identical by SHA-1, so it
         /// is verified, named by the primary provider's catalogue (No-Intro

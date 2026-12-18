@@ -1782,21 +1782,47 @@ fn rom_kinds(resolved: &ResolvedCatalogue) -> BTreeSet<String> {
 /// reading such a file can only end undecided. Other kinds are never refused
 /// here: a list may name a ROM `.gb` where the file is `.gbc`, and matching
 /// is by content.
-const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &["hdf", "lha", "lzh"];
+const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
+    "hdf", "lha", "lzh", "dim", "xdf", "d88", "d77", "hdm", "2hd",
+];
 
 /// Whether `path` is of a kind no catalogue of its system lists (see
 /// [`KINDS_NEEDING_THEIR_OWN_LIST`]); `kinds` are the extensions the lists
 /// hold. An empty set (a list read no entries) refuses nothing.
-fn no_catalogue_lists_kind(path: &Path, kinds: &BTreeSet<String>) -> bool {
+pub(crate) fn no_catalogue_lists_kind(path: &Path, kinds: &BTreeSet<String>) -> bool {
     let Some(ext) = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
     else {
         return false;
     };
-    !kinds.is_empty()
-        && KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str())
-        && !kinds.contains(&ext)
+    if kinds.is_empty() {
+        return false;
+    }
+    if ext == "zip" {
+        // Only the directory at the end of the zip is read, not its members.
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        let Ok(zip) = zip::ZipArchive::new(std::io::BufReader::new(file)) else {
+            return false;
+        };
+        let mut seen = false;
+        for name in zip.file_names() {
+            let Some(member) = Path::new(name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            else {
+                return false;
+            };
+            if kinds.contains(&member) || !KINDS_NEEDING_THEIR_OWN_LIST.contains(&member.as_str()) {
+                return false;
+            }
+            seen = true;
+        }
+        return seen;
+    }
+    KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext)
 }
 
 /// See [`PoolCatalogue::rank`].
