@@ -651,7 +651,7 @@ impl FirstMatchPlan {
 /// `Library::with_history_retiring` in the GUI, which applies the same two
 /// rules). Reads EmuWiz's own rename journals beside the database and, for
 /// rows of removed sources only, whether their old path still exists.
-fn old_location_rows(
+pub(crate) fn old_location_rows(
     db: &Database,
     database_path: &Path,
     archives: &[crate::PersistedArchive],
