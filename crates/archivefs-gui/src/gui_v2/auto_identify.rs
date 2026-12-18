@@ -911,7 +911,11 @@ impl super::App {
         }
         // The person's own click is the choice; nothing here runs by itself.
         if let Some((source_id, platform)) = self.auto_identify.extras_request.take() {
-            let answer = self.assign_catalogue_platform(&source_id, &platform);
+            let context = ui.ctx().clone();
+            let workflows = self.native_workflows.get_or_insert_with(|| {
+                Box::new(super::native_workflows::NativeWorkflows::new(context))
+            });
+            let answer = workflows.assign_catalogue_platform(&source_id, &platform);
             self.auto_identify
                 .note_extras_answer(&source_id, &platform, answer);
         }
