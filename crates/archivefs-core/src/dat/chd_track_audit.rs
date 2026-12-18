@@ -48,7 +48,14 @@ type Read = (LocalHashes, Vec<ObservedTrack>);
 /// catalogues in a run decodes it once. A read is reused only for the same
 /// file object, size and change times; a save never reuses one.
 static RECENT: Mutex<Vec<Read>> = Mutex::new(Vec::new());
-const RECENT_READS: usize = 8;
+/// A read keeps only hashes (a few hundred bytes), so the list is long enough
+/// for a whole system's discs: a disc is then decoded once however many
+/// catalogues screen it, not once per catalogue.
+const RECENT_READS: usize = 4096;
+
+/// Test-only record of every complete read, to prove a disc is read once.
+#[cfg(test)]
+pub(crate) static DECODED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
 /// Judge `path` against one catalogue. `reuse` allows a recent complete read
 /// of the same unchanged file (screening); a save passes `false` and always
@@ -76,22 +83,38 @@ pub fn audit_chd_tracks(
             .map(SafeFile::into_file)
             .filter(|file| fingerprint.describes_open(file))
     };
-    let recent = reuse
-        .then(|| FileFingerprint::observe(path))
-        .flatten()
-        .and_then(|now| {
-            let recent = RECENT
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            recent
-                .iter()
-                .find(|(hashes, _)| hashes.fingerprint == now)
-                .cloned()
-        })
-        .filter(|(hashes, _)| open_as(&hashes.fingerprint).is_some());
+    let find_recent = || {
+        reuse
+            .then(|| FileFingerprint::observe(path))
+            .flatten()
+            .and_then(|now| {
+                let recent = RECENT
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                recent
+                    .iter()
+                    .find(|(hashes, _)| hashes.fingerprint == now)
+                    .cloned()
+            })
+            .filter(|(hashes, _)| open_as(&hashes.fingerprint).is_some())
+    };
+    let mut recent = find_recent();
+    // Only one heavy read per drive at a time. A reader that waited re-checks
+    // for a read another thread finished meanwhile, so a disc two threads
+    // want is decoded once.
+    let mut gate = None;
+    if recent.is_none() {
+        gate = Some(crate::drive_gate::acquire(path, cancel).ok_or(Cancelled)?);
+        recent = find_recent();
+    }
     let (container, observed) = match recent {
         Some(read) => read,
         None => {
+            #[cfg(test)]
+            DECODED
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(path.to_path_buf());
             let container = match hash_file(path, trusted, Some(cancel)) {
                 Ok(hashes) => hashes,
                 Err(HashRefusal::Cancelled) => return Err(Cancelled),
@@ -126,6 +149,7 @@ pub fn audit_chd_tracks(
             (container, observed)
         }
     };
+    drop(gate);
     let hashes = Some(AuditedFileHashes {
         fingerprint: Some(container.fingerprint.clone()),
         size_bytes: Some(container.fingerprint.size_bytes),

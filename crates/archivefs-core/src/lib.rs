@@ -385,6 +385,7 @@ pub mod registry_parity;
 /// provides a read-only audit that compares known hashes against the catalogue.
 /// Stage 1A: core model, parsers, indexes, and audit - no persistence or GUI.
 pub mod dat;
+pub mod drive_gate;
 pub mod exit_hold;
 
 /// One per Game: editions of one game and the one to show first. Read-only.

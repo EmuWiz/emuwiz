@@ -3405,10 +3405,17 @@ impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::shutdown::window_closing();
+        // Ask the identification passes to stop at their next chunk (about a
+        // quarter of a megabyte) so they are not mid-read when the process
+        // ends. Asking is all this does: nothing waits for them here, and a
+        // set they give up saves nothing, so no half-written result remains.
+        self.auto_identify.stop_for_session();
+        self.saved_recheck.stop();
         self.mods.shutdown_finder();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        archivefs_core::identity_source::hashing::mark_interface_thread();
         self.mods.poll();
         copy_button::deliver_pending(ui.ctx());
         // Follow the running Flycast launch's listener (set when it starts,
