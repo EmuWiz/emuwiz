@@ -1043,7 +1043,7 @@ fn row(
     // A game in a collection archive offers a new title, never a new file name.
     let collection = super::titles::inside_collection_archive(&row.source);
     let title = super::titles::new_title(row, state.kind, &state.titles);
-    let mut new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
+    let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if !collection {
             proposed_name(ui, row, keep_title, checked);
         } else if super::titles::cell(ui, row, title.as_ref(), checked) {

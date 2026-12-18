@@ -140,15 +140,18 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
     (new.text() != row.title).then_some(new)
 }
 
+/// What a title change reports: the counts, and each game's new title.
+type Outcome = Result<(TitleApplied, Vec<(PathBuf, String)>), String>;
+
 #[derive(Default)]
-pub(super) struct Titles {
+pub(in crate::gui_v2) struct Titles {
     pub typed: HashMap<PathBuf, String>,
     /// Rows whose unverified catalogue suggestion the person chose to use.
     pub accepted: HashSet<PathBuf>,
     /// The row whose title is being typed, and the text so far.
     pub editing: Option<(PathBuf, String)>,
     pub confirming: bool,
-    running: Option<Receiver<Result<(TitleApplied, Vec<(PathBuf, String)>), String>>>,
+    running: Option<Receiver<Outcome>>,
 }
 
 impl Titles {
