@@ -1656,6 +1656,7 @@ mod chosen_installation_tests {
     /// Setup is the only executable the launch is built for.
     #[test]
     fn the_chosen_installation_alone_is_offered_for_launch() {
+        let _guard = crate::emulator_install_choice::test_guard();
         let directory = tempfile::tempdir().unwrap();
         let mut programs = Vec::new();
         for name in ["first", "second"] {

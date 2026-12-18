@@ -146,6 +146,15 @@ pub fn set(emulator_id: &str, choice: Option<Choice>) {
     *cache = Some(choices);
 }
 
+/// Tests that set a choice share one process-wide store, so they take turns.
+#[cfg(test)]
+pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: Mutex<()> = Mutex::new(());
+    GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 pub(crate) fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
     let mut cache = CACHE
@@ -168,6 +177,7 @@ mod adapter_tests {
     /// exist, so no other test is affected by them.
     #[test]
     fn each_wired_adapter_takes_the_chosen_program() {
+        let _guard = test_guard();
         let ids = [
             "Cemu", "melonDS", "RMG", "SameBoy", "mGBA", "Flycast", "Stella", "Hatari", "Vita3K",
             "openMSX", "xemu", "Snes9x", "VICE", "Mesen", "Amiberry",

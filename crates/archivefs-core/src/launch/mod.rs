@@ -93,6 +93,8 @@ pub mod caprice32_setup;
 pub mod cemu_command;
 pub mod cemu_execution;
 pub mod cemu_readiness;
+#[cfg(test)]
+mod chosen_installation_argv_tests;
 pub mod desmume_command;
 pub mod desmume_execution;
 pub mod desmume_profile;
