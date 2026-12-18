@@ -29,6 +29,8 @@ pub(crate) mod classic_trainers;
 mod collection_reconcile;
 mod collections;
 mod confirmed_folders_page;
+mod copy_button;
+mod research_coverage;
 mod dat_auto_update;
 #[cfg(test)]
 mod dat_exact_tests;
@@ -3408,6 +3410,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.mods.poll();
+        copy_button::deliver_pending(ui.ctx(), &mut self.app.clipboard);
         // Follow the running Flycast launch's listener (set when it starts,
         // cleared when the game closes).
         match crate::vmu_link::current() {
