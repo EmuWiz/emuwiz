@@ -108,9 +108,13 @@ fn games(n: usize) -> String {
 pub(super) struct CheckGames {
     running: Option<Running>,
     pub summary: Option<Summary>,
+    /// What every check on this page found for each game that is still not
+    /// named, so a later check of other games does not lose it.
+    outcomes: std::collections::HashMap<PathBuf, GameOutcome>,
 }
 
 struct Running {
+    asked: Vec<PathBuf>,
     receiver: Receiver<Result<Summary, String>>,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicUsize>,
@@ -130,12 +134,18 @@ impl CheckGames {
 
     /// What the last check found for this game, if it was checked.
     pub fn outcome_of(&self, path: &Path) -> Option<&GameOutcome> {
-        self.summary
-            .as_ref()?
-            .per_game
-            .iter()
-            .find(|(p, _)| p == path)
-            .map(|(_, outcome)| outcome)
+        self.outcomes.get(path)
+    }
+
+    /// The last check read this game and found a firm answer (no entry
+    /// matches, or several do). Checking it again would say the same until a
+    /// catalogue changes, so it is not offered again; games that could not be
+    /// checked (a drive away, no catalogue yet) still are.
+    pub fn is_settled(&self, path: &Path) -> bool {
+        matches!(
+            self.outcome_of(path),
+            Some(GameOutcome::NotInCatalogue | GameOutcome::FitsSeveral)
+        )
     }
 
     pub fn cancel(&self) {
@@ -155,10 +165,12 @@ impl CheckGames {
         let done = Arc::new(AtomicUsize::new(0));
         let total = paths.len();
         let (c, d) = (cancel.clone(), done.clone());
+        let asked = paths.clone();
         crate::gui_v2::backend::spawn_worker(move || {
             let _ = sender.send(check_now(&database, &paths, &c, &d));
         });
         self.running = Some(Running {
+            asked,
             receiver,
             cancel,
             done,
@@ -176,8 +188,14 @@ impl CheckGames {
                 Err("The check stopped unexpectedly. Nothing new was confirmed.".into())
             }
         };
-        self.running = None;
+        let asked = self.running.take().map(|running| running.asked);
         if let Ok(summary) = &result {
+            for path in asked.iter().flatten() {
+                self.outcomes.remove(path);
+            }
+            for (path, outcome) in &summary.per_game {
+                self.outcomes.insert(path.clone(), outcome.clone());
+            }
             self.summary = Some(summary.clone());
         }
         Some(result)
@@ -189,10 +207,12 @@ impl CheckGames {
 pub(super) fn unchecked_paths(
     rows: &[RuleRow],
     excluded: &std::collections::HashSet<PathBuf>,
+    checks: &CheckGames,
 ) -> Vec<PathBuf> {
     rows.iter()
         .filter(|row| {
             !excluded.contains(&row.source)
+                && !checks.is_settled(&row.source)
                 && row
                     .preview
                     .as_ref()
@@ -401,16 +421,15 @@ mod tests {
         let mut checks = CheckGames::default();
         let missing = PathBuf::from("/g/a.dsk");
         let none = PathBuf::from("/g/b.dsk");
-        checks.summary = Some(Summary {
-            per_game: vec![
-                (
-                    missing.clone(),
-                    GameOutcome::Waiting("no catalogue is set up for its system".into()),
-                ),
-                (none.clone(), GameOutcome::NotInCatalogue),
-            ],
-            ..Default::default()
-        });
+        checks.outcomes.insert(
+            missing.clone(),
+            GameOutcome::Waiting("no catalogue is set up for its system".into()),
+        );
+        checks
+            .outcomes
+            .insert(none.clone(), GameOutcome::NotInCatalogue);
+        assert!(checks.is_settled(&none));
+        assert!(!checks.is_settled(&missing));
         assert!(
             checks
                 .outcome_of(&missing)
@@ -426,6 +445,36 @@ mod tests {
                 .starts_with("Checked: no catalogue entry matches")
         );
         assert!(checks.outcome_of(Path::new("/g/other.dsk")).is_none());
+    }
+
+    /// A game the check settled (no entry matches) is not offered for checking
+    /// again; one that could not be checked still is.
+    #[test]
+    fn settled_games_are_not_offered_for_checking_again() {
+        let row = |name: &str| RuleRow {
+            source: PathBuf::from(name),
+            title: name.into(),
+            current: name.into(),
+            proposed: None,
+            candidates: Vec::new(),
+            preview: Err(NO_VERIFIED_NAME.into()),
+        };
+        let rows = vec![row("/g/a.gbc"), row("/g/b.gbc"), row("/g/c.gbc")];
+        let none = std::collections::HashSet::new();
+        let mut checks = CheckGames::default();
+        assert_eq!(unchecked_paths(&rows, &none, &checks).len(), 3);
+        checks
+            .outcomes
+            .insert(PathBuf::from("/g/a.gbc"), GameOutcome::NotInCatalogue);
+        checks.outcomes.insert(
+            PathBuf::from("/g/b.gbc"),
+            GameOutcome::Waiting("the drive is away".into()),
+        );
+        let left = unchecked_paths(&rows, &none, &checks);
+        assert_eq!(
+            left,
+            vec![PathBuf::from("/g/b.gbc"), PathBuf::from("/g/c.gbc")]
+        );
     }
 
     #[test]
