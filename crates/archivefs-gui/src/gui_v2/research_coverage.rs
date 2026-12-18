@@ -98,17 +98,12 @@ impl App {
     /// Every system, under the best way EmuWiz can help with it: automated investigation, documented
     /// discoveries (the Museum), or research by hand. Nothing is left out for lack of one backend.
     pub(super) fn research_coverage_panel(&mut self, ui: &mut egui::Ui) {
-        let (known, list_id) = match self.cheats_centre.known.list() {
-            Some(list) => {
-                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                for entry in &list.entries {
-                    *counts.entry(entry.system.clone()).or_default() += 1;
-                }
-                (counts, std::sync::Arc::as_ptr(list) as usize)
-            }
-            None => (BTreeMap::new(), 0),
-        };
-        let _ = list_id;
+        let known = self
+            .cheats_centre
+            .known
+            .list()
+            .map(|list| list.systems())
+            .unwrap_or_default();
         let library: Vec<String> = self
             .library
             .games

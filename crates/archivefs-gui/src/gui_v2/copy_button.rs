@@ -63,10 +63,29 @@ pub(super) fn copy_button(ui: &mut egui::Ui, label: &str, text: &str) -> bool {
 }
 
 /// Writes a pending copy to the clipboard and records the answer for its button.
-pub(super) fn deliver_pending(ctx: &egui::Context, clipboard: &mut dyn ClipboardBackend) {
-    let Some(request) = ctx.data_mut(|d| d.remove_temp::<Request>(egui::Id::new(REQUEST))) else {
+pub(super) fn deliver_pending(ctx: &egui::Context) {
+    if ctx
+        .data(|d| d.get_temp::<Request>(egui::Id::new(REQUEST)))
+        .is_none()
+    {
+        return;
+    }
+    thread_local! {
+        static CLIPBOARD: std::cell::RefCell<Option<crate::NativeClipboard>> = const { std::cell::RefCell::new(None) };
+    }
+    CLIPBOARD.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let clipboard = slot.get_or_insert_with(crate::NativeClipboard::new);
+        deliver_with(ctx, clipboard);
+    });
+}
+
+fn deliver_with(ctx: &egui::Context, clipboard: &mut dyn ClipboardBackend) {
+    let id = egui::Id::new(REQUEST);
+    let Some(request) = ctx.data(|d| d.get_temp::<Request>(id)) else {
         return;
     };
+    ctx.data_mut(|d| d.remove::<Request>(id));
     let answer = match clipboard.set_text(request.text) {
         Ok(()) => Answer::Copied,
         Err(why) => Answer::Failed(short_reason(&why)),
@@ -116,8 +135,8 @@ mod tests {
                 },
             )
         });
-        deliver_pending(&ctx, &mut ok);
-        deliver_pending(&ctx, &mut ok);
+        deliver_with(&ctx, &mut ok);
+        deliver_with(&ctx, &mut ok);
         assert_eq!(
             ok.1,
             vec!["800C3404 0002".to_string()],
@@ -140,7 +159,7 @@ mod tests {
                 },
             )
         });
-        deliver_pending(&ctx, &mut bad);
+        deliver_with(&ctx, &mut bad);
         match ctx.data(|d| d.get_temp::<(Answer, f64)>(id)) {
             Some((Answer::Failed(why), _)) => assert_eq!(why, "clipboard backend not initialised"),
             _ => panic!("a failure must be recorded so the button can say so"),

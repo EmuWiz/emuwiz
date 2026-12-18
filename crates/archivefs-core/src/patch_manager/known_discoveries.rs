@@ -1187,6 +1187,15 @@ impl KnownDiscoveries {
         self.entries.len()
     }
 
+    /// Every system the list names, with how many entries each has.
+    pub fn systems(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for entry in &self.entries {
+            *counts.entry(entry.system.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
