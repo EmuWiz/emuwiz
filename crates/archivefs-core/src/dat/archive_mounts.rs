@@ -27,8 +27,10 @@ fn is_network_or_fuse(fs_type: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ArchiveMount {
     point: PathBuf,
-    /// The folder that holds the mount sits on local storage, where its
-    /// archives are kept beside it (a network or other FUSE parent is not).
+    /// Every archive the mount serves is a file on local storage (not FUSE,
+    /// not network). Decided from the mounting program's own command line,
+    /// never from where the mount point sits; `false` when the archives
+    /// cannot be told.
     local_backing: bool,
     /// Whether the mount answered a quick look; `None` until probed.
     responsive: Option<bool>,
@@ -45,15 +47,24 @@ pub struct ArchiveMounts {
 static STUCK: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 impl ArchiveMounts {
-    /// The archive mounts of this system now (`/proc/self/mountinfo`).
+    /// The archive mounts of this system now (`/proc/self/mountinfo`), and the
+    /// archives each serves (from the mounting programs' command lines).
     pub fn load() -> Self {
+        let processes = running_command_lines();
         std::fs::read_to_string("/proc/self/mountinfo")
-            .map(|text| Self::parse(&text))
+            .map(|text| Self::parse_with(&text, &processes))
             .unwrap_or_default()
     }
 
-    /// Parses the text of a mountinfo file.
+    /// Parses mountinfo with no process information: no mount counts as
+    /// locally backed.
     pub fn parse(mountinfo: &str) -> Self {
+        Self::parse_with(mountinfo, &[])
+    }
+
+    /// Parses the text of a mountinfo file; `processes` are command lines
+    /// (one `Vec` of arguments each).
+    pub fn parse_with(mountinfo: &str, processes: &[Vec<String>]) -> Self {
         let mut all: Vec<(PathBuf, String)> = Vec::new();
         let mut archive: Vec<PathBuf> = Vec::new();
         for line in mountinfo.lines() {
@@ -79,15 +90,18 @@ impl ArchiveMounts {
         let mounts = archive
             .into_iter()
             .map(|point| {
-                // The filesystem holding the folder the mount sits in: the
-                // longest mount point above it.
-                let parent = point.parent().unwrap_or(Path::new("/")).to_path_buf();
-                let holder = all
-                    .iter()
-                    .filter(|(other, _)| *other != point && parent.starts_with(other))
-                    .max_by_key(|(other, _)| other.as_os_str().len());
+                let sources = archives_served(&point, processes);
+                let local_backing = !sources.is_empty()
+                    && sources.iter().all(|source| {
+                        // The filesystem holding the archive: the longest
+                        // mount point above it.
+                        all.iter()
+                            .filter(|(other, _)| source.starts_with(other))
+                            .max_by_key(|(other, _)| other.as_os_str().len())
+                            .is_some_and(|(_, ty)| !is_network_or_fuse(ty))
+                    });
                 ArchiveMount {
-                    local_backing: holder.is_some_and(|(_, ty)| !is_network_or_fuse(ty)),
+                    local_backing,
                     point,
                     responsive: None,
                 }
@@ -124,6 +138,65 @@ impl ArchiveMounts {
             mount.responsive = Some(responds(&mount.point, wait));
         }
     }
+}
+
+/// Command lines of the processes this user can read, as argument lists.
+fn running_command_lines() -> Vec<Vec<String>> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        })
+        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+        .filter(|bytes| !bytes.is_empty())
+        .map(|bytes| {
+            bytes
+                .split(|b| *b == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// The archives `point` serves, from the command line of the program that
+/// mounted it: `ratarmount [options] <archive>... <mount point>`. Only
+/// absolute-path arguments before the mount point count, and an option's
+/// value (`-o allow_other`) is skipped. Empty when no such program is seen.
+fn archives_served(point: &Path, processes: &[Vec<String>]) -> Vec<PathBuf> {
+    for args in processes {
+        let (Some(last), Some(at)) = (
+            args.last(),
+            args.iter()
+                .take(3)
+                .position(|a| a.rsplit('/').next() == Some("ratarmount")),
+        ) else {
+            continue;
+        };
+        if Path::new(last) != point {
+            continue;
+        }
+        let mut sources = Vec::new();
+        let mut skip_value = false;
+        for arg in &args[at + 1..args.len() - 1] {
+            if skip_value {
+                skip_value = false;
+            } else if arg == "-o" || arg == "--fuse" {
+                skip_value = true;
+            } else if arg.starts_with('/') {
+                sources.push(PathBuf::from(arg));
+            }
+        }
+        return sources;
+    }
+    Vec::new()
 }
 
 fn responds(point: &Path, wait: Duration) -> bool {
@@ -207,31 +280,86 @@ mod tests {
         assert!(!mounts.covers(Path::new("/home/me/Game.gba")));
     }
 
+    fn cmd(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// The real shapes: archives under /mnt/remote/decypharr (a local ext4
+    /// disk here) are local; under the decypharr or rclone FUSE mounts, or
+    /// not told at all, they are not.
     #[test]
-    fn only_mounts_whose_archives_are_local_can_be_read() {
+    fn the_archive_decides_not_the_folder_the_mount_sits_in() {
         let info = "\
 36 35 98:0 / / rw - ext4 /dev/sda1 rw
-40 36 0:60 / /mnt/nas rw - cifs //nas/share rw
-41 40 0:61 / /mnt/nas/games/ratarmount rw - fuse FuseMount rw
+40 36 0:60 / /mnt/remote/decypharr rw - ext4 /dev/sdc1 rw
+41 36 0:61 / /mnt/decypharr rw - fuse.decypharr decypharr rw
+42 36 0:62 / /mnt/remote/google rw - fuse.rclone google rw
+50 36 0:70 / /mnt/usbdrive rw - ext4 /dev/sdd1 rw
+51 50 0:71 / /mnt/usbdrive/games/x68000/ratarmount rw - fuse FuseMount rw
+52 50 0:72 / /mnt/usbdrive/games/debrid/ratarmount rw - fuse FuseMount rw
+53 50 0:73 / /mnt/usbdrive/games/cloud/ratarmount rw - fuse FuseMount rw
+54 50 0:74 / /mnt/usbdrive/games/unknown/ratarmount rw - fuse FuseMount rw
+";
+        let processes = vec![
+            cmd(&[
+                "/usr/bin/python3",
+                "/usr/local/bin/ratarmount",
+                "-o",
+                "allow_other",
+                "/mnt/remote/decypharr/games/Sharp_X68000_Collection.zip/Sharp_X68000_Collection.zip",
+                "/mnt/usbdrive/games/x68000/ratarmount",
+            ]),
+            cmd(&[
+                "/usr/bin/python3",
+                "/usr/local/bin/ratarmount",
+                "-o",
+                "allow_other",
+                "/mnt/decypharr/games/Pack.zip",
+                "/mnt/usbdrive/games/debrid/ratarmount",
+            ]),
+            cmd(&[
+                "/usr/bin/python3",
+                "/usr/local/bin/ratarmount",
+                "-o",
+                "allow_other",
+                "/mnt/remote/google/Pack.zip",
+                "/mnt/usbdrive/games/cloud/ratarmount",
+            ]),
+        ];
+        let mounts = ArchiveMounts::parse_with(info, &processes);
+        let backed = |name: &str| {
+            mounts
+                .mounts
+                .iter()
+                .find(|m| m.point.ends_with(name))
+                .unwrap()
+                .local_backing
+        };
+        assert!(
+            backed("x68000/ratarmount"),
+            "ext4 under /mnt/remote/decypharr is local"
+        );
+        assert!(
+            !backed("debrid/ratarmount"),
+            "the decypharr FUSE is not local"
+        );
+        assert!(!backed("cloud/ratarmount"), "rclone is not local");
+        assert!(
+            !backed("unknown/ratarmount"),
+            "unknown archives are not local"
+        );
+    }
+
+    #[test]
+    fn with_no_process_information_nothing_is_called_local() {
+        let info = "\
+36 35 98:0 / / rw - ext4 /dev/sda1 rw
 42 36 0:62 / /mnt/usb/ratarmount rw - fuse FuseMount rw
 ";
         let mut mounts = ArchiveMounts::parse(info);
         mounts.probe(Duration::from_secs(5));
-        // The test machine may not have these folders, so judge the backing
-        // only: the NAS-backed one is refused, the local one is not.
-        let nas = mounts
-            .mounts
-            .iter()
-            .find(|m| m.point.starts_with("/mnt/nas"))
-            .unwrap();
-        let usb = mounts
-            .mounts
-            .iter()
-            .find(|m| m.point.starts_with("/mnt/usb"))
-            .unwrap();
-        assert!(!nas.local_backing);
-        assert!(usb.local_backing);
-        assert!(!mounts.readable(Path::new("/mnt/nas/games/ratarmount/a.gba")));
+        assert!(mounts.mounts.iter().all(|m| !m.local_backing));
+        assert!(!mounts.readable(Path::new("/mnt/usb/ratarmount/a.gba")));
     }
 
     #[test]
