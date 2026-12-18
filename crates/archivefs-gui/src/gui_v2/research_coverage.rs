@@ -47,7 +47,10 @@ fn key(name: &str) -> String {
 
 /// The system's own name without the maker in front: "Sega - Mega Drive - Genesis" is "Mega Drive - Genesis".
 fn short_of(system: &str) -> String {
-    system.splitn(2, " - ").nth(1).unwrap_or(system).to_string()
+    system
+        .split_once(" - ")
+        .map_or(system, |(_, rest)| rest)
+        .to_string()
 }
 
 /// `known` is every system named in the discoveries list, with its entry count;
