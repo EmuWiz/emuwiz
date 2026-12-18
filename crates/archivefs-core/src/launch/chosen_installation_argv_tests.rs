@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
+use super::openmsx_command::build_openmsx_command_plan;
 use super::planning::{
     CandidatePreference, LaunchContainerKind, LaunchContentKind, LaunchContentRef, LaunchTarget,
     ResolvedIdentity,
@@ -16,6 +17,7 @@ use super::planning::{
 use super::readiness::{FirmwareReadiness, LaunchReadiness};
 use super::*;
 use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+use crate::gb_header_evidence::{GbColorSupport, GbHeaderFact};
 use crate::patch_manager::*;
 
 /// Two executable files with the given name, in different folders.
@@ -296,4 +298,170 @@ fn flycast_final_command_runs_the_chosen_program() {
         assert_eq!(&command.executable, chosen);
     }
     choose("Flycast", None);
+}
+
+#[test]
+fn cemu_final_command_runs_the_chosen_program() {
+    let _guard = test_guard();
+    let directory = tempfile::tempdir().unwrap();
+    let programs = two_programs(&directory, "Cemu");
+    let config = directory.path().join("profile");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("settings.xml"), b"<content></content>").unwrap();
+    let mut roots = CemuProfileDiscoveryRoots::from_environment().unwrap();
+    roots.explicit_configuration_roots = vec![config.clone()];
+    roots.explicit_executables = programs.to_vec();
+    let title = PathBuf::from("/games/Title");
+    let layout = Ok(CemuExtractedLayout {
+        root: title.clone(),
+        code_dir: title.join("code"),
+        content_dir: title.join("content"),
+        meta_dir: title.join("meta"),
+        rpx_path: title.join("code/game.rpx"),
+        meta_xml_path: None,
+    });
+    for chosen in &programs {
+        choose("Cemu", Some(chosen));
+        let profile = discover_cemu_profiles(&roots)
+            .profiles
+            .into_iter()
+            .find(|profile| profile.configuration_path == config)
+            .expect("the explicit profile");
+        let binding = resolve_cemu_native_launch_binding(&profile).expect("binding");
+        let plan = build_cemu_command_plan(
+            &CemuLaunchRequest {
+                executable: binding.executable,
+                profile_id: profile.profile_id.clone(),
+                platform_id: CEMU_SUPPORTED_PLATFORM_ID.into(),
+                selected_content: title.clone(),
+                content_form: CemuContentForm::ExtractedTitle,
+                title_identity: Some(CemuTitleIdentity {
+                    title_id: Some("00050000101010ED".into()),
+                    product_code: Some("WUP-P-ARAE".into()),
+                    company_code: Some("01".into()),
+                    title_version: Some("16".into()),
+                }),
+                keys_evidence: CemuKeysEvidence {
+                    path: None,
+                    state: CemuKeysState::NotConfigured,
+                },
+                mlc_evidence: CemuMlcEvidence {
+                    path: Some(directory.path().join("mlc")),
+                    state: CemuMlcState::Present,
+                },
+                readiness: CemuReadiness::Ready,
+            },
+            &layout,
+        );
+        assert_eq!(&plan.command.expect("command").executable, chosen);
+    }
+    choose("Cemu", None);
+}
+
+#[test]
+fn sameboy_final_command_runs_the_chosen_program() {
+    let _guard = test_guard();
+    let directory = tempfile::tempdir().unwrap();
+    let programs = two_programs(&directory, "sameboy");
+    let config = directory.path().join("profile");
+    fs::create_dir_all(&config).unwrap();
+    let mut roots = SameBoyProfileDiscoveryRoots::from_environment().unwrap();
+    roots.explicit_configuration_roots = vec![config.clone()];
+    roots.explicit_executables = programs.to_vec();
+    for chosen in &programs {
+        choose("SameBoy", Some(chosen));
+        let profile = discover_sameboy_profiles(&roots)
+            .profiles
+            .into_iter()
+            .find(|profile| profile.configuration_path == config)
+            .expect("the explicit profile");
+        let binding = resolve_sameboy_native_launch_binding(&profile).expect("binding");
+        let plan = build_sameboy_command_plan(&SameBoyLaunchRequest {
+            executable: binding.executable,
+            profile_id: profile.profile_id.clone(),
+            platform_id: "Game Boy".into(),
+            selected_content: "/games/a.gb".into(),
+            content_form: SameBoyContentForm::Gb,
+            rom_header: Some(GbHeaderFact {
+                logo_valid: true,
+                title: "TEST".into(),
+                color_support: GbColorSupport::DmgOnly,
+                sgb_enhanced: false,
+                cartridge_type: 0,
+                rom_size_code: 0,
+                ram_size_code: 0,
+                destination_code: 0,
+                old_licensee: 0,
+                mask_rom_version: 0,
+                header_checksum: 0,
+                global_checksum: 0,
+                header_checksum_valid: true,
+            }),
+            boot_rom: SameBoyBootRomEvidence {
+                directory: None,
+                state: SameBoyBootRomState::NotConfigured,
+            },
+            config: SameBoyConfigInspection {
+                path: config.join("prefs.bin"),
+                exists: true,
+                readable: true,
+                oversized: false,
+            },
+            readiness: SameBoyReadiness::Ready,
+        });
+        assert_eq!(&plan.command.expect("command").executable, chosen);
+    }
+    choose("SameBoy", None);
+}
+
+#[test]
+fn vita3k_final_command_runs_the_chosen_program() {
+    let _guard = test_guard();
+    let directory = tempfile::tempdir().unwrap();
+    let programs = two_programs(&directory, "Vita3K");
+    let config = directory.path().join("profile");
+    fs::create_dir_all(config.join("ux0/app")).unwrap();
+    fs::create_dir_all(config.join("vs0/sys/external")).unwrap();
+    let mut roots = Vita3kProfileDiscoveryRoots::from_environment().unwrap();
+    roots.explicit_configuration_roots = vec![config.clone()];
+    roots.explicit_executables = programs.to_vec();
+    for chosen in &programs {
+        choose("Vita3K", Some(chosen));
+        let profile = discover_vita3k_profiles(&roots)
+            .profiles
+            .into_iter()
+            .find(|profile| profile.vita_fs_path == config.join("ux0"))
+            .expect("the explicit profile");
+        let plan = build_vita3k_command_plan(
+            &identity(VITA3K_SUPPORTED_PLATFORM_ID),
+            Some("PCSF00001"),
+            &candidate("vita3k", &profile.profile_id, "/vita/ux0/app/PCSF00001"),
+            &resolve_vita3k_native_launch_binding(&profile),
+        );
+        assert_eq!(&plan.command.expect("command").executable, chosen);
+    }
+    choose("Vita3K", None);
+}
+
+#[test]
+fn openmsx_final_command_runs_the_chosen_program() {
+    let _guard = test_guard();
+    let directory = tempfile::tempdir().unwrap();
+    let programs = two_programs(&directory, "openmsx");
+    let mut roots = OpenMsxProfileDiscoveryRoots::from_environment();
+    roots.path_env = None;
+    roots.explicit_executables = programs.to_vec();
+    for chosen in &programs {
+        choose("openMSX", Some(chosen));
+        let profile = discover_openmsx_profiles(&roots).profiles.remove(0);
+        let mut offered = candidate("openmsx", &profile.profile_id, "/games/a.mx1");
+        offered.target = LaunchTarget::Standalone {
+            adapter_id: "openmsx",
+            profile_id: profile.profile_id.clone(),
+            profile_path: Some(profile.executable.path.clone()),
+        };
+        let plan = build_openmsx_command_plan(&identity("MSX"), &offered);
+        assert_eq!(&plan.command.expect("command").executable, chosen);
+    }
+    choose("openMSX", None);
 }
