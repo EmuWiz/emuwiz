@@ -287,6 +287,144 @@ fn bulk_preview_lists_folder_systems_with_exclusions_and_conflicts() {
 }
 
 #[test]
+fn a_bulk_confirmation_reports_progress_and_a_cancel_takes_everything_back() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut lib = Lib::new();
+    // More than two write batches, so progress and a cancel are both visible.
+    let games = WRITE_BATCH * 2 + 10;
+    let ids: Vec<i64> = (0..games)
+        .map(|n| lib.game(&format!("C64/G{n}.tap"), Some((C64, "folder_alias"))))
+        .collect();
+    let folder = lib.root.join("C64");
+    let cancel = AtomicBool::new(false);
+
+    // A full run reports after every written batch and ends at the total.
+    let mut seen = Vec::new();
+    let done = confirm_with_progress(
+        &mut lib.db,
+        &lib.store,
+        &[(folder.clone(), C64.into())],
+        &cancel,
+        &mut |p| seen.push(p),
+    )
+    .unwrap();
+    assert_eq!((done.confirmed, done.cancelled), (games, false));
+    assert_eq!(seen.len(), 3);
+    let last = seen.last().unwrap();
+    assert_eq!((last.done, last.total), (games, games));
+    undo(&mut lib.db, &lib.store, std::slice::from_ref(&folder)).unwrap();
+
+    // Cancelled part-way (after the first batch was written): nothing stays
+    // confirmed, no rule is kept.
+    let mut count = 0;
+    let stopped = confirm_with_progress(
+        &mut lib.db,
+        &lib.store,
+        &[(folder.clone(), C64.into())],
+        &cancel,
+        &mut |_| {
+            count += 1;
+            if count == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+    assert!(stopped.cancelled);
+    assert_eq!(stopped.confirmed, 0);
+    for id in ids {
+        assert_eq!(lib.current(id), pair(C64, "folder_alias"));
+    }
+    assert!(load(&lib.store).unwrap().rules.is_empty());
+}
+
+#[test]
+fn review_names_the_games_in_the_way_with_plain_evidence_and_is_bounded() {
+    let mut lib = Lib::new();
+    lib.game("C64/A.tap", Some((C64, "folder_alias")));
+    lib.game("C64/Other Amiga.adf", Some((C64, "folder_alias")));
+    lib.game("C64/Spec.tap", Some(("ZX Spectrum", "header_identity")));
+    lib.game("C64/Mine.tap", Some(("ZX Spectrum", "manual")));
+    lib.game("C64/Stray.tap", Some(("ZX Spectrum", "folder_alias")));
+    for n in 0..(SAMPLE_LIMIT + 5) {
+        lib.game(
+            &format!("C64/Dat{n}.tap"),
+            Some(("ZX Spectrum", "verified_dat")),
+        );
+    }
+
+    let samples = review_samples(&lib.db, &lib.root.join("C64"), C64).unwrap();
+    assert_eq!(samples.left_out.len(), 1);
+    assert_eq!(samples.left_out[0].evidence, Evidence::FileFormat);
+    assert_eq!(samples.mixed.len(), 1);
+    assert_eq!(samples.mixed[0].evidence, Evidence::FolderName);
+    // Bounded: 2 named by evidence plus the catalogue ones, capped.
+    assert_eq!(samples.conflicts.len(), SAMPLE_LIMIT);
+    let has = |e| samples.conflicts.iter().any(|g| g.evidence == e);
+    assert!(has(Evidence::OwnChoice));
+    assert!(has(Evidence::VerifiedCatalogue));
+    assert!(
+        samples
+            .conflicts
+            .iter()
+            .all(|g| g.other_platform.as_deref() == Some("ZX Spectrum"))
+    );
+    // Read-only.
+    assert!(!lib.store.exists());
+    assert_eq!(Evidence::of("gba_cartridge_header"), Evidence::FileHeader);
+    assert_eq!(
+        Evidence::of("verified_dat+romm"),
+        Evidence::VerifiedCatalogue
+    );
+    assert_eq!(Evidence::of("romm"), Evidence::OtherSource);
+}
+
+#[test]
+fn an_unreachable_folder_is_told_apart_by_its_reason() {
+    use crate::source_availability::Bounded;
+    let mounts = "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt/other ext4 rw 0 0\n";
+    let why = |folder: &str, answer, sandboxed| {
+        unreachable_reason(Path::new(folder), &answer, mounts, sandboxed)
+    };
+    assert_eq!(
+        why("/mnt/usbdrive/games", Bounded::Absent, false),
+        Some(UnreachableReason::DriveNotConnected(PathBuf::from(
+            "/mnt/usbdrive"
+        )))
+    );
+    // The mount is there, the folder is not.
+    assert_eq!(
+        why("/mnt/other/games", Bounded::Absent, false),
+        Some(UnreachableReason::FolderMissing)
+    );
+    assert_eq!(
+        why("/no-such-top-folder/a/b", Bounded::Absent, true),
+        Some(UnreachableReason::NotVisibleToSandbox)
+    );
+    assert_eq!(
+        why("/no-such-top-folder/a/b", Bounded::Absent, false),
+        Some(UnreachableReason::FolderMissing)
+    );
+    assert_eq!(
+        why(
+            "/x",
+            Bounded::Unreadable("Permission denied (os error 13)".into()),
+            false
+        ),
+        Some(UnreachableReason::PermissionDenied)
+    );
+    assert_eq!(
+        why("/x", Bounded::Stalled, false),
+        Some(UnreachableReason::StorageNotAnswering)
+    );
+    assert!(matches!(
+        why("/x", Bounded::Unreadable("odd".into()), false),
+        Some(UnreachableReason::Other(_))
+    ));
+    assert!(!UnreachableReason::FolderMissing.plain().is_empty());
+}
+
+#[test]
 fn the_launch_page_offers_the_nearest_folder_named_for_the_system() {
     let game = Path::new("/games/Commodore/C64/Disks/Archon (1984).d64");
     assert_eq!(
@@ -394,4 +532,70 @@ fn a_confirmation_counts_at_launch_only_while_its_folder_is_on_the_same_storage(
     // An unreadable rules file says no.
     std::fs::write(&lib.store, "not json").unwrap();
     assert!(!still_applies(&lib.store, &game, C64));
+}
+
+/// How many write transactions have committed to the database file: SQLite
+/// raises the file change counter (header bytes 24..28) once per commit in
+/// the rollback-journal mode EmuWiz uses.
+fn commits(db_path: &Path) -> u32 {
+    let header = std::fs::read(db_path).unwrap();
+    u32::from_be_bytes(header[24..28].try_into().unwrap())
+}
+
+#[test]
+fn a_big_folder_is_confirmed_and_undone_in_batches_not_one_commit_per_game() {
+    let mut lib = Lib::new();
+    let games = WRITE_BATCH * 2 + 50;
+    let ids: Vec<i64> = (0..games)
+        .map(|n| lib.game(&format!("C64/Game{n:04}.tap"), Some((C64, "folder_alias"))))
+        .collect();
+    let folder = lib.root.join("C64");
+    let path = lib.db.path().to_path_buf();
+
+    let before = commits(&path);
+    let done = confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    let confirm_commits = commits(&path) - before;
+    assert_eq!(done.confirmed, games);
+    assert!(
+        confirm_commits <= 4,
+        "{games} games took {confirm_commits} commits; one per game keeps every other screen locked out"
+    );
+    assert!(
+        ids.iter()
+            .all(|id| lib.current(*id) == pair(C64, CONFIRMED_FOLDER_SOURCE))
+    );
+
+    let before = commits(&path);
+    let changed = undo(&mut lib.db, &lib.store, &[folder]).unwrap();
+    let undo_commits = commits(&path) - before;
+    assert_eq!(changed, games);
+    assert!(
+        undo_commits <= 4,
+        "{games} games took {undo_commits} commits to take back"
+    );
+    assert!(
+        ids.iter()
+            .all(|id| lib.current(*id) == pair(C64, "folder_alias"))
+    );
+}
+
+#[test]
+fn a_failing_batch_is_rolled_back_whole() {
+    let mut lib = Lib::new();
+    let id = lib.game("C64/One.tap", Some((C64, "folder_alias")));
+    let result: crate::Result<()> = lib.db.write_batch(|db| {
+        db.confirm_folder_platform(id, C64)?;
+        Err(crate::ArchiveFsError::Database("stop".into()))
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        lib.current(id),
+        pair(C64, "folder_alias"),
+        "nothing half-done"
+    );
+    // And the database is usable afterwards.
+    assert_eq!(
+        lib.db.confirm_folder_platform(id, C64).unwrap(),
+        ConfirmOutcome::Confirmed
+    );
 }

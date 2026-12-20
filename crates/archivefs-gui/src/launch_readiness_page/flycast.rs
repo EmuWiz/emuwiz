@@ -164,8 +164,20 @@ impl DirectRequest {
                 "The disc file changed during the launch check. Nothing was started.".into(),
             );
         }
-        archivefs_core::launch::spawn_flycast(command)
-            .map_err(|e| format!("Flycast could not start: {e:?}"))
+        // The live VMU screen: listen first, and add Flycast's switches only
+        // if listening worked. Off or a taken port leaves the command exactly
+        // as it always was.
+        let command = match crate::vmu_link::start_for_launch() {
+            crate::vmu_link::Outcome::Listening => {
+                crate::vmu_link::set_game(self.path.clone());
+                command.with_live_vmu_screen()
+            }
+            crate::vmu_link::Outcome::Off | crate::vmu_link::Outcome::Unavailable => command,
+        };
+        archivefs_core::launch::spawn_flycast(command).map_err(|e| {
+            crate::vmu_link::clear();
+            format!("Flycast could not start: {e:?}")
+        })
     }
 }
 

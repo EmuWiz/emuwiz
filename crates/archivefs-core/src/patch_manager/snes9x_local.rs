@@ -76,7 +76,10 @@ pub struct Snes9xProfileDiscoveryRoots {
 
 impl Snes9xProfileDiscoveryRoots {
     pub fn from_environment() -> Self {
-        Self::default()
+        Self {
+            explicit_executables: crate::emulator_install_choice::chosen_programs("Snes9x"),
+            ..Self::default()
+        }
     }
 }
 
@@ -152,6 +155,8 @@ pub fn discover_snes9x_profiles(roots: &Snes9xProfileDiscoveryRoots) -> Snes9xPr
             .map(|p| (p, Snes9xInstallationType::Native)),
     );
 
+    let ordered =
+        crate::emulator_install_choice::prefer_chosen("Snes9x", ordered, |entry| entry.0.as_path());
     let mut seen = std::collections::BTreeSet::new();
     let mut profiles = Vec::new();
     for (path, installation_type) in ordered {
@@ -337,5 +342,66 @@ mod tests {
             Some("1.63".into())
         );
         assert_eq!(parse_snes9x_version("no version here"), None);
+    }
+}
+
+#[cfg(test)]
+mod chosen_installation_tests {
+    use super::*;
+    use std::fs;
+
+    /// With two installations found, the one the player chose in Emulator
+    /// Setup is the only one a launch profile is offered for.
+    #[test]
+    fn the_chosen_installation_alone_is_offered_for_launch() {
+        let _guard = crate::emulator_install_choice::test_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let mut programs = Vec::new();
+        for name in ["first", "second"] {
+            let folder = directory.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("snes9x");
+            fs::write(&program, b"x").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            programs.push(program);
+        }
+        let mut roots = Snes9xProfileDiscoveryRoots::from_environment();
+        roots.path_override = Some(std::ffi::OsString::new());
+        roots.explicit_executables = programs.clone();
+        let offered = |roots: &Snes9xProfileDiscoveryRoots| -> Vec<String> {
+            discover_snes9x_profiles(roots)
+                .profiles
+                .into_iter()
+                .map(|profile| profile.profile_id)
+                .collect()
+        };
+        let mentions = |ids: &[String], program: &Path| {
+            ids.iter()
+                .any(|id| id.contains(&program.display().to_string()))
+        };
+        let before = offered(&roots);
+        assert!(programs.iter().all(|program| mentions(&before, program)));
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "Snes9x",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: programs[1].clone(),
+            }),
+        );
+        let chosen = offered(&roots);
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "Snes9x",
+            Some(crate::emulator_install_choice::Choice::Path {
+                path: directory.path().join("gone"),
+            }),
+        );
+        let fallback = offered(&roots);
+        crate::emulator_install_choice::set_in_memory_for_test("Snes9x", None);
+        assert_eq!(chosen.len(), 1);
+        assert!(mentions(&chosen, &programs[1]));
+        assert_eq!(fallback, before);
     }
 }

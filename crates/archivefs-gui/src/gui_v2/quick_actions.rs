@@ -48,6 +48,8 @@ pub(super) enum QuickTarget {
     Rescan,
     /// Open the folder picker and add the chosen folder.
     AddFolder,
+    /// Open Clean Up Library (shown only while its backend is available).
+    CleanUp,
     /// Shown disabled with the reason as its tooltip.
     Pending(&'static str),
 }
@@ -55,7 +57,7 @@ pub(super) enum QuickTarget {
 impl QuickAction {
     pub fn label(self) -> &'static str {
         match self {
-            Self::RescanLibrary => "Rescan Library",
+            Self::RescanLibrary => "Search for Games",
             Self::AddFolder => "Add New Folder",
             Self::AddFiles => "Add Individual Game Files",
             Self::ManageFolders => "Manage Existing Folders",
@@ -156,15 +158,16 @@ fn button_grid(ui: &mut egui::Ui, width: f32) -> Option<QuickTarget> {
     chosen
 }
 
-/// The Library's title-row actions: Rescan Library, Add New Folder and
+/// The Library's title-row actions: Search for Games, Add New Folder and
 /// Identify Games as visible labelled buttons, then the menu with all ten.
 /// Draws left to right and wraps with the title when the row is narrow.
 pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
     // A compact window (the narrow rail layout, very large scale) has no
     // height to spare for wrapped buttons: the menu alone carries all ten.
+    // Search for Games stays visible even then: it fits on the title row.
     let visible: &[QuickAction] = if crate::ui::components::blue_compact(ui) {
-        &[]
+        &[QuickAction::RescanLibrary]
     } else {
         &[
             QuickAction::RescanLibrary,
@@ -179,7 +182,20 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
             chosen = Some(route);
         }
     }
-    if let Some(route) = quick_actions_menu(ui, "Quick actions") {
+    // Clean Up Library sits beside Search for Games when the row has room; in a
+    // compact window it is in the Quick actions menu instead, so the title row
+    // keeps its height and nothing is pushed out of view.
+    let compact = crate::ui::components::blue_compact(ui);
+    if !compact
+        && super::library_cleanup_ui::available()
+        && ui
+            .button("Clean Up Library")
+            .on_hover_text("Finds out-of-date records and tidies them after one backup. Your files and saves are never deleted.")
+            .clicked()
+    {
+        chosen = Some(QuickTarget::CleanUp);
+    }
+    if let Some(route) = quick_actions_menu_with(ui, "Quick actions", compact) {
         chosen = Some(route);
     }
     chosen
@@ -188,6 +204,14 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
 /// A "Quick actions" menu button for a title row: costs no height, works at
 /// every scale. The popup is the same wrapped grid of ten buttons.
 pub(super) fn quick_actions_menu(ui: &mut egui::Ui, label: &str) -> Option<QuickTarget> {
+    quick_actions_menu_with(ui, label, false)
+}
+
+fn quick_actions_menu_with(
+    ui: &mut egui::Ui,
+    label: &str,
+    with_cleanup: bool,
+) -> Option<QuickTarget> {
     let mut chosen = None;
     let width = (ui.ctx().content_rect().width() - 96.0).clamp(220.0, 960.0);
     let button = egui::Button::new(egui::RichText::new(label).size(18.0))
@@ -197,6 +221,12 @@ pub(super) fn quick_actions_menu(ui: &mut egui::Ui, label: &str) -> Option<Quick
     egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         ui.set_width(width);
         chosen = button_grid(ui, width);
+        if with_cleanup
+            && super::library_cleanup_ui::available()
+            && ui.button("Clean Up Library").clicked()
+        {
+            chosen = Some(QuickTarget::CleanUp);
+        }
     });
     chosen
 }

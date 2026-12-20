@@ -45,6 +45,26 @@ exists or an automated test passes. A beginner should be able to play, organise,
 repair and manage games without a manual; an experienced user keeps full access to the engine.
 Apply this directly to existing and future work: it is not a separate project, audit or framework.
 
+## Product principle: EmuWiz adapts to the user's collection (owner 2026-12-17, permanent)
+
+"EmuWiz should manage my collection, not dictate how I manage it." Apply to every existing and future feature; this is a check, not a project.
+
+1. Support the user's existing folder layouts, naming, multiple drives, shares and archive mounts.
+2. Identify games from fingerprints, catalogue evidence, archive members, metadata, filenames and system together; never depend on rigid naming.
+3. Renaming is optional: artwork, verification, saves, cheats and launching must not require it.
+4. Reconcile moved games and directories instead of creating duplicates or losing records.
+5. Preserve artwork, favourites, collections, save associations, play history, verified identities, game settings and metadata across relocation and maintenance.
+6. Archived games behave like ordinary files as far as technically possible (launch, identify, artwork, saves, cheats, Museum).
+7. Reuse known emulators, DATs, providers and services; do not re-ask what EmuWiz already knows.
+8. When matching fails, offer likely candidates, alternatives or a manual pick; no dead ends.
+9. Search for Games and Clean Up Library cover everyday discovery, relocation, missing files and stale records.
+10. One integrated application: Library, Save Centre, Museum, Cheat Assistant, Graphics, Mods, DATs and Mr Wizzy share existing knowledge.
+11. Automate routine non-destructive work; confirm only consequential or destructive changes.
+12. Honest compatibility: never invent verification; keep confirmed, likely and unknown apart.
+13. Never require physical file changes to satisfy EmuWiz; keep existing protections, backups and Undo.
+
+Normal flow: add games, identify, find artwork, recommend an emulator, play, enhance, discover secrets.
+
 ## Worktree safety
 
 - Run `git status --short` before editing.
@@ -306,6 +326,37 @@ fixture directory for generated test data. Never drop generated files in the
 repository root. Do not add broad `*.bin`, `*.sys`, or wildcard ignore rules
 that could hide legitimate fixtures.
 
+## Storage hygiene (owner 2026-12-17, permanent)
+
+The development machine's main disk must stay usable (aim for 250 GB free). These
+practices apply to every agent and session. They protect the "treasure" first: Museum
+discoveries, research, evidence, recipes, screenshots, tools, local commits and stashes,
+unmerged work, real games, BIOS, saves and memory cards, production databases and
+configurations, and useful backups and rollback versions. None of it is ever disposable.
+
+1. **Preserve useful commits regularly.** Push work-in-progress commits to a branch (or
+   `git bundle` them into your ledger folder with SHA-256s) as you go. A commit that
+   exists only in a local reflog is not preserved.
+2. **Reuse stable worktrees.** One worktree per line, reused between tasks. Do not create
+   a new worktree for each small task; check for an existing one first.
+3. **Release finished caches.** When a task is truly finished, run
+   `scripts/cargo-iso --finish-task --task <own>`. Keep the warm cache of a worktree you
+   still build in, so nothing is rebuilt from cold.
+4. **Approved disposable categories are managed automatically**, with the existing hooks
+   and checks unchanged: verified idle reproducible compilation caches, synthetic
+   performance-test data, and obsolete merged worktrees (each after its reflog and
+   worktree check). A new category needs one consolidated owner proposal.
+5. **Preserve valuable research immediately** in permanent storage (versioned scripts,
+   recipes and notes; large evidence in a private, backed-up folder with a checksum
+   manifest). No permanent feature or recipe may depend on a temporary scratchpad path.
+6. **Pin an active line's cache.** While a line is actively developing, pin its cache with
+   `emuwiz-cargo-retention pin --reason active-development` and release the pin when the line
+   stops. Only disposable compiler output is ever cleaned automatically; nothing else.
+7. **No duplicate test environments.** Do not keep several copies of the same program
+   bundle, profile clone or extracted game copy. Reuse a test profile instead of copying it
+   again. Keep one preserved program set per accepted head and one scratch profile per
+   active task, and record what remains.
+
 ## Commits
 
 Keep one coherent responsibility per commit where practical. Report starting
@@ -500,6 +551,54 @@ was run from the worktree (quote its result and the `worktree-check` verdict), o
 the target is intentionally kept (open PR, unmerged or dirty work, pin) with the
 reason. Unreleased targets are never auto-retired and are the main cause of the
 Saltbox SSD filling up (2026-11-05 incident: 114 GB of IDLE targets unreleased).
+
+## Batched development and CI efficiency (owner 2026-12-17, permanent)
+
+Batched development with stacked pull requests is the default for every agent and
+every new session. Its aim is more finished functionality with fewer redundant builds,
+fewer CI cycles and less waiting. It adds no approval gate and keeps every required
+check, CodeQL, branch protection, data protection and the owner's approval for
+production installation unchanged. Never manufacture a passing check.
+
+1. **Batch related work.** Group related improvements (GUI wording, icons, compatible
+   data additions, one feature's follow-ups) into one coherent batch. Keep each commit
+   meaningful and separately identifiable so a problem can be isolated and reverted.
+2. **Stack dependent stages.** Build the next stage on the previous stage's branch and
+   make that branch the PR base. Open a stacked PR that waits on its base as a DRAFT
+   (drafts skip the expensive test jobs), mark it ready when its base merges, and
+   retarget it to `main`. A PR whose base is not `main` is never armed with `--auto`.
+   Never idle waiting for a base: start the next stage.
+3. **Integration branches for independent changes.** Compatible independent changes go
+   into one `integration/<theme>-<n>` branch cut from `main`. A PR into an integration
+   branch needs only the cheap checks (formatting, scope, `scripts/security-scan.sh`)
+   and merges at once (the pinned form without `--auto`). One PR from the integration
+   branch to `main` then runs the full required CI and CodeQL once on the combined
+   candidate and merges on green by the pinned `--auto` form.
+4. **Merge on its own when faster.** Urgent fixes, fixes to a failure shared by every
+   branch, and a finished feature that would otherwise wait on unrelated work may merge
+   individually.
+4a. **GitLab is the primary development test platform (owner 2026-12-17).** GitHub's CI runs
+   only for pull requests into `main`. A draft, a stacked PR or a PR into an integration
+   branch is linted, built and tested on GitLab automatically (no label to remember; see
+   `docs/GITLAB_CI.md`): read the `gitlab/lint`, `gitlab/build` and `gitlab/test` statuses on
+   the head, and use `gitlab-ci dev build|test|lint <PR or SHA>` for a one-off. Do not wait in
+   a local build queue for a result GitLab can give. The statuses are advisory; GitHub's
+   required checks still decide merges. Use the label `gitlab-skip` only to opt one PR out.
+5. **No repeated validation.** Use cheap targeted checks while developing. Do not push
+   once per small change: one push per review round. Do not restart a successful run.
+   Do not merge `main` into a branch just to refresh it; merge it once, together with
+   your next real change, when you need a shared fix. Fox and GitLab are optional tools
+   and never a mandatory twin of GitHub's validation of the same unchanged code.
+6. **Failures.** Find the failing commit, not just the failing PR. Fix a shared failure
+   centrally once (the owner of that registry or table, or ORACLE), then tell every
+   affected developer in the same turn. Split healthy work away from a failing change,
+   keep validated work, and rerun only the failed jobs for an infrastructure failure
+   (`gh run rerun <run-id> --failed`). A rerun reuses the old merge ref, so a branch
+   that needs a fix merged to `main` since then must merge `main` once, not only rerun.
+7. **Measure.** ORACLE keeps the baseline and the current figures (CI runs, runner
+   minutes, cancelled runs, queue waits, time from implementation to merge, time between
+   preview builds) in `~/emuwiz-audit-ledger/2026-12-17-batching/`, produced by the
+   `ci-usage-report.py` kept there.
 
 ## AI Agent Efficiency and Usage Policy
 

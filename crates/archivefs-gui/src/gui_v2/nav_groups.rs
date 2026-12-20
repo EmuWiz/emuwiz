@@ -207,9 +207,17 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         target: route!(Route::Section(Section::Duplicates)),
     },
     NavEntry {
-        id: "collections",
+        id: "game-collections",
         label: "Game Collections",
-        purpose: "Your lists and groups of games.",
+        purpose: "Hand-picked sets of games, such as favourites.",
+        group: NavGroup::Collection,
+        icon: NavIcon::Stack,
+        target: route!(Route::Tool(ToolPage::GameCollections)),
+    },
+    NavEntry {
+        id: "collections",
+        label: "Library Views",
+        purpose: "Show your library as folders of links. Your games are not moved.",
         group: NavGroup::Collection,
         icon: NavIcon::Stack,
         target: route!(Route::Tool(ToolPage::LibraryViews)),
@@ -1102,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn six_destinations_carry_their_sidebar_name_as_title_and_breadcrumb() {
+    fn eight_destinations_carry_their_sidebar_name_as_title_and_breadcrumb() {
         for (id, name) in [
             ("duplicates", "Duplicates"),
             ("dat-catalogues", "DAT Catalogues"),
@@ -1110,6 +1118,8 @@ mod tests {
             ("import-export", "Import & Export"),
             ("repair", "Repair & Recovery"),
             ("history", "History & Undo"),
+            ("save-centre", "Save Centre"),
+            ("memory-cards", "Memory Cards"),
         ] {
             let route = entry(id).unwrap().route().unwrap();
             assert_eq!(super::super::routes::sidebar_name(&route), Some(name));

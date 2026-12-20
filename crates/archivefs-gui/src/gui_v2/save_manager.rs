@@ -1265,6 +1265,29 @@ impl State {
             .collect()
     }
 
+    /// The picture of a Dreamcast save that belongs to library game `id`, only
+    /// where the saves are linked to that game (never a guess). `None` until
+    /// the saves have been matched, or when the game has no card save yet.
+    pub(super) fn picture_for_game(
+        &self,
+        id: i64,
+    ) -> Option<(String, &archivefs_core::memory_card_manager::vmu::VmuIcon)> {
+        let at = self.associations.iter().position(|association| {
+            association.strength.is_link() && association.copies.iter().any(|copy| copy.id == id)
+        })?;
+        self.games.get(at)?.entries.iter().find_map(|&index| {
+            let entry = self.library.entries.get(index)?;
+            let EntryKind::CardSave { name, .. } = &entry.kind else {
+                return None;
+            };
+            let icon = self
+                .library
+                .icons
+                .get(&(entry.source.clone(), name.clone()))?;
+            Some((format!("{}:{name}", entry.source.display()), icon))
+        })
+    }
+
     /// The library's title where the game is linked, else the saves' own.
     fn title(&self, at: usize) -> &str {
         let game = &self.games[at];

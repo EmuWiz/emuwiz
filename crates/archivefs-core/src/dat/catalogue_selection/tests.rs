@@ -1225,3 +1225,188 @@ fn platform_with_unlisted_display_name_finds_its_catalogue_under_either_id() {
         );
     }
 }
+
+#[test]
+fn several_ready_catalogues_are_narrowed_to_the_obvious_one_or_left_to_the_person() {
+    let make = |id: &str, name: &str, ecosystem: DatEcosystem| InstalledCatalogueSummary {
+        reference: CatalogueRef::local(id.to_owned()),
+        store: CatalogueStore::LocalRegistry,
+        display_name: name.to_owned(),
+        platform: EvidenceValue::Confirmed("Atari ST".into()),
+        platform_origin: crate::dat::sources::PlatformProvenance::NotSet,
+        ecosystem: EvidenceValue::Confirmed(ecosystem),
+        variant: EvidenceValue::Unknown,
+        revision: None,
+        imported_or_retrieved_at: None,
+        content_sha256: None,
+        provenance: CatalogueProvenance::UserRegistered,
+        availability: CatalogueAvailability::Ready,
+        enabled: true,
+        capabilities: CatalogueCapabilities::NONE,
+        technical_path: None,
+    };
+    // A plain catalogue beats its Flux variant.
+    let rows = vec![
+        make(
+            "a",
+            "No-Intro: Atari - Atari ST (Flux)",
+            DatEcosystem::NoIntro,
+        ),
+        make("b", "No-Intro: Atari - Atari ST", DatEcosystem::NoIntro),
+    ];
+    assert_eq!(preferred_catalogue("Atari ST", &rows), Some(1));
+    // Same name added after the fact does not make it a variant.
+    assert!(!is_variant_name(
+        "No-Intro: Atari - Atari ST (version 1, file 45.dat)"
+    ));
+    assert!(is_variant_name(
+        "No-Intro: Atari - Atari ST (Flux) (file 45.dat)"
+    ));
+    // Two equally good: the person is asked.
+    let two = vec![
+        make(
+            "a",
+            "No-Intro: Atari - Atari ST (file 44.dat)",
+            DatEcosystem::NoIntro,
+        ),
+        make(
+            "b",
+            "No-Intro: Atari - Atari ST (file 45.dat)",
+            DatEcosystem::NoIntro,
+        ),
+    ];
+    assert_eq!(preferred_catalogue("Atari ST", &two), None);
+    // One only is simply used.
+    assert_eq!(preferred_catalogue("Atari ST", &rows[1..]), Some(0));
+}
+
+#[test]
+fn catalogues_with_the_same_name_are_told_apart_by_what_differs() {
+    let make =
+        |id: &str, name: &str, file: &str, revision: Option<&str>| InstalledCatalogueSummary {
+            reference: CatalogueRef::local(id.to_owned()),
+            store: CatalogueStore::LocalRegistry,
+            display_name: name.to_owned(),
+            platform: EvidenceValue::Confirmed("Atari ST".into()),
+            platform_origin: crate::dat::sources::PlatformProvenance::NotSet,
+            ecosystem: EvidenceValue::Unknown,
+            variant: EvidenceValue::Unknown,
+            revision: revision.map(str::to_owned),
+            imported_or_retrieved_at: Some(1_700_000_000),
+            content_sha256: None,
+            provenance: CatalogueProvenance::UserRegistered,
+            availability: CatalogueAvailability::Ready,
+            enabled: true,
+            capabilities: CatalogueCapabilities::NONE,
+            technical_path: Some(PathBuf::from(format!("/packs/{file}"))),
+        };
+    let mut rows = vec![
+        make(
+            "a",
+            "No-Intro: Atari - Atari ST",
+            "44.dat",
+            Some("20240101"),
+        ),
+        make(
+            "b",
+            "No-Intro: Atari - Atari ST",
+            "45.dat",
+            Some("20240202"),
+        ),
+        make(
+            "c",
+            "No-Intro: Atari - Atari 7800",
+            "50.dat",
+            Some("20240101"),
+        ),
+    ];
+    tell_same_names_apart(&mut rows);
+    // Only what differs is shown; the added date is the same so it is left out.
+    assert_eq!(
+        rows[0].display_name,
+        "No-Intro: Atari - Atari ST (version 20240101, file 44.dat)"
+    );
+    assert_eq!(
+        rows[1].display_name,
+        "No-Intro: Atari - Atari ST (version 20240202, file 45.dat)"
+    );
+    assert_ne!(rows[0].display_name, rows[1].display_name);
+    // A unique name is left alone.
+    assert_eq!(rows[2].display_name, "No-Intro: Atari - Atari 7800");
+}
+
+#[test]
+fn catalogues_are_ranked_primary_plain_first_then_variants() {
+    let make = |id: &str, name: &str| InstalledCatalogueSummary {
+        reference: CatalogueRef::local(id.to_owned()),
+        store: CatalogueStore::LocalRegistry,
+        display_name: name.to_owned(),
+        platform: EvidenceValue::Confirmed("Super Nintendo Entertainment System".into()),
+        platform_origin: crate::dat::sources::PlatformProvenance::NotSet,
+        ecosystem: EvidenceValue::Confirmed(DatEcosystem::NoIntro),
+        variant: EvidenceValue::Unknown,
+        revision: None,
+        imported_or_retrieved_at: None,
+        content_sha256: None,
+        provenance: CatalogueProvenance::UserRegistered,
+        availability: CatalogueAvailability::Ready,
+        enabled: true,
+        capabilities: CatalogueCapabilities::NONE,
+        technical_path: None,
+    };
+    let rows = vec![
+        make("v", "No-Intro: Nintendo - SNES (Flux)"),
+        make("p", "No-Intro: Nintendo - SNES"),
+    ];
+    assert_eq!(
+        ranked_catalogues("Super Nintendo Entertainment System", &rows),
+        vec![1, 0]
+    );
+    assert_eq!(
+        preferred_catalogue("Super Nintendo Entertainment System", &rows),
+        Some(1)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The catalogue digest cache never serves a stale digest
+// ---------------------------------------------------------------------------
+
+/// An unchanged catalogue gives the same digest every time; a catalogue whose
+/// content changes (even to the same length) or that is replaced by another
+/// file gets a new digest, never the remembered one.
+#[test]
+fn the_catalogue_digest_cache_never_serves_a_stale_digest() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("catalogue.dat");
+    let sha = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(&path, b"first content").unwrap();
+    let limit = 1 << 20;
+    let first = bounded_sha256(&path, limit).unwrap();
+    assert_eq!(first, sha(b"first content"));
+    assert_eq!(bounded_sha256(&path, limit).unwrap(), first);
+
+    // Same length, different bytes, rewritten in place.
+    wait();
+    fs::write(&path, b"other  content").unwrap();
+    wait();
+    fs::write(&path, b"first_content").unwrap();
+    assert_eq!(bounded_sha256(&path, limit).unwrap(), sha(b"first_content"));
+    assert_ne!(bounded_sha256(&path, limit).unwrap(), first);
+
+    // Replaced by a different file at the same path.
+    wait();
+    let other = temp.path().join("other.dat");
+    fs::write(&other, b"replacement!!").unwrap();
+    fs::rename(&other, &path).unwrap();
+    assert_eq!(bounded_sha256(&path, limit).unwrap(), sha(b"replacement!!"));
+
+    // A file over a smaller limit is still refused even if it was hashed before.
+    assert!(bounded_sha256(&path, 4).is_err());
+}

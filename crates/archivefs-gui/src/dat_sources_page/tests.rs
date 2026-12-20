@@ -1100,6 +1100,47 @@ fn removing_a_saved_source_then_discarding_restores_it() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_dat_imported_by_hand_is_checked_and_saved_with_no_further_step() {
+    let fixture = Fixture::new();
+    let dat = fixture.write("no-intro.dat", LOGIQX);
+
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
+    assert!(page.is_busy(), "the check runs off the calling thread");
+    run_to_completion(&mut page);
+
+    let view = page.view();
+    assert!(
+        !view.dirty,
+        "a passing import is saved, not left as a draft"
+    );
+    assert_eq!(view.rows[0].health_state, DatHealthState::Valid);
+
+    // What is on disk already carries the verdict, so Check Games can use it.
+    let config = load_dat_sources_config_from(&fixture.config_path).unwrap();
+    let (registry, _) = DatSourceRegistry::from_config(&config);
+    let saved = registry.get("no-intro").expect("saved");
+    assert!(saved.health.current_header().is_some());
+}
+
+#[test]
+fn a_hand_imported_dat_that_fails_its_check_is_not_saved() {
+    let fixture = Fixture::new();
+    let dat = fixture.write("broken.dat", "this is not a DAT");
+
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
+    run_to_completion(&mut page);
+
+    assert!(page.view().dirty, "a failed import stays an unsaved draft");
+    let config = load_dat_sources_config_from(&fixture.config_path);
+    if let Ok(config) = config {
+        let (registry, _) = DatSourceRegistry::from_config(&config);
+        assert!(registry.get("broken").is_none());
+    }
+}
+
+#[test]
 fn validating_reports_the_format_and_counts_it_observed() {
     let fixture = Fixture::new();
     let dat = fixture.write("no-intro.dat", LOGIQX);

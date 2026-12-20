@@ -81,6 +81,29 @@ pub struct FlycastCommandSelection {
     pub content_path: PathBuf,
 }
 
+/// Flycast's own switches for the live VMU screen: send each VMU picture to a
+/// program on this computer, and keep VMU saves in Flycast's own card files.
+const LIVE_VMU_OPTIONS: [&str; 4] = [
+    "-config",
+    "input:device1.1.net=1",
+    "-config",
+    "config:UsePhysicalVmuMemory=no",
+];
+
+impl FlycastCommand {
+    /// The same command with the live-VMU switches added before the game.
+    /// Call it only while a listener is running: with nobody listening,
+    /// Flycast retries at every picture and fills its log.
+    #[must_use]
+    pub fn with_live_vmu_screen(mut self) -> Self {
+        let at = self.arguments.len().saturating_sub(1);
+        for (offset, option) in LIVE_VMU_OPTIONS.iter().enumerate() {
+            self.arguments.insert(at + offset, OsString::from(option));
+        }
+        self
+    }
+}
+
 /// A successful command, or the structured reasons a command was withheld.
 /// `command` is `None` whenever `blockers` is non-empty.
 #[derive(Debug, Clone, PartialEq, Eq)]

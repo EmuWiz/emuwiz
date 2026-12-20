@@ -130,6 +130,7 @@ use crate::{
 };
 
 mod custom;
+mod family_status_panel;
 mod libretro_card;
 mod native_verification;
 mod platform_corrections_panel;
@@ -2191,6 +2192,11 @@ pub(crate) enum DatSourcesPageAction {
     AddFile {
         path: PathBuf,
     },
+    /// A DAT the person chose by hand: added, checked, and (when it passes)
+    /// saved in one step, so Check Games can use it at once.
+    ImportCatalogueFile {
+        path: PathBuf,
+    },
     /// Starts a bounded, read-only inspection of a possible replacement for
     /// an existing local MAME source. No registry state changes here.
     ChooseMameReplacement {
@@ -2286,6 +2292,11 @@ pub(crate) enum DatSourcesPageAction {
     /// name is validated by core; no remote endpoint is configurable here.
     AddManagedMameSoftwareList {
         authoritative_name: String,
+    },
+    /// One click: sets up an automatic catalogue family (the default MAME
+    /// software lists, or the Redump BIOS lists) as automatic sources.
+    SetUpCatalogueFamily {
+        family: archivefs_core::dat::catalogue_status::Family,
     },
     /// Removes only the managed-source configuration. Downloaded state and
     /// immutable objects are deliberately retained by core for later cleanup.
@@ -3359,6 +3370,15 @@ pub(crate) struct DatSourcesPageState {
     native_verification_busy: bool,
     /// What is on disk, as last read or last written.
     saved: DatSourceRegistry,
+    /// A background check of never-checked catalogues, started after a
+    /// download, update or import finished. Sends once when it is done.
+    catalogue_check: Option<std::sync::mpsc::Receiver<()>>,
+    /// A catalogue the person just imported by hand, kept only while its
+    /// check runs: when the check passes it is saved, so it is usable at
+    /// once with no Save or Validate step.
+    import_autosave: Option<String>,
+    /// The last background-check count this page has taken up.
+    seen_check_generation: u64,
     /// The exact file `saved` was read from or written as. Every save is
     /// refused unless the file still holds it, so an edit made elsewhere is
     /// never silently overwritten. `None` when the file could not be read.
@@ -3730,6 +3750,9 @@ impl DatSourcesPageState {
             validations: BTreeMap::new(),
             diagnostic_groups: BTreeMap::new(),
             last_validate_all_summary: None,
+            catalogue_check: None,
+            import_autosave: None,
+            seen_check_generation: 0,
             audit: None,
             audit_error: None,
             remote_offer: None,
@@ -3805,6 +3828,49 @@ impl DatSourcesPageState {
     /// Compared as serialised configuration, because that is exactly what a
     /// save would write: an edit that round-trips to the same document is
     /// genuinely not a change.
+    /// After a download, update or import finishes, checks the catalogues
+    /// nobody has checked yet, so nobody has to press Validate. Runs the
+    /// shared pass on a worker (never this thread) against this page's own
+    /// list, and only for catalogues whose file exists. The pass saves under
+    /// the list's revision check, so it never overwrites a newer change.
+    pub(super) fn start_catalogue_check(&mut self) {
+        if self.catalogue_check.is_some() || self.load_error.is_some() {
+            return;
+        }
+        let path = self.config_path.clone();
+        let limits = self.limits;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.catalogue_check = Some(receiver);
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let _ = archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
+                &path,
+                limits,
+                &cancel,
+                &mut |_| {},
+            );
+            let _ = sender.send(());
+        });
+    }
+
+    /// When the check is done, takes up what it saved, unless the page has
+    /// unsaved edits of its own (those are never replaced).
+    fn poll_catalogue_check(&mut self) -> bool {
+        let Some(receiver) = self.catalogue_check.as_ref() else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            _ => {
+                self.catalogue_check = None;
+                if !self.is_dirty() && !self.is_busy() {
+                    self.reload_setup();
+                }
+                true
+            }
+        }
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         self.draft.to_config() != self.saved.to_config()
     }
@@ -4160,8 +4226,25 @@ impl DatSourcesPageState {
         recovery
     }
 
+    /// When a background check (startup, Check Games) finished after this page
+    /// read the list, takes up what it saved, unless the page has unsaved
+    /// edits of its own. Cheap: a counter compare unless something changed.
+    pub(crate) fn take_up_background_check(&mut self) -> bool {
+        let now = crate::dat_catalogue_picker::checks_finished_for(&self.config_path);
+        if now == self.seen_check_generation {
+            return false;
+        }
+        if self.is_dirty() || self.is_busy() {
+            return false;
+        }
+        self.seen_check_generation = now;
+        self.reload_setup();
+        true
+    }
+
     pub(crate) fn poll(&mut self) -> bool {
         let mut changed = self.poll_apply();
+        changed |= self.take_up_background_check();
         let (corrections_changed, library_changed) = self
             .platform_corrections
             .poll(self.database_path.as_deref());
@@ -4172,6 +4255,7 @@ impl DatSourcesPageState {
             self.identity_enrichment_completed = true;
         }
         changed |= self.poll_managed_dat_job();
+        changed |= self.poll_catalogue_check();
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
@@ -4456,6 +4540,7 @@ impl DatSourcesPageState {
             if arcade_setup_ready {
                 self.finish_arcade_setup();
             }
+            self.finish_import_autosave();
         }
         changed
     }
@@ -4496,14 +4581,9 @@ impl DatSourcesPageState {
                 self.platform_corrections
                     .handle(action, self.database_path.as_deref());
             }
-            DatSourcesPageAction::ImportVerificationData { path } => {
-                if !self.is_busy() {
-                    let id = self.draft.suggest_id(&path);
-                    self.add(path, DatSourceKind::File);
-                    if self.action_error.is_none() {
-                        self.start_validate(id);
-                    }
-                }
+            DatSourcesPageAction::ImportVerificationData { path }
+            | DatSourcesPageAction::ImportCatalogueFile { path } => {
+                self.import_catalogue_file(path);
             }
             DatSourcesPageAction::AddFile { path } => self.add(path, DatSourceKind::File),
             DatSourcesPageAction::ChooseMameReplacement { id, path } => {
@@ -4616,6 +4696,9 @@ impl DatSourcesPageState {
             | DatSourcesPageAction::OpenAdvancedIdentifyRename => {}
             DatSourcesPageAction::AddManagedMameSoftwareList { authoritative_name } => {
                 self.add_managed_mame_software_list(authoritative_name);
+            }
+            DatSourcesPageAction::SetUpCatalogueFamily { family } => {
+                self.set_up_catalogue_family(family);
             }
             DatSourcesPageAction::RemoveManagedMameSoftwareList { authoritative_name } => {
                 self.remove_managed_mame_software_list(&authoritative_name);
@@ -5701,6 +5784,40 @@ impl DatSourcesPageState {
         true
     }
 
+    fn set_up_catalogue_family(&mut self, family: archivefs_core::dat::catalogue_status::Family) {
+        use archivefs_core::dat::catalogue_status::Family;
+        if !self.can_change_managed_sources() {
+            return;
+        }
+        let mut next = self.managed_sources.clone();
+        let result = match family {
+            Family::MameLists => next.add_default_mame_software_lists().map(|_| ()),
+            Family::RedumpBios => [
+                RedumpBiosSystem::PlayStation,
+                RedumpBiosSystem::PlayStation2,
+                RedumpBiosSystem::Xbox,
+            ]
+            .into_iter()
+            .try_for_each(|system| {
+                match next.add_redump_bios(system, ManagedDatUpdatePolicy::Automatic) {
+                    Err(archivefs_core::ArchiveFsError::Config(message))
+                        if message.contains("already configured") =>
+                    {
+                        Ok(())
+                    }
+                    other => other,
+                }
+            }),
+            // The other families are supplied by the person; nothing to set up.
+            _ => return,
+        };
+        if let Err(error) = result {
+            self.managed_action_error = Some(error.to_string());
+            return;
+        }
+        self.save_managed_sources(next);
+    }
+
     fn add_managed_redump_bios(&mut self, system: RedumpBiosSystem) {
         if !self.can_change_managed_sources() {
             return;
@@ -6319,6 +6436,7 @@ impl DatSourcesPageState {
                 self.managed_statuses
                     .insert(managed_source_key(&message.source_id), status);
                 self.managed_job = None;
+                self.start_catalogue_check();
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
@@ -6586,7 +6704,10 @@ impl DatSourcesPageState {
         if self.load_error.is_some() {
             return Err("Not saved: the existing catalogue list could not be read.".into());
         }
-        if archivefs_core::canonical_platform_for_alias(platform) != Some(platform) {
+        // An empty system takes back a choice the person made here: the
+        // catalogue goes back to having no system.
+        let clearing = platform.is_empty();
+        if !clearing && archivefs_core::canonical_platform_for_alias(platform) != Some(platform) {
             return Err(format!("Not saved: {platform} is not a known system."));
         }
         let mut next = self.saved.clone();
@@ -6596,6 +6717,22 @@ impl DatSourcesPageState {
                     .into(),
             );
         };
+        if clearing {
+            if !entry.platform_chosen_by_person {
+                return Err(
+                    "Nothing to undo: you did not choose a system for this catalogue.".into(),
+                );
+            }
+            entry.set_platform_by_person(None);
+            let name = entry.display_name.clone();
+            self.save_checked(&next)
+                .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+            self.saved = next;
+            if let Some(draft) = self.draft.get_mut(id) {
+                draft.set_platform_by_person(None);
+            }
+            return Ok(format!("Saved: {name} is no longer used for a system."));
+        }
         if entry.platform.as_deref().is_some_and(|current| {
             archivefs_core::canonical_platform_for_alias(current) != Some(platform)
         }) {
@@ -6843,6 +6980,41 @@ impl DatSourcesPageState {
             ));
         }
         Ok(message)
+    }
+
+    /// Adds a DAT the person chose, checks it, and saves it when the check
+    /// passes. The save is only automatic when the page had no other unsaved
+    /// edits, so nothing unrelated is ever written along with it.
+    fn import_catalogue_file(&mut self, path: PathBuf) {
+        if self.is_busy() {
+            return;
+        }
+        let was_clean = !self.is_dirty();
+        let id = self.draft.suggest_id(&path);
+        self.add(path, DatSourceKind::File);
+        if self.action_error.is_some() {
+            return;
+        }
+        self.start_validate(id.clone());
+        if was_clean && self.job.is_some() {
+            self.import_autosave = Some(id);
+        }
+    }
+
+    /// After an imported catalogue's check: keeps it only when it passed.
+    fn finish_import_autosave(&mut self) {
+        let Some(id) = self.import_autosave.take() else {
+            return;
+        };
+        let passed = self.validations.get(&id).is_some_and(|report| {
+            matches!(
+                report.state,
+                DatHealthState::Valid | DatHealthState::ValidWithWarnings
+            )
+        });
+        if passed && self.draft.get(&id).is_some() {
+            self.save();
+        }
     }
 
     fn start_validate(&mut self, id: String) {
@@ -9469,6 +9641,9 @@ pub(crate) fn show_dat_sources_page(
     if let Some(all_action) = update_all::show(ui, view) {
         action = Some(all_action);
     }
+    if let Some(family_action) = family_status_panel::show(ui, view) {
+        action = Some(family_action);
+    }
     if let Some(health_action) = update_health::show(ui, view) {
         action = Some(health_action);
     }
@@ -10343,7 +10518,7 @@ fn show_evidence_acquisition_section(
                 && action.is_none()
                 && let Some(path) = choose_local_dat_file("Choose a local DAT")
             {
-                action = Some(DatSourcesPageAction::AddFile { path });
+                action = Some(DatSourcesPageAction::ImportCatalogueFile { path });
             }
         });
     });
@@ -12566,7 +12741,7 @@ fn show_toolbar(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
                 .clicked()
                 && let Some(path) = choose_local_dat_file("Choose a DAT file")
             {
-                action = Some(DatSourcesPageAction::AddFile { path });
+                action = Some(DatSourcesPageAction::ImportCatalogueFile { path });
             }
             if widgets::action_button(
                 ui,

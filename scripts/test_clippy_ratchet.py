@@ -173,9 +173,10 @@ class WorkflowConditionTests(unittest.TestCase):
     def test_ci_runs_on_every_pull_request_and_on_main(self) -> None:
         trigger = re.search(r"^on:\n(.*?)(?=^\S)", self.workflow, re.M | re.S).group(1)
         self.assertRegex(trigger, r"(?m)^  pull_request:\s*$")
-        # no branch/path filter: the only key is the event types (ready_for_review starts a draft's full run)
-        self.assertRegex(trigger, r"(?m)^  pull_request:\n(    #[^\n]*\n)?    types: \[opened, synchronize, reopened, ready_for_review\]\n")
-        self.assertNotRegex(trigger, r"(?m)^  pull_request:\n(    #[^\n]*\n)?    (branches|paths|branches-ignore|paths-ignore):")
+        # The only filter is the base branch: pull requests into main run CI here; development pull requests into
+        # integration or stacked branches are tested on GitLab (owner 2026-12-17). No path filter, so every change to main is checked.
+        self.assertRegex(trigger, r"(?m)^  pull_request:\n(    #[^\n]*\n)*    branches: \[main\]\n(    #[^\n]*\n)*    types: \[opened, synchronize, reopened, ready_for_review\]\n")
+        self.assertNotRegex(trigger, r"(?m)^  pull_request:\n(    #[^\n]*\n)*(    branches: \[main\]\n(    #[^\n]*\n)*)?    (paths|branches-ignore|paths-ignore):")
         self.assertRegex(trigger, r"(?m)^  push:\n    branches:\n      - main$")
 
     def test_clippy_ratchet_is_not_gated_on_tier_or_event(self) -> None:

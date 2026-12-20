@@ -173,8 +173,60 @@ pub struct AttentionItem {
     pub provenance: String,
     /// A summary card can represent many objects, without loading those objects.
     pub affected_count: u64,
+    /// A bounded sample of the affected things by name (at most
+    /// [`ATTENTION_SAMPLE_LIMIT`]); `affected_count` stays the full total.
+    pub sample: Vec<String>,
+    /// Why it matters, in plain words.
+    pub why_it_matters: String,
+    /// Whether the person has to do something (false: informational).
+    pub action_required: bool,
+    /// Set when EmuWiz can fix it itself; items sharing a key can be fixed
+    /// together.
+    pub auto_fix: Option<AutoFix>,
 }
+
+/// The bound on [`AttentionItem::sample`].
+pub const ATTENTION_SAMPLE_LIMIT: usize = 20;
+
+/// How EmuWiz can fix an item without the person doing the work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoFix {
+    /// Items with the same key are fixed by the same step, in bulk.
+    pub key: String,
+    /// The button text, such as "Fix all".
+    pub label: String,
+}
+
+/// Items EmuWiz can fix with one step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkFix {
+    pub key: String,
+    pub label: String,
+    pub items: usize,
+    pub affected: u64,
+}
+
 impl AttentionItem {
+    /// Keeps only the first [`ATTENTION_SAMPLE_LIMIT`] names.
+    pub fn set_sample(&mut self, names: impl IntoIterator<Item = String>) {
+        self.sample = names.into_iter().take(ATTENTION_SAMPLE_LIMIT).collect();
+    }
+
+    /// When it was first seen, as a date a person can read; empty when not
+    /// known. (The raw Unix seconds are for Advanced.)
+    pub fn first_detected_text(&self) -> String {
+        self.first_detected
+            .map(crate::format_unix_timestamp_utc)
+            .unwrap_or_default()
+    }
+
+    /// When it was last seen, as a readable date; empty when not known.
+    pub fn last_observed_text(&self) -> String {
+        self.last_observed
+            .map(crate::format_unix_timestamp_utc)
+            .unwrap_or_default()
+    }
+
     pub fn new(
         id: String,
         category: AttentionCategory,
@@ -200,6 +252,10 @@ impl AttentionItem {
             recoverability: "Review the current evidence in the originating workflow".into(),
             provenance: String::new(),
             affected_count: 1,
+            sample: Vec::new(),
+            why_it_matters: String::new(),
+            action_required: severity != AttentionSeverity::Info,
+            auto_fix: None,
         }
     }
 }
@@ -236,6 +292,41 @@ pub struct AttentionSnapshot {
 impl AttentionSnapshot {
     pub fn items(&self) -> impl Iterator<Item = &AttentionItem> {
         self.items.values()
+    }
+
+    /// Unresolved items grouped by system (`None`: no system), each group
+    /// with its item count, for a per-platform view.
+    pub fn by_platform(&self) -> BTreeMap<Option<String>, Vec<&AttentionItem>> {
+        let mut groups: BTreeMap<Option<String>, Vec<&AttentionItem>> = BTreeMap::new();
+        for item in self
+            .items
+            .values()
+            .filter(|item| item.state == AttentionState::Unresolved)
+        {
+            groups.entry(item.platform.clone()).or_default().push(item);
+        }
+        groups
+    }
+
+    /// The fixes EmuWiz can make for several unresolved items at once.
+    pub fn bulk_fixes(&self) -> Vec<BulkFix> {
+        let mut fixes: BTreeMap<String, BulkFix> = BTreeMap::new();
+        for item in self
+            .items
+            .values()
+            .filter(|item| item.state == AttentionState::Unresolved)
+        {
+            let Some(fix) = &item.auto_fix else { continue };
+            let entry = fixes.entry(fix.key.clone()).or_insert_with(|| BulkFix {
+                key: fix.key.clone(),
+                label: fix.label.clone(),
+                items: 0,
+                affected: 0,
+            });
+            entry.items += 1;
+            entry.affected += item.affected_count;
+        }
+        fixes.into_values().collect()
     }
     pub fn insert(&mut self, mut item: AttentionItem) {
         if let Some(previous) = self.items.get(&item.id) {

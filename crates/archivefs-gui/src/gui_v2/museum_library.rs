@@ -87,6 +87,46 @@ struct Found {
     possible: usize,
     /// Of those, the ones known to be for another version.
     other: usize,
+    /// How many library entries are this one game (a loose file and a zip of it).
+    copies: usize,
+}
+
+/// The title without a file extension that follows a closing bracket, as in
+/// `6-Pak (USA).md`; lower case, for comparing copies of one game.
+fn same_game_title(title: &str) -> String {
+    let title = title.trim();
+    if let Some((rest, extension)) = title.rsplit_once('.')
+        && (1..=4).contains(&extension.len())
+        && extension.chars().all(|c| c.is_ascii_alphanumeric())
+        && rest.ends_with([')', ']'])
+    {
+        return rest.to_lowercase();
+    }
+    title.to_lowercase()
+}
+
+/// One row per game: the copies of a game in the library (the same name on
+/// the same platform, with or without a file extension) become one row.
+fn one_row_per_game(games: Vec<Found>) -> Vec<Found> {
+    let mut rows: Vec<Found> = Vec::new();
+    let mut seen: std::collections::HashMap<(String, String), usize> = Default::default();
+    for game in games {
+        let key = (game.platform.clone(), same_game_title(&game.title));
+        match seen.get(&key) {
+            Some(&at) => {
+                let row = &mut rows[at];
+                row.copies += game.copies;
+                row.verified = row.verified.max(game.verified);
+                row.possible = row.possible.max(game.possible);
+                row.other = row.other.max(game.other);
+            }
+            None => {
+                seen.insert(key, rows.len());
+                rows.push(game);
+            }
+        }
+    }
+    rows
 }
 
 #[derive(Debug, Default)]
@@ -122,8 +162,10 @@ pub(super) fn look(library: &Library, list: &KnownDiscoveries) -> Answer {
                 .iter()
                 .filter(|found| found.gap.as_ref().is_some_and(|gap| gap.other_version()))
                 .count(),
+            copies: 1,
         });
     }
+    let mut games = one_row_per_game(games);
     games.sort_by_cached_key(|game| {
         (
             game.verified == 0,
@@ -271,6 +313,9 @@ impl InLibrary {
                         &format!("{} for another version", game.other),
                         Chip::Neutral,
                     );
+                }
+                if game.copies > 1 {
+                    kit::status_chip(ui, &format!("{} copies", game.copies), Chip::Neutral);
                 }
             });
         }

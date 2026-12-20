@@ -5,6 +5,11 @@ on:
     branches:
       - main
   pull_request:
+    # Only pull requests into main run CI here. Development work (a pull request into an
+    # integration or stacked branch) is built, linted and tested on GitLab, which the
+    # coordinator dispatches automatically (docs/GITLAB_CI.md); the integration branch's
+    # own pull request into main is validated once, here, before it merges.
+    branches: [main]
     # ready_for_review: a draft runs only the cheap checks; marking it ready starts the rest.
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:

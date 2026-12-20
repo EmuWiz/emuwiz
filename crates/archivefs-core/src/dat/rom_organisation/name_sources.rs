@@ -320,7 +320,14 @@ pub struct PreviewControl {
     pub step: std::sync::atomic::AtomicUsize,
     pub steps: std::sync::atomic::AtomicUsize,
     pub cancel: std::sync::atomic::AtomicBool,
+    /// Archive mounts whose games are never offered a file rename. Their
+    /// rows still get a proposed name, without any file being read.
+    pub collection_mounts: crate::dat::archive_mounts::ArchiveMounts,
 }
+
+/// Why a game read in place from a collection archive is not renamed.
+pub const IN_COLLECTION_ARCHIVE: &str =
+    "Inside a collection archive that EmuWiz keeps read-only, so its file name can't be changed";
 
 /// One game's row in a rename by rule: what it is now, what the rule would
 /// make it, and the reviewed one-game rename (or why there is none).
@@ -345,7 +352,7 @@ pub const NAME_UNCHANGED: &str = "The name stays as it is.";
 /// The reason for a game the catalogue source cannot name: it has no current
 /// check. Checking the game again is what can fix it, so the Rename page
 /// offers that (it finds these rows by this text).
-pub const NO_VERIFIED_NAME: &str = "No verified catalogue name for this game yet: it has not been checked against a catalogue, or its check is out of date.";
+pub const NO_VERIFIED_NAME: &str = "No verified catalogue name for this game yet. EmuWiz only uses a catalogue match it has proved against the file itself, and it drops that proof when the file or the catalogue changes. This game has not been checked, or something changed since. Check it and EmuWiz reads the file again.";
 
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
@@ -593,6 +600,11 @@ fn preview_by_rule_streaming_inner(
         let (proposed, preview) = match proposed {
             Err(reason) => (None, Err(reason)),
             Ok(None) => (None, Err(NAME_UNCHANGED.into())),
+            Ok(Some(candidate))
+                if control.is_some_and(|c| c.collection_mounts.covers(&game.path)) =>
+            {
+                (Some(candidate), Err(IN_COLLECTION_ARCHIVE.into()))
+            }
             Ok(Some(candidate)) => {
                 let file_only = || {
                     // A playlist or cue sheet renames with its whole disc set.
@@ -886,6 +898,38 @@ mod tests {
         )
         .unwrap_err();
         assert!(why.contains("no longer"), "{why}");
+    }
+
+    /// A game in an archive mount gets its proposed name but no file rename,
+    /// and its file (here absent) is never opened.
+    #[test]
+    fn a_collection_archive_game_is_named_but_never_offered_a_file_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Database::open_or_create(dir.path().join("l.sqlite3")).unwrap();
+        let games = [RuleGame {
+            path: "/games/gba/ratarmount/Set/one__X.gba".into(),
+            title: "one__X".into(),
+            platform: "Game Boy Advance".into(),
+        }];
+        let control = PreviewControl {
+            collection_mounts: crate::dat::archive_mounts::ArchiveMounts::parse(
+                "51 50 0:71 / /games/gba/ratarmount rw - fuse FuseMount rw\n",
+            ),
+            ..Default::default()
+        };
+        let rows = preview_by_rule_with_control(
+            &db,
+            &games,
+            &NameSource::Cleanup,
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+            Some(&control),
+        );
+        assert_eq!(rows[0].preview.as_ref().unwrap_err(), IN_COLLECTION_ARCHIVE);
+        assert!(rows[0].proposed.is_some());
     }
 
     /// There is no cap on a preview, and a cancel stops it between games.

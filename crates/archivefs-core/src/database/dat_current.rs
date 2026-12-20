@@ -279,7 +279,7 @@ fn weak_storage_match(
 /// The SHA-1 of the game a verified row is about, from what it already saved.
 /// Not known for a disc container matched by its tracks, or when the
 /// catalogue's checksum leaves out a header the file has.
-fn verified_content_sha1(
+pub(super) fn verified_content_sha1(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
 ) -> Option<String> {
     let algorithm = saved.hash_evidence.matched_algorithm.as_deref()?;
@@ -428,12 +428,29 @@ impl Database {
         catalogues: &HashMap<String, ConfiguredCatalogue>,
         archive_id: Option<i64>,
     ) -> Result<Vec<SavedDatEvidenceRow>> {
-        let mut statement = self.connection.prepare(
-            "SELECT d.archive_id, d.dat_source_id, d.facts_json, a.size_bytes, p.platform, a.absolute_path_cached,                     d.revision_marked_stale, a.last_verified_missing_at IS NOT NULL, d.verification_state, d.audited_at              FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1              WHERE ?1 IS NULL OR d.archive_id = ?1              ORDER BY d.dat_source_id, d.archive_id",
-        ).map_err(|error| db_error("failed to prepare saved DAT evidence status", error))?;
-        let mut rows = statement
-            .query([archive_id])
-            .map_err(|error| db_error("failed to query saved DAT evidence status", error))?;
+        // One game is an indexed lookup. `WHERE ?1 IS NULL OR d.archive_id = ?1`
+        // cannot use the index, so every game used to scan the whole table.
+        let filter = if archive_id.is_some() {
+            "WHERE d.archive_id = ?1"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT d.archive_id, d.dat_source_id, d.facts_json, a.size_bytes, p.platform, a.absolute_path_cached, \
+             d.revision_marked_stale, a.last_verified_missing_at IS NOT NULL, d.verification_state, d.audited_at \
+             FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id \
+             LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
+             {filter} ORDER BY d.dat_source_id, d.archive_id"
+        );
+        let mut statement = self
+            .connection
+            .prepare(&sql)
+            .map_err(|error| db_error("failed to prepare saved DAT evidence status", error))?;
+        let mut rows = match archive_id {
+            Some(id) => statement.query([id]),
+            None => statement.query([]),
+        }
+        .map_err(|error| db_error("failed to query saved DAT evidence status", error))?;
         let mut result = Vec::new();
         while let Some(row) = rows
             .next()

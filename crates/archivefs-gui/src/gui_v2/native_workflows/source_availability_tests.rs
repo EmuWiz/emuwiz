@@ -499,6 +499,13 @@ fn storage_that_stops_after_a_good_answer_closes_the_card_and_starts_no_reader()
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // The input is built by a worker after the check settles; give it time.
+    let until = Instant::now() + Duration::from_secs(10);
+    while workflows.launch_input_builds() == 0 {
+        assert!(Instant::now() < until, "no launch input was ever built");
+        project(&mut workflows, &context, &path);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let built = workflows.launch_input_builds();
     assert!(built > 0);
 

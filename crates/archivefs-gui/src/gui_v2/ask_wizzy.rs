@@ -8,6 +8,7 @@ use super::routes::{Route, Section};
 use crate::ui::theme::blue;
 use archivefs_core::ask_ai::{self, Ask, OpenAiChat, Provider};
 use archivefs_core::daedalus::redact_ai::AiRedactor;
+use archivefs_core::facts;
 use eframe::egui::{self, RichText};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,7 +77,7 @@ pub(super) const ANSWERS: &[Answer] = &[
         button: None,
     },
     Answer {
-        pages: &["collections"],
+        pages: &["game-collections"],
         question: "What are collections?",
         answer: "Collections group games your way, such as favourites or a theme. Your game files stay where they are.",
         button: Some(("Open Game Library", || nav("game-library"))),
@@ -424,6 +425,129 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
     }
 }
 
+/// Ways to try again, shown one per line: each is a separate thing to do.
+const SEARCH_FALLBACK: &str = "cheat-assistant.search-fallback";
+
+/// The topics of Mr Wizzy's sourced facts that fit a page, with their
+/// plain labels. Pages with none show no such section.
+fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
+    match page {
+        Some("emulators") => &[
+            ("emulator-setup", "Setting up emulators"),
+            ("best-emulator", "Which emulator suits a game"),
+            ("nes-core", "NES emulators"),
+            ("gameboy-core", "Game Boy emulators"),
+        ],
+        Some("cheats" | "mods") => &[
+            ("cheat-finder", "Finding cheats yourself"),
+            (SEARCH_FALLBACK, "My search found nothing"),
+            ("cheats-safety", "Are cheats safe?"),
+            ("cheats-install", "Installing cheats"),
+        ],
+        Some("dat-catalogues" | "identify-games" | "detect-systems") => {
+            &[("catalogues", "How catalogues work")]
+        }
+        Some("save-centre" | "memory-cards") => &[("saves-and-cards", "Saves and memory cards")],
+        Some("rosetta-museum") => &[("museum", "The Museum")],
+        _ => &[],
+    }
+}
+
+fn facts_topic_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_fact_topic")
+}
+
+/// Sourced answers for this page. Unknown says so and offers next steps; the
+/// buttons only open pages.
+fn facts_section(ui: &mut egui::Ui, page: Option<&str>, current: &Route) -> Option<Route> {
+    let topics = topics_for(page);
+    if topics.is_empty() {
+        return None;
+    }
+    let mut go = None;
+    ui.separator();
+    ui.strong("What I know about this");
+    let chosen: Option<String> = ui.ctx().data(|d| d.get_temp(facts_topic_id()));
+    for (topic, label) in topics {
+        if ui
+            .selectable_label(chosen.as_deref() == Some(*topic), *label)
+            .clicked()
+        {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(facts_topic_id(), topic.to_string()));
+        }
+    }
+    let topic = chosen.filter(|t| topics.iter().any(|(id, _)| id == t))?;
+    let ctx = facts::PageContext {
+        page_id: page.unwrap_or(""),
+        ..Default::default()
+    };
+    let answer = facts::answer(&topic, &ctx);
+    if topic == SEARCH_FALLBACK {
+        for fact in &answer.facts {
+            ui.label(format!("• {}", fact.statement));
+        }
+    } else {
+        ui.label(&answer.text);
+    }
+    if !answer.facts.is_empty() {
+        ui.collapsing("Where this comes from", |ui| {
+            for fact in &answer.facts {
+                ui.label(format!("{} ({})", fact.statement, fact.source));
+            }
+        });
+    }
+    for next in &answer.next {
+        let route = match &next.target {
+            facts::Target::Nav(id) => nav_groups::entry(id).and_then(|entry| entry.route()),
+            facts::Target::Action(id) => super::cheat_assistant_kit::action_route(id, None),
+        };
+        if let Some(route) = route
+            && route != *current
+            && ui.button(&next.label).clicked()
+        {
+            go = Some(route);
+        }
+    }
+    go
+}
+
+fn greeting_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_greeting_count")
+}
+
+/// "Right now": next steps worked out from the person's own library. Each
+/// button only opens a page, and none is offered for the page already open.
+fn suggestions_section(
+    ui: &mut egui::Ui,
+    suggestions: &[archivefs_core::situation::Suggestion],
+    current: &Route,
+) -> Option<Route> {
+    if suggestions.is_empty() {
+        return None;
+    }
+    let mut go = None;
+    ui.strong("Right now");
+    for suggestion in suggestions {
+        ui.label(&suggestion.text);
+        for next in &suggestion.next {
+            let route = match &next.target {
+                facts::Target::Nav(id) => nav_groups::entry(id).and_then(|entry| entry.route()),
+                facts::Target::Action(id) => super::cheat_assistant_kit::action_route(id, None),
+            };
+            if let Some(route) = route
+                && route != *current
+                && ui.button(&next.label).clicked()
+            {
+                go = Some(route);
+            }
+        }
+        ui.add_space(4.0);
+    }
+    ui.separator();
+    go
+}
+
 impl App {
     /// The floating helper: a small button, and its window when open.
     pub(super) fn ask_wizzy(&mut self, ctx: &egui::Context) {
@@ -481,8 +605,24 @@ impl App {
                     .clicked()
                 {
                     now_open = !open;
+                    if now_open {
+                        ctx.data_mut(|d| {
+                            *d.get_temp_mut_or_insert_with(greeting_id(), || 0usize) += 1
+                        });
+                    }
                 }
             });
+        // What Mr Wizzy knows about this library right now: counts the loaded
+        // library already holds, no scan or disk access.
+        let suggestions = if open {
+            archivefs_core::situation::suggestions(
+                &super::ask_wizzy_state::collection_summary(&self.library),
+                page.unwrap_or(""),
+            )
+        } else {
+            Vec::new()
+        };
+        let greeting_count: usize = ctx.data(|d| d.get_temp(greeting_id())).unwrap_or(0);
         if open {
             let list = answers_for(page);
             // A new page starts at its own first question.
@@ -514,6 +654,17 @@ impl App {
                     .max_height(scroll_height(screen_height))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(archivefs_core::wizzy_voice::line(
+                                archivefs_core::wizzy_voice::Moment::Greeting,
+                                greeting_count,
+                                None,
+                            ))
+                            .color(blue::DIM_TEXT),
+                        );
+                        if let Some(route) = suggestions_section(ui, &suggestions, &current) {
+                            go = Some(route);
+                        }
                         ui.label(
                             RichText::new(
                                 "I explain things and point you to the right page. I only advise.",
@@ -547,6 +698,9 @@ impl App {
                                 }
                             }
                             ui.add_space(6.0);
+                        }
+                        if let Some(route) = facts_section(ui, page, &current) {
+                            go = Some(route);
                         }
                         if let Some(provider) = &provider {
                             ai_section(ui, provider, page_label, &ai_box);
@@ -643,6 +797,45 @@ mod tests {
         assert_eq!(choice_after(Some("history"), Some("history"), 3, 5), 3);
         assert_eq!(choice_after(Some("history"), Some("history"), 9, 5), 4);
         assert_eq!(choice_after(None, Some("history"), 2, 5), 2);
+    }
+
+    #[test]
+    fn every_fact_topic_answers_and_every_button_opens_a_real_page() {
+        for page in [
+            "emulators",
+            "cheats",
+            "mods",
+            "dat-catalogues",
+            "save-centre",
+            "rosetta-museum",
+        ] {
+            assert!(nav_groups::entry(page).is_some(), "{page}");
+            for (topic, label) in topics_for(Some(page)) {
+                assert!(!label.is_empty());
+                let ctx = facts::PageContext {
+                    page_id: page,
+                    ..Default::default()
+                };
+                let answer = facts::answer(topic, &ctx);
+                assert!(!answer.text.is_empty(), "{topic}");
+                // Nothing is claimed without a source.
+                assert!(answer.facts.iter().all(|f| !f.source.is_empty()));
+                // A step button runs a Finder search, which is not wired yet; the
+                // page shows no button for it.
+                for next in answer.next.iter().filter(|next| next.op.is_none()) {
+                    let route = match &next.target {
+                        facts::Target::Nav(id) => {
+                            nav_groups::entry(id).and_then(|entry| entry.route())
+                        }
+                        facts::Target::Action(id) => {
+                            super::super::cheat_assistant_kit::action_route(id, None)
+                        }
+                    };
+                    assert!(route.is_some(), "{topic}: {:?}", next.target);
+                }
+            }
+        }
+        assert!(topics_for(Some("rename-games")).is_empty());
     }
 
     #[test]

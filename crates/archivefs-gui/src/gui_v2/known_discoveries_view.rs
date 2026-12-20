@@ -17,7 +17,7 @@ use eframe::egui;
 
 use super::library::Game;
 use super::museum_copies::{
-    Copies, Offer, Reach, Way, checked_thing, exhibit_explorable, explorable, reach,
+    Copies, Offer, Reach, checked_thing, exhibit_explorable, explorable, reach,
 };
 use super::museum_explore::Explore;
 
@@ -339,6 +339,11 @@ impl KnownView {
     /// repeated heading and blurb are left out and the list starts higher.
     /// One chosen game's exhibits come first; otherwise the rooms, with the
     /// whole list one tab away.
+    /// Starts reading the list if nobody has yet, for pages that summarise it without showing the Museum.
+    pub(super) fn ensure_loaded(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+    }
+
     pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
@@ -962,7 +967,9 @@ fn row(
             wrap_chip(ui, tier.label(), chip);
             for kind in entry.kinds() {
                 match kind {
-                    MuseumKind::Playable => wrap_chip(ui, Way::of(entry).label(), Chip::Good),
+                    MuseumKind::Playable => {
+                        wrap_chip(ui, entry.activation_way().label(), Chip::Good)
+                    }
                     MuseumKind::Documented => wrap_chip(ui, "Documented", Chip::Neutral),
                     MuseumKind::Mystery => wrap_chip(ui, "Unsolved mystery", Chip::Attention),
                     MuseumKind::Limited => wrap_chip(ui, "Emulator limit", Chip::Problem),
@@ -1096,9 +1103,7 @@ fn row(
                 kit::BODY,
                 false,
             );
-            if kit::secondary_button(ui, "Copy steps").clicked() {
-                ui.ctx().copy_text(entry.text.clone());
-            }
+            super::copy_button::copy_button(ui, "Copy steps", &entry.text);
         }
         if let Some(launch) = entry.launch.as_ref().filter(|l| !l.steps.is_empty()) {
             ui.label(
@@ -1114,9 +1119,7 @@ fn row(
             for step in &launch.steps {
                 ui.label(egui::RichText::new(format!("• {step}")).size(kit::BODY));
             }
-            if kit::secondary_button(ui, "Copy these steps").clicked() {
-                ui.ctx().copy_text(launch.steps.join("\n"));
-            }
+            super::copy_button::copy_button(ui, "Copy these steps", &launch.steps.join("\n"));
         }
         let code = if fit == Some(KnownFit::Other) {
             // A code for another revision is described, never offered to copy.
@@ -1128,10 +1131,13 @@ fn row(
             Some(code) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(code).monospace().size(kit::BODY));
-                    if kit::secondary_button(ui, "Copy code").clicked() {
-                        ui.ctx().copy_text(code.to_string());
-                    }
+                    super::copy_button::copy_button(ui, "Copy code", code);
                 });
+                if let Some(where_to) = entry.where_it_goes_here() {
+                    ui.label(
+                        egui::RichText::new(format!("Where it goes: {where_to}")).size(kit::SMALL),
+                    );
+                }
             }
             None if fit == Some(KnownFit::Other) && entry.code().is_some() => {
                 ui.label(

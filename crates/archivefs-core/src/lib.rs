@@ -84,19 +84,25 @@ mod database;
 /// for the read-only contract.
 pub mod diagnostics;
 pub mod dragon_coco_tape;
+pub mod emulator_archive_support;
+pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
+pub mod emulator_install_choice;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
 pub mod emulator_profile_resolver;
+pub mod emulator_recommendation;
 pub mod emulator_update;
+pub mod emulator_update_centre;
 /// Emulator-neutral list of the enhancements one game can have.
 pub mod enhancements;
 /// Deterministic, read-only reconciliation of existing identity, topology and
 /// readiness evidence. This derived layer never mutates the catalogue.
 pub mod evidence_resolution;
 pub mod external_tools;
+pub mod game_enhancements;
 /// Adapter evidence for per-game firmware guidance; never changes Launch.
 pub mod game_firmware_adapters;
 /// Structured, read-only per-game firmware readiness projection over an
@@ -120,6 +126,7 @@ pub mod host_capability_readiness;
 mod http_agent;
 pub mod research_launch;
 pub mod research_launch_mame;
+pub mod retroarch_game_options;
 pub mod system_identity;
 pub use http_agent::log_record_may_quote_addresses;
 pub mod identity_attention;
@@ -178,6 +185,8 @@ pub mod save_migration_readiness;
 /// Local immutable emulator-save snapshots and conservative restore previews.
 pub mod save_snapshots;
 pub mod self_update;
+/// What Mr Wizzy suggests next from the person's own library state.
+pub mod situation;
 pub mod sram_provenance;
 /// Legally generated media samples for the platform × format coverage suite.
 #[cfg(any(test, feature = "test-support"))]
@@ -196,9 +205,13 @@ pub mod uef_tape;
 /// A disposable profile holding one production-verified synthetic game.
 #[cfg(any(test, feature = "test-support"))]
 pub mod verified_game_fixture;
+pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's friendly lines around an answer.
+pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
+pub use database::library_titles;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
@@ -259,6 +272,7 @@ pub use database::{
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
+pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
 
 mod inspector;
@@ -272,6 +286,8 @@ pub mod archive_member;
 pub mod archive_member_resolver;
 pub mod archive_member_stage;
 pub mod archive_workflow;
+/// Mr Wizzy's sourced knowledge index and grounded answers.
+pub mod facts;
 pub mod folder_platform_check;
 pub mod memory_card_inventory;
 pub mod memory_card_manager;
@@ -371,6 +387,7 @@ pub mod registry_parity;
 /// provides a read-only audit that compares known hashes against the catalogue.
 /// Stage 1A: core model, parsers, indexes, and audit - no persistence or GUI.
 pub mod dat;
+pub mod drive_gate;
 pub mod exit_hold;
 
 /// One per Game: editions of one game and the one to show first. Read-only.
@@ -401,6 +418,7 @@ pub mod source_availability;
 /// The everyday library actions behind the Home and Library quick buttons
 /// (rescan report, Manage Folders, Add Individual Game Files plan).
 pub mod library_actions;
+pub mod library_cleanup;
 
 /// Read-only conversion-tool capability inventory and per-item eligibility.
 pub mod storage_conversion;

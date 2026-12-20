@@ -82,6 +82,7 @@ pub mod confirmed_folders;
 mod discovery_import;
 mod installed_games;
 mod library_platforms;
+pub mod library_titles;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
@@ -119,6 +120,8 @@ mod chd_redump_tests;
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
+mod member_key;
+pub use member_key::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 mod dat_inventory;
 #[cfg(test)]
 #[path = "database/disc_sheet_tests.rs"]
@@ -150,6 +153,7 @@ mod collection_records;
 #[path = "database/disc_order_tests.rs"]
 mod disc_order_tests;
 pub use collection_records::{CollectionRecordRow, CollectionSourceFolder};
+pub(crate) mod combine_records;
 pub(crate) mod forget_missing;
 pub(crate) mod platform_corrections;
 pub use platform_corrections::{
@@ -1735,6 +1739,11 @@ impl Database {
     }
 
     /// The path this database was opened from.
+    #[cfg(test)]
+    pub(crate) fn connection_for_tests(&self) -> &Connection {
+        &self.connection
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -2357,6 +2366,26 @@ fn upgrade_stage(_stage: &str, _path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Proves the library can take a write lock now, without changing it.
+fn require_writable_now(path: &Path) -> Result<()> {
+    let refuse = |why: String| {
+        ArchiveFsError::Database(format!(
+            "The library cannot be written right now, so it was not upgraded and no backup was \
+             made: {why}"
+        ))
+    };
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| refuse(error.to_string()))?;
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|error| refuse(error.to_string()))?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .and_then(|()| connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK;"))
+        .map_err(|error| refuse(error.to_string()))
+}
+
 fn upgrade_library_database_with_migrations(
     path: &Path,
     migrations: &[Migration],
@@ -2404,6 +2433,12 @@ fn upgrade_library_database_with_migrations(
              changed: {error}"
         ))
     })?;
+    // Refused before a backup is made, not after: a library whose history this
+    // build does not recognise, or that cannot be written now (read-only, held
+    // by another writer, no room), must not leave a full backup behind each
+    // time the upgrade is tried.
+    verify_migration_lineage(&source, migrations)?;
+    require_writable_now(path)?;
     let source_metadata = fs::metadata(path).map_err(|error| {
         ArchiveFsError::Database(format!(
             "could not snapshot pre-upgrade database metadata. Nothing was changed: {error}"
@@ -3334,6 +3369,9 @@ fn read_only_database_error(
     operation: &str,
     error: &rusqlite::Error,
 ) -> ArchiveFsError {
+    if let Some(message) = busy_message(&format!("failed to {operation}"), error) {
+        return ArchiveFsError::Database(message);
+    }
     if error
         .sqlite_error()
         .is_some_and(|sqlite| sqlite.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
@@ -4547,7 +4585,31 @@ fn reserve_new_archive_id(tx: &Connection) -> Result<i64> {
     })
 }
 
+/// A sentence for the person when the library was busy for longer than
+/// EmuWiz waits (another task was saving to it): not damage, not data loss,
+/// and the thing to do is to wait. The original error text stays after it.
+fn busy_message(context: &str, error: &rusqlite::Error) -> Option<String> {
+    error
+        .sqlite_error()
+        .is_some_and(|sqlite| {
+            matches!(
+                sqlite.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+        })
+        .then(|| {
+            format!(
+                "{context}: your library is busy right now because another task is saving to \
+                 it. Nothing was changed and nothing is damaged. Wait a moment and try again. \
+                 ({error})"
+            )
+        })
+}
+
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
+    if let Some(message) = busy_message(context, &error) {
+        return ArchiveFsError::Database(message);
+    }
     // A write through a read-only connection (plain SQLITE_READONLY; the
     // extended codes mean other things, such as a database replaced).
     if error
@@ -26200,5 +26262,59 @@ mod upgrade_failure_wording_tests {
             upgrade_failure_cause("migration 32 failed: syntax error"),
             ""
         );
+    }
+}
+
+#[cfg(test)]
+mod busy_message_tests {
+    use super::*;
+
+    fn message(error: ArchiveFsError) -> String {
+        match error {
+            ArchiveFsError::Database(text) => text,
+            other => panic!("not a database error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_library_that_stays_busy_is_explained_in_plain_words() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        let text = message(db_error("failed to read the applied migrations", busy));
+        assert!(text.contains("busy right now"), "{text}");
+        assert!(text.contains("Nothing was changed"), "{text}");
+        assert!(
+            text.contains("database is locked"),
+            "the real error is kept: {text}"
+        );
+    }
+
+    #[test]
+    fn another_failure_is_not_called_busy() {
+        let other = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            None,
+        );
+        assert!(!message(db_error("failed to save", other)).contains("busy"));
+    }
+
+    #[test]
+    fn a_real_lock_held_by_another_connection_gives_the_busy_message() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE t(x); BEGIN EXCLUSIVE;")
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.busy_timeout(Duration::from_millis(25)).unwrap();
+        let error = reader
+            .query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+            .unwrap_err();
+        let text = message(db_error("failed to read the applied migrations", error));
+        assert!(text.contains("busy right now"), "{text}");
+        writer.execute_batch("COMMIT").unwrap();
     }
 }

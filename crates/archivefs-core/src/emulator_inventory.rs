@@ -103,6 +103,8 @@ pub enum VersionConfidence {
     VerifiedCommand,
     PackageMetadata,
     ProfileEvidence,
+    /// Read from the file's own name; the file was not run or opened.
+    FileName,
     Unknown,
 }
 
@@ -111,6 +113,7 @@ pub enum VersionSource {
     VersionCommand,
     PackageMetadata,
     Profile,
+    FileName,
     Unknown,
 }
 
@@ -190,6 +193,36 @@ pub struct InventoryCandidate {
     pub installation_type: InstallationType,
     pub update_capability: UpdateCapability,
     pub preferred: Option<bool>,
+}
+
+/// The version in a downloaded program's file name, without opening or
+/// running it: `Amiberry-8.5.0-x86_64.AppImage` is `8.5.0`. Only a dotted
+/// number (`2.6`, `0.10.5`, optionally `v`-prefixed) or a build number of four
+/// or more digits (`2609b`) counts, so architecture words (`x86_64`, `x64`)
+/// are never mistaken for one.
+#[must_use]
+pub fn version_from_file_name(file_name: &str) -> Option<String> {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".appimage").unwrap_or(&lower);
+    stem.split(['-', '_', ' '])
+        .map(|token| token.strip_prefix('v').unwrap_or(token))
+        .find(|token| {
+            let mut chars = token.chars();
+            let Some(first) = chars.next() else {
+                return false;
+            };
+            if !first.is_ascii_digit() {
+                return false;
+            }
+            let trimmed = token.trim_end_matches(|c: char| c.is_ascii_lowercase());
+            let dotted = trimmed.contains('.')
+                && trimmed
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+            let build = trimmed.len() >= 4 && trimmed.chars().all(|c| c.is_ascii_digit());
+            dotted || build
+        })
+        .map(str::to_string)
 }
 
 pub fn parse_version_output(output: &str) -> Option<String> {
@@ -396,7 +429,11 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
             | InventoryEmulator::Beebjit
             | InventoryEmulator::Pcsx2
             | InventoryEmulator::Xemu
+            | InventoryEmulator::Rpcs3
     ) {
+        // RPCS3 is a Qt program: started on an empty throwaway profile it
+        // shows a fatal-error window naming the probe's temporary folder (and
+        // even `--version` rewrites its logs). Its version stays unknown here.
         return None;
     }
     // An emulator may write into its profile on any start, a version query
@@ -414,6 +451,13 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
             throwaway.path(),
             std::env::var_os("HOME").as_deref(),
         ))
+        // Defence in depth: whatever is still probed gets no display, so even
+        // a program that ignores the version option cannot open a window.
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XAUTHORITY")
+        .env("QT_QPA_PLATFORM", "offscreen")
+        .env("SDL_VIDEODRIVER", "dummy")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -532,7 +576,10 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
                         _ => (),
                     }
                 }
-                if safe_executable(&path) && seen.insert(path.clone()) {
+                // `/bin` is `/usr/bin` on merged-usr systems: one program must be
+                // listed once, whichever PATH entry reached it first.
+                let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if safe_executable(&path) && seen.insert(identity) {
                     let version_output = if probe_versions {
                         probe_version(&path, emulator)
                     } else {
@@ -590,6 +637,27 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     #[test]
+    fn one_program_reached_through_two_path_entries_is_listed_once() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("usr-bin");
+        std::fs::create_dir(&real).unwrap();
+        let program = real.join("atari800");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let alias = dir.path().join("bin");
+        symlink(&real, &alias).unwrap();
+        let inventory = discover_in_path_entries(vec![alias, real], false);
+        let found: Vec<_> = inventory
+            .installations
+            .iter()
+            .filter(|i| i.emulator == InventoryEmulator::Atari800)
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_stella_on_path_is_found_by_name_and_never_executed() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -644,6 +712,26 @@ mod tests {
     }
 
     #[test]
+    fn a_version_is_read_from_a_download_file_name_without_running_it() {
+        for (name, want) in [
+            ("Amiberry-8.5.0-x86_64.AppImage", Some("8.5.0")),
+            ("Cemu-2.6-x86_64.AppImage", Some("2.6")),
+            ("flycast-x86_64-2.7.AppImage", Some("2.7")),
+            ("RMG-Portable-Linux64-v0.9.1.AppImage", Some("0.9.1")),
+            ("mGBA-0.10.5-appimage-x64.appimage", Some("0.10.5")),
+            (
+                "Dolphin_Emulator-2609b-anylinux-x86_64.AppImage",
+                Some("2609b"),
+            ),
+            ("PPSSPP-v2.0-anylinux-x86_64.AppImage", Some("2.0")),
+            ("Vita3K-x86_64.AppImage", None),
+            ("PCSX2.AppImage", None),
+        ] {
+            assert_eq!(version_from_file_name(name).as_deref(), want, "{name}");
+        }
+    }
+
+    #[test]
     fn version_parsing_fails_closed() {
         assert_eq!(
             parse_version_output("Dolphin 2509-1"),
@@ -692,7 +780,7 @@ mod tests {
     fn a_version_probe_runs_on_a_throwaway_profile_that_is_removed_afterwards() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let emulator = dir.path().join("rpcs3");
+        let emulator = dir.path().join("dolphin-emu");
         fs::write(
             &emulator,
             "#!/bin/sh\nmkdir -p \"$XDG_CACHE_HOME\" && echo log > \"$XDG_CACHE_HOME/RPCS3.log\"\n\
@@ -700,7 +788,7 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&emulator, fs::Permissions::from_mode(0o755)).unwrap();
-        let output = probe_version(&emulator, InventoryEmulator::Rpcs3).unwrap();
+        let output = probe_version(&emulator, InventoryEmulator::Dolphin).unwrap();
         let places: Vec<&str> = output.trim().split('|').collect();
         assert_eq!(places.len(), 5);
         let root = Path::new(places[0]);
@@ -719,6 +807,57 @@ mod tests {
             "FLATPAK_USER_DIR",
             PathBuf::from("/home/someone/.local/share/flatpak")
         )));
+    }
+
+    /// RPCS3 on an empty throwaway profile showed a fatal-error window naming
+    /// the probe's temporary folder during ordinary browsing. It is now found
+    /// by name and never started to read a version.
+    #[cfg(unix)]
+    #[test]
+    fn rpcs3_is_discovered_but_never_executed_to_read_a_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("rpcs3-was-executed");
+        let launcher = dir.path().join("rpcs3");
+        fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho 'RPCS3 0.0.1'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let found = discover_in_path_entries(vec![dir.path().into()], true);
+        let rpcs3: Vec<_> = found
+            .installations
+            .iter()
+            .filter(|i| i.emulator == InventoryEmulator::Rpcs3)
+            .collect();
+        assert_eq!(rpcs3.len(), 1, "RPCS3 must still be reported as installed");
+        assert_eq!(rpcs3[0].version, None);
+        assert_eq!(
+            probe_version_output(&launcher, InventoryEmulator::Rpcs3),
+            None
+        );
+        assert!(!marker.exists(), "rpcs3 must not be executed for discovery");
+    }
+
+    /// Anything still probed gets no display, so it cannot open a window.
+    #[cfg(unix)]
+    #[test]
+    fn a_probed_emulator_gets_no_display_to_open_a_window_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let emulator = dir.path().join("dolphin-emu");
+        fs::write(
+            &emulator,
+            "#!/bin/sh\necho \"d=[$DISPLAY] w=[$WAYLAND_DISPLAY] q=[$QT_QPA_PLATFORM]\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&emulator, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = probe_version(&emulator, InventoryEmulator::Dolphin).unwrap();
+        assert_eq!(output.trim(), "d=[] w=[] q=[offscreen]");
     }
 
     #[cfg(unix)]

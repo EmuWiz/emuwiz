@@ -588,6 +588,31 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_on_the_recorded_disk_reads_as_missing_not_as_storage_that_is_not_confirmed() {
+        let mut library = Library::new();
+        let atari = library.games().join("atari2600");
+        library.fill(&atari, 20);
+        library.fill(&library.games().join("nes"), 60);
+        library.scan();
+        // The games were deleted or moved on the same disk; the folder is there.
+        fs::remove_dir_all(&atari).unwrap();
+        fs::create_dir(&atari).unwrap();
+        fs::write(atari.join("other.txt"), b"x").unwrap();
+        assert_eq!(library.scan(), 20);
+        assert_eq!(library.db.sudden_losses().unwrap().len(), 1);
+        // The library does not call that "not available now": no storage warning.
+        assert_eq!(
+            storage_findings(&library.db, &PathGate::new()).unwrap(),
+            Vec::new()
+        );
+        // The gate that guards cleanup is untouched.
+        assert_eq!(library.removable(), 0);
+        let loss = library.db.sudden_losses().unwrap().remove(0);
+        library.db.confirm_games_gone(&loss).unwrap();
+        assert_eq!(library.removable(), 20);
+    }
+
+    #[test]
     fn a_few_deleted_games_are_offered_for_cleanup_as_before() {
         let mut library = Library::new();
         let atari = library.games().join("atari2600");
