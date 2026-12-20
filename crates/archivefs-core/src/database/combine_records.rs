@@ -65,6 +65,8 @@ fn child_tables() -> impl Iterator<Item = &'static str> {
 pub struct CombinePair {
     pub old: i64,
     pub twin: i64,
+    /// A probable match whose two records carry different file dates.
+    pub date_may_differ: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +215,7 @@ fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
     if twin.0.is_some() {
         return Err(stale("a twin is no longer present"));
     }
-    if !old.3 || !twin.3 {
+    if !twin.3 {
         return Err(stale("a source was taken out of the library"));
     }
     if old.1 != twin.1 || old.2 != twin.2 {
@@ -227,7 +229,7 @@ fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
         )
         .map_err(|e| db_error("read a modification date", e))
     };
-    if modified(pair.old)? != modified(pair.twin)? {
+    if !pair.date_may_differ && modified(pair.old)? != modified(pair.twin)? {
         return Err(stale("a pair no longer has the same date"));
     }
     if old.4 == "installed_game" || twin.4 == "installed_game" {
@@ -332,6 +334,49 @@ fn copy_rows(
 }
 
 impl Database {
+    /// Records whose current system was taken from the folder name alone.
+    pub(crate) fn folder_guessed_platform_ids(&self) -> Result<HashSet<i64>> {
+        self.id_set(
+            "SELECT archive_id FROM platform_assignments \
+             WHERE is_current=1 AND source='folder_alias'",
+            [],
+        )
+    }
+
+    /// Whether the two records hold information that disagrees, so that
+    /// merging them would have to pick one: a different system chosen by the
+    /// person, a different DAT identification, or imported facts on both.
+    pub(crate) fn combine_conflicts(&self, pair: CombinePair) -> Result<bool> {
+        let found = self.id_set(
+            "SELECT 1 FROM platform_assignments o \
+               LEFT JOIN platform_assignments t ON t.archive_id=?2 AND t.is_current=1 \
+              WHERE o.archive_id=?1 AND o.is_current=1 AND o.source='manual' \
+                AND o.platform IS NOT t.platform \
+             UNION ALL SELECT 1 FROM library_dat_identities o \
+               JOIN library_dat_identities t ON t.archive_id=?2 AND t.dat_source_id=o.dat_source_id \
+              WHERE o.archive_id=?1 AND json_extract(CAST(o.facts_json AS TEXT),'$.canonical') \
+                 IS NOT json_extract(CAST(t.facts_json AS TEXT),'$.canonical') \
+             UNION ALL SELECT 1 FROM screenscraper_enrichments \
+              WHERE archive_id=?1 AND EXISTS (SELECT 1 FROM screenscraper_enrichments WHERE archive_id=?2) \
+             UNION ALL SELECT 1 FROM verified_identity_facts \
+              WHERE archive_id=?1 AND EXISTS (SELECT 1 FROM verified_identity_facts WHERE archive_id=?2) \
+             UNION ALL SELECT 1 FROM discovery_import_records \
+              WHERE archive_id=?1 AND EXISTS (SELECT 1 FROM discovery_import_records WHERE archive_id=?2)",
+            [pair.old, pair.twin],
+        )?;
+        Ok(!found.is_empty())
+    }
+
+    fn id_set<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<HashSet<i64>> {
+        let mut stmt = self
+            .connection
+            .prepare(sql)
+            .map_err(|e| db_error("check combine evidence", e))?;
+        stmt.query_map(params, |r| r.get(0))
+            .and_then(|rows| rows.collect())
+            .map_err(|e| db_error("check combine evidence", e))
+    }
+
     /// Combines `pairs` (old record, twin). `backup` is the verified backup
     /// the caller took first. Chunks of pairs are applied one transaction
     /// each; `cancel` is looked at between chunks. A pair that no longer
@@ -692,6 +737,46 @@ impl Database {
         let _ = write_receipt(receipt_path, &receipt);
         Ok(restored)
     }
+}
+
+/// One Combine Records run kept beside the library database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CombineRun {
+    pub receipt: PathBuf,
+    pub backup: PathBuf,
+    pub created_at: String,
+    pub records: usize,
+    pub undone: bool,
+}
+
+/// Every Combine Records run for the library at `database`, newest first, so
+/// Undo is still offered after a restart. Unreadable receipts are left out.
+pub fn combine_runs(database: &Path) -> Vec<CombineRun> {
+    let (Some(folder), Some(name)) = (database.parent(), database.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.combine-records-", name.to_string_lossy());
+    let mut runs: Vec<CombineRun> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(&prefix) && name.ends_with(".json")
+        })
+        .filter_map(|entry| {
+            let receipt = read_receipt(&entry.path()).ok()?;
+            (receipt.database_path == database).then(|| CombineRun {
+                receipt: entry.path(),
+                records: receipt.pairs.len(),
+                undone: receipt.state == ReceiptState::Undone,
+                backup: receipt.backup_path,
+                created_at: receipt.created_at,
+            })
+        })
+        .collect();
+    runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    runs
 }
 
 #[cfg(test)]
