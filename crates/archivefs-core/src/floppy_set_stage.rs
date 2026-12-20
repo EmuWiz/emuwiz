@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 use crate::dat::archive::ArchiveMemberSourceError;
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::sevenz::SevenZArchiveSource;
+use crate::game_identity::MAX_LOOSE_ROM_BYTES;
 use crate::safe_read::TrustedRoots;
 use crate::zip_floppy_set::{
     MAX_FLOPPY_DISK_BYTES, MAX_FLOPPY_DISKS, MAX_FLOPPY_SET_BYTES, boot_order,
@@ -29,7 +30,7 @@ pub const PC_8801: &str = "NEC PC-8801";
 pub fn formats(platform_id: &str) -> Option<&'static [&'static str]> {
     match platform_id {
         // Formats both the platform registry and the PX68k core know.
-        X68000 => Some(&["hdm", "xdf", "dim"]),
+        X68000 => Some(&["hdm", "xdf", "dim", "d88"]),
         PC_8801 => Some(&["d88"]),
         _ => None,
     }
@@ -51,9 +52,9 @@ pub(crate) fn is_7z(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("7z"))
 }
 
-/// Whether the 7z at `path` holds one game's disks. A packed directory (what
-/// 7-Zip normally writes) is not read here, so `None`: Play may be offered and
-/// decides once the archive is mounted, but it rules no other system out.
+/// Whether the 7z at `path` holds one game's disks. An archive that is beyond
+/// what EmuWiz reads by itself answers `None`: Play may be offered and decides
+/// once the archive is mounted, but it rules no other system out.
 pub(crate) fn sevenz_fits(path: &Path, platform_id: &str) -> Option<bool> {
     if !crate::archive_mount_stage::ratarmount_installed() {
         return Some(false);
@@ -152,22 +153,45 @@ fn is_boot_disk(stem: &str) -> bool {
 
 /// The set's members in drive order, as indexes into `entries`, given as
 /// `(name, size)`.
+fn is_alternate(name: &str) -> bool {
+    Path::new(name).parent().is_some_and(|folder| {
+        folder
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case("alts"))
+    })
+}
+
+/// An X68000 game installed on its own hard-disk image: the one `.hdf` in the
+/// archive, with nothing beside it.
+fn hard_disk(entries: &[(&str, u64)]) -> Option<usize> {
+    let mut files = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| !is_alternate(name));
+    let (index, (name, size)) = files.next()?;
+    let is_image = Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("hdf"));
+    (files.next().is_none() && is_image && *size > 0 && *size <= MAX_LOOSE_ROM_BYTES)
+        .then_some(index)
+}
+
 pub(crate) fn select(
     entries: &[(&str, u64)],
     platform_id: &str,
 ) -> Result<Vec<(usize, &'static str)>, String> {
     let formats = formats(platform_id).ok_or("this system's disks are not staged")?;
+    if platform_id == X68000
+        && let Some(index) = hard_disk(entries)
+    {
+        return Ok(vec![(index, "hdf")]);
+    }
     let mut disks = Vec::new();
     let mut stems = Vec::new();
     let mut total = 0u64;
     for (index, (name, size)) in entries.iter().enumerate() {
         let path = Path::new(name);
-        let spare = path.parent().is_some_and(|folder| {
-            folder
-                .components()
-                .any(|part| part.as_os_str().eq_ignore_ascii_case("alts"))
-        });
-        if spare {
+        if is_alternate(name) {
             continue;
         }
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -288,7 +312,10 @@ mod tests {
         assert!(pick(&["Game (Disk 1).hdm", "readme.txt"]).is_err());
         assert!(pick(&["One (Disk 1).hdm", "Two (Disk 2).hdm"]).is_err());
         assert!(pick(&["G (Disk A) [a].hdm", "G (Disk A) [b].hdm"]).is_err());
-        assert!(pick(&["Game.hdf"]).is_err());
+        assert_eq!(pick(&["Game.hdf"]).unwrap(), ["Game.hdf"]);
+        assert!(pick(&["One.hdf", "Two.hdf"]).is_err());
+        assert!(pick(&["Game.hdf", "Game.hdm"]).is_err());
+        assert!(select(&[("Game.hdf", MAX_LOOSE_ROM_BYTES + 1)], X68000).is_err());
         assert!(select(&[("Game.hdm", MAX_FLOPPY_DISK_BYTES + 1)], X68000).is_err());
         assert!(!is_request(Path::new("/r/g.zip"), "Amiga"));
         assert!(!is_request(Path::new("/r/g.hdm"), X68000));

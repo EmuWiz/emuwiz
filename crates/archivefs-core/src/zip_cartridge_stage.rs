@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
 use crate::game_identity::{
-    IdentityPlatform, StableFileMetadata, open_read_only_regular, still_same_file,
+    IdentityPlatform, IdentityStatus, StableFileMetadata, open_read_only_regular, still_same_file,
+    supported_loose_rom_format,
 };
 use crate::safe_read::TrustedRoots;
 use crate::zip_cartridge_select::{
@@ -101,13 +102,58 @@ fn select_floppies(
 /// The member `platform_id`'s staging would extract.
 fn select_member(
     archive: &mut ZipArchive<std::fs::File>,
+    zip: &Path,
     platform_id: &str,
 ) -> Result<ZipCartridgeMember, String> {
+    let platform = staging_platform(platform_id);
     match computer_cartridge_formats(platform_id) {
         Some(formats) => select_single_member_of_formats(archive, formats, &mut 0),
-        None => select_zip_cartridge_member(archive, staging_platform(platform_id), &mut 0),
+        None => {
+            select_zip_cartridge_member(archive, platform, &mut 0).or_else(
+                |refusal| match refusal.0 {
+                    IdentityStatus::Ambiguous => {
+                        member_named_after(archive, zip, platform).ok_or(refusal)
+                    }
+                    _ => Err(refusal),
+                },
+            )
+        }
     }
     .map_err(|(_, message)| message)
+}
+
+/// Among several ROMs, the one named exactly like the ZIP: a set keeps its
+/// good dump under the archive's own name beside its variants.
+fn member_named_after(
+    archive: &mut ZipArchive<std::fs::File>,
+    zip: &Path,
+    platform: IdentityPlatform,
+) -> Option<ZipCartridgeMember> {
+    let wanted = zip.file_stem()?.to_str()?;
+    let mut found = None;
+    for entry in validated_file_entries(archive, &mut 0).ok()? {
+        let name = Path::new(std::str::from_utf8(&entry.name).unwrap_or_default());
+        let Some(format) = supported_loose_rom_format(name, platform) else {
+            continue;
+        };
+        if name
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(wanted))
+        {
+            if found.is_some() {
+                return None;
+            }
+            within_member_limits(entry.declared, entry.compressed).ok()?;
+            found = Some(ZipCartridgeMember {
+                index: entry.index,
+                name: entry.name.clone(),
+                declared: entry.declared,
+                format,
+            });
+        }
+    }
+    found
 }
 
 /// Whether a launch request is for a zipped cartridge, i.e. staging applies:
@@ -198,7 +244,7 @@ fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     if crate::floppy_set_stage::is_request(zip, platform_id) {
         return Some(select_floppies(&mut archive, platform_id).is_ok());
     }
-    Some(select_member(&mut archive, platform_id).is_ok())
+    Some(select_member(&mut archive, zip, platform_id).is_ok())
 }
 
 /// The loose-ROM format and the first `n` bytes of the one member
@@ -216,7 +262,7 @@ pub fn zip_cartridge_member_head(
     }
     let file = open_read_only_regular(zip, &TrustedRoots::none()).ok()?;
     let mut archive = crate::zip_open::open_zip(file).ok()?;
-    let member = select_member(&mut archive, platform_id).ok()?;
+    let member = select_member(&mut archive, zip, platform_id).ok()?;
     let mut entry = archive.by_index(member.index).ok()?;
     let mut head = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry, n as u64), &mut head).ok()?;
@@ -395,7 +441,7 @@ pub fn stage_zip_cartridge_for_launch_checked(
     } else if crate::floppy_set_stage::is_request(zip, platform_hint) {
         select_floppies(&mut archive, platform_hint).map_err(refuse)?
     } else {
-        vec![select_member(&mut archive, platform_hint).map_err(refuse)?]
+        vec![select_member(&mut archive, zip, platform_hint).map_err(refuse)?]
     };
     let dir = private_folder().map_err(refuse)?;
     let mut staged = Vec::with_capacity(members.len());
