@@ -1600,11 +1600,15 @@ impl RecoveryTransactionView {
     /// Builds the compact Quick Rename view from the same transaction facts
     /// Repair History presents. Folder relevance and layout remain Quick
     /// Rename concerns; tier and safe action meaning do not.
-    fn from_transaction(
+    ///
+    /// The cleanup classification is supplied: it reads and hashes every game
+    /// file the journal names, so the page computes it once per journal load,
+    /// off the window thread, and passes the cached answer here on every frame.
+    fn from_facts(
         transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
         exact_resume: ExactResumeStatusView,
+        cleanup: RecoveryCleanupClassification,
     ) -> Self {
-        let cleanup = classify_recovery_cleanup(transaction);
         Self {
             transaction_id: transaction.transaction_id.clone(),
             state: transaction.state,
@@ -1618,6 +1622,107 @@ impl RecoveryTransactionView {
             cleanup,
             presentation: presentation::classify(transaction, cleanup),
         }
+    }
+}
+
+/// What the Quick Rename recovery list knows about each journal's cleanup
+/// state. `classify_recovery_cleanup` reads and hashes every game file a
+/// journal names, so it must never run once per frame on the window thread
+/// (dev.10.2 did, which froze the window for seconds on every page once a
+/// library held a few hundred renamed disc images). The answer is computed once
+/// per journal load - on a low-priority worker when `background` is set, as in
+/// the app - and reused until the journal list is re-read. Until it arrives a
+/// journal reads as `Uncertain`, the conservative state that offers no cleanup.
+/// Actions that act on the answer (for example `stale_recovery_ids`) still
+/// classify afresh at the moment the user asks.
+#[derive(Default)]
+struct RecoveryCleanupChecks {
+    shared: Arc<std::sync::Mutex<RecoveryCleanupShared>>,
+    /// Compute on a worker thread instead of on the calling thread.
+    background: bool,
+}
+
+#[derive(Default)]
+struct RecoveryCleanupShared {
+    /// Bumped whenever the journal list is re-read from disk.
+    epoch: u64,
+    /// The epoch a computation was started for, and the one `results` answers.
+    started: Option<u64>,
+    completed: Option<u64>,
+    results: Arc<BTreeMap<String, RecoveryCleanupClassification>>,
+    /// A worker finished since the page last looked.
+    finished_unseen: bool,
+}
+
+impl RecoveryCleanupChecks {
+    /// The journal list was re-read: earlier answers no longer apply.
+    fn invalidate(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.epoch += 1;
+        }
+    }
+
+    /// True once after a worker delivered new answers, so the page repaints.
+    fn take_finished(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|mut shared| std::mem::take(&mut shared.finished_unseen))
+            .unwrap_or(false)
+    }
+
+    /// The answers for the current journal list, starting the computation the
+    /// first time they are asked for. Cheap on every later call.
+    fn results(
+        &self,
+        transactions: &[archivefs_core::dat::rename_apply::RenameTransaction],
+    ) -> Arc<BTreeMap<String, RecoveryCleanupClassification>> {
+        let Ok(mut shared) = self.shared.lock() else {
+            return Arc::default();
+        };
+        let epoch = shared.epoch;
+        if shared.completed == Some(epoch) {
+            return Arc::clone(&shared.results);
+        }
+        let classify = |transactions: &[archivefs_core::dat::rename_apply::RenameTransaction]| {
+            transactions
+                .iter()
+                .map(|transaction| {
+                    (
+                        transaction.transaction_id.clone(),
+                        classify_recovery_cleanup(transaction),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        if !self.background {
+            shared.results = Arc::new(classify(transactions));
+            shared.completed = Some(epoch);
+            shared.started = Some(epoch);
+            return Arc::clone(&shared.results);
+        }
+        if shared.started != Some(epoch) {
+            shared.started = Some(epoch);
+            let transactions = transactions.to_vec();
+            let handle = Arc::clone(&self.shared);
+            let spawned = std::thread::Builder::new()
+                .name("recovery-checks".into())
+                .spawn(move || {
+                    archivefs_core::dat::auto_identify::lower_this_thread_priority();
+                    let answers = Arc::new(classify(&transactions));
+                    if let Ok(mut shared) = handle.lock() {
+                        // A newer journal read supersedes this answer.
+                        if shared.epoch == epoch {
+                            shared.results = answers;
+                            shared.completed = Some(epoch);
+                        }
+                        shared.finished_unseen = true;
+                    }
+                });
+            if spawned.is_err() {
+                shared.started = None;
+            }
+        }
+        Arc::clone(&shared.results)
     }
 }
 
@@ -3483,6 +3588,9 @@ pub(crate) struct DatSourcesPageState {
     /// batches (eligible for rollback after a restart) and interrupted batches
     /// (offered for crash recovery). `RolledBack` journals are neither.
     recovery_transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+    /// Cleanup classification of `recovery_transactions`, computed once per
+    /// journal load and off the window thread (see `RecoveryCleanupChecks`).
+    recovery_cleanup: RecoveryCleanupChecks,
     /// The error from the last failed attempt to persist a "Leave
     /// untouched" resolution to a journal (disk I/O, an unreadable
     /// journal, …). `None` on success or before any attempt.
@@ -3791,6 +3899,7 @@ impl DatSourcesPageState {
             resume_error: None,
             apply_job: None,
             recovery_transactions,
+            recovery_cleanup: RecoveryCleanupChecks::default(),
             recovery_resolution_error: None,
             dismissed_recovery_ids: std::collections::BTreeSet::new(),
             recovery_archive_state,
@@ -3805,6 +3914,13 @@ impl DatSourcesPageState {
 
     pub(crate) fn with_database_path(mut self, database_path: Option<PathBuf>) -> Self {
         self.database_path = database_path.filter(|path| path.is_file());
+        self
+    }
+
+    /// The running app computes recovery-journal cleanup states on a worker so
+    /// drawing never waits on game files; tests keep the immediate answer.
+    pub(crate) fn with_background_recovery_checks(mut self) -> Self {
+        self.recovery_cleanup.background = true;
         self
     }
 
@@ -4145,6 +4261,7 @@ impl DatSourcesPageState {
                 .contains(&transaction.transaction_id)
         });
         self.recovery_transactions = recovery;
+        self.recovery_cleanup.invalidate();
     }
 
     fn stale_recovery_ids(&self) -> Vec<String> {
@@ -4244,6 +4361,7 @@ impl DatSourcesPageState {
 
     pub(crate) fn poll(&mut self) -> bool {
         let mut changed = self.poll_apply();
+        changed |= self.recovery_cleanup.take_finished();
         changed |= self.take_up_background_check();
         let (corrections_changed, library_changed) = self
             .platform_corrections
@@ -8302,12 +8420,17 @@ impl DatSourcesPageState {
                     .join("; "),
             },
         });
+        let cleanup_answers = self.recovery_cleanup.results(&self.recovery_transactions);
         let recovery = self
             .recovery_transactions
             .iter()
             .map(|transaction| {
                 let exact_resume = self.exact_resume_status(transaction);
-                RecoveryTransactionView::from_transaction(transaction, exact_resume)
+                let cleanup = cleanup_answers
+                    .get(&transaction.transaction_id)
+                    .copied()
+                    .unwrap_or(RecoveryCleanupClassification::Uncertain);
+                RecoveryTransactionView::from_facts(transaction, exact_resume, cleanup)
             })
             .collect();
         let resume_result = self.resume_result.as_ref().map(|outcome| ResumeResultView {
@@ -16331,7 +16454,8 @@ impl ArchiveFsApp {
             .unwrap_or_else(archivefs_core::safe_read::TrustedRoots::none);
         self.sources_ui.dat_sources_page = Some(
             dat_sources_page::DatSourcesPageState::load(path, library_folders, trusted)
-                .with_database_path(database_state_path(&self.database_state)),
+                .with_database_path(database_state_path(&self.database_state))
+                .with_background_recovery_checks(),
         );
     }
 
