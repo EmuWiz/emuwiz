@@ -99,6 +99,20 @@ fn select_floppies(
         .collect()
 }
 
+/// The file type of the ROM `platform_id`'s staging would extract from the
+/// ZIP at `path`, or `None` when it would extract nothing. Reads the listing.
+pub(crate) fn selected_member_extension(path: &Path, platform_id: &str) -> Option<String> {
+    let file = crate::launch::process_spawn::open_regular_file_nonblocking(path).ok()?;
+    let mut archive = crate::zip_open::open_zip(file).ok()?;
+    let member = select_member(&mut archive, path, platform_id).ok()?;
+    let entry = archive.by_index_raw(member.index).ok()?;
+    let name = crate::zip_member_name::owned(entry.name()).ok()?;
+    Path::new(&name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
 /// The member `platform_id`'s staging would extract.
 fn select_member(
     archive: &mut ZipArchive<std::fs::File>,

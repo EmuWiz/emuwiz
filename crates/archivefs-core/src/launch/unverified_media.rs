@@ -396,6 +396,14 @@ pub fn media_system_evidence(path: &Path, platform_id: &str) -> MediaSystemEvide
     {
         return MediaSystemEvidence::Agrees;
     }
+    // A zipped cartridge is judged as the same ROM would be loose: the file
+    // type of the one that would be started.
+    if crate::zip_cartridge_stage::is_zipped_cartridge_request(path, platform_id)
+        && crate::zip_cartridge_stage::selected_member_extension(path, platform_id)
+            .is_some_and(|extension| format_only_this_system_uses(platform_id, &extension))
+    {
+        return MediaSystemEvidence::Agrees;
+    }
     MediaSystemEvidence::Silent
 }
 
@@ -876,6 +884,34 @@ mod platform_media_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_zipped_cartridge_is_judged_by_the_file_type_of_the_rom_that_would_start() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let zipped = |name: &str, members: &[&str]| {
+            let path = dir.path().join(name);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for member in members {
+                zip.start_file(*member, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(b"rom").unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+        let judged = |path: &std::path::Path| super::media_system_evidence(path, "Atari7800");
+        // The one ROM, and the one named like the ZIP among several.
+        let one = zipped("Jet.zip", &["Jet.a78"]);
+        let named = zipped("Ace.zip", &["Ace.a78", "Ace (Beta).a78"]);
+        assert_eq!(judged(&one), super::MediaSystemEvidence::Agrees);
+        assert_eq!(judged(&named), super::MediaSystemEvidence::Agrees);
+        // A file type several systems use settles nothing.
+        assert_eq!(
+            judged(&zipped("Dump.zip", &["Dump.bin"])),
+            super::MediaSystemEvidence::Silent
+        );
+    }
+
     use super::*;
 
     fn tap(blocks: &[&[u8]]) -> Vec<u8> {
