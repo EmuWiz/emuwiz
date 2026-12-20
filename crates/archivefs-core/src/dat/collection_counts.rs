@@ -356,6 +356,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         let key = match wait {
             FirstMatchWait::SystemUnknown => WaitingFor::SystemKnown,
             FirstMatchWait::NoCatalogue
+            | FirstMatchWait::KindNotListed
             | FirstMatchWait::CatalogueUnusable(_)
             | FirstMatchWait::NeedsChoice { .. } => WaitingFor::Catalogue,
             FirstMatchWait::FileUnavailable => WaitingFor::FileAccess,
