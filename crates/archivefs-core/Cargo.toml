@@ -129,6 +129,12 @@ tar = { version = "0.4", default-features = false }
 # this comment was written calls only the ZIP source.
 # (see docs/research/SEVEN_Z_RAR_ARCHIVE_VERIFICATION_RESEARCH.md §12).
 sevenz-rust2 = { version = "0.21.4", default-features = false }
+# The LZMA/LZMA2 decoders `sevenz-rust2` already uses (same pinned version,
+# already in the lockfile). Used directly only to decode a 7z "encoded
+# header" under hard size, dictionary and time caps BEFORE the upstream
+# parser sees it (`dat::archive::sevenz_preflight`). Decoders only: no
+# encoder, xz or lzip.
+lzma-rust2 = { version = "=0.18.1", default-features = false, features = ["std"] }
 chd = "0.3.4"
 # Backs two independent features - see `[features]` below and each
 # feature's own module doc comment (`crate::dreamcast_cdi`,

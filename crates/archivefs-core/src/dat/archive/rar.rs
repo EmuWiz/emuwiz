@@ -235,6 +235,31 @@ impl RarSession {
         max_output: u64,
         timeout: Duration,
     ) -> Result<RarReadResult, RarError> {
+        self.read_member_inner(stable_index, max_output, timeout, None)
+    }
+
+    /// [`Self::read_member_hashes`], also handing every received chunk to
+    /// `sink` (for writing the member to a private file). Everything the sink
+    /// received is PROVISIONAL: it is only the member once this returns `Ok`
+    /// (the backend exited 0, the exact declared size arrived, the archive
+    /// relisted identically); on any `Err` the caller must discard it.
+    pub fn read_member_to(
+        &self,
+        stable_index: usize,
+        max_output: u64,
+        timeout: Duration,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<RarReadResult, RarError> {
+        self.read_member_inner(stable_index, max_output, timeout, Some(sink))
+    }
+
+    fn read_member_inner(
+        &self,
+        stable_index: usize,
+        max_output: u64,
+        timeout: Duration,
+        mut sink: Option<&mut RarChunkSink<'_>>,
+    ) -> Result<RarReadResult, RarError> {
         let selected = self
             .members
             .get(stable_index)
@@ -295,6 +320,9 @@ impl RarSession {
                     return Err(format!("output exceeded {max_output} bytes"));
                 }
                 hasher.update(chunk);
+                if let Some(sink) = sink.as_mut() {
+                    sink(chunk)?;
+                }
                 Ok(())
             },
             Some(pin_fd_pre_exec(fd)),
@@ -380,6 +408,13 @@ fn open_pinned(path: &Path) -> Result<File, RarError> {
     Ok(file)
 }
 
+/// A receiver of decoded member bytes.
+type RarChunkSink<'a> = dyn FnMut(&[u8]) -> Result<(), String> + 'a;
+/// The archive-level facts and members from one listing.
+type RarListing = (RarArchiveMetadata, Vec<RarMember>);
+/// A hook run in the child before exec.
+type PreExecHook = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
+
 /// The single `unsafe` production step: clears `FD_CLOEXEC` on exactly
 /// `fd` inside the forked child, immediately before `exec`, so the pinned
 /// archive descriptor survives into that one 7-Zip invocation at the same
@@ -396,7 +431,7 @@ fn open_pinned(path: &Path) -> Result<File, RarError> {
 /// table - it can never affect the parent process's own `FD_CLOEXEC` on the
 /// same fd, so the archive fd remains protected from leaking into any
 /// *other* child EmuWiz might spawn.
-fn pin_fd_pre_exec(fd: RawFd) -> Box<dyn Fn() -> io::Result<()> + Send + Sync> {
+fn pin_fd_pre_exec(fd: RawFd) -> PreExecHook {
     Box::new(move || {
         // SAFETY: see the function doc above.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
@@ -411,7 +446,7 @@ fn list_via_fd(
     limits: ProcessLimits,
     file: &File,
     timeout: Duration,
-) -> Result<(RarArchiveMetadata, Vec<RarMember>), RarError> {
+) -> Result<RarListing, RarError> {
     let fd = file.as_raw_fd();
     let archive_text = run_listing(executable, limits, fd, false, timeout)?;
     let archive = parse_archive_properties(&archive_text)?;

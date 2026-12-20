@@ -178,6 +178,7 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "lzma-rust2 0.18.1",
  "md-5",
  "nod",
  "notify",

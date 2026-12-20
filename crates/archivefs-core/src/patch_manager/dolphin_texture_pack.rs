@@ -833,6 +833,12 @@ pub fn inspect_dolphin_texture_pack_zip_in(
         max_aggregate_decoder_memory_bytes:
             crate::dat::archive::limits::MAX_7Z_AGGREGATE_DECODER_MEMORY_BYTES,
         max_coders_per_folder: crate::dat::archive::limits::MAX_7Z_CODERS_PER_FOLDER,
+        max_encoded_header_packed_bytes:
+            crate::dat::archive::limits::MAX_7Z_ENCODED_HEADER_PACKED_BYTES,
+        max_encoded_header_dictionary_bytes:
+            crate::dat::archive::limits::MAX_7Z_ENCODED_HEADER_DICTIONARY_BYTES,
+        max_encoded_header_decode_millis:
+            crate::dat::archive::limits::MAX_7Z_ENCODED_HEADER_DECODE_MILLIS,
     };
     let cancel = AtomicBool::new(false);
     let extracted = match crate::dat::archive::zip::extract_zip_members_to(
