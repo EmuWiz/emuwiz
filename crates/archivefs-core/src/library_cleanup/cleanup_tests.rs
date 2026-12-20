@@ -328,3 +328,96 @@ fn games_moved_out_of_a_removed_folder_are_offered_only_while_it_can_be_read() {
     std::fs::write(elsewhere.join("something else"), "x").unwrap();
     assert_eq!(probable(&db), 8);
 }
+
+/// A content digest of every ordinary table, row by row and column by column.
+fn content_digest(db: &Database) -> std::collections::BTreeMap<String, (i64, u64)> {
+    use std::hash::{Hash, Hasher};
+    let conn = db.connection_for_tests();
+    let mut names = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap();
+    let tables: Vec<String> = names
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|name| name.unwrap())
+        .collect();
+    let mut out = std::collections::BTreeMap::new();
+    for table in tables {
+        // A change counter that every write bumps; it holds no library data.
+        if table == "catalogue_health_epoch" {
+            continue;
+        }
+        let Ok(mut stmt) = conn.prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+        else {
+            continue;
+        };
+        let columns = stmt.column_count();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut rows = 0i64;
+        let Ok(mut cursor) = stmt.query([]) else {
+            continue;
+        };
+        while let Ok(Some(row)) = cursor.next() {
+            rows += 1;
+            for column in 0..columns {
+                format!("{:?}", row.get_ref(column).unwrap()).hash(&mut hasher);
+            }
+        }
+        out.insert(table, (rows, hasher.finish()));
+    }
+    out
+}
+
+/// Apply in one process (`EMUWIZ_CLEANUP_TRIAL_PHASE=apply`), then Undo from a
+/// run listed in History in a second, fresh process (`undo`): the whole
+/// content of every table must come back, not just the counts.
+#[test]
+#[ignore = "needs a copy of a real library; see EMUWIZ_CLEANUP_TRIAL_*"]
+fn cleanup_trial_undo_after_restart_restores_all_content() {
+    let path = std::path::PathBuf::from(std::env::var("EMUWIZ_CLEANUP_TRIAL_DB").unwrap())
+        .canonicalize()
+        .unwrap();
+    let scratch = std::path::PathBuf::from(std::env::var("EMUWIZ_CLEANUP_TRIAL_SCRATCH").unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(
+        path.starts_with(&scratch),
+        "the database must be inside the scratch folder"
+    );
+    let digest_file = scratch.join("content-digest-before.txt");
+    let cancel = AtomicBool::new(false);
+    let mut db = Database::open_or_create(&path).unwrap();
+    match std::env::var("EMUWIZ_CLEANUP_TRIAL_PHASE")
+        .unwrap()
+        .as_str()
+    {
+        "apply" => {
+            let before = content_digest(&db);
+            std::fs::write(&digest_file, format!("{before:?}")).unwrap();
+            let gate = PathGate::new();
+            let plan =
+                preview_cleanup(&db, &gate, CleanupGroup::RelocatedProbable, &cancel).unwrap();
+            let receipt = apply_cleanup(&mut db, &plan, &mut |_| {}, &cancel).unwrap();
+            println!("APPLIED merged={}", receipt.merged);
+            assert_ne!(content_digest(&db), before);
+        }
+        "undo" => {
+            let before = std::fs::read_to_string(&digest_file).unwrap();
+            let runs = combine_runs(&path);
+            println!("RUNS listed after restart: {}", runs.len());
+            let run = runs.iter().find(|run| !run.undone).expect("a run to undo");
+            println!("RUN records={} undone={}", run.records, run.undone);
+            let restored = db.undo_combine_records(&run.receipt, &cancel).unwrap();
+            println!("UNDONE restored={restored}");
+            let after = content_digest(&db);
+            let same = format!("{after:?}") == before;
+            println!("ALL TABLE CONTENT IDENTICAL TO BEFORE: {same}");
+            if !same {
+                println!("DIFFERENT: {before}\nVS {after:?}");
+            }
+            assert!(same);
+            assert!(combine_runs(&path).iter().all(|run| run.undone));
+        }
+        other => panic!("unknown phase {other}"),
+    }
+}
