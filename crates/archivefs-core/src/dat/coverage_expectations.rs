@@ -611,13 +611,7 @@ mod tests {
     fn unreviewed_classic_platforms_stay_fail_closed_despite_tosec_existing() {
         // TOSEC publishes systems for several of these; availability is not
         // authority, so each needs its own review before it can be mapped.
-        for platform in [
-            "PC",
-            "Thomson MO",
-            "Thomson TO",
-            "Enterprise",
-            "FM Towns",
-        ] {
+        for platform in ["PC", "Thomson MO", "Thomson TO", "Enterprise", "FM Towns"] {
             assert!(
                 matches!(
                     expected_authoritative_coverage(Some(platform)),
