@@ -12861,8 +12861,20 @@ fn assign_platform_for_scanned_archive(
         }
         None => None,
     };
-    let stronger_folder =
+    let folder_named =
         archive.identity.platform_provenance == Some(PlatformProvenance::FolderAlias);
+    // A folder name never outranks ROMs that are plainly for the other one of
+    // NES and SNES.
+    let contradicting = archive
+        .identity
+        .platform
+        .as_deref()
+        .filter(|_| folder_named && complete)
+        .and_then(|folder| {
+            crate::archive_platform_members::rom_type_against_folder(&archive.path, folder)
+        });
+    let member_platform = contradicting.or(member_platform);
+    let stronger_folder = folder_named && contradicting.is_none();
     if matches!(
         member_observation,
         Some(crate::archive_platform_members::MemberPlatformObservation::Complete(_))
@@ -16430,6 +16442,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(source_column, "folder_alias");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nes_and_snes_roms_in_each_others_folder_are_listed_as_what_they_are() {
+        use std::io::Write;
+        let root = temp_dir("nes-snes-folder");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        let zipped = |relative: &str, member: &str| {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            zip.start_file(member, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"rom").unwrap();
+            zip.finish().unwrap();
+        };
+        zipped("snes/headered.zip", "Game.nes");
+        zipped("snes/headerless.zip", "Game.unh");
+        zipped("snes/real.zip", "Game.sfc");
+        zipped("nes/other.zip", "Game.sfc");
+        write_archive_file(&source, "snes/loose.nes", b"rom");
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+
+        // A second scan reuses what it knows and must reach the same answer.
+        for _ in 0..2 {
+            scan_and_persist(&mut database, &config, "test").unwrap();
+            let archives = database.load_archives().unwrap();
+            for (name, platform) in [
+                ("snes/headered.zip", "NES"),
+                ("snes/headerless.zip", "NES"),
+                ("snes/real.zip", "SNES"),
+                ("nes/other.zip", "SNES"),
+                ("snes/loose.nes", "NES"),
+            ] {
+                assert_eq!(
+                    find_archive(&archives, name).platform.as_deref(),
+                    Some(platform),
+                    "{name}"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

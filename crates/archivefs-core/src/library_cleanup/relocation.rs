@@ -35,6 +35,8 @@ pub struct Row {
     pub hashes: Vec<StrongHash>,
     /// An installed game: never combined.
     pub installed: bool,
+    /// The system was taken from the folder name alone.
+    pub platform_from_folder: bool,
 }
 
 impl Row {
@@ -49,13 +51,20 @@ pub enum Basis {
     SameChecksum,
     /// File name, size and date equal, one twin, same platform. Not proof.
     NameSizeDate,
+    /// File name, size and platform equal and only one twin; dates differ.
+    NameSizeSystem,
 }
 
 impl Basis {
     pub fn label(self) -> &'static str {
         match self {
             Self::SameChecksum => "same checksum",
-            Self::NameSizeDate => "matched by file name, size and date, not proven",
+            Self::NameSizeDate => {
+                "probable: same file name, size, date and system, not content-checked"
+            }
+            Self::NameSizeSystem => {
+                "probable: same file name, size and system (dates differ), not content-checked"
+            }
         }
     }
 }
@@ -96,6 +105,16 @@ fn same_hash(a: &[StrongHash], b: &[StrongHash]) -> Option<bool> {
     compared.then_some(false)
 }
 
+/// The same system, or an old NES/SNES label that only ever came from the
+/// folder name against the other of the two for the file found now.
+fn same_system(old: &Row, twin: &Row) -> bool {
+    let (Some(was), Some(now)) = (old.platform.as_deref(), twin.platform.as_deref()) else {
+        return false;
+    };
+    was == now
+        || (old.platform_from_folder && matches!((was, now), ("NES", "SNES") | ("SNES", "NES")))
+}
+
 /// Classifies every missing record in `rows` whose source is in `active`.
 /// Twins are present records in an `active` source; a record never twins
 /// itself.
@@ -112,16 +131,23 @@ pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
     let mut out = Relocation::default();
     let mut stale: Vec<&Row> = rows
         .iter()
-        .filter(|r| r.missing && !r.installed && active.contains(&r.source_id))
+        // An old record may belong to a folder since taken out of the
+        // library: that is where a moved collection's records are left.
+        .filter(|r| r.missing && !r.installed)
         .collect();
     stale.sort_by_key(|r| r.id);
     for old in stale {
+        // From a removed folder only a clear match is worth anything: the
+        // rest is history nobody asked to have reported.
+        let reported = active.contains(&old.source_id);
         let candidates = match (old.file_name(), old.size) {
             (Some(name), Some(size)) => present.get(&(name, size)),
             _ => None,
         };
         let Some(candidates) = candidates else {
-            out.no_twin.push(old.id);
+            if reported {
+                out.no_twin.push(old.id);
+            }
             continue;
         };
         // A stored checksum that differs rules a twin out; one that agrees
@@ -139,7 +165,9 @@ pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
             }
         }
         if viable.is_empty() {
-            out.no_twin.push(old.id);
+            if reported {
+                out.no_twin.push(old.id);
+            }
             continue;
         }
         if let [only] = checksum.as_slice() {
@@ -161,17 +189,24 @@ pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
             ids
         };
         match dated.as_slice() {
-            [] => out.name_size_only.push((old.id, ids(&viable))),
-            [only] if old.platform.is_some() && only.platform == old.platform => {
-                out.clear.push(Match {
+            [] => match viable.as_slice() {
+                [only] if same_system(old, only) => out.clear.push(Match {
                     old: old.id,
                     twin: only.id,
-                    basis: Basis::NameSizeDate,
-                })
-            }
+                    basis: Basis::NameSizeSystem,
+                }),
+                _ if reported => out.name_size_only.push((old.id, ids(&viable))),
+                _ => {}
+            },
+            [only] if same_system(old, only) => out.clear.push(Match {
+                old: old.id,
+                twin: only.id,
+                basis: Basis::NameSizeDate,
+            }),
             // One twin, but the platform differs or is unknown: not clear.
-            [only] => out.ambiguous.push((old.id, vec![only.id])),
-            several => out.ambiguous.push((old.id, ids(several))),
+            [only] if reported => out.ambiguous.push((old.id, vec![only.id])),
+            several if reported => out.ambiguous.push((old.id, ids(several))),
+            _ => {}
         }
     }
     out
@@ -194,6 +229,7 @@ pub(crate) fn load_rows(db: &crate::Database) -> crate::Result<Loaded> {
         .into_iter()
         .map(|source| (source.id, source.path))
         .collect();
+    let guessed = db.folder_guessed_platform_ids()?;
     let rows = db
         .load_archives()?
         .into_iter()
@@ -203,6 +239,7 @@ pub(crate) fn load_rows(db: &crate::Database) -> crate::Result<Loaded> {
             path: archive.absolute_path,
             size: archive.size_bytes,
             modified: archive.modified_time_unix_seconds,
+            platform_from_folder: guessed.contains(&archive.id),
             platform: archive.platform,
             missing: archive.last_verified_missing_at.is_some(),
             hashes: hashes.get(&archive.id).cloned().unwrap_or_default(),
@@ -225,6 +262,7 @@ mod tests {
             size: Some(100),
             modified: Some(1000),
             platform: Some("gb".into()),
+            platform_from_folder: false,
             missing,
             hashes: Vec::new(),
             installed: false,
@@ -249,7 +287,7 @@ mod tests {
         );
         assert_eq!(
             found.clear[0].basis.label(),
-            "matched by file name, size and date, not proven"
+            "probable: same file name, size, date and system, not content-checked"
         );
     }
 
@@ -275,9 +313,24 @@ mod tests {
             row(3, "/g/old/Other.gb", true),
         ];
         let found = classify(&rows, &active());
-        assert_eq!(found.name_size_only, [(1, vec![2])]);
+        assert_eq!(found.clear[0].basis, Basis::NameSizeSystem);
         assert_eq!(found.no_twin, [3]);
-        assert!(found.clear.is_empty());
+    }
+
+    #[test]
+    fn an_old_nes_or_snes_label_from_the_folder_alone_does_not_block_a_probable_match() {
+        let mut old = row(1, "/g/snes/A.zip", true);
+        old.platform = Some("SNES".into());
+        let mut twin = row(2, "/g/nes/A.zip", false);
+        twin.platform = Some("NES".into());
+        let found = classify(&[old.clone(), twin.clone()], &active());
+        assert!(
+            found.clear.is_empty(),
+            "a chosen or detected system is respected"
+        );
+        old.platform_from_folder = true;
+        let found = classify(&[old, twin], &active());
+        assert_eq!(found.clear.len(), 1);
     }
 
     #[test]

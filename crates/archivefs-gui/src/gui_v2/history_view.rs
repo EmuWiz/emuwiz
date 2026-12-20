@@ -1797,6 +1797,7 @@ pub(super) fn fingerprint(sources: &HistorySources<'_>, library_games: usize) ->
 
 impl super::App {
     pub(super) fn history(&mut self, ui: &mut egui::Ui) {
+        super::library_cleanup_ui::history_section(ui);
         self.organisation
             .r2
             .show(ui, self.canonical_organisation.r2_selection(), true);

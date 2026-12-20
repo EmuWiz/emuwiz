@@ -56,13 +56,17 @@ fn moved_games_are_combined_with_one_backup_and_undo_puts_everything_back() {
         .collect();
 
     let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
-    assert_eq!(summary.relocated.clear, 8, "{summary:?}");
-    let plan = preview_cleanup(&db, &gate, CleanupGroup::RelocatedClear, &cancel).unwrap();
+    assert_eq!(
+        (summary.relocated.clear, summary.relocated.probable),
+        (0, 8),
+        "{summary:?}"
+    );
+    let plan = preview_cleanup(&db, &gate, CleanupGroup::RelocatedProbable, &cancel).unwrap();
     assert_eq!(plan.counts.combine, 8);
     assert!(
         plan.sample
             .iter()
-            .all(|pair| pair.reason.contains("not proven"))
+            .all(|pair| pair.reason.contains("not content-checked"))
     );
 
     // A plan for another state of the library is refused, nothing changes.
@@ -85,7 +89,7 @@ fn moved_games_are_combined_with_one_backup_and_undo_puts_everything_back() {
     assert_eq!(files_before.len(), files_after.len());
     // Nothing is left to combine.
     let again = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
-    assert_eq!(again.relocated.clear, 0);
+    assert_eq!(again.relocated.probable, 0);
 
     assert_eq!(undo_cleanup(&mut db, &receipt, &cancel).unwrap(), 8);
     assert_eq!(count(&db), 16);
@@ -148,8 +152,10 @@ fn the_summary_tells_moved_games_from_gone_ones_and_never_counts_unavailable_sto
     let summary = summarize_library_cleanup(&db, &PathGate::new(), &cancel).unwrap();
     // The renamed folder's games have a twin each (clear or, with no platform
     // known, ambiguous): they are never "missing files".
-    let moved =
-        summary.relocated.clear + summary.relocated.ambiguous + summary.relocated.name_size_only;
+    let moved = summary.relocated.clear
+        + summary.relocated.probable
+        + summary.relocated.ambiguous
+        + summary.relocated.name_size_only;
     assert_eq!(moved, 8, "{summary:?}");
     // The deleted folder is gone for real, and its directory too.
     assert_eq!(summary.missing_files, 5, "{summary:?}");
@@ -157,6 +163,30 @@ fn the_summary_tells_moved_games_from_gone_ones_and_never_counts_unavailable_sto
     assert_eq!(summary.missing_directories, 1);
     assert!(summary.temporarily_unavailable.is_empty());
     assert!(summary.relocated.sample.len() <= SAMPLE_PAIRS);
+}
+
+#[test]
+fn a_record_whose_data_disagrees_with_its_twin_is_held_back_and_runs_are_listed() {
+    let (_dir, mut db, _games) = renamed_folder_library();
+    let cancel = AtomicBool::new(false);
+    let gate = PathGate::new();
+    // The person chose another system for one old record.
+    db.connection_for_tests()
+        .execute_batch(
+            "UPDATE platform_assignments SET source='manual', platform='gbc' WHERE archive_id=\
+             (SELECT min(id) FROM archives WHERE last_verified_missing_at IS NOT NULL)",
+        )
+        .unwrap();
+    let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+    assert_eq!(summary.relocated.probable, 7, "{summary:?}");
+    let plan = preview_cleanup(&db, &gate, CleanupGroup::RelocatedProbable, &cancel).unwrap();
+    let receipt = apply_cleanup(&mut db, &plan, &mut |_| {}, &cancel).unwrap();
+    assert_eq!(receipt.merged, 7);
+    let database = receipt.path.parent().unwrap().join("library.sqlite3");
+    let runs = combine_runs(&database);
+    assert_eq!((runs.len(), runs[0].records, runs[0].undone), (1, 7, false));
+    undo_cleanup(&mut db, &receipt, &cancel).unwrap();
+    assert!(combine_runs(&database)[0].undone);
 }
 
 /// Trial on a COPY of a real library: `EMUWIZ_CLEANUP_TRIAL_DB=<copy> cargo test
@@ -204,7 +234,7 @@ fn cleanup_trial_on_a_copy_of_a_real_library() {
     let before = snapshot(&db);
     let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
     println!("SUMMARY {summary:?}");
-    let plan = preview_cleanup(&db, &gate, CleanupGroup::RelocatedClear, &cancel).unwrap();
+    let plan = preview_cleanup(&db, &gate, CleanupGroup::RelocatedProbable, &cancel).unwrap();
     println!(
         "PLAN combine={} sample={}",
         plan.counts.combine,
@@ -257,4 +287,44 @@ fn cleanup_trial_on_a_copy_of_a_real_library() {
         undone == before
     );
     assert_eq!(undone, before);
+}
+
+/// The collection was moved to another library folder and the old one taken
+/// out: its records are offered only while the old folder can be seen to no
+/// longer hold the file.
+#[test]
+fn games_moved_out_of_a_removed_folder_are_offered_only_while_it_can_be_read() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_dir, db, games) = renamed_folder_library();
+    let elsewhere = games.parent().unwrap().join("removed");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    db.connection_for_tests()
+        .execute(
+            "INSERT INTO source_folders (id,path,source_role,removed_from_config_at,first_seen_at,last_seen_in_config_at) \
+             SELECT 99,?1,source_role,'t',first_seen_at,last_seen_in_config_at FROM source_folders LIMIT 1",
+            [elsewhere.as_os_str().as_bytes()],
+        )
+        .unwrap();
+    db.connection_for_tests()
+        .execute(
+            "UPDATE archives SET source_folder_id=99, \
+             absolute_path_cached=CAST(replace(CAST(absolute_path_cached AS TEXT),?1,?2) AS BLOB) \
+             WHERE last_verified_missing_at IS NOT NULL",
+            [
+                games.to_string_lossy().into_owned(),
+                elsewhere.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+    let probable = |db: &Database| {
+        let gate = PathGate::default();
+        summarize_library_cleanup(db, &gate, &AtomicBool::new(false))
+            .unwrap()
+            .relocated
+            .probable
+    };
+    // Empty, so it cannot be told from a drive that is not mounted.
+    assert_eq!(probable(&db), 0);
+    std::fs::write(elsewhere.join("something else"), "x").unwrap();
+    assert_eq!(probable(&db), 8);
 }
