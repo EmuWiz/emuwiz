@@ -1899,7 +1899,7 @@ pub const PLATFORMS: &[Platform] = &[
         // remain weak so a renamed/random file cannot become X68000 merely
         // from its filename. Keep the historical d88x detector unchanged.
         strong_extensions: &["d88x"],
-        weak_extensions: &["xdf", "dim", "dsk", "hdf", "hdm", "zip"],
+        weak_extensions: &["xdf", "dim", "dsk", "hdf", "hdm", "d88", "zip"],
         magic: &[],
         layout: &[],
         conflicts_with: &["NEC PC-9801"],

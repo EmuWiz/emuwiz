@@ -258,6 +258,18 @@ mod tests {
     }
 
     #[test]
+    fn every_disk_format_staged_for_a_system_passes_that_systems_launch_check() {
+        for platform in [X68000, PC_8801] {
+            for extension in formats(platform).unwrap() {
+                assert!(
+                    crate::launch::unverified_media::platform_lists_extension(platform, extension),
+                    "{platform} stages .{extension} but would refuse to start it"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn one_game_s_disks_are_ordered_and_spare_dumps_left_out() {
         assert_eq!(
             pick(&[
