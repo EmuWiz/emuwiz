@@ -130,6 +130,7 @@ fn another_source_is_refused_before_any_network_use() {
     assert_eq!(*fake.fetches.borrow(), 0);
     assert!(
         source_for(&LibretroSystem {
+            folder: LibretroFolder::Redump,
             file: "../x.dat",
             approx_bytes: 1
         })
