@@ -63,6 +63,13 @@ pub struct Buckets {
     pub unsettled_reasons: BTreeMap<String, usize>,
     /// More than one catalogue entry fits; waits for a choice.
     pub needs_choice: usize,
+    /// No current result, and a scan found the file gone from this place
+    /// (`last_verified_missing_at`): an old location the file left, often with
+    /// the same game now verified at its new place. Not a game that still needs
+    /// checking, so it is never queued or counted as unchecked. Nothing is
+    /// deleted or merged; Clean Up Library can tidy such records. A game that
+    /// already has a result keeps it and is counted by that result.
+    pub file_moved: usize,
     /// An earlier result is no longer current (file or catalogue changed).
     pub needs_checking_again: usize,
     /// No result yet; accessible, with a catalogue that can check it now.
@@ -90,6 +97,7 @@ impl Buckets {
             + self.checked_no_match
             + self.checked_unsettled
             + self.needs_choice
+            + self.file_moved
             + self.needs_checking_again
             + self.ready_to_check
             + self.waiting_total()
@@ -209,6 +217,7 @@ pub fn collection_counts(
             ready: &ready,
             plan: &plan,
             arcade: arcade_sets.contains(&archive.id),
+            missing: archive.last_verified_missing_at.is_some(),
             reason: reasons.get(&archive.id).map(String::as_str),
             ext: archive
                 .absolute_path
@@ -230,6 +239,8 @@ struct Facts<'a> {
     ready: &'a HashSet<i64>,
     plan: &'a super::reaudit::FirstMatchPlan,
     arcade: bool,
+    /// A scan found the file gone from this place.
+    missing: bool,
     reason: Option<&'a str>,
     /// The game file's extension, lower case.
     ext: String,
@@ -311,6 +322,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         ready,
         plan,
         arcade,
+        missing,
         reason,
         ext,
     } = facts;
@@ -333,6 +345,10 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         buckets.needs_choice += 1;
     } else if current(&|v| v == "no_match") || plan.not_listed_games.contains(&id) {
         buckets.checked_no_match += 1;
+    } else if *missing {
+        // Its file is gone from this place and nothing current is saved for
+        // it: an old location, not a game waiting to be checked.
+        buckets.file_moved += 1;
     } else if rows.iter().any(|row| {
         matches!(
             row.status,

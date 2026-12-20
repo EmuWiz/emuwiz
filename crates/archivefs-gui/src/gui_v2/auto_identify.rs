@@ -700,6 +700,12 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     if a.needs_choice > 0 {
         parts.push(format!("{} need your choice", count(a.needs_choice)));
     }
+    if a.file_moved > 0 {
+        parts.push(format!(
+            "{} old locations, file moved (not counted as unchecked; Clean Up Library can tidy these)",
+            count(a.file_moved)
+        ));
+    }
     if a.needs_checking_again > 0 {
         parts.push(format!(
             "{} need checking again",

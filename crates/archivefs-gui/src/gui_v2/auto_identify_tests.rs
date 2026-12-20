@@ -517,6 +517,25 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
 }
 
 #[test]
+fn the_collection_line_names_old_locations_whose_file_moved_and_points_to_clean_up() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let counts = CollectionCounts {
+        archive_records: 10,
+        all: Buckets {
+            current_games: 10,
+            verified: 6,
+            file_moved: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    assert!(line.contains("4 old locations, file moved"), "{line}");
+    assert!(line.contains("Clean Up Library"), "{line}");
+    assert!(!line.contains("waiting"), "{line}");
+}
+
+#[test]
 fn an_extras_list_is_only_ever_used_after_the_persons_own_request() {
     let mut state = State::default();
     assert!(
