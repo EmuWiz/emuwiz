@@ -368,6 +368,13 @@ impl DatSourcesPageState {
         self.tosec_action_error = None;
         let mut next = self.tosec_packs.clone();
         let (mut lines, mut changed) = (Vec::new(), false);
+        let owned: BTreeSet<String> = self
+            .database_path
+            .as_deref()
+            .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+            .and_then(|db| db.library_platform_counts().ok())
+            .map(|counts| counts.into_keys().collect())
+            .unwrap_or_default();
         for pack in next.iter_mut() {
             if pack.availability() != PackAvailability::Available {
                 lines.push(format!(
@@ -392,6 +399,33 @@ impl DatSourcesPageState {
                             String::new()
                         }
                     ));
+                    // What the re-read folder holds for the systems in the
+                    // library that the saved list did not: shown with what
+                    // each catalogue can verify. Nothing is ticked or added.
+                    let offers = archivefs_core::dat::tosec_release_pack::suggest::new_offers(
+                        pack,
+                        &done.pack.dats,
+                        &owned,
+                    );
+                    if !offers.is_empty() {
+                        lines.push(format!("New for your library in {}:", pack.pack_id));
+                        for offer in offers.iter().take(8) {
+                            let coverage =
+                                archivefs_core::dat::tosec_release_pack::suggest::catalogue_coverage(
+                                    &pack.root_path.join(&offer.relative_path),
+                                );
+                            lines.push(format!(
+                                "{}.",
+                                archivefs_core::dat::tosec_release_pack::suggest::offer_summary(
+                                    offer,
+                                    coverage.as_ref()
+                                )
+                            ));
+                        }
+                        if offers.len() > 8 {
+                            lines.push(format!("(and {} more.)", offers.len() - 8));
+                        }
+                    }
                     if done.pack != *pack {
                         *pack = done.pack;
                         changed = true;

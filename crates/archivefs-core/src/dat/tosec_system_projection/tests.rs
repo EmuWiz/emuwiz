@@ -153,6 +153,7 @@ fn older_computers_project_to_their_reviewed_tosec_systems() {
         ("Macintosh", "Apple Macintosh"),
         ("MSX", "Microsoft MSX"),
         ("Oric", "Tangerine Oric"),
+        ("Dragon / Tandy CoCo", "Dragon Data Dragon"),
     ] {
         match tosec_systems_for_platform(Some(platform)) {
             TosecSystemsForPlatform::Systems(systems) => {
