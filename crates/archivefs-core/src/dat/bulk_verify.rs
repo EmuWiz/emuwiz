@@ -300,7 +300,7 @@ fn waiting_verdict(wait: &FirstMatchWait) -> GameVerdict {
         },
         FirstMatchWait::NeedsChoice { .. } => GameVerdict::NeedsChoice,
         FirstMatchWait::FileUnavailable => GameVerdict::NotChecked {
-            reason: "the file is missing or its storage is not connected".into(),
+            reason: "its file is no longer at this place: it moved or its storage is not connected (an old location; Clean Up Library can tidy these)".into(),
         },
         FirstMatchWait::RemoteStorage => GameVerdict::NotChecked {
             reason: "the file is on network storage and was not read".into(),
@@ -317,7 +317,7 @@ fn blocked_verdict(block: ReauditBlock) -> GameVerdict {
             reason: "its system is not known yet, so no catalogue can be chosen".into(),
         },
         ReauditBlock::FileUnavailable => GameVerdict::NotChecked {
-            reason: "the file is missing or its storage is not connected".into(),
+            reason: "its file is no longer at this place: it moved or its storage is not connected (an old location; Clean Up Library can tidy these)".into(),
         },
         ReauditBlock::RemoteStorage => GameVerdict::NotChecked {
             reason: "the file is on network storage and was not read".into(),
