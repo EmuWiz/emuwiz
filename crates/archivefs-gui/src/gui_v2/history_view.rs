@@ -2020,6 +2020,10 @@ impl super::App {
             self.duckstation_history.ensure_fresh(ui.ctx(), true);
         }
 
+        if scoped_game.is_none() && self.title_history.show(ui, None) {
+            self.game_rename.reload_pending = true;
+        }
+
         // RetroArch cheat files (Cheat Finder): Undo runs here, through the
         // existing exact-match rollback.
         if scoped_game.is_none() {

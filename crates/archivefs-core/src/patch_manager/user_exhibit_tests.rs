@@ -1,4 +1,5 @@
 use super::*;
+use crate::patch_manager::{KnownActivationWay as ActivationWay, MuseumKind};
 
 const ROM: &str = "9ab85626c27372ee614b7c5301c2c4eb187fd9f6";
 const CORE: &str = "500680aacf4b5ee00b6c6846b9f7da7be00c57b95460b609b88bcdb52e9a9bef";
@@ -248,4 +249,48 @@ fn what_the_cheat_finder_exports_is_read_by_the_importer() {
     plain.rom_member_sha1 = None;
     let again: CheatExport = serde_json::from_str(&finder::to_json(&plain)).unwrap();
     assert!(exhibit_from_export(&again).is_ok());
+}
+
+fn nes_memory_export(kind: &str, region: &str) -> CheatExport {
+    let mut e = export();
+    e.code.clear();
+    e.core = "fceumm_libretro".into();
+    e.memory = vec![MemoryWrite {
+        region: region.into(),
+        address: 0x75,
+        ty: "u8".into(),
+        value: 9,
+        kind: kind.into(),
+    }];
+    e
+}
+
+#[test]
+fn a_held_memory_value_on_a_supported_core_gets_an_explore_button_and_nothing_else_does() {
+    let entry = exhibit_from_export(&nes_memory_export("freeze", "ram")).unwrap();
+    let launch = entry.launch.as_ref().expect("Explore can hold this value");
+    assert_eq!(launch.memory.len(), 1);
+    assert_eq!(launch.memory[0].address, 0x75);
+    assert!(
+        entry.native.is_none(),
+        "no code string: the memory is the cheat"
+    );
+    assert_eq!(entry.kind, "memory");
+    assert!(entry.has_kind(MuseumKind::Playable));
+    // It carries written steps for the player, so it is Assisted, never Automatic.
+    assert_eq!(entry.activation_way(), ActivationWay::Assisted);
+    // A value written only once, a region Explore cannot reach and another core stay buttonless.
+    for e in [
+        nes_memory_export("set-once", "ram"),
+        nes_memory_export("freeze", "vram"),
+        {
+            let mut e = nes_memory_export("freeze", "ram");
+            e.core = "genesis_plus_gx_libretro".into();
+            e
+        },
+    ] {
+        let entry = exhibit_from_export(&e).unwrap();
+        assert!(entry.launch.is_none());
+        assert!(entry.text.contains("Cheat Finder"));
+    }
 }

@@ -85,8 +85,10 @@ mod database;
 pub mod diagnostics;
 pub mod dragon_coco_tape;
 pub mod emulator_archive_support;
+pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
+pub mod emulator_install_choice;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
@@ -183,6 +185,8 @@ pub mod save_migration_readiness;
 /// Local immutable emulator-save snapshots and conservative restore previews.
 pub mod save_snapshots;
 pub mod self_update;
+/// What Mr Wizzy suggests next from the person's own library state.
+pub mod situation;
 pub mod sram_provenance;
 /// Legally generated media samples for the platform × format coverage suite.
 #[cfg(any(test, feature = "test-support"))]
@@ -201,9 +205,13 @@ pub mod uef_tape;
 /// A disposable profile holding one production-verified synthetic game.
 #[cfg(any(test, feature = "test-support"))]
 pub mod verified_game_fixture;
+pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's friendly lines around an answer.
+pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
+pub use database::library_titles;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
@@ -264,6 +272,7 @@ pub use database::{
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
+pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
 
 mod inspector;
@@ -377,6 +386,7 @@ pub mod registry_parity;
 /// provides a read-only audit that compares known hashes against the catalogue.
 /// Stage 1A: core model, parsers, indexes, and audit - no persistence or GUI.
 pub mod dat;
+pub mod drive_gate;
 pub mod exit_hold;
 
 /// One per Game: editions of one game and the one to show first. Read-only.
@@ -407,6 +417,7 @@ pub mod source_availability;
 /// The everyday library actions behind the Home and Library quick buttons
 /// (rescan report, Manage Folders, Add Individual Game Files plan).
 pub mod library_actions;
+pub mod library_cleanup;
 
 /// Read-only conversion-tool capability inventory and per-item eligibility.
 pub mod storage_conversion;

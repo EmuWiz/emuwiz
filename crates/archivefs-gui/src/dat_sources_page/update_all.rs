@@ -237,7 +237,7 @@ impl DatSourcesPageState {
                     "Catalogues could not be updated: {error}. Nothing was changed."
                 ));
                 self.update_all.job = None;
-                self.auto_validation_looked_at = None;
+                self.start_catalogue_check();
                 true
             }
             Ok(Ok(results)) => {
@@ -280,7 +280,7 @@ impl DatSourcesPageState {
                 lines.sort_by(|a, b| a.label.cmp(&b.label));
                 self.update_all.report = lines;
                 self.update_all.job = None;
-                self.auto_validation_looked_at = None;
+                self.start_catalogue_check();
                 self.refresh_catalogue_coverage();
                 true
             }
@@ -291,7 +291,7 @@ impl DatSourcesPageState {
                         .into(),
                 );
                 self.update_all.job = None;
-                self.auto_validation_looked_at = None;
+                self.start_catalogue_check();
                 true
             }
         }
@@ -759,7 +759,6 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             ui.label(notice);
         }
         show_coverage(ui, view);
-        ui.weak("No-Intro and TOSEC are downloaded by you in a browser (they do not allow automatic downloads); import the pack below and EmuWiz keeps the rest up to date. Check the provider's site now and then for a newer pack.");
     });
     action
 }

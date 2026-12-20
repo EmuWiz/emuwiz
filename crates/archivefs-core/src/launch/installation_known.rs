@@ -215,6 +215,19 @@ pub const FOLDER_PROGRAMS: [(&str, &str, &str); 2] = [
     ("shadPS4", "shadPS4", "shadps4"),
 ];
 
+/// Emulators kept as a plain program directly inside `~/Applications`
+/// (not an AppImage, not in a folder): `(emulator id, file name)`. xemu-kvm is
+/// a separate build with its own virtual hard drive, so it is its own choice.
+pub const LOOSE_PROGRAMS: [(&str, &str); 1] = [("xemu", "xemu-kvm")];
+
+/// The plain program for one [`LOOSE_PROGRAMS`] row, if it is a regular
+/// executable file (symlinks are ignored; nothing is run).
+#[must_use]
+pub fn discover_loose_program(file: &str, roots: &KnownInstallRoots) -> Option<PathBuf> {
+    let path = roots.home.join("Applications").join(file);
+    is_executable_file(&path).then_some(path)
+}
+
 /// The plain program for one [`FOLDER_PROGRAMS`] row, if it is a regular
 /// executable file (symlinks are ignored; nothing is run).
 #[must_use]

@@ -164,8 +164,8 @@ pub fn row_for(installation: &EmulatorInstallation, result: UpdateResult) -> Upd
             },
             arch: arch().into(),
             instructions: format!(
-                "Download that file, then use \"Choose a downloaded file\" so EmuWiz can \
-                 replace {} and keep the old one for undo.",
+                "Download that file and install it the way you normally install {}. EmuWiz \
+                 will pick up the new version the next time it checks.",
                 installation.emulator.label()
             ),
         })
@@ -188,14 +188,33 @@ pub fn rows_with<P: UpdateMetadataProvider>(
     installations: &[EmulatorInstallation],
     provider: &mut P,
 ) -> Vec<UpdateCentreRow> {
+    rows_with_prefs(
+        installations,
+        provider,
+        &crate::emulator_channel_prefs::ChannelPrefs::default(),
+    )
+}
+
+/// [`rows_with`] following each installation's remembered channel, if the
+/// person chose one. The choice changes which releases are looked at and what
+/// the row reports as `channel_pref`; nothing else.
+pub fn rows_with_prefs<P: UpdateMetadataProvider>(
+    installations: &[EmulatorInstallation],
+    provider: &mut P,
+    prefs: &crate::emulator_channel_prefs::ChannelPrefs,
+) -> Vec<UpdateCentreRow> {
     installations
         .iter()
         .map(|installation| {
+            let id = installation.executable_path.to_string_lossy();
+            let channel = prefs.effective(&id, installation.channel);
             let result = compare_installation(
                 installation,
-                provider.latest(installation.emulator, installation.channel),
+                provider.latest(installation.emulator, channel),
             );
-            row_for(installation, result)
+            let mut row = row_for(installation, result);
+            row.channel_pref = channel;
+            row
         })
         .collect()
 }
@@ -209,6 +228,94 @@ pub fn check_all() -> Vec<UpdateCentreRow> {
         &inventory.installations,
         &mut OfficialMetadataProvider::default(),
     )
+}
+
+/// True when the installation's program is in use right now, so the Update
+/// Centre can warn before an update would interrupt a game. `install_id` is
+/// the installation's executable path. Unknown (processes EmuWiz may not
+/// inspect) counts as "maybe running": the caller must not update silently.
+#[must_use]
+pub fn running_games_for(install_id: &str) -> bool {
+    running_games_in(install_id, std::path::Path::new("/proc"))
+}
+
+/// [`running_games_for`] against an explicit process-table root (test seam).
+#[must_use]
+pub(crate) fn running_games_in(install_id: &str, proc_root: &std::path::Path) -> bool {
+    !matches!(
+        crate::emulator_update::probe_executable_quiescence_at(
+            std::path::Path::new(install_id),
+            proc_root
+        ),
+        crate::emulator_update::QuiescenceEvidence::Stopped
+    )
+}
+
+/// What an update in progress reports; the UI reads it every frame.
+#[derive(Debug, Default)]
+pub struct UpdateProgress {
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub total: std::sync::atomic::AtomicU64,
+    /// 0 idle, 1 downloading, 2 verifying, 3 installing, 4 done, 5 failed.
+    pub state: std::sync::atomic::AtomicU8,
+}
+
+/// What installing a downloaded package did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageInstall {
+    /// Where the program now is (inside EmuWiz's own emulator folder).
+    pub installed_path: std::path::PathBuf,
+    pub sha256: String,
+    /// The version in the file's name, if it has one.
+    pub version: Option<String>,
+}
+
+/// Installs an AppImage the person downloaded themselves, for an emulator in
+/// EmuWiz's download list, as EmuWiz's own managed copy under `root`.
+///
+/// It is always a separate copy: the person's own install, their preferred
+/// install and any custom build are never replaced or touched, and a managed
+/// copy already there is replaced only because EmuWiz put it there. When
+/// `expected_sha256` is given (from the download page) it must match. Every
+/// refusal is in plain words.
+pub fn install_from_package(
+    root: &std::path::Path,
+    emulator_id: &str,
+    package: &std::path::Path,
+    expected_sha256: Option<&str>,
+) -> Result<PackageInstall, String> {
+    use std::io::Read;
+    let spec = emulator_download_spec(emulator_id).ok_or_else(|| {
+        "EmuWiz cannot install a downloaded file for this emulator yet. Install it the way \
+         you normally would; EmuWiz notices it at the next check."
+            .to_string()
+    })?;
+    let metadata = std::fs::symlink_metadata(package)
+        .map_err(|error| format!("That file could not be read: {error}."))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("Choose the downloaded file itself, not a folder or a link.".into());
+    }
+    let limit = crate::emulator_download::MAX_DOWNLOAD_BYTES as u64;
+    if metadata.len() > limit {
+        return Err("That file is too large to be an emulator download.".into());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    std::fs::File::open(package)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("That file could not be read: {error}."))?;
+    let installed_path =
+        crate::emulator_download::install_appimage_at(root, spec, &bytes, expected_sha256)
+            .map_err(|error| error.to_string())?;
+    let sha256 = crate::emulator_download::sha256_hex(&bytes);
+    let version = package
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(crate::emulator_inventory::version_from_file_name);
+    Ok(PackageInstall {
+        installed_path,
+        sha256,
+        version,
+    })
 }
 
 #[cfg(test)]
@@ -234,6 +341,125 @@ mod tests {
         }])
         .installations
         .remove(0)
+    }
+
+    #[test]
+    fn a_running_program_is_reported_and_an_uninspectable_table_never_means_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("emu");
+        std::fs::write(&file, b"x").unwrap();
+        // A process table that shows the program running: running.
+        let proc = dir.path().join("proc");
+        std::fs::create_dir(&proc).unwrap();
+        let pid = proc.join("123");
+        std::fs::create_dir(&pid).unwrap();
+        std::os::unix::fs::symlink(&file, pid.join("exe")).unwrap();
+        std::fs::write(pid.join("cmdline"), b"other\0").unwrap();
+        assert!(running_games_in(file.to_str().unwrap(), &proc));
+        // A table that cannot be read at all is "maybe running", never stopped,
+        // whatever the machine's own /proc looks like.
+        assert!(running_games_in(
+            file.to_str().unwrap(),
+            &dir.path().join("no-such-proc")
+        ));
+    }
+
+    #[test]
+    fn a_remembered_channel_decides_which_releases_are_looked_at_and_is_reported() {
+        struct Asked(Vec<BuildChannel>);
+        impl UpdateMetadataProvider for Asked {
+            fn latest(
+                &mut self,
+                _emulator: InventoryEmulator,
+                channel: BuildChannel,
+            ) -> Result<
+                crate::emulator_update::AvailableVersion,
+                crate::emulator_update::MetadataError,
+            > {
+                self.0.push(channel);
+                Err(crate::emulator_update::MetadataError::Offline(
+                    "test".into(),
+                ))
+            }
+        }
+        let one = install(
+            InventoryEmulator::Pcsx2,
+            "/home/u/Applications/PCSX2/p.AppImage",
+            InstallationType::AppImage,
+        );
+        let other = install(
+            InventoryEmulator::Pcsx2,
+            "/home/u/Applications/PCSX2-b/p.AppImage",
+            InstallationType::AppImage,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channels.json");
+        let id = one.executable_path.to_string_lossy().into_owned();
+        let prefs =
+            crate::emulator_channel_prefs::ChannelPrefs::set(&path, &id, BuildChannel::Nightly)
+                .unwrap();
+        let mut asked = Asked(Vec::new());
+        let rows = rows_with_prefs(&[one, other.clone()], &mut asked, &prefs);
+        assert_eq!(asked.0[0], BuildChannel::Nightly);
+        assert_eq!(asked.0[1], other.channel);
+        assert_eq!(rows[0].channel_pref, BuildChannel::Nightly);
+        assert_eq!(rows[1].channel_pref, other.channel);
+    }
+
+    fn fake_appimage(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let mut bytes = vec![0u8; crate::emulator_download::MIN_APPIMAGE_BYTES + 16];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_downloaded_appimage_becomes_a_separate_managed_copy_and_refusals_change_nothing() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let package = fake_appimage(work.path(), "PCSX2-2.1.5-x86_64.AppImage");
+
+        // A wrong checksum installs nothing.
+        let wrong = "0".repeat(64);
+        assert!(install_from_package(&root, "pcsx2", &package, Some(&wrong)).is_err());
+        assert!(
+            !root
+                .join("emulators")
+                .join("pcsx2")
+                .join("pcsx2.AppImage")
+                .exists()
+        );
+        // An emulator not in the download list is refused in words.
+        let unknown = install_from_package(&root, "no-such-emulator", &package, None);
+        assert!(unknown.unwrap_err().contains("cannot install"));
+        // A link is not the downloaded file.
+        let link = work.path().join("link.AppImage");
+        std::os::unix::fs::symlink(&package, &link).unwrap();
+        assert!(install_from_package(&root, "pcsx2", &link, None).is_err());
+
+        // The real install: separate managed copy, version from the file name.
+        let done = install_from_package(&root, "pcsx2", &package, None).unwrap();
+        assert!(done.installed_path.starts_with(&root));
+        assert!(done.installed_path.is_file());
+        assert_eq!(done.version.as_deref(), Some("2.1.5"));
+        assert_eq!(done.sha256.len(), 64);
+        // The person's own download is untouched.
+        assert!(package.is_file());
+    }
+
+    #[test]
+    fn an_install_that_is_not_emuwizs_own_is_left_untouched() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("root");
+        let theirs = root.join("emulators").join("pcsx2");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let binary = theirs.join("pcsx2.AppImage");
+        std::fs::write(&binary, b"their own build").unwrap();
+        let package = fake_appimage(work.path(), "PCSX2-2.1.5-x86_64.AppImage");
+        assert!(install_from_package(&root, "pcsx2", &package, None).is_err());
+        assert_eq!(std::fs::read(&binary).unwrap(), b"their own build");
     }
 
     #[test]

@@ -730,6 +730,16 @@ fn validate_profile(
 }
 
 fn discover_executables(roots: &PpssppProfileDiscoveryRoots) -> Vec<PpssppExecutable> {
+    // The installation chosen in Emulator Setup wins over every other one
+    // found, so the launch never has two candidates to choose between.
+    crate::emulator_install_choice::prefer_chosen(
+        "PPSSPP",
+        discover_executables_all(roots),
+        |executable| &executable.path,
+    )
+}
+
+fn discover_executables_all(roots: &PpssppProfileDiscoveryRoots) -> Vec<PpssppExecutable> {
     let mut paths = roots.explicit_executables.clone();
     for directory in [
         roots.home.join("Applications"),
@@ -2003,5 +2013,56 @@ mod tests {
         let profile = discovered_explicit_profile(&roots, &config_root);
         let blocker = resolve_ppsspp_native_launch_binding(&profile).unwrap_err();
         assert_eq!(blocker.kind, PpssppLaunchBlockerKind::AmbiguousExecutable);
+    }
+}
+
+#[cfg(test)]
+mod chosen_installation_tests {
+    use super::*;
+    use std::fs;
+
+    /// With two installations found, the one the player chose in Emulator
+    /// Setup is the only executable the launch is built for.
+    #[test]
+    fn the_chosen_installation_alone_is_offered_for_launch() {
+        let _guard = crate::emulator_install_choice::test_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let mut programs = Vec::new();
+        for name in ["first", "second"] {
+            let folder = directory.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("PPSSPPQt");
+            fs::write(&program, b"x").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            programs.push(program);
+        }
+        let mut roots = PpssppProfileDiscoveryRoots::from_environment().unwrap();
+        roots.path_override = Some(Vec::new());
+        roots.explicit_executables = programs.clone();
+        let paths = |roots: &PpssppProfileDiscoveryRoots| -> Vec<PathBuf> {
+            discover_executables(roots)
+                .into_iter()
+                .map(|executable| executable.path)
+                .collect()
+        };
+        let choose = |program: Option<PathBuf>| {
+            crate::emulator_install_choice::set_in_memory_for_test(
+                "PPSSPP",
+                program.map(|path| crate::emulator_install_choice::Choice::Path { path }),
+            );
+        };
+        let before = paths(&roots);
+        assert!(programs.iter().all(|program| before.contains(program)));
+        choose(Some(programs[1].clone()));
+        let chosen = paths(&roots);
+        choose(Some(directory.path().join("gone")));
+        let fallback = paths(&roots);
+        choose(None);
+        assert_eq!(chosen, vec![programs[1].clone()]);
+        assert_eq!(fallback, before);
     }
 }

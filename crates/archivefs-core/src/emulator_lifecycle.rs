@@ -610,11 +610,26 @@ fn appimage_record(
         exact_binding: binding,
         installation_type,
         ownership_category: OwnershipCategory::PortableUserManaged,
-        version: VersionEvidence {
-            version: None,
-            raw_output: None,
-            source: VersionSource::Unknown,
-            confidence: VersionConfidence::Unknown,
+        version: {
+            let named = app
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(crate::emulator_inventory::version_from_file_name);
+            match named {
+                Some(version) => VersionEvidence {
+                    version: Some(version),
+                    raw_output: None,
+                    source: VersionSource::FileName,
+                    confidence: VersionConfidence::FileName,
+                },
+                None => VersionEvidence {
+                    version: None,
+                    raw_output: None,
+                    source: VersionSource::Unknown,
+                    confidence: VersionConfidence::Unknown,
+                },
+            }
         },
         channel: LifecycleChannel::Unknown,
         local_health: local_health(&app.path, installation_type),

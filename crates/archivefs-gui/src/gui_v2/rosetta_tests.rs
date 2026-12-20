@@ -501,3 +501,79 @@ fn start_sends_the_chosen_system_and_only_its_plain_game_files() {
         "{job}"
     );
 }
+
+#[test]
+fn archived_games_are_offered_by_kind_and_platform_without_opening_anything() {
+    use super::research_centre::archived_research_system_of as of;
+    let game = |a| super::library::Game::from_archive(a);
+    assert_eq!(
+        of(&game(library_archive(1, MD, "zip", "/nowhere/a.zip"))),
+        Some("megadrive")
+    );
+    assert_eq!(
+        of(&game(library_archive(2, MD, "sevenzip", "/nowhere/a.7z"))),
+        Some("megadrive")
+    );
+    assert_eq!(
+        of(&game(library_archive(3, SNES, "zip", "/nowhere/a.zip"))),
+        Some("snes")
+    );
+    // no staging exists for RAR, and other systems are not research systems
+    assert_eq!(
+        of(&game(library_archive(4, MD, "rar", "/nowhere/a.rar"))),
+        None
+    );
+    assert_eq!(
+        of(&game(library_archive(5, "NES", "zip", "/nowhere/a.zip"))),
+        None
+    );
+}
+
+#[test]
+fn start_prepares_a_zipped_game_as_a_plain_file_and_sends_that_file() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = fake_bridge(dir.path());
+    let zip_path = dir.path().join("Zipped Mega (USA).zip");
+    {
+        let mut rom = vec![0u8; 0x400];
+        rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zip.start_file(
+            "Zipped Mega (USA).md",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&rom).unwrap();
+        zip.finish().unwrap();
+    }
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = std::sync::Arc::new(super::library::Library::new(vec![library_archive(
+        1,
+        MD,
+        "zip",
+        zip_path.to_str().unwrap(),
+    )]));
+    app.rosetta.bridge = Ok(bridge);
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    app.rosetta.research.mode = "documented".into();
+    app.rosetta.research.chosen_games = [1].into_iter().collect();
+    app.start_research(&context);
+    for _ in 0..40 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+        if dir.path().join("job.json").exists() {
+            break;
+        }
+    }
+    let job = std::fs::read_to_string(dir.path().join("job.json")).unwrap();
+    assert!(job.contains("Zipped Mega (USA).md"), "{job}");
+    assert!(!job.contains(".zip"), "{job}");
+    // the archive itself is untouched
+    assert!(zip_path.is_file());
+}

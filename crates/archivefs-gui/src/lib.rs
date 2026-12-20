@@ -207,6 +207,7 @@ mod emulator_download_page;
 mod emulator_readiness_state;
 mod emulator_setup;
 use emulator_setup::*;
+mod emulator_install_choice;
 mod emulator_inventory_page;
 mod emulator_setup_overrides;
 mod emulator_setup_page;
@@ -399,6 +400,7 @@ pub(crate) mod tape_analysis_page;
 #[allow(dead_code)]
 mod ui;
 mod view_mode;
+mod vmu_link;
 use view_mode::{GuiMode, load_gui_mode, save_gui_mode};
 
 use crate::romm_config::{

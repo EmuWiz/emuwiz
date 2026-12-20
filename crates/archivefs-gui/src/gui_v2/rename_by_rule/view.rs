@@ -32,6 +32,7 @@ struct RowAsks {
     chosen: Option<(std::path::PathBuf, NameSource)>,
     recheck: Option<(std::path::PathBuf, CandidateName)>,
     include: Option<(std::path::PathBuf, bool)>,
+    edit_title: Option<(std::path::PathBuf, String)>,
 }
 
 fn setup_id() -> egui::Id {
@@ -529,6 +530,11 @@ fn rename_button(ui: &mut egui::Ui, ready: usize, busy: bool, actions: &mut Card
             actions.confirm = true;
         }
     });
+}
+
+/// Why Rename cannot be pressed, on its own line so it never overlaps the
+/// buttons beside it.
+fn rename_reason(ui: &mut egui::Ui, ready: usize, busy: bool) {
     if let Some(why) = rename_blocked_reason(ready, busy) {
         ui.label(
             egui::RichText::new(why)
@@ -655,6 +661,17 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 choices(ui, state, &listed, "all listed");
             }
         });
+        if matches!(state.kind, super::RuleKind::Catalogue) {
+            let unchecked = super::check_games::unchecked_paths(
+                &state.rows,
+                &state.excluded,
+                &state.check_games,
+            );
+            if super::check_games::toolbar_button(ui, state, unchecked.len(), busy) {
+                actions.check_games = true;
+            }
+        }
+        super::titles::controls(ui, state, busy);
         if wide {
             let ready = state.ready_count();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -664,6 +681,30 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     });
     if !wide {
         rename_button(ui, state.ready_count(), busy, actions);
+    }
+    if state.ready_count() == 0
+        && !state.rows.is_empty()
+        && state
+            .rows
+            .iter()
+            .all(|row| super::titles::inside_collection_archive(&row.source))
+    {
+        ui.label(
+            egui::RichText::new(
+                "These games are in read-only collection archives. Change their library titles instead.",
+            )
+            .size(page_kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
+    } else {
+        rename_reason(ui, state.ready_count(), busy);
+    }
+    if let Some(summary) = &state.check_games.summary {
+        ui.label(
+            egui::RichText::new(summary.line())
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
     }
 }
 
@@ -751,6 +792,9 @@ fn table(
                 ui.visuals_mut().clip_rect_margin = 0.0;
                 rows(ui, state, &mut asks);
             });
+    }
+    if let Some(edit) = asks.edit_title.take() {
+        state.titles.editing = Some(edit);
     }
     if let Some((path, included)) = asks.include {
         if included {
@@ -990,6 +1034,23 @@ fn row(
     let left_out = state.excluded.contains(&row.source);
     let open = state.open.as_ref() == Some(&row.source);
     let keep_title = state.keep_title;
+    // What the last check found for this game, in plain words.
+    let checked = state
+        .check_games
+        .outcome_of(&row.source)
+        .map(|outcome| outcome.row_text());
+    let checked = checked.as_deref();
+    // A game in a collection archive offers a new title, never a new file name.
+    let collection = super::titles::inside_collection_archive(&row.source);
+    let title = super::titles::new_title(row, state.kind, &state.titles);
+    let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
+        if !collection {
+            proposed_name(ui, row, keep_title, checked);
+        } else if super::titles::cell(ui, row, title.as_ref(), checked) {
+            let text = title.as_ref().map_or(row.title.as_str(), |new| new.text());
+            asks.edit_title = Some((row.source.clone(), text.to_owned()));
+        }
+    };
     let mut toggle = false;
     ui.push_id(&row.source, |ui| {
         let edge = if needs_review(row) {
@@ -1010,15 +1071,17 @@ fn row(
                 ui.spacing_mut().interact_size.y = 28.0;
                 let layout = columns(ui.available_width());
                 ui.horizontal_top(|ui| {
-                    middle(ui, CHECK, |ui| include_box(ui, row, left_out, asks));
+                    middle(ui, CHECK, |ui| {
+                        include_box(ui, row, left_out, title.is_some(), asks)
+                    });
                     let size = cover(ui, &row.source, &row.title, &platform);
                     if let Some(c) = &layout {
                         cell(ui, c.current, |ui| current_name(ui, row, size));
                         middle(ui, 28.0, neon::arrow);
-                        if one_line(row, keep_title) {
-                            middle(ui, c.new, |ui| proposed_name(ui, row, keep_title));
+                        if !collection && one_line(row, keep_title) {
+                            middle(ui, c.new, |ui| new_name(ui, asks));
                         } else {
-                            cell(ui, c.new, |ui| proposed_name(ui, row, keep_title));
+                            cell(ui, c.new, |ui| new_name(ui, asks));
                         }
                         middle(ui, SYSTEM, |ui| {
                             if !platform.is_empty() {
@@ -1034,7 +1097,7 @@ fn row(
                     } else {
                         ui.vertical(|ui| {
                             current_name(ui, row, size);
-                            proposed_name(ui, row, keep_title);
+                            new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
                                 let (word, tone) = row_chip(row, left_out);
                                 page_kit::status_chip(ui, word, tone);
@@ -1085,8 +1148,14 @@ fn row(
 
 /// The one checkbox at a row's left; a row that cannot be renamed keeps the
 /// space, so the columns line up.
-fn include_box(ui: &mut egui::Ui, row: &RuleRow, left_out: bool, asks: &mut RowAsks) {
-    if row.preview.is_err() {
+fn include_box(
+    ui: &mut egui::Ui,
+    row: &RuleRow,
+    left_out: bool,
+    new_title: bool,
+    asks: &mut RowAsks,
+) {
+    if row.preview.is_err() && !new_title {
         return;
     }
     let mut included = !left_out;
@@ -1154,7 +1223,7 @@ fn one_line(row: &RuleRow, keep_title: bool) -> bool {
     }
 }
 
-fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
+fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool, checked: Option<&str>) {
     match &row.preview {
         Ok(preview) => {
             ui.add(
@@ -1181,14 +1250,33 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool) {
             );
         }
         Err(why) => {
-            ui.add(
+            // The same long explanation on every row buries the list: say it
+            // in one line and keep the full wording a hover away.
+            const NOT_CHECKED: &str = "No verified catalogue name for this game yet";
+            let (text, full) = if why.starts_with(NOT_CHECKED) && checked.is_some() {
+                (
+                    checked.unwrap_or_default().to_string(),
+                    Some(why.to_string()),
+                )
+            } else if why.starts_with(NOT_CHECKED) {
+                (
+                    "Not renamed: not checked against a catalogue yet".to_string(),
+                    Some(why.to_string()),
+                )
+            } else {
+                (format!("Not renamed: {why}"), None)
+            };
+            let response = ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!("Not renamed: {why}"))
+                    egui::RichText::new(text)
                         .size(page_kit::SMALL)
                         .color(blue::WARN),
                 )
                 .wrap(),
             );
+            if let Some(full) = full {
+                response.on_hover_text(full);
+            }
         }
     }
 }
@@ -1214,7 +1302,8 @@ fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut
 
 /// Mr Wizzy's line, from the counts on this page.
 fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
-    let unchecked = super::check_games::unchecked_paths(&state.rows, &state.excluded);
+    let unchecked =
+        super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games);
     let ready = state.ready_count();
     let review = count(state, RowFilter::Review);
     let words = match (ready, review) {

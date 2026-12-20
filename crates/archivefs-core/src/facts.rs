@@ -17,6 +17,8 @@ use serde::Deserialize;
 const INDEX: &str = include_str!("../data/wizzy_facts.jsonl");
 /// Facts confirmed for one particular game, each naming that game and system.
 const GAMES: &str = include_str!("../data/wizzy_game_facts.jsonl");
+/// Ways to try again when the first search finds nothing (content from BigBrain).
+const FALLBACKS: &str = include_str!("../data/wizzy_search_fallback.jsonl");
 /// Step-by-step cheat-finding scripts (content from BigBrain, reviewed here).
 const GOALS: &str = include_str!("../data/wizzy_goal_scripts.jsonl");
 
@@ -39,6 +41,26 @@ pub enum Target {
 pub struct Next {
     pub label: String,
     pub target: Target,
+    /// A Cheat Finder step to run, in the text form EXCALIBUR's Finder session
+    /// accepts (for example `narrow decreased-by 1`). Only set on a button
+    /// that runs a step; the page hands it to the Finder session, which asks
+    /// for confirmation and can restore. `None` for a plain page button.
+    pub op: Option<String>,
+}
+
+/// The text forms of a Finder step that Mr Wizzy may offer (agreed with
+/// EXCALIBUR). Anything else is not offered, so no button promises a search
+/// the Finder cannot run.
+pub fn is_finder_op(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        ["start", "unknown"] => true,
+        ["start", "exact", v] => !v.is_empty(),
+        ["narrow", "changed" | "same" | "increased" | "decreased"] => true,
+        ["narrow", "increased-by" | "decreased-by", n] => n.parse::<i64>().is_ok(),
+        ["type", "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "f32"] => true,
+        _ => false,
+    }
 }
 
 /// What kind of claim a fact is, so answers can say how far to trust it.
@@ -110,8 +132,17 @@ pub struct PageContext<'a> {
 pub struct CollectionSummary {
     pub games: Option<usize>,
     pub verified_games: Option<usize>,
+    /// Whether the emulator list below was actually read. When false, nothing
+    /// is said about emulators: an unread list is not an empty one.
+    pub emulators_known: bool,
     pub installed_emulators: Vec<String>,
     pub missing_bios: Vec<String>,
+    /// Games whose files cannot be reached right now.
+    pub unavailable_games: Option<usize>,
+    /// Systems in the library that have no catalogue installed yet.
+    pub systems_without_catalogue: Option<usize>,
+    /// Saves found that are not linked to a game.
+    pub unmatched_saves: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +150,12 @@ struct NextRow {
     label: String,
     nav: Option<String>,
     action: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpRow {
+    label: String,
+    op: String,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +179,9 @@ struct Row {
     /// Goal scripts only: the plain-English reason for the step.
     #[serde(default)]
     why: Option<String>,
+    /// Buttons that run a Cheat Finder step (see [`Next::op`]).
+    #[serde(default)]
+    ops: Vec<OpRow>,
     /// Goal scripts only: what to do in the Cheat Finder.
     #[serde(default)]
     finder: Option<String>,
@@ -158,6 +198,7 @@ fn rows() -> &'static [Row] {
             .lines()
             .chain(GOALS.lines())
             .chain(GAMES.lines())
+            .chain(FALLBACKS.lines())
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str::<Row>(l).ok())
             .collect()
@@ -301,8 +342,19 @@ fn next_of(row: &Row) -> Vec<Next> {
             Some(Next {
                 label: n.label.clone(),
                 target,
+                op: None,
             })
         })
+        .chain(
+            row.ops
+                .iter()
+                .filter(|o| is_finder_op(&o.op))
+                .map(|o| Next {
+                    label: o.label.clone(),
+                    target: Target::Action("run-finder-op".to_string()),
+                    op: Some(o.op.clone()),
+                }),
+        )
         .collect()
 }
 
@@ -329,7 +381,8 @@ pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
             format!("{n} of them are confirmed against a catalogue."),
         );
     }
-    if summary.installed_emulators.is_empty() {
+    if !summary.emulators_known {
+    } else if summary.installed_emulators.is_empty() {
         add("emulators", "No emulators were found yet.".to_string());
     } else {
         add(
@@ -367,6 +420,7 @@ mod tests {
             .lines()
             .chain(GOALS.lines())
             .chain(GAMES.lines())
+            .chain(FALLBACKS.lines())
             .filter(|l| !l.trim().is_empty())
             .count();
         assert_eq!(
@@ -465,8 +519,12 @@ mod tests {
         let a = answer("nes-core", &ctx(Some("nes")));
         assert!(a.facts.iter().any(|f| f.kind == FactKind::ThisMachine));
         assert!(a.facts.iter().any(|f| f.kind == FactKind::Universal));
+        let given = CollectionSummary {
+            games: Some(3),
+            ..Default::default()
+        };
         assert!(
-            about_collection(&CollectionSummary::default())
+            about_collection(&given)
                 .iter()
                 .all(|f| f.kind == FactKind::ThisMachine)
         );
@@ -552,6 +610,78 @@ mod tests {
     }
 
     #[test]
+    fn fallback_tips_keep_bigbrains_status_and_stay_with_their_game() {
+        let topic = "cheat-assistant.search-fallback";
+        let general = answer(topic, &ctx(Some("nes")));
+        assert!(!general.facts.is_empty());
+        assert!(
+            general.facts.iter().all(|f| f.kind != FactKind::ThisGame),
+            "a game's own tip must not show for no game"
+        );
+        // Some tips are only technique ideas, so the answer is not "known".
+        assert_eq!(general.confidence, Confidence::Partial);
+        let mario = answer(topic, &game("Super Mario Bros. (World)"));
+        assert!(mario.facts.iter().any(|f| f.kind == FactKind::ThisGame));
+        assert!(
+            mario
+                .facts
+                .iter()
+                .all(|f| !f.statement.contains("Mega Man"))
+        );
+        assert!(
+            mario
+                .facts
+                .iter()
+                .filter(|f| f.kind == FactKind::ThisGame)
+                .all(|f| f.evidence.is_some())
+        );
+    }
+
+    #[test]
+    fn every_offered_finder_step_is_one_the_finder_accepts() {
+        for ok in [
+            "start unknown",
+            "start exact 7",
+            "narrow decreased-by 1",
+            "narrow same",
+            "type u16",
+        ] {
+            assert!(is_finder_op(ok), "{ok}");
+        }
+        for bad in [
+            "narrow between 1 2",
+            "scan pointers",
+            "type u128",
+            "narrow decreased-by x",
+            "",
+        ] {
+            assert!(!is_finder_op(bad), "{bad}");
+        }
+        for r in rows() {
+            for o in &r.ops {
+                assert!(is_finder_op(&o.op), "{}: {}", r.id, o.op);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tip_offers_a_button_that_runs_a_step_and_a_plain_tip_does_not() {
+        let tips = answer("cheat-assistant.search-fallback", &ctx(None));
+        let runs: Vec<&str> = tips.next.iter().filter_map(|n| n.op.as_deref()).collect();
+        assert!(runs.contains(&"narrow decreased-by 1"));
+        assert!(runs.contains(&"type u16"));
+        assert!(
+            tips.next
+                .iter()
+                .filter(|n| n.op.is_some())
+                .all(|n| n.target == Target::Action("run-finder-op".into()))
+        );
+        // A page button never carries a step.
+        let page = answer("nes-core", &ctx(Some("nes")));
+        assert!(page.next.iter().all(|n| n.op.is_none()));
+    }
+
+    #[test]
     fn wizzy_is_always_called_mr_wizzy() {
         for r in rows() {
             for (at, _) in r.text.match_indices("Wizzy") {
@@ -610,12 +740,14 @@ mod tests {
     #[test]
     fn the_collection_summary_states_only_what_it_was_given() {
         let none = about_collection(&CollectionSummary::default());
-        assert_eq!(none.len(), 1);
+        assert!(none.is_empty(), "nothing given, nothing said");
         let some = about_collection(&CollectionSummary {
             games: Some(12),
             verified_games: Some(5),
+            emulators_known: true,
             installed_emulators: vec!["RetroArch".into()],
             missing_bios: vec!["PS2 BIOS".into()],
+            ..Default::default()
         });
         assert_eq!(some.len(), 4);
         assert!(some[0].statement.contains("12"));

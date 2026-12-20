@@ -2176,7 +2176,14 @@ impl StandaloneLaunchState {
                     StandaloneProcess::FsUae(p) => p.poll().is_some(),
                     StandaloneProcess::FsUaeIpfZip(p) => p.poll().is_some(),
                     StandaloneProcess::Cemu(p) => p.poll().is_some(),
-                    StandaloneProcess::Flycast(p) => p.poll().is_some(),
+                    StandaloneProcess::Flycast(p) => {
+                        let finished = p.poll().is_some();
+                        if finished {
+                            // The game closed: stop listening for its VMU.
+                            crate::vmu_link::clear();
+                        }
+                        finished
+                    }
                     StandaloneProcess::XRoar(p) => p.poll().is_some(),
                     StandaloneProcess::Azahar(p) => p.poll().is_some(),
                     StandaloneProcess::Vita3k(p) => p.poll().is_some(),
@@ -7754,6 +7761,15 @@ pub(crate) fn show_standalone_launch_action(
             None => "Launch",
         };
         ui.label(label);
+        if matches!(
+            state.tracked.as_ref().map(|(_, _, stage)| stage),
+            Some(StandaloneLaunchStage::Running(StandaloneProcess::Flycast(
+                _
+            )))
+        ) && let Some(note) = crate::vmu_link::note()
+        {
+            ui.small(note);
+        }
         match state.tracked.as_mut() {
             Some((
                 _,

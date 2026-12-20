@@ -773,6 +773,7 @@ pub(super) enum ToolPage {
     SaveContinuity,
     ViewHistory,
     LibraryViews,
+    GameCollections,
     PlatformAliases,
     DatabaseStatus,
     CheatExtras,
@@ -806,7 +807,7 @@ pub(super) enum ToolPage {
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -814,6 +815,7 @@ impl ToolPage {
         Self::SaveContinuity,
         Self::ViewHistory,
         Self::LibraryViews,
+        Self::GameCollections,
         Self::PlatformAliases,
         Self::DatabaseStatus,
         Self::CheatExtras,
@@ -855,6 +857,7 @@ impl ToolPage {
             Self::SaveContinuity => "Play sessions & save history",
             Self::ViewHistory => "Library View History",
             Self::LibraryViews => "Library Views",
+            Self::GameCollections => "Game Collections",
             Self::PlatformAliases => "Platform aliases",
             Self::DatabaseStatus => "Database status",
             Self::PatchPackagePreview => "Patch-package inspection",
@@ -901,7 +904,10 @@ impl ToolPage {
             Self::SaveContinuity => {
                 "See the play sessions EmuWiz recorded and the save snapshots it holds. Looking only: nothing is restored or changed."
             }
-            Self::LibraryViews => "Create and review saved symlink-based views of your catalogue.",
+            Self::LibraryViews => {
+                "Show your library as folders of links. Your games are not moved."
+            }
+            Self::GameCollections => "Hand-picked sets of games, such as favourites or a theme.",
             Self::ViewHistory => {
                 "Every Library View Apply or Remove EmuWiz has recorded to disk, newest first."
             }
@@ -999,6 +1005,7 @@ impl ToolPage {
             Self::MediaSets => Section::MultiDisc,
             Self::SaveContinuity => Section::Saves,
             Self::ViewHistory | Self::LibraryViews => Section::Build,
+            Self::GameCollections => Section::Games,
             Self::PlatformAliases => Section::Settings,
             Self::DatabaseStatus => Section::Settings,
             Self::PatchPackagePreview => Section::Mods,
@@ -1034,6 +1041,7 @@ impl ToolPage {
             Self::MediaSets => "Multi-disc games",
             Self::SaveContinuity => "Saves & States",
             Self::ViewHistory | Self::LibraryViews => "Organise & Export",
+            Self::GameCollections => "Games & collection",
             Self::PlatformAliases | Self::DatabaseStatus => "Settings",
             Self::PatchPackagePreview => "Tools",
             Self::ProfileSettings | Self::Graphics => "Tools",
