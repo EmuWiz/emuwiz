@@ -347,9 +347,7 @@ fn story_side(
         && let Some(code) = entry.code()
     {
         part(ui, "The code", &[code.to_string()], None);
-        if kit::secondary_button(ui, "Copy code").clicked() {
-            ui.ctx().copy_text(code.to_string());
-        }
+        crate::gui_v2::copy_button::copy_button(ui, "Copy code", code);
     }
 }
 

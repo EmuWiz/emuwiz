@@ -4131,7 +4131,23 @@ impl NativeWorkflows {
         });
         ui.add_space(8.0);
 
+        // The provider rows show real state, not "not checked": the same
+        // background readers the Artwork page uses start here, and only when
+        // they have not run yet (both are no-ops otherwise).
+        let provider_context = ui.ctx().clone();
+        self.app
+            .artwork_media
+            .es_de_media
+            .start(provider_context.clone());
+        self.app.artwork_media.es_de_media.poll();
+        if self.app.romm_ui.snapshot.is_none() && self.app.romm_ui.operation.is_none() {
+            self.app.start_romm_status_load(provider_context);
+        }
+
         let mut cards = Vec::new();
+        if let Some(page) = self.app.sources_ui.dat_sources_page.as_mut() {
+            page.take_up_background_check();
+        }
         let dat = self
             .app
             .sources_ui
@@ -4251,19 +4267,43 @@ impl NativeWorkflows {
                 SourceStatus::NeedsSetup => "No game folders are configured. Browsing remains available, but no local games are indexed yet.".into(),
                 SourceStatus::Disabled => "Configured game folders are disabled.".into(),
                 SourceStatus::Ready => format!("{} configured folder(s) are available and up to date.", enabled_sources.len()),
-                SourceStatus::NotChecked => format!("{} configured folder(s) are available; their catalogue health has not been read yet.", enabled_sources.len()),
+                SourceStatus::NotChecked => format!("{} configured folder(s) are available but have not been scanned yet. Scan them to see your games.", enabled_sources.len()),
                 SourceStatus::NeedsAttention => health_attention.clone().unwrap_or_else(|| "A recent scan needs review.".into()),
                 _ => "At least one configured path is missing or cannot be read.".into(),
-            }, nature: SourceNature::Local, action: Some("Manage local folders"), target: Some(HubAction::LocalSources), advanced: roots,
+            }, nature: SourceNature::Local, action: Some(if local_status == SourceStatus::NotChecked { "Scan folders" } else { "Manage local folders" }), target: Some(HubAction::LocalSources), advanced: roots,
         });
 
+        let (local_art_status, local_art_reason) = match self.app.artwork_media.es_de_media.state() {
+            crate::es_de_media_state::EsDeProviderState::Ready(snapshot)
+                if snapshot.indexes.iter().any(|index| !index.entries.is_empty()) =>
+            {
+                let count: usize = snapshot
+                    .indexes
+                    .iter()
+                    .map(|index| index.entries.len())
+                    .sum();
+                (
+                    SourceStatus::Ready,
+                    format!("{count} local artwork entries found and reused. Missing artwork can be filled from ScreenScraper or RomM when set up."),
+                )
+            }
+            crate::es_de_media_state::EsDeProviderState::NotStarted
+            | crate::es_de_media_state::EsDeProviderState::Loading => (
+                SourceStatus::NotChecked,
+                "Looking for artwork already in your collection.".into(),
+            ),
+            _ => (
+                SourceStatus::Ready,
+                "No local artwork found beside your games yet. Game Library still works; missing artwork can be filled from ScreenScraper or RomM when set up.".into(),
+            ),
+        };
         cards.push(ProviderCard {
             id: "local-artwork",
             group: SourceGroup::Artwork,
             name: "Local artwork & metadata".into(),
             purpose: "Reuse media and metadata already present in your local collection.".into(),
-            status: SourceStatus::NotChecked,
-            reason: "Optional local data; Game Library still works if artwork is missing.".into(),
+            status: local_art_status,
+            reason: local_art_reason,
             nature: SourceNature::Local,
             action: Some("Open Artwork"),
             target: Some(HubAction::ArtworkProviders),
@@ -4376,8 +4416,10 @@ impl NativeWorkflows {
             status: scraper_status,
             reason: scraper_reason,
             nature: SourceNature::Remote,
-            action: Some("Configure ScreenScraper"),
-            target: Some(HubAction::ArtworkProviders),
+            // Set-up is on this page, straight below (it used to send people
+            // to the Artwork page, which sent them back here).
+            action: None,
+            target: None,
             advanced: vec![
                 "provider_id=screenscraper".into(),
                 "endpoint=https://www.screenscraper.fr/api2".into(),
@@ -4447,6 +4489,19 @@ impl NativeWorkflows {
             }
             None => None,
         };
+        crate::ui::components::card(ui, |ui| {
+            egui::CollapsingHeader::new(
+                "ScreenScraper: enter your credentials, test them and see the status",
+            )
+            .default_open(!self.app.screenscraper_page.is_configured())
+            .show(ui, |ui| {
+                crate::screenscraper_page::show_screen_scraper_settings(
+                    ui,
+                    &mut self.app.screenscraper_page,
+                    self.app.screenscraper_enrichment.is_running(),
+                );
+            });
+        });
         if self.native_romm.is_open() && self.app.romm_ui.config_draft.is_some() {
             if let Some(request) = self.app.show_romm_configuration_window(ui.ctx()) {
                 self.app.handle_romm_config_request(ui.ctx(), request);
@@ -6274,8 +6329,11 @@ fn lifecycle_setup_panel(
     app: &mut ArchiveFsApp,
 ) {
     ui.heading("Emulator lifecycle health");
-    ui.label("This read-only view explains which installation is selected and who can update it. EmuWiz never runs package-manager updates here.");
-    for projection in projections {
+    ui.label("Each emulator shows every installation EmuWiz found and which one is in use. Press Use this installation to change it; EmuWiz never runs package-manager updates here.");
+    // Your own choice shows at once, before the next setup check.
+    let mut view = projections.to_vec();
+    crate::emulator_install_choice::apply(&mut view, &crate::emulator_install_choice::all());
+    for projection in &view {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
             egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -6304,21 +6362,23 @@ fn lifecycle_setup_panel(
             if projection.installations.is_empty() {
                 ui.label("Not installed");
             }
-            for installation in &projection.installations {
-                ui.push_id(
-                    ("installation", format!("{:?}", installation.exact_binding)),
-                    |ui| {
-                        ui.group(|ui| {
-                    let marker = if installation.selected {
-                        " · Currently selected"
-                    } else {
-                        ""
-                    };
-                    ui.label(format!(
-                        "{}{}",
-                        installation_type_label(installation.installation_type),
-                        marker
-                    ));
+            let installations = &projection.installations;
+            crate::ui::page_kit::card_grid(
+                ui,
+                ("installations", &projection.emulator_id),
+                340.0,
+                installations.len(),
+                |ui, index| {
+                    let installation = &installations[index];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(installation_type_label(installation.installation_type));
+                        if installation.selected {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(110, 200, 140),
+                                "Currently selected",
+                            );
+                        }
+                    });
                     ui.label(format!(
                         "Version: {} · Updates: {}",
                         installation.version.version.as_deref().unwrap_or("unknown"),
@@ -6326,6 +6386,11 @@ fn lifecycle_setup_panel(
                     ));
                     if let Some(path) = lifecycle_executable_path(&installation.exact_binding) {
                         ui.label(format!("Executable: {}", path.display()));
+                    } else if let archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp {
+                        app_id,
+                    } = &installation.exact_binding
+                    {
+                        ui.label(format!("Flatpak app: {app_id}"));
                     }
                     ui.label(format!(
                         "Health: {} · Launch: {}",
@@ -6343,10 +6408,11 @@ fn lifecycle_setup_panel(
                             .unwrap_or("Latest version unknown")
                     ));
                     ui.label(installation.launch_support.label());
+                    if projection.emulator_id == "xemu" {
+                        ui.label(xemu_drive_note(&installation.exact_binding));
+                    }
                     let launchable = lifecycle_choice_is_launchable(&installation.launch_support);
                     if !installation.selected
-                        && let Some(path) = lifecycle_executable_path(&installation.exact_binding)
-                        && let Some(emulator) = overridable_emulator(&projection.emulator_id)
                         && ui
                             .add_enabled(launchable, egui::Button::new("Use this installation"))
                             .on_disabled_hover_text(
@@ -6354,52 +6420,23 @@ fn lifecycle_setup_panel(
                             )
                             .clicked()
                     {
-                        app.emulator_readiness
-                            .choose_program(emulator, Some(path.to_path_buf()));
-                        ui.label("Selection saved through the existing emulator setup backend. Refresh to inspect it again.");
-                    }
-                    // RetroArch keeps its own installation choice (the sidecar
-                    // launch discovery honours); only native programs qualify.
-                    if !installation.selected
-                        && projection.emulator_id == "RetroArch"
-                        && let archivefs_core::emulator_lifecycle::ExactBinding::NativeExecutable {
-                            path,
-                        } = &installation.exact_binding
-                        && ui
-                            .add_enabled(launchable, egui::Button::new("Use this installation"))
-                            .on_disabled_hover_text(
-                                "EmuWiz cannot launch this installation, so it cannot be chosen.",
-                            )
-                            .clicked()
-                    {
-                        app.emulator_readiness
-                            .retroarch_installation_picker
-                            .start(Some(path.clone()), ui.ctx().clone());
-                        ui.label("Saving this RetroArch choice. Launches use only this program with its own settings; RetroArch settings are not changed. Refresh to inspect it again.");
+                        choose_installation(app, ui.ctx().clone(), &projection.emulator_id, installation);
                     }
                     ui.collapsing("Advanced details", |ui| {
                         ui.label(format!("Ownership: {}", ownership_label(installation.ownership_category)));
                         ui.label(format!("Channel: {:?} · Version source: {:?}", installation.channel, installation.version.source));
                         match &installation.exact_binding {
-                            archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } => {
-                                ui.label(format!("Flatpak app ID: {app_id}"));
+                            archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { .. } => {
                                 ui.label("Update using Flatpak; EmuWiz does not run that update.");
                             }
-                            archivefs_core::emulator_lifecycle::ExactBinding::ManagedInstall { manifest_path, executable_path } => {
+                            archivefs_core::emulator_lifecycle::ExactBinding::ManagedInstall { manifest_path, .. } => {
                                 ui.label(format!("Manifest: {}", manifest_path.display()));
-                                ui.label(format!("Executable: {}", executable_path.display()));
                             }
-                            _ => {
-                                if let Some(path) = lifecycle_executable_path(&installation.exact_binding) {
-                                    ui.label(format!("Executable: {}", path.display()));
-                                }
-                            }
+                            _ => {}
                         }
                     });
-                        });
-                    },
-                );
-            }
+                },
+            );
             });
         });
     }
@@ -6436,6 +6473,9 @@ fn lifecycle_primary_state_label(
     }
     if installation_count > 1 && !has_selection {
         return "Multiple installs · choose one";
+    }
+    if installation_count > 1 && has_selection {
+        return "Multiple installs · one selected";
     }
     match state {
         archivefs_core::emulator_lifecycle::LifecycleState::Missing => "Detected",
@@ -6549,6 +6589,47 @@ fn update_status_label(status: archivefs_core::emulator_update::UpdateStatus) ->
         ChannelMismatch => "Channel mismatch",
         ComparisonUnsupported => "Cannot compare versions",
         Offline => "Offline",
+    }
+}
+
+/// Each xemu setup has its own virtual hard drive, and Xbox saves are inside
+/// it, so the card says which drive this installation uses.
+fn xemu_drive_note(binding: &archivefs_core::emulator_lifecycle::ExactBinding) -> &'static str {
+    match binding {
+        archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { .. } => {
+            "Xbox drive and saves: the Flatpak's own (~/.var/app/app.xemu.xemu)"
+        }
+        _ => {
+            "Xbox drive and saves: the program's own (~/.local/share/xemu/xemu), or the Flatpak's if this is a wrapper for it"
+        }
+    }
+}
+
+/// Records the player's choice of installation. One click: the choice is saved
+/// in the shared installation file every page reads, and for emulators that
+/// already had their own program setting that setting follows it.
+fn choose_installation(
+    app: &mut ArchiveFsApp,
+    context: egui::Context,
+    emulator_id: &str,
+    installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
+) {
+    let Some(choice) =
+        crate::emulator_install_choice::Choice::for_binding(&installation.exact_binding)
+    else {
+        return;
+    };
+    crate::emulator_install_choice::set(emulator_id, Some(choice));
+    let path =
+        lifecycle_executable_path(&installation.exact_binding).map(|path| path.to_path_buf());
+    if emulator_id == "RetroArch" {
+        if let Some(path) = path {
+            app.emulator_readiness
+                .retroarch_installation_picker
+                .start(Some(path), context);
+        }
+    } else if let Some(emulator) = overridable_emulator(emulator_id) {
+        app.emulator_readiness.choose_program(emulator, path);
     }
 }
 

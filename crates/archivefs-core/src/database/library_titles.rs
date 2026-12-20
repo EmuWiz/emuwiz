@@ -1,0 +1,295 @@
+//! Changing the title EmuWiz shows for a game, and nothing else.
+//!
+//! For a game whose file cannot be renamed (one read in place from a
+//! collection archive) the library title is the only name there is to change.
+//! No file, folder, archive member, save, artwork or identity is touched: only
+//! `display_name` and its search form.
+//!
+//! Every change is recorded in a receipt file, written before the database is,
+//! holding each old title. Undo reads it. A row whose title has changed again
+//! since is left alone, both ways, so an interrupted apply is safe to undo.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::Database;
+
+/// Folder beside the rename journals that holds the title receipts.
+const RECEIPT_FOLDER: &str = "title-changes";
+const MAX_TITLE_CHARS: usize = 200;
+
+/// Where receipts are kept in the app's data folder.
+pub fn default_title_receipt_dir() -> crate::Result<PathBuf> {
+    Ok(crate::app_dirs::data_dir()?.join(RECEIPT_FOLDER))
+}
+
+/// Where a new title came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TitleOrigin {
+    /// A catalogue name proved against the game's own bytes.
+    VerifiedCatalogue(String),
+    /// A catalogue name the person accepted without it being proved against
+    /// the file. A title only: it never makes the game's identity verified.
+    SuggestedCatalogue(String),
+    /// Typed, or made by the person's own rename rule.
+    Manual,
+}
+
+/// One title the person asked to change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TitleRequest {
+    pub path: PathBuf,
+    /// The title the person was shown; a different one now is not overwritten.
+    pub seen_title: String,
+    pub new_title: String,
+    pub origin: TitleOrigin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleChange {
+    pub archive_id: i64,
+    pub path: PathBuf,
+    pub old_title: String,
+    pub old_search: String,
+    pub new_title: String,
+    pub origin: TitleOrigin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TitleState {
+    /// Written before the database change; a crash can leave it like this.
+    Applying,
+    Applied,
+    Undone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleReceipt {
+    pub id: String,
+    pub created_at_unix: u64,
+    pub state: TitleState,
+    pub changes: Vec<TitleChange>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitleApplied {
+    pub receipt_id: Option<String>,
+    pub changed: usize,
+    /// Games left alone, each with why in plain words.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitleUndone {
+    pub restored: usize,
+    /// Changed again since, so left as they are.
+    pub kept: usize,
+}
+
+/// The title as it would be stored, or why it cannot be.
+pub fn clean_new_title(title: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        Err("A title cannot be empty.".into())
+    } else if title.chars().any(char::is_control) {
+        Err("A title cannot contain line breaks or control characters.".into())
+    } else if title.chars().count() > MAX_TITLE_CHARS {
+        Err(format!(
+            "A title can be up to {MAX_TITLE_CHARS} characters."
+        ))
+    } else {
+        Ok(title.to_string())
+    }
+}
+
+fn search_form(title: &str) -> String {
+    crate::safe_mount_name(title.replace('/', " ")).to_lowercase()
+}
+
+fn receipt_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.json"))
+}
+
+fn save_receipt(dir: &Path, receipt: &TitleReceipt) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not record the change: {e}"))?;
+    let text = serde_json::to_string_pretty(receipt).map_err(|e| e.to_string())?;
+    crate::atomic_write_text(&receipt_path(dir, &receipt.id), &text)
+        .map_err(|e| format!("Could not record the change: {e}"))
+}
+
+/// Every readable receipt, newest first.
+pub fn title_receipts(dir: &Path) -> Vec<TitleReceipt> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut receipts: Vec<TitleReceipt> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .filter_map(|text| serde_json::from_str(&text).ok())
+        .collect();
+    receipts.sort_by(|a, b| (b.created_at_unix, &b.id).cmp(&(a.created_at_unix, &a.id)));
+    receipts
+}
+
+impl Database {
+    /// Changes the shown titles of `requests` as one undoable change.
+    pub fn apply_title_changes(
+        &mut self,
+        dir: &Path,
+        requests: &[TitleRequest],
+    ) -> Result<TitleApplied, String> {
+        let mut done = TitleApplied::default();
+        let mut changes = Vec::new();
+        for request in requests {
+            let skip = |why: &str| (request.path.clone(), why.to_string());
+            let new_title = match clean_new_title(&request.new_title) {
+                Ok(title) => title,
+                Err(why) => {
+                    done.skipped.push(skip(&why));
+                    continue;
+                }
+            };
+            let Some(archive_id) = self
+                .find_archive_id_by_absolute_path(&request.path)
+                .map_err(|e| e.to_string())?
+            else {
+                done.skipped.push(skip("It is no longer in the library."));
+                continue;
+            };
+            let installed: bool = self
+                .connection
+                .query_row(
+                    "SELECT archive_kind = 'installed_game' FROM archives WHERE id = ?1",
+                    [archive_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if installed {
+                // A library load takes its title from the install record.
+                done.skipped.push(skip(
+                    "An installed game takes its title from its installation.",
+                ));
+                continue;
+            }
+            let current: Option<(String, String)> = self
+                .connection
+                .query_row(
+                    "SELECT display_name, normalized_name FROM archives WHERE id = ?1",
+                    [archive_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match current {
+                Some((old, _)) if old != request.seen_title => done
+                    .skipped
+                    .push(skip("Its title changed since it was shown.")),
+                Some((old, _)) if old == new_title => {}
+                Some((old_title, old_search)) => changes.push(TitleChange {
+                    archive_id,
+                    path: request.path.clone(),
+                    old_title,
+                    old_search,
+                    new_title,
+                    origin: request.origin.clone(),
+                }),
+                None => done.skipped.push(skip("It is no longer in the library.")),
+            }
+        }
+        if changes.is_empty() {
+            return Ok(done);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let mut receipt = TitleReceipt {
+            id: format!("titles-{}-{}", now.as_nanos(), std::process::id()),
+            created_at_unix: now.as_secs(),
+            state: TitleState::Applying,
+            changes,
+        };
+        save_receipt(dir, &receipt)?;
+        let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
+        for change in &receipt.changes {
+            done.changed += set_title(
+                &transaction,
+                change.archive_id,
+                &change.old_title,
+                &change.new_title,
+                &search_form(&change.new_title),
+            )?;
+        }
+        transaction.commit().map_err(|e| e.to_string())?;
+        receipt.state = TitleState::Applied;
+        // The titles are changed and the receipt that undoes them is on disk;
+        // failing to mark it finished must not report the change as failed.
+        let _ = save_receipt(dir, &receipt);
+        done.receipt_id = Some(receipt.id);
+        Ok(done)
+    }
+
+    /// Puts back the titles one receipt changed.
+    pub fn undo_title_changes(&mut self, dir: &Path, id: &str) -> Result<TitleUndone, String> {
+        let mut receipt = title_receipts(dir)
+            .into_iter()
+            .find(|receipt| receipt.id == id)
+            .ok_or("That change is no longer recorded.")?;
+        if receipt.state == TitleState::Undone {
+            return Err("That change has already been undone.".into());
+        }
+        let mut undone = TitleUndone::default();
+        let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
+        for change in &receipt.changes {
+            let restored = set_title(
+                &transaction,
+                change.archive_id,
+                &change.new_title,
+                &change.old_title,
+                &change.old_search,
+            )?;
+            undone.restored += restored;
+            undone.kept += 1 - restored.min(1);
+        }
+        transaction.commit().map_err(|e| e.to_string())?;
+        receipt.state = TitleState::Undone;
+        save_receipt(dir, &receipt)?;
+        Ok(undone)
+    }
+}
+
+/// Sets the title only while it is still `from`. The scan cache follows, so a
+/// cached rescan shows the same title.
+fn set_title(
+    connection: &rusqlite::Connection,
+    archive_id: i64,
+    from: &str,
+    to: &str,
+    search: &str,
+) -> Result<usize, String> {
+    let changed = connection
+        .execute(
+            "UPDATE archives SET display_name = ?1, normalized_name = ?2 \
+             WHERE id = ?3 AND display_name = ?4",
+            params![to, search, archive_id, from],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 1 {
+        connection
+            .execute(
+                "UPDATE scan_fingerprints SET display_name = ?1, normalized_name = ?2 \
+                 WHERE (source_folder_id, relative_path) = \
+                     (SELECT source_folder_id, relative_path FROM archives WHERE id = ?3) \
+                 AND display_name = ?4",
+                params![to, search, archive_id, from],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+#[path = "library_titles_tests.rs"]
+mod tests;

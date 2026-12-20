@@ -671,6 +671,14 @@ pub(crate) fn show_screen_scraper_settings(
 
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Credentials").strong());
+        ui.label("ScreenScraper asks every program that uses it to identify itself with a developer ID and password. Enter the ones you were given, then press Test connection. Your own ScreenScraper user ID and password are optional and give you higher daily limits.");
+        if ui
+            .link("Open screenscraper.fr (free account and developer details)")
+            .clicked()
+        {
+            ui.ctx()
+                .open_url(egui::OpenUrl::new_tab("https://screenscraper.fr/"));
+        }
         if state.file_mode {
             ui.label("EmuWiz-managed private secrets/screenscraper.env under the EmuWiz config folder: Save creates an owner-only secrets directory (0700) and file (0600); the parent config folder keeps its permissions. Contents are plaintext to this account and root. Protect or exclude backups; Forget cannot erase old SSD blocks or backup copies.");
             ui.checkbox(

@@ -2020,6 +2020,10 @@ impl super::App {
             self.duckstation_history.ensure_fresh(ui.ctx(), true);
         }
 
+        if scoped_game.is_none() && self.title_history.show(ui, None) {
+            self.game_rename.reload_pending = true;
+        }
+
         // RetroArch cheat files (Cheat Finder): Undo runs here, through the
         // existing exact-match rollback.
         if scoped_game.is_none() {
@@ -2034,9 +2038,6 @@ impl super::App {
             super::history_system_choices::show(ui, self);
         }
 
-        if trainer_scope_available && let Some(workflows) = self.native_workflows.as_mut() {
-            workflows.show_scummvm_trainer_history(ui, game_path.as_deref());
-        }
         if scoped_game.is_none() {
             let open_cheats = self
                 .native_workflows
@@ -2054,8 +2055,18 @@ impl super::App {
             }
         }
 
+        // Specialised record types (ScummVM trainers, bezels) share one fold
+        // instead of each getting its own prominent section. It starts open so
+        // these records are never hidden; the player can fold it away.
         if let Some(workflows) = self.native_workflows.as_mut() {
-            workflows.show_bezel_history(ui, scoped_game.is_none());
+            egui::CollapsingHeader::new("Specialised records (ScummVM trainers, bezels)")
+                .default_open(true)
+                .show(ui, |ui| {
+                    if trainer_scope_available {
+                        workflows.show_scummvm_trainer_history(ui, game_path.as_deref());
+                    }
+                    workflows.show_bezel_history(ui, scoped_game.is_none());
+                });
         }
 
         // Keep recovery navigation after the existing receipts so opening

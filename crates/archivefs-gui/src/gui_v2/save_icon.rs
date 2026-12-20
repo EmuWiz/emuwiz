@@ -74,6 +74,15 @@ pub(super) fn placeholder(ui: &mut egui::Ui, system: &str, name: &str) {
         90 + ((hue / 4200) % 80) as u8,
     );
     ui.painter().rect_filled(rect, 8.0, colour);
+    // A console with a recognisable storage device shows that device.
+    if let Some(look) = super::card_picture::CardLook::for_system(system) {
+        super::card_picture::paint(ui.painter(), rect, look);
+        response.on_hover_text(format!(
+            "This {system} save has no picture of its own: {}.",
+            look.label()
+        ));
+        return;
+    }
     let letters: String = name
         .chars()
         .filter(|c| c.is_alphanumeric())

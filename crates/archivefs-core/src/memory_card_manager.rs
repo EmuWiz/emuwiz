@@ -25,13 +25,18 @@ use std::path::{Path, PathBuf};
 pub mod backup;
 pub mod discovery;
 pub mod external_tools;
+pub mod foreign_save;
+pub mod gamecube;
+pub mod n64_pak;
 mod ps1;
 mod ps2;
 mod ps2_icon;
+mod psv_ps2;
 pub mod restore;
 #[cfg(test)]
 mod restore_tests;
 pub mod retention;
+pub mod seen_cards;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod vmu;

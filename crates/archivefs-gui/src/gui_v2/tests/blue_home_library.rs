@@ -707,7 +707,7 @@ fn library_header_and_filter_row_fit_at_150_percent_scale() {
     // The three actions are reachable: drawn, or inside Quick actions.
     let strings = text(&layout);
     assert!(
-        (has(&strings, "Rescan Library") && has(&strings, "Add New Folder"))
+        (has(&strings, "Search for Games") && has(&strings, "Add New Folder"))
             || has(&strings, "Quick actions"),
         "no way to rescan or add folders: {strings:?}"
     );

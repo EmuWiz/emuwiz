@@ -93,6 +93,8 @@ pub mod caprice32_setup;
 pub mod cemu_command;
 pub mod cemu_execution;
 pub mod cemu_readiness;
+#[cfg(test)]
+mod chosen_installation_argv_tests;
 pub mod desmume_command;
 pub mod desmume_execution;
 pub mod desmume_profile;
@@ -681,10 +683,10 @@ pub use xemu_command::{
     build_xemu_command_plan,
 };
 pub use xemu_execution::{
-    LaunchedXemuProcess, XemuChoice, XemuLaunchCommandFacts, XemuLaunchExecutionError,
+    LaunchedXemuProcess, XemuChoice, XemuInstall, XemuLaunchCommandFacts, XemuLaunchExecutionError,
     XemuLaunchExitReport, XemuLaunchPreflightError, XemuLaunchPreflightErrorKind,
     XemuLaunchRequest, XemuLaunchSpawnError, launch_xemu_from_zip, preflight_and_launch_xemu,
-    preflight_xemu_launch, spawn_xemu, xemu_choice, xemu_for_disc,
+    preflight_xemu_launch, spawn_xemu, xemu_choice, xemu_for_disc, xemu_installs,
 };
 pub use xenia_command::{
     XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, XeniaCommandPlan, XeniaCommandSelection,

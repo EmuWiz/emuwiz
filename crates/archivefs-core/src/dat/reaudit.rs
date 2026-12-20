@@ -72,6 +72,13 @@ pub struct PoolCatalogue {
     pub source_id: String,
     pub display_name: String,
     pub sha256: String,
+    /// How authoritative its names are for naming: 0 for the primary
+    /// providers (No-Intro, Redump), 1 for the others, 2 added when the list
+    /// is a variant (Flux, Bitstream, ...). Lower names the game when
+    /// catalogues name one exact file differently.
+    pub rank: u8,
+    /// Lower-case file extensions of the entries the list holds.
+    pub kinds: BTreeSet<String>,
 }
 
 /// At most this many catalogues are matched together for one system. A
@@ -385,6 +392,23 @@ pub fn plan_reaudit_for_game(
     Ok(plan_from_rows(rows, catalogues, true))
 }
 
+/// [`plan_reaudit_for_game`] for several library games, read once.
+pub fn plan_reaudit_for_games(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    archive_ids: &BTreeSet<i64>,
+) -> Result<ReauditPlan, String> {
+    let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    for id in archive_ids {
+        rows.extend(
+            db.saved_dat_evidence_status_for(catalogues, *id)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(plan_from_rows(rows, catalogues, true))
+}
+
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
@@ -501,9 +525,16 @@ pub struct FirstMatchScope<'a> {
     /// Only this library game. The person chose it, so it is read wherever
     /// it is, and although an earlier run listed it in no catalogue.
     pub game: Option<i64>,
+    /// Only these library games, chosen by the person (so read wherever they
+    /// are). Unlike `game`, a game already listed in no catalogue of the
+    /// current set, unchanged since, is not read again.
+    pub games: Option<&'a BTreeSet<i64>>,
     /// Plan games on network and archive-mounted storage too: only for a
     /// person who then confirms [`ReauditPlan::remote_included`].
     pub include_remote: bool,
+    /// Also plan games inside archive mounts (Ratarmount) that are backed by
+    /// local archives. Real network storage and other FUSE mounts stay out.
+    pub archive_mounts: bool,
 }
 
 /// Games that wait for the same reason on the same system.
@@ -542,6 +573,10 @@ pub struct FirstMatchPlan {
     /// Games without a saved result that cannot be matched now, by system
     /// and reason, in a stable order.
     pub waiting: Vec<FirstMatchWaiting>,
+    /// The same games one by one: `(system if known, reason)` per library id.
+    pub waiting_games: BTreeMap<i64, (Option<String>, FirstMatchWait)>,
+    /// The games counted in [`Self::not_listed`], by library id.
+    pub not_listed_games: BTreeSet<i64>,
     /// Games already checked against every catalogue of their system's
     /// current catalogue set and listed in none, unchanged since. Not read.
     pub not_listed: usize,
@@ -651,7 +686,7 @@ impl FirstMatchPlan {
 /// `Library::with_history_retiring` in the GUI, which applies the same two
 /// rules). Reads EmuWiz's own rename journals beside the database and, for
 /// rows of removed sources only, whether their old path still exists.
-fn old_location_rows(
+pub(crate) fn old_location_rows(
     db: &Database,
     database_path: &Path,
     archives: &[crate::PersistedArchive],
@@ -751,10 +786,19 @@ pub fn plan_first_matching_in(
     let old_locations = old_location_rows(&db, database_path, &archives)?;
     archives.retain(|archive| {
         let old = old_locations.contains(&archive.id);
-        if old && scope.game.is_none_or(|only| only == archive.id) {
+        if old
+            && scope.game.is_none_or(|only| only == archive.id)
+            && scope.games.is_none_or(|only| only.contains(&archive.id))
+        {
             first.old_locations += 1;
         }
         !old
+    });
+    // Archive mounts backed by local archives, looked at once for this plan.
+    let archive_mounts = scope.archive_mounts.then(|| {
+        let mut mounts = super::archive_mounts::ArchiveMounts::load();
+        mounts.probe(std::time::Duration::from_secs(3));
+        mounts
     });
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
@@ -766,16 +810,19 @@ pub fn plan_first_matching_in(
             .and_then(crate::canonical_platform_for_alias);
         if scope.platform.is_some_and(|only| platform != Some(only))
             || scope.game.is_some_and(|only| archive.id != only)
+            || scope.games.is_some_and(|only| !only.contains(&archive.id))
         {
             continue;
         }
         let saved_here = saved.get(&archive.id);
         // A game with any saved result that cannot be planned now is left to
         // the re-check; it is not "waiting" for a first match.
+        let game_id = archive.id;
         let mut wait = |key: (Option<String>, FirstMatchWait)| {
             if saved_here.is_some() {
                 first.already_checked += 1;
             } else {
+                first.waiting_games.insert(game_id, key.clone());
                 *waiting.entry(key).or_insert(0) += 1;
             }
         };
@@ -792,17 +839,27 @@ pub fn plan_first_matching_in(
                 &mut first.not_eligible,
             )
         });
-        let (source_id, catalogue_name, catalogue_sha, pool) = match catalogue {
+        let (source_id, catalogue_name, catalogue_sha, pool, kinds) = match catalogue {
             Ok(Choice::One {
                 source_id,
                 name,
                 sha256,
-            }) => (source_id.clone(), name.clone(), sha256.clone(), Vec::new()),
+                kinds,
+            }) => (
+                source_id.clone(),
+                name.clone(),
+                sha256.clone(),
+                Vec::new(),
+                kinds.clone(),
+            ),
             Ok(Choice::Set { pool, set_sha256 }) => (
                 catalogue_set_key(platform),
                 format!("{} catalogues for {platform}", pool.len()),
                 set_sha256.clone(),
                 pool.clone(),
+                pool.iter()
+                    .flat_map(|c| c.kinds.iter().cloned())
+                    .collect::<BTreeSet<String>>(),
             ),
             Err(why) => {
                 wait((Some(platform.to_string()), why.clone()));
@@ -815,6 +872,14 @@ pub fn plan_first_matching_in(
             sources.contains(&source_id) || pool.iter().any(|c| sources.contains(&c.source_id))
         }) {
             first.already_checked += 1;
+            continue;
+        }
+        // Nothing is read when no installed catalogue of the system could
+        // match this kind of file (a hard-disk image or an Amiga archive when
+        // the lists hold floppy images only): it waits as 'no catalogue
+        // available', with the import action, instead of costing a read.
+        if no_catalogue_lists_kind(&archive.absolute_path, &kinds) {
+            wait((Some(platform.to_string()), FirstMatchWait::NoCatalogue));
             continue;
         }
         // Disconnected storage, a deleted file, or a row the last scan found
@@ -839,15 +904,25 @@ pub fn plan_first_matching_in(
             })
         {
             first.not_listed += 1;
+            first.not_listed_games.insert(archive.id);
             continue;
         }
         // Last, so what is left out here is exactly what including it reads.
-        let include_remote = scope.include_remote || scope.game.is_some();
+        let include_remote = scope.include_remote
+            || scope.game.is_some()
+            || scope.games.is_some()
+            || archive_mounts
+                .as_ref()
+                .is_some_and(|mounts| mounts.readable(&archive.absolute_path));
         let cost = remote_cost(&archive.absolute_path, include_remote);
         let remote = cost.is_some();
         let size_bytes = cost.or(archive.size_bytes).or(on_disk.map(|m| m.len()));
         if remote && !include_remote {
             first.remote_skipped.add(size_bytes.unwrap_or(0));
+            first.waiting_games.insert(
+                archive.id,
+                (Some(platform.to_string()), FirstMatchWait::RemoteStorage),
+            );
             *waiting
                 .entry((Some(platform.to_string()), FirstMatchWait::RemoteStorage))
                 .or_insert(0) += 1;
@@ -912,6 +987,7 @@ enum Choice {
         source_id: String,
         name: String,
         sha256: String,
+        kinds: BTreeSet<String>,
     },
     /// Two or more, sorted by source id; `set_sha256` is their
     /// [`crate::database::CatalogueSet`] digest.
@@ -972,6 +1048,7 @@ fn catalogues_for(
                 source_id,
                 name,
                 sha256,
+                kinds: rom_kinds(&resolved),
             });
         }
         Err(CatalogueResolveError::NoCatalogueForPlatform { .. }) => {
@@ -1018,10 +1095,14 @@ fn catalogues_for(
             not_eligible.push((platform.to_string(), name, why));
             continue;
         }
+        let rank = naming_rank(resolved.ecosystem, &name);
+        let kinds = rom_kinds(&resolved);
         pool.push(PoolCatalogue {
             source_id,
             display_name: name,
             sha256,
+            rank,
+            kinds,
         });
     }
     pool.sort_by(|a, b| a.source_id.cmp(&b.source_id));
@@ -1035,6 +1116,7 @@ fn catalogues_for(
                 source_id: only.source_id,
                 name: only.display_name,
                 sha256: only.sha256,
+                kinds: only.kinds,
             })
         }
         _ => {
@@ -1579,7 +1661,10 @@ impl Seen {
 }
 
 const LISTED_MORE_THAN_ONCE: &str = " lists it more than once, or only in part";
-const CATALOGUES_DISAGREE: &str = "The catalogues disagree: ";
+/// A new wording on purpose: a disagreement saved before catalogues that name
+/// one exact file differently were settled by hash is not a definitive answer
+/// now, so those games are read once more.
+const CATALOGUES_DISAGREE: &str = "The catalogues name it differently: ";
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
@@ -1677,7 +1762,118 @@ enum Settled {
     Unsettled(String),
 }
 
-fn settle(seen: &[Seen], names: &[String]) -> Settled {
+/// The lower-case extensions of the entries a catalogue lists.
+fn rom_kinds(resolved: &ResolvedCatalogue) -> BTreeSet<String> {
+    resolved
+        .parsed
+        .games
+        .iter()
+        .flat_map(|game| &game.roms)
+        .filter_map(|rom| {
+            Path::new(&rom.name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// File kinds that hold a whole installed game or a set of disks and that no
+/// floppy or cartridge list covers: when a system's lists name none of them,
+/// reading such a file can only end undecided. Other kinds are never refused
+/// here: a list may name a ROM `.gb` where the file is `.gbc`, and matching
+/// is by content.
+const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
+    "hdf", "lha", "lzh", "dim", "xdf", "d88", "d77", "hdm", "2hd",
+];
+
+/// Whether `path` is of a kind no catalogue of its system lists (see
+/// [`KINDS_NEEDING_THEIR_OWN_LIST`]); `kinds` are the extensions the lists
+/// hold. An empty set (a list read no entries) refuses nothing.
+pub(crate) fn no_catalogue_lists_kind(path: &Path, kinds: &BTreeSet<String>) -> bool {
+    let Some(ext) = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if kinds.is_empty() {
+        return false;
+    }
+    if ext == "zip" {
+        // Only the directory at the end of the zip is read, not its members.
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        let Ok(zip) = zip::ZipArchive::new(std::io::BufReader::new(file)) else {
+            return false;
+        };
+        let mut seen = false;
+        for name in zip.file_names() {
+            // A member name that cannot be read is not judged: read the file.
+            let Ok(name) = name else {
+                return false;
+            };
+            let Some(member) = Path::new(&*name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            else {
+                return false;
+            };
+            if kinds.contains(&member) || !KINDS_NEEDING_THEIR_OWN_LIST.contains(&member.as_str()) {
+                return false;
+            }
+            seen = true;
+        }
+        return seen;
+    }
+    KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext)
+}
+
+/// See [`PoolCatalogue::rank`].
+fn naming_rank(ecosystem: super::model::DatEcosystem, name: &str) -> u8 {
+    use super::model::DatEcosystem as E;
+    let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
+    base + 2 * u8::from(name.contains('('))
+}
+
+/// When every catalogue that named the file matched it by SHA-1 or SHA-256 on
+/// the same read, the file is one exact dump whatever each list calls it: the
+/// names differ by naming convention, not identity. Then the catalogue of the
+/// best rank names it. Two equally ranked catalogues that name it differently
+/// stay a disagreement.
+fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
+    let mut best: Option<(u8, usize, &str)> = None;
+    let mut tied = false;
+    for (index, answer) in seen.iter().enumerate() {
+        match answer {
+            Seen::Verified(identity) => {
+                let DatVerificationState::VerifiedSingleMatch { algorithm } =
+                    &identity.verification_state
+                else {
+                    return None;
+                };
+                let name = identity.canonical.canonical_dat_name.as_deref()?;
+                if !["SHA-1", "SHA-256"].contains(&algorithm.as_str()) {
+                    return None;
+                }
+                let rank = *ranks.get(index)?;
+                match best {
+                    Some((r, _, other)) if r == rank => tied |= other != name,
+                    Some((r, ..)) if r < rank => {}
+                    _ => {
+                        best = Some((rank, index, name));
+                        tied = false;
+                    }
+                }
+            }
+            Seen::Probable(_) => return None,
+            _ => {}
+        }
+    }
+    best.filter(|_| !tied).map(|(_, index, _)| index)
+}
+
+fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     if let Some((index, Seen::Unsettled(why))) = seen
         .iter()
         .enumerate()
@@ -1701,6 +1897,23 @@ fn settle(seen: &[Seen], names: &[String]) -> Settled {
         })
         .collect();
     let distinct: BTreeSet<&Option<String>> = named.iter().map(|(_, name)| *name).collect();
+    if !distinct.contains(&None)
+        && distinct.len() > 1
+        && !one_release(seen)
+        && let Some(best) = best_named_by_exact_hash(seen, ranks)
+    {
+        let Seen::Verified(identity) = &seen[best] else {
+            unreachable!("only a verified answer is chosen");
+        };
+        let others_same_read = seen.iter().all(|s| match s {
+            Seen::Verified(other) => same_read(other, identity),
+            _ => true,
+        });
+        if !others_same_read {
+            return Settled::Unsettled("The file changed while it was being checked".into());
+        }
+        return Settled::Match(vec![best]);
+    }
     if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
             "{CATALOGUES_DISAGREE}{}",
@@ -2005,6 +2218,7 @@ fn run_pool_set(
         settled_notes: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
+    let ranks: Vec<u8> = group.pool.iter().map(|c| c.rank).collect();
     let remote: BTreeSet<i64> = set
         .iter()
         .filter(|item| item.remote)
@@ -2110,7 +2324,7 @@ fn run_pool_set(
     let mut not_listed = Vec::new();
     for (id, seen) in &screen.seen {
         let path = rows[id].clone();
-        match settle(seen, &names) {
+        match settle(seen, &names, &ranks) {
             Settled::Match(verified) => {
                 for index in verified {
                     to_save.entry(index).or_default().insert(*id, path.clone());

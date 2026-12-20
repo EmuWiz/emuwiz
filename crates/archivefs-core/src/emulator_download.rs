@@ -144,6 +144,66 @@ pub const EMULATOR_DOWNLOAD_CATALOGUE: &[EmulatorDownloadSpec] = &[
         installed_binary: "amiberry.AppImage",
     },
     EmulatorDownloadSpec {
+        id: "flycast",
+        display_name: "Flycast",
+        profile_name: "Flycast",
+        distribution: EmulatorDistribution::GithubAppImage,
+        official_project: "Flycast",
+        project_url: "https://github.com/flyinghead/flycast",
+        github_api_url: Some("https://api.github.com/repos/flyinghead/flycast/releases/latest"),
+        flatpak_id: None,
+        asset_prefix: Some("flycast-"),
+        installed_binary: "flycast.AppImage",
+    },
+    EmulatorDownloadSpec {
+        id: "cemu",
+        display_name: "Cemu",
+        profile_name: "Cemu",
+        distribution: EmulatorDistribution::GithubAppImage,
+        official_project: "Cemu",
+        project_url: "https://github.com/cemu-project/Cemu",
+        github_api_url: Some("https://api.github.com/repos/cemu-project/Cemu/releases/latest"),
+        flatpak_id: None,
+        asset_prefix: Some("Cemu-"),
+        installed_binary: "cemu.AppImage",
+    },
+    EmulatorDownloadSpec {
+        id: "rmg",
+        display_name: "RMG",
+        profile_name: "RMG",
+        distribution: EmulatorDistribution::GithubAppImage,
+        official_project: "Rosalie's Mupen GUI",
+        project_url: "https://github.com/Rosalie241/RMG",
+        github_api_url: Some("https://api.github.com/repos/Rosalie241/RMG/releases/latest"),
+        flatpak_id: None,
+        asset_prefix: Some("RMG-Portable-Linux64-"),
+        installed_binary: "rmg.AppImage",
+    },
+    EmulatorDownloadSpec {
+        id: "snes9x",
+        display_name: "Snes9x",
+        profile_name: "Snes9x",
+        distribution: EmulatorDistribution::GithubAppImage,
+        official_project: "Snes9x",
+        project_url: "https://github.com/snes9xgit/snes9x",
+        github_api_url: Some("https://api.github.com/repos/snes9xgit/snes9x/releases/latest"),
+        flatpak_id: None,
+        asset_prefix: Some("Snes9x-"),
+        installed_binary: "snes9x.AppImage",
+    },
+    EmulatorDownloadSpec {
+        id: "mgba",
+        display_name: "mGBA",
+        profile_name: "mGBA",
+        distribution: EmulatorDistribution::GithubAppImage,
+        official_project: "mGBA",
+        project_url: "https://github.com/mgba-emu/mgba",
+        github_api_url: Some("https://api.github.com/repos/mgba-emu/mgba/releases/latest"),
+        flatpak_id: None,
+        asset_prefix: Some("mGBA-"),
+        installed_binary: "mgba.AppImage",
+    },
+    EmulatorDownloadSpec {
         id: "dolphin",
         display_name: "Dolphin",
         profile_name: "Dolphin",
@@ -1401,7 +1461,7 @@ fn io_error(error: io::Error) -> DownloadError {
     DownloadError::Io(error.to_string())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(bytes);
     hash.finalize()
@@ -1553,8 +1613,66 @@ mod tests {
             "xemu",
             "scummvm",
             "shadps4",
+            "flycast",
+            "cemu",
+            "rmg",
+            "snes9x",
+            "mgba",
         ] {
             assert!(emulator_download_spec(id).is_some(), "missing {id}");
+        }
+    }
+
+    #[test]
+    fn the_newer_appimage_emulators_resolve_to_exactly_one_linux_asset() {
+        // Asset names as these projects publish them (checked by BigBrain's
+        // release survey, 2026-12-17); a source tarball or ARM build beside
+        // the AppImage must not make the choice ambiguous.
+        for (id, repo, names) in [
+            (
+                "flycast",
+                "flyinghead/flycast",
+                &[
+                    "flycast-x86_64-2.7.AppImage",
+                    "flycast-aarch64-2.7.AppImage",
+                ][..],
+            ),
+            (
+                "cemu",
+                "cemu-project/Cemu",
+                &["Cemu-2.6-x86_64.AppImage", "Cemu-2.6-macos.dmg"][..],
+            ),
+            (
+                "rmg",
+                "Rosalie241/RMG",
+                &[
+                    "RMG-Portable-Linux64-v0.9.1.AppImage",
+                    "RMG-Portable-Windows64-v0.9.1.zip",
+                ][..],
+            ),
+            (
+                "snes9x",
+                "snes9xgit/snes9x",
+                &["Snes9x-1.63-x86_64.AppImage", "snes9x-1.63-win32-x64.zip"][..],
+            ),
+            (
+                "mgba",
+                "mgba-emu/mgba",
+                &["mGBA-0.10.5-appimage-x64.appimage", "mGBA-0.10.5-win64.7z"][..],
+            ),
+        ] {
+            let spec = emulator_download_spec(id).unwrap();
+            let assets: Vec<ReleaseAsset> = names
+                .iter()
+                .map(|name| ReleaseAsset {
+                    name: (*name).into(),
+                    download_url: format!("https://github.com/{repo}/releases/download/x/{name}"),
+                    digest: None,
+                })
+                .collect();
+            let chosen = select_x86_64_asset(spec, &assets)
+                .unwrap_or_else(|error| panic!("{id}: {error:?}"));
+            assert_eq!(chosen.name, names[0], "{id}");
         }
     }
 

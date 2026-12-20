@@ -1,4 +1,4 @@
-//! "Your game folders": the page behind Rescan Library, Add New Folder and
+//! "Your game folders": the page behind Search for Games, Add New Folder and
 //! Manage Existing Folders. Each folder shows how many games it holds, whether
 //! it can be reached now (a drive that is not plugged in is said so plainly),
 //! and when it was last scanned, with a rescan for that folder alone.
@@ -148,7 +148,7 @@ impl App {
                 self.go(Route::LibraryFolders);
                 self.pick_and_add_folder();
             }
-            QuickTarget::Pending(_) => {}
+            QuickTarget::CleanUp | QuickTarget::Pending(_) => {}
         }
     }
 
@@ -211,7 +211,7 @@ impl App {
             ui,
             "Manage Existing Folders",
             "The folders EmuWiz looks in for your games.",
-            Some("Rescan Library"),
+            Some("Search for Games"),
         ) && !busy
         {
             self.quick_target(QuickTarget::Rescan);

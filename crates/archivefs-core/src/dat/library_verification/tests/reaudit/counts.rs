@@ -1,0 +1,99 @@
+//! The collection counts add up and move as games are checked.
+use super::first_matching::inputs_for;
+use super::*;
+use crate::dat::bulk_verify::verify_games;
+use crate::dat::collection_counts::{CollectionCounts, WaitingFor, collection_counts};
+use std::collections::BTreeSet;
+
+fn counts(f: &Fixture) -> CollectionCounts {
+    f.sized();
+    let registry = f.registry();
+    collection_counts(&f.db, inputs_for(&registry, f)).unwrap()
+}
+
+/// Games 1 and 2 are in the catalogue, 3 is not, 4 is a NES game with no
+/// catalogue installed, 5 has no known system.
+fn library() -> Fixture {
+    let f = Fixture::new();
+    f.write_games_dat(2, "v1");
+    f.add(1, "g0000.tap", Some(&body(0)), Some("ZX Spectrum"));
+    f.add(2, "g0001.tap", Some(&body(1)), Some("ZX Spectrum"));
+    f.add(
+        3,
+        "other.tap",
+        Some(b"not in any catalogue"),
+        Some("ZX Spectrum"),
+    );
+    f.add(4, "x.nes", Some(b"nes game"), Some("NES"));
+    f.add(5, "mystery.bin", Some(b"?"), None);
+    f
+}
+
+#[test]
+fn unchecked_games_are_ready_or_waiting_for_a_stated_reason() {
+    let f = library();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.current_games, 5);
+    assert_eq!(c.historical_records, 0);
+    assert_eq!(c.verified, 0);
+    assert_eq!(c.ready_to_check, 3);
+    assert_eq!(c.waiting.get(&WaitingFor::Catalogue), Some(&1));
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), Some(&1));
+    assert_eq!(c.unplaced, 0);
+}
+
+#[test]
+fn checking_moves_games_out_of_ready_and_the_parts_still_add_up() {
+    let f = library();
+    f.sized();
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([1, 2, 3, 4, 5]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.verified, 2);
+    assert_eq!(c.checked_no_match, 1);
+    assert_eq!(c.ready_to_check, 0);
+    assert_eq!(c.unchecked(), 2, "the NES game and the unknown system wait");
+}
+
+#[test]
+fn archive_records_are_current_games_plus_historical_records() {
+    let f = library();
+    let c = counts(&f);
+    assert_eq!(c.archive_records, c.current_games + c.historical_records);
+}
+
+#[test]
+fn every_system_adds_up_and_names_why_games_wait() {
+    let f = library();
+    let c = counts(&f);
+    assert!(c.is_consistent());
+    let spectrum = &c.by_system["ZX Spectrum"];
+    assert_eq!(spectrum.current_games, 3);
+    assert_eq!(spectrum.ready_to_check, 3);
+    let nes = &c.by_system["NES"];
+    assert_eq!(nes.waiting.get(&WaitingFor::Catalogue), Some(&1));
+    let none = &c.by_system["(no system)"];
+    assert_eq!(none.waiting.get(&WaitingFor::SystemKnown), Some(&1));
+}
+
+#[test]
+fn a_3ds_installer_is_named_as_one_and_other_reasons_keep_their_words() {
+    use crate::dat::collection_counts::unsettled_text;
+    let raw = "Format not represented by this catalogue or unsupported container";
+    assert!(unsettled_text(raw, "cia").contains("3DS installer package"));
+    assert!(!unsettled_text(raw, "gbc").contains("3DS"));
+    assert!(
+        unsettled_text("The catalogues name it differently: A says x", "n64")
+            .contains("catalogues")
+    );
+}

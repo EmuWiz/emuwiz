@@ -472,6 +472,9 @@ fn one_of_the_players_own_game_folders_is_never_listed_as_an_installation() {
 /// checked the same way before its file's count is changed here: it must
 /// not be able to plan a change to an installed game.
 const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
+    // Counts the games a list of extras could name, for a card that plans no change; read-only,
+    // excludes archive_kind 'installed_game', and the card's apply path writes only the catalogue setup.
+    ("dat/extras_lists.rs", 1),
     // Test-only helpers that list a scratch library's scanned games to build rule games.
     // (3 with the ignored scale benchmark, which reads a scratch library.)
     ("dat/rom_organisation/name_sources.rs", 3),
@@ -486,6 +489,8 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/collections.rs", 6),
     ("database/confirmed_folders.rs", 1),
     ("database/dat_current.rs", 8),
+    // Read-only, by archive id: the saved archive-member identity.
+    ("database/member_key.rs", 1),
     ("database/discovery_import.rs", 4),
     ("database/forget_missing.rs", 7),
     ("database/missing_cleanup.rs", 9),
@@ -497,8 +502,18 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/restore.rs", 2),
     // Counts games that vanished at once to hold back removals; installed games excluded.
     ("database/storage_away.rs", 1),
+    // Combine Records and Clean Up: every statement reads or removes rows BY ID, for a pair that
+    // classification produced and that `still_a_pair` re-read in the same transaction: classify
+    // never puts an installed_game record on either side, and `still_a_pair` refuses a pair
+    // where either record has archive_kind 'installed_game'. Statements: the pair re-read (3),
+    // the twin's path/name/date sub-selects for the copies (4, by twin id), the delete of the
+    // old record (1) and Undo's collision checks (3, read only).
+    ("database/combine_records.rs", 11),
     // Read-only count of games per system for the Catalogues page; it plans nothing.
     ("database/library_platforms.rs", 1),
+    // Title-only changes: every statement reads BY ID; an installed game is refused before
+    // any change (a library load takes its title from the install record).
+    ("database/library_titles.rs", 3),
     ("database/tosec_disk_identity.rs", 1),
     ("lib.rs", 1),
 ];
@@ -948,4 +963,35 @@ fn a_repeated_failed_upgrade_keeps_one_backup() {
     let backups = crate::database::inspect_upgrade_backups(&path).unwrap();
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(Path::new(&backups[0].backup_path).is_file());
+}
+
+/// A library another writer holds is refused before any backup is made, however
+/// often the upgrade is tried.
+#[test]
+fn an_upgrade_that_cannot_write_makes_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite3");
+    without_the_path_index(&path);
+    let backups = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("schema-31-before-32")
+            })
+            .count()
+    };
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for _ in 0..3 {
+        assert!(crate::upgrade_library_database(&path).is_err());
+    }
+    assert_eq!(backups(), 0);
+    other.execute_batch("ROLLBACK").unwrap();
+    drop(other);
+    crate::upgrade_library_database(&path).unwrap();
+    assert!(backups() > 0, "it upgrades once the writer has let go");
 }

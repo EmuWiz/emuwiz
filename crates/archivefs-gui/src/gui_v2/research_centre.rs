@@ -4,6 +4,10 @@
 //! Start is pressed, and only Mega Drive has the disassembler and emulator tools so far: other
 //! systems are shown as not supported instead of pretending.
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 
 use archivefs_core::rosetta_bridge::JobRequest;
 use eframe::egui;
@@ -15,6 +19,9 @@ use crate::ui::theme::blue;
 
 /// Most games listed at once (the filter narrows the rest).
 const MAX_LISTED: usize = 60;
+/// Most archived games prepared for one run. Each is opened only when the run starts, one after the other, so a large
+/// library is never opened up front.
+const MAX_ARCHIVED_PER_RUN: usize = 12;
 const MODES: [(&str, &str, &str); 3] = [
     (
         "independent",
@@ -43,6 +50,22 @@ pub(super) struct Form {
     /// Same budget for every model in a comparison; empty = each profile's own.
     pub minutes: String,
     pub turns: String,
+    /// Plain game files the person picked by hand (for games that cannot be opened from their archive).
+    pub manual: Vec<PathBuf>,
+    /// Plain files waiting for the archived games to be prepared.
+    pending_plain: Vec<String>,
+    /// Archived games are being prepared on a worker thread: its answer, and the flag that cancels it.
+    staging: Option<(Receiver<Staged>, Arc<AtomicBool>)>,
+    /// The prepared copies/mounts of archived games; kept while the research runs, then released.
+    prepared: Vec<archivefs_core::zip_cartridge_stage::StagedCartridge>,
+}
+
+/// What the worker thread preparing archived games answers.
+struct Staged {
+    cancelled: bool,
+    ready: Vec<archivefs_core::zip_cartridge_stage::StagedCartridge>,
+    /// (title, plain reason) for every game that could not be prepared.
+    skipped: Vec<(String, String)>,
 }
 
 impl Default for Form {
@@ -55,6 +78,10 @@ impl Default for Form {
             filter: String::new(),
             minutes: String::new(),
             turns: String::new(),
+            manual: Vec::new(),
+            pending_plain: Vec::new(),
+            staging: None,
+            prepared: Vec::new(),
         }
     }
 }
@@ -85,6 +112,46 @@ pub(super) fn research_system_of(game: &super::library::Game) -> Option<&'static
         return Some("snes");
     }
     None
+}
+
+/// Which research system can take this library game from inside a ZIP or 7z, if any. Judged by what the archive is and the
+/// game's platform only (nothing is opened here, so a library of thousands costs nothing); the one game file inside is
+/// found when the research starts. RAR and the other archive kinds are not offered because no staging exists for them.
+pub(super) fn archived_research_system_of(game: &super::library::Game) -> Option<&'static str> {
+    use archivefs_core::ArchiveKind;
+    let kind = ArchiveKind::from_storage(&game.archive.archive_kind)?;
+    if !matches!(kind, ArchiveKind::Zip | ArchiveKind::SevenZip) {
+        return None;
+    }
+    let system = SYSTEMS.iter().find(|s| s.2 == game.platform)?;
+    let path = game.archive.absolute_path.as_path();
+    (archivefs_core::zip_cartridge_stage::is_zipped_cartridge_request(path, &game.platform)
+        || archivefs_core::archive_mount_stage::is_archive_mount_request(path, &game.platform))
+    .then_some(system.0)
+}
+
+/// Prepares the one game file inside `archive` as an ordinary file, exactly as Play does (a ZIP's single ROM is copied to
+/// a private temporary folder, a 7z is mounted read-only). The archive is never written. Reads only that archive.
+pub(super) fn stage_archived(
+    archive: &Path,
+    platform: &str,
+) -> Result<archivefs_core::zip_cartridge_stage::StagedCartridge, String> {
+    use archivefs_core::zip_cartridge_stage::StageZipError;
+    let result =
+        if archivefs_core::zip_cartridge_stage::is_zipped_cartridge_request(archive, platform) {
+            archivefs_core::zip_cartridge_stage::stage_zip_cartridge_for_launch(archive, platform)
+        } else {
+            archivefs_core::archive_mount_stage::stage_archive_mount_for_launch(
+                archive,
+                platform,
+                |_| true,
+            )
+        };
+    result.map_err(|e| match e {
+        StageZipError::NotApplicable => "this kind of archive cannot be opened for research".into(),
+        StageZipError::Refused(why) => why,
+        StageZipError::NotAccepted => "the archive is not the file that was chosen".into(),
+    })
 }
 
 fn system_label(id: &str) -> &'static str {
@@ -120,6 +187,7 @@ impl App {
     pub(super) fn research_centre(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.rosetta.drain(&ctx);
+        self.finish_staging(&ctx);
         let mut open_setup = false;
         if let Err(message) = self.rosetta.bridge.clone() {
             kit::card_frame(ui, |ui| {
@@ -138,6 +206,11 @@ impl App {
                     open_setup = true;
                 }
             });
+            // The automated tools being unavailable never hides what else can be done.
+            ui.add_space(kit::GAP);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.research_coverage_panel(ui));
             if open_setup {
                 self.open_ai_providers();
             }
@@ -253,22 +326,11 @@ impl App {
                 }
             }
         });
-        let others: Vec<&str> = r
-            .systems
-            .iter()
-            .filter(|(id, supported, _)| !*supported || !SYSTEMS.iter().any(|s| s.0 == id))
-            .map(|(id, _, _)| id.as_str())
-            .collect();
-        if !others.is_empty() {
-            wrapped(
-                ui,
-                format!("Not supported yet: {}.", others.join(", ")),
-                kit::SMALL,
-            );
-        }
+        self.research_coverage_panel(ui);
+        let r = &mut self.rosetta;
         wrapped(
             ui,
-            "Choose the system above. Only systems with a disassembler and emulator tools can be researched; the others are not wired in yet.",
+            "Choose a system above for automated investigation. Every other system is listed below with the best help available.",
             kit::SMALL,
         );
 
@@ -356,40 +418,78 @@ impl App {
             .iter()
             .filter(|g| research_system_of(g) == Some(system.as_str()))
             .collect();
+        let archived: Vec<_> = library
+            .games
+            .iter()
+            .filter(|g| archived_research_system_of(g) == Some(system.as_str()))
+            .collect();
         let others = library
             .games
             .iter()
-            .filter(|g| research_system_of(g).is_none() && g.platform == platform)
+            .filter(|g| {
+                research_system_of(g).is_none()
+                    && archived_research_system_of(g).is_none()
+                    && g.platform == platform
+            })
             .count();
         let shown: Vec<_> = mega
             .iter()
+            .chain(archived.iter())
             .filter(|g| wanted.is_empty() || g.title.to_lowercase().contains(&wanted))
             .take(MAX_LISTED)
             .collect();
         wrapped(
             ui,
             format!(
-                "{} {label} game file(s) in your library; {} ticked.",
+                "{} {label} game file(s) and {} game(s) inside ZIP or 7z archives in your library; {} ticked.",
                 mega.len(),
+                archived.len(),
                 self.rosetta.research.chosen_games.len()
             ),
             kit::SMALL,
         );
-        if others > 0 {
+        if !archived.is_empty() {
             wrapped(
                 ui,
                 format!(
-                    "{others} {label} game(s) inside archives are not listed: research needs a plain game file for now."
+                    "A game inside an archive is opened only when you press Start, one at a time, as an ordinary file. The archive is never changed. Up to {MAX_ARCHIVED_PER_RUN} per run."
                 ),
                 kit::SMALL,
             );
         }
-        if mega.is_empty() {
+        if others > 0 {
             wrapped(
                 ui,
-                format!("No plain {label} game files in your library yet."),
+                format!(
+                    "{others} {label} game(s) are not listed: they are in a kind of archive (RAR or similar) that cannot be opened for research yet. You can pick the game file yourself below."
+                ),
+                kit::SMALL,
+            );
+        }
+        if mega.is_empty() && archived.is_empty() {
+            wrapped(
+                ui,
+                format!("No {label} game files in your library yet."),
                 kit::BODY,
             );
+        }
+        if ui.button("Pick a game file myself...").clicked()
+            && let Some(file) = rfd::FileDialog::new().pick_file()
+            && !self.rosetta.research.manual.contains(&file)
+        {
+            self.rosetta.research.manual.push(file);
+        }
+        let mut remove = None;
+        for (i, file) in self.rosetta.research.manual.iter().enumerate() {
+            ui.horizontal(|ui| {
+                wrapped(ui, format!("Picked: {}", file.display()), kit::SMALL);
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            self.rosetta.research.manual.remove(i);
         }
         for g in shown {
             let mut on = self.rosetta.research.chosen_games.contains(&g.archive.id);
@@ -423,7 +523,12 @@ impl App {
         } else {
             &["Pause", "Stop"]
         };
-        if !running {
+        if let Some((_, cancel)) = &self.rosetta.research.staging {
+            wrapped(ui, "Preparing the archived games...", kit::BODY);
+            if ui.button("Cancel").clicked() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        } else if !running {
             if kit::primary_button(ui, "Start research").clicked() {
                 self.start_research(ctx);
             }
@@ -444,22 +549,86 @@ impl App {
     pub(super) fn start_research(&mut self, ctx: &egui::Context) {
         let library = self.library.clone();
         let r = &mut self.rosetta;
-        let games: Vec<String> = library
+        if r.research.staging.is_some() {
+            return r.note("Still preparing archived games; wait or press Cancel.");
+        }
+        let system = r.research.system.clone();
+        let chosen = |g: &&super::library::Game| r.research.chosen_games.contains(&g.archive.id);
+        let mut games: Vec<String> = library
             .games
             .iter()
-            .filter(|g| {
-                r.research.chosen_games.contains(&g.archive.id)
-                    && research_system_of(g) == Some(r.research.system.as_str())
-            })
+            .filter(chosen)
+            .filter(|g| research_system_of(g) == Some(system.as_str()))
             .map(|g| g.archive.absolute_path.display().to_string())
             .collect();
-        let documented = r.research.mode == "documented";
-        if games.is_empty() {
+        games.extend(r.research.manual.iter().map(|p| p.display().to_string()));
+        let archived: Vec<(String, PathBuf, String)> = library
+            .games
+            .iter()
+            .filter(chosen)
+            .filter(|g| archived_research_system_of(g) == Some(system.as_str()))
+            .take(MAX_ARCHIVED_PER_RUN)
+            .map(|g| {
+                (
+                    g.title.clone(),
+                    g.archive.absolute_path.clone(),
+                    g.platform.clone(),
+                )
+            })
+            .collect();
+        let too_many = library
+            .games
+            .iter()
+            .filter(chosen)
+            .filter(|g| archived_research_system_of(g) == Some(system.as_str()))
+            .count()
+            .saturating_sub(MAX_ARCHIVED_PER_RUN);
+        if too_many > 0 {
+            r.note(format!(
+                "Only the first {MAX_ARCHIVED_PER_RUN} archived games are used in one run; {too_many} left out."
+            ));
+        }
+        if games.is_empty() && archived.is_empty() {
             return r.note("Tick at least one game first.");
         }
-        if !documented && r.research.chosen_profiles.is_empty() {
+        if r.research.mode != "documented" && r.research.chosen_profiles.is_empty() {
             return r.note("Choose at least one AI model first.");
         }
+        if archived.is_empty() {
+            return self.send_research(ctx, games);
+        }
+        // Archived games are prepared one at a time on a worker thread (never the window's), and can be cancelled.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let (flag, repaint) = (cancel.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut out = Staged {
+                cancelled: false,
+                ready: Vec::new(),
+                skipped: Vec::new(),
+            };
+            for (title, path, platform) in archived {
+                if flag.load(Ordering::Relaxed) {
+                    out.cancelled = true;
+                    break;
+                }
+                match stage_archived(&path, &platform) {
+                    Ok(staged) => out.ready.push(staged),
+                    Err(why) => out.skipped.push((title, why)),
+                }
+            }
+            let _ = tx.send(out);
+            repaint.request_repaint();
+        });
+        r.research.staging = Some((rx, cancel));
+        r.research.pending_plain = games;
+        r.note("Preparing the archived games...");
+    }
+
+    /// Sends the research job for these game files.
+    fn send_research(&mut self, ctx: &egui::Context, games: Vec<String>) {
+        let r = &mut self.rosetta;
+        let documented = r.research.mode == "documented";
         let parse = |s: &str| s.trim().parse::<u32>().ok().filter(|n| *n > 0);
         let request = JobRequest {
             system: r.research.system.clone(),
@@ -474,6 +643,42 @@ impl App {
             max_turns: parse(&r.research.turns),
         };
         r.start(ctx, request);
+    }
+
+    /// Takes the answer of the archived-game preparation, then starts the research; releases the prepared games once the
+    /// research is over.
+    fn finish_staging(&mut self, ctx: &egui::Context) {
+        let answer = self
+            .rosetta
+            .research
+            .staging
+            .as_ref()
+            .and_then(|(rx, _)| rx.try_recv().ok());
+        if let Some(done) = answer {
+            let r = &mut self.rosetta;
+            r.research.staging = None;
+            for (title, why) in &done.skipped {
+                r.note(format!(
+                    "{title} was left out: {why}. You can pick its game file yourself."
+                ));
+            }
+            let mut games = std::mem::take(&mut r.research.pending_plain);
+            games.extend(done.ready.iter().map(|s| s.path().display().to_string()));
+            r.research.prepared = done.ready;
+            if done.cancelled {
+                r.research.prepared.clear();
+                r.note("Cancelled before the research started.");
+            } else if games.is_empty() {
+                r.note("None of the ticked games could be prepared, so nothing was started.");
+            } else {
+                self.send_research(ctx, games);
+            }
+        } else if self.rosetta.research.staging.is_none()
+            && !self.rosetta.running()
+            && self.rosetta.busy == 0
+        {
+            self.rosetta.research.prepared.clear();
+        }
     }
 
     fn research_activity(&mut self, ui: &mut egui::Ui) {
