@@ -40,7 +40,6 @@ pub mod archive_mounts;
 pub mod audit;
 pub mod authority;
 pub mod auto_catalogues;
-pub mod pack_detect;
 pub mod auto_identify;
 pub mod bulk_verify;
 pub mod catalogue_recognition;
@@ -84,6 +83,7 @@ pub mod model;
 /// over the existing `set`/`dependency` engine plus MAME ROM-region role
 /// evidence. See that module's own doc for the reuse contract.
 pub mod neogeo_set;
+pub mod pack_detect;
 pub mod parser;
 pub mod parsers;
 pub mod platform_discovery;

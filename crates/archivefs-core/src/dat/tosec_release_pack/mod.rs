@@ -2032,6 +2032,120 @@ pub fn apply_selection_to_registry(
     Ok(outcome)
 }
 
+/// What replacing an older pack's registrations with a newer pack's did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SupersedeOutcome {
+    /// Older registrations removed because the newer pack holds the same
+    /// catalogue (their on/off choice, priority and platform were carried over).
+    pub replaced: usize,
+    /// Older registrations the newer pack does not hold: left exactly as they
+    /// were, never dropped on a guess.
+    pub kept: usize,
+    /// A copy of the registry as it was before the change, for Undo.
+    pub backup: Option<PathBuf>,
+}
+
+/// A catalogue's identity across releases: its raw name without the
+/// `(TOSEC-vYYYY-MM-DD ...)` marker, which is exactly what changes in an update.
+fn catalogue_identity(display_name: &str) -> String {
+    strip_tosec_version_marker(display_name)
+}
+
+/// Replaces registrations owned by `old_pack_ids` with the matching ones owned
+/// by `new_pack_id`. Only entries owned by one of those packs are considered;
+/// a user-added source or one owned by another workflow is never touched.
+pub fn supersede_pack_registrations(
+    sources: &mut DatSourcesConfig,
+    new_pack_id: &str,
+    old_pack_ids: &BTreeSet<String>,
+) -> SupersedeOutcome {
+    use std::collections::BTreeMap;
+    let mut outcome = SupersedeOutcome::default();
+    let Some(list) = sources.sources.as_mut() else {
+        return outcome;
+    };
+    let mut newer: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, entry) in list.iter().enumerate() {
+        if entry
+            .ownership
+            .imported_tosec_release_pack()
+            .is_some_and(|(pack, _)| pack == new_pack_id)
+        {
+            newer.insert(catalogue_identity(&entry.display_name), index);
+        }
+    }
+    let mut carry = Vec::new();
+    let mut remove = Vec::new();
+    for (index, entry) in list.iter().enumerate() {
+        let Some((pack, _)) = entry.ownership.imported_tosec_release_pack() else {
+            continue;
+        };
+        if !old_pack_ids.contains(pack) {
+            continue;
+        }
+        match newer.get(&catalogue_identity(&entry.display_name)) {
+            Some(&target) => {
+                carry.push((
+                    target,
+                    entry.enabled,
+                    entry.priority,
+                    entry.platform.clone(),
+                    entry.platform_set_by.clone(),
+                ));
+                remove.push(index);
+            }
+            None => outcome.kept += 1,
+        }
+    }
+    for (target, enabled, priority, platform, set_by) in carry {
+        let entry = &mut list[target];
+        if enabled.is_some() {
+            entry.enabled = enabled;
+        }
+        if priority.is_some() {
+            entry.priority = priority;
+        }
+        if platform.is_some() {
+            entry.platform = platform;
+            entry.platform_set_by = set_by;
+        }
+    }
+    outcome.replaced = remove.len();
+    for index in remove.into_iter().rev() {
+        list.remove(index);
+    }
+    outcome
+}
+
+/// [`supersede_pack_registrations`] on the saved registry, with a dated copy
+/// of the registry kept first so the change can be undone.
+pub fn supersede_in_registry(
+    registry_path: &Path,
+    new_pack_id: &str,
+    old_pack_ids: &BTreeSet<String>,
+    now_unix_seconds: u64,
+) -> Result<SupersedeOutcome, ArchiveFsError> {
+    let (mut sources, revision) =
+        crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
+    let mut outcome = supersede_pack_registrations(&mut sources, new_pack_id, old_pack_ids);
+    if outcome.replaced == 0 {
+        return Ok(outcome);
+    }
+    let backup = PathBuf::from(format!(
+        "{}.before-pack-update-{now_unix_seconds}",
+        registry_path.display()
+    ));
+    std::fs::copy(registry_path, &backup)
+        .map_err(|error| ArchiveFsError::Config(format!("{}: {error}", backup.display())))?;
+    crate::dat::sources::save_dat_sources_config_if_unchanged(registry_path, &revision, &sources)
+        .map_err(|error| match error {
+        crate::dat::sources::DatSourcesSaveError::Failed(error) => error,
+        other => ArchiveFsError::Config(other.to_string()),
+    })?;
+    outcome.backup = Some(backup);
+    Ok(outcome)
+}
+
 pub mod background;
 pub mod suggest;
 

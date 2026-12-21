@@ -31,22 +31,48 @@ impl DatSourcesPageState {
             return;
         };
         let folder = PathBuf::from(home).join("Downloads");
+        let database_path = self.database_path.clone();
+        let registry_path = self.config_path.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("catalogue-pack-detect".to_string())
             .spawn(move || {
-                let _ = sender.send(detect_packs(&folder));
+                let packs = detect_packs(&folder);
+                // Catalogues left off for want of a system switch on now that
+                // the library holds it.
+                let switched_on =
+                    reactivate_for_library(&state_path, &registry_path, database_path.as_deref());
+                let _ = sender.send((packs, switched_on));
             });
         if spawned.is_ok() {
             self.pack_detect = Some(receiver);
         }
     }
 
+    /// Records catalogues left off for a system the library lacks, and says so.
+    pub(super) fn remember_left_off_pack_catalogues(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(path) = auto_catalogues::default_state_path()
+            && let Ok(mut state) = AutoState::load(&path)
+        {
+            state.inactive_pack_ids.extend(ids.iter().cloned());
+            state.inactive_pack_ids.sort();
+            state.inactive_pack_ids.dedup();
+            let _ = state.save(&path);
+        }
+        self.update_all.pack_notice = Some(format!(
+            "{} catalogues are for systems your library does not have yet. They are registered but left off, and switch on by themselves when you add those systems. Each one can also be switched on by hand in the catalogue list.",
+            ids.len()
+        ));
+    }
+
     pub(super) fn poll_pack_detect(&mut self) -> bool {
         let Some(receiver) = self.pack_detect.as_ref() else {
             return false;
         };
-        let found = match receiver.try_recv() {
+        let (found, switched_on) = match receiver.try_recv() {
             Ok(found) => found,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -54,14 +80,19 @@ impl DatSourcesPageState {
                 return false;
             }
         };
+        self.pack_detect = None;
+        if switched_on > 0 && !self.is_dirty() && !self.is_busy() {
+            self.reload_setup();
+            self.update_all.pack_notice = Some(format!(
+                "{switched_on} catalogue(s) were switched on because your library now holds their system."
+            ));
+        }
         if self.is_busy() {
             // Try again on the next poll with the same answer.
             self.pack_detect_pending = found;
-            self.pack_detect = None;
-            return false;
+            return switched_on > 0;
         }
-        self.pack_detect = None;
-        self.act_on_detected_packs(found)
+        self.act_on_detected_packs(found) || switched_on > 0
     }
 
     /// Acts on one TOSEC and one No-Intro pack at most, newest first, and
@@ -112,4 +143,31 @@ impl DatSourcesPageState {
         }
         acted
     }
+}
+
+/// Runs the reconcile for the saved state; returns how many were switched on.
+fn reactivate_for_library(
+    state_path: &Path,
+    registry_path: &Path,
+    database_path: Option<&Path>,
+) -> usize {
+    let Ok(mut state) = AutoState::load(state_path) else {
+        return 0;
+    };
+    if state.inactive_pack_ids.is_empty() {
+        return 0;
+    }
+    let owned = super::update_all::owned_platforms(database_path);
+    let mut inactive: std::collections::BTreeSet<String> =
+        state.inactive_pack_ids.iter().cloned().collect();
+    let Ok(switched) = archivefs_core::identity_source::no_intro::reactivate_owned_pack_catalogues(
+        registry_path,
+        &mut inactive,
+        &owned,
+    ) else {
+        return 0;
+    };
+    state.inactive_pack_ids = inactive.into_iter().collect();
+    let _ = state.save(state_path);
+    switched
 }

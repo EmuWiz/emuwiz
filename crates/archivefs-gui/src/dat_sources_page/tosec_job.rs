@@ -17,8 +17,29 @@ pub(super) struct Prepared {
 
 type Staged = Result<(TosecManagedCandidate, tosec::TosecSnapshotPreview), String>;
 
+/// What a finished activation did, for the notice and the pack list.
+pub(super) struct Activated {
+    pack_id: String,
+    outcome: tosec::TosecRegistrationOutcome,
+    replaced: Option<tosec::SupersedeOutcome>,
+    older_packs: Vec<String>,
+}
+
+type NoIntroStagedParts = Result<
+    (
+        NoIntroPackImportReport,
+        Option<NoIntroPackComparison>,
+        Option<NoIntroPackDelta>,
+    ),
+    String,
+>;
+
 pub(super) enum TosecJobResult {
     Prepared(Result<Prepared, String>),
+    Activated(Box<Result<Activated, String>>),
+    NoIntroInspected(Box<Result<NoIntroPackInspection, String>>),
+    NoIntroStaged(Box<NoIntroStagedParts>),
+    NoIntroActivated(Box<Result<NoIntroPackActivationReport, String>>),
     Staged {
         from_import: bool,
         result: Box<Staged>,
@@ -205,6 +226,161 @@ impl DatSourcesPageState {
         });
     }
 
+    /// Runs `work` on a named worker; the window applies its result later.
+    pub(super) fn start_tosec_worker(
+        &mut self,
+        detail: &str,
+        work: impl FnOnce() -> TosecJobResult + Send + 'static,
+    ) {
+        if self.is_busy() {
+            self.tosec_action_error =
+                Some("Wait for the running catalogue operation to finish first.".to_string());
+            self.no_intro_action_error = self.tosec_action_error.clone();
+            return;
+        }
+        let (sender, messages) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-pack-work".to_string())
+            .spawn(move || {
+                let _ = sender.send(work());
+            });
+        if spawned.is_err() {
+            self.tosec_action_error = Some("Could not start the catalogue work.".to_string());
+            return;
+        }
+        self.tosec_job = Some(RunningTosecJob {
+            detail: detail.to_string(),
+            messages,
+        });
+    }
+
+    /// Activates the staged TOSEC snapshot off the window thread. A newer
+    /// release of a pack that is already registered replaces the older pack's
+    /// registrations (carrying over its on/off, priority and platform choices),
+    /// after a dated copy of the catalogue list is kept for Undo.
+    pub(super) fn start_tosec_activation(&mut self, pack_id: &str) {
+        self.tosec_action_error = None;
+        self.tosec_managed_error = None;
+        let Some(candidate) = self.tosec_managed_staged.clone() else {
+            self.tosec_action_error = Some(
+                "Add the selected catalogues and review the preview before you start using them."
+                    .to_string(),
+            );
+            return;
+        };
+        if candidate.snapshot.pack_id != pack_id {
+            self.tosec_action_error = Some("The prepared TOSEC pack no longer matches this selection. Add the selected catalogues again.".to_string());
+            return;
+        }
+        let expected_active = self
+            .tosec_managed_view
+            .active_sha256
+            .as_deref()
+            .map(str::to_string);
+        let older_packs: Vec<String> =
+            match self.tosec_packs.iter().find(|pack| pack.pack_id == pack_id) {
+                Some(new_pack) => self
+                    .tosec_packs
+                    .iter()
+                    .filter(|old| {
+                        old.pack_id != pack_id
+                            && matches!(
+                                tosec::suggest::compare_pack_dats(&new_pack.dats, &old.dats),
+                                tosec::suggest::PackRelation::Update { .. }
+                            )
+                    })
+                    .map(|old| old.pack_id.clone())
+                    .collect(),
+                None => Vec::new(),
+            };
+        let store = match self.tosec_managed_store() {
+            Ok(store) => store,
+            Err(error) => {
+                self.tosec_action_error = Some(error);
+                return;
+            }
+        };
+        let config_path = self.config_path.clone();
+        let pack_id = pack_id.to_string();
+        self.start_tosec_worker(
+            "Starting to use the selected catalogues. The window stays usable.",
+            move || {
+                let result = (|| -> Result<Activated, String> {
+                    store
+                        .activate(&candidate, expected_active.as_deref())
+                        .map_err(|error| error.to_string())?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or(0);
+                    let outcome = store
+                        .register_active_snapshot_to_registry(&config_path, now)
+                        .map_err(|error| error.to_string())?;
+                    let replaced = if older_packs.is_empty() {
+                        None
+                    } else {
+                        let older: BTreeSet<String> = older_packs.iter().cloned().collect();
+                        Some(
+                            tosec::supersede_in_registry(&config_path, &pack_id, &older, now)
+                                .map_err(|error| {
+                                    format!(
+                                        "The new catalogues are active, but replacing the older pack's entries failed ({error}); nothing was removed."
+                                    )
+                                })?,
+                        )
+                    };
+                    Ok(Activated {
+                        pack_id: pack_id.clone(),
+                        outcome,
+                        replaced,
+                        older_packs,
+                    })
+                })();
+                TosecJobResult::Activated(Box::new(result))
+            },
+        );
+    }
+
+    fn finish_tosec_activation(&mut self, result: Result<Activated, String>) {
+        match result {
+            Ok(done) => {
+                self.reload_registry_after_tosec_activation(done.outcome, &done.pack_id);
+                self.tosec_managed_staged = None;
+                self.tosec_managed_preview = None;
+                if let Some(replaced) = done.replaced.filter(|r| r.replaced > 0) {
+                    // The older pack records only hold inventory choices; they
+                    // go when every one of their registrations was replaced.
+                    if replaced.kept == 0 {
+                        let mut next = self.tosec_packs.clone();
+                        next.retain(|pack| !done.older_packs.contains(&pack.pack_id));
+                        if tosec::save_tosec_packs(&self.tosec_packs_path, &next).is_ok() {
+                            self.tosec_packs = next;
+                        }
+                    }
+                    let backup = replaced
+                        .backup
+                        .as_ref()
+                        .map(|path| {
+                            format!(
+                                " A copy of the previous catalogue list is kept at {}.",
+                                path.display()
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.update_all.pack_notice = Some(format!(
+                        "Updated: {} catalogues from the older pack were replaced by the new release (their on/off, priority and system choices were kept).{backup} \"Roll back\" returns to the previous release.",
+                        replaced.replaced
+                    ));
+                }
+            }
+            Err(error) => {
+                self.tosec_managed_error = Some(error.clone());
+                self.tosec_action_error = Some(error);
+            }
+        }
+        self.refresh_tosec_managed_view();
+    }
+
     pub(super) fn poll_tosec_job(&mut self) -> bool {
         let Some(job) = self.tosec_job.as_ref() else {
             return false;
@@ -226,6 +402,13 @@ impl DatSourcesPageState {
 
     fn apply_tosec_job_result(&mut self, result: TosecJobResult) {
         match result {
+            TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
+            TosecJobResult::NoIntroInspected(result) => match *result {
+                Ok(inspection) => self.no_intro_inspection = Some(inspection),
+                Err(error) => self.no_intro_action_error = Some(error),
+            },
+            TosecJobResult::NoIntroStaged(result) => self.finish_no_intro_stage(*result),
+            TosecJobResult::NoIntroActivated(result) => self.finish_no_intro_activation(*result),
             TosecJobResult::Prepared(Err(error)) => self.tosec_action_error = Some(error),
             TosecJobResult::Prepared(Ok(prepared)) => {
                 let before: BTreeSet<String> =

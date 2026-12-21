@@ -91,6 +91,65 @@ pub(crate) fn count_catalogues<'a>(
     counts
 }
 
+/// One line per catalogue that needs attention, with its technical detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttentionRow {
+    pub(crate) name: String,
+    pub(crate) reason: String,
+    pub(crate) technical: String,
+}
+
+/// The whole list's check results in a few numbers. A catalogue whose file has
+/// changed since its last check counts as not checked, never as working.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ValidationSummary {
+    pub(crate) working: usize,
+    pub(crate) with_notes: usize,
+    pub(crate) need_attention: usize,
+    pub(crate) not_checked: usize,
+    pub(crate) attention: Vec<AttentionRow>,
+}
+
+pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary {
+    let mut summary = ValidationSummary::default();
+    for row in rows {
+        if row.health_stale {
+            summary.not_checked += 1;
+            continue;
+        }
+        let reason = match row.health_state {
+            DatHealthState::Valid => {
+                summary.working += 1;
+                continue;
+            }
+            DatHealthState::ValidWithWarnings => {
+                summary.with_notes += 1;
+                continue;
+            }
+            DatHealthState::NotChecked => {
+                summary.not_checked += 1;
+                continue;
+            }
+            DatHealthState::Invalid => "Part of this catalogue could not be read",
+            DatHealthState::Unreadable => "The file or folder is missing or cannot be opened",
+        };
+        summary.need_attention += 1;
+        summary.attention.push(AttentionRow {
+            name: row.display_name.clone(),
+            reason: reason.to_string(),
+            technical: format!(
+                "{} | {} | {}",
+                row.path,
+                row.health_state.label(),
+                row.health_detail
+                    .as_deref()
+                    .unwrap_or("no further detail recorded")
+            ),
+        });
+    }
+    summary
+}
+
 /// A person-facing sentence for one source's result, and whether it failed.
 pub(crate) fn plain_result(result: &Result<ManagedDatUpdateOutcome, String>) -> (String, bool) {
     match result {
@@ -794,9 +853,44 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         if let Some(notice) = &view.pack_notice {
             ui.label(notice);
         }
+        show_validation_summary(ui, view);
         show_coverage(ui, view);
     });
     action
+}
+
+/// One plain line about every registered catalogue's last check, with the
+/// ones needing attention listed on request and their technical detail under
+/// a second, Advanced fold.
+fn show_validation_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
+    let summary = validation_summary(&view.rows);
+    if summary.working + summary.with_notes + summary.need_attention + summary.not_checked == 0 {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.strong("Catalogue checks");
+    ui.label(format!(
+        "{} working \u{b7} {} working with notes \u{b7} {} need attention \u{b7} {} not checked yet",
+        summary.working, summary.with_notes, summary.need_attention, summary.not_checked
+    ));
+    if summary.need_attention > 0 {
+        egui::CollapsingHeader::new(format!(
+            "Show the {} that need attention",
+            summary.need_attention
+        ))
+        .default_open(false)
+        .show(ui, |ui| {
+            for row in &summary.attention {
+                ui.label(format!("{}: {}.", row.name, row.reason));
+                egui::CollapsingHeader::new("Advanced details")
+                    .id_salt(&row.name)
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.weak(&row.technical);
+                    });
+            }
+        });
+    }
 }
 
 /// Every system in the library, grouped by its honest catalogue state.

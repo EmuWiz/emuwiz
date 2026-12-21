@@ -185,3 +185,34 @@ fn recommended_setup_never_adds_the_optional_libretro_lists() {
     assert!(!managed.to_lowercase().contains("libretro"), "{managed}");
     assert!(!temp.path().join("custom_dat_sources.json").exists());
 }
+
+#[test]
+fn the_validation_summary_counts_unknown_as_unchecked_and_lists_failures() {
+    let base = DatSourceRowView::default();
+    let row = |state: DatHealthState, stale: bool| {
+        let mut row = base.clone();
+        row.health_state = state;
+        row.health_stale = stale;
+        row.health_detail = Some("detail".into());
+        row
+    };
+    let rows = vec![
+        row(DatHealthState::Valid, false),
+        row(DatHealthState::Valid, true),
+        row(DatHealthState::NotChecked, false),
+        row(DatHealthState::ValidWithWarnings, false),
+        row(DatHealthState::Unreadable, false),
+    ];
+    let summary = validation_summary(&rows);
+    assert_eq!(
+        (
+            summary.working,
+            summary.with_notes,
+            summary.need_attention,
+            summary.not_checked
+        ),
+        (1, 1, 1, 2)
+    );
+    assert_eq!(summary.attention.len(), 1);
+    assert!(summary.attention[0].technical.contains("detail"));
+}
