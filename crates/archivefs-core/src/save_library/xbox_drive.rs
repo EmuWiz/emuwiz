@@ -622,34 +622,7 @@ pub fn export_save(
     }
     let mut drive = Drive::open(image)?;
     let fatx = Fatx::open(&mut drive)?;
-    let folder = |found: Option<Entry>| {
-        found
-            .filter(|e| e.directory)
-            .ok_or(XboxDriveError::NotFound)
-    };
-    let udata = folder(fatx.find(&mut drive, fatx.root_cluster, "UDATA")?)?;
-    let title = folder(fatx.find(&mut drive, udata.first_cluster, title_id)?)?;
-    let save = folder(fatx.find(&mut drive, title.first_cluster, save_id)?)?;
-    let files: Vec<Entry> = fatx
-        .list(&mut drive, save.first_cluster)?
-        .into_iter()
-        .filter(|e| !e.directory)
-        .collect();
-    let mut contents = Vec::new();
-    for file in &files {
-        // Names come from the drive: plain names only, never a path.
-        if file.name.is_empty()
-            || file.name.contains(['/', '\\', '\0'])
-            || file.name == "."
-            || file.name == ".."
-        {
-            return Err(XboxDriveError::Damaged("a file name in the save".into()));
-        }
-        contents.push((
-            file.name.clone(),
-            fatx.read_file(&mut drive, file, MAX_EXPORT_FILE)?,
-        ));
-    }
+    let contents = save_contents(&mut drive, &fatx, title_id, save_id)?;
     let target = destination.join(format!(
         "{}-{}",
         title_id.to_ascii_uppercase(),
@@ -666,6 +639,134 @@ pub fn export_save(
         out.sync_all().map_err(io)?;
     }
     Ok(target)
+}
+
+/// One save's files (name, bytes), in the drive's order.
+fn save_contents(
+    drive: &mut Drive,
+    fatx: &Fatx,
+    title_id: &str,
+    save_id: &str,
+) -> Result<Vec<(String, Vec<u8>)>, XboxDriveError> {
+    let folder = |found: Option<Entry>| {
+        found
+            .filter(|e| e.directory)
+            .ok_or(XboxDriveError::NotFound)
+    };
+    let udata = folder(fatx.find(drive, fatx.root_cluster, "UDATA")?)?;
+    let title = folder(fatx.find(drive, udata.first_cluster, title_id)?)?;
+    let save = folder(fatx.find(drive, title.first_cluster, save_id)?)?;
+    let files: Vec<Entry> = fatx
+        .list(drive, save.first_cluster)?
+        .into_iter()
+        .filter(|e| !e.directory)
+        .collect();
+    let mut contents = Vec::new();
+    for file in &files {
+        // Names come from the drive: plain names only, never a path.
+        if file.name.is_empty()
+            || file.name.contains(['/', '\\', '\0'])
+            || file.name == "."
+            || file.name == ".."
+        {
+            return Err(XboxDriveError::Damaged("a file name in the save".into()));
+        }
+        contents.push((
+            file.name.clone(),
+            fatx.read_file(drive, file, MAX_EXPORT_FILE)?,
+        ));
+    }
+    Ok(contents)
+}
+
+/// Fingerprint of one save's contents: SHA-256 over each file's name,
+/// length and bytes, in name order.
+fn save_fingerprint(
+    drive: &mut Drive,
+    fatx: &Fatx,
+    title_id: &str,
+    save_id: &str,
+) -> Result<[u8; 32], XboxDriveError> {
+    use sha2::{Digest, Sha256};
+    let mut contents = save_contents(drive, fatx, title_id, save_id)?;
+    contents.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hash = Sha256::new();
+    for (name, bytes) in contents {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    Ok(hash.finalize().into())
+}
+
+/// What putting a whole drive back would do to one save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveChange {
+    /// On the drive now, not in the backup: it would be lost.
+    Lost,
+    /// In both, with different contents: it would go back in time.
+    GoesBack,
+    /// Only in the backup: it would come back.
+    ComesBack,
+    /// Identical in both.
+    Unchanged,
+}
+
+/// One save and what a whole-drive restore would do to it. `save` is the
+/// drive's copy for `Lost`, `GoesBack` and `Unchanged`, the backup's for
+/// `ComesBack`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveRestoreLine {
+    pub save: XboxSave,
+    pub change: SaveChange,
+}
+
+/// Every save on both drives and what replacing `current` with `backup`
+/// would do to it. Each save's files are read and compared, so a save that
+/// merely kept its name and size is still seen as changed. Both images are
+/// only read.
+pub fn compare_drives(
+    current: &Path,
+    backup: &Path,
+) -> Result<Vec<DriveRestoreLine>, XboxDriveError> {
+    let now = list_saves(current)?;
+    let then = list_saves(backup)?;
+    let mut now_drive = Drive::open(current)?;
+    let now_fatx = Fatx::open(&mut now_drive)?;
+    let mut then_drive = Drive::open(backup)?;
+    let then_fatx = Fatx::open(&mut then_drive)?;
+    let same = |a: &XboxSave, b: &XboxSave| {
+        a.title_id.eq_ignore_ascii_case(&b.title_id) && a.save_id.eq_ignore_ascii_case(&b.save_id)
+    };
+    let mut lines = Vec::new();
+    for save in &now.saves {
+        let change = match then.saves.iter().find(|old| same(old, save)) {
+            None => SaveChange::Lost,
+            Some(old) => {
+                let a = save_fingerprint(&mut now_drive, &now_fatx, &save.title_id, &save.save_id)?;
+                let b = save_fingerprint(&mut then_drive, &then_fatx, &old.title_id, &old.save_id)?;
+                if a == b {
+                    SaveChange::Unchanged
+                } else {
+                    SaveChange::GoesBack
+                }
+            }
+        };
+        lines.push(DriveRestoreLine {
+            save: save.clone(),
+            change,
+        });
+    }
+    for old in &then.saves {
+        if !now.saves.iter().any(|save| same(save, old)) {
+            lines.push(DriveRestoreLine {
+                save: old.clone(),
+                change: SaveChange::ComesBack,
+            });
+        }
+    }
+    Ok(lines)
 }
 
 // ---------------------------------------------------------------------------

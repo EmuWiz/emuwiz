@@ -384,3 +384,43 @@ fn every_xemu_drive_is_read_once_and_never_while_xemu_runs() {
         assert!(found[0].listing.is_err(), "{state:?}");
     }
 }
+
+/// Putting a whole drive back names every save it touches, game by game:
+/// the one played since goes back in time, a newer save is lost, a deleted
+/// one comes back, and a save with the same name and size but different
+/// bytes is still seen as changed.
+#[test]
+fn a_whole_drive_restore_lists_every_save_it_would_change() {
+    let temp = tempdir().unwrap();
+    let (backup_disk, data) = console_drive();
+    let backup = temp.path().join("backup.qcow2");
+    backup_disk.qcow2(&backup, |_, _| {});
+    // Since the backup the Halo save was played: same size, new bytes.
+    let (mut now_disk, _) = console_drive();
+    let mut played = data.clone();
+    played[5] ^= 0xFF;
+    now_disk.cluster(7, &played[..CLUSTER as usize]);
+    let current = temp.path().join("current.img");
+    now_disk.sparse_raw(&current);
+    let lines = compare_drives(&current, &backup).unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].change, SaveChange::GoesBack);
+    assert_eq!(lines[0].save.save_name.as_deref(), Some("Campaign"));
+    // Same drive both ways: nothing changes.
+    let same = compare_drives(&backup, &backup).unwrap();
+    assert_eq!(same[0].change, SaveChange::Unchanged);
+    // A drive without the save: putting the backup back brings it back,
+    // and the other way round it would be lost.
+    let (mut empty_disk, _) = console_drive();
+    empty_disk.cluster(3, &folder(&[]));
+    let empty = temp.path().join("empty.img");
+    empty_disk.sparse_raw(&empty);
+    assert_eq!(
+        compare_drives(&empty, &backup).unwrap()[0].change,
+        SaveChange::ComesBack
+    );
+    assert_eq!(
+        compare_drives(&backup, &empty).unwrap()[0].change,
+        SaveChange::Lost
+    );
+}
