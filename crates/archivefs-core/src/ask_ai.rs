@@ -145,6 +145,10 @@ impl OpenAiChat {
             "model": self.0.model,
             "stream": false,
             "max_tokens": 500,
+            // A short piece of advice needs no hidden reasoning, which would
+            // use up the token limit before any answer. Servers that do not
+            // know the option ignore it.
+            "chat_template_kwargs": {"enable_thinking": false},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
@@ -183,15 +187,50 @@ impl OpenAiChat {
     }
 }
 
+/// Shown when the model produced no usable text.
+pub const NO_ANSWER: &str = "The AI gave no usable answer. Mr Wizzy's built-in answers still work.";
+/// Shown when the model used up its room before it got to an answer.
+pub const RAN_OUT: &str =
+    "The AI ran out of room before it gave an answer. Mr Wizzy's built-in answers still work.";
+/// Added after an answer that was stopped at the length limit.
+pub const CUT_SHORT: &str = "(The answer was cut short.)";
+
+/// The answer text without any reasoning. Reasoning normally arrives in a
+/// separate field that is never read, but some servers leave it in the text
+/// between think tags; it is removed here and never shown.
+fn without_reasoning(text: &str) -> String {
+    let mut rest = text;
+    let mut out = String::new();
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("</think>") {
+            Some(end) => rest = &rest[start + end + "</think>".len()..],
+            // Reasoning that never finished: nothing after it is an answer.
+            None => return out.trim().to_string(),
+        }
+    }
+    out.push_str(rest);
+    // A closing tag with no opening one: everything before it was reasoning.
+    match out.rfind("</think>") {
+        Some(end) => out[end + "</think>".len()..].trim().to_string(),
+        None => out.trim().to_string(),
+    }
+}
+
 fn parse_reply(bytes: &[u8]) -> Result<String, String> {
     let json: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| "The AI answer was not readable.".to_string())?;
-    json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "The AI gave an empty answer.".to_string())
+    let choice = &json["choices"][0];
+    let text = without_reasoning(choice["message"]["content"].as_str().unwrap_or(""));
+    let cut_short = choice["finish_reason"].as_str() == Some("length");
+    if text.is_empty() {
+        return Err(if cut_short { RAN_OUT } else { NO_ANSWER }.to_string());
+    }
+    Ok(if cut_short {
+        format!("{text}\n\n{CUT_SHORT}")
+    } else {
+        text
+    })
 }
 
 #[cfg(test)]
@@ -275,6 +314,55 @@ mod tests {
         assert_eq!(parse_reply(good).unwrap(), "hello");
         assert!(parse_reply(br#"{"choices":[]}"#).is_err());
         assert!(parse_reply(b"not json").is_err());
+    }
+
+    fn reply(content: &str, finish: &str, reasoning: &str) -> Vec<u8> {
+        serde_json::json!({"choices": [{
+            "finish_reason": finish,
+            "message": {"content": content, "reasoning_content": reasoning},
+        }]})
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_reply_with_only_reasoning_gives_no_answer_and_never_shows_it() {
+        let body = reply("", "stop", "secret chain of thought");
+        assert_eq!(parse_reply(&body), Err(NO_ANSWER.to_string()));
+        let body = reply("  ", "stop", "");
+        assert_eq!(parse_reply(&body), Err(NO_ANSWER.to_string()));
+    }
+
+    #[test]
+    fn running_out_of_room_before_an_answer_is_said_plainly() {
+        let body = reply("", "length", "still thinking");
+        assert_eq!(parse_reply(&body), Err(RAN_OUT.to_string()));
+        let body = reply("<think>endless", "length", "");
+        assert_eq!(parse_reply(&body), Err(RAN_OUT.to_string()));
+    }
+
+    #[test]
+    fn an_answer_stopped_at_the_limit_is_marked_as_cut_short() {
+        let body = reply("Open Emulators and pick the system", "length", "");
+        let text = parse_reply(&body).unwrap();
+        assert!(text.starts_with("Open Emulators and pick the system"));
+        assert!(text.ends_with(CUT_SHORT));
+        let whole = parse_reply(&reply("All done.", "stop", "")).unwrap();
+        assert_eq!(whole, "All done.");
+    }
+
+    #[test]
+    fn reasoning_left_in_the_text_is_removed() {
+        for (content, want) in [
+            ("<think>plan it</think>Use Set up.", "Use Set up."),
+            ("Hi. <think>aside</think> Use Set up.", "Hi.  Use Set up."),
+            ("plan it</think>\nUse Set up.", "Use Set up."),
+        ] {
+            let body = reply(content, "stop", "");
+            assert_eq!(parse_reply(&body).unwrap(), want, "{content}");
+        }
+        let only = reply("<think>just thinking</think>", "stop", "");
+        assert_eq!(parse_reply(&only), Err(NO_ANSWER.to_string()));
     }
 
     #[test]
