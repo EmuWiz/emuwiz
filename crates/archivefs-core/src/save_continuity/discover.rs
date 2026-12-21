@@ -1181,10 +1181,7 @@ fn gamecube(run: &mut Run<'_, '_>, base: &Path, emulator: &str) -> Result<(), Co
 }
 
 fn product_code_from(directory: &str) -> Option<String> {
-    let head = directory.get(..9)?;
-    let (letters, digits) = head.split_at(4);
-    (letters.bytes().all(|b| b.is_ascii_uppercase()) && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| head.to_string())
+    crate::save_library::psp_saves::product_code(directory).map(str::to_string)
 }
 
 fn sfo_folders(

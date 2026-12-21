@@ -39,6 +39,7 @@ pub mod disc_check;
 pub(crate) mod path_text;
 pub mod pre_cheat;
 pub mod preserve;
+pub mod psp_saves;
 pub mod save_evidence;
 pub mod state_fingerprint;
 pub mod state_names;

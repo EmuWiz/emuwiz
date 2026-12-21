@@ -226,7 +226,7 @@ pub fn history_for_location(
 }
 
 /// Emulators whose closure can be established by an existing, reviewed
-/// process observer: PCSX2, RetroArch and FS-UAE
+/// process observer: PCSX2, RetroArch, FS-UAE, Snes9x and PPSSPP
 /// ([`ProcScanQuiescence`]: emulator executables plus open descriptors on the
 /// save). Other emulators always report `Unknown`, so snapshot creation is
 /// refused for them; neither names alone nor the absence of an EmuWiz-tracked
@@ -238,6 +238,7 @@ pub fn snapshot_closure_supported(emulator: StateEmulator) -> bool {
             | StateEmulator::RetroArch
             | StateEmulator::FsUae
             | StateEmulator::Snes9x
+            | StateEmulator::Ppsspp
     )
 }
 
@@ -255,6 +256,15 @@ pub fn closure_binding(emulator: StateEmulator, save_path: &Path) -> DirectorySa
             .to_string(),
             profile: save_path.to_string_lossy().into_owned(),
             artifact_type: SaveArtifactType::Sram,
+        }
+    } else if emulator == StateEmulator::Ppsspp {
+        // A PSP save is a folder; PPSSPP is matched by its own program
+        // names, Flatpak id and markers (standalone, AppImage, Flatpak).
+        DirectorySaveBinding {
+            game: ResolvedSaveGame::Unique("save folder".to_string()),
+            emulator: "ppsspp".to_string(),
+            profile: save_path.to_string_lossy().into_owned(),
+            artifact_type: SaveArtifactType::PspSavedata,
         }
     } else if emulator == StateEmulator::FsUae {
         DirectorySaveBinding {
@@ -361,6 +371,20 @@ pub fn create_snapshot_observed(
     }
     let path = request.location.path.clone();
     let binding = closure_binding(emulator, &path);
+    // A PSP save is a folder: no single file to lease, so every file in it
+    // is leased while the scan runs (see `psp_saves::FolderUse`), checked
+    // again just before the copy is published.
+    if request.location.artifact_type == SaveArtifactType::PspSavedata && path.is_dir() {
+        let folder = crate::save_library::psp_saves::FolderUse {
+            observer,
+            emulator,
+            folder: path.clone(),
+        };
+        request.emulator_use = emulator_use(folder.observe(&binding));
+        return create_snapshot_checked(&request, &|| {
+            folder.observe(&binding) == EmulatorQuiescence::Closed
+        });
+    }
     match CardWriteLease::acquire(&path, None) {
         CardLeaseAttempt::Held(lease) => {
             request.emulator_use =

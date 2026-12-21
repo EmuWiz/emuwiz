@@ -196,6 +196,7 @@ mod mods_patches;
 mod nav_groups;
 mod page_memory;
 mod play_history_settings;
+mod psp_folder_restore;
 mod quick_actions;
 mod recently_played;
 mod recording_integrity;
@@ -1334,6 +1335,26 @@ impl App {
             self.saves_states.snapshots.create_job = None;
         }
     }
+    /// Reads this PSP game's disc id once, in the background; the answer is
+    /// kept until the saves are refreshed or the library changes.
+    fn ensure_psp_disc_id(&mut self, game: i64, path: &std::path::Path) {
+        use saves_states::PspDisc;
+        if self.saves_states.psp_discs.contains_key(&game) {
+            return;
+        }
+        self.saves_states.psp_discs.insert(game, PspDisc::Reading);
+        let id = self.activity.queue(
+            "Reading a PSP game's disc ID",
+            Route::Section(Section::Saves),
+            false,
+        );
+        let path = path.to_path_buf();
+        if !self.send(id, Command::PspDiscId { game, path }) {
+            self.saves_states
+                .psp_discs
+                .insert(game, PspDisc::Unreadable);
+        }
+    }
     fn start_save_tracking(&mut self, job: save_tracking::Job) {
         if self.saves_states.tracking.job.is_some() {
             return;
@@ -1361,6 +1382,18 @@ impl App {
         self.saves_states.card_restore.job = Some(id);
         if !self.send(id, Command::CardRestore(Box::new(job))) {
             self.saves_states.card_restore.job = None;
+        }
+    }
+    fn start_psp_folder_restore(&mut self, label: &'static str, job: psp_folder_restore::Job) {
+        if self.saves_states.psp_restore.job.is_some() {
+            return;
+        }
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.psp_restore.job = Some(id);
+        if !self.send(id, Command::PspFolderRestore(Box::new(job))) {
+            self.saves_states.psp_restore.job = None;
         }
     }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
@@ -1400,6 +1433,10 @@ impl App {
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
+        // A refresh or a changed library reads a PSP game's disc id again.
+        self.saves_states.psp_discs.clear();
+        // Restores of PSP save folders are read again with the saves.
+        self.saves_states.psp_restore.journals = None;
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -2833,10 +2870,26 @@ impl App {
                                         None,
                                     );
                                 }
+                                Payload::PspFolderRestore(outcome) => {
+                                    let (message, ok) =
+                                        psp_folder_restore::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
+                                }
+                                Payload::PspDiscId { game, disc_id } => {
+                                    use saves_states::PspDisc;
+                                    let message = if disc_id.is_some() {
+                                        "Disc ID read. No files were changed."
+                                    } else {
+                                        "This game's disc ID could not be read. No files were changed."
+                                    };
+                                    let disc = disc_id.map_or(PspDisc::Unreadable, PspDisc::Known);
+                                    self.saves_states.psp_discs.insert(game, disc);
+                                    self.activity.finish(id, message.into(), None);
                                 }
                                 Payload::SaveTracking(result) => {
                                     let tracking = &mut self.saves_states.tracking;
@@ -3152,6 +3205,9 @@ impl App {
                             }
                             if self.saves_states.single_file.job == Some(id) {
                                 single_file_restore::job_failed(self, &error);
+                            }
+                            if self.saves_states.psp_restore.job == Some(id) {
+                                psp_folder_restore::job_failed(self, &error);
                             }
                             if self.saves_states.snapshots.create_job == Some(id) {
                                 self.saves_states.snapshots.create_job = None;

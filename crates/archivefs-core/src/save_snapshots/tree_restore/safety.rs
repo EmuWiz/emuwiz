@@ -167,6 +167,15 @@ impl DirectoryRestorePreview {
     }
 }
 
+/// Folder saves this reviewed restore handles: a generic save folder, and a
+/// PSP save folder (one `PSP/SAVEDATA/<name>` folder, restored as a whole).
+pub fn is_directory_save(artifact_type: SaveArtifactType) -> bool {
+    matches!(
+        artifact_type,
+        SaveArtifactType::SaveDirectory | SaveArtifactType::PspSavedata
+    )
+}
+
 fn refused(reason: TreeRestoreRefusal) -> TreeRestoreError {
     TreeRestoreError::Refused(vec![reason])
 }
@@ -183,7 +192,7 @@ fn binding_check(
     if b.emulator.trim().is_empty() || b.profile.trim().is_empty() {
         return Err(refused(TreeRestoreRefusal::MissingBinding));
     }
-    if b.artifact_type != SaveArtifactType::SaveDirectory || m.artifact_type != b.artifact_type {
+    if !is_directory_save(b.artifact_type) || m.artifact_type != b.artifact_type {
         return Err(refused(TreeRestoreRefusal::WrongArtifactType));
     }
     if m.game_identity.as_ref() != Some(game) {
@@ -711,7 +720,7 @@ fn bound_journal(path: &Path) -> Result<TreeRestoreJournal, TreeRestoreError> {
     if !matches!(&record.binding.game,ResolvedSaveGame::Unique(id) if !id.trim().is_empty())
         || record.binding.emulator.trim().is_empty()
         || record.binding.profile.trim().is_empty()
-        || record.binding.artifact_type != SaveArtifactType::SaveDirectory
+        || !is_directory_save(record.binding.artifact_type)
     {
         return Err(refused(TreeRestoreRefusal::MissingBinding));
     }
@@ -904,22 +913,25 @@ pub(crate) fn verify_preserved(
     j: &TreeRestoreJournal,
     record: &SafetyRecord,
 ) -> Result<(), String> {
+    // `p` under the kept copy of `root`. A removed *file* is its own root:
+    // the rest is empty, and joining "" would add a trailing "/", which
+    // names no regular file (the kept file then always read as changed).
+    let under = |base: PathBuf, root: &Path, p: &Path| {
+        let rest = p.strip_prefix(root).unwrap();
+        if rest.as_os_str().is_empty() {
+            base.join(root)
+        } else {
+            base.join(root).join(rest)
+        }
+    };
     let source = |p: &Path| {
         if let Some(r) = record.removed.iter().find(|r| p.starts_with(r)) {
-            return j
-                .work_dir
-                .join("preserved/removed")
-                .join(r)
-                .join(p.strip_prefix(r).unwrap());
+            return under(j.work_dir.join("preserved/removed"), r, p);
         }
         if let Some(e) = j.entries.iter().find(|e| {
             e.action == EntryAction::ReplaceDirectoryWithFile && p.starts_with(&e.relative_path)
         }) {
-            return j
-                .work_dir
-                .join("preserved/dirs")
-                .join(&e.relative_path)
-                .join(p.strip_prefix(&e.relative_path).unwrap());
+            return under(j.work_dir.join("preserved/dirs"), &e.relative_path, p);
         }
         if j.displaced_files.iter().any(|f| f.relative_path == p) {
             return j.work_dir.join("preserved/displaced-files").join(p);

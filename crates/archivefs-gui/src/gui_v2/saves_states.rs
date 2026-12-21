@@ -45,6 +45,8 @@ pub(super) struct SavesStatesState {
     pub(super) snapshots: super::save_snapshots::SnapshotPanelState,
     pub(super) card_restore: super::card_restore::CardRestoreState,
     pub(super) single_file: super::single_file_restore::State,
+    /// Restores of PSP save folders (whole folder, with Undo).
+    pub(super) psp_restore: super::psp_folder_restore::State,
     /// The save restores History lists (its page state is taken while it draws).
     pub(super) history_restores: super::history_save_restores::State,
     pub(super) kept: Box<super::kept_copies::State>,
@@ -62,6 +64,8 @@ pub(super) struct SavesStatesState {
     /// (a rescan, an upgrade, a repair) means the matches and suggestions
     /// above are re-worked by a fresh inventory, never per frame.
     pub(super) matched_library: Option<usize>,
+    /// Disc ids of the PSP games whose pages were opened, read by a worker.
+    pub(super) psp_discs: std::collections::BTreeMap<i64, PspDisc>,
     /// What an unmatched save's own contents suggest, read by the worker.
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
@@ -76,6 +80,98 @@ pub(super) struct SavesStatesState {
     pub(super) cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     /// Saves the person may confirm as a game's, and those confirmed.
     pub(super) tracking: super::save_tracking::State,
+}
+
+/// What is known of a PSP game's own disc id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PspDisc {
+    Reading,
+    Known(String),
+    Unreadable,
+}
+
+/// A PSP save folder (its own PARAM.SFO named a disc ID), not a card save.
+fn psp_folder_save(record: &PersistentStateRecord) -> bool {
+    record.container_path.is_none()
+        && record
+            .game_identity
+            .iter()
+            .any(|e| e.kind == archivefs_core::game_identity::IdentityKind::PspDiscId)
+}
+
+fn is_psp(game: &Game) -> bool {
+    archivefs_core::canonical_platform_for_alias(&game.platform).unwrap_or(&game.platform) == "PSP"
+}
+
+/// The disc id the library already verified for this game, if any.
+fn verified_psp_disc(game: &Game) -> Option<&str> {
+    game.archive
+        .identity_report
+        .as_ref()
+        .and_then(|report| report.verified_psp_disc_id())
+}
+
+/// This PSP game's disc id: the library's, or read once by a worker. `None`
+/// while it is being read, or when it cannot be.
+fn psp_disc_id(app: &mut App, game: &Game) -> Option<String> {
+    if let Some(verified) = verified_psp_disc(game) {
+        return Some(verified.to_string());
+    }
+    app.ensure_psp_disc_id(game.archive.id, &game.archive.absolute_path);
+    match app.saves_states.psp_discs.get(&game.archive.id) {
+        Some(PspDisc::Known(disc)) => Some(disc.clone()),
+        _ => None,
+    }
+}
+
+const PSP_NO_DISC_ID: &str = "EmuWiz could not read this game's disc ID, so it cannot tell which PSP saves are its. PSP saves carry the disc ID of their game. Compressed games (.cso) cannot be read yet. All PSP saves are listed in the Save Centre.";
+const PSP_NO_SAVES: &str = "None of the PSP saves found carry this game's disc ID. EmuWiz looked in the save folders of PPSSPP and of RetroArch's PPSSPP core.";
+
+/// What an empty PSP game page says, once its disc id has been asked for.
+fn psp_none_found(app: &App, game: &Game) -> (&'static str, &'static str) {
+    if verified_psp_disc(game).is_some() {
+        return ("No saves found for this game", PSP_NO_SAVES);
+    }
+    match app.saves_states.psp_discs.get(&game.archive.id) {
+        Some(PspDisc::Known(_)) => ("No saves found for this game", PSP_NO_SAVES),
+        Some(PspDisc::Unreadable) => ("This game's saves could not be matched", PSP_NO_DISC_ID),
+        Some(PspDisc::Reading) | None => (
+            "Reading this game's disc ID…",
+            "Its saves are listed as soon as the disc ID is known.",
+        ),
+    }
+}
+
+/// A PPSSPP save state whose FILE NAME starts with this game's disc ID: a
+/// labelled "matched by file name" suggestion, never identity.
+fn ppsspp_state_named_for(record: &PersistentStateRecord, disc: Option<&str>) -> bool {
+    let plain = |id: &str| id.replace('-', "").to_ascii_uppercase();
+    record.emulator == StateEmulator::Ppsspp
+        && record.state_type == PersistentStateType::SaveState
+        && disc.is_some_and(|disc| {
+            record
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(archivefs_core::save_library::psp_saves::state_name_disc_id)
+                .is_some_and(|named| plain(named) == plain(disc))
+        })
+}
+
+/// A PSP save whose own PARAM.SFO names exactly this game's disc id.
+fn psp_save_matches(record: &PersistentStateRecord, disc: Option<&str>) -> bool {
+    use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
+    let plain = |id: &str| id.replace('-', "").to_ascii_uppercase();
+    record.state_type == PersistentStateType::NativeSave
+        && disc.is_some_and(|disc| {
+            record.game_identity.iter().any(|e| {
+                e.kind == IdentityKind::PspDiscId
+                    && e.status == IdentityStatus::Candidate
+                    && e.value
+                        .as_deref()
+                        .is_some_and(|id| plain(id) == plain(disc))
+            })
+        })
 }
 
 /// What an empty tab says: the kind of record it lists, in plain words.
@@ -332,6 +428,15 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
     if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder(native) {
         add_state_folder(&mut roots, folder);
     }
+    // PSP saves of every PPSSPP found and of RetroArch's PPSSPP core.
+    let psp = archivefs_core::save_library::psp_saves::savedata_roots()
+        .into_iter()
+        .chain(archivefs_core::save_library::psp_saves::state_roots());
+    for root in psp {
+        if !roots.iter().any(|known| known.path == root.path) {
+            roots.push(root);
+        }
+    }
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
             StateEmulator::Pcsx2,
@@ -416,6 +521,10 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
 
 fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     let selected_game = game_id.and_then(|id| app.library.game(id)).cloned();
+    let psp_disc = selected_game
+        .as_ref()
+        .filter(|game| is_psp(game))
+        .and_then(|game| psp_disc_id(app, game));
     let state_target = selected_game.as_ref().and_then(|game| {
         app.native_workflows.as_ref().and_then(|workflows| {
             workflows.save_state_target(game.archive.id, &game.archive.absolute_path)
@@ -436,6 +545,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            psp_disc.as_deref(),
                         )
                         .is_some()
                     })
@@ -453,6 +563,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            psp_disc.as_deref(),
                         )
                         .is_some()
                     })
@@ -470,6 +581,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            psp_disc.as_deref(),
                         )
                         .is_some()
                     })
@@ -558,18 +670,23 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 if page_kit::primary_button(ui, "Save Editor").clicked() {
                     app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
                 }
-                if page_kit::secondary_button(ui, "Memory Cards").clicked() {
+                // These tools only handle memory cards (PS1, PS2, Dreamcast);
+                // a PSP game's saves are listed on this page.
+                let cards = !selected_game.as_ref().is_some_and(is_psp);
+                if cards && page_kit::secondary_button(ui, "Memory Cards").clicked() {
                     app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
                 }
-                if page_kit::secondary_button(ui, "Open PS2 Save Vault")
-                    .on_hover_text(SAVE_VAULT_PURPOSE)
-                    .clicked()
+                if cards
+                    && page_kit::secondary_button(ui, "Open PS2 Save Vault")
+                        .on_hover_text(SAVE_VAULT_PURPOSE)
+                        .clicked()
                 {
                     app.saves_states.vault_open = true;
                 }
-                if page_kit::secondary_button(ui, "Save Manager")
-                    .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
-                    .clicked()
+                if cards
+                    && page_kit::secondary_button(ui, "Save Manager")
+                        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+                        .clicked()
                 {
                     app.go(Route::Tool(super::routes::ToolPage::SaveManager));
                 }
@@ -662,6 +779,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    psp_disc.as_deref(),
                 )
                 .is_some()
             })
@@ -673,9 +791,27 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     if let Some(game) = &selected_game {
         let targets = records
             .iter()
-            // Serial matches are display-only: never a snapshot target.
-            .filter(|record| record_belongs_to_game(record, game))
+            // Card serial matches are display-only: never a snapshot target.
+            // A PSP save folder listed here matched by its own disc ID; its
+            // backups go only back into the same folder (Core checks).
+            .filter(|record| record_belongs_to_game(record, game) || psp_folder_save(record))
             .filter_map(|record| super::save_snapshots::snapshot_target(record, game).ok())
+            // States matched by file name show their backups too.
+            .chain(
+                records
+                    .iter()
+                    .filter(|record| {
+                        game_association_listed(
+                            record,
+                            game,
+                            &app.library.games,
+                            &app.saves_states.state_names,
+                            &app.saves_states.name_matches,
+                            psp_disc.as_deref(),
+                        ) == Some(GameAssociation::MatchedByFilename)
+                    })
+                    .map(|record| super::save_snapshots::filename_target(record, game)),
+            )
             .collect();
         let key = super::save_snapshots::pre_cheat_key(game);
         super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
@@ -702,6 +838,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    psp_disc.as_deref(),
                 )
                 .is_some()
             })
@@ -743,6 +880,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    psp_disc.as_deref(),
                 )
                 .is_some()
             }) && filter_matches(record, app.saves_states.filter)
@@ -762,6 +900,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 "No saves match these filters",
                 "This does not mean your saves are missing. Clear the search and filters to see all records in this view.",
             )
+        } else if let Some(game) = selected_game.as_ref().filter(|game| is_psp(game)) {
+            psp_none_found(app, game)
         } else if selected_game.is_some() {
             (
                 "No saves found for this game",
@@ -854,10 +994,22 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            psp_disc.as_deref(),
                         )
                     });
                     if association == Some(GameAssociation::MatchedBySaveSerial) {
-                        serial_match_note(ui);
+                        serial_match_note(ui, record);
+                        if let Some(game) = &selected_game
+                            && psp_folder_save(record)
+                        {
+                            let target = super::save_snapshots::snapshot_target(record, game);
+                            super::save_snapshots::show(
+                                ui,
+                                app,
+                                record,
+                                target.as_ref().map_err(|reason| *reason),
+                            );
+                        }
                     } else if let (Some(game), Some(GameAssociation::MatchedByFilename)) =
                         (&selected_game, association)
                     {
@@ -1292,15 +1444,19 @@ pub(super) fn split_cheat_tracking(warnings: &[String]) -> (Vec<String>, Vec<Str
 }
 
 /// A serial-matched card save is shown, never acted on from the game page.
-fn serial_match_note(ui: &mut egui::Ui) {
+fn serial_match_note(ui: &mut egui::Ui, record: &PersistentStateRecord) {
     ui.strong(MATCHED_BY_SAVE_SERIAL);
     ui.label(
-        egui::RichText::new(
-            "The save's own product code matches this game's verified serial. It is not a confirmed identity. Back up or restore it through its memory card in the full Saves list.",
-        )
+        egui::RichText::new(if record.container_path.is_none() {
+            PSP_SAVE_MATCH
+        } else {
+            "The save's own product code matches this game's verified serial. It is not a confirmed identity. Back up or restore it through its memory card in the full Saves list."
+        })
         .color(theme::muted(ui)),
     );
 }
+
+const PSP_SAVE_MATCH: &str = "The disc ID recorded inside this PSP save is this game's own. That is the save's own claim, not a confirmed identity: its backups are kept under that disc ID and only ever go back into this same folder.";
 
 /// Game-page snapshot status: last result and unreadable snapshot entries.
 /// The three real counts, side by side where they fit.
@@ -1393,7 +1549,8 @@ pub(super) enum GameAssociation {
     /// The existing verified join ([`record_belongs_to_game`]).
     Confirmed,
     /// A PS1 memory-card save whose own product code equals this game's
-    /// verified PS1 serial, and no other library game's.  Display only: the
+    /// verified PS1 serial, and no other library game's; or a PSP save folder
+    /// whose PARAM.SFO names this game's own disc id.  Display only: the
     /// save's identity stays a candidate, and it never authorises snapshots,
     /// restores, overwrites or deletions (those stay on the card).
     MatchedBySaveSerial,
@@ -1473,7 +1630,7 @@ pub(super) fn game_association(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
 ) -> Option<GameAssociation> {
-    game_association_listed(record, game, library, names, &NameMatches::new())
+    game_association_listed(record, game, library, names, &NameMatches::new(), None)
 }
 
 /// As [`game_association`], taking a state's file-name match from what the
@@ -1486,12 +1643,17 @@ pub(super) fn game_association_listed(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
     found: &NameMatches,
+    psp_disc: Option<&str>,
 ) -> Option<GameAssociation> {
     use archivefs_core::save_library::state_names::FilenameMatch;
     if record_belongs_to_game(record, game) {
         Some(GameAssociation::Confirmed)
-    } else if ps1_card_save_serial_matches(record, game, library) {
+    } else if ps1_card_save_serial_matches(record, game, library)
+        || psp_save_matches(record, psp_disc)
+    {
         Some(GameAssociation::MatchedBySaveSerial)
+    } else if ppsspp_state_named_for(record, psp_disc) {
+        Some(GameAssociation::MatchedByFilename)
     } else if listed_name_match(record, library, names, found)
         == Some(FilenameMatch::Unique(game.archive.id))
         || written_while_emuwiz_ran(record, game)
@@ -1984,13 +2146,52 @@ mod tests {
         let mut found = NameMatches::new();
         found.insert(record.path.clone(), FilenameMatch::Unique(7));
         assert_eq!(
-            game_association_listed(&record, &game, &library, &Default::default(), &found),
+            game_association_listed(&record, &game, &library, &Default::default(), &found, None),
             Some(GameAssociation::MatchedByFilename)
         );
         assert_eq!(
             game_association(&record, &game, &library, &Default::default()),
             None
         );
+    }
+
+    fn psp_save(disc: &str) -> PersistentStateRecord {
+        use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
+        let mut record = record_at("/ppsspp/PSP/SAVEDATA/UCUS98737DATA00");
+        record.emulator = StateEmulator::Ppsspp;
+        record.state_type = PersistentStateType::NativeSave;
+        let mut identity = ps1_identity(disc, IdentityStatus::Candidate);
+        identity.kind = IdentityKind::PspDiscId;
+        record.game_identity = vec![identity];
+        record
+    }
+
+    /// Owner report (God of War: Ghost of Sparta, PSP): the game page said no
+    /// saves. A save is the game's when its own PARAM.SFO names the disc id
+    /// read from the game, and only then.
+    #[test]
+    fn a_psp_save_is_listed_for_the_game_whose_disc_id_it_records() {
+        let save = psp_save("UCUS98737");
+        let game = gb_game(7, "God of War - Ghost of Sparta", "/psp/gow.iso", None);
+        let library = vec![game.clone()];
+        let listed = |disc: Option<&str>| {
+            game_association_listed(
+                &save,
+                &game,
+                &library,
+                &Default::default(),
+                &NameMatches::new(),
+                disc,
+            )
+        };
+        assert_eq!(
+            listed(Some("UCUS-98737")),
+            Some(GameAssociation::MatchedBySaveSerial)
+        );
+        assert_eq!(listed(Some("UCES01401")), None);
+        assert_eq!(listed(None), None);
+        // Listing it never makes it verified: no snapshot or restore target.
+        assert!(!record_belongs_to_game(&save, &game));
     }
 
     /// The worker's suggestions are exactly what the page used to work out

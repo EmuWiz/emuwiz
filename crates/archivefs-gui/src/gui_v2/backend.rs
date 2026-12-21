@@ -365,7 +365,14 @@ pub(super) enum Command {
     },
     CardRestore(Box<super::card_restore::Job>),
     SaveTracking(super::save_tracking::Job),
+    /// Reads one PSP game's own disc id from its header. On its own thread:
+    /// the game can be on a slow or missing drive.
+    PspDiscId {
+        game: i64,
+        path: std::path::PathBuf,
+    },
     SingleFileRestore(Box<super::single_file_restore::Job>),
+    PspFolderRestore(Box<super::psp_folder_restore::Job>),
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
     #[cfg(test)]
@@ -499,6 +506,10 @@ pub(super) enum Payload {
         generation: u64,
     },
     SaveTracking(Result<String, String>),
+    PspDiscId {
+        game: i64,
+        disc_id: Option<String>,
+    },
     SaveSnapshotHistory {
         report: super::save_snapshots::SnapshotReport,
         generation: u64,
@@ -508,6 +519,7 @@ pub(super) enum Payload {
     },
     CardRestore(Box<super::card_restore::Outcome>),
     SingleFileRestore(Box<super::single_file_restore::Outcome>),
+    PspFolderRestore(Box<super::psp_folder_restore::Outcome>),
 }
 
 #[derive(Clone, Debug)]
@@ -694,7 +706,9 @@ impl Backend {
                 // change, so browsing and searching do not wait behind it.
                 if matches!(
                     command,
-                    Command::ZipLooseScan { .. } | Command::LooseChecksums { .. }
+                    Command::ZipLooseScan { .. }
+                        | Command::LooseChecksums { .. }
+                        | Command::PspDiscId { .. }
                 ) {
                     let (sent, repaint) = (answers.clone(), context.clone());
                     let started = std::thread::Builder::new().spawn_worker_thread(move || {
@@ -1417,6 +1431,10 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 generation,
             })
         }
+        Command::PspDiscId { game, path } => Ok(Payload::PspDiscId {
+            game,
+            disc_id: archivefs_core::save_library::psp_saves::game_disc_id(&path),
+        }),
         Command::SaveTracking(job) => Ok(Payload::SaveTracking(super::save_tracking::run(job))),
         Command::SaveSnapshotHistory {
             root,
@@ -1443,6 +1461,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
+        Command::PspFolderRestore(job) => Ok(Payload::PspFolderRestore(Box::new(
+            super::psp_folder_restore::run(*job),
+        ))),
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),
