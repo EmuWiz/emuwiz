@@ -12,8 +12,19 @@ use std::time::Duration;
 
 use crate::daedalus::redact_ai::AiRedactor;
 
-/// How long one request may take.
-pub const TIMEOUT: Duration = Duration::from_secs(120);
+/// How long one request may take in total. A local model answers a short
+/// question in a few seconds, so waiting longer means it is busy with something
+/// else and the built-in answers are the better thing to read.
+pub const TIMEOUT: Duration = Duration::from_secs(25);
+/// How long to wait to reach the model at all. A model that is switched off
+/// refuses at once; this only bounds a computer that does not answer.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shown when nothing is listening at the saved address.
+pub const NOT_RUNNING: &str =
+    "The AI helper is not running right now. Mr Wizzy's built-in answers still work.";
+/// Shown when the model is reached but does not answer in time.
+pub const BUSY: &str =
+    "The AI helper is busy or slow, so I stopped waiting. Mr Wizzy's built-in answers still work.";
 /// The label that always accompanies an AI answer.
 pub const LABEL: &str = "AI advice: check before acting";
 /// Replies larger than this are refused.
@@ -97,6 +108,30 @@ pub struct OpenAiChat(pub Provider);
 
 impl Ask for OpenAiChat {
     fn ask(&self, system: &str, prompt: &str) -> Result<String, String> {
+        self.chat(system, prompt, CONNECT_TIMEOUT, TIMEOUT)
+    }
+}
+
+/// What the person is told when the request itself failed.
+fn failure_message(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Timeout(which)
+            if !matches!(which, ureq::Timeout::Connect | ureq::Timeout::Resolve) =>
+        {
+            BUSY.into()
+        }
+        _ => NOT_RUNNING.into(),
+    }
+}
+
+impl OpenAiChat {
+    fn chat(
+        &self,
+        system: &str,
+        prompt: &str,
+        connect: Duration,
+        total: Duration,
+    ) -> Result<String, String> {
         let base = self.0.base_url.trim().trim_end_matches('/');
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err("The AI address must start with http:// or https://".into());
@@ -117,14 +152,15 @@ impl Ask for OpenAiChat {
             builder
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(TIMEOUT))
+                .timeout_connect(Some(connect))
+                .timeout_global(Some(total))
         });
         let agent = config.new_agent();
         let mut response = agent
             .post(&format!("{base}/chat/completions"))
             .header("Content-Type", "application/json")
             .send(body.to_string())
-            .map_err(|_| "I could not reach the AI service.".to_string())?;
+            .map_err(|error| failure_message(&error))?;
         if !(200..300).contains(&response.status().as_u16()) {
             return Err(format!(
                 "The AI service answered with an error ({}).",
@@ -159,6 +195,41 @@ fn parse_reply(bytes: &[u8]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn provider(port: u16) -> OpenAiChat {
+        OpenAiChat(Provider {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "m".into(),
+        })
+    }
+
+    #[test]
+    fn nothing_listening_is_reported_at_once_as_not_running() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let started = std::time::Instant::now();
+        let result = provider(port).chat("s", "p", Duration::from_secs(2), Duration::from_secs(5));
+        assert_eq!(result, Err(NOT_RUNNING.to_string()));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_model_that_never_answers_is_reported_as_busy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let holder = std::thread::spawn(move || {
+            let _held = listener.accept();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let started = std::time::Instant::now();
+        let result =
+            provider(port).chat("s", "p", Duration::from_secs(2), Duration::from_millis(400));
+        assert_eq!(result, Err(BUSY.to_string()));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        holder.join().unwrap();
+    }
 
     struct Fake(Result<String, String>);
     impl Ask for Fake {
