@@ -56,6 +56,8 @@ pub(super) struct DriveHistory {
     pub(super) restores: Vec<SaveRestoreReceipt>,
     /// The console identity file (EEPROM) the xemu using this drive names.
     pub(super) eeprom: Option<PathBuf>,
+    /// Space taken by the drives restores replaced, kept for Undo.
+    pub(super) undo_bytes: u64,
 }
 
 pub(super) enum Job {
@@ -132,8 +134,13 @@ fn history_of(
                     backups: xbox_drive::drive_backups(&d.drive, &snapshots),
                     restores: xbox_drive::drive_restores(&d.drive, &backups, &receipts),
                     eeprom: eeproms.get(&d.drive).cloned(),
+                    undo_bytes: 0,
                 },
             )
+        })
+        .map(|(drive, mut history): (PathBuf, DriveHistory)| {
+            history.undo_bytes = undo_copies_bytes(&drive, &history.restores);
+            (drive, history)
         })
         .collect()
 }
@@ -709,6 +716,14 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                     size_text(used)
                 ));
             }
+            let undo_bytes = history.undo_bytes;
+            if undo_bytes > 0 {
+                ui.weak(format!(
+                    "The copies Undo uses for {} restore(s) of this drive take {}.",
+                    history.restores.len(),
+                    size_text(undo_bytes)
+                ));
+            }
             for snapshot in &history.backups {
                 ui.horizontal_wrapped(|ui| {
                     let kind = if snapshot
@@ -751,4 +766,19 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             ui.add_space(theme::SPACE_SM);
         }
     });
+}
+
+/// Space taken by the drives the restores replaced, kept for Undo. Read
+/// from the metadata of the files only, on the worker.
+fn undo_copies_bytes(drive: &std::path::Path, restores: &[SaveRestoreReceipt]) -> u64 {
+    let Some(name) = drive.file_name() else {
+        return 0;
+    };
+    restores
+        .iter()
+        .filter_map(|receipt| receipt.backup_snapshot_path.as_ref())
+        .filter_map(|backup| std::fs::symlink_metadata(backup.join("files").join(name)).ok())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .sum()
 }
