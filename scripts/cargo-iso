@@ -172,6 +172,12 @@
 # Anything else is cargo's own exit status.
 set -euo pipefail
 
+# Absolute directory of this script. The helper scripts below are started by
+# absolute path so a process listing (and EmuWiz's own writer gate, which must
+# tell these build helpers from a second EmuWiz even when it cannot read their
+# working directory) carries a verifiable path, not a relative `scripts/...`.
+script_dir="$(cd -P -- "$(dirname -- "$0")" && pwd -P)"
+
 usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; }
 
 print_only=0
@@ -263,7 +269,7 @@ free_kb=$(df --output=avail -k "$probe" | tail -1 | tr -d ' ')
 free_gb=$(( free_kb / 1024 / 1024 ))
 
 # Debug mode (see --help). Read-only here; recorded just before cargo runs.
-maintain="$(dirname "$0")/emuwiz-cargo-maintain"
+maintain="$script_dir/emuwiz-cargo-maintain"
 mode_file="$root.debug-mode/$name-$hash"
 recorded=""
 if [ -e "$mode_file" ] || [ -L "$mode_file" ]; then
@@ -429,7 +435,7 @@ fi
 if [ "$finish_task" -eq 1 ]; then
   # The task is done: release this worktree's cache for automatic retirement.
   # Running a Cargo command to completion never does this by itself.
-  maintain="$(dirname "$0")/emuwiz-cargo-maintain"
+  maintain="$script_dir/emuwiz-cargo-maintain"
   [ -f "$maintain" ] && command -v python3 >/dev/null 2>&1 || { echo "cargo-iso: maintenance tooling unavailable" >&2; exit 2; }
   exec python3 -I "$maintain" task-complete --worktree "$top" ${task_name:+--task "$task_name"}
 fi
@@ -485,7 +491,7 @@ fi
 # Budget admission is ADVISORY ONLY: it warns and records, and never refuses a build.
 # (Exit 5 is reserved for a future enforcing mode that is intentionally not available.)
 # It also covers a re-created, artifact-free (retired) directory.  Tool errors never block.
-maintain="$(dirname "$0")/emuwiz-cargo-maintain"
+maintain="$script_dir/emuwiz-cargo-maintain"
 if [ -f "$maintain" ] && command -v python3 >/dev/null 2>&1; then
   admit_rc=0
   python3 -I "$maintain" admit --target "$target" || admit_rc=$?
@@ -671,7 +677,7 @@ fi
 # the whole build so the cache cannot be retired under it, and records who built
 # what. It preserves cargo's arguments, exit status and signals, and never blocks
 # a build if the registry is unusable. EMUWIZ_RETENTION=0 turns it off.
-retention="$(dirname "$0")/emuwiz-cargo-retention"
+retention="$script_dir/emuwiz-cargo-retention"
 if [ "${EMUWIZ_RETENTION:-1}" != "0" ] && [ -f "$retention" ] && command -v python3 >/dev/null 2>&1; then
   exec python3 -I "$retention" run --target "$target" --worktree "$top" -- "${EMUWIZ_CARGO:-cargo}" "$@"
 fi
