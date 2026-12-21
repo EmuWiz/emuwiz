@@ -13,7 +13,7 @@ use archivefs_core::patch_manager::{KnownDiscovery, KnownFit};
 use eframe::egui;
 
 use super::super::history_retroarch_cheats::Source;
-use super::super::museum_copies::{Offer, Reach, explorable, reach};
+use super::super::museum_copies::{Offer, explorable};
 use super::super::museum_explore::open_game;
 use super::RowEnv;
 use crate::ui::page_kit as kit;
@@ -238,9 +238,10 @@ pub(super) fn section(
     {
         return body(ui, "Finding out which emulator you play this game in…");
     }
-    // The same copies Explore would open: only the exact version.
+    // The same copies Explore would open, and one not identified yet: its
+    // checksum is worked out before anything is written.
     let copies = match fit {
-        Some(fit) if reach(entry, fit) != Reach::No => vec![(None, None)],
+        Some(KnownFit::Exact | KnownFit::Unchecked) => vec![(None, None)],
         Some(_) => return,
         None => match env.copies.map(|copies| copies.offer(entry)) {
             Some(Offer::Copies { copies, .. }) => copies
@@ -459,6 +460,15 @@ mod tests {
     use sha1::{Digest as _, Sha1};
 
     fn draw(entry: &KnownDiscovery, code: &mut CodeApply, press: Option<&str>) -> Vec<String> {
+        draw_as(KnownFit::Exact, entry, code, press)
+    }
+
+    fn draw_as(
+        fit: KnownFit,
+        entry: &KnownDiscovery,
+        code: &mut CodeApply,
+        press: Option<&str>,
+    ) -> Vec<String> {
         let context = egui::Context::default();
         let mut texts = Vec::new();
         let mut events = Vec::new();
@@ -483,7 +493,7 @@ mod tests {
                             want: &mut None,
                             code,
                         };
-                        section(ui, entry, Some(KnownFit::Exact), &mut env);
+                        section(ui, entry, Some(fit), &mut env);
                     });
                 },
             );
@@ -638,6 +648,25 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("can only be added switched off"))
         );
+    }
+
+    /// A game no catalogue has identified has no checksum yet. The code is still
+    /// offered, and another version is refused before anything is written.
+    #[test]
+    fn a_game_not_identified_yet_is_checked_when_the_button_is_pressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        std::fs::write(&game, b"another version").unwrap();
+        let entry = entry("verified");
+        let other = draw_as(KnownFit::Other, &entry, &mut code, None);
+        assert!(!other.iter().any(|t| t == "Add cheat"), "{other:?}");
+        draw_as(KnownFit::Unchecked, &entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        code.start_pressed(&egui::Context::default(), || PlaysIn::NotKnown);
+        wait(&mut code);
+        let texts = draw(&entry, &mut code, None);
+        assert!(texts.iter().any(|t| t.contains("not used")), "{texts:?}");
+        assert!(!file.exists());
     }
 
     #[test]
