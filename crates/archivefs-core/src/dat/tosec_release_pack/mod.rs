@@ -2032,6 +2032,7 @@ pub fn apply_selection_to_registry(
     Ok(outcome)
 }
 
+pub mod background;
 pub mod suggest;
 
 #[cfg(test)]

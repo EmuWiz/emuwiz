@@ -133,6 +133,7 @@ mod custom;
 mod family_status_panel;
 mod libretro_card;
 mod native_verification;
+mod pack_check;
 mod platform_corrections_panel;
 mod save_result;
 #[cfg(test)]
