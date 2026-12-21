@@ -232,6 +232,64 @@ pub fn refresh_pack(pack: &super::PersistedTosecPack) -> Result<PackRefresh, Tos
     })
 }
 
+/// How a newly imported pack relates to one already installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackRelation {
+    /// Every catalogue has the same name and the same exact content: the same
+    /// release. Importing it again would only register the same data twice.
+    Identical,
+    /// Mostly the same catalogues under the same names, but not byte-identical:
+    /// an updated release of the installed pack.
+    Update {
+        unchanged: usize,
+        changed: usize,
+        added: usize,
+        removed: usize,
+    },
+    /// Too little in common to call it the same pack.
+    Unrelated,
+}
+
+/// Compares a candidate pack's catalogues with an installed pack's, by
+/// relative path and exact content digest only (never a file name as
+/// authority). A digest that was not computed counts as changed, so an
+/// unknown never reads as "the same".
+pub fn compare_pack_dats(candidate: &[TosecPackDat], installed: &[TosecPackDat]) -> PackRelation {
+    use std::collections::BTreeMap;
+    if candidate.is_empty() || installed.is_empty() {
+        return PackRelation::Unrelated;
+    }
+    let installed_by_path: BTreeMap<&Path, &Option<String>> = installed
+        .iter()
+        .map(|dat| (dat.relative_path.as_path(), &dat.content_sha256))
+        .collect();
+    let (mut unchanged, mut changed, mut added) = (0_usize, 0_usize, 0_usize);
+    for dat in candidate {
+        match installed_by_path.get(dat.relative_path.as_path()) {
+            Some(old) if old.is_some() && **old == dat.content_sha256 => unchanged += 1,
+            Some(_) => changed += 1,
+            None => added += 1,
+        }
+    }
+    let removed = installed.len().saturating_sub(unchanged + changed);
+    if changed == 0 && added == 0 && removed == 0 {
+        return PackRelation::Identical;
+    }
+    // "Same pack" needs most catalogue names in common; a pack of different
+    // systems merely sharing one folder name is unrelated.
+    let shared = unchanged + changed;
+    if shared * 2 >= candidate.len().min(installed.len()) {
+        PackRelation::Update {
+            unchanged,
+            changed,
+            added,
+            removed,
+        }
+    } else {
+        PackRelation::Unrelated
+    }
+}
+
 /// Extracts only the `.dat` files of a downloaded TOSEC pack ZIP into a new
 /// folder under `destination_parent` and returns it. Unsafe entry paths
 /// (absolute, `..`), non-DAT entries, oversize entries and zip bombs are
@@ -364,6 +422,50 @@ mod tests {
 
     const DAT: &[u8] =
         b"<?xml version=\"1.0\"?><datafile><header><name>x</name></header></datafile>";
+
+    #[test]
+    fn pack_comparison_tells_same_release_from_update_from_unrelated() {
+        let dat = |path: &str, hash: Option<&str>| TosecPackDat {
+            relative_path: PathBuf::from(path),
+            raw_catalogue_name: path.to_string(),
+            system: "S".into(),
+            category: TosecFriendlyCategory::Games,
+            media: crate::dat::tosec_release_pack::TosecMediaType::FloppyDisk,
+            raw_category_label: String::new(),
+            classification_confident: true,
+            content_sha256: hash.map(str::to_string),
+        };
+        let installed = vec![dat("a.dat", Some("1")), dat("b.dat", Some("2"))];
+        assert_eq!(
+            compare_pack_dats(&installed.clone(), &installed),
+            PackRelation::Identical
+        );
+        let updated = vec![
+            dat("a.dat", Some("1")),
+            dat("b.dat", Some("9")),
+            dat("c.dat", Some("3")),
+        ];
+        assert_eq!(
+            compare_pack_dats(&updated, &installed),
+            PackRelation::Update {
+                unchanged: 1,
+                changed: 1,
+                added: 1,
+                removed: 0
+            }
+        );
+        let other = vec![dat("x.dat", Some("1")), dat("y.dat", Some("2"))];
+        assert_eq!(
+            compare_pack_dats(&other, &installed),
+            PackRelation::Unrelated
+        );
+        // An unknown digest never reads as the same release.
+        let unknown = vec![dat("a.dat", None), dat("b.dat", None)];
+        assert!(matches!(
+            compare_pack_dats(&unknown, &unknown),
+            PackRelation::Update { changed: 2, .. }
+        ));
+    }
 
     #[test]
     fn a_pack_zip_imports_in_one_step_and_suggests_only_owned_systems() {
