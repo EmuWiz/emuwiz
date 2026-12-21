@@ -40,6 +40,8 @@ pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
 /// How often the running programs are looked at for a game or a stream.
 pub(super) const GAMING_LOOK: Duration = Duration::from_secs(5);
 
+pub(super) const REMOTE_TOGGLE: &str =
+    "Identify games on archive-mounted and network storage automatically in the background";
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
 
 /// The plans a run keeps between passes, and how often they were dropped:
@@ -94,6 +96,10 @@ pub(super) struct Running {
 pub(super) struct State {
     /// The person's setting (saved with the Blue preferences; on by default).
     pub enabled: bool,
+    /// The person's standing opt-in (saved with the Blue preferences; off by
+    /// default) to also identify games on network storage and on archive
+    /// mounts not backed by local storage, in the same bounded pass.
+    pub include_remote: bool,
     /// The person stopped it until EmuWiz is opened again.
     pub stopped_for_session: bool,
     /// Something asked for a pass, not before this moment.
@@ -104,6 +110,9 @@ pub(super) struct State {
     pub problem: Option<String>,
     /// The exact technical reason behind `problem`, shown under Advanced.
     pub problem_details: Option<String>,
+    /// The Activity entry of the running pass, so a background pass shows up
+    /// there (start, how many done, paused, finished).
+    pub(super) activity_job: Option<u64>,
     /// The last finished pass left nothing for later.
     pub up_to_date: bool,
     /// The verified library backup taken this session before the first save.
@@ -148,6 +157,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             enabled: true,
+            include_remote: false,
             stopped_for_session: false,
             due: None,
             running: None,
@@ -156,6 +166,7 @@ impl Default for State {
             problem_details: None,
             backup_taken: None,
             up_to_date: false,
+            activity_job: None,
             waiting_for_other_work: false,
             receiver: None,
             cancel: None,
@@ -410,6 +421,23 @@ impl State {
         }
     }
 
+    /// The standing opt-in for network and archive-mounted storage. Plans
+    /// made without it are dropped, so the next pass includes (or leaves out)
+    /// those games; results already saved are kept and never read again.
+    pub(super) fn set_include_remote(&mut self, include: bool, now: Instant) {
+        if self.include_remote == include {
+            return;
+        }
+        self.include_remote = include;
+        self.forget_plans();
+        self.counts_stale = true;
+        if include && self.enabled {
+            self.ask(now);
+        } else if !include {
+            self.request_stop();
+        }
+    }
+
     pub(super) fn poll(&mut self, now: Instant) {
         loop {
             let message = match self.receiver.as_ref().map(Receiver::try_recv) {
@@ -599,6 +627,9 @@ impl State {
         if let Some(line) = self.counts_line() {
             ui.weak(line);
         }
+        if self.enabled && self.show_remote_offer(ui, now) {
+            changed = Some(self.enabled);
+        }
         if let Some(counts) = &self.counts {
             for proposal in &counts.extras {
                 if self
@@ -654,6 +685,69 @@ impl State {
                 ui.label(details);
             });
         }
+        changed
+    }
+}
+
+/// The games waiting only because they are on network or archive-mounted
+/// storage (a catalogue lists their kind, so reading them can verify them).
+pub(super) fn remote_waiting(counts: &CollectionCounts) -> usize {
+    counts
+        .all
+        .waiting
+        .get(&WaitingFor::NetworkStorage)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The plain wording of the standing opt-in.
+pub(super) fn remote_offer_text(games: usize, on: bool) -> String {
+    if on {
+        format!(
+            "On: games on network storage and archive mounts are identified in the background too, only when EmuWiz is idle, one drive at a time and at low priority. Results already saved are not read again, and a match that is only probable is never made verified. {} still waiting.",
+            count(games)
+        )
+    } else {
+        format!(
+            "{} games on network storage or archive mounts are only read when you ask. Games whose kind no catalogue lists are not counted here: reading them could not verify them.",
+            count(games)
+        )
+    }
+}
+
+impl State {
+    /// The same stored choice, in Settings: always shown, in plain words.
+    /// Returns whether it changed.
+    pub(super) fn show_remote_setting(&mut self, ui: &mut egui::Ui, now: Instant) -> bool {
+        let mut include = self.include_remote;
+        let mut changed = false;
+        if ui.checkbox(&mut include, REMOTE_TOGGLE).changed() {
+            self.set_include_remote(include, now);
+            changed = true;
+        }
+        ui.weak(remote_offer_text(
+            self.counts.as_ref().map_or(0, remote_waiting),
+            self.include_remote,
+        ));
+        ui.weak("Off by default. You can pause or stop it any time from Activity.");
+        changed
+    }
+
+    /// The one-time offer / standing setting. Returns whether it changed.
+    fn show_remote_offer(&mut self, ui: &mut egui::Ui, now: Instant) -> bool {
+        let games = self.counts.as_ref().map_or(0, remote_waiting);
+        if games == 0 && !self.include_remote {
+            return false;
+        }
+        let mut include = self.include_remote;
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut include, REMOTE_TOGGLE).changed() {
+                self.set_include_remote(include, now);
+                changed = true;
+            }
+            ui.weak(remote_offer_text(games, self.include_remote));
+        });
         changed
     }
 }
@@ -725,7 +819,9 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
                 "no catalogue available for this kind of game, nothing is read"
             }
             WaitingFor::FileAccess => "file not reachable now",
-            WaitingFor::NetworkStorage => "on network storage or an archive mount not ready",
+            WaitingFor::NetworkStorage => {
+                "on network storage or an archive mount, read only when you opt in below or ask"
+            }
         };
         parts.push(format!("{} waiting ({why})", count(*n)));
     }
@@ -776,7 +872,10 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
             why.push(format!("{} not reachable now", count(*n)));
         }
         if let Some(n) = b.waiting.get(&WaitingFor::NetworkStorage) {
-            why.push(format!("{} on storage read only when you ask", count(*n)));
+            why.push(format!(
+                "{} on network or archive-mounted storage, read only when you opt in or ask",
+                count(*n)
+            ));
         }
         if b.needs_checking_again > 0 {
             why.push(format!(
@@ -804,6 +903,7 @@ fn production_pass(
     others: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
     plans: &Mutex<KeptPlans>,
+    include_remote: bool,
 ) -> Result<AutoPassReport, String> {
     lower_this_thread_priority();
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
@@ -835,6 +935,7 @@ fn production_pass(
                 )
             },
             busy: &|| others.load(Ordering::Relaxed),
+            include_remote,
         },
         AutoPassLimits::default(),
         cancel,
@@ -866,6 +967,56 @@ impl super::App {
     }
 
     /// Called every frame from the application's poll, whatever page shows.
+    /// One Activity line for the background pass that is running: it starts
+    /// with the pass, shows how many games are done, and ends with what
+    /// happened. It is display only, so it never holds the pass back.
+    fn sync_activity(&mut self) {
+        let running = self
+            .auto_identify
+            .running
+            .as_ref()
+            .map(|running| (running.done, running.planned));
+        match (running, self.auto_identify.activity_job) {
+            (Some(_), None) => {
+                let id = self.activity.queue(
+                    "Identifying games in the background",
+                    super::routes::Route::Section(super::routes::Section::OrganisationFamily),
+                    false,
+                );
+                self.activity.not_library_work(id);
+                self.activity.start(id);
+                self.auto_identify.activity_job = Some(id);
+            }
+            (Some((done, planned)), Some(id)) => {
+                if let Some(job) = self.activity.jobs.get_mut(&id) {
+                    job.summary = format!(
+                        "{} of {} games. Runs at low priority; pause it from this page.",
+                        count(done),
+                        count(planned)
+                    );
+                }
+            }
+            (None, Some(id)) => {
+                self.auto_identify.activity_job = None;
+                let summary = if self.auto_identify.stopped_for_session {
+                    "Paused. Finished results are kept; resume it from Activity.".to_string()
+                } else if let Some(problem) = &self.auto_identify.problem {
+                    format!("Stopped: {problem}")
+                } else {
+                    let t = &self.auto_identify.totals;
+                    format!(
+                        "Finished. This session: {} verified, {} in no installed catalogue, {} need a choice.",
+                        count(t.verified),
+                        count(t.no_match),
+                        count(t.need_choice)
+                    )
+                };
+                self.activity.finish(id, summary, None);
+            }
+            (None, None) => {}
+        }
+    }
+
     pub(super) fn poll_auto_identify(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.auto_identify.poll(now);
@@ -889,6 +1040,7 @@ impl super::App {
             others_busy: self.other_library_work(),
             gaming: self.auto_identify.gaming.is_some(),
         };
+        self.sync_activity();
         self.auto_identify.poll_counts();
         if self.auto_identify.counts_wanted(frame) && !cfg!(test) {
             self.auto_identify.start_counts(|| {
@@ -905,9 +1057,10 @@ impl super::App {
         // Tests never read the person's library: they start passes explicitly.
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();
+            let include_remote = self.auto_identify.include_remote;
             self.auto_identify
                 .start_with(move |cancel, others, progress| {
-                    production_pass(cancel, others, progress, &plans)
+                    production_pass(cancel, others, progress, &plans, include_remote)
                 });
         }
     }

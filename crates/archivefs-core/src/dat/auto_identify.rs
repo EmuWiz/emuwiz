@@ -74,6 +74,11 @@ pub struct AutoPassInputs<'a> {
     /// Also asked from a watcher thread while a set is read, so a set stops
     /// as soon as other work begins.
     pub busy: &'a (dyn Fn() -> bool + Sync),
+    /// The person's standing opt-in to also read games on network storage
+    /// and on archive mounts whose archives are not on local storage. Off
+    /// unless they switched it on; the same bounded, low-priority,
+    /// cancellable pass reads them, and nothing already current is read.
+    pub include_remote: bool,
 }
 
 /// Which half of a pass is running.
@@ -241,6 +246,7 @@ fn plan_run(database_path: &Path, inputs: &AutoPassInputs<'_>) -> Result<AutoPas
         inputs.resolve,
         FirstMatchScope {
             archive_mounts: true,
+            include_remote: inputs.include_remote,
             ..Default::default()
         },
     )?;

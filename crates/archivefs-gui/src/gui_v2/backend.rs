@@ -54,6 +54,11 @@ pub(super) struct Preferences {
         skip_serializing_if = "is_default_auto_identify"
     )]
     pub auto_identify: bool,
+    /// The person's standing opt-in to identify games on network storage
+    /// and on archive mounts backed by other mounts in the same background
+    /// pass. Off unless switched on; the default is not written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_identify_remote: bool,
     #[serde(default)]
     pub document_roots: Vec<PathBuf>,
     #[serde(default)]
@@ -122,6 +127,7 @@ impl Default for Preferences {
             beginner_hints_enabled: true,
             amiga_display: Default::default(),
             auto_identify: true,
+            auto_identify_remote: false,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),
             document_reading: BTreeMap::new(),

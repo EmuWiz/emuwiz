@@ -4710,6 +4710,14 @@ impl App {
                 }
             });
         });
+        open(ui, "Identifying games automatically", &mut |ui| {
+            if self
+                .auto_identify
+                .show_remote_setting(ui, std::time::Instant::now())
+            {
+                self.preferences_dirty = Some(std::time::Instant::now());
+            }
+        });
         open(ui, "Beginner guidance", &mut |ui| {
             ui.label(egui::RichText::new("These hints explain EmuWiz terms and suggest next steps. They never remove controls or advanced routes.").size(page_kit::BODY));
             if ui
