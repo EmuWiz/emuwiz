@@ -217,7 +217,7 @@ impl std::fmt::Display for UpdateExecutionError {
             Self::TargetChanged(message) => write!(f, "undo refused, executable changed: {message}"),
             Self::BackupChanged(message) => write!(f, "undo refused, backup changed: {message}"),
             Self::QuiescenceUnknown => f.write_str(
-                "EmuWiz can't confirm the emulator is closed (some programs it is not allowed to look at could be hiding it). Close it and try again; nothing was changed",
+                "EmuWiz can't tell whether the emulator is closed (a program it is not allowed to look at could be it); nothing was changed",
             ),
             Self::Concurrent(message) => write!(f, "another update is in progress: {message}"),
             Self::Record(message) => write!(f, "operation record problem: {message}"),
@@ -393,6 +393,25 @@ pub fn probe_executable_quiescence(executable: &Path) -> QuiescenceEvidence {
 /// evidence only. Environments are never inspected.
 pub fn probe_executable_quiescence_at(executable: &Path, proc_root: &Path) -> QuiescenceEvidence {
     process_probe::normal(executable, proc_root)
+}
+/// [`probe_executable_quiescence`] that keeps Running and Unknown apart for
+/// the message: when Unknown, the first process that could not be ruled out.
+/// `extra_names` are more names the program runs under (an apt package's
+/// binaries). Processes whose exe cannot be read are excused only on a
+/// readable name, command line and cgroup that do not mention the program.
+pub fn probe_executable_quiescence_detail(
+    executable: &Path,
+    extra_names: &[String],
+) -> (QuiescenceEvidence, Option<String>) {
+    probe_executable_quiescence_detail_at(executable, Path::new("/proc"), extra_names)
+}
+/// [`probe_executable_quiescence_detail`] against an explicit proc root.
+pub fn probe_executable_quiescence_detail_at(
+    executable: &Path,
+    proc_root: &Path,
+    extra_names: &[String],
+) -> (QuiescenceEvidence, Option<String>) {
+    process_probe::normal_detail(executable, proc_root, extra_names)
 }
 /// Recovery can inspect a missing install path using its hash-proven backup.
 pub fn probe_update_quiescence(journal: &UpdateJournal) -> QuiescenceEvidence {

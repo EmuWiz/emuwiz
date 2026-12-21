@@ -106,10 +106,94 @@ fn no_userspace_executable(base: &Path) -> bool {
             .is_some_and(|flags| flags & 0x0020_0000 != 0)
 }
 
+/// Lower-cased words that mark a process as this program: its real file
+/// name (and the name without `.appimage`), its resolved path, and any extra
+/// names given (an apt package's binaries). Refusal evidence only.
+fn markers_for(executable: &Path, extra_names: &[String]) -> Vec<String> {
+    let mut markers: Vec<String> = Vec::new();
+    for path in [
+        Some(executable.to_path_buf()),
+        fs::canonicalize(executable).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        markers.push(path.to_string_lossy().to_lowercase());
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_lowercase();
+            if let Some(stem) = lower.strip_suffix(".appimage") {
+                markers.push(stem.to_string());
+            }
+            markers.push(lower);
+        }
+    }
+    markers.extend(extra_names.iter().map(|n| n.to_lowercase()));
+    markers.retain(|m| !m.is_empty());
+    markers.sort();
+    markers.dedup();
+    markers
+}
+
+/// A process whose `exe` cannot be read (another user's, root's) is excused
+/// only when its name, command line AND cgroup could all be read and none of
+/// them mentions the program. This is the same rule the save-card guard uses
+/// (`memory_card_inventory/restore_guard/proc_scan.rs`: a process we cannot
+/// inspect is waived only on readable name, command line and cgroup carrying
+/// no emulator marker). If any of the three cannot be read, it stays
+/// uncertain. It cannot catch another user's renamed copy whose exe we cannot
+/// read.
+fn unreadable_exe_is_unrelated(base: &Path, markers: &[String]) -> bool {
+    let read = |leaf: &str| bounded(&base.join(leaf), 64 * 1024).ok();
+    let (Some(comm), Some(cmdline), Some(cgroup)) = (read("comm"), read("cmdline"), read("cgroup"))
+    else {
+        return false;
+    };
+    let text = [comm, cmdline, cgroup]
+        .iter()
+        .map(|bytes| String::from_utf8_lossy(bytes).to_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+    !markers.iter().any(|marker| text.contains(marker.as_str()))
+}
+
+fn describe_process(base: &Path) -> String {
+    let pid = base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match bounded(&base.join("comm"), 4096) {
+        Ok(comm) => format!("process {pid} ({})", String::from_utf8_lossy(&comm).trim()),
+        Err(_) => format!("process {pid}"),
+    }
+}
+
 pub(super) fn probe(
     executable: &Path,
     root: &Path,
     expected: Option<FileIdentity>,
+) -> QuiescenceEvidence {
+    probe_detail(executable, root, expected, &[]).0
+}
+
+/// [`probe`] with extra program names and, when the answer is Unknown, the
+/// first process that could not be ruled out.
+pub(super) fn probe_detail(
+    executable: &Path,
+    root: &Path,
+    expected: Option<FileIdentity>,
+    extra_names: &[String],
+) -> (QuiescenceEvidence, Option<String>) {
+    let mut cause: Option<String> = None;
+    let evidence = probe_inner(executable, root, expected, extra_names, &mut cause);
+    (evidence, cause)
+}
+
+fn probe_inner(
+    executable: &Path,
+    root: &Path,
+    expected: Option<FileIdentity>,
+    extra_names: &[String],
+    cause: &mut Option<String>,
 ) -> QuiescenceEvidence {
     let Some(expected) = expected else {
         return QuiescenceEvidence::Unknown;
@@ -124,6 +208,7 @@ pub(super) fn probe(
     let Ok(entries) = fs::read_dir(root) else {
         return QuiescenceEvidence::Unknown;
     };
+    let markers = markers_for(executable, extra_names);
     let mut uncertain = false;
     let mut inspected = 0;
     for entry in entries {
@@ -149,7 +234,11 @@ pub(super) fn probe(
                 {
                     continue;
                 }
+                if unreadable_exe_is_unrelated(&base, &markers) {
+                    continue;
+                }
                 uncertain = true;
+                cause.get_or_insert_with(|| describe_process(&base));
                 continue;
             }
         };
@@ -211,6 +300,14 @@ pub(super) fn probe(
 
 pub(super) fn normal(executable: &Path, proc_root: &Path) -> QuiescenceEvidence {
     probe(executable, proc_root, identity(executable))
+}
+
+pub(super) fn normal_detail(
+    executable: &Path,
+    proc_root: &Path,
+    extra_names: &[String],
+) -> (QuiescenceEvidence, Option<String>) {
+    probe_detail(executable, proc_root, identity(executable), extra_names)
 }
 
 pub(super) fn recorded(journal: &UpdateJournal, proc_root: &Path) -> QuiescenceEvidence {

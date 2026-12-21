@@ -713,7 +713,7 @@ fn eligibility_label(eligibility: UpdateExecutionEligibility) -> &'static str {
         UpdateExecutionEligibility::Ready => "Ready to update",
         UpdateExecutionEligibility::RunningBlocked => "Blocked: emulator is running",
         UpdateExecutionEligibility::QuiescenceUnknown => {
-            "Blocked: EmuWiz can't confirm the emulator is closed (some programs it cannot look at could be hiding it)"
+            "Blocked: EmuWiz can't tell whether the emulator is closed (a program it cannot look at could be it)"
         }
         UpdateExecutionEligibility::UnsupportedInstallType => {
             "Blocked: installation type is not managed by EmuWiz"

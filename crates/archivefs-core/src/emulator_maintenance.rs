@@ -811,6 +811,82 @@ pub fn latest_distribution_records(record_dir: &Path) -> Vec<DistributionUpdateR
     newest.into_values().collect()
 }
 
+/// Whether the program is closed, with Running and Unknown kept apart all the
+/// way to the message.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Closed {
+    Yes,
+    Running,
+    /// EmuWiz cannot tell; the process that could not be ruled out, if known.
+    Cannot(Option<String>),
+}
+
+impl Closed {
+    /// Reads the process table (read-only). `extra_names` are more names the
+    /// program runs under (an apt package's binaries).
+    #[must_use]
+    pub fn of_program(executable: &Path, extra_names: &[String]) -> Self {
+        Self::from_evidence(crate::emulator_update::probe_executable_quiescence_detail(
+            executable,
+            extra_names,
+        ))
+    }
+
+    #[must_use]
+    pub fn from_evidence(
+        evidence: (crate::emulator_update::QuiescenceEvidence, Option<String>),
+    ) -> Self {
+        use crate::emulator_update::QuiescenceEvidence as Q;
+        match evidence {
+            (Q::Stopped, _) => Self::Yes,
+            (Q::Running, _) => Self::Running,
+            (Q::Unknown, who) => Self::Cannot(who),
+        }
+    }
+
+    /// The refusal to show, or `None` when it is closed.
+    fn refusal(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Yes => None,
+            Self::Running => Some(format!("{name} is running; close it and try again")),
+            Self::Cannot(who) => Some(format!(
+                "EmuWiz can't tell whether {name} is closed{}; nothing was changed",
+                who.as_ref()
+                    .map(|w| format!(" ({w} could not be ruled out)"))
+                    .unwrap_or_default()
+            )),
+        }
+    }
+}
+
+/// The file names of a package's programs (`dpkg-query -L`), so a process
+/// running one of them under another path is still recognised. Empty when
+/// unreadable; the check then relies on the program's own names.
+fn package_binaries(r: &dyn CommandRunner, package: &str) -> Vec<String> {
+    if !valid_package_name(package) {
+        return Vec::new();
+    }
+    let Ok(listing) = r.run("dpkg-query", &["-L", package], QUICK_LIMIT) else {
+        return Vec::new();
+    };
+    listing
+        .lines()
+        .filter(|l| {
+            [
+                "/usr/bin/",
+                "/usr/games/",
+                "/usr/sbin/",
+                "/bin/",
+                "/usr/local/bin/",
+            ]
+            .iter()
+            .any(|d| l.starts_with(d))
+        })
+        .filter_map(|l| Path::new(l).file_name()?.to_str().map(str::to_string))
+        .take(200)
+        .collect()
+}
+
 /// Updates one distribution package through apt behind the system's polkit
 /// prompt (`pkexec`). `approved` is the preview the player confirmed: the run
 /// is refused if what would change is no longer the same, and it installs
@@ -824,12 +900,11 @@ pub fn distribution_update(
     approved: &AptPreview,
     accept_no_rollback: bool,
 ) -> Result<DistributionUpdateRecord, String> {
-    let stopped = crate::emulator_update::probe_executable_quiescence(executable)
-        == crate::emulator_update::QuiescenceEvidence::Stopped;
+    let closed = Closed::of_program(executable, &package_binaries(&SystemRunner, package));
     distribution_update_with(
         &SystemRunner,
         privilege_route(),
-        stopped,
+        closed,
         package,
         emulator,
         record_dir,
@@ -843,7 +918,7 @@ pub fn distribution_update(
 pub fn distribution_update_with(
     r: &dyn CommandRunner,
     route: Option<&str>,
-    stopped: bool,
+    closed: Closed,
     package: &str,
     emulator: &str,
     record_dir: &Path,
@@ -872,10 +947,8 @@ pub fn distribution_update_with(
     if !preview.rollback_available && !accept_no_rollback {
         return Err("rollback not available for this update; confirm explicitly to go on".into());
     }
-    if !stopped {
-        return Err(format!(
-            "{emulator} is running, or EmuWiz can't confirm it is closed; close it before updating"
-        ));
+    if let Some(why) = closed.refusal(emulator) {
+        return Err(why);
     }
     let Some(route) = route else {
         return Err(format!(
@@ -965,12 +1038,14 @@ pub fn distribution_rollback(
     prefs_file: Option<&Path>,
     record_dir: &Path,
 ) -> Result<(), String> {
-    let stopped = crate::emulator_update::probe_executable_quiescence(executable)
-        == crate::emulator_update::QuiescenceEvidence::Stopped;
+    let closed = Closed::of_program(
+        executable,
+        &package_binaries(&SystemRunner, &record.package),
+    );
     distribution_rollback_with(
         &SystemRunner,
         privilege_route(),
-        stopped,
+        closed,
         record,
         prefs_file,
         record_dir,
@@ -980,7 +1055,7 @@ pub fn distribution_rollback(
 pub fn distribution_rollback_with(
     r: &dyn CommandRunner,
     route: Option<&str>,
-    stopped: bool,
+    closed: Closed,
     record: &DistributionUpdateRecord,
     prefs_file: Option<&Path>,
     record_dir: &Path,
@@ -991,8 +1066,8 @@ pub fn distribution_rollback_with(
     {
         return Err("the saved update record is not valid; nothing was rolled back".into());
     }
-    if !stopped {
-        return Err("the program is running, or EmuWiz can't confirm it is closed; close it before rolling back".into());
+    if let Some(why) = closed.refusal("the program") {
+        return Err(why);
     }
     let route = route.ok_or_else(|| {
         format!(
@@ -2503,6 +2578,171 @@ mod tests {
         if let Ok(running) = flatpak_running(&SystemRunner, "org.example.NotInstalled") {
             assert!(!running);
         }
+        // A program that is not running here, against the real process table.
+        let program = tempfile::NamedTempFile::new().unwrap();
+        let closed = Closed::of_program(program.path(), &[]);
+        eprintln!("answer for a program that is not running: {closed:?}");
+        assert_eq!(closed, Closed::Yes);
+    }
+
+    // -- SAFETY CHECK: unreadable processes, excused only on readable evidence --
+
+    /// One process in a made-up /proc. `exe`: a readable link to a program;
+    /// `None` leaves an unreadable one. A missing leaf is an unreadable leaf.
+    fn proc_process(
+        proc: &Path,
+        pid: &str,
+        exe: Option<&Path>,
+        comm: Option<&str>,
+        cmdline: Option<&str>,
+        cgroup: Option<&str>,
+    ) {
+        let dir = proc.join(pid);
+        std::fs::create_dir_all(&dir).unwrap();
+        match exe {
+            Some(target) => std::os::unix::fs::symlink(target, dir.join("exe")).unwrap(),
+            None => std::fs::write(dir.join("exe"), b"").unwrap(),
+        }
+        if let Some(c) = comm {
+            std::fs::write(dir.join("comm"), format!("{c}\n")).unwrap();
+        }
+        if let Some(c) = cmdline {
+            std::fs::write(dir.join("cmdline"), c.replace(' ', "\0")).unwrap();
+        }
+        if let Some(c) = cgroup {
+            std::fs::write(dir.join("cgroup"), c).unwrap();
+        }
+    }
+
+    fn closed_in(proc: &Path, program: &Path) -> Closed {
+        Closed::from_evidence(
+            crate::emulator_update::probe_executable_quiescence_detail_at(program, proc, &[]),
+        )
+    }
+
+    fn program_in(dir: &Path) -> PathBuf {
+        let program = dir.join("vice-emu");
+        std::fs::write(&program, b"program").unwrap();
+        program
+    }
+
+    #[test]
+    fn an_unreadable_root_process_with_an_unrelated_name_is_excused() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let program = program_in(dir.path());
+        proc_process(
+            proc.path(),
+            "100",
+            None,
+            Some("kworker"),
+            Some("kworker/0:1"),
+            Some("0::/system.slice/cron.service\n"),
+        );
+        assert_eq!(closed_in(proc.path(), &program), Closed::Yes);
+    }
+
+    #[test]
+    fn an_unreadable_process_whose_command_line_names_the_program_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let program = program_in(dir.path());
+        proc_process(
+            proc.path(),
+            "101",
+            None,
+            Some("sh"),
+            Some("sh -c /opt/games/vice-emu --fullscreen"),
+            Some("0::/user.slice\n"),
+        );
+        match closed_in(proc.path(), &program) {
+            Closed::Cannot(Some(who)) => assert!(who.contains("101"), "{who}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_process_with_any_unreadable_leaf_is_refused() {
+        for (comm, cmdline, cgroup) in [
+            (None, Some("x"), Some("0::/\n")),
+            (Some("x"), None, Some("0::/\n")),
+            (Some("x"), Some("x"), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let proc = tempfile::tempdir().unwrap();
+            let program = program_in(dir.path());
+            proc_process(proc.path(), "102", None, comm, cmdline, cgroup);
+            assert!(
+                matches!(closed_in(proc.path(), &program), Closed::Cannot(_)),
+                "{comm:?} {cmdline:?} {cgroup:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_renamed_program_run_by_the_same_person_is_refused_by_its_readable_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let program = program_in(dir.path());
+        // The same file under another name (a hard link): same device and inode.
+        let renamed = dir.path().join("totally-different-name");
+        std::fs::hard_link(&program, &renamed).unwrap();
+        proc_process(
+            proc.path(),
+            "103",
+            Some(&renamed),
+            Some("totally-different"),
+            Some("totally-different-name"),
+            Some("0::/user.slice\n"),
+        );
+        assert_eq!(closed_in(proc.path(), &program), Closed::Running);
+    }
+
+    #[test]
+    fn running_and_unknown_say_different_things() {
+        let running = Closed::Running.refusal("VICE").unwrap();
+        assert!(running.contains("close it and try again"), "{running}");
+        let unknown = Closed::Cannot(Some("process 7 (sh)".into()))
+            .refusal("VICE")
+            .unwrap();
+        assert!(
+            unknown.contains("can't tell") && unknown.contains("process 7"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("close it and try again"));
+        assert!(Closed::Yes.refusal("VICE").is_none());
+    }
+
+    #[test]
+    fn an_apt_update_is_refused_with_the_matching_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let sim = "Inst vice [1.0] (2.0 x [amd64])\n";
+        let fake = apt_fake(vec![Ok("1.0".into())], sim, POLICY);
+        let approved = apt_preview_with(&fake, "vice").unwrap();
+        for (closed, expect) in [
+            (Closed::Running, "close it and try again"),
+            (Closed::Cannot(None), "can't tell"),
+        ] {
+            let err = distribution_update_with(
+                &fake,
+                Some("/usr/bin/pkexec"),
+                closed,
+                "vice",
+                "VICE",
+                dir.path(),
+                UpdateTrigger::User,
+                &approved,
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains(expect), "{err}");
+        }
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|l| l.starts_with("/usr/bin/pkexec"))
+        );
     }
 
     #[test]
@@ -2544,7 +2784,7 @@ mod tests {
         let rec = distribution_update_with(
             &fake,
             Some("/usr/bin/pkexec"),
-            true,
+            Closed::Yes,
             "vice",
             "VICE",
             dir.path(),
@@ -2588,7 +2828,7 @@ mod tests {
         let err = distribution_update_with(
             &now,
             Some("/usr/bin/pkexec"),
-            true,
+            Closed::Yes,
             "vice",
             "VICE",
             dir.path(),
@@ -2623,7 +2863,7 @@ mod tests {
         let err = distribution_update_with(
             &fake,
             Some("/usr/bin/pkexec"),
-            true,
+            Closed::Yes,
             "vice",
             "VICE",
             dir.path(),
@@ -2650,7 +2890,7 @@ mod tests {
         let err = distribution_update_with(
             &fake,
             Some("/usr/bin/pkexec"),
-            true,
+            Closed::Yes,
             "vice",
             "VICE",
             dir.path(),
@@ -2678,7 +2918,7 @@ mod tests {
         distribution_rollback_with(
             &fake,
             Some("/usr/bin/pkexec"),
-            true,
+            Closed::Yes,
             &rec,
             Some(&prefs),
             dir.path(),
