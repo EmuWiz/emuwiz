@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use archivefs_core::emulator_coverage::{
     BulkSetupItem, CoverageState, InstalledSet, SystemCoverage, bulk_setup_plan, coverage,
-    describe, manual_suggestions,
+    describe, manual_line, manual_suggestions,
 };
 use eframe::egui;
 
@@ -143,7 +143,7 @@ impl App {
                     ui.add_space(4.0);
                     let list: Vec<String> = manual
                         .iter()
-                        .map(|(name, games)| format!("{name} ({games} games)"))
+                        .map(|(name, games)| manual_line(name, *games))
                         .collect();
                     ui.label(
                         egui::RichText::new(format!(

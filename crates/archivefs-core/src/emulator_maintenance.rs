@@ -253,6 +253,12 @@ pub fn bulk_update_plan(rows: &[UpdateCentreRow], prefs: &MaintenancePrefs) -> V
                 UpdateLane::Manual {
                     why: "This is your own build; EmuWiz never replaces it.".into(),
                 }
+            } else if let Some(page) =
+                crate::emulator_download::official_page(result.emulator.label())
+            {
+                UpdateLane::Manual {
+                    why: format!("A newer version is available from its official page: {page}"),
+                }
             } else {
                 match row.install_method {
                     InstallMethod::FlatpakUser => {

@@ -371,6 +371,10 @@ pub fn bulk_install(
                 emulator: emulator.clone(),
                 result: Err(why.to_string()),
             };
+            if crate::emulator_download::is_link_only(&plan.emulator_id) {
+                journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "skipped", "why": "offered from its official page only"}));
+                return fail("offered from its official page only; EmuWiz does not download it");
+            }
             if plan.expected_sha256.is_none() {
                 journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "skipped", "why": "no published checksum"}));
                 return fail("no published checksum, so it is not installed by one click");
@@ -496,6 +500,16 @@ pub fn manual_suggestions(
     v
 }
 
+/// One entry of the "download these yourself" list. A link-only emulator
+/// (DuckStation) names its official page; "Set up everything" never claims it.
+#[must_use]
+pub fn manual_line(name: &str, games: usize) -> String {
+    match crate::emulator_download::official_page(name) {
+        Some(url) => format!("{name}: get it from its official page, {url} ({games} games)"),
+        None => format!("{name} ({games} games)"),
+    }
+}
+
 /// Plain-English line for one system.
 #[must_use]
 pub fn describe(state: &CoverageState) -> String {
@@ -519,7 +533,11 @@ pub fn describe(state: &CoverageState) -> String {
             emulator,
             automatic: false,
         } => {
-            format!("No emulator yet; {emulator} is a manual download")
+            if crate::emulator_download::is_link_only(emulator) {
+                format!("No emulator yet; {emulator}: get it from its official page")
+            } else {
+                format!("No emulator yet; {emulator} is a manual download")
+            }
         }
         CoverageState::Unsupported => "EmuWiz cannot play this system yet".into(),
     }
@@ -653,6 +671,31 @@ mod tests {
     }
 
     #[test]
+    fn duckstation_is_never_in_the_bulk_plan_and_the_wording_points_to_its_page() {
+        let lib = library(&[("PSX", 1200)]);
+        let have = installed(&[], false, &[]);
+        let c = coverage(&lib, &have);
+        assert!(!is_automatic("DuckStation"));
+        let plan = bulk_setup_plan(&c, &have);
+        assert!(plan.iter().all(|p| p.emulator != "DuckStation"));
+        let manual = manual_suggestions(&c, &have);
+        let (name, games) = manual
+            .iter()
+            .find(|(e, _)| e == "DuckStation")
+            .expect("PS1 lists DuckStation as an official-page download");
+        let line = manual_line(name, *games);
+        assert!(line.contains("get it from its official page"), "{line}");
+        assert!(line.contains("https://"), "{line}");
+        assert!(describe(&c[0].state).contains("official page"));
+        // And the bulk installer itself refuses it, whatever it is handed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut duck = plan_for_test(Some(&"a".repeat(64)), false);
+        duck.emulator_id = "duckstation".into();
+        let out = bulk_install(dir.path(), &[duck], &NoNetwork, &dir.path().join("j.jsonl"));
+        assert!(out[0].result.clone().unwrap_err().contains("official page"));
+    }
+
+    #[test]
     fn an_installed_lesser_standalone_is_left_alone() {
         let lib = library(&[("Amiga", 10)]);
         let have = installed(&["fs-uae"], false, &[]);
@@ -704,7 +747,10 @@ mod tests {
         }
     }
 
-    fn plan(sha: Option<&str>, replaces: bool) -> crate::emulator_download::EmulatorDownloadPlan {
+    fn plan_for_test(
+        sha: Option<&str>,
+        replaces: bool,
+    ) -> crate::emulator_download::EmulatorDownloadPlan {
         crate::emulator_download::EmulatorDownloadPlan {
             emulator_id: "Demo".into(),
             display_name: "Demo".into(),
@@ -729,7 +775,10 @@ mod tests {
         let journal = dir.path().join("j.jsonl");
         let out = bulk_install(
             dir.path(),
-            &[plan(None, false), plan(Some(&"a".repeat(64)), true)],
+            &[
+                plan_for_test(None, false),
+                plan_for_test(Some(&"a".repeat(64)), true),
+            ],
             &NoNetwork,
             &journal,
         );
@@ -746,7 +795,7 @@ mod tests {
         std::fs::write(&blocker, b"x").unwrap();
         let out = bulk_install(
             dir.path(),
-            &[plan(Some(&"a".repeat(64)), false)],
+            &[plan_for_test(Some(&"a".repeat(64)), false)],
             &NoNetwork,
             &blocker.join("j.jsonl"),
         );

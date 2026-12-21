@@ -425,7 +425,10 @@ pub fn plan_staged_update(
         Ok(Observed::Hash(hash)) => hash,
         _ => String::new(),
     };
-    let eligibility = if quiescence == QuiescenceEvidence::Running {
+    let eligibility = if crate::emulator_download::is_link_only(installation.emulator.label()) {
+        // Offered from its official page only; never fetched.
+        UpdateExecutionEligibility::UnsupportedInstallType
+    } else if quiescence == QuiescenceEvidence::Running {
         UpdateExecutionEligibility::RunningBlocked
     } else if quiescence == QuiescenceEvidence::Unknown {
         // Unknown is not stopped, but it is not "running" either.

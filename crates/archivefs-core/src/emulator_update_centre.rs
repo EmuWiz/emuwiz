@@ -120,6 +120,12 @@ fn download_page(emulator: InventoryEmulator) -> Option<&'static str> {
 /// Why EmuWiz cannot update this installation itself, or `None` when it can.
 #[must_use]
 pub fn auto_unavailable_reason(installation: &EmulatorInstallation) -> Option<String> {
+    if crate::emulator_download::is_link_only(installation.emulator.label()) {
+        return Some(format!(
+            "{} is offered from its official page only, so EmuWiz does not download it. When a newer version is available, get it from that page.",
+            installation.emulator.label()
+        ));
+    }
     match InstallMethod::of(installation) {
         InstallMethod::FlatpakUser | InstallMethod::FlatpakSystem => Some(
             "This is a Flatpak, so it is updated through Flatpak rather than by replacing files."

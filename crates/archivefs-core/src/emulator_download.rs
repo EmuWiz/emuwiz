@@ -109,14 +109,17 @@ pub const EMULATOR_DOWNLOAD_CATALOGUE: &[EmulatorDownloadSpec] = &[
         id: "duckstation",
         display_name: "DuckStation",
         profile_name: "DuckStation",
-        distribution: EmulatorDistribution::GithubAppImage,
+        // Link only: its licence does not clearly allow automatic fetching
+        // and its developer objects to third-party packaging, so EmuWiz
+        // offers the official page and never downloads it. A copy the person
+        // (or an earlier EmuWiz) already installed is still found, launched
+        // and rolled back; only fetching stops.
+        distribution: EmulatorDistribution::Manual,
         official_project: "DuckStation",
         project_url: "https://github.com/stenzek/duckstation",
-        github_api_url: Some(
-            "https://api.github.com/repos/stenzek/duckstation/releases/tags/latest",
-        ),
+        github_api_url: None,
         flatpak_id: None,
-        asset_prefix: Some("DuckStation-"),
+        asset_prefix: None,
         installed_binary: "duckstation.AppImage",
     },
     EmulatorDownloadSpec {
@@ -240,6 +243,27 @@ pub const EMULATOR_DOWNLOAD_CATALOGUE: &[EmulatorDownloadSpec] = &[
         installed_binary: "shadps4",
     },
 ];
+
+/// Emulators EmuWiz never downloads: it shows the official page instead.
+/// Existing copies are still found, launched and rolled back.
+pub const LINK_ONLY_EMULATORS: [&str; 1] = ["duckstation"];
+
+/// Whether `id` (a catalogue id or a label, any case) is link-only.
+#[must_use]
+pub fn is_link_only(id: &str) -> bool {
+    LINK_ONLY_EMULATORS
+        .iter()
+        .any(|link_only| link_only.eq_ignore_ascii_case(id))
+}
+
+/// The official page of a link-only emulator.
+#[must_use]
+pub fn official_page(id: &str) -> Option<&'static str> {
+    is_link_only(id)
+        .then(|| emulator_download_spec(&id.to_ascii_lowercase()))
+        .flatten()
+        .map(|spec| spec.project_url)
+}
 
 pub fn emulator_download_spec(id: &str) -> Option<&'static EmulatorDownloadSpec> {
     EMULATOR_DOWNLOAD_CATALOGUE
@@ -757,7 +781,8 @@ pub fn download_and_install_resolved(
     transport: &dyn EmulatorDownloadTransport,
     options: &EmulatorDownloadOptions,
 ) -> Result<EmulatorDownloadReceipt, DownloadError> {
-    if plan.distribution != EmulatorDistribution::GithubAppImage {
+    if plan.distribution != EmulatorDistribution::GithubAppImage || is_link_only(&plan.emulator_id)
+    {
         return Err(DownloadError::Unsupported(
             "this plan is not an automated AppImage install".into(),
         ));
@@ -1507,7 +1532,9 @@ fn is_emuwiz_managed(directory: &Path) -> bool {
 /// A managed install being present does **not** by itself mean the emulator
 /// is launch-ready - that remains the readiness layer's decision.
 pub fn managed_appimage_install(root: &Path, spec: &EmulatorDownloadSpec) -> Option<PathBuf> {
-    if spec.distribution != EmulatorDistribution::GithubAppImage {
+    // A link-only emulator is never fetched, but a managed copy that is
+    // already there is still found.
+    if spec.distribution != EmulatorDistribution::GithubAppImage && !is_link_only(spec.id) {
         return None;
     }
     let directory = root.join("emulators").join(spec.id);
@@ -2207,8 +2234,66 @@ mod tests {
     }
 
     #[test]
+    fn duckstation_is_link_only_and_no_route_can_fetch_it() {
+        let duck = emulator_download_spec("duckstation").unwrap();
+        assert_eq!(duck.distribution, EmulatorDistribution::Manual);
+        assert!(duck.github_api_url.is_none());
+        assert!(is_link_only("DuckStation") && !is_link_only("pcsx2"));
+        assert_eq!(official_page("duckstation"), Some(duck.project_url));
+        let root = tempfile::tempdir().unwrap();
+        // Resolving a plan, and selecting an asset, both refuse.
+        let transport = MockTransport::new(Vec::new());
+        assert!(
+            resolve_download_plan(
+                root.path(),
+                duck,
+                &transport,
+                &EmulatorDownloadOptions::default()
+            )
+            .is_err()
+        );
+        assert!(select_x86_64_asset(duck, &[]).is_err());
+        // A hand-built plan that claims to be an AppImage install still refuses.
+        let mut plan = resolve_download_plan(
+            root.path(),
+            spec(),
+            &MockTransport::new(vec![metadata_response(&release(vec![asset(None)]))]),
+            &EmulatorDownloadOptions::default(),
+        )
+        .unwrap();
+        plan.emulator_id = "duckstation".into();
+        assert!(
+            download_and_install_resolved(
+                root.path(),
+                &plan,
+                &transport,
+                &EmulatorDownloadOptions::default()
+            )
+            .is_err()
+        );
+        assert!(!root.path().join("emulators/duckstation").exists());
+    }
+
+    #[test]
+    fn an_existing_managed_duckstation_is_still_found() {
+        let root = tempfile::tempdir().unwrap();
+        let duck = emulator_download_spec("duckstation").unwrap();
+        let directory = root.path().join("emulators/duckstation");
+        std::fs::create_dir_all(&directory).unwrap();
+        let binary = directory.join(duck.installed_binary);
+        std::fs::write(&binary, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(directory.join("install.json"), b"{}").unwrap();
+        assert_eq!(managed_appimage_install(root.path(), duck), Some(binary));
+    }
+
+    #[test]
     fn manual_emulators_have_no_automated_download_lane() {
-        for id in ["dolphin", "scummvm", "shadps4"] {
+        for id in ["dolphin", "scummvm", "shadps4", "duckstation"] {
             assert_eq!(
                 emulator_download_spec(id).unwrap().distribution,
                 EmulatorDistribution::Manual

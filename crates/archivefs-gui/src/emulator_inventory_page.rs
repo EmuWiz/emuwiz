@@ -620,6 +620,12 @@ fn update_artifact(
     installation: &EmulatorInstallation,
     update: &UpdateResult,
 ) -> Result<UpdateArtifact, String> {
+    if archivefs_core::emulator_download::is_link_only(installation.emulator.label()) {
+        return Err(format!(
+            "{} is offered from its official page only; EmuWiz does not download it.",
+            installation.emulator.label()
+        ));
+    }
     let id = match installation.emulator {
         InventoryEmulator::Mame => "mame",
         InventoryEmulator::Dolphin => "dolphin",
