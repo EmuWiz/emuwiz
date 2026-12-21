@@ -24,6 +24,71 @@ pub(super) struct State {
     receiver: Option<Receiver<Outcomes>>,
     /// The background check of the registered TOSEC packs, run beside it.
     packs: Option<Receiver<PackCheck>>,
+    /// Compatible catalogues added automatically, run after the pack check.
+    catalogues: Option<Receiver<CatalogueRun>>,
+}
+
+type CatalogueRun = Result<archivefs_core::dat::auto_catalogues::RunReport, String>;
+
+/// The real run: the eligible libretro lists for the systems in the library,
+/// downloaded one at a time at low priority and added only when the formats
+/// they list overlap the formats of the person's files. Does nothing when the
+/// person has switched the setting off.
+fn production_auto_catalogues() -> CatalogueRun {
+    use archivefs_core::dat::auto_catalogues::{self, AutoState};
+    archivefs_core::dat::auto_identify::lower_this_thread_priority();
+    let state_path = auto_catalogues::default_state_path().map_err(|e| e.to_string())?;
+    if !AutoState::load(&state_path)
+        .map_err(|e| e.to_string())?
+        .enabled
+    {
+        return Ok(Default::default());
+    }
+    let database = archivefs_core::default_database_path()
+        .ok()
+        .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+        .ok_or_else(|| "the library could not be opened".to_string())?;
+    let owned_platforms: std::collections::BTreeSet<String> = database
+        .library_platform_counts()
+        .map_err(|e| e.to_string())?
+        .into_keys()
+        .collect();
+    let config = archivefs_core::dat::sources::default_dat_sources_config_path()
+        .map_err(|e| e.to_string())?;
+    let registry = config.with_file_name("custom_dat_sources.json");
+    let root = archivefs_core::dat::updates::managed_dat_root()
+        .map_err(|e| e.to_string())?
+        .join("custom");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(auto_catalogues::run(
+        &state_path,
+        &registry,
+        &root,
+        &owned_platforms,
+        &|platform| auto_catalogues::owned_formats(&database, platform),
+        &archivefs_core::identity_source::net_policy::SystemResolver,
+        &archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport::default(),
+        now,
+    ))
+}
+
+/// The Activity line for one list added automatically.
+pub(super) fn added_text(added: &archivefs_core::dat::auto_catalogues::AutoAdded) -> String {
+    format!(
+        "Added the {} catalogue ({}, from libretro-database): {} entries, {}. Undo it under Add compatible catalogues automatically on the DATs page.",
+        added.label,
+        added.provider,
+        added.entries,
+        added
+            .formats
+            .iter()
+            .map(|f| format!(".{f}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
 }
 
 /// What the pack check's worker hands back.
@@ -203,9 +268,15 @@ impl super::App {
                 super::backend::spawn_worker(move || {
                     let _ = sender.send(production_pack_check());
                 });
+                let (sender, receiver) = mpsc::channel();
+                self.dat_auto_update.catalogues = Some(receiver);
+                super::backend::spawn_worker(move || {
+                    let _ = sender.send(production_auto_catalogues());
+                });
             }
         }
         self.poll_pack_check();
+        self.poll_auto_catalogues();
         let Some(receiver) = &self.dat_auto_update.receiver else {
             return false;
         };
@@ -293,5 +364,40 @@ impl super::App {
         self.activity.start(job);
         self.activity
             .finish(job, pack_check_summary(&report, applied), None);
+    }
+
+    /// Takes the automatic catalogue run's answer: each list it registered
+    /// joins the catalogue list and is reported in Activity.
+    fn poll_auto_catalogues(&mut self) {
+        let Some(receiver) = &self.dat_auto_update.catalogues else {
+            return;
+        };
+        let report = match receiver.try_recv() {
+            Ok(report) => report,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the catalogue worker stopped".into()),
+        };
+        self.dat_auto_update.catalogues = None;
+        let Ok(report) = report else { return };
+        if report.added.is_empty() {
+            return;
+        }
+        let paths: Vec<std::path::PathBuf> =
+            report.added.iter().map(|a| a.dat_path.clone()).collect();
+        if let Some(workflows) = self.native_workflows.as_mut() {
+            let _ = workflows.app.ensure_dat_sources_page_loaded();
+            if let Some(page) = workflows.app.sources_ui.dat_sources_page.as_mut() {
+                page.adopt_auto_added(&paths);
+            }
+        }
+        for added in &report.added {
+            let job = self.activity.queue(
+                "Catalogue added automatically",
+                super::routes::Route::Section(super::routes::Section::Setup),
+                false,
+            );
+            self.activity.start(job);
+            self.activity.finish(job, added_text(added), None);
+        }
     }
 }

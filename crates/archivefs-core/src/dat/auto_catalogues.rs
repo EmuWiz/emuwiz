@@ -1,0 +1,369 @@
+//! "Add compatible catalogues automatically": the AUTODAT worker may register
+//! a catalogue list on the person's behalf, but only when all of this holds:
+//!
+//! * the provider's terms allow an automatic download: the libretro-database
+//!   lists of the TOSEC and No-Intro folders (CC-BY-SA, fixed host). Redump
+//!   data is never fetched automatically, not even through a mirror;
+//! * the list is for a system the person owns, and the file formats it lists
+//!   overlap the formats the person's files of that system actually are (a
+//!   list of `.dim` disks is never added for a library of `.hdm` disks);
+//! * the person has not turned the setting off, has not undone the list
+//!   before, and it is not registered already.
+//!
+//! Every addition is journalled with what it is, where it came from, its
+//! formats and entry count, and can be undone: the undo unregisters the list
+//! and never deletes a verification result or a downloaded file. A list that
+//! turned out not to overlap is remembered (with the formats it was judged
+//! against) so it is not downloaded again until the owned formats change.
+
+use crate::dat::catalogue_recognition::{CatalogueRecognition, recognise_catalogue};
+use crate::dat::custom_sources::{CustomDatLifecycle, CustomDatSourceRegistry};
+use crate::dat::libretro_source::{self as libretro, LibretroFolder, LibretroSystem};
+use crate::dat::tosec_release_pack::suggest::catalogue_coverage;
+use crate::identity_source::managed_snapshot::ManagedSourceTransport;
+use crate::identity_source::net_policy::HostResolver;
+use crate::{ArchiveFsError, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub const STATE_FILE: &str = "auto_catalogues.json";
+
+/// Zips opened (directory only) per system to learn which formats they hold.
+const ZIP_SAMPLE: usize = 12;
+
+pub fn default_state_path() -> Result<PathBuf> {
+    Ok(crate::app_dirs::config_dir()?.join(STATE_FILE))
+}
+
+fn on() -> bool {
+    true
+}
+
+/// One list registered automatically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoAdded {
+    /// The list's address below the fixed host, e.g. `.../tosec/Sharp - X68000.dat`.
+    pub list_key: String,
+    pub label: String,
+    pub provider: String,
+    pub source_id: String,
+    /// The downloaded catalogue file that was added to the catalogue list.
+    pub dat_path: PathBuf,
+    pub formats: Vec<String>,
+    pub entries: usize,
+    pub added_unix: u64,
+    /// Set by an Undo; an undone list is never added again by itself.
+    #[serde(default)]
+    pub undone: bool,
+}
+
+/// A list judged not to fit the person's files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Declined {
+    pub list_key: String,
+    /// The formats the person's files had when it was judged.
+    pub owned_formats: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoState {
+    /// The visible opt-out. On by default.
+    #[serde(default = "on")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub added: Vec<AutoAdded>,
+    #[serde(default)]
+    pub declined: Vec<Declined>,
+}
+
+impl Default for AutoState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            added: Vec::new(),
+            declined: Vec::new(),
+        }
+    }
+}
+
+impl AutoState {
+    /// A missing file is the default state; an unreadable one is an error, so
+    /// it is never overwritten by a run that could not read it.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                ArchiveFsError::Config(format!("could not read {}: {e}", path.display()))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(ArchiveFsError::io(path.to_path_buf(), e)),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| ArchiveFsError::Config(format!("could not write the state: {e}")))?;
+        crate::atomic_write_text(path, &text)
+    }
+
+    /// The journal's undo: the list is unregistered by the caller; here it is
+    /// only recorded, so it is never added again by itself.
+    pub fn mark_undone(&mut self, list_key: &str) -> bool {
+        let mut found = false;
+        for added in self.added.iter_mut().filter(|a| a.list_key == list_key) {
+            found |= !added.undone;
+            added.undone = true;
+        }
+        found
+    }
+}
+
+fn list_key(system: &LibretroSystem) -> String {
+    format!("{}{}", system.folder.path_prefix(), system.file)
+}
+
+/// The platform a list is the game catalogue of, when its provider's terms
+/// allow an automatic download.
+fn auto_platform(system: &LibretroSystem) -> Option<&'static str> {
+    if system.folder == LibretroFolder::Redump {
+        return None;
+    }
+    match recognise_catalogue(Some(system.label()), None) {
+        CatalogueRecognition::Games { platform } => Some(platform),
+        _ => None,
+    }
+}
+
+/// The lists of the owned systems that may be considered at all (nothing is
+/// fetched to decide this).
+pub fn eligible_lists(owned_platforms: &BTreeSet<String>) -> Vec<(LibretroSystem, &'static str)> {
+    libretro::systems()
+        .iter()
+        .filter_map(|system| auto_platform(system).map(|platform| (*system, platform)))
+        .filter(|(_, platform)| owned_platforms.contains(*platform))
+        .collect()
+}
+
+/// The file formats of the person's present files of `platform`: their own
+/// extensions, and for a zip the formats of its members (a bounded sample of
+/// zips, directory only; no member is read).
+pub fn owned_formats(db: &crate::Database, platform: &str) -> BTreeSet<String> {
+    let files = db.library_files_of_platform(platform).unwrap_or_default();
+    let mut formats = BTreeSet::new();
+    let mut zips = Vec::new();
+    for (name, path) in &files {
+        let Some(ext) = Path::new(name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if ext == "zip" {
+            zips.push(path);
+        } else {
+            formats.insert(ext);
+        }
+    }
+    if !zips.is_empty() {
+        let step = zips.len().div_ceil(ZIP_SAMPLE).max(1);
+        for path in zips.into_iter().step_by(step).take(ZIP_SAMPLE) {
+            if let Some(members) = zip_member_formats(path) {
+                formats.extend(members);
+            }
+        }
+    }
+    formats
+}
+
+fn zip_member_formats(path: &Path) -> Option<BTreeSet<String>> {
+    let file = std::fs::File::open(path).ok()?;
+    let zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    Some(
+        zip.file_names()
+            .filter_map(|name| name.ok())
+            .filter_map(|name| {
+                Path::new(&*name)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            })
+            .collect(),
+    )
+}
+
+/// What one run did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RunReport {
+    pub added: Vec<AutoAdded>,
+    /// (label, why) for lists looked at and left out.
+    pub declined: Vec<(String, String)>,
+    pub problems: Vec<String>,
+}
+
+/// Looks at each eligible list once: downloads it (bounded, fixed host), reads
+/// which formats it lists, and registers and activates it only when they
+/// overlap `owned_formats(platform)`. The caller adds each returned
+/// `dat_path` to the catalogue list on the window thread's single action path
+/// and shows each addition in Activity. No verification result is touched.
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    state_path: &Path,
+    registry_path: &Path,
+    root: &Path,
+    owned_platforms: &BTreeSet<String>,
+    owned_formats_of: &dyn Fn(&str) -> BTreeSet<String>,
+    resolver: &impl HostResolver,
+    transport: &dyn ManagedSourceTransport,
+    now_unix: u64,
+) -> RunReport {
+    let mut report = RunReport::default();
+    let mut state = match AutoState::load(state_path) {
+        Ok(state) => state,
+        Err(error) => {
+            report.problems.push(error.to_string());
+            return report;
+        }
+    };
+    if !state.enabled {
+        return report;
+    }
+    let mut registry = match CustomDatSourceRegistry::load(registry_path) {
+        Ok(registry) => registry,
+        Err(error) => {
+            report.problems.push(error.to_string());
+            return report;
+        }
+    };
+    let mut formats_cache: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (system, platform) in eligible_lists(owned_platforms) {
+        let key = list_key(&system);
+        if state.added.iter().any(|a| a.list_key == key) {
+            continue;
+        }
+        let Ok(source) = libretro::source_for(&system) else {
+            continue;
+        };
+        if registry.get(&source.id).is_some() {
+            continue;
+        }
+        let owned = formats_cache
+            .entry(platform)
+            .or_insert_with(|| owned_formats_of(platform))
+            .clone();
+        if owned.is_empty() {
+            continue;
+        }
+        let fingerprint: Vec<String> = owned.iter().cloned().collect();
+        if state
+            .declined
+            .iter()
+            .any(|d| d.list_key == key && d.owned_formats == fingerprint)
+        {
+            continue;
+        }
+        let candidate = match libretro::download_with(&source, root, resolver, transport) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                report
+                    .problems
+                    .push(format!("{}: not downloaded ({error})", system.label()));
+                continue;
+            }
+        };
+        let Some(coverage) = catalogue_coverage(&candidate.candidate.object_path) else {
+            report
+                .problems
+                .push(format!("{}: could not be read", system.label()));
+            continue;
+        };
+        let listed: BTreeSet<String> = coverage.files_by_format.keys().cloned().collect();
+        if listed.is_disjoint(&owned) {
+            report.declined.push((
+                system.label().to_string(),
+                format!(
+                    "it lists {}, and your {platform} files are {}",
+                    format_list(&listed),
+                    format_list(&owned)
+                ),
+            ));
+            state.declined.retain(|d| d.list_key != key);
+            state.declined.push(Declined {
+                list_key: key,
+                owned_formats: fingerprint,
+            });
+            continue;
+        }
+        let before = registry.clone();
+        let _ = registry.add(source.clone());
+        if let Err(error) = registry.save_if_current(registry_path, &before) {
+            report
+                .problems
+                .push(format!("{}: not registered ({error})", system.label()));
+            registry = before;
+            continue;
+        }
+        let activated = CustomDatLifecycle::new(&source, root).and_then(|lifecycle| {
+            lifecycle.activate(&candidate)?;
+            lifecycle.active_dat_path()
+        });
+        let Ok(Some(dat_path)) = activated else {
+            report
+                .problems
+                .push(format!("{}: saved but not activated", system.label()));
+            continue;
+        };
+        let added = AutoAdded {
+            list_key: key,
+            label: system.label().to_string(),
+            provider: system.folder.provider().to_string(),
+            source_id: source.id.clone(),
+            dat_path,
+            formats: listed.into_iter().collect(),
+            entries: coverage.entries,
+            added_unix: now_unix,
+            undone: false,
+        };
+        state.added.push(added.clone());
+        report.added.push(added);
+    }
+    if (!report.added.is_empty() || !report.declined.is_empty())
+        && let Err(error) = state.save(state_path)
+    {
+        report
+            .problems
+            .push(format!("the journal was not saved: {error}"));
+    }
+    report
+}
+
+fn format_list(formats: &BTreeSet<String>) -> String {
+    formats
+        .iter()
+        .map(|f| format!(".{f}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Unregisters one automatically added list: removed from the saved source
+/// registry and recorded as undone. The downloaded file and every saved
+/// verification result stay. The caller also removes its entry from the
+/// catalogue list.
+pub fn undo(state_path: &Path, registry_path: &Path, list_key: &str) -> Result<AutoAdded> {
+    let mut state = AutoState::load(state_path)?;
+    let added = state
+        .added
+        .iter()
+        .find(|a| a.list_key == list_key && !a.undone)
+        .cloned()
+        .ok_or_else(|| ArchiveFsError::Config("that list was not added automatically".into()))?;
+    let mut registry = CustomDatSourceRegistry::load(registry_path)?;
+    let before = registry.clone();
+    if registry.remove(&added.source_id) {
+        registry.save_if_current(registry_path, &before)?;
+    }
+    state.mark_undone(list_key);
+    state.save(state_path)?;
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests;

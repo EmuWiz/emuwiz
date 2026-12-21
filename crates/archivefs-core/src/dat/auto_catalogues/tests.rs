@@ -1,0 +1,189 @@
+use super::*;
+use crate::identity_source::managed_snapshot::SourceResponseMetadata;
+use crate::identity_source::net_policy::StaticResolver;
+use std::cell::RefCell;
+use std::io::Write;
+
+const X68K_DIM: &str = "clrmamepro (\n\tname \"Sharp - X68000\"\n\tdescription \"Sharp - X68000\"\n\tversion \"2026.11.14\"\n\textensions \"dim\"\n)\n\ngame (\n\tname \"177\"\n\trom ( name \"177 (1986)(Macadamia).dim\" size 1261824 crc CDECC90F md5 D8AEC05A2A92A9F4E18AEEE9FFA45D7C sha1 364DB17876A468F2DA59362F7E2DE198B2653F87 )\n)\ngame (\n\tname \"15 Puzzle\"\n\trom ( name \"15 Puzzle (1991)(Sygnas).dim\" size 1261824 crc 70AEBCE0 md5 ADC7157C60EC7D26B9B0D5D6EFD221C4 sha1 9B09E432C31EAC20A5ACA640B99B0CC5C5CF9878 )\n)\n";
+
+#[derive(Default)]
+struct Fake {
+    fetches: RefCell<usize>,
+}
+
+impl ManagedSourceTransport for Fake {
+    fn metadata(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+    ) -> std::result::Result<SourceResponseMetadata, String> {
+        Ok(SourceResponseMetadata {
+            status: 200,
+            ..SourceResponseMetadata::default()
+        })
+    }
+
+    fn fetch(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _maximum_size: u64,
+        destination: &mut dyn Write,
+    ) -> std::result::Result<SourceResponseMetadata, String> {
+        *self.fetches.borrow_mut() += 1;
+        destination
+            .write_all(X68K_DIM.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(SourceResponseMetadata {
+            status: 200,
+            content_length: Some(X68K_DIM.len() as u64),
+            ..SourceResponseMetadata::default()
+        })
+    }
+}
+
+struct Setup {
+    dir: tempfile::TempDir,
+}
+
+impl Setup {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+    fn state(&self) -> PathBuf {
+        self.dir.path().join("auto.json")
+    }
+    fn registry(&self) -> PathBuf {
+        self.dir.path().join("custom.json")
+    }
+    fn root(&self) -> PathBuf {
+        self.dir.path().to_path_buf()
+    }
+    fn run(&self, owned: &[&str], fake: &Fake) -> RunReport {
+        let platforms = BTreeSet::from(["Sharp X68000".to_string()]);
+        let owned: BTreeSet<String> = owned.iter().map(|s| s.to_string()).collect();
+        run(
+            &self.state(),
+            &self.registry(),
+            &self.root(),
+            &platforms,
+            &|_| owned.clone(),
+            &StaticResolver::new().with(
+                libretro::ALLOWED_HOST,
+                &["185.199.108.133".parse().unwrap()],
+            ),
+            fake,
+            1_700_000_000,
+        )
+    }
+}
+
+#[test]
+fn a_list_whose_formats_overlap_the_owned_ones_is_added_journalled_and_not_fetched_twice() {
+    let setup = Setup::new();
+    let fake = Fake::default();
+    let report = setup.run(&["dim", "hdm"], &fake);
+    assert_eq!(report.added.len(), 1, "{report:?}");
+    let added = &report.added[0];
+    assert_eq!(added.provider, "TOSEC");
+    assert_eq!(added.formats, ["dim"]);
+    assert_eq!(added.entries, 2);
+    assert!(added.dat_path.is_file());
+    let state = AutoState::load(&setup.state()).unwrap();
+    assert_eq!(state.added, report.added);
+    // Registered, so a second run neither downloads nor adds again.
+    let again = setup.run(&["dim", "hdm"], &fake);
+    assert!(again.added.is_empty());
+    assert_eq!(*fake.fetches.borrow(), 1);
+}
+
+#[test]
+fn a_list_of_formats_the_person_does_not_own_is_left_out_and_not_downloaded_again() {
+    let setup = Setup::new();
+    let fake = Fake::default();
+    let report = setup.run(&["hdm", "hdf", "d88"], &fake);
+    assert!(report.added.is_empty());
+    assert_eq!(report.declined.len(), 1);
+    assert!(report.declined[0].1.contains(".dim"), "{report:?}");
+    assert!(
+        CustomDatSourceRegistry::load(&setup.registry())
+            .map(|r| r.sources().is_empty())
+            .unwrap_or(true)
+    );
+    // Same owned formats: judged once, never fetched again.
+    setup.run(&["hdm", "hdf", "d88"], &fake);
+    assert_eq!(*fake.fetches.borrow(), 1);
+    // The person's files changed to include .dim: judged again.
+    let later = setup.run(&["dim"], &fake);
+    assert_eq!(later.added.len(), 1);
+}
+
+#[test]
+fn the_opt_out_stops_everything_before_any_network_use() {
+    let setup = Setup::new();
+    AutoState {
+        enabled: false,
+        ..AutoState::default()
+    }
+    .save(&setup.state())
+    .unwrap();
+    let fake = Fake::default();
+    let report = setup.run(&["dim"], &fake);
+    assert!(report.added.is_empty() && report.problems.is_empty());
+    assert_eq!(*fake.fetches.borrow(), 0);
+}
+
+#[test]
+fn undo_unregisters_the_list_keeps_the_file_and_it_is_never_added_again() {
+    let setup = Setup::new();
+    let fake = Fake::default();
+    let added = setup.run(&["dim"], &fake).added.remove(0);
+    let undone = undo(&setup.state(), &setup.registry(), &added.list_key).unwrap();
+    assert_eq!(undone.source_id, added.source_id);
+    assert!(
+        CustomDatSourceRegistry::load(&setup.registry())
+            .unwrap()
+            .get(&added.source_id)
+            .is_none()
+    );
+    assert!(added.dat_path.is_file(), "the downloaded catalogue stays");
+    let state = AutoState::load(&setup.state()).unwrap();
+    assert!(state.added[0].undone);
+    assert!(setup.run(&["dim"], &fake).added.is_empty());
+    assert_eq!(*fake.fetches.borrow(), 1);
+    // A second undo of the same list has nothing to undo.
+    assert!(undo(&setup.state(), &setup.registry(), &added.list_key).is_err());
+}
+
+#[test]
+fn redump_lists_are_never_eligible_for_an_automatic_download() {
+    let every_platform: BTreeSet<String> = libretro::systems()
+        .iter()
+        .filter_map(|s| match recognise_catalogue(Some(s.label()), None) {
+            CatalogueRecognition::Games { platform } => Some(platform.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(!every_platform.is_empty());
+    let eligible = eligible_lists(&every_platform);
+    assert!(!eligible.is_empty());
+    assert!(
+        eligible
+            .iter()
+            .all(|(system, _)| system.folder != LibretroFolder::Redump)
+    );
+}
+
+#[test]
+fn an_unreadable_state_file_is_never_overwritten_by_a_run() {
+    let setup = Setup::new();
+    std::fs::write(setup.state(), "not json").unwrap();
+    let fake = Fake::default();
+    let report = setup.run(&["dim"], &fake);
+    assert!(report.added.is_empty());
+    assert_eq!(report.problems.len(), 1);
+    assert_eq!(std::fs::read_to_string(setup.state()).unwrap(), "not json");
+    assert_eq!(*fake.fetches.borrow(), 0);
+}
