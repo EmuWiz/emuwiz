@@ -1399,6 +1399,7 @@ impl App {
         );
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
+        self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -1409,6 +1410,12 @@ impl App {
                 roots: Vec::new(),
                 snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
                 games: saves_states::name_candidates(&self.library.games),
+                titles: self
+                    .library
+                    .games
+                    .iter()
+                    .map(|game| (game.archive.id, game.title.clone()))
+                    .collect(),
                 generation,
             },
         ) {
@@ -2771,6 +2778,7 @@ impl App {
                                     adopted,
                                     state_names,
                                     name_matches,
+                                    suggestions,
                                     content_hints,
                                     modified,
                                     generation,
@@ -2783,6 +2791,7 @@ impl App {
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
+                                        self.saves_states.suggestions = suggestions;
                                         self.saves_states.content_hints = content_hints;
                                         self.saves_states.modified = modified;
                                         self.saves_states.row_games = self

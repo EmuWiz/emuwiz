@@ -55,6 +55,13 @@ pub(super) struct SavesStatesState {
     pub(super) state_names: archivefs_core::save_library::state_names::Associations,
     /// Each listed state's file-name match, as the inventory worker found it.
     pub(super) name_matches: NameMatches,
+    /// The games each listed save could belong to by name (likely matches
+    /// and same-file-name games), worked out once by the inventory worker.
+    pub(super) suggestions: NameSuggestions,
+    /// The library the last inventory was matched against. A different one
+    /// (a rescan, an upgrade, a repair) means the matches and suggestions
+    /// above are re-worked by a fresh inventory, never per frame.
+    pub(super) matched_library: Option<usize>,
     /// What an unmatched save's own contents suggest, read by the worker.
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
@@ -196,6 +203,88 @@ pub(super) type NameMatches = std::collections::BTreeMap<
     std::path::PathBuf,
     archivefs_core::save_library::state_names::FilenameMatch,
 >;
+
+/// For each listed save the name suggestions the page offers, found once per
+/// inventory by the worker instead of over the whole library on every frame.
+/// Replaced whenever a new inventory arrives (a refresh, a finished play
+/// session, or a library change while the page is shown).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct NameSuggestions {
+    /// Games that read as the same game once tags are ignored (unmatched
+    /// battery saves only): [`state_names::likely_games`].
+    ///
+    /// [`state_names::likely_games`]: archivefs_core::save_library::state_names::likely_games
+    pub(super) likely: std::collections::BTreeMap<std::path::PathBuf, Vec<i64>>,
+    /// Games whose file has exactly the state's name (any case), the choices
+    /// offered to correct a state matched by file name.
+    pub(super) same_stem: std::collections::BTreeMap<std::path::PathBuf, Vec<i64>>,
+}
+
+/// Worker: [`NameSuggestions`] for every listed save, with one index over the
+/// library (`games` for file names, `titles` for titles).
+pub(super) fn name_suggestions(
+    records: &[PersistentStateRecord],
+    games: &[archivefs_core::save_library::state_names::Candidate],
+    titles: &[(i64, String)],
+) -> NameSuggestions {
+    use archivefs_core::save_library::state_names;
+    use std::collections::HashMap;
+    let stem_of = |game: &archivefs_core::save_library::state_names::Candidate| {
+        game.content
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut plain: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut lower: HashMap<String, Vec<i64>> = HashMap::new();
+    for game in games {
+        let stem = stem_of(game);
+        plain
+            .entry(state_names::plain_name(&stem))
+            .or_default()
+            .push(game.id);
+        if let Some(text) = game.content.file_stem().and_then(|s| s.to_str()) {
+            lower
+                .entry(text.to_ascii_lowercase())
+                .or_default()
+                .push(game.id);
+        }
+    }
+    for (id, title) in titles {
+        plain
+            .entry(state_names::plain_name(title))
+            .or_default()
+            .push(*id);
+    }
+    let mut out = NameSuggestions::default();
+    for record in records.iter().filter(|record| matched_by_name(record)) {
+        let Some(name) = record.path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // Worked out for every state the page may show them for, whatever its
+        // match is now: a choice (or its Undo) made later changes the match
+        // in place, never these.
+        if record.state_type == PersistentStateType::NativeSave
+            && let Some(stem) = state_names::retroarch_save_stem(name)
+                .or_else(|| state_names::retroarch_state_stem(name))
+        {
+            let wanted = state_names::plain_name(stem);
+            if let Some(ids) = plain.get(&wanted).filter(|_| !wanted.is_empty()) {
+                let mut ids = ids.clone();
+                ids.sort_unstable();
+                ids.dedup();
+                out.likely.insert(record.path.clone(), ids);
+            }
+        }
+        let stem = state_names::retroarch_state_stem(name)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if let Some(ids) = lower.get(&stem) {
+            out.same_stem.insert(record.path.clone(), ids.clone());
+        }
+    }
+    out
+}
 
 fn matched_by_name(record: &PersistentStateRecord) -> bool {
     record.emulator == StateEmulator::RetroArch
@@ -341,11 +430,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .iter()
                 .filter(|record| {
                     selected_game.as_ref().is_none_or(|game| {
-                        game_association(
+                        game_association_listed(
                             record,
                             game,
                             &app.library.games,
                             &app.saves_states.state_names,
+                            &app.saves_states.name_matches,
                         )
                         .is_some()
                     })
@@ -357,11 +447,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .iter()
                 .filter(|record| {
                     selected_game.as_ref().is_none_or(|game| {
-                        game_association(
+                        game_association_listed(
                             record,
                             game,
                             &app.library.games,
                             &app.saves_states.state_names,
+                            &app.saves_states.name_matches,
                         )
                         .is_some()
                     })
@@ -373,11 +464,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .iter()
                 .filter(|record| {
                     selected_game.as_ref().is_none_or(|game| {
-                        game_association(
+                        game_association_listed(
                             record,
                             game,
                             &app.library.games,
                             &app.saves_states.state_names,
+                            &app.saves_states.name_matches,
                         )
                         .is_some()
                     })
@@ -564,11 +656,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .iter()
         .filter(|record| {
             selected_game.as_ref().is_none_or(|game| {
-                game_association(
+                game_association_listed(
                     record,
                     game,
                     &app.library.games,
                     &app.saves_states.state_names,
+                    &app.saves_states.name_matches,
                 )
                 .is_some()
             })
@@ -603,11 +696,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .iter()
         .filter(|record| {
             selected_game.as_ref().is_none_or(|game| {
-                game_association(
+                game_association_listed(
                     record,
                     game,
                     &app.library.games,
                     &app.saves_states.state_names,
+                    &app.saves_states.name_matches,
                 )
                 .is_some()
             })
@@ -643,11 +737,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .into_iter()
         .filter(|record| {
             selected_game.as_ref().is_none_or(|game| {
-                game_association(
+                game_association_listed(
                     record,
                     game,
                     &app.library.games,
                     &app.saves_states.state_names,
+                    &app.saves_states.name_matches,
                 )
                 .is_some()
             }) && filter_matches(record, app.saves_states.filter)
@@ -753,11 +848,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     );
                     super::save_state_guidance::show(ui, record, state_target.as_ref());
                     let association = selected_game.as_ref().and_then(|game| {
-                        game_association(
+                        game_association_listed(
                             record,
                             game,
                             &app.library.games,
                             &app.saves_states.state_names,
+                            &app.saves_states.name_matches,
                         )
                     });
                     if association == Some(GameAssociation::MatchedBySaveSerial) {
@@ -826,7 +922,7 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 /// (or reads like) as a likely match, confirmed in one click and undone in
 /// one. Never verified, never blocked for lack of proof.
 fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
-    use archivefs_core::save_library::state_names::{self, FilenameMatch};
+    use archivefs_core::save_library::state_names::FilenameMatch;
     if record.state_type != PersistentStateType::NativeSave || !matched_by_name(record) {
         return;
     }
@@ -844,9 +940,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
     );
     let label = |app: &super::App, id: i64| {
         app.library
-            .games
-            .iter()
-            .find(|g| g.archive.id == id)
+            .game(id)
             .map(|g| format!("{} · {}", g.title, g.platform))
     };
     let mut chosen = None;
@@ -871,21 +965,13 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
             }
         });
     } else if matches!(found, Some(FilenameMatch::Unmatched) | None) {
-        let games: Vec<(i64, String)> = app
-            .library
-            .games
-            .iter()
-            .flat_map(|g| {
-                let stem = g
-                    .archive
-                    .absolute_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                [(g.archive.id, stem), (g.archive.id, g.title.clone())]
-            })
-            .collect();
-        let likely = state_names::likely_games(&record.path, &games);
+        let likely = app
+            .saves_states
+            .suggestions
+            .likely
+            .get(&record.path)
+            .cloned()
+            .unwrap_or_default();
         if !likely.is_empty() {
             ui.colored_label(
                 theme::warning(ui),
@@ -962,7 +1048,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
 /// "Choose game…" for an existing RetroArch state matched by file name to
 /// several games (or to correct a match): the choice is remembered.
 fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
-    use archivefs_core::save_library::state_names::{self, FilenameMatch};
+    use archivefs_core::save_library::state_names::FilenameMatch;
     let Some(found) = listed_name_match(
         record,
         &app.library.games,
@@ -973,35 +1059,19 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
     };
     let options: Vec<(i64, String)> = match &found {
         FilenameMatch::Ambiguous(ids) => ids.clone(),
-        FilenameMatch::Unique(_) | FilenameMatch::Unmatched => {
-            // Correcting: every game whose file name could be this state's.
-            let stem = record
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(state_names::retroarch_state_stem)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            app.library
-                .games
-                .iter()
-                .filter(|g| {
-                    g.archive
-                        .absolute_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.to_ascii_lowercase() == stem)
-                })
-                .map(|g| g.archive.id)
-                .collect()
-        }
+        // Correcting: every game whose file name could be this state's.
+        FilenameMatch::Unique(_) | FilenameMatch::Unmatched => app
+            .saves_states
+            .suggestions
+            .same_stem
+            .get(&record.path)
+            .cloned()
+            .unwrap_or_default(),
     }
     .into_iter()
     .filter_map(|id| {
         app.library
-            .games
-            .iter()
-            .find(|g| g.archive.id == id)
+            .game(id)
             .map(|g| (id, format!("{} · {}", g.title, g.platform)))
     })
     .collect();
@@ -1396,18 +1466,33 @@ pub(super) fn listed_name_match(
 }
 
 /// The association, if any, that lists `record` on `game`'s page.
+#[cfg(test)]
 pub(super) fn game_association(
     record: &PersistentStateRecord,
     game: &Game,
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
 ) -> Option<GameAssociation> {
+    game_association_listed(record, game, library, names, &NameMatches::new())
+}
+
+/// As [`game_association`], taking a state's file-name match from what the
+/// inventory worker already found (`found`). The page asks this for every
+/// listed save several times a frame; working the match out afresh built a
+/// candidate for every library game each time (the dev.10.3 Saves page hang).
+pub(super) fn game_association_listed(
+    record: &PersistentStateRecord,
+    game: &Game,
+    library: &[Game],
+    names: &archivefs_core::save_library::state_names::Associations,
+    found: &NameMatches,
+) -> Option<GameAssociation> {
     use archivefs_core::save_library::state_names::FilenameMatch;
     if record_belongs_to_game(record, game) {
         Some(GameAssociation::Confirmed)
     } else if ps1_card_save_serial_matches(record, game, library) {
         Some(GameAssociation::MatchedBySaveSerial)
-    } else if state_name_match(record, library, names)
+    } else if listed_name_match(record, library, names, found)
         == Some(FilenameMatch::Unique(game.archive.id))
         || written_while_emuwiz_ran(record, game)
     {
@@ -1881,6 +1966,89 @@ fn portability_label(value: PortabilityClass) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dev.10.3 Saves page hang: the page asked for each listed save's
+    /// file-name match several times a frame and, each time, built a
+    /// candidate for every library game. The page must use the worker's
+    /// answer: here the worker's answer (Unique(7)) differs from what a fresh
+    /// look at the library would give (no game is named like the save), so
+    /// the old per-frame recomputation fails this.
+    #[test]
+    fn the_page_takes_a_saves_name_match_from_the_worker_not_the_whole_library() {
+        use archivefs_core::save_library::state_names::FilenameMatch;
+        let mut record = record_at("/saves/Some Game.state1");
+        record.emulator = StateEmulator::RetroArch;
+        record.state_type = PersistentStateType::SaveState;
+        let game = gb_game(7, "Other", "/roms/Other.gb", None);
+        let library = vec![game.clone()];
+        let mut found = NameMatches::new();
+        found.insert(record.path.clone(), FilenameMatch::Unique(7));
+        assert_eq!(
+            game_association_listed(&record, &game, &library, &Default::default(), &found),
+            Some(GameAssociation::MatchedByFilename)
+        );
+        assert_eq!(
+            game_association(&record, &game, &library, &Default::default()),
+            None
+        );
+    }
+
+    /// The worker's suggestions are exactly what the page used to work out
+    /// per frame: `likely_games` over every game's file stem and title, and
+    /// the same-file-name games for a state.
+    #[test]
+    fn name_suggestions_match_the_per_frame_answers_they_replace() {
+        use archivefs_core::save_library::state_names;
+        let games = vec![
+            gb_game(1, "Tetris", "/roms/Tetris (World).gb", None),
+            gb_game(2, "Tetris DX", "/roms/tetris (world).gb", None),
+            gb_game(3, "Zelda", "/roms/Zelda.gb", None),
+            gb_game(4, "Tetris", "/roms/T.gb", None),
+        ];
+        let mut save = record_at("/saves/Tetris (Europe).srm");
+        save.emulator = StateEmulator::RetroArch;
+        let mut state = record_at("/saves/Tetris (World).state");
+        state.emulator = StateEmulator::RetroArch;
+        state.state_type = PersistentStateType::SaveState;
+        let records = vec![save.clone(), state.clone()];
+        let titles: Vec<(i64, String)> = games
+            .iter()
+            .map(|g| (g.archive.id, g.title.clone()))
+            .collect();
+        let found = name_suggestions(&records, &name_candidates(&games), &titles);
+        // The old per-frame computation, verbatim.
+        let named: Vec<(i64, String)> = games
+            .iter()
+            .flat_map(|g| {
+                let stem = g
+                    .archive
+                    .absolute_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                [(g.archive.id, stem), (g.archive.id, g.title.clone())]
+            })
+            .collect();
+        let old_likely = state_names::likely_games(&save.path, &named);
+        assert_eq!(old_likely, vec![1, 2, 4]);
+        assert_eq!(found.likely.get(&save.path), Some(&old_likely));
+        let stem = state_names::retroarch_state_stem("Tetris (World).state")
+            .unwrap()
+            .to_ascii_lowercase();
+        let old_same: Vec<i64> = games
+            .iter()
+            .filter(|g| {
+                g.archive
+                    .absolute_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.to_ascii_lowercase() == stem)
+            })
+            .map(|g| g.archive.id)
+            .collect();
+        assert_eq!(old_same, vec![1, 2]);
+        assert_eq!(found.same_stem.get(&state.path), Some(&old_same));
+    }
 
     fn record_at(path: &str) -> PersistentStateRecord {
         PersistentStateRecord {
