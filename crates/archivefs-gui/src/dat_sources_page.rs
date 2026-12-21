@@ -1654,17 +1654,40 @@ impl RecoveryTransactionView {
 /// journal.
 fn journal_dir_stamp(dir: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut entries: Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)> =
-        match std::fs::read_dir(dir) {
-            Ok(read) => read
-                .flatten()
-                .filter_map(|entry| {
-                    let meta = entry.metadata().ok()?;
-                    Some((entry.file_name(), meta.len(), meta.modified().ok()))
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        };
+    // Size and times alone can repeat when a journal is rewritten within the
+    // timestamp granularity, so the inode and change time join them.
+    type Entry = (
+        std::ffi::OsString,
+        u64,
+        Option<std::time::SystemTime>,
+        u64,
+        i64,
+        i64,
+    );
+    let mut entries: Vec<Entry> = match std::fs::read_dir(dir) {
+        Ok(read) => read
+            .flatten()
+            .filter_map(|entry| {
+                let meta = entry.metadata().ok()?;
+                #[cfg(unix)]
+                let (ino, ctime, ctime_ns) = {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.ino(), meta.ctime(), meta.ctime_nsec())
+                };
+                #[cfg(not(unix))]
+                let (ino, ctime, ctime_ns) = (0, 0, 0);
+                Some((
+                    entry.file_name(),
+                    meta.len(),
+                    meta.modified().ok(),
+                    ino,
+                    ctime,
+                    ctime_ns,
+                ))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
     entries.sort();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     entries.hash(&mut hasher);
@@ -4252,6 +4275,10 @@ impl DatSourcesPageState {
         }
         if finished {
             self.apply_job = None;
+            // Whatever the job was (apply, undo, resume, cancelled), it may
+            // have rewritten journals: show their real state at once, never
+            // a list the folder fingerprint has not caught up with yet.
+            refresh_recovery = true;
         }
         if refresh_recovery {
             self.refresh_recovery();
