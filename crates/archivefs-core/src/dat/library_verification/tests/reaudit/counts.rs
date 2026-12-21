@@ -73,13 +73,7 @@ fn a_game_whose_file_left_its_place_is_an_old_location_not_an_unchecked_game() {
     let before = counts(&f);
     assert_eq!(before.file_moved, 0);
     assert_eq!(before.ready_to_check, 3);
-    rusqlite::Connection::open(&f.db)
-        .unwrap()
-        .execute(
-            "UPDATE archives SET last_verified_missing_at = '2026-09-22T16:18:04Z' WHERE id = 3",
-            [],
-        )
-        .unwrap();
+    f.mark_missing(3);
     let c = counts(&f);
     assert!(c.is_consistent(), "{c:?}");
     assert_eq!(c.current_games, 5, "nothing is deleted or merged");
