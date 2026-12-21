@@ -90,7 +90,7 @@ use archivefs_core::dat::sources::{
 use archivefs_core::dat::tosec_release_pack::{
     PackAvailability, PersistedTosecPack, TOSEC_OFFICIAL_DOWNLOADS_PAGE, TosecManagedCandidate,
     TosecManagedSnapshotStore, TosecPackDat, TosecRevisionComparison, TosecSelectionKey,
-    default_tosec_packs_path, inventory_release_pack, load_tosec_packs, save_tosec_packs,
+    default_tosec_packs_path, load_tosec_packs, save_tosec_packs,
 };
 use archivefs_core::dat::updates::{
     HttpsManagedDatTransport, ManagedDatProvider, ManagedDatReadOnlySource,
