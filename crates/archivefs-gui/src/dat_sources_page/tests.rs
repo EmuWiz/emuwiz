@@ -9985,3 +9985,72 @@ fn folder_checks_skip_mounted_files_until_they_are_included_and_confirmed() {
     assert_eq!(view.audit.as_ref().expect("both files").files_scanned, 2);
     assert_eq!(view.remote_offer, None);
 }
+
+/// The page looks at the journal folder cheaply and re-reads and re-parses the
+/// journals only when something in it changed - not on every frame.
+#[test]
+fn recovery_list_is_re_read_only_when_the_journal_folder_changes() {
+    let (_fixture, _roms, mut page) = page_with_apply_plan(0);
+    page.recovery_stamp_checked = None;
+    page.poll();
+    assert!(page.recovery_stamp.is_some());
+    let first = page.recovery_stamp;
+    // Unchanged folder: a stale in-memory list is NOT rebuilt by a poll.
+    page.recovery_transactions.clear();
+    page.recovery_stamp_checked = None;
+    page.poll();
+    assert_eq!(page.recovery_stamp, first);
+    assert!(page.recovery_transactions.is_empty());
+    // A journal appears: the next poll re-reads and lists it.
+    let tx = archivefs_core::dat::rename_apply::RenameTransaction {
+        transaction_id: "interrupted-stamp-test".to_string(),
+        plan_generation: 1,
+        classifier_version: Some(
+            archivefs_core::dat::classification::CLASSIFIER_VERSION.to_string(),
+        ),
+        created_at_unix: 1,
+        source_scan_root: "/tmp/roms".to_string(),
+        state: archivefs_core::dat::rename_apply::TransactionState::Applying,
+        entries: vec![archivefs_core::dat::rename_apply::TransactionEntry {
+            operation: Default::default(),
+            source_path: PathBuf::from("/tmp/roms/a.bin"),
+            destination_path: PathBuf::from("/tmp/roms/b.bin"),
+            original_basename: "a.bin".to_string(),
+            proposed_basename: "b.bin".to_string(),
+            identity: archivefs_core::dat::rename_apply::ObjectIdentity {
+                size_bytes: 1,
+                modified_unix: 1,
+                kind: archivefs_core::dat::rename_apply::ObjectKind::RegularFile,
+                #[cfg(unix)]
+                ino: 1,
+                #[cfg(unix)]
+                dev: 1,
+                freshness: None,
+            },
+            preflight_passed: false,
+            preflight_failures: Vec::new(),
+            state: archivefs_core::dat::rename_apply::EntryState::Planned,
+            failure_reason: None,
+            applied_at_unix: None,
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        }],
+        created_directories: Vec::new(),
+        recovery_resolution: None,
+        recovery_resolved_at_unix: None,
+        unknown: Default::default(),
+    };
+    archivefs_core::dat::rename_apply::write_journal(
+        Path::new(&page.view().rename_apply.journal_dir),
+        &tx,
+    )
+    .unwrap();
+    page.recovery_stamp_checked = None;
+    page.poll();
+    assert_ne!(page.recovery_stamp, first);
+    assert!(
+        page.recovery_transactions
+            .iter()
+            .any(|t| t.transaction_id == "interrupted-stamp-test")
+    );
+}
