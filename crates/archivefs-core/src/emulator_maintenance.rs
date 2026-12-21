@@ -300,6 +300,141 @@ pub fn privilege_route() -> Option<&'static str> {
         .find(|p| Path::new(p).is_file())
 }
 
+/// What apt says it would do, worked out read-only (`apt-get -s`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AptPreview {
+    pub installed_version: String,
+    pub candidate_version: String,
+    /// Packages that would be upgraded (including the target).
+    pub upgraded: Vec<String>,
+    /// New packages pulled in as dependencies.
+    pub newly_installed: Vec<String>,
+    /// Packages that would be removed. A non-empty list blocks everything automatic.
+    pub removed: Vec<String>,
+    /// The exact old version can be put back.
+    pub rollback_available: bool,
+    pub rollback_note: String,
+}
+
+/// More new dependencies than this means a person must look first.
+pub const SMALL_DEPENDENCY_SET: usize = 5;
+
+impl AptPreview {
+    /// Whether this change is small and safe enough to ever run without a
+    /// detailed look. (Distribution updates are never automatic; this
+    /// decides whether the confirmation is a simple one.)
+    #[must_use]
+    pub fn is_simple(&self) -> bool {
+        self.removed.is_empty()
+            && self.newly_installed.len() <= SMALL_DEPENDENCY_SET
+            && self.rollback_available
+    }
+}
+
+/// Parses `apt-get -s` output: `Inst name [old] (new source)`, `Remv name [ver]`.
+#[must_use]
+pub fn parse_apt_simulation(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut up, mut new, mut rem) = (Vec::new(), Vec::new(), Vec::new());
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(kind), Some(name)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if !valid_package_name(name) {
+            continue;
+        }
+        match kind {
+            "Inst" if line.contains('[') => up.push(name.to_string()),
+            "Inst" => new.push(name.to_string()),
+            "Remv" => rem.push(name.to_string()),
+            _ => {}
+        }
+    }
+    (up, new, rem)
+}
+
+/// True if `apt-cache policy` lists `version` with a source other than the
+/// local dpkg database (so a repository can still serve it).
+#[must_use]
+pub fn policy_serves_version(policy: &str, version: &str) -> bool {
+    let mut in_table = false;
+    let mut in_version = false;
+    for line in policy.lines() {
+        if line.trim() == "Version table:" {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if line.starts_with("        ") {
+            if in_version && line.contains("://") {
+                return true;
+            }
+        } else {
+            in_version = line.split_whitespace().find(|w| *w != "***") == Some(version);
+        }
+    }
+    false
+}
+
+/// Read-only: what would an update of `package` do, and can it be undone?
+pub fn apt_preview(package: &str) -> Result<AptPreview, String> {
+    if !valid_package_name(package) {
+        return Err("not a package name".into());
+    }
+    let installed_version = installed_package_version(package)?;
+    let policy = run_command("apt-cache", &["policy", package], QUICK_LIMIT)?;
+    let candidate_version = policy
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("Candidate:")
+                .map(|v| v.trim().to_string())
+        })
+        .filter(|v| valid_package_version(v))
+        .ok_or("apt offers no candidate version")?;
+    let sim = run_command(
+        "apt-get",
+        &["-s", "install", "--only-upgrade", package],
+        UPDATE_LIMIT,
+    )?;
+    let (upgraded, newly_installed, removed) = parse_apt_simulation(&sim);
+    let cached = std::fs::read_dir("/var/cache/apt/archives")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let v = installed_version.replace(':', "%3a");
+            n.starts_with(&format!("{package}_{v}_")) && n.ends_with(".deb")
+        });
+    let served = policy_serves_version(&policy, &installed_version);
+    let (rollback_available, rollback_note) = if served {
+        (
+            true,
+            "The repositories still carry the current version, so it can be put back.".into(),
+        )
+    } else if cached {
+        (
+            true,
+            "The current version's package file is in the local cache, so it can be put back."
+                .into(),
+        )
+    } else {
+        (false, "Rollback not available for this update: the repositories no longer serve the current version and no copy is cached.".into())
+    };
+    Ok(AptPreview {
+        installed_version,
+        candidate_version,
+        upgraded,
+        newly_installed,
+        removed,
+        rollback_available,
+        rollback_note,
+    })
+}
+
 /// What an update through the package manager changed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DistributionUpdateRecord {
@@ -327,10 +462,21 @@ pub fn distribution_update(
     executable: &Path,
     record_dir: &Path,
     trigger: UpdateTrigger<'_>,
+    accept_no_rollback: bool,
 ) -> Result<DistributionUpdateRecord, String> {
     trigger.permit()?;
     if !valid_package_name(package) {
         return Err("not a package name".into());
+    }
+    let preview = apt_preview(package)?;
+    if !preview.removed.is_empty() {
+        return Err(format!(
+            "this update would remove {}; do it yourself in a terminal after reading what apt says",
+            preview.removed.join(", ")
+        ));
+    }
+    if !preview.rollback_available && !accept_no_rollback {
+        return Err("rollback not available for this update; confirm explicitly to go on".into());
     }
     if crate::emulator_update::probe_executable_quiescence(executable)
         != crate::emulator_update::QuiescenceEvidence::Stopped
@@ -410,7 +556,7 @@ pub fn distribution_rollback(
     }
     // The exact version must be one the repositories still list.
     let policy = run_command("apt-cache", &["policy", &record.package], QUICK_LIMIT)?;
-    if !policy.split_whitespace().any(|w| w == record.from_version) {
+    if !policy_serves_version(&policy, &record.from_version) {
         return Err(format!(
             "the repositories no longer carry {} {}, so it cannot be put back by EmuWiz",
             record.package, record.from_version
@@ -449,6 +595,67 @@ pub fn distribution_rollback(
         .map_err(|e| format!("rolled back, but the pin could not be saved: {e}"))?;
     }
     Ok(())
+}
+
+/// What the last scheduled maintenance run found; pages just display it.
+#[derive(Clone, Debug, Default)]
+pub struct ScheduledReport {
+    pub checked_unix: u64,
+    pub rows: Vec<crate::emulator_update_centre::UpdateCentreRow>,
+    pub plan: Vec<PlannedUpdate>,
+    pub installed: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+static LATEST: Mutex<Option<std::sync::Arc<ScheduledReport>>> = Mutex::new(None);
+
+/// The newest scheduled result, if any ran in this session.
+#[must_use]
+pub fn latest_scheduled_report() -> Option<std::sync::Arc<ScheduledReport>> {
+    LATEST.lock().ok().and_then(|g| g.clone())
+}
+
+/// One scheduled pass: check when due, install only what the saved
+/// preferences allow without asking (own Flatpaks, with Undo), publish the
+/// result. Blocking: run on a low-priority worker. Returns None when not due.
+#[must_use]
+pub fn run_scheduled_maintenance(now: u64) -> Option<std::sync::Arc<ScheduledReport>> {
+    let prefs_file = MaintenancePrefs::default_path()?;
+    let prefs = MaintenancePrefs::load(&prefs_file);
+    if !prefs.check_due(now) {
+        return None;
+    }
+    // Recorded first so a failure cannot make this retry every minute.
+    let _ = MaintenancePrefs::update(&prefs_file, |p| p.last_check_unix = now);
+    let rows = crate::emulator_update_centre::check_all();
+    let plan = bulk_update_plan(&rows, &prefs);
+    let (mut installed, mut failed) = (Vec::new(), Vec::new());
+    if let Some(dir) = default_record_dir() {
+        for item in plan.iter().filter(|p| p.automatic) {
+            if let UpdateLane::FlatpakUser { app_id } = &item.lane {
+                let trigger = UpdateTrigger::Automatic {
+                    prefs: &prefs,
+                    emulator: &item.emulator,
+                    to_version: &item.to,
+                };
+                match flatpak_update_user(app_id, &item.emulator, &dir, trigger) {
+                    Ok(_) => installed.push(item.emulator.clone()),
+                    Err(e) => failed.push(format!("{}: {e}", item.emulator)),
+                }
+            }
+        }
+    }
+    let report = std::sync::Arc::new(ScheduledReport {
+        checked_unix: now,
+        rows,
+        plan,
+        installed,
+        failed,
+    });
+    if let Ok(mut g) = LATEST.lock() {
+        *g = Some(report.clone());
+    }
+    Some(report)
 }
 
 /// Who asks for a Flatpak update. An automatic trigger is refused here when
@@ -1130,5 +1337,41 @@ mod tests {
             distribution_update_command("vice"),
             "sudo apt-get install --only-upgrade vice"
         );
+    }
+
+    #[test]
+    fn apt_simulation_and_policy_are_read_correctly() {
+        let sim = "Inst vice [3.7.1-2build3] (3.7.1-2build4 Ubuntu:24.04/noble [amd64])\nInst libnew (1.0 Ubuntu:24.04/noble [amd64])\nRemv oldthing [1.0]\nConf vice (x)\n";
+        let (up, new, rem) = parse_apt_simulation(sim);
+        assert_eq!(
+            (up, new, rem),
+            (
+                vec!["vice".into()],
+                vec!["libnew".into()],
+                vec!["oldthing".into()]
+            )
+        );
+        let policy = "vice:\n  Installed: 3.7.1-2build3\n  Candidate: 3.7.1-2build4\n  Version table:\n     3.7.1-2build4 500\n        500 http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages\n *** 3.7.1-2build3 100\n        100 /var/lib/dpkg/status\n";
+        assert!(policy_serves_version(policy, "3.7.1-2build4"));
+        assert!(
+            !policy_serves_version(policy, "3.7.1-2build3"),
+            "dpkg status alone cannot serve it"
+        );
+    }
+
+    #[test]
+    fn a_change_that_removes_packages_is_never_simple() {
+        let mut p = AptPreview {
+            rollback_available: true,
+            ..AptPreview::default()
+        };
+        assert!(p.is_simple());
+        p.removed.push("x".into());
+        assert!(!p.is_simple());
+        p.removed.clear();
+        p.newly_installed = (0..=SMALL_DEPENDENCY_SET)
+            .map(|i| format!("l{i}"))
+            .collect();
+        assert!(!p.is_simple());
     }
 }

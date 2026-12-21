@@ -22,12 +22,27 @@ pub(super) enum MaintIntent {
         emulator: String,
     },
     UpdateAllFlatpaks,
-    UpdateDistribution {
+    PreviewDistribution {
         package: String,
         emulator: String,
         executable: PathBuf,
     },
+    UpdateDistribution {
+        package: String,
+        emulator: String,
+        executable: PathBuf,
+        accept_no_rollback: bool,
+    },
+    CancelDistribution,
     RollbackFlatpak(Box<FlatpakUpdateRecord>),
+}
+
+/// A package update the player has been shown and may confirm.
+pub(super) struct AptPending {
+    package: String,
+    emulator: String,
+    executable: PathBuf,
+    preview: maint::AptPreview,
 }
 
 fn prefs_file() -> Option<PathBuf> {
@@ -50,18 +65,6 @@ impl EmulatorInventoryPageState {
         })
     }
 
-    /// True once per page visit when automatic checking is on and due.
-    pub(super) fn scheduled_check_due(&mut self) -> bool {
-        if self.blue.auto_check_started || self.update_report.is_some() {
-            return false;
-        }
-        let due = self.prefs().check_due(now());
-        if due {
-            self.blue.auto_check_started = true;
-        }
-        due
-    }
-
     /// A check finished: remember when, and refresh the Undo list.
     pub(super) fn note_check_finished(&mut self) {
         if let Some(file) = prefs_file() {
@@ -81,6 +84,17 @@ impl EmulatorInventoryPageState {
         let prefs = self.prefs().clone();
         ui.separator();
         ui.strong("Automatic maintenance");
+        if let Some(report) = maint::latest_scheduled_report() {
+            let done = if report.installed.is_empty() {
+                "none".to_string()
+            } else {
+                report.installed.join(", ")
+            };
+            ui.small(format!(
+                "Last automatic check found {} update(s); installed automatically: {done}.",
+                report.plan.len()
+            ));
+        }
         let mut auto_check = prefs.auto_check;
         if ui
             .checkbox(
@@ -155,6 +169,7 @@ impl EmulatorInventoryPageState {
                 *intent = Some(Intent::Maint(MaintIntent::RollbackFlatpak(Box::new(record.clone()))));
             }
         }
+        self.apt_confirmation(ui, busy, intent);
         ui.separator();
     }
 
@@ -207,13 +222,16 @@ impl EmulatorInventoryPageState {
                 ui.horizontal_wrapped(|ui| {
                     if *in_app
                         && ui
-                            .add_enabled(!busy, egui::Button::new("Update via system packages"))
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("Review update via system packages"),
+                            )
                             .on_hover_text(
                                 "Asks for your password through the system's own prompt.",
                             )
                             .clicked()
                     {
-                        *intent = Some(Intent::Maint(MaintIntent::UpdateDistribution {
+                        *intent = Some(Intent::Maint(MaintIntent::PreviewDistribution {
                             package: package.clone(),
                             emulator: planned.emulator.clone(),
                             executable: planned.executable_path.clone(),
@@ -330,11 +348,39 @@ impl EmulatorInventoryPageState {
                     },
                 );
             }
-            MaintIntent::UpdateDistribution {
+            MaintIntent::CancelDistribution => {
+                self.blue.apt_pending = None;
+                self.blue.apt_accept_no_rollback = false;
+            }
+            MaintIntent::PreviewDistribution {
                 package,
                 emulator,
                 executable,
             } => {
+                self.spawn(
+                    ctx,
+                    PathBuf::new(),
+                    "Asking the package manager what would change…",
+                    move |_| {
+                        JobDone::AptPreview(maint::apt_preview(&package).map(|preview| {
+                            AptPending {
+                                package,
+                                emulator,
+                                executable,
+                                preview,
+                            }
+                        }))
+                    },
+                );
+            }
+            MaintIntent::UpdateDistribution {
+                package,
+                emulator,
+                executable,
+                accept_no_rollback,
+            } => {
+                self.blue.apt_pending = None;
+                self.blue.apt_accept_no_rollback = false;
                 let Some(dir) = maint::default_record_dir() else {
                     return;
                 };
@@ -350,6 +396,7 @@ impl EmulatorInventoryPageState {
                                 &executable,
                                 &dir,
                                 UpdateTrigger::User,
+                                accept_no_rollback,
                             )
                             .map(|r| {
                                 format!(
@@ -385,6 +432,82 @@ impl EmulatorInventoryPageState {
         }
     }
 
+    pub(super) fn finish_apt_preview(&mut self, result: Result<AptPending, String>) {
+        match result {
+            Ok(pending) => {
+                self.error = None;
+                self.blue.apt_accept_no_rollback = false;
+                self.blue.apt_pending = Some(pending);
+            }
+            Err(e) => {
+                self.error = Some(format!("Could not check what the update would change: {e}"));
+            }
+        }
+    }
+
+    fn apt_confirmation(&mut self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+        let Some(p) = &self.blue.apt_pending else {
+            return;
+        };
+        let v = &p.preview;
+        let mut accept = self.blue.apt_accept_no_rollback;
+        ui.group(|ui| {
+            ui.strong(format!(
+                "{}: {} → {}",
+                p.emulator, v.installed_version, v.candidate_version
+            ));
+            ui.label(format!("Would upgrade: {}", v.upgraded.join(", ")));
+            if !v.newly_installed.is_empty() {
+                ui.label(format!(
+                    "Would also install: {}",
+                    v.newly_installed.join(", ")
+                ));
+            }
+            if !v.removed.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(235, 120, 100),
+                    format!(
+                        "Would REMOVE: {}. EmuWiz will not do this; use a terminal.",
+                        v.removed.join(", ")
+                    ),
+                );
+            }
+            let colour = if v.rollback_available {
+                egui::Color32::from_rgb(110, 190, 120)
+            } else {
+                egui::Color32::from_rgb(235, 178, 76)
+            };
+            ui.colored_label(colour, &v.rollback_note);
+            if !v.rollback_available {
+                ui.checkbox(
+                    &mut accept,
+                    "I understand this cannot be undone from EmuWiz",
+                );
+            }
+            let ready = v.removed.is_empty() && (v.rollback_available || accept);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy && ready,
+                        egui::Button::new("Install (asks for your password)"),
+                    )
+                    .clicked()
+                {
+                    *intent = Some(Intent::Maint(MaintIntent::UpdateDistribution {
+                        package: p.package.clone(),
+                        emulator: p.emulator.clone(),
+                        executable: p.executable.clone(),
+                        accept_no_rollback: accept,
+                    }));
+                }
+                if ui.button("Cancel").clicked() {
+                    *intent = Some(Intent::Maint(MaintIntent::CancelDistribution));
+                }
+            });
+        });
+        self.blue.apt_accept_no_rollback = accept;
+    }
+
     pub(super) fn finish_maintenance(&mut self, result: Result<String, String>) {
         match result {
             Ok(message) => {
@@ -399,6 +522,5 @@ impl EmulatorInventoryPageState {
         // Prefs may have changed (a rollback pins); look again.
         self.blue.prefs = None;
         self.update_report = None;
-        self.blue.auto_check_started = true;
     }
 }

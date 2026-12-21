@@ -154,6 +154,7 @@ enum JobDone {
     ),
     /// A maintenance action finished: what to tell the player.
     Maintenance(Result<String, String>),
+    AptPreview(Result<maintenance::AptPending, String>),
     Prepared(Result<Box<UpdateReview>, String>),
     Applied(Box<Result<UpdateJournal, UpdateExecutionError>>),
     RolledBack(
@@ -186,8 +187,10 @@ pub(super) struct BlueUpdateState {
     plan: Vec<PlannedUpdate>,
     /// The newest Undo record per Flatpak.
     flatpak_records: Vec<FlatpakUpdateRecord>,
-    /// The scheduled check has been started once for this page.
-    auto_check_started: bool,
+    /// A package update waiting for the player's confirmation.
+    apt_pending: Option<maintenance::AptPending>,
+    /// The player ticked 'I understand there is no rollback'.
+    apt_accept_no_rollback: bool,
 }
 
 /// What the user asked for during one frame; applied after drawing.
@@ -297,6 +300,7 @@ impl EmulatorInventoryPageState {
                 self.review = Some(*review);
             }
             JobDone::Maintenance(result) => self.finish_maintenance(result),
+            JobDone::AptPreview(result) => self.finish_apt_preview(result),
             JobDone::Prepared(Err(message)) => {
                 self.review = None;
                 self.error = Some(message);
@@ -529,10 +533,6 @@ impl EmulatorInventoryPageState {
                 "Please keep EmuWiz open. Other controls here are paused until this finishes.",
             );
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
-        }
-        // The scheduled check: once per page visit when it is due, on the worker.
-        if !busy && self.scheduled_check_due() {
-            intent = Some(Intent::Check);
         }
         if ui
             .add_enabled(!busy, egui::Button::new("Check for emulator updates"))
