@@ -96,7 +96,7 @@ fn run_mark(run_id: &str) -> String {
 
 /// Whether `now` is the cheat EmuWiz wrote as `ours`. On or off does not
 /// matter, nor do the settings RetroArch adds to every cheat it saves.
-fn same_cheat(ours: &ChtEntry, now: &ChtEntry) -> bool {
+pub(super) fn same_cheat(ours: &ChtEntry, now: &ChtEntry) -> bool {
     let code = |e: &ChtEntry| e.code.clone().unwrap_or_default();
     let handler = |e: &ChtEntry| field(e, "handler").unwrap_or(0);
     ours.description == now.description
@@ -318,7 +318,7 @@ fn entry_line(line: &str) -> Option<(&str, u32, &str)> {
         .then_some((&line[..start], index, rest))
 }
 
-fn options(data_dir: &Path) -> CheatHistoryOptions {
+pub(super) fn history_options(data_dir: &Path) -> CheatHistoryOptions {
     CheatHistoryOptions {
         journal_root: data_dir.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME),
         backup_root: data_dir.join(CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME),
@@ -327,7 +327,7 @@ fn options(data_dir: &Path) -> CheatHistoryOptions {
 }
 
 /// A file read only when its content is the recorded one.
-fn read_known(path: &Path, hash: Option<&str>) -> Option<Vec<u8>> {
+pub(super) fn read_known(path: &Path, hash: Option<&str>) -> Option<Vec<u8>> {
     let bytes = native_export::read_cht(path).ok()?;
     (Some(sha_hex(&bytes).as_str()) == hash).then_some(bytes)
 }
@@ -344,7 +344,7 @@ fn written(data_dir: &Path, e: &CheatHistoryEntry) -> Option<Vec<u8>> {
 /// The Cheat Finder's RetroArch exports and updates, newest first, and any
 /// record that could not be read.
 pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
-    let report = discover_cheat_history(&options(data_dir));
+    let report = discover_cheat_history(&history_options(data_dir));
     let warnings = report
         .warnings
         .iter()
