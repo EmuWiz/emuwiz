@@ -21,6 +21,11 @@ use std::path::PathBuf;
 /// Said under the list: what this page does and does not do with a drive.
 pub(super) const DRIVE_NOTE: &str = "Original Xbox saves live inside xemu's virtual hard drive. EmuWiz reads it only while xemu is closed. Export a copy keeps one save outside the drive. One save cannot be put back on its own yet: a drive goes back whole. These saves cannot be edited in the Save Editor yet.";
 
+/// In the confirmation when the console identity changed since the backup.
+pub(super) const CONSOLE_CHANGED: &str = "This xemu's console identity (its EEPROM file) has changed since this backup was made. Some games refuse saves made on a different console, so they may not load after the restore.";
+/// In the confirmation when EmuWiz cannot tell.
+pub(super) const CONSOLE_UNKNOWN: &str = "EmuWiz cannot tell whether this xemu's console identity (its EEPROM file) is the one this backup was made with.";
+
 /// Above the list in the whole-drive restore confirmation.
 pub(super) const WHOLE_DRIVE_WARNING: &str = "This puts the whole drive back as it was. It changes every game's saves on it, not only this game's. The current drive is backed up first, and Undo puts it back.";
 
@@ -46,6 +51,8 @@ pub(super) struct State {
 pub(super) struct DriveHistory {
     pub(super) backups: Vec<SaveSnapshot>,
     pub(super) restores: Vec<SaveRestoreReceipt>,
+    /// The console identity file (EEPROM) the xemu using this drive names.
+    pub(super) eeprom: Option<PathBuf>,
 }
 
 pub(super) enum Job {
@@ -59,10 +66,12 @@ pub(super) enum Job {
     Backup {
         drive: PathBuf,
         profile: String,
+        eeprom: Option<PathBuf>,
     },
     Preview {
         snapshot: Box<SaveSnapshot>,
         drive: PathBuf,
+        eeprom: Option<PathBuf>,
     },
     Restore {
         snapshot: Box<SaveSnapshot>,
@@ -76,7 +85,8 @@ pub(super) enum Outcome {
     Exported(Result<PathBuf, String>),
     BackedUp(Result<(), String>),
     Previewed(Result<(Box<SaveSnapshot>, Box<DriveRestorePreview>), String>),
-    Restored(Result<(), String>),
+    /// Ok(true) when xemu was found running again right after the swap.
+    Restored(Result<bool, String>),
     Undone(Result<(), String>),
 }
 
@@ -88,7 +98,18 @@ fn roots() -> Result<(PathBuf, PathBuf, PathBuf), String> {
     Ok((snapshots, backups, receipts))
 }
 
-fn history_of(drives: &[DriveSaves]) -> BTreeMap<PathBuf, DriveHistory> {
+/// EmuWiz-owned record of which console each drive backup came from.
+fn console_root(snapshots: &std::path::Path) -> PathBuf {
+    snapshots
+        .parent()
+        .unwrap_or(snapshots)
+        .join("xbox-drive-consoles")
+}
+
+fn history_of(
+    drives: &[DriveSaves],
+    eeproms: &BTreeMap<PathBuf, PathBuf>,
+) -> BTreeMap<PathBuf, DriveHistory> {
     let Ok((snapshots, backups, receipts)) = roots() else {
         return BTreeMap::new();
     };
@@ -100,6 +121,7 @@ fn history_of(drives: &[DriveSaves]) -> BTreeMap<PathBuf, DriveHistory> {
                 DriveHistory {
                     backups: xbox_drive::drive_backups(&d.drive, &snapshots),
                     restores: xbox_drive::drive_restores(&d.drive, &backups, &receipts),
+                    eeprom: eeproms.get(&d.drive).cloned(),
                 },
             )
         })
@@ -116,19 +138,41 @@ fn now() -> u64 {
 pub(super) fn run(job: Job) -> Outcome {
     match job {
         Job::Read => {
-            let drives = read_drives();
-            let history = history_of(&drives);
+            let (drives, eeproms) = read_drives();
+            let history = history_of(&drives, &eeproms);
             Outcome::Read(drives, history)
         }
-        Job::Backup { drive, profile } => {
-            Outcome::BackedUp(roots().and_then(|(snapshots, _, _)| {
-                xbox_drive::backup_drive(&drive, &profile, &snapshots, &observer()).map(|_| ())
-            }))
-        }
-        Job::Preview { snapshot, drive } => Outcome::Previewed(
-            xbox_drive::preview_drive_restore(&snapshot, &drive, &observer())
-                .map(|preview| (snapshot, Box::new(preview))),
-        ),
+        Job::Backup {
+            drive,
+            profile,
+            eeprom,
+        } => Outcome::BackedUp(roots().and_then(|(snapshots, _, _)| {
+            let consoles = console_root(&snapshots);
+            let context = xbox_drive::DriveContext {
+                drive: &drive,
+                profile: &profile,
+                eeprom: eeprom.as_deref(),
+                snapshot_root: &snapshots,
+                console_root: &consoles,
+            };
+            xbox_drive::backup_drive(&context, &observer()).map(|_| ())
+        })),
+        Job::Preview {
+            snapshot,
+            drive,
+            eeprom,
+        } => Outcome::Previewed(roots().and_then(|(snapshots, _, _)| {
+            let consoles = console_root(&snapshots);
+            let context = xbox_drive::DriveContext {
+                drive: &drive,
+                profile: "",
+                eeprom: eeprom.as_deref(),
+                snapshot_root: &snapshots,
+                console_root: &consoles,
+            };
+            xbox_drive::preview_drive_restore(&snapshot, &context, &observer())
+                .map(|preview| (snapshot, Box::new(preview)))
+        })),
         Job::Restore { snapshot, preview } => {
             Outcome::Restored(roots().and_then(|(_, backups, receipts)| {
                 xbox_drive::restore_drive(
@@ -139,7 +183,15 @@ pub(super) fn run(job: Job) -> Outcome {
                     &observer(),
                     now(),
                 )
-                .map(|_| ())
+                .map(|_| {
+                    // xemu started while the drive was being exchanged: the
+                    // person is told to close it and check before playing.
+                    use archivefs_core::save_snapshots::tree_restore::safety::{
+                        EmulatorQuiescence, QuiescenceProvider,
+                    };
+                    observer().observe(&xbox_drive::drive_binding(&preview.drive))
+                        != EmulatorQuiescence::Closed
+                })
             }))
         }
         Job::Undo(receipt) => {
@@ -174,9 +226,9 @@ fn observer() -> impl archivefs_core::save_snapshots::tree_restore::safety::Quie
 
 /// Every xemu that could be started, each with the drive its own settings
 /// name, Play's first. Settings files are only read.
-fn read_drives() -> Vec<DriveSaves> {
+fn read_drives() -> (Vec<DriveSaves>, BTreeMap<PathBuf, PathBuf>) {
     #[cfg(test)]
-    return Vec::new();
+    return (Vec::new(), BTreeMap::new());
     #[cfg(not(test))]
     {
         let chosen = crate::emulator_install_choice::chosen_program("xemu");
@@ -184,21 +236,30 @@ fn read_drives() -> Vec<DriveSaves> {
             chosen.as_deref(),
             Vec::new(),
         ) else {
-            return Vec::new();
+            return (Vec::new(), BTreeMap::new());
         };
         let play = archivefs_core::launch::xemu_choice(&roots, None)
             .ok()
             .map(|choice| choice.profile_id);
-        let drives: Vec<(String, PathBuf)> =
-            archivefs_core::launch::xemu_installs(&roots, play.as_deref())
-                .into_iter()
-                .filter_map(|install| Some((install.profile_id, install.drive?)))
-                .collect();
-        xbox_drive::saves_on_drives(
+        let installs = archivefs_core::launch::xemu_installs(&roots, play.as_deref());
+        let mut eeproms = BTreeMap::new();
+        for install in &installs {
+            if let (Some(drive), Some(eeprom)) = (&install.drive, &install.eeprom) {
+                eeproms
+                    .entry(drive.clone())
+                    .or_insert_with(|| eeprom.clone());
+            }
+        }
+        let drives: Vec<(String, PathBuf)> = installs
+            .into_iter()
+            .filter_map(|install| Some((install.profile_id, install.drive?)))
+            .collect();
+        let found = xbox_drive::saves_on_drives(
             &drives,
             play.as_deref(),
             &archivefs_core::save_snapshots::history::default_closure_observer(),
-        )
+        );
+        (found, eeproms)
     }
 }
 
@@ -237,7 +298,13 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             state.drives = None;
             settle(
                 state,
-                result.map(|()| "The drive is back as it was in the backup. Undo puts the previous drive back.".into()),
+                result.map(|xemu_started| {
+                    if xemu_started {
+                        "The drive is back as it was in the backup, but xemu was started while it was being replaced. Close xemu and start it again before playing; if anything looks wrong, Undo puts the previous drive back.".into()
+                    } else {
+                        "The drive is back as it was in the backup. Undo puts the previous drive back.".into()
+                    }
+                }),
                 "The drive was not replaced. It is as it was.",
             )
         }
@@ -426,6 +493,15 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                 super::history_view::format_time(snapshot.manifest.snapshot_unix_seconds)
             ));
             ui.colored_label(theme::warning(ui), WHOLE_DRIVE_WARNING);
+            match preview.console {
+                xbox_drive::ConsoleMatch::Same => {}
+                xbox_drive::ConsoleMatch::Different => {
+                    ui.colored_label(theme::warning(ui), CONSOLE_CHANGED);
+                }
+                xbox_drive::ConsoleMatch::Unknown => {
+                    ui.weak(CONSOLE_UNKNOWN);
+                }
+            }
             let mut unchanged = 0;
             for line in &preview.lines {
                 if line.change == SaveChange::Unchanged {
@@ -495,6 +571,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                         Job::Backup {
                             drive: drive.drive.clone(),
                             profile: drive.used_by.first().cloned().unwrap_or_default(),
+                            eeprom: history.eeprom.clone(),
                         },
                     );
                 }
@@ -527,6 +604,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                             Job::Preview {
                                 snapshot: Box::new(snapshot.clone()),
                                 drive: drive.drive.clone(),
+                                eeprom: history.eeprom.clone(),
                             },
                         );
                     }

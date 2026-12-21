@@ -50,15 +50,44 @@ fn closed(observer: &dyn QuiescenceProvider, drive: &Path) -> Result<(), String>
     }
 }
 
-/// A full copy of `drive` as an ordinary save backup under `snapshot_root`,
-/// taken only while xemu is closed. `profile` is the xemu installation that
-/// uses it. The drive is only read.
+/// Where the drive and its console are, and where EmuWiz keeps its records.
+pub struct DriveContext<'a> {
+    pub drive: &'a Path,
+    /// The xemu installation that uses the drive.
+    pub profile: &'a str,
+    /// That installation's console identity file (EEPROM), when its
+    /// settings name one.
+    pub eeprom: Option<&'a Path>,
+    pub snapshot_root: &'a Path,
+    /// EmuWiz-owned folder recording which console each backup came from.
+    pub console_root: &'a Path,
+}
+
+/// Whether the console identity now is the one the backup was made with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleMatch {
+    Same,
+    /// The EEPROM differs: saves the console signed may be refused by the
+    /// game after a restore.
+    Different,
+    /// No record for the backup, or the EEPROM could not be read now.
+    Unknown,
+}
+
+fn eeprom_fingerprint(eeprom: Option<&Path>) -> String {
+    eeprom
+        .and_then(|path| hash_large_file(path).ok())
+        .map_or_else(|| "unknown".into(), |hash| hash.sha256)
+}
+
+/// A full copy of the drive as an ordinary save backup, taken only while
+/// xemu is closed, with a record of the console identity it belongs to.
+/// The drive and the EEPROM are only read.
 pub fn backup_drive(
-    drive: &Path,
-    profile: &str,
-    snapshot_root: &Path,
+    context: &DriveContext<'_>,
     observer: &dyn QuiescenceProvider,
 ) -> Result<SaveSnapshot, String> {
+    let (drive, profile, snapshot_root) = (context.drive, context.profile, context.snapshot_root);
     super::list_saves(drive).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(snapshot_root).map_err(|e| e.to_string())?;
     let request = SaveSnapshotRequest {
@@ -77,8 +106,41 @@ pub fn backup_drive(
         now_unix_seconds: None,
         emulator_use: use_status(observer, drive),
     };
-    create_snapshot_checked(&request, &|| closed(observer, drive).is_ok())
-        .map_err(|e| e.to_string())
+    let snapshot = create_snapshot_checked(&request, &|| closed(observer, drive).is_ok())
+        .map_err(|e| e.to_string())?;
+    // Best effort: without the record a later restore says it cannot tell.
+    let _ = std::fs::create_dir_all(context.console_root).and_then(|()| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(console_record(context.console_root, &snapshot))?;
+        std::io::Write::write_all(&mut file, eeprom_fingerprint(context.eeprom).as_bytes())?;
+        file.sync_all()
+    });
+    Ok(snapshot)
+}
+
+fn console_record(console_root: &Path, snapshot: &SaveSnapshot) -> PathBuf {
+    // The snapshot's own folder name is already a safe single component.
+    let name = snapshot
+        .storage_path
+        .file_name()
+        .map_or_else(|| "unnamed".into(), |n| n.to_string_lossy().into_owned());
+    console_root.join(format!("{name}.eeprom-sha256"))
+}
+
+fn console_match(context: &DriveContext<'_>, snapshot: &SaveSnapshot) -> ConsoleMatch {
+    let Ok(then) = std::fs::read_to_string(console_record(context.console_root, snapshot)) else {
+        return ConsoleMatch::Unknown;
+    };
+    let now = eeprom_fingerprint(context.eeprom);
+    if then.trim() == "unknown" || now == "unknown" {
+        ConsoleMatch::Unknown
+    } else if then.trim() == now {
+        ConsoleMatch::Same
+    } else {
+        ConsoleMatch::Different
+    }
 }
 
 /// The drive file inside a whole-drive backup, after checking the backup is
@@ -113,6 +175,7 @@ pub struct DriveRestorePreview {
     pub lines: Vec<DriveRestoreLine>,
     /// The two exact images the person is asked to exchange.
     pub decision: ReplaceDecision,
+    pub console: ConsoleMatch,
 }
 
 /// Reads both images (only while xemu is closed) and lists, save by save,
@@ -120,9 +183,13 @@ pub struct DriveRestorePreview {
 /// recorded SHA-256.
 pub fn preview_drive_restore(
     snapshot: &SaveSnapshot,
-    drive: &Path,
+    context: &DriveContext<'_>,
     observer: &dyn QuiescenceProvider,
 ) -> Result<DriveRestorePreview, String> {
+    let drive = context.drive;
+    if std::fs::symlink_metadata(drive).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("xemu's settings point to a link to the drive, not the drive itself. EmuWiz does not replace a drive through a link; point xemu at the drive file to restore it.".into());
+    }
     closed(observer, drive)?;
     let (image, recorded) = backup_image(snapshot, drive)?;
     let backup = hash_large_file(&image).map_err(|e| e.to_string())?;
@@ -141,6 +208,7 @@ pub fn preview_drive_restore(
             replace_sha256: current.sha256,
             with_sha256: backup.sha256,
         },
+        console: console_match(context, snapshot),
     })
 }
 
@@ -192,10 +260,26 @@ pub fn restore_drive(
             .create_new(true)
             .open(&staged)
             .map_err(|e| e.to_string())?;
-        let copied = std::io::copy(&mut from, &mut to).and_then(|n| to.sync_all().map(|_| n));
+        // The new drive keeps the permissions of the one it replaces.
+        let copied = std::io::copy(&mut from, &mut to)
+            .and_then(|_| {
+                let permissions = std::fs::metadata(drive)?.permissions();
+                to.set_permissions(permissions)
+            })
+            .and_then(|()| to.sync_all());
         if let Err(error) = copied {
             let _ = std::fs::remove_file(&staged);
             return Err(error.to_string());
+        }
+    }
+    // The new drive must end up with the same owner as the old one; EmuWiz
+    // cannot change an owner, so a drive owned by someone else is refused.
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = |path: &Path| std::fs::metadata(path).map(|m| (m.uid(), m.gid()));
+        if owner(drive).ok() != owner(&staged).ok() {
+            let _ = std::fs::remove_file(&staged);
+            return Err("The drive belongs to another user account, so EmuWiz cannot replace it with the same owner. Nothing was changed.".into());
         }
     }
     let request = ImageSwapRequest {

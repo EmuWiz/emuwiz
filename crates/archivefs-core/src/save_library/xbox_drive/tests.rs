@@ -446,8 +446,18 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
     let receipts = temp.path().join("restore-receipts");
     let closed = Sees(EmulatorQuiescence::Closed);
     let running = Sees(EmulatorQuiescence::Running);
-    assert!(backup_drive(&drive, "xemu-kvm", &snapshots, &running).is_err());
-    let backup = backup_drive(&drive, "xemu-kvm", &snapshots, &closed).unwrap();
+    let eeprom = temp.path().join("xemu").join("eeprom.bin");
+    std::fs::write(&eeprom, [7u8; 256]).unwrap();
+    let consoles = temp.path().join("consoles");
+    let context = DriveContext {
+        drive: &drive,
+        profile: "xemu-kvm",
+        eeprom: Some(&eeprom),
+        snapshot_root: &snapshots,
+        console_root: &consoles,
+    };
+    assert!(backup_drive(&context, &running).is_err());
+    let backup = backup_drive(&context, &closed).unwrap();
     assert_eq!(drive_backups(&drive, &snapshots), vec![backup.clone()]);
     assert!(drive_backups(&snapshots.join("elsewhere.qcow2"), &snapshots).is_empty());
 
@@ -460,7 +470,8 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
     played_disk.qcow2(&drive, |_, _| {});
     assert_eq!(first_save_bytes(&drive), played);
 
-    let preview = preview_drive_restore(&backup, &drive, &closed).unwrap();
+    let preview = preview_drive_restore(&backup, &context, &closed).unwrap();
+    assert_eq!(preview.console, ConsoleMatch::Same);
     assert_eq!(preview.lines.len(), 1);
     assert_eq!(preview.lines[0].change, SaveChange::GoesBack);
     assert!(
@@ -493,7 +504,8 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
     assert!(backup.storage_path.join("files/xbox_hdd.qcow2").is_file());
     assert_eq!(
         std::fs::read_dir(drive.parent().unwrap()).unwrap().count(),
-        1
+        2,
+        "only the drive and the EEPROM: no staged copy left"
     );
     let listed = drive_restores(&drive, &backups, &receipts);
     assert_eq!(listed.len(), 1);
@@ -501,6 +513,17 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
 
     undo_drive_restore(&swap.receipt, &closed).unwrap();
     assert_eq!(first_save_bytes(&drive), played);
+
+    // A different console identity now is said before any confirmation.
+    std::fs::write(&eeprom, [8u8; 256]).unwrap();
+    let preview = preview_drive_restore(&backup, &context, &closed).unwrap();
+    assert_eq!(preview.console, ConsoleMatch::Different);
+    let unknown = DriveContext {
+        eeprom: None,
+        ..context
+    };
+    let preview = preview_drive_restore(&backup, &unknown, &closed).unwrap();
+    assert_eq!(preview.console, ConsoleMatch::Unknown);
 }
 
 /// A backup of one drive is never put onto another, and a confirmation
@@ -514,9 +537,22 @@ fn a_drive_backup_only_goes_back_onto_the_same_unchanged_drive() {
     disk.qcow2(&drive, |_, _| {});
     let other = temp.path().join("other.qcow2");
     disk.qcow2(&other, |_, _| {});
-    let backup = backup_drive(&drive, "flatpak", &temp.path().join("s"), &closed).unwrap();
-    assert!(preview_drive_restore(&backup, &other, &closed).is_err());
-    let mut preview = preview_drive_restore(&backup, &drive, &closed).unwrap();
+    let (snapshots, consoles) = (temp.path().join("s"), temp.path().join("c"));
+    fn context<'a>(drive: &'a Path, snapshots: &'a Path, consoles: &'a Path) -> DriveContext<'a> {
+        DriveContext {
+            drive,
+            profile: "flatpak",
+            eeprom: None,
+            snapshot_root: snapshots,
+            console_root: consoles,
+        }
+    }
+    let backup = backup_drive(&context(&drive, &snapshots, &consoles), &closed).unwrap();
+    assert!(
+        preview_drive_restore(&backup, &context(&other, &snapshots, &consoles), &closed).is_err()
+    );
+    let mut preview =
+        preview_drive_restore(&backup, &context(&drive, &snapshots, &consoles), &closed).unwrap();
     // Pretend the drive was different when the person confirmed.
     preview.decision.replace_sha256 = "0".repeat(64);
     assert!(
