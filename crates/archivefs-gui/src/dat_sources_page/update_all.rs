@@ -559,7 +559,7 @@ impl DatSourcesPageState {
         }
         self.tosec_packs = next;
         let dirty = self.is_dirty();
-        self.update_all.pack_notice = Some(if suggested.is_empty() && update_note.is_some() {
+        self.update_all.pack_notice = Some(if suggested.is_empty() && !decided.is_empty() {
             format!("Imported {total} TOSEC catalogues; {ticked} are ticked, as before.")
         } else if suggested.is_empty() {
             format!(
@@ -673,12 +673,11 @@ fn refresh_packs(packs: &[PersistedTosecPack], database_path: Option<&Path>) -> 
                 continue;
             }
         };
-        let notes: String = done
-            .ticks
-            .notes()
-            .iter()
-            .map(|note| format!(" {note}."))
-            .collect();
+        let mut notes = done.ticks.notes();
+        if !done.unreadable.is_empty() {
+            notes.push(suggest::unreadable_text(&done.unreadable));
+        }
+        let notes: String = notes.iter().map(|note| format!(" {note}.")).collect();
         lines.push(format!(
             "{}: {} catalogues found (was {}).{notes}",
             pack.pack_id, done.after, done.before

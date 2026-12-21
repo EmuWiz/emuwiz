@@ -29,6 +29,7 @@ fn pack_with(fixture: &Fixture, systems: Vec<String>) -> (DatSourcesPageState, S
         selections: Default::default(),
         ticked_dats: Default::default(),
         away_dats: Default::default(),
+        news: Vec::new(),
         dats,
     }];
     (page, "bulk-pack".to_string(), root)

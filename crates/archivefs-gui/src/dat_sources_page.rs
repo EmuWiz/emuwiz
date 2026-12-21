@@ -986,6 +986,8 @@ pub(crate) struct TosecPackView {
     pub(crate) dat_count: usize,
     pub(crate) selected_dat_count: usize,
     pub(crate) groups: Vec<TosecSelectionGroupView>,
+    /// What the last re-read of the folder changed, in plain words.
+    pub(crate) news: Vec<String>,
     /// Ticked catalogues the pack does not have now, by name.
     pub(crate) gone: Vec<String>,
     pub(crate) deferred_count: usize,
@@ -1042,6 +1044,8 @@ pub(crate) struct TosecManagedPreviewView {
     pub(crate) total_snapshot_bytes: u64,
     pub(crate) differs_from_active: bool,
     pub(crate) revision_comparison: TosecRevisionComparison,
+    /// Ticked catalogues left out because they are not usable DATs, with why.
+    pub(crate) unusable: Vec<String>,
 }
 
 impl TosecManagedLifecycleView {
@@ -6315,12 +6319,12 @@ impl DatSourcesPageState {
         // The same release imported again (or an updated one) is recognised by
         // the exact content of its catalogues, so a re-import never registers
         // the same data twice and an update keeps what the user had chosen.
-        // With several older releases, the most recent one's choices count.
+        // With several older releases, the newest that knows a catalogue decides.
         use archivefs_core::dat::tosec_release_pack::suggest::{
-            CarriedTicks, PackRelation, carry_ticks, compare_pack_dats,
+            PackRelation, carry_ticks_from, compare_pack_dats,
         };
-        let mut ticks = CarriedTicks::default();
         let mut update_note = None;
+        let mut older: Vec<&PersistedTosecPack> = Vec::new();
         let mut newest_first: Vec<&PersistedTosecPack> = self.tosec_packs.iter().collect();
         newest_first.sort_by_key(|pack| std::cmp::Reverse(pack.imported_unix_seconds));
         for pack in newest_first {
@@ -6338,24 +6342,45 @@ impl DatSourcesPageState {
                     changed,
                     added,
                     removed,
-                } if update_note.is_none() => {
-                    ticks = carry_ticks(pack, &inventory.dats);
-                    let notes: String = ticks
-                        .notes()
-                        .iter()
-                        .map(|note| format!(" {note}."))
-                        .collect();
-                    update_note = Some(format!(
-                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. Your previous choices were kept.{notes} The older pack stays until you remove it."
+                } => {
+                    older.push(pack);
+                    update_note.get_or_insert_with(|| format!(
+                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. Your previous choices were kept. The older pack stays until you remove it."
                     ));
                 }
-                PackRelation::Update { .. } | PackRelation::Unrelated => {}
+                PackRelation::Unrelated => {}
             }
+        }
+        let ticks = carry_ticks_from(&older, &inventory.dats);
+        let news = ticks.notes();
+        if let Some(note) = &mut update_note {
+            note.extend(news.iter().map(|line| format!(" {line}.")));
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        if !inventory.unreadable_dats.is_empty() {
+            let files: Vec<String> = inventory
+                .unreadable_dats
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            let left_out = format!(
+                "{} catalogue file(s) could not be read and were left out; the rest was imported: {}.",
+                files.len(),
+                files
+                    .iter()
+                    .take(10)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            update_note = Some(match update_note {
+                Some(note) => format!("{note} {left_out}"),
+                None => left_out,
+            });
+        }
         let pack_id = inventory.pack_id.clone();
         let mut next = self.tosec_packs.clone();
         next.push(PersistedTosecPack {
@@ -6365,6 +6390,7 @@ impl DatSourcesPageState {
             selections: ticks.selections,
             ticked_dats: ticks.ticked_dats,
             away_dats: ticks.away_dats,
+            news,
             dats: inventory.dats,
         });
         next.sort_by(|left, right| left.pack_id.cmp(&right.pack_id));
@@ -6626,6 +6652,7 @@ impl DatSourcesPageState {
                     total_snapshot_bytes: preview.total_snapshot_bytes,
                     differs_from_active: preview.differs_from_active,
                     revision_comparison: preview.revision_comparison,
+                    unusable: candidate.unusable.clone(),
                 });
                 self.tosec_managed_staged = Some(candidate);
             }
@@ -12538,6 +12565,7 @@ fn tosec_pack_view(pack: &PersistedTosecPack) -> TosecPackView {
         imported_at: format_unix_timestamp(pack.imported_unix_seconds),
         dat_count: pack.dats.len(),
         selected_dat_count: pack.selected_dats().count(),
+        news: pack.news.clone(),
         gone: pack.waiting_ticks(),
         groups: groups
             .into_iter()
@@ -12675,6 +12703,19 @@ fn show_tosec_release_packs_section(
                 ),
             };
             widgets::status_badge(ui, comparison, tone);
+            if !preview.unusable.is_empty() {
+                ui.label(format!(
+                    "{} ticked catalogue(s) are left out because their files are not usable: {}.",
+                    preview.unusable.len(),
+                    preview
+                        .unusable
+                        .iter()
+                        .take(10)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
             ui.label(format!(
                 "Ready to use: {} · {} catalogue(s) · {} selected group(s) · {} bytes",
                 preview
@@ -12787,6 +12828,12 @@ fn show_tosec_release_packs_section(
                     .color(theme::muted(ui))
                     .small(),
             );
+            if !pack.news.is_empty() {
+                ui.strong("Since your last choices");
+                for line in &pack.news {
+                    ui.label(format!("{line}."));
+                }
+            }
             if pack.deferred_count > 0 {
                 ui.label(egui::RichText::new(format!("{} TOSEC-ISO / TOSEC-PIX catalogue(s) are visible but deferred and will not be registered.", pack.deferred_count)).color(widgets::StatusTone::Warning.color(ui)).small());
             }

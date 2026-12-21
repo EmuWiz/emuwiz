@@ -214,9 +214,13 @@ pub struct TosecPackInventory {
     /// Whether discovery reached the end of every directory. When false the
     /// inventory is partial and must be presented as such.
     pub scan_complete: bool,
-    /// The first thing that could not be read, when that is why.
+    /// The first few folder entries that could not be read, when that is why.
     #[serde(default)]
-    pub unreadable: Option<String>,
+    pub unreadable: Vec<String>,
+    /// DAT files that are there but whose content could not be read. They are
+    /// not in `dats`; one bad file never blocks the rest of the pack.
+    #[serde(default)]
+    pub unreadable_dats: Vec<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -635,8 +639,9 @@ struct WalkState {
     skipped: Vec<SkippedPackEntry>,
     examined: usize,
     complete: bool,
-    /// The first thing that could not be read.
-    unreadable: Option<String>,
+    /// The first few folder entries that could not be read.
+    unreadable: Vec<String>,
+    unreadable_dats: Vec<PathBuf>,
 }
 
 impl WalkState {
@@ -652,8 +657,10 @@ impl WalkState {
 
 impl WalkState {
     fn push_unreadable(&mut self, path: String, error: &std::io::Error) {
-        self.unreadable
-            .get_or_insert_with(|| format!("{path} could not be read ({error})"));
+        if self.unreadable.len() < 5 {
+            self.unreadable
+                .push(format!("{path} could not be read ({error})"));
+        }
         self.complete = false;
         self.push_skipped(path, &format!("could not be read: {error}"));
     }
@@ -732,7 +739,8 @@ fn walk_pack_directory(
         let content_sha256 = match sha256_file_bounded(&entry.path()) {
             Ok(digest) => digest,
             Err(error) => {
-                state.push_unreadable(relative_display, &error);
+                state.push_skipped(relative_display, &format!("could not be read: {error}"));
+                state.unreadable_dats.push(relative);
                 continue;
             }
         };
@@ -763,7 +771,8 @@ pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPa
         skipped: Vec::new(),
         examined: 0,
         complete: true,
-        unreadable: None,
+        unreadable: Vec::new(),
+        unreadable_dats: Vec::new(),
     };
     walk_pack_directory(&canonical_root, &canonical_root, 0, &mut state)
         .map_err(TosecPackError::Unreadable)?;
@@ -777,6 +786,7 @@ pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPa
         skipped: state.skipped,
         scan_complete: state.complete,
         unreadable: state.unreadable,
+        unreadable_dats: state.unreadable_dats,
     })
 }
 
@@ -786,12 +796,13 @@ impl TosecPackInventory {
         if self.scan_complete {
             return None;
         }
-        Some(self.unreadable.clone().unwrap_or_else(|| {
-            format!(
-                "EmuWiz could not list every catalogue (it stopped after {}; the limit is {MAX_PACK_DATS}, or the folder is nested too deeply)",
-                self.dats.len()
-            )
-        }))
+        if !self.unreadable.is_empty() {
+            return Some(self.unreadable.join("; "));
+        }
+        Some(format!(
+            "EmuWiz could not list every catalogue (it stopped after {}; the limit is {MAX_PACK_DATS}, or the folder is nested too deeply)",
+            self.dats.len()
+        ))
     }
 }
 
@@ -816,6 +827,14 @@ pub fn verify_persisted_pack_is_complete(pack: &PersistedTosecPack) -> Result<()
         .dats
         .iter()
         .map(|dat| dat.relative_path.as_path())
+        // Still there; staging leaves it out by name if it is selected.
+        .chain(
+            fresh
+                .unreadable_dats
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|path| saved.contains(path)),
+        )
         .collect();
     if saved != found {
         return Err(format!(
@@ -859,6 +878,10 @@ pub struct PersistedTosecPack {
     /// user's choice for each, so that it applies again when they come back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub away_dats: Vec<AwayDat>,
+    /// What the last re-read of the folder changed, in plain words, until the
+    /// selected catalogues are added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<String>,
     /// The inventory projection needed to reopen the selection view without a
     /// rescan (raw names and relative paths are preserved verbatim).
     pub dats: Vec<TosecPackDat>,
@@ -950,6 +973,10 @@ impl PersistedTosecPack {
     }
 
     fn adopt(&mut self, dats: Vec<TosecPackDat>, ticks: suggest::CarriedTicks) {
+        let news = ticks.notes();
+        if !news.is_empty() {
+            self.news = news;
+        }
         self.dats = dats;
         self.selections = ticks.selections;
         self.ticked_dats = ticks.ticked_dats;
@@ -1142,6 +1169,9 @@ pub enum TosecRevisionComparison {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TosecManagedCandidate {
+    /// Selected catalogues left out because they cannot be read as a DAT, each
+    /// with the reason.
+    pub unusable: Vec<String>,
     pub validated: ValidatedCandidate,
     pub snapshot: TosecManagedSnapshot,
 }
@@ -1214,7 +1244,8 @@ impl TosecManagedSnapshotStore {
             dats: pack.dats.clone(),
             skipped: Vec::new(),
             scan_complete: true,
-            unreadable: None,
+            unreadable: Vec::new(),
+            unreadable_dats: Vec::new(),
         };
         self.stage_dats(&inventory, now_unix_seconds, |dat| pack.is_ticked(dat))
     }
@@ -1244,15 +1275,18 @@ impl TosecManagedSnapshotStore {
 
         let mut seen_names = BTreeMap::<String, String>::new();
         let mut total_bytes = 0_u64;
+        // Catalogues that cannot be used are left out and named.
+        let mut unusable = Vec::new();
         let mut dats = Vec::with_capacity(selected.len());
         for dat in selected {
             let path = resolve_inventory_dat_path(&inventory.pack_root, &dat.relative_path)?;
-            let imported = import_tosec_dat(&path).map_err(|error| {
-                ArchiveFsError::Config(format!(
-                    "selected TOSEC DAT {} failed validation: {error}",
-                    dat.relative_path.display()
-                ))
-            })?;
+            let imported = match import_tosec_dat(&path) {
+                Ok(imported) => imported,
+                Err(error) => {
+                    unusable.push(format!("{} ({error})", dat.relative_path.display()));
+                    continue;
+                }
+            };
             if dat.content_sha256.as_deref() != Some(imported.artifact_sha256.as_str()) {
                 return Err(ArchiveFsError::Config(format!(
                     "selected TOSEC DAT {} changed since inventory; rescan before staging",
@@ -1298,6 +1332,12 @@ impl TosecManagedSnapshotStore {
                 bytes,
             ));
         }
+        if dats.is_empty() {
+            return Err(ArchiveFsError::Config(format!(
+                "none of the selected TOSEC catalogues can be used: {}",
+                suggest::named(&unusable, 5)
+            )));
+        }
         dats.sort_by(|left, right| left.0.relative_path.cmp(&right.0.relative_path));
         let release_version = common_release_version(&dats);
         let manifest = TosecSnapshotManifest {
@@ -1332,6 +1372,7 @@ impl TosecManagedSnapshotStore {
             },
         )?;
         Ok(TosecManagedCandidate {
+            unusable,
             validated,
             snapshot: TosecManagedSnapshot {
                 pack_id: manifest.pack_id,
@@ -1504,6 +1545,7 @@ impl TosecManagedSnapshotStore {
             selections: active.selected_groups,
             ticked_dats: Default::default(),
             away_dats: Default::default(),
+            news: Vec::new(),
             dats: paths
                 .into_iter()
                 .map(|(dat, _)| TosecPackDat {

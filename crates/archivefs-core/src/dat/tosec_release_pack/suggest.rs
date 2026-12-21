@@ -249,6 +249,9 @@ pub struct PackRefresh {
     pub before: usize,
     pub after: usize,
     pub ticks: CarriedTicks,
+    /// DAT files that are there but could not be read. One already in the list
+    /// stays in it as it was.
+    pub unreadable: Vec<String>,
 }
 
 /// A pack's on/off choices after its catalogue list was rebuilt.
@@ -266,6 +269,15 @@ pub struct CarriedTicks {
     /// Catalogues left off because the earlier ones of the same name had
     /// different choices, and nothing tells which one they continue.
     pub unclear: Vec<String>,
+    /// New catalogues that are on because their group is ticked, by group, and
+    /// the number of new ones that are not. Only counted for a pack that had
+    /// catalogues before.
+    pub new_on: std::collections::BTreeMap<TosecSelectionKey, usize>,
+    /// How many of those are in a group that was ticked under another name.
+    pub new_on_regrouped: usize,
+    /// New ones left off because their group is only partly on, by name.
+    pub new_beside: Vec<String>,
+    pub new_off: usize,
     /// Groups in which the person already chose about some catalogue, on or
     /// off, so nothing may be suggested for them.
     pub decided: BTreeSet<TosecSelectionKey>,
@@ -281,6 +293,16 @@ pub struct CarriedTicks {
 /// only one has it. A new one follows the group it joins, and never one that
 /// is only partly on.
 pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> CarriedTicks {
+    carry_ticks_from(&[pack], new)
+}
+
+/// [`carry_ticks`] from several releases of the same pack, newest first. For
+/// each catalogue the newest one that knows it decides, so a small newer pack
+/// does not hide what was chosen in a complete older one.
+pub fn carry_ticks_from(
+    packs: &[&super::PersistedTosecPack],
+    new: &[TosecPackDat],
+) -> CarriedTicks {
     use std::collections::{BTreeMap, HashMap, HashSet};
     struct Known<'a> {
         dat: &'a TosecPackDat,
@@ -291,29 +313,51 @@ pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> Ca
         still_here: bool,
     }
     let new_paths: HashSet<&Path> = new.iter().map(|dat| dat.relative_path.as_path()).collect();
-    let listed: HashSet<&Path> = pack
-        .dats
-        .iter()
-        .map(|dat| dat.relative_path.as_path())
-        .collect();
-    let known: Vec<Known<'_>> = pack
-        .dats
-        .iter()
-        .map(|dat| (dat, pack.is_ticked(dat), true))
-        .chain(
-            pack.away_dats
-                .iter()
-                .filter(|away| !listed.contains(away.dat.relative_path.as_path()))
-                .map(|away| (&away.dat, away.on, false)),
-        )
-        .map(|(dat, on, listed)| Known {
-            dat,
-            on,
-            by_group: on && pack.selections.contains(&dat.selection_key()),
-            listed,
-            still_here: new_paths.contains(dat.relative_path.as_path()),
-        })
-        .collect();
+    let mut known: Vec<Known<'_>> = Vec::new();
+    for pack in packs {
+        let paths: HashSet<&Path> = known
+            .iter()
+            .map(|was| was.dat.relative_path.as_path())
+            .collect();
+        let names: HashSet<String> = known.iter().map(|was| was.dat.plain_name()).collect();
+        let listed: HashSet<&Path> = pack
+            .dats
+            .iter()
+            .map(|dat| dat.relative_path.as_path())
+            .collect();
+        let away = pack
+            .away_dats
+            .iter()
+            .filter(|away| !listed.contains(away.dat.relative_path.as_path()))
+            .map(|away| (&away.dat, away.on, false));
+        let older: Vec<Known<'_>> = pack
+            .dats
+            .iter()
+            .map(|dat| (dat, pack.is_ticked(dat), true))
+            .chain(away)
+            .filter(|(dat, _, _)| {
+                !paths.contains(dat.relative_path.as_path()) && !names.contains(&dat.plain_name())
+            })
+            .map(|(dat, on, listed)| Known {
+                dat,
+                on,
+                by_group: on && pack.selections.contains(&dat.selection_key()),
+                listed,
+                still_here: new_paths.contains(dat.relative_path.as_path()),
+            })
+            .collect();
+        known.extend(older);
+    }
+    // Whether a group is ticked, as the newest pack that has it says.
+    let group_is_on = |key: &TosecSelectionKey| -> bool {
+        packs
+            .iter()
+            .find(|pack| {
+                pack.selections.contains(key)
+                    || pack.dats.iter().any(|dat| dat.selection_key() == *key)
+            })
+            .is_some_and(|pack| pack.selections.contains(key))
+    };
     let mut by_path: HashMap<&Path, usize> = HashMap::new();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_content: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -333,8 +377,8 @@ pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> Ca
     let same_name = |dat: &TosecPackDat| -> Vec<usize> {
         let mut found = by_name.get(&dat.plain_name()).cloned().unwrap_or_default();
         let steps: [&dyn Fn(&Known<'_>) -> bool; 3] = [
-            &|was| was.listed,
             &|was| was.dat.relative_path.parent() == dat.relative_path.parent(),
+            &|was| was.listed,
             &|was| !was.still_here,
         ];
         for step in steps {
@@ -351,6 +395,7 @@ pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> Ca
         on: Vec<&'a TosecPackDat>,
         by_group: bool,
         left_off: Vec<&'a TosecPackDat>,
+        new: Vec<&'a TosecPackDat>,
     }
     let mut carried = CarriedTicks::default();
     let mut groups: BTreeMap<TosecSelectionKey, Group<'_>> = BTreeMap::new();
@@ -371,6 +416,7 @@ pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> Ca
             same = vec![*only];
         }
         let Some(first) = same.first().map(|index| &known[*index]) else {
+            group.new.push(dat);
             continue;
         };
         if same.iter().any(|index| known[*index].on != first.on) {
@@ -392,10 +438,22 @@ pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> Ca
             carried.decided.insert(key.clone());
         }
         if group.left_off.is_empty()
-            && (group.by_group || (group.on.is_empty() && pack.selections.contains(key)))
+            && (group.by_group || (group.on.is_empty() && group_is_on(key)))
         {
             carried.selections.insert(key.clone());
+            if !group.new.is_empty() && !known.is_empty() {
+                carried.new_on.insert(key.clone(), group.new.len());
+                if !group_is_on(key) {
+                    carried.new_on_regrouped += group.new.len();
+                }
+            }
             continue;
+        }
+        if !known.is_empty() && !group.on.is_empty() {
+            let names = group.new.iter().map(|dat| dat.raw_catalogue_name.clone());
+            carried.new_beside.extend(names);
+        } else if !known.is_empty() {
+            carried.new_off += group.new.len();
         }
         // Single ticks stay single: turning them into a group tick would turn
         // on whatever else joins or comes back to the group.
@@ -432,27 +490,39 @@ pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> Ca
         .iter()
         .map(|was| was.dat.relative_path.as_path())
         .collect();
-    let unnamed = pack
-        .ticked_dats
+    let unnamed = packs
         .iter()
+        .flat_map(|pack| &pack.ticked_dats)
         .filter(|path| !named.contains(path.as_path()));
     carried.ticked_dats.extend(unnamed.cloned());
     // A ticked group with nothing in this listing waits as a group too.
-    let waiting = pack
-        .selections
+    let waiting = packs
         .iter()
-        .filter(|key| !present_groups.contains(*key));
+        .flat_map(|pack| &pack.selections)
+        .filter(|key| !present_groups.contains(*key) && group_is_on(key));
     carried.selections.extend(waiting.cloned());
     carried
 }
 
-fn named(names: &[String], limit: usize) -> String {
+pub(super) fn named(names: &[String], limit: usize) -> String {
     let more = match names.len().saturating_sub(limit) {
         0 => String::new(),
         n => format!("; and {n} more"),
     };
     let shown: Vec<&str> = names.iter().take(limit).map(String::as_str).collect();
     format!("{}{more}", shown.join("; "))
+}
+
+/// Names DAT files that are there but could not be read; empty for none.
+pub fn unreadable_text(files: &[String]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{} catalogue file(s) could not be read and are left as they were; the rest of the pack is not affected: {}",
+        files.len(),
+        named(files, 10)
+    )
 }
 
 /// Names the ticked catalogues that are gone; empty when there are none.
@@ -500,6 +570,35 @@ impl CarriedTicks {
                 named(&self.unclear, 10)
             ));
         }
+        if !self.new_on.is_empty() {
+            let groups: Vec<String> = self
+                .new_on
+                .iter()
+                .map(|(key, count)| format!("{} ({count})", key.label()))
+                .collect();
+            notes.push(format!(
+                "{} new catalogue(s) are ticked, because you had ticked their groups: {}{}. They are not in use yet: press Add selected catalogues, then start using the result",
+                self.new_on.values().sum::<usize>(),
+                named(&groups, 10),
+                match self.new_on_regrouped {
+                    0 => String::new(),
+                    n => format!(" ({n} of them are in groups you had ticked under another name)"),
+                }
+            ));
+        }
+        if !self.new_beside.is_empty() {
+            notes.push(format!(
+                "{} new catalogue(s) are not ticked, because only some of their group is: {}",
+                self.new_beside.len(),
+                named(&self.new_beside, 10)
+            ));
+        }
+        if self.new_off > 0 {
+            notes.push(format!(
+                "{} new catalogue(s) are not ticked, because their groups are not. You can tick them under DATs & Verification",
+                self.new_off
+            ));
+        }
         notes
     }
 }
@@ -524,15 +623,29 @@ impl PackRefresh {
 /// that is not connected leaves an empty folder), rather than saving it. Never
 /// touches any DAT file.
 pub fn refresh_pack(pack: &super::PersistedTosecPack) -> Result<PackRefresh, TosecPackError> {
-    let inventory = super::inventory_release_pack(&pack.root_path)?;
+    let mut inventory = super::inventory_release_pack(&pack.root_path)?;
     if let Some(problem) = inventory.incomplete_reason() {
         return Err(TosecPackError::Unreadable(format!(
-            "The pack's folder is not fully available: {problem}. Nothing was changed."
+            "The pack's folder is not fully available: {problem}. Nothing was changed. Check that the drive is connected and that you may read those files, then press Refresh catalogues"
         )));
     }
+    // A file that is there but unreadable keeps its place and its choice.
+    let unreadable: Vec<String> = inventory
+        .unreadable_dats
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let kept = pack
+        .dats
+        .iter()
+        .filter(|dat| inventory.unreadable_dats.contains(&dat.relative_path));
+    inventory.dats.extend(kept.cloned());
+    inventory
+        .dats
+        .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     if inventory.dats.is_empty() && !pack.dats.is_empty() {
         return Err(TosecPackError::Unreadable(format!(
-            "The pack's folder is unavailable: {} has no catalogues in it now (is the drive connected?). Nothing was changed.",
+            "The pack's folder is unavailable: {} has no catalogues in it now. Nothing was changed. Connect the drive the pack is on, then press Refresh catalogues",
             pack.root_path.display()
         )));
     }
@@ -543,6 +656,7 @@ pub fn refresh_pack(pack: &super::PersistedTosecPack) -> Result<PackRefresh, Tos
         before: pack.dats.len(),
         after: refreshed.dats.len(),
         ticks,
+        unreadable,
         pack: refreshed,
     })
 }
@@ -565,25 +679,47 @@ pub enum PackRelation {
     Unrelated,
 }
 
-/// Compares a candidate pack's catalogues with an installed pack's, by
-/// relative path and exact content digest only (never a file name as
-/// authority). A digest that was not computed counts as changed, so an
-/// unknown never reads as "the same".
+/// Compares a candidate pack's catalogues with an installed pack's. The same
+/// catalogue has the same path, or the same name without the release marker
+/// (most of an updated release has new dates in its names); whether it changed
+/// is decided by its exact content digest only. A digest that was not computed
+/// counts as changed, so an unknown never reads as "the same".
 pub fn compare_pack_dats(candidate: &[TosecPackDat], installed: &[TosecPackDat]) -> PackRelation {
-    use std::collections::BTreeMap;
+    use std::collections::{HashMap, HashSet};
     if candidate.is_empty() || installed.is_empty() {
         return PackRelation::Unrelated;
     }
-    let installed_by_path: BTreeMap<&Path, &Option<String>> = installed
+    let paths: HashMap<&Path, usize> = installed
         .iter()
-        .map(|dat| (dat.relative_path.as_path(), &dat.content_sha256))
+        .enumerate()
+        .map(|(index, dat)| (dat.relative_path.as_path(), index))
         .collect();
+    let same_path: Vec<Option<usize>> = candidate
+        .iter()
+        .map(|dat| paths.get(dat.relative_path.as_path()).copied())
+        .collect();
+    // Each installed catalogue stands for at most one candidate.
+    let taken: HashSet<usize> = same_path.iter().flatten().copied().collect();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for (index, dat) in installed.iter().enumerate() {
+        if !taken.contains(&index) {
+            *by_name.entry(dat.plain_name()).or_default() += 1;
+        }
+    }
     let (mut unchanged, mut changed, mut added) = (0_usize, 0_usize, 0_usize);
-    for dat in candidate {
-        match installed_by_path.get(dat.relative_path.as_path()) {
-            Some(old) if old.is_some() && **old == dat.content_sha256 => unchanged += 1,
-            Some(_) => changed += 1,
-            None => added += 1,
+    for (dat, same_path) in candidate.iter().zip(same_path) {
+        let digest = &dat.content_sha256;
+        if let Some(index) = same_path {
+            if digest.is_some() && installed[index].content_sha256 == *digest {
+                unchanged += 1;
+            } else {
+                changed += 1;
+            }
+        } else if let Some(left) = by_name.get_mut(&dat.plain_name()).filter(|left| **left > 0) {
+            *left -= 1;
+            changed += 1;
+        } else {
+            added += 1;
         }
     }
     let removed = installed.len().saturating_sub(unchanged + changed);
@@ -774,6 +910,22 @@ mod tests {
             compare_pack_dats(&other, &installed),
             PackRelation::Unrelated
         );
+        // A new release of the pack: nearly every name has a new date.
+        let dated = |date: &str| -> Vec<TosecPackDat> {
+            ["A", "B", "C"]
+                .iter()
+                .map(|name| dat(&format!("{name} (TOSEC-v{date}_CM)"), Some(date)))
+                .collect()
+        };
+        assert_eq!(
+            compare_pack_dats(&dated("2026-01-01"), &dated("2025-01-01")),
+            PackRelation::Update {
+                unchanged: 0,
+                changed: 3,
+                added: 0,
+                removed: 0
+            }
+        );
         // An unknown digest never reads as the same release.
         let unknown = vec![dat("a.dat", None), dat("b.dat", None)];
         assert!(matches!(
@@ -878,6 +1030,7 @@ mod tests {
             selections: [key.clone()].into(),
             ticked_dats: Default::default(),
             away_dats: Default::default(),
+            news: Vec::new(),
             dats: inventory.dats,
         };
         // The folder grows after the import.
@@ -886,7 +1039,11 @@ mod tests {
         let refreshed = refresh_pack(&pack).unwrap();
         assert_eq!((refreshed.before, refreshed.after), (1, 2));
         assert!(refreshed.pack.selections.contains(&key), "selection kept");
-        assert!(refreshed.ticks.notes().is_empty());
+        // Applications is a group of its own, which is not ticked.
+        assert_eq!(
+            (refreshed.ticks.new_on.len(), refreshed.ticks.new_off),
+            (0, 1)
+        );
         assert_eq!(refreshed.pack.imported_unix_seconds, 1);
         // A selected group that disappeared is reported and its tick waits.
         std::fs::remove_file(root.join(name("Games"))).unwrap();
@@ -946,6 +1103,7 @@ mod tests {
             selections: ticked.iter().map(|name| group(&old, name)).collect(),
             ticked_dats: Default::default(),
             away_dats: Default::default(),
+            news: Vec::new(),
             dats: old.clone(),
         };
         let on = |pack: &PersistedTosecPack| -> BTreeSet<String> {
@@ -1043,6 +1201,7 @@ mod tests {
                     .map(|name| PathBuf::from(Self::file(name, "2021-01-01")))
                     .collect(),
                 away_dats: Default::default(),
+                news: Vec::new(),
                 dats: inventory.dats,
             };
             Self { temp, pack }
@@ -1204,8 +1363,11 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
             // The system administrator can read it all the same.
             if std::fs::File::open(&file).is_err() {
-                let error = refresh_pack(&c.pack).unwrap_err().to_string();
-                assert!(error.contains("could not be read"), "{error}");
+                let done = refresh_pack(&c.pack).unwrap();
+                assert_eq!(done.pack, before, "it keeps its place and its choice");
+                assert!(unreadable_text(&done.unreadable).contains("Games - B"));
+                let whole = crate::dat::tosec_release_pack::verify_persisted_pack_is_complete;
+                assert_eq!(whole(&c.pack), Ok(()), "it does not block the pack");
             }
         }
     }
@@ -1223,6 +1385,52 @@ mod tests {
         Choices::put(c.temp.path(), "A", "2021-01-01");
         c.refresh();
         assert_eq!(c.now(), ("".into(), "AB".into()));
+    }
+
+    #[test]
+    fn each_catalogue_takes_the_choice_of_the_newest_pack_that_knows_it() {
+        // Complete and older: A, B and C on, D off. Small and newer: A off.
+        let complete = Choices::new(&["A", "B", "C", "D"], &["A", "B", "C"]);
+        let small = Choices::new(&["A"], &[]);
+        let mut update = Choices::new(&[], &[]);
+        for name in ["A", "B", "C", "D"] {
+            Choices::put(update.temp.path(), name, "2026-01-01");
+        }
+        let new = inventory_release_pack(update.temp.path()).unwrap().dats;
+        let ticks = carry_ticks_from(&[&small.pack, &complete.pack], &new);
+        update.pack.adopt(new, ticks);
+        assert_eq!(update.now(), ("BC".into(), "AD".into()));
+    }
+
+    #[test]
+    fn new_catalogues_are_counted_and_their_groups_named() {
+        let mut c = Choices::new(&["A"], &[]);
+        let key = c.pack.dats[0].selection_key();
+        c.pack.set_group(&key, true);
+        Choices::put(c.temp.path(), "B", "2021-01-01");
+        std::fs::write(
+            c.temp
+                .path()
+                .join("Atari 800 - Demos (TOSEC-v2021-01-01_CM).dat"),
+            DAT,
+        )
+        .unwrap();
+        let ticks = c.refresh();
+        assert_eq!((ticks.new_on.get(&key), ticks.new_off), (Some(&1), 1));
+        let notes = ticks.notes().join(" ");
+        assert!(notes.contains(&format!("{} (1)", key.label())), "{notes}");
+        assert!(
+            notes.contains("1 new catalogue(s) are not ticked"),
+            "{notes}"
+        );
+        assert!(c.refresh().notes().is_empty(), "said once");
+        assert!(c.pack.news[0].contains("are ticked"), "still on the page");
+        // A group that is only partly on takes no new ones, and names them.
+        let mut c = Choices::new(&["A", "B"], &["A"]);
+        Choices::put(c.temp.path(), "C", "2021-01-01");
+        let ticks = c.refresh();
+        assert_eq!((ticks.new_on.len(), ticks.new_off), (0, 0));
+        assert!(ticks.notes()[0].contains("Games - C"), "{ticks:?}");
     }
 
     /// A ticked group's own catalogue goes, and its name is now used by one

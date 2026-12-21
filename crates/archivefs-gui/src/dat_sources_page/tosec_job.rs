@@ -523,7 +523,20 @@ impl DatSourcesPageState {
                             total_snapshot_bytes: preview.total_snapshot_bytes,
                             differs_from_active: preview.differs_from_active,
                             revision_comparison: preview.revision_comparison,
+                            unusable: candidate.unusable.clone(),
                         });
+                        // The person has now seen and used what the last re-read said.
+                        let pack_id = &candidate.snapshot.pack_id;
+                        let mut next = self.tosec_packs.clone();
+                        let pack = next.iter_mut().find(|pack| pack.pack_id == *pack_id);
+                        if !from_import
+                            && let Some(pack) = pack.filter(|pack| !pack.news.is_empty())
+                        {
+                            pack.news.clear();
+                            if tosec::save_tosec_packs(&self.tosec_packs_path, &next).is_ok() {
+                                self.tosec_packs = next;
+                            }
+                        }
                         self.tosec_managed_staged = Some(candidate);
                         if from_import && let Some(notice) = self.update_all.pack_notice.as_mut() {
                             notice.push_str(" They are staged and ready to activate.");

@@ -373,7 +373,8 @@ fn managed_snapshot_refuses_oversized_dat_before_import() {
         }],
         skipped: Vec::new(),
         scan_complete: true,
-        unreadable: None,
+        unreadable: Vec::new(),
+        unreadable_dats: Vec::new(),
     };
     let (_store_root, store) = managed_store();
     let mut selections = BTreeSet::new();
@@ -633,6 +634,7 @@ fn persisted_from_inventory(inventory: &TosecPackInventory) -> PersistedTosecPac
         selections: BTreeSet::new(),
         ticked_dats: Default::default(),
         away_dats: Default::default(),
+        news: Vec::new(),
         dats: inventory.dats.clone(),
     }
 }
@@ -2096,6 +2098,7 @@ mod pack_offers {
             selections,
             ticked_dats: Default::default(),
             away_dats: Default::default(),
+            news: Vec::new(),
             dats,
         }
     }
@@ -2231,6 +2234,7 @@ mod background_check {
             selections: BTreeSet::new(),
             ticked_dats: Default::default(),
             away_dats: Default::default(),
+            news: Vec::new(),
             dats: inventory.dats,
         }
     }
@@ -2470,6 +2474,7 @@ fn the_saved_pack_file_is_read_by_the_version_before_and_after_single_ticks() {
         selections: BTreeSet::new(),
         ticked_dats: BTreeSet::new(),
         away_dats: Default::default(),
+        news: Vec::new(),
         dats: Vec::new(),
     };
     save_tosec_packs(&path, std::slice::from_ref(&pack)).unwrap();
@@ -2514,6 +2519,7 @@ fn a_single_tick_reaches_the_active_snapshot() {
         selections: BTreeSet::new(),
         ticked_dats: [ticked.relative_path.clone()].into(),
         away_dats: Vec::new(),
+        news: Vec::new(),
         dats: inventory.dats.clone(),
     };
     let (_store_root, store) = managed_store();
@@ -2527,6 +2533,29 @@ fn a_single_tick_reaches_the_active_snapshot() {
         .register_active_snapshot_to_registry(&registry, 124)
         .unwrap();
     assert_eq!(outcome.registered.len(), 1);
+}
+
+/// One DAT that is not a DAT is left out by name; the rest is staged.
+#[test]
+fn a_malformed_catalogue_does_not_block_the_rest_of_the_pack() {
+    let fixture = PackFixture::standard();
+    let bad = "Amiga - Games - Broken (TOSEC-v2021-01-09).dat";
+    std::fs::write(fixture.pack_root.join(bad), "not a DAT at all").unwrap();
+    let inventory = inventory_release_pack(&fixture.pack_root).unwrap();
+    assert_eq!(inventory.incomplete_reason(), None);
+    let group = |leaf: &str| find_dat(&inventory, leaf).selection_key();
+    let (_store_root, store) = managed_store();
+    let both = [group("Amiga - Games - Floppy"), group("Broken")].into();
+    let candidate = store.stage_release_pack(&inventory, &both, 1).unwrap();
+    assert_eq!(candidate.unusable.len(), 1);
+    assert!(
+        candidate.unusable[0].starts_with(bad),
+        "{:?}",
+        candidate.unusable
+    );
+    assert!(!candidate.snapshot.dats.is_empty());
+    let named = |dat: &(TosecManagedDat, Vec<u8>)| dat.0.relative_path == Path::new(bad);
+    assert!(!candidate.snapshot.dats.iter().any(named));
 }
 
 /// Acceptance harness, never run by CI: runs the startup pack check on a COPY
@@ -2575,6 +2604,11 @@ fn acceptance_ticks_after_the_startup_check() {
             for done in &report.refreshes {
                 assert!(done.apply_to(&mut after));
             }
+            let after_notes: Vec<String> = report
+                .refreshes
+                .iter()
+                .flat_map(|r| r.ticks.notes())
+                .collect();
             let present: BTreeSet<PathBuf> =
                 after.dats.iter().map(|d| d.relative_path.clone()).collect();
             let here = |set: BTreeSet<PathBuf>| -> BTreeSet<PathBuf> {
@@ -2609,12 +2643,35 @@ fn acceptance_ticks_after_the_startup_check() {
                     .map(|r| r.ticks.mixed.len())
                     .sum::<usize>(),
             );
+            let bytes = |set: &BTreeSet<PathBuf>| -> u64 {
+                let size =
+                    |path: &PathBuf| std::fs::metadata(after.root_path.join(path)).unwrap().len();
+                set.iter().map(size).sum()
+            };
+            println!(
+                "{what}\tstaging size\tbefore {}\tnow {} in {} catalogues\tlimit {MAX_TOSEC_SNAPSHOT_DAT_BYTES}",
+                bytes(&was_on),
+                bytes(&now),
+                now.len()
+            );
+            for ticks in report.refreshes.iter().map(|r| &r.ticks) {
+                println!(
+                    "{what}\tnew\tticked {}\tof them in a group ticked under another name {}\tnot ticked {}\tbeside partly-on {}",
+                    ticks.new_on.values().sum::<usize>(),
+                    ticks.new_on_regrouped,
+                    ticks.new_off,
+                    ticks.new_beside.len()
+                );
+            }
             assert!(was_on.is_subset(&now), "every ticked catalogue stays on");
             assert!(was_off.is_disjoint(&now), "nothing left off is turned on");
 
             let report = start(&after);
             assert!(report.refreshes.is_empty() && report.problems.is_empty());
             println!("{what}\tsecond start\tno change");
+            for note in after_notes {
+                println!("{what}\tSAID\t{note}");
+            }
         }
     }
 }

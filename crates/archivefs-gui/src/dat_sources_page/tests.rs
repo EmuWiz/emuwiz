@@ -6986,6 +6986,7 @@ fn deferred_tosec_groups_cannot_be_enabled_even_through_a_direct_page_action() {
         selections: Default::default(),
         ticked_dats: Default::default(),
         away_dats: Default::default(),
+        news: Vec::new(),
         dats: vec![TosecPackDat {
             relative_path: PathBuf::from("TOSEC-ISO - PC.dat"),
             raw_catalogue_name: "TOSEC-ISO - PC".to_string(),
@@ -7036,6 +7037,7 @@ fn tosec_group_rendering_never_draws_more_than_two_hundred_rows() {
         selections: Default::default(),
         ticked_dats: Default::default(),
         away_dats: Default::default(),
+        news: Vec::new(),
         dats,
     }];
 
@@ -10126,6 +10128,7 @@ fn ticked_tosec_groups_survive_the_startup_check_and_a_restart() {
         selections: dats.iter().map(|dat| dat.selection_key()).collect(),
         ticked_dats: Default::default(),
         away_dats: Default::default(),
+        news: Vec::new(),
         dats,
     };
     assert_eq!(saved.selections.len(), 2);
@@ -10135,7 +10138,10 @@ fn ticked_tosec_groups_survive_the_startup_check_and_a_restart() {
     let mut page = fixture.page();
     let stamps = fixture.root.join("stamps.json");
     let report = check_registered_packs(&page.tosec_packs, &stamps, &BTreeSet::new());
-    assert_eq!(page.apply_background_pack_refreshes(&report.refreshes), 1);
+    assert_eq!(
+        page.apply_background_pack_refreshes(&report.refreshes),
+        Ok(1)
+    );
 
     // The next start: both catalogues are still ticked, none is waiting.
     let view = fixture.page().view();
@@ -10191,6 +10197,7 @@ fn page_with_an_older_release(fixture: &Fixture) -> (DatSourcesPageState, PathBu
         selections: [demos].into(),
         ticked_dats: Default::default(),
         away_dats: Default::default(),
+        news: Vec::new(),
         dats: inventory.dats,
     };
     // An even older release, with everything on: its choices are out of date.
@@ -10317,4 +10324,56 @@ fn undo_stays_available_when_the_pack_list_cannot_be_saved() {
         fixture.page().view().pack_undo_available,
         "can be tried again"
     );
+}
+
+#[test]
+fn a_choice_changed_while_the_folders_are_read_is_kept_and_new_ticks_are_said() {
+    let fixture = Fixture::new();
+    let (mut page, _) = page_with_an_older_release(&fixture);
+    page.tosec_packs
+        .retain(|pack| pack.imported_unix_seconds == 5);
+    let pack_id = page.tosec_packs[0].pack_id.clone();
+    // A new catalogue in the ticked group (Demos) and one in no ticked group.
+    for name in ["Demos - Animations - [ADF]", "Magazines - [ADF]"] {
+        fixture.write(
+            &format!("old/Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat"),
+            &format!("{TOSEC_AMIGA_FLOPPY}<!-- new {name} -->"),
+        );
+    }
+    let key = |page: &DatSourcesPageState, name: &str| {
+        let mut dats = page.tosec_packs[0].dats.iter();
+        let dat = dats.find(|dat| dat.raw_catalogue_name.contains(name));
+        dat.unwrap().selection_key()
+    };
+    page.apply(DatSourcesPageAction::RefreshCatalogues);
+    // Meanwhile Applications goes on and Demos goes off.
+    for (name, enabled) in [("Applications", true), ("Demos", false)] {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack_id.clone(),
+            key: key(&page, name),
+            enabled,
+        });
+    }
+    page.wait_tosec_job();
+    assert_eq!(page.view().tosec_packs[0].dat_count, 5);
+    let ticked = ticked_names(&page, "old");
+    assert!(
+        ticked.len() == 1 && ticked[0].contains("Applications"),
+        "{ticked:?}"
+    );
+
+    // A later one joins the group that is on: said, on the page and after a
+    // restart, until the selection is added.
+
+    let more =
+        "old/Acorn Archimedes - Compilations - Applications - [ADF] (TOSEC-v2026-01-01_CM).dat";
+    fixture.write(more, &format!("{TOSEC_AMIGA_FLOPPY}<!-- more -->"));
+    page.apply(DatSourcesPageAction::RefreshCatalogues);
+    page.wait_tosec_job();
+    let view = fixture.page().view();
+    let news = view.tosec_packs[0].news.join(" ");
+    assert!(news.contains("1 new catalogue(s) are ticked"), "{news}");
+    assert!(news.contains("not in use yet"), "{news}");
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, "Since your last choices"));
 }

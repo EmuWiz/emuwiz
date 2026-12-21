@@ -139,6 +139,10 @@ pub fn check_registered_packs(
                 if !offers.is_empty() {
                     report.offers.push((pack.pack_id.clone(), offers));
                 }
+                if !done.unreadable.is_empty() {
+                    let text = super::suggest::unreadable_text(&done.unreadable);
+                    report.problems.push(format!("{}: {text}.", pack.pack_id));
+                }
                 if done.pack != *pack {
                     report.refreshes.push(done);
                 }

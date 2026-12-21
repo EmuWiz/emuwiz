@@ -1349,6 +1349,7 @@ mod tosec_release_pack_bulk {
                 selections: Default::default(),
                 ticked_dats: Default::default(),
                 away_dats: Default::default(),
+                news: Vec::new(),
                 dats: inventory.dats.clone(),
             };
             pack.selections = pack.dats.iter().map(|dat| dat.selection_key()).collect();
