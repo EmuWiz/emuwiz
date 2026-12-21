@@ -400,10 +400,11 @@ fn show_platform_artwork_manager(
             {
                 *action = Some(PlatformArtworkManagerAction::Rescan);
             }
-            if ui
+            let pick_clicked = ui
                 .add_enabled(!running, egui::Button::new("Preview folder import"))
-                .clicked()
-                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                .clicked();
+            if let Some(folder) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
             {
                 *action = Some(PlatformArtworkManagerAction::PreviewFolder(folder));
             }

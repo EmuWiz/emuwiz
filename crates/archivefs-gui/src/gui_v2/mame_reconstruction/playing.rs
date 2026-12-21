@@ -444,15 +444,16 @@ impl Panel {
     fn show_cheat_choice(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         ui.label("Cheats for this launch (optional)");
-        if ui
+        let pick_clicked = ui
             .add_enabled(
                 !self.launch.is_active(),
                 egui::Button::new(format!("Choose {}.xml…", self.selected)),
             )
-            .clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("MAME cheat XML", &["xml"])
-                .pick_file()
+            .clicked();
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .of(&self.selected)
+            .add_filter("MAME cheat XML", &["xml"])
+            .pick_file_if(ui.ctx(), pick_clicked)
         {
             match CheatChoice::load(&path, &self.selected) {
                 Ok(choice) => {

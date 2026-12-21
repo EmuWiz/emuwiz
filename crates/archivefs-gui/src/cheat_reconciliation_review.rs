@@ -58,16 +58,14 @@ impl CheatReconciliationReviewState {
             ),
         );
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Open reconciliation report",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-            {
-                self.load_report();
-            }
+            .clicked();
+            self.load_report(ui.ctx(), clicked);
             if self.report.is_some()
                 && widgets::action_button(ui, "Close report", widgets::ActionStyle::Secondary, true)
                     .clicked()
@@ -108,10 +106,10 @@ impl CheatReconciliationReviewState {
         ui.add_space(theme::SECTION_GAP);
     }
 
-    fn load_report(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn load_report(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
             .add_filter("Reconciliation JSON", &["json"])
-            .pick_file()
+            .pick_file_if(context, clicked)
         else {
             return;
         };

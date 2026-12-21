@@ -22,6 +22,8 @@ use super::{App, Route};
 #[derive(Default)]
 pub(super) struct State {
     pub job: Option<u64>,
+    /// Open the folder chooser when this page is next drawn.
+    choose_folder: bool,
     pub loaded: bool,
     pub folders: Vec<FolderOverview>,
     /// What the last single-folder rescan or add found.
@@ -146,7 +148,8 @@ impl App {
             }
             QuickTarget::AddFolder => {
                 self.go(Route::LibraryFolders);
-                self.pick_and_add_folder();
+                // Opened by that page, so the choice belongs to it.
+                self.library_folders.choose_folder = true;
             }
             QuickTarget::CleanUp | QuickTarget::Pending(_) => {}
         }
@@ -154,10 +157,11 @@ impl App {
 
     /// The person picks a folder (the system's own dialog, which only waits
     /// for their choice); EmuWiz adds it as a game folder and scans it.
-    fn pick_and_add_folder(&mut self) {
-        let Some(folder) = rfd::FileDialog::new()
+    fn pick_and_add_folder(&mut self, context: &egui::Context) {
+        let clicked = std::mem::take(&mut self.library_folders.choose_folder);
+        let Some(folder) = crate::ui::picker::Dialog::new()
             .set_title("Choose a folder that holds your games")
-            .pick_folder()
+            .pick_folder_if(context, clicked)
         else {
             return;
         };
@@ -203,6 +207,7 @@ impl App {
 
     pub(super) fn library_folders_page(&mut self, ui: &mut egui::Ui) {
         use crate::ui::page_kit::{self, Chip};
+        self.pick_and_add_folder(ui.ctx());
         if !self.library_folders.loaded && self.library_folders.job.is_none() {
             self.start_library_folders(FolderAction::Load);
         }

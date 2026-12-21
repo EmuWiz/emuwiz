@@ -155,13 +155,13 @@ impl State {
                 {
                     self.begin(inspection, None, ui.ctx().clone());
                 }
-                if ui
+                let pick_clicked = ui
                     .add_enabled(!busy, egui::Button::new("Choose existing keys.txt"))
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose existing Cemu keys.txt for read-only syntax check")
-                        .add_filter("Cemu key store", &["txt"])
-                        .pick_file()
+                    .clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .set_title("Choose existing Cemu keys.txt for read-only syntax check")
+                    .add_filter("Cemu key store", &["txt"])
+                    .pick_file_if(ui.ctx(), pick_clicked)
                 {
                     self.begin(inspection, Some(path), ui.ctx().clone());
                 }

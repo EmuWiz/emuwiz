@@ -579,7 +579,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
     let idle = state.job.is_none();
     let can_open = idle && !state.unsaved();
-    let mut open = None;
+    let mut open;
     use crate::ui::page_kit;
     page_kit::page_header(
         ui,
@@ -589,11 +589,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     );
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
-        if page_kit::primary_button(ui, "Open a save file…").clicked() && can_open {
-            open = rfd::FileDialog::new()
-                .set_title("Choose a saved game")
-                .pick_file();
-        }
+        let clicked = page_kit::primary_button(ui, "Open a save file…").clicked() && can_open;
+        // Changes made while the chooser was open are never thrown away.
+        open = crate::ui::picker::Dialog::new()
+            .set_title("Choose a saved game")
+            .pick_file_if(&ctx, clicked)
+            .filter(|_| can_open);
         if page_kit::secondary_button(ui, "Look again").clicked() && idle {
             state.refresh(&ctx);
         }
@@ -828,17 +829,17 @@ fn your_templates(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     );
     let store = state.store();
     let mut action = None;
-    if action_button(
+    let pick_clicked = action_button(
         ui,
         "Import a template…",
         ActionStyle::Secondary,
         idle && store.is_some(),
     )
-    .clicked()
-        && let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose a save template to import")
-            .add_filter("Save template", &["json"])
-            .pick_file()
+    .clicked();
+    if let Some(path) = crate::ui::picker::Dialog::new()
+        .set_title("Choose a save template to import")
+        .add_filter("Save template", &["json"])
+        .pick_file_if(ui.ctx(), pick_clicked)
     {
         action = Some(TemplateAction::Import(path));
     }
@@ -893,13 +894,14 @@ fn your_templates(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                     action = Some(TemplateAction::Unlink(stored.clone(), game.clone()));
                 }
             }
-            if action_button(ui, "Export…", ActionStyle::Secondary, idle)
+            let pick_clicked = action_button(ui, "Export…", ActionStyle::Secondary, idle)
                 .on_hover_text("Writes the template to a new file you can share.")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export the template to a new file")
-                    .set_file_name(format!("{}.json", stored.key))
-                    .save_file()
+                .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of(&stored.key)
+                .set_title("Export the template to a new file")
+                .set_file_name(format!("{}.json", stored.key))
+                .save_file_if(ui.ctx(), pick_clicked)
             {
                 action = Some(TemplateAction::Export(stored.clone(), path));
             }
@@ -1026,13 +1028,14 @@ fn confirm_template(
 
 /// Always offered, whatever the file holds.
 fn copy_unchanged(ui: &mut egui::Ui, state: &mut State, path: &Path, idle: bool) {
-    if action_button(ui, "Back up unchanged…", ActionStyle::Secondary, idle)
+    let pick_clicked = action_button(ui, "Back up unchanged…", ActionStyle::Secondary, idle)
         .on_hover_text("Copies the file exactly as it is to a new file.")
-        .clicked()
-        && let Some(destination) = rfd::FileDialog::new()
-            .set_title("Choose a new file for the unchanged copy")
-            .set_file_name(copy_name(path, "backup"))
-            .save_file()
+        .clicked();
+    if let Some(destination) = crate::ui::picker::Dialog::new()
+        .of(path)
+        .set_title("Choose a new file for the unchanged copy")
+        .set_file_name(copy_name(path, "backup"))
+        .save_file_if(ui.ctx(), pick_clicked)
     {
         state.export_unchanged(&ui.ctx().clone(), path.to_path_buf(), destination);
     }
@@ -1048,7 +1051,7 @@ fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let current = identified.map(|known| known.release.id);
     let idle = idle && !opened.document.is_changed() && !by_save;
     let mut choice = None;
-    let mut rom = None;
+    let rom;
     ui.horizontal_wrapped(|ui| {
         let (label, tone) = if standing.can_edit && opened.document.release_untried() {
             ("Can be edited, not fully tested", StatusTone::Warning)
@@ -1075,18 +1078,18 @@ fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                     }
                 });
         });
-        if action_button(ui, "Pick the ROM…", ActionStyle::Secondary, idle)
+        let clicked = action_button(ui, "Pick the ROM…", ActionStyle::Secondary, idle)
             .on_hover_text(
                 "Reads the header of any ROM, in your library or not, to find its region and \
                  revision. The ROM is not changed.",
             )
-            .clicked()
-        {
-            rom = rfd::FileDialog::new()
-                .set_title("Choose the game this save belongs to")
-                .add_filter("ROMs", &[&release::ROM_ENDINGS[..], &["zip"]].concat())
-                .pick_file();
-        }
+            .clicked();
+        rom = crate::ui::picker::Dialog::new()
+            .of(&opened.path)
+            .set_title("Choose the game this save belongs to")
+            .add_filter("ROMs", &[&release::ROM_ENDINGS[..], &["zip"]].concat())
+            .pick_file_if(ui.ctx(), clicked)
+            .filter(|_| idle);
     });
     if let Some(known) = identified {
         ui.label(egui::RichText::new(format!("{}, {}", known.release.name, known.how())).small());
@@ -1489,19 +1492,18 @@ fn hex(ui: &mut egui::Ui, state: &mut State, idle: bool) {
 }
 
 fn compare(ui: &mut egui::Ui, state: &mut State, idle: bool) {
-    let mut choose = None;
-    if action_button(
+    let clicked = action_button(
         ui,
         "Compare with another save…",
         ActionStyle::Secondary,
         idle,
     )
-    .clicked()
-    {
-        choose = rfd::FileDialog::new()
-            .set_title("Choose a save to compare with")
-            .pick_file();
-    }
+    .clicked();
+    let choose = crate::ui::picker::Dialog::new()
+        .of(state.opened.as_ref().map(|opened| &opened.path))
+        .set_title("Choose a save to compare with")
+        .pick_file_if(ui.ctx(), clicked)
+        .filter(|_| idle);
     if let (Some(opened), Some((path, other))) = (&state.opened, &state.compared) {
         ui.label(format!("This save, compared with {}", path.display()));
         let ranges = diff::ranges(opened.document.working(), &other.bytes);
@@ -1663,11 +1665,12 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
             state.message = None;
             state.preview(&ctx);
         }
-        if action_button(ui, "Save an edited copy…", copy, idle).clicked()
-            && let Some(destination) = rfd::FileDialog::new()
-                .set_title("Choose a new file for the edited copy")
-                .set_file_name(copy_name(&path, "edited"))
-                .save_file()
+        let pick_clicked = action_button(ui, "Save an edited copy…", copy, idle).clicked();
+        if let Some(destination) = crate::ui::picker::Dialog::new()
+            .of(&path)
+            .set_title("Choose a new file for the edited copy")
+            .set_file_name(copy_name(&path, "edited"))
+            .save_file_if(ui.ctx(), pick_clicked)
         {
             state.export(&ctx, destination);
         }

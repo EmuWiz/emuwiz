@@ -301,10 +301,10 @@ struct PspShrinkPageState {
 }
 
 impl PspShrinkPageState {
-    fn choose_source(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+    fn choose_source(&mut self, context: &egui::Context, clicked: bool) {
+        if let Some(path) = crate::ui::picker::Dialog::new()
             .add_filter("PSP ISO", &["iso"])
-            .pick_file()
+            .pick_file_if(context, clicked)
         {
             self.source_draft = path.display().to_string();
             self.output_draft = path.with_extension("cso").display().to_string();
@@ -338,10 +338,12 @@ impl PspShrinkPageState {
         }
     }
 
-    fn choose_output(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+    fn choose_output(&mut self, context: &egui::Context, clicked: bool) {
+        // For this source only: another one chosen meanwhile gets its own.
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .of(&self.source_draft)
             .add_filter("Compressed ISO", &["cso"])
-            .save_file()
+            .save_file_if(context, clicked)
         {
             self.output_draft = path.display().to_string();
             self.result = None;
@@ -852,16 +854,14 @@ fn show_intro_card(ui: &mut egui::Ui, state: &mut OpticalConversionPageState) {
         });
         ui.add_space(theme::SPACE_SM);
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Choose source folder",
                 widgets::ActionStyle::Primary,
                 true,
             )
-            .clicked()
-            {
-                choose_source_folder(state);
-            }
+            .clicked();
+            choose_source_folder(state, ui.ctx(), clicked);
             if state.selected_context.is_some()
                 && widgets::action_button(
                     ui,
@@ -893,8 +893,12 @@ fn hero_scan_hint(state: &OpticalConversionPageState, empty: &str) -> String {
     }
 }
 
-fn choose_source_folder(state: &mut OpticalConversionPageState) {
-    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+fn choose_source_folder(
+    state: &mut OpticalConversionPageState,
+    context: &egui::Context,
+    clicked: bool,
+) {
+    if let Some(path) = crate::ui::picker::Dialog::new().pick_folder_if(context, clicked) {
         state.source_root_draft = path.display().to_string();
         state.scan();
     }
@@ -1164,8 +1168,9 @@ pub(crate) fn show_optical_conversion_page(
                 .filter(|name| !name.is_empty())
                 .unwrap_or("No folder selected");
             ui.label(format!("Source folder: {folder_label}"));
-            if ui.button("Choose folder").clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            let pick_clicked = ui.button("Choose folder").clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
             {
                 state.source_root_draft = path.display().to_string();
             }
@@ -1675,16 +1680,14 @@ fn show_psp_shrink_card(ui: &mut egui::Ui, state: &mut PspShrinkPageState) {
         ui.label("Supported operation: PSP ISO -> CSO");
         ui.label("The original ISO is never deleted, replaced, or modified.");
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(ui, "Choose PSP ISO", widgets::ActionStyle::Primary, true)
-                .clicked()
-            {
-                state.choose_source();
-            }
-            if widgets::action_button(ui, "Choose output", widgets::ActionStyle::Secondary, true)
-                .clicked()
-            {
-                state.choose_output();
-            }
+            let clicked =
+                widgets::action_button(ui, "Choose PSP ISO", widgets::ActionStyle::Primary, true)
+                    .clicked();
+            state.choose_source(ui.ctx(), clicked);
+            let clicked =
+                widgets::action_button(ui, "Choose output", widgets::ActionStyle::Secondary, true)
+                    .clicked();
+            state.choose_output(ui.ctx(), clicked);
         });
         ui.add(
             egui::TextEdit::singleline(&mut state.source_draft)

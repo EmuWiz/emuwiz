@@ -51,10 +51,11 @@ impl State {
                 if ui.text_edit_singleline(&mut self.patch).changed() {
                     self.cache.update(&self.key(disc));
                 }
-                if ui.button("Choose SSP…").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("SSP package", &["ssp"])
-                        .pick_file()
+                let pick_clicked = ui.button("Choose SSP…").clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .of(disc)
+                    .add_filter("SSP package", &["ssp"])
+                    .pick_file_if(ui.ctx(), pick_clicked)
                 {
                     self.patch = path.display().to_string();
                     self.cache.update(&self.key(disc));

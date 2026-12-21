@@ -104,7 +104,7 @@ impl EmulatorDownloadEntryState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EmulatorDownloadPageAction {
     /// Resolve metadata and inspect inputs only; the bool requests a local picker.
-    ReviewSideBySide(String, bool),
+    ReviewSideBySide(String, Option<std::path::PathBuf>),
     /// Resolve the exact release/asset for `id`, read-only.
     Resolve(String),
     /// Install the plan currently held for `id` (Install emulator click).

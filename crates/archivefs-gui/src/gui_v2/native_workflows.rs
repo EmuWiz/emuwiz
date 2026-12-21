@@ -3294,8 +3294,9 @@ impl NativeWorkflows {
             ui.strong("Import verification data");
             ui.label("Choose a DAT file or folder. EmuWiz validates it before it becomes available to game checks.");
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Choose DAT file").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                let pick_clicked = ui.button("Choose DAT file").clicked();
+                if let Some(path) =
+                    crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
                 {
                     action = Some(
                         crate::dat_sources_page::DatSourcesPageAction::ImportVerificationData {
@@ -3303,8 +3304,9 @@ impl NativeWorkflows {
                         },
                     );
                 }
-                if ui.button("Choose DAT folder").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                let pick_clicked = ui.button("Choose DAT folder").clicked();
+                if let Some(path) =
+                    crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
                 {
                     action =
                         Some(crate::dat_sources_page::DatSourcesPageAction::AddFolder { path });
@@ -3325,8 +3327,9 @@ impl NativeWorkflows {
                         crate::dat_sources_page::DatSourcesPageAction::OpenNoIntroDownloadPage,
                     );
                 }
-                if ui.button("Choose No-Intro ZIP").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                let pick_clicked = ui.button("Choose No-Intro ZIP").clicked();
+                if let Some(path) =
+                    crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
                 {
                     action = Some(
                         crate::dat_sources_page::DatSourcesPageAction::ChooseNoIntroPack { path },
@@ -5005,7 +5008,9 @@ impl NativeWorkflows {
             A::CloseBrowserImport => self.app.close_browser_import(),
             A::OpenGameHackingPageInBrowser => self.app.open_gamehacking_page_in_browser(),
             A::CopyGameHackingPageUrl => self.app.copy_gamehacking_page_url(),
-            A::ImportBrowserSavedFile => self.app.import_browser_saved_file(context.clone()),
+            A::ImportBrowserSavedFile(path) => {
+                self.app.import_browser_saved_file(context.clone(), path)
+            }
             A::ToggleBrowserImportPaste(open) => {
                 if let Some(state) = self
                     .app

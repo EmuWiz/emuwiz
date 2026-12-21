@@ -71,10 +71,10 @@ pub(super) fn show(ui: &mut egui::Ui, c: &mut Controller) -> bool {
     let mut history = false;
     ui.horizontal_wrapped(|ui| {
         history = ui.button("Open conversion records in History").clicked();
-        if ui.button("Choose WUD or WUX…").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Wii U disc", &["wud", "wux"])
-                .pick_file()
+        let pick_clicked = ui.button("Choose WUD or WUX…").clicked();
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .add_filter("Wii U disc", &["wud", "wux"])
+            .pick_file_if(ui.ctx(), pick_clicked)
         {
             let direction = match path
                 .extension()

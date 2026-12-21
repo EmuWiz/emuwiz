@@ -2395,10 +2395,10 @@ pub(crate) fn show_playing_library_page_with_busy(
                     .id(egui::Id::new(SOURCE_ROOT_FIELD_ID))
                     .desired_width(ui.available_width().max(240.0) - 90.0),
             );
-            if ui.button("Browse…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose Source Library Folder")
-                    .pick_folder()
+            let pick_clicked = ui.button("Browse…").clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .set_title("Choose Source Library Folder")
+                .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 state.source_root_draft = path.display().to_string();
             }
@@ -2421,17 +2421,17 @@ pub(crate) fn show_playing_library_page_with_busy(
                     .id(egui::Id::new(DESTINATION_ROOT_FIELD_ID))
                     .desired_width(ui.available_width().max(240.0) - 90.0),
             );
-            if ui.button("Browse…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title(match state.destination {
-                        PlayingLibraryDestination::Generic => {
-                            "Choose Playing Library Destination Folder"
-                        }
-                        PlayingLibraryDestination::Romm => "Choose RomM Library Folder",
-                        PlayingLibraryDestination::EsDe => "Choose ES-DE Library Folder",
-                        PlayingLibraryDestination::RetroDeck => "Choose RetroDECK Library Folder",
-                    })
-                    .pick_folder()
+            let pick_clicked = ui.button("Browse…").clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .set_title(match state.destination {
+                    PlayingLibraryDestination::Generic => {
+                        "Choose Playing Library Destination Folder"
+                    }
+                    PlayingLibraryDestination::Romm => "Choose RomM Library Folder",
+                    PlayingLibraryDestination::EsDe => "Choose ES-DE Library Folder",
+                    PlayingLibraryDestination::RetroDeck => "Choose RetroDECK Library Folder",
+                })
+                .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 state.destination_root_draft = path.display().to_string();
             }

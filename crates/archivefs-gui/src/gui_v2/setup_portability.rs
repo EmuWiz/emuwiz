@@ -20,8 +20,6 @@ pub(super) struct SetupPortabilityState {
     worker: Option<Receiver<Result<Outcome, String>>>,
     status: Option<String>,
     error_detail: Option<String>,
-    // Built from the live native window; headless tests leave this unset.
-    dialog: Option<rfd::FileDialog>,
 }
 
 enum Outcome {
@@ -32,14 +30,6 @@ enum Outcome {
 }
 
 impl SetupPortabilityState {
-    pub(super) fn set_dialog_parent(&mut self, parent: &eframe::CreationContext<'_>) {
-        self.dialog = Some(rfd::FileDialog::new().set_parent(parent));
-    }
-
-    fn dialog(&self, title: &str) -> rfd::FileDialog {
-        self.dialog.clone().unwrap_or_default().set_title(title)
-    }
-
     pub(super) fn render(&mut self, ui: &mut egui::Ui) {
         self.poll();
         ui.separator();
@@ -55,11 +45,12 @@ impl SetupPortabilityState {
                     self.export = None;
                     self.start(ui.ctx(), || collect_setup_default().map(Outcome::Collected));
                 }
-                if ui.button("Preview setup file…").clicked() {
-                    if let Some(path) = self
-                        .dialog("Preview EmuWiz setup — no changes applied")
+                let clicked = ui.button("Preview setup file…").clicked();
+                {
+                    if let Some(path) = crate::ui::picker::Dialog::new()
+                        .set_title("Preview EmuWiz setup — no changes applied")
                         .add_filter("EmuWiz setup", &["json"])
-                        .pick_file()
+                        .pick_file_if(ui.ctx(), clicked)
                     {
                         self.export = None;
                         self.imported = None;
@@ -70,9 +61,6 @@ impl SetupPortabilityState {
                             let preview = preview_setup_import(&manifest, &SetupPathRemaps::new())?;
                             Ok(Outcome::Imported(manifest, preview))
                         });
-                    } else {
-                        self.status =
-                            Some("Opening cancelled. Your settings were unchanged.".into());
                     }
                 }
             });
@@ -117,27 +105,24 @@ impl SetupPortabilityState {
                     }
                 });
             });
-            if ui
+            let clicked = ui
                 .add_enabled(!busy, egui::Button::new("Save setup file…"))
-                .clicked()
-            {
-                if let Some(path) = self
-                    .dialog("Export EmuWiz setup")
+                .clicked();
+            if !busy {
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .set_title("Export EmuWiz setup")
                     .add_filter("EmuWiz setup", &["json"])
                     .set_file_name("emuwiz-setup.json")
-                    .save_file()
+                    .save_file_if(ui.ctx(), clicked)
                 {
                     let manifest = manifest.clone();
                     self.start(ui.ctx(), move || {
                         export_setup_new(&path, &manifest).map(|_| Outcome::Exported(path))
                     });
-                } else {
-                    self.status = Some("Saving cancelled. No setup file was written.".into());
                 }
             }
         }
         let mut remap = None;
-        let location_dialog = self.dialog("Choose a location for this preview only");
         if let Some(preview) = &self.preview {
             ui.group(|ui| {
                 ui.strong("Import preview — no changes applied");
@@ -158,12 +143,10 @@ impl SetupPortabilityState {
                                 ui.strong(&review.reference.label);
                                 ui.label(path_summary(review.proposal.classification));
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Choose local location…").clicked() {
-                                        let dialog = location_dialog.clone();
-                                        let path = if review.reference.kind == SetupPathKind::Directory { dialog.pick_folder() } else { dialog.pick_file() };
-                                        if let Some(path) = path { remap = Some((review.reference.id.clone(), path)); }
-                                        else { self.status = Some("Location choice cancelled. This preview and your settings were unchanged.".into()); }
-                                    }
+                                    let clicked = ui.button("Choose local location…").clicked();
+                                    let dialog = crate::ui::picker::Dialog::new().of(&review.reference.id).set_title("Choose a location for this preview only");
+                                    let path = if review.reference.kind == SetupPathKind::Directory { dialog.pick_folder_if(ui.ctx(), clicked) } else { dialog.pick_file_if(ui.ctx(), clicked) };
+                                    if let Some(path) = path { remap = Some((review.reference.id.clone(), path)); }
                                     if ui.button("Use original location").clicked() {
                                         remap = Some((review.reference.id.clone(), review.reference.path.clone()));
                                     }

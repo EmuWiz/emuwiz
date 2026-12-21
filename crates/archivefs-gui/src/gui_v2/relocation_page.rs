@@ -501,12 +501,13 @@ fn inputs(ui: &mut egui::Ui, state: &mut State) {
                 state.doing.is_none(),
                 egui::TextEdit::multiline(&mut state.source).desired_rows(2),
             );
-            if ui
+            let clicked = ui
                 .add_enabled(!state.busy(), egui::Button::new("Choose…"))
-                .clicked()
-                && let Some(files) = rfd::FileDialog::new()
-                    .set_title("Choose a game, or every disc of one game")
-                    .pick_files()
+                .clicked();
+            if let Some(files) = crate::ui::picker::Dialog::new()
+                .set_title("Choose a game, or every disc of one game")
+                .pick_files_if(ui.ctx(), clicked)
+                .filter(|_| !state.busy())
             {
                 state.source = files
                     .iter()
@@ -520,12 +521,12 @@ fn inputs(ui: &mut egui::Ui, state: &mut State) {
                 state.doing.is_none(),
                 egui::TextEdit::singleline(&mut state.destination),
             );
-            if ui
+            let pick_clicked = ui
                 .add_enabled(!state.busy(), egui::Button::new("Choose…"))
-                .clicked()
-                && let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Choose a folder in one of your game libraries")
-                    .pick_folder()
+                .clicked();
+            if let Some(dir) = crate::ui::picker::Dialog::new()
+                .set_title("Choose a folder in one of your game libraries")
+                .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 state.destination = dir.to_string_lossy().into_owned();
             }
@@ -689,13 +690,13 @@ fn retained_section(ui: &mut egui::Ui, state: &mut State, retained: &[Retained])
                     );
                 }
             }
-            if r.game.is_none()
+            let pick_clicked = r.game.is_none()
                 && ui
                     .add_enabled(!state.busy(), egui::Button::new("Find this game…"))
-                    .clicked()
-                && let Some(files) = rfd::FileDialog::new()
+                    .clicked();
+if let Some(files) = crate::ui::picker::Dialog::new().of(&r.txn_id)
                     .set_title("Choose the game where it is now")
-                    .pick_files()
+                    .pick_files_if(ui.ctx(), pick_clicked)
             {
                 let id = r.txn_id.clone();
                 let root = state.journals();
