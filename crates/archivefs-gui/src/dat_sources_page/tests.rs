@@ -7096,6 +7096,7 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
         enabled: true,
     });
     page.apply(DatSourcesPageAction::ApplyTosecSelection { pack_id });
+    page.wait_tosec_job();
 
     assert!(page.view().tosec_managed.staged_preview.is_some());
     assert!(page.view().rows.is_empty());
@@ -7110,6 +7111,7 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
     page.apply(DatSourcesPageAction::ActivateTosecSnapshot {
         pack_id: staged_pack_id,
     });
+    page.wait_tosec_job();
 
     assert_eq!(page.view().rows.len(), 1);
     let applied = page.tosec_last_apply.as_ref().unwrap();

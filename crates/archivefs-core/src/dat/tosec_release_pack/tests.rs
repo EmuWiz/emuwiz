@@ -2302,3 +2302,71 @@ mod background_check {
         assert!(report.is_quiet());
     }
 }
+
+#[test]
+fn an_updated_pack_replaces_the_older_packs_registrations_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("dat_sources.toml");
+    let entry = |id: &str, name: &str, pack: &str, enabled: bool| {
+        format!(
+            "[[sources]]\nid = \"{id}\"\ndisplay_name = \"{name}\"\npath = \"/x/{id}.dat\"\nkind = \"file\"\nenabled = {enabled}\npriority = 77\nplatform = \"Apple II\"\n\n[sources.ownership.imported_tosec_release_pack]\npack_id = \"{pack}\"\nrelative_path = \"{id}.dat\"\n\n"
+        )
+    };
+    let user = "[[sources]]\nid = \"mine\"\ndisplay_name = \"Apple II - Games (TOSEC-v2020-01-01_CM)\"\npath = \"/y/mine.dat\"\nkind = \"file\"\nenabled = true\n\n";
+    let text = format!(
+        "{}{}{}{}{}",
+        entry(
+            "old-a",
+            "Apple II - Games - [DSK] (TOSEC-v2020-01-01_CM)",
+            "old",
+            false
+        ),
+        entry(
+            "old-b",
+            "Apple II - Utilities (TOSEC-v2020-01-01_CM)",
+            "old",
+            true
+        ),
+        entry(
+            "new-a",
+            "Apple II - Games - [DSK] (TOSEC-v2025-03-13_CM)",
+            "new",
+            true
+        ),
+        entry(
+            "other",
+            "Apple II - Games - [DSK] (TOSEC-v2025-03-13_CM)",
+            "unrelated",
+            true
+        ),
+        user,
+    );
+    std::fs::write(&registry, text).unwrap();
+    let old: BTreeSet<String> = ["old".to_string()].into();
+    let outcome = supersede_in_registry(&registry, "new", &old, 42).unwrap();
+    assert_eq!((outcome.replaced, outcome.kept), (1, 1), "{outcome:?}");
+    let backup = outcome.backup.expect("a copy is kept for Undo");
+    assert!(std::fs::read_to_string(&backup).unwrap().contains("old-a"));
+    let (after, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
+    let ids: Vec<&str> = after
+        .sources
+        .iter()
+        .flatten()
+        .map(|e| e.id.as_str())
+        .collect();
+    // The matching older entry is gone; the one the new pack lacks, the
+    // other workflow's entry and the user's own source are untouched.
+    assert_eq!(ids, ["old-b", "new-a", "other", "mine"]);
+    let new_a = after
+        .sources
+        .iter()
+        .flatten()
+        .find(|e| e.id == "new-a")
+        .unwrap();
+    assert_eq!(
+        new_a.enabled,
+        Some(false),
+        "the user's off switch carries over"
+    );
+    assert_eq!(new_a.priority, Some(77));
+}

@@ -59,6 +59,9 @@ pub(crate) struct CatalogueCounts {
     pub(crate) installed: usize,
     pub(crate) up_to_date: usize,
     pub(crate) outdated: usize,
+    /// Installed, but no check against the provider has produced a result:
+    /// whether it is current is unknown, and is never shown as current.
+    pub(crate) unchecked: usize,
     pub(crate) missing: usize,
     pub(crate) failed: usize,
 }
@@ -81,10 +84,70 @@ pub(crate) fn count_catalogues<'a>(
             ManagedDatStatusView::Failed { .. }
             | ManagedDatStatusView::Offline
             | ManagedDatStatusView::RateLimited { .. } => counts.failed += 1,
+            _ if row.installed => counts.unchecked += 1,
             _ => {}
         }
     }
     counts
+}
+
+/// One line per catalogue that needs attention, with its technical detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttentionRow {
+    pub(crate) name: String,
+    pub(crate) reason: String,
+    pub(crate) technical: String,
+}
+
+/// The whole list's check results in a few numbers. A catalogue whose file has
+/// changed since its last check counts as not checked, never as working.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ValidationSummary {
+    pub(crate) working: usize,
+    pub(crate) with_notes: usize,
+    pub(crate) need_attention: usize,
+    pub(crate) not_checked: usize,
+    pub(crate) attention: Vec<AttentionRow>,
+}
+
+pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary {
+    let mut summary = ValidationSummary::default();
+    for row in rows {
+        if row.health_stale {
+            summary.not_checked += 1;
+            continue;
+        }
+        let reason = match row.health_state {
+            DatHealthState::Valid => {
+                summary.working += 1;
+                continue;
+            }
+            DatHealthState::ValidWithWarnings => {
+                summary.with_notes += 1;
+                continue;
+            }
+            DatHealthState::NotChecked => {
+                summary.not_checked += 1;
+                continue;
+            }
+            DatHealthState::Invalid => "Part of this catalogue could not be read",
+            DatHealthState::Unreadable => "The file or folder is missing or cannot be opened",
+        };
+        summary.need_attention += 1;
+        summary.attention.push(AttentionRow {
+            name: row.display_name.clone(),
+            reason: reason.to_string(),
+            technical: format!(
+                "{} | {} | {}",
+                row.path,
+                row.health_state.label(),
+                row.health_detail
+                    .as_deref()
+                    .unwrap_or("no further detail recorded")
+            ),
+        });
+    }
+    summary
 }
 
 /// A person-facing sentence for one source's result, and whether it failed.
@@ -458,30 +521,10 @@ impl DatSourcesPageState {
         });
     }
 
-    /// One-step pack import: a downloaded TOSEC ZIP (or an extracted folder)
-    /// is inventoried, the groups for the systems in the library are ticked
-    /// ("suggested for your library") and staged. Activation, and anything
-    /// that touches a game, stays an explicit later step.
-    pub(super) fn import_pack_one_step(&mut self, source: PathBuf) {
-        let parent = if source.is_file() {
-            match archivefs_core::app_dirs::data_path("tosec_pack_zips").and_then(|dir| {
-                std::fs::create_dir_all(&dir)
-                    .map(|_| dir)
-                    .map_err(Into::into)
-            }) {
-                Ok(parent) => Some(parent),
-                Err(error) => {
-                    self.tosec_action_error = Some(error.to_string());
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        self.import_pack_one_step_in(source, parent.as_deref());
-    }
-
+    /// Synchronous form of the one-step import, for tests; the page uses
+    /// `start_pack_import` so the window never waits on the disk.
     /// `unpack_into` is where a ZIP is unpacked (`None` for a folder).
+    #[cfg(test)]
     fn import_pack_one_step_in(&mut self, source: PathBuf, unpack_into: Option<&Path>) {
         let mut extracted: Option<PathBuf> = None;
         let root = match unpack_into {
@@ -516,13 +559,19 @@ impl DatSourcesPageState {
             }
             return;
         };
-        let owned: BTreeSet<String> = self
-            .database_path
-            .as_deref()
-            .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
-            .and_then(|db| db.library_platform_counts().ok())
-            .map(|counts| counts.into_keys().collect())
-            .unwrap_or_default();
+        let owned = owned_platforms(self.database_path.as_deref());
+        self.finish_pack_import(pack_id, owned, false);
+    }
+
+    /// Everything after a pack is registered: tick the groups suggested for
+    /// the library, save, and stage them. `stage_in_background` is how the
+    /// window stays responsive; the synchronous form is for tests only.
+    pub(super) fn finish_pack_import(
+        &mut self,
+        pack_id: String,
+        owned: BTreeSet<String>,
+        stage_in_background: bool,
+    ) {
         let mut next = self.tosec_packs.clone();
         let Some(pack) = next.iter_mut().find(|p| p.pack_id == pack_id) else {
             return;
@@ -554,7 +603,9 @@ impl DatSourcesPageState {
         if let (Some(note), Some(notice)) = (update_note, self.update_all.pack_notice.as_mut()) {
             notice.insert_str(0, &format!("{note} "));
         }
-        if !suggested.is_empty() {
+        if !suggested.is_empty() && stage_in_background {
+            self.start_tosec_stage(&pack_id, true, true);
+        } else if !suggested.is_empty() {
             self.stage_tosec_selection(&pack_id);
             // Say honestly whether staging happened.
             let staged = !dirty && self.tosec_action_error.is_none();
@@ -658,16 +709,20 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         ui.weak("Only the lists EmuWiz can fetch itself are counted here. Lists you imported by hand are counted below.");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
-                ("downloaded", counts.installed),
-                ("up to date", counts.up_to_date),
-                ("outdated", counts.outdated),
-                ("not downloaded yet", counts.missing),
-                ("failed", counts.failed),
+                ("installed", counts.installed),
+                ("confirmed up to date", counts.up_to_date),
+                ("update available", counts.outdated),
+                ("not checked yet", counts.unchecked),
+                ("not installed yet", counts.missing),
+                ("could not be checked", counts.failed),
             ] {
                 ui.label(format!("{value} {label}"));
                 ui.separator();
             }
         });
+        if counts.unchecked > 0 {
+            ui.weak("\"Confirmed up to date\" appears only after a check against the provider. Until then a catalogue is installed and working, but whether it is the newest is not known.");
+        }
         ui.horizontal_wrapped(|ui| {
             let can_run = !view.background_busy
                 && view.managed_load_error.is_none()
@@ -798,9 +853,44 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         if let Some(notice) = &view.pack_notice {
             ui.label(notice);
         }
+        show_validation_summary(ui, view);
         show_coverage(ui, view);
     });
     action
+}
+
+/// One plain line about every registered catalogue's last check, with the
+/// ones needing attention listed on request and their technical detail under
+/// a second, Advanced fold.
+fn show_validation_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
+    let summary = validation_summary(&view.rows);
+    if summary.working + summary.with_notes + summary.need_attention + summary.not_checked == 0 {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.strong("Catalogue checks");
+    ui.label(format!(
+        "{} working \u{b7} {} working with notes \u{b7} {} need attention \u{b7} {} not checked yet",
+        summary.working, summary.with_notes, summary.need_attention, summary.not_checked
+    ));
+    if summary.need_attention > 0 {
+        egui::CollapsingHeader::new(format!(
+            "Show the {} that need attention",
+            summary.need_attention
+        ))
+        .default_open(false)
+        .show(ui, |ui| {
+            for row in &summary.attention {
+                ui.label(format!("{}: {}.", row.name, row.reason));
+                egui::CollapsingHeader::new("Advanced details")
+                    .id_salt(&row.name)
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.weak(&row.technical);
+                    });
+            }
+        });
+    }
 }
 
 /// Every system in the library, grouped by its honest catalogue state.
@@ -864,3 +954,12 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
 
 #[cfg(test)]
 mod tests;
+
+/// The platforms the person's library holds games for (read-only query).
+pub(super) fn owned_platforms(database_path: Option<&Path>) -> BTreeSet<String> {
+    database_path
+        .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+        .and_then(|db| db.library_platform_counts().ok())
+        .map(|counts| counts.into_keys().collect())
+        .unwrap_or_default()
+}

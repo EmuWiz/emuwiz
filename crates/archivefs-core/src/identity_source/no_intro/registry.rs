@@ -244,6 +244,91 @@ pub fn pack_catalogue_display_name(
     }
 }
 
+/// Whether a pack catalogue belongs to a system the library holds. Only a
+/// catalogue recognised as being for a system the library does NOT hold is
+/// unwanted: an unrecognised or multi-system one, or an empty library, always
+/// counts as wanted, so nothing is ever left off on a guess.
+pub fn pack_catalogue_wanted(
+    display_name: &str,
+    owned: &std::collections::BTreeSet<String>,
+) -> bool {
+    use crate::dat::catalogue_recognition::{
+        CatalogueRecognition as R, recognise_catalogue, same_platform,
+    };
+    if owned.is_empty() {
+        return true;
+    }
+    let Some(name) = display_name.strip_prefix("No-Intro: ") else {
+        return true;
+    };
+    let held = |platform: &str| {
+        owned.iter().any(|id| {
+            let id = crate::canonical_platform_for_alias(id).unwrap_or(id.as_str());
+            same_platform(platform, id)
+        })
+    };
+    match recognise_catalogue(Some(system_name_of(name)), None) {
+        R::Games { platform } | R::Extras { platform, .. } | R::NeedsReview { platform, .. } => {
+            held(platform)
+        }
+        R::Ambiguous { platforms } => platforms.iter().any(|platform| held(platform)),
+        R::NotGames { .. } | R::SeveralSystems | R::NotRecognised { .. } | R::NoName => true,
+    }
+}
+
+/// Switches on, in the saved catalogue list, every pack catalogue that was
+/// left off only because its system was not in the library, once the library
+/// holds that system. `inactive` is the list of ids that were left off this
+/// way; a catalogue the person switched off themselves is never in it and is
+/// never switched on here. Returns how many were switched on.
+pub fn reactivate_owned_pack_catalogues(
+    registry_path: &std::path::Path,
+    inactive: &mut std::collections::BTreeSet<String>,
+    owned: &std::collections::BTreeSet<String>,
+) -> crate::Result<usize> {
+    if inactive.is_empty() || !registry_path.exists() {
+        return Ok(0);
+    }
+    let (mut config, revision) =
+        crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
+    let mut switched = 0;
+    if let Some(list) = config.sources.as_mut() {
+        for entry in list.iter_mut() {
+            if inactive.contains(&entry.id)
+                && entry.enabled == Some(false)
+                && entry.origin.as_deref() == Some(PACK_IMPORT_ORIGIN)
+                && pack_catalogue_wanted(&entry.display_name, owned)
+            {
+                entry.enabled = Some(true);
+                switched += 1;
+            }
+        }
+        // Gone entries and switched-on ones leave the list.
+        let live: std::collections::BTreeSet<&str> =
+            list.iter().map(|entry| entry.id.as_str()).collect();
+        let kept: std::collections::BTreeSet<String> = inactive
+            .iter()
+            .filter(|id| {
+                live.contains(id.as_str())
+                    && list
+                        .iter()
+                        .any(|e| e.id == **id && e.enabled == Some(false))
+            })
+            .cloned()
+            .collect();
+        *inactive = kept;
+    }
+    if switched > 0 {
+        crate::dat::sources::save_dat_sources_config_if_unchanged(
+            registry_path,
+            &revision,
+            &config,
+        )
+        .map_err(|error| crate::ArchiveFsError::Config(format!("{error:?}")))?;
+    }
+    Ok(switched)
+}
+
 /// The catalogue's own header system name inside a registry name made by
 /// [`pack_catalogue_display_name`] (without the "No-Intro: " prefix).
 fn system_name_of(registry_suffix: &str) -> &str {
@@ -335,6 +420,25 @@ pub fn no_intro_selection_fingerprint(
 #[cfg(test)]
 mod pack_name_tests {
     use super::*;
+
+    #[test]
+    fn only_a_catalogue_recognised_for_a_system_the_library_lacks_is_unwanted() {
+        let owned: std::collections::BTreeSet<String> = ["Apple II".to_string()].into();
+        assert!(pack_catalogue_wanted("No-Intro: Apple - II (WOZ)", &owned));
+        assert!(!pack_catalogue_wanted(
+            "No-Intro: Sony - PlayStation",
+            &owned
+        ));
+        // Unrecognised names and an empty library never switch anything off.
+        assert!(pack_catalogue_wanted(
+            "No-Intro: Totally Unknown Thing",
+            &owned
+        ));
+        assert!(pack_catalogue_wanted(
+            "No-Intro: Sony - PlayStation",
+            &std::collections::BTreeSet::new()
+        ));
+    }
 
     #[test]
     fn same_system_catalogues_get_their_release_label_and_still_recognise() {

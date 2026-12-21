@@ -75,6 +75,14 @@ pub struct AutoState {
     pub added: Vec<AutoAdded>,
     #[serde(default)]
     pub declined: Vec<Declined>,
+    /// Catalogue-pack ZIPs in Downloads already acted on (size + modified
+    /// time key), so the same download is never imported twice by itself.
+    #[serde(default)]
+    pub packs_seen: Vec<String>,
+    /// Pack catalogues registered but left off because the library holds no
+    /// game of their system yet. They switch on by themselves once it does.
+    #[serde(default)]
+    pub inactive_pack_ids: Vec<String>,
 }
 
 impl Default for AutoState {
@@ -83,6 +91,8 @@ impl Default for AutoState {
             enabled: true,
             added: Vec::new(),
             declined: Vec::new(),
+            packs_seen: Vec::new(),
+            inactive_pack_ids: Vec::new(),
         }
     }
 }

@@ -100,13 +100,13 @@ use archivefs_core::dat::updates::{
     rollback_managed_dat_to_previous, update_managed_dat,
 };
 use archivefs_core::identity_source::no_intro::{
-    NO_INTRO_DATOMATIC_DOWNLOAD_PAGE, NoIntroPackClassification, NoIntroPackComparison,
-    NoIntroPackDelta, NoIntroPackImportStatus, NoIntroPackInspection,
-    activate_staged_no_intro_pack_at, compare_no_intro_sources, compare_staged_no_intro_pack_at,
-    inspect_no_intro_pack, load_current_no_intro_pack, load_current_no_intro_pack_summary,
-    load_no_intro_pack_snapshots_at, load_staged_no_intro_pack_at,
-    load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle, rollback_no_intro_pack_at,
-    stage_no_intro_pack,
+    NO_INTRO_DATOMATIC_DOWNLOAD_PAGE, NoIntroPackActivationReport, NoIntroPackClassification,
+    NoIntroPackComparison, NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus,
+    NoIntroPackInspection, activate_staged_no_intro_pack_at, compare_no_intro_sources,
+    compare_staged_no_intro_pack_at, inspect_no_intro_pack, load_current_no_intro_pack,
+    load_current_no_intro_pack_summary, load_no_intro_pack_snapshots_at,
+    load_staged_no_intro_pack_at, load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle,
+    rollback_no_intro_pack_at, stage_no_intro_pack,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
@@ -135,9 +135,11 @@ mod custom;
 mod family_status_panel;
 mod libretro_card;
 mod native_verification;
+mod pack_autodetect;
 mod pack_check;
 mod platform_corrections_panel;
 mod save_result;
+mod tosec_job;
 #[cfg(test)]
 pub(crate) use save_result::{DatSaveOutcome as FixtureDatSaveOutcome, persist_audit};
 pub(crate) mod canonical_preview;
@@ -3593,6 +3595,12 @@ pub(crate) struct DatSourcesPageState {
     audit_elapsed_seconds: Option<u64>,
     job: Option<RunningJob>,
     mame_replacement_job: Option<RunningMameReplacementJob>,
+    /// A TOSEC pack import/staging running on its own worker thread.
+    tosec_job: Option<tosec_job::RunningTosecJob>,
+    /// The once-per-session look at Downloads for a freshly downloaded pack.
+    pack_detect: Option<Receiver<(Vec<archivefs_core::dat::pack_detect::DetectedPack>, usize)>>,
+    pack_detect_started: bool,
+    pack_detect_pending: Vec<archivefs_core::dat::pack_detect::DetectedPack>,
     mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Decides whether a symlinked ROM may be followed while hashing, exactly
     /// as it does everywhere else in the build.
@@ -3936,6 +3944,10 @@ impl DatSourcesPageState {
             audit_elapsed_seconds: None,
             job: None,
             mame_replacement_job: None,
+            tosec_job: None,
+            pack_detect: None,
+            pack_detect_started: false,
+            pack_detect_pending: Vec::new(),
             mame_replacement_candidate: None,
             trusted,
             library_folders,
@@ -4071,6 +4083,7 @@ impl DatSourcesPageState {
         self.job.is_some()
             || self.native_verification_busy
             || self.mame_replacement_job.is_some()
+            || self.tosec_job.is_some()
             || self.apply_job.is_some()
             || self.managed_job.is_some()
             || self.update_health.job.is_some()
@@ -4097,6 +4110,12 @@ impl DatSourcesPageState {
                     JobKind::Audit => "Rechecking library",
                 },
                 detail: job.latest.clone(),
+            });
+        }
+        if let Some(job) = &self.tosec_job {
+            return Some(DatBackgroundActivity {
+                title: "Preparing TOSEC catalogues",
+                detail: job.detail.clone(),
             });
         }
         if let Some(job) = &self.mame_replacement_job {
@@ -4474,6 +4493,13 @@ impl DatSourcesPageState {
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
+        changed |= self.poll_tosec_job();
+        self.start_pack_detect_once();
+        changed |= self.poll_pack_detect();
+        if !self.pack_detect_pending.is_empty() && !self.is_busy() {
+            let pending = std::mem::take(&mut self.pack_detect_pending);
+            changed |= self.act_on_detected_packs(pending);
+        }
         // Surface (and reconcile) interrupted transactions so the recovery
         // banner appears as soon as the page is entered, and again whenever
         // the journal folder changes. Re-reading and re-parsing every journal
@@ -4949,7 +4975,7 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::SetUpRecommendedCatalogues => self.set_up_recommended(),
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
-                self.import_pack_one_step(path);
+                self.start_pack_import(path);
             }
             DatSourcesPageAction::RetryManagedDat { source_id } => {
                 self.start_update_all(Some(source_id));
@@ -4991,7 +5017,7 @@ impl DatSourcesPageState {
                 enabled,
             } => self.set_tosec_selection_matching(&pack_id, &filter, enabled),
             DatSourcesPageAction::ApplyTosecSelection { pack_id } => {
-                self.stage_tosec_selection(&pack_id);
+                self.start_tosec_stage(&pack_id, false, false);
             }
             DatSourcesPageAction::ActivateTosecSnapshot { pack_id } => {
                 self.activate_tosec_snapshot(&pack_id);
@@ -5710,39 +5736,66 @@ impl DatSourcesPageState {
 
     fn inspect_no_intro_pack(&mut self) {
         self.no_intro_action_error = None;
-        let Some(path) = self.no_intro_selected_pack.as_deref() else {
+        let Some(path) = self.no_intro_selected_pack.clone() else {
             self.no_intro_action_error = Some("Choose a No-Intro ZIP first.".to_string());
             return;
         };
-        match inspect_no_intro_pack(path) {
-            Ok(inspection) => self.no_intro_inspection = Some(inspection),
-            Err(error) => self.no_intro_action_error = Some(error.to_string()),
-        }
+        self.start_tosec_worker(
+            "Reading the No-Intro pack. The window stays usable.",
+            move || {
+                tosec_job::TosecJobResult::NoIntroInspected(Box::new(
+                    inspect_no_intro_pack(&path).map_err(|error| error.to_string()),
+                ))
+            },
+        );
     }
 
     fn stage_no_intro_pack(&mut self) {
         self.no_intro_action_error = None;
-        let Some(path) = self.no_intro_selected_pack.as_deref() else {
+        let Some(path) = self.no_intro_selected_pack.clone() else {
             self.no_intro_action_error = Some("Choose a No-Intro ZIP first.".to_string());
             return;
         };
-        match stage_no_intro_pack(path) {
-            Ok(report) => {
-                self.no_intro_import_status = Some(report.status);
-                self.no_intro_staged = Some(inspection_from_import_report(&report));
-                self.no_intro_staged_comparison =
-                    archivefs_core::app_dirs::data_path("no_intro_pack")
-                        .ok()
-                        .and_then(|root| compare_staged_no_intro_pack_at(&root).ok().flatten());
-                self.no_intro_delta = archivefs_core::app_dirs::data_path("no_intro_pack")
-                    .ok()
-                    .and_then(|root| {
+        self.start_tosec_worker(
+            "Preparing the No-Intro pack. The window stays usable.",
+            move || {
+                let staged = stage_no_intro_pack(&path).map_err(|error| error.to_string());
+                let result = staged.map(|report| {
+                    let root = archivefs_core::app_dirs::data_path("no_intro_pack").ok();
+                    let comparison = root
+                        .as_deref()
+                        .and_then(|root| compare_staged_no_intro_pack_at(root).ok().flatten());
+                    let delta = root.as_deref().and_then(|root| {
                         let active = load_current_no_intro_pack().ok().flatten()?;
-                        let candidate = load_staged_no_intro_pack_at(&root).ok().flatten()?;
+                        let candidate = load_staged_no_intro_pack_at(root).ok().flatten()?;
                         Some(compare_no_intro_sources(&active, &candidate))
                     });
+                    (report, comparison, delta)
+                });
+                tosec_job::TosecJobResult::NoIntroStaged(Box::new(result))
+            },
+        );
+    }
+
+    fn finish_no_intro_stage(
+        &mut self,
+        result: Result<
+            (
+                NoIntroPackImportReport,
+                Option<NoIntroPackComparison>,
+                Option<NoIntroPackDelta>,
+            ),
+            String,
+        >,
+    ) {
+        match result {
+            Ok((report, comparison, delta)) => {
+                self.no_intro_import_status = Some(report.status);
+                self.no_intro_staged = Some(inspection_from_import_report(&report));
+                self.no_intro_staged_comparison = comparison;
+                self.no_intro_delta = delta;
             }
-            Err(error) => self.no_intro_action_error = Some(error.to_string()),
+            Err(error) => self.no_intro_action_error = Some(error),
         }
     }
 
@@ -5755,7 +5808,18 @@ impl DatSourcesPageState {
                 return;
             }
         };
-        match activate_staged_no_intro_pack_at(&root) {
+        self.start_tosec_worker(
+            "Activating the No-Intro pack. The window stays usable.",
+            move || {
+                tosec_job::TosecJobResult::NoIntroActivated(Box::new(
+                    activate_staged_no_intro_pack_at(&root).map_err(|error| error.to_string()),
+                ))
+            },
+        );
+    }
+
+    fn finish_no_intro_activation(&mut self, result: Result<NoIntroPackActivationReport, String>) {
+        match result {
             Ok(report) => {
                 self.no_intro_import_status = Some(report.import.status);
                 self.no_intro_staged = None;
@@ -5782,6 +5846,11 @@ impl DatSourcesPageState {
                 for source in &report.import.accepted {
                     *name_counts.entry(source.system_name.clone()).or_default() += 1;
                 }
+                // Catalogues for systems the library does not hold yet stay
+                // registered but off; they switch on by themselves once the
+                // library holds that system (see pack_autodetect).
+                let owned = update_all::owned_platforms(self.database_path.as_deref());
+                let mut left_off: Vec<String> = Vec::new();
                 for source in report.import.accepted {
                     if self
                         .draft
@@ -5807,18 +5876,29 @@ impl DatSourcesPageState {
                             DatSourceKind::File,
                         )
                     };
+                    let wanted = archivefs_core::identity_source::no_intro::pack_catalogue_wanted(
+                        &entry.display_name,
+                        &owned,
+                    );
+                    let mut entry = entry;
+                    entry.enabled = wanted;
+                    let id = entry.id.clone();
                     if let Err(error) = self.draft.add(entry) {
                         self.no_intro_action_error = Some(error.to_string());
                         break;
                     }
+                    if !wanted {
+                        left_off.push(id);
+                    }
                 }
                 self.save();
+                self.remember_left_off_pack_catalogues(&left_off);
                 // New catalogues are checked straight away so their systems
                 // are offered without a separate step. Reads DAT files only;
                 // Apply still waits for the person.
                 self.start_validate_matching(true);
             }
-            Err(error) => self.no_intro_action_error = Some(error.to_string()),
+            Err(error) => self.no_intro_action_error = Some(error),
         }
     }
 
@@ -6187,6 +6267,16 @@ impl DatSourcesPageState {
                 return;
             }
         };
+        self.register_inventory(inventory);
+    }
+
+    /// Checks a finished inventory and, when it is new, saves the pack. Shared
+    /// by the synchronous folder import and the background ZIP import.
+    fn register_inventory(
+        &mut self,
+        inventory: archivefs_core::dat::tosec_release_pack::TosecPackInventory,
+    ) {
+        self.tosec_action_error = None;
         // A partial inventory must never be saved: staging later treats the
         // saved list as the whole pack, so the DATs the walk stopped before
         // would silently vanish from every selection.
@@ -6219,7 +6309,8 @@ impl DatSourcesPageState {
         for pack in &self.tosec_packs {
             match compare_pack_dats(&inventory.dats, &pack.dats) {
                 PackRelation::Identical => {
-                    self.tosec_action_error = Some(format!(
+                    // Not a failure: the pack is already installed.
+                    self.update_all.pack_notice = Some(format!(
                         "Nothing to update: this is the same release as the pack you already have ({} catalogues, identical content). Your catalogues are unchanged.",
                         pack.dats.len()
                     ));
@@ -6512,45 +6603,7 @@ impl DatSourcesPageState {
     }
 
     fn activate_tosec_snapshot(&mut self, pack_id: &str) {
-        self.tosec_action_error = None;
-        self.tosec_managed_error = None;
-        let Some(candidate) = self.tosec_managed_staged.clone() else {
-            self.tosec_action_error = Some(
-                "Add the selected catalogues and review the preview before you start using them."
-                    .to_string(),
-            );
-            return;
-        };
-        if candidate.snapshot.pack_id != pack_id {
-            self.tosec_action_error =
-                Some("The prepared TOSEC pack no longer matches this selection. Add the selected catalogues again.".to_string());
-            return;
-        }
-        let expected_active = self
-            .tosec_managed_view
-            .active_sha256
-            .as_deref()
-            .map(str::to_string);
-        let result = self.tosec_managed_store().and_then(|store| {
-            store
-                .activate(&candidate, expected_active.as_deref())
-                .map_err(|error| error.to_string())?;
-            store
-                .register_active_snapshot_to_registry(&self.config_path, now_unix_seconds())
-                .map_err(|error| error.to_string())
-        });
-        match result {
-            Ok(outcome) => {
-                self.reload_registry_after_tosec_activation(outcome, pack_id);
-                self.tosec_managed_staged = None;
-                self.tosec_managed_preview = None;
-            }
-            Err(error) => {
-                self.tosec_managed_error = Some(error.clone());
-                self.tosec_action_error = Some(error);
-            }
-        }
-        self.refresh_tosec_managed_view();
+        self.start_tosec_activation(pack_id);
     }
 
     fn rollback_tosec_snapshot(&mut self, hash: &str) {
