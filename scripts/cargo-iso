@@ -176,7 +176,7 @@ set -euo pipefail
 # absolute path so a process listing (and EmuWiz's own writer gate, which must
 # tell these build helpers from a second EmuWiz even when it cannot read their
 # working directory) carries a verifiable path, not a relative `scripts/...`.
-script_dir="$(cd -P -- "$(dirname -- "$0")" && pwd -P)"
+script_dir="$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)"
 
 usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; }
 
