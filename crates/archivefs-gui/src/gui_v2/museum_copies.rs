@@ -131,10 +131,9 @@ impl Standing {
         } else if explorable(entry)
             || archivefs_core::cheat_finder::code_export::not_offered(entry).is_none()
         {
-            // The emulator-verified ones were watched working in the test host.
-            if entry.exploration_level() == KnownExploration::Verified
-                || entry.exploration.is_empty() && entry.verification == "emulator_verified"
-            {
+            // Its recipe is complete, it ran in the real emulator program, and
+            // what it leads to was seen.
+            if entry.playable_gap().is_none() && seen_working(entry) {
                 Self::Working
             } else {
                 Self::Partly
@@ -165,6 +164,12 @@ impl Standing {
     }
 }
 
+/// What it leads to was seen in the running game, in whatever emulator.
+fn seen_working(entry: &KnownDiscovery) -> bool {
+    entry.exploration_level() == KnownExploration::Verified
+        || entry.exploration.is_empty() && entry.verification == "emulator_verified"
+}
+
 /// How it was confirmed, in one sentence.
 pub(super) fn confirmed(entry: &KnownDiscovery) -> String {
     match entry.tier() {
@@ -184,7 +189,9 @@ pub(super) fn confirmed(entry: &KnownDiscovery) -> String {
         _ => "the emulator core only, not yet in RetroArch",
     };
     match Standing::of(entry) {
-        Standing::Working => format!("Seen working in the real game, in {place}."),
+        Standing::Working | Standing::Partly if seen_working(entry) => {
+            format!("Seen working in the real game, in {place}.")
+        }
         Standing::Partly if entry.exploration_level() == KnownExploration::NotReproduced => {
             format!("It loads in {place}, but what it leads to could not be seen again.")
         }
@@ -477,6 +484,11 @@ mod tests {
         };
         let seen = serde_json::json!({"exploration": "verified"});
         assert_eq!(base(seen), Standing::Working);
+        // Only in the test host so far, however well it went there.
+        let host = serde_json::json!({
+            "exploration": "verified", "verification": "emulator_verified"
+        });
+        assert_eq!(base(host), Standing::Partly);
         for part in ["partly", "not_reproduced", "untested", ""] {
             let part = serde_json::json!({"exploration": part});
             assert_eq!(base(part), Standing::Partly);

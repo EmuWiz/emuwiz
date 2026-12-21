@@ -127,6 +127,8 @@ pub struct CodePlan {
     pub core_known: bool,
     /// The code is there already and can be switched on (`true`) or off.
     pub switch_to: Option<bool>,
+    /// The code is there already and is not switched here; says why.
+    pub no_switch: Option<&'static str>,
     cheat_root: PathBuf,
     file_name: String,
     text: String,
@@ -239,6 +241,7 @@ pub fn plan(
     let destination = found.proposed_destination.path().to_path_buf();
     let mut name = cheat.name.clone();
     let mut switch_to = None;
+    let mut no_switch = None;
     let (now, text, previous_sha256) = match found.destination_state {
         DestinationState::Absent => (
             Now::NoFile,
@@ -251,13 +254,21 @@ pub fn plan(
             let (now, mut text) = add_to(&bytes, &cheat).map_err(|why| {
                 format!("{} is left exactly as it is: {why}.", destination.display())
             })?;
-            if let Now::Already { on } = now
-                && let Some((called, switched)) = switched_text(&bytes, &native.code, !on)
-            {
-                name = called;
-                if on || only_switched_off(entry).is_none() {
-                    switch_to = Some(!on);
-                    text = switched;
+            if let Now::Already { on } = now {
+                match (
+                    switched_text(&bytes, &native.code, !on),
+                    only_switched_off(entry),
+                ) {
+                    (Err(why), _) => no_switch = Some(why),
+                    (Ok((called, _)), Some(why)) if !on => {
+                        name = called;
+                        no_switch = Some(why);
+                    }
+                    (Ok((called, switched)), _) => {
+                        name = called;
+                        switch_to = Some(!on);
+                        text = switched;
+                    }
                 }
             }
             (now, text, Some(sha_hex(&bytes)))
@@ -274,6 +285,7 @@ pub fn plan(
         now,
         name,
         switch_to,
+        no_switch,
         core_folder,
         enabled,
         core_known: matches!(plays_in, PlaysIn::Core(_, Some(_))),
@@ -330,18 +342,19 @@ fn add_to(existing: &[u8], cheat: &Cheat<'_>) -> Result<(Now, String), String> {
 }
 
 /// The name of the one cheat with this code, and the file with it on or off.
-fn switched_text(existing: &[u8], code: &str, on: bool) -> Option<(String, String)> {
-    let file = read_certain(existing).ok()?;
+fn switched_text(existing: &[u8], code: &str, on: bool) -> Result<(String, String), &'static str> {
+    const UNSURE: &str = "Its line in the file is not one EmuWiz can change with certainty.";
+    let file = read_certain(existing).map_err(|_| UNSURE)?;
     let wanted = same_code(code);
     let mut found = file
         .entries
         .iter()
         .filter(|e| e.code.as_deref().is_some_and(|c| same_code(c) == wanted));
-    let (entry, None) = (found.next()?, found.next()) else {
-        return None;
+    let (Some(entry), None) = (found.next(), found.next()) else {
+        return Err("It is in the file more than once, so EmuWiz does not choose one to switch.");
     };
-    let text = native_undo::with_switch(existing, entry.index, on).ok()?;
-    Some((entry.effective_description(), text))
+    let text = native_undo::with_switch(existing, entry.index, on).map_err(|_| UNSURE)?;
+    Ok((entry.effective_description(), text))
 }
 
 /// Switches the code of `plan`, which is in the file already, on or off, and
@@ -775,6 +788,7 @@ mod tests {
         std::fs::write(&b.file, &twice).unwrap();
         let p = make(&b).unwrap();
         assert_eq!(p.switch_to, None);
+        assert!(p.no_switch.unwrap().contains("more than once"));
         assert!(switch(&p, &b.data, &|_| Ok(())).is_err());
         assert_eq!(std::fs::read_to_string(&b.file).unwrap(), twice);
 
@@ -785,6 +799,40 @@ mod tests {
             std::fs::write(&b.file, format!("cheats = 1\n{}", one(0, on))).unwrap();
             let p = ask(&b, &late, &PlaysIn::NotKnown, false).unwrap();
             assert_eq!(p.switch_to, offered);
+        }
+    }
+
+    /// On, off, played, then both undone: each stays undone, and what the player
+    /// switches afterwards is theirs.
+    #[test]
+    fn an_undone_switch_never_comes_back_as_undoable() {
+        let b = bench();
+        std::fs::create_dir_all(b.file.parent().unwrap()).unwrap();
+        // As RetroArch writes it, so every play changes the bytes only here.
+        let played = |on: bool, times: usize| {
+            format!(
+                "cheat0_code = \"{CODE}\"\ncheat0_desc = \"Mine\"\ncheat0_enable = \"{on}\"\n\
+                 cheats = \"1\"\n{}",
+                "\n".repeat(times)
+            )
+        };
+        std::fs::write(&b.file, played(false, 0)).unwrap();
+        let on = switch(&make(&b).unwrap(), &b.data, &|_| Ok(())).unwrap();
+        let off = switch(&make(&b).unwrap(), &b.data, &|_| Ok(())).unwrap();
+        std::fs::write(&b.file, played(false, 1)).unwrap();
+        undo(&b, &off).unwrap();
+        assert_eq!(std::fs::read_to_string(&b.file).unwrap(), played(true, 1));
+        undo(&b, &on).unwrap();
+        assert_eq!(std::fs::read_to_string(&b.file).unwrap(), played(false, 1));
+        for now in [played(false, 1), played(true, 1), played(true, 2)] {
+            std::fs::write(&b.file, &now).unwrap();
+            for run in [&on, &off] {
+                let records = native_undo::records(&b.data).0;
+                let record = records.iter().find(|r| r.run_id == *run).unwrap();
+                assert_eq!(record.state, UndoState::AlreadyUndone, "{record:?}");
+                assert!(undo(&b, run).is_err());
+            }
+            assert_eq!(std::fs::read_to_string(&b.file).unwrap(), now);
         }
     }
 

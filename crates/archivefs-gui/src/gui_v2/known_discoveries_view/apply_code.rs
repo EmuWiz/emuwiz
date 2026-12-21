@@ -251,13 +251,25 @@ pub(super) fn play_section(
     if fit.is_none() && own.is_empty() {
         return;
     }
+    // The exact version first; copies of one title are told apart by folder.
+    let mut own: Vec<_> = own.iter().collect();
+    own.sort_by_key(|game| !game.exact);
+    let more = own.len().saturating_sub(SHOWN);
+    own.truncate(SHOWN);
     ui.push_id(("play-own", &entry.id), |ui| {
         ui.horizontal_wrapped(|ui| {
             if fit.is_some() && kit::secondary_button(ui, "Play").clicked() {
                 env.code.play = Some(None);
             }
-            for game in own.iter().take(SHOWN) {
-                let pressed = kit::secondary_button(ui, &format!("Play {}", game.title))
+            for game in &own {
+                let folder = game.file.parent().and_then(Path::file_name);
+                let label = match folder {
+                    Some(folder) if own.iter().filter(|o| o.title == game.title).count() > 1 => {
+                        format!("Play {} ({})", game.title, folder.to_string_lossy())
+                    }
+                    _ => format!("Play {}", game.title),
+                };
+                let pressed = kit::secondary_button(ui, &label)
                     .on_hover_text(game.file.display().to_string())
                     .clicked();
                 if pressed {
@@ -268,8 +280,11 @@ pub(super) fn play_section(
     });
     let exact = match fit {
         Some(fit) => fit == KnownFit::Exact,
-        None => own.iter().take(SHOWN).all(|game| game.exact),
+        None => own.iter().all(|game| game.exact),
     };
+    if more > 0 {
+        small(ui, format!("You have {more} more in your library."));
+    }
     if !exact {
         small(
             ui,
@@ -415,6 +430,10 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                             format!("The {n} cheats already in it stay as they are,")
                         }
                     ),
+                    Now::Already { .. } if plan.no_switch.is_some() => format!(
+                        "This code is already in RetroArch's cheat file for your game. {}",
+                        plan.no_switch.unwrap_or_default()
+                    ),
                     Now::Already { on } => format!(
                         "This code is already in RetroArch's cheat file for your game, as \
                          \"{name}\", switched {}.",
@@ -439,7 +458,9 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
             if !plan.core_known && writes {
                 ui.checkbox(&mut code.plays_here, PLAYS_HERE);
             }
-            if let Now::Already { on } = plan.now {
+            if let Now::Already { on } = plan.now
+                && plan.no_switch.is_none()
+            {
                 how_to_use(ui, &plan, on, by_itself);
             }
             let (mut yes, mut no) = (false, false);

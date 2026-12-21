@@ -181,10 +181,10 @@ impl State {
             }
         });
         ui.label(
-            "Cheats EmuWiz added to RetroArch's cheat files. While RetroArch is closed, Undo puts \
-             back exactly what was there before. Once you have played and RetroArch has saved the \
-             file, it takes out only the cheats EmuWiz added. Your own cheats and changes are \
-             never discarded.",
+            "Cheats EmuWiz added to RetroArch's cheat files, or switched on or off there. While \
+             RetroArch is closed, Undo puts back exactly what was there before. Once you have \
+             played and RetroArch has saved the file, it changes back only what EmuWiz did. Your \
+             own cheats and changes are never discarded.",
         );
         for warning in &self.warnings {
             ui.weak(warning);
@@ -206,6 +206,9 @@ impl State {
                                 }
                             } else if record.took_out {
                                 "Cheats taken out of the RetroArch file"
+                            } else if record.update && record.did.is_empty() {
+                                // What was written can no longer be read back.
+                                "RetroArch cheat file changed"
                             } else if record.update {
                                 "Cheats added to the RetroArch file"
                             } else {

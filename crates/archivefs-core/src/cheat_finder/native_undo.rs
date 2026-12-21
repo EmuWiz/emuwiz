@@ -22,9 +22,9 @@ use super::native_export::{
 use crate::patch_manager::{
     CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME, CHEAT_INSTALL_RUNS_DIRECTORY_NAME,
     CHEAT_ROLLBACK_RUNS_DIRECTORY_NAME, CheatDestinationAssessment, CheatHistoryEntry,
-    CheatHistoryOptions, CheatInstallOutcome, CheatRollbackAvailability, CheatRollbackOptions,
-    CheatRollbackOutcome, ChtEntry, discover_cheat_history, execute_cheat_rollback_run,
-    parse_cheat_install_run,
+    CheatHistoryOptions, CheatInstallEntrySettlement, CheatInstallOutcome,
+    CheatRollbackAvailability, CheatRollbackOptions, CheatRollbackOutcome, ChtEntry,
+    discover_cheat_history, execute_cheat_rollback_run, parse_cheat_install_run,
 };
 
 /// Whether one change can be undone now.
@@ -356,6 +356,8 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
     let mut kept: Vec<Option<String>> = Vec::new();
     // Runs whose cheats a later Undo took out, unless that was undone too.
     let mut taken_out: Vec<String> = Vec::new();
+    // The same, only for an Undo recorded as finished.
+    let mut finished: Vec<String> = Vec::new();
     for j in &report.entries {
         if j.catalogue_source != CATALOGUE_SOURCE || j.dry_run {
             continue;
@@ -390,6 +392,15 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
         }
         let took_out = j.run_id.starts_with(TOOK_OUT);
         if took_out
+            && update
+            && e.applied
+            && e.settlement == CheatInstallEntrySettlement::Settled
+            && e.rollback_availability != CheatRollbackAvailability::AlreadyCompleted
+            && let Some((_, mark)) = j.run_id.rsplit_once('-')
+        {
+            finished.push(mark.to_string());
+            taken_out.push(mark.to_string());
+        } else if took_out
             && update
             // Undone again, or stopped before it changed anything.
             && !matches!(
@@ -476,6 +487,15 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
         r.why.clear();
     };
     for i in 0..out.len() {
+        // Undone once is undone: the same state later is another change's or
+        // the player's own doing.
+        if out[i].switched.is_some()
+            && !out[i].took_out
+            && finished.contains(&run_mark(&out[i].run_id))
+        {
+            already(&mut out[i]);
+            continue;
+        }
         if was_taken_out(&out[i]) && out[i].state != UndoState::Available {
             // Unless it is in the file again: RetroArch, started during the
             // Undo, can write it back.
