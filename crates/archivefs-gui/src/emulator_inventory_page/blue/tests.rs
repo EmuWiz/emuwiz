@@ -401,7 +401,10 @@ fn progress_is_shown_while_a_worker_runs_and_controls_pause() {
         "Looking up the official download and its published checksum…",
         move |_| {
             let _ = hold.recv();
-            JobDone::Checked(UpdateReport::default())
+            JobDone::Checked(
+                UpdateReport::default(),
+                Box::new(archivefs_core::emulator_inventory::EmulatorInventory::default()),
+            )
         },
     );
     let shown = render(&mut page);

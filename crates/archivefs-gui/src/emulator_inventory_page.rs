@@ -52,8 +52,7 @@ const ROLLBACK_CONFIRMATION_PREFIX: &str = "ROLL BACK ";
 
 impl EmulatorInventoryPageState {
     pub(crate) fn refresh(&mut self) {
-        let mut inventory = emulator_inventory::discover_installed_emulators();
-        archivefs_core::emulator_resolve::enrich_inventory(&mut inventory);
+        let inventory = emulator_inventory::discover_installed_emulators();
         let remembered = match discovery_roots() {
             Ok(roots) => roots,
             Err(e) => {

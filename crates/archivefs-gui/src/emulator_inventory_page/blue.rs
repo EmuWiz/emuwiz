@@ -35,6 +35,9 @@ use std::sync::{Arc, Mutex, mpsc};
 /// validates the plan, artifact checksum, quiescence and filesystem identity.
 pub(super) trait UpdateBackend: Send + Sync {
     fn check(&self, installations: &[EmulatorInstallation]) -> UpdateReport;
+    /// Completes a discovered inventory (package ownership, Flatpak and
+    /// AppImage versions). Runs on the worker, never on the window thread.
+    fn resolve(&self, _inventory: &mut archivefs_core::emulator_inventory::EmulatorInventory) {}
     fn artifact(
         &self,
         installation: &EmulatorInstallation,
@@ -54,6 +57,9 @@ pub(super) trait UpdateBackend: Send + Sync {
 struct LiveBackend;
 
 impl UpdateBackend for LiveBackend {
+    fn resolve(&self, inventory: &mut archivefs_core::emulator_inventory::EmulatorInventory) {
+        archivefs_core::emulator_resolve::enrich_inventory(inventory);
+    }
     fn check(&self, installations: &[EmulatorInstallation]) -> UpdateReport {
         emulator_update::check_updates(installations, &mut OfficialMetadataProvider::default())
     }
@@ -110,7 +116,10 @@ fn set_phase(phase: &Phase, text: &'static str) {
 }
 
 enum JobDone {
-    Checked(UpdateReport),
+    Checked(
+        UpdateReport,
+        Box<archivefs_core::emulator_inventory::EmulatorInventory>,
+    ),
     Prepared(Result<Box<UpdateReview>, String>),
     Applied(Box<Result<UpdateJournal, UpdateExecutionError>>),
     RolledBack(
@@ -227,7 +236,8 @@ impl EmulatorInventoryPageState {
         let root = job.root.clone();
         self.blue.job = None;
         match done {
-            JobDone::Checked(report) => {
+            JobDone::Checked(report, resolved) => {
+                self.inventory = Some(*resolved);
                 self.error = None;
                 self.feedback = None;
                 // A preview was built from the previous check; never keep it
@@ -274,8 +284,7 @@ impl EmulatorInventoryPageState {
         };
         match roots {
             Ok(roots) => {
-                let mut inventory = emulator_inventory::discover_installed_emulators_read_only();
-                archivefs_core::emulator_resolve::enrich_inventory(&mut inventory);
+                let inventory = emulator_inventory::discover_installed_emulators_read_only();
                 self.records = discover_records(&inventory, &roots);
             }
             Err(e) => {
@@ -302,14 +311,16 @@ impl EmulatorInventoryPageState {
             PathBuf::new(),
             "Asking each emulator's official release source for its latest version…",
             move |_| {
-                let mut installations = inventory.installations.clone();
+                let mut resolved = inventory.clone();
+                backend.resolve(&mut resolved);
+                let mut installations = resolved.installations.clone();
                 for installation in &mut installations {
                     installation.channel = prefs.effective(
                         &installation.executable_path.to_string_lossy(),
                         installation.channel,
                     );
                 }
-                JobDone::Checked(backend.check(&installations))
+                JobDone::Checked(backend.check(&installations), Box::new(resolved))
             },
         );
     }
