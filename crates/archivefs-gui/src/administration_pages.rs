@@ -955,7 +955,7 @@ pub(super) fn show_about_contents(
         ui.horizontal_wrapped(|ui| {
             widgets::status_badge(
                 ui,
-                format!("Release {}", env!("CARGO_PKG_VERSION")),
+                format!("Release {}", crate::build_identity::RELEASE_VERSION),
                 widgets::StatusTone::Info,
             );
             ui.label(format!("Build: {}", crate::build_identity::build_summary()));
