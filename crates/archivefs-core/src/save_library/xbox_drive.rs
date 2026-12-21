@@ -1,0 +1,672 @@
+//! Original Xbox saves inside an xemu virtual hard drive, read only.
+//!
+//! xemu keeps the console's hard drive in one image file, either qcow2 (its
+//! default) or a raw disk. The saves are on the FATX data partition (E:), in
+//! `UDATA/<title id>/<save id>/`, with the game's name in
+//! `UDATA/<title id>/TitleMeta.xbx` and the save's in `SaveMeta.xbx`.
+//!
+//! Everything here only reads, through bounded reads of a file opened
+//! read-only. Anything not recognised (another image format, a qcow2 with
+//! encryption, compression, a backing file or an external data file, a
+//! damaged FATX) is refused rather than guessed. Writing into a drive is not
+//! done here.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// The E: (data) partition of an Xbox hard drive, in bytes.
+pub const DATA_PARTITION_OFFSET: u64 = 0xABE8_0000;
+pub const DATA_PARTITION_SIZE: u64 = 0x1_312D_6000;
+
+const SECTOR: u64 = 512;
+const SUPERBLOCK_BYTES: u64 = 0x1000;
+const DIR_ENTRY: usize = 64;
+const MAX_NAME: usize = 42;
+/// Bounds that keep a damaged drive from making a read endless.
+const MAX_DIR_ENTRIES: usize = 16_384;
+const MAX_META_BYTES: u64 = 64 * 1024;
+/// Largest single file `export_save` copies (an Xbox save is small).
+pub const MAX_EXPORT_FILE: u64 = 64 * 1024 * 1024;
+const MAX_L2_CACHE: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Qcow2,
+    Raw,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum XboxDriveError {
+    /// Not a qcow2 image, nor a raw drive with a FATX data partition.
+    NotRecognised,
+    /// A qcow2 feature this reader does not follow (named).
+    Unsupported(&'static str),
+    /// The data partition or its file table is damaged (what was found).
+    Damaged(String),
+    /// The save asked for is not on the drive.
+    NotFound,
+    Io(String),
+}
+
+impl std::fmt::Display for XboxDriveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRecognised => write!(
+                f,
+                "this file is not an Xbox hard drive EmuWiz can read (neither qcow2 nor a raw drive)"
+            ),
+            Self::Unsupported(what) => {
+                write!(f, "this drive uses {what}, which EmuWiz does not read")
+            }
+            Self::Damaged(what) => write!(f, "the drive's save partition looks damaged ({what})"),
+            Self::NotFound => write!(f, "that save is not on this drive"),
+            Self::Io(what) => write!(f, "the drive could not be read: {what}"),
+        }
+    }
+}
+impl std::error::Error for XboxDriveError {}
+
+fn io(error: std::io::Error) -> XboxDriveError {
+    XboxDriveError::Io(error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// The image: raw, or qcow2 without backing, encryption or compression
+// ---------------------------------------------------------------------------
+
+struct Qcow2 {
+    cluster_bits: u32,
+    l1: Vec<u64>,
+    size: u64,
+    l2_cache: HashMap<u64, Vec<u64>>,
+}
+
+/// A read-only view of the drive as the console sees it.
+pub struct Drive {
+    file: File,
+    format: ImageFormat,
+    qcow2: Option<Qcow2>,
+    len: u64,
+}
+
+const QCOW2_MAGIC: [u8; 4] = [b'Q', b'F', b'I', 0xfb];
+const L2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
+
+fn be32(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
+}
+fn be64(b: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes(b[at..at + 8].try_into().unwrap())
+}
+fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+impl Drive {
+    /// Opens `image` read-only and recognises its format; refuses anything else.
+    pub fn open(image: &Path) -> Result<Self, XboxDriveError> {
+        let mut file = File::open(image).map_err(io)?;
+        let len = file.metadata().map_err(io)?.len();
+        let mut head = [0u8; 104];
+        let got = read_up_to(&mut file, 0, &mut head)?;
+        if got >= 72 && head[..4] == QCOW2_MAGIC {
+            let qcow2 = Self::qcow2_header(&mut file, &head[..got], len)?;
+            let mut drive = Self {
+                file,
+                format: ImageFormat::Qcow2,
+                qcow2: Some(qcow2),
+                len,
+            };
+            drive.check_fatx()?;
+            return Ok(drive);
+        }
+        let mut drive = Self {
+            file,
+            format: ImageFormat::Raw,
+            qcow2: None,
+            len,
+        };
+        if len < DATA_PARTITION_OFFSET + DATA_PARTITION_SIZE {
+            return Err(XboxDriveError::NotRecognised);
+        }
+        drive
+            .check_fatx()
+            .map_err(|_| XboxDriveError::NotRecognised)?;
+        Ok(drive)
+    }
+
+    pub fn format(&self) -> ImageFormat {
+        self.format
+    }
+
+    fn qcow2_header(file: &mut File, h: &[u8], len: u64) -> Result<Qcow2, XboxDriveError> {
+        let version = be32(h, 4);
+        if !(2..=3).contains(&version) {
+            return Err(XboxDriveError::Unsupported("an unknown qcow2 version"));
+        }
+        if be64(h, 8) != 0 || be32(h, 16) != 0 {
+            return Err(XboxDriveError::Unsupported("a backing file"));
+        }
+        let cluster_bits = be32(h, 20);
+        if !(9..=21).contains(&cluster_bits) {
+            return Err(XboxDriveError::Damaged("qcow2 cluster size".into()));
+        }
+        let size = be64(h, 24);
+        if be32(h, 32) != 0 {
+            return Err(XboxDriveError::Unsupported("qcow2 encryption"));
+        }
+        let l1_size = u64::from(be32(h, 36));
+        let l1_offset = be64(h, 40);
+        if version == 3 {
+            if h.len() < 104 {
+                return Err(XboxDriveError::Damaged("qcow2 header".into()));
+            }
+            // Bit 0 dirty and bit 3 (compression type) are harmless for
+            // reading uncompressed clusters; anything else is refused.
+            let incompatible = be64(h, 72);
+            if incompatible & 0b10 != 0 {
+                return Err(XboxDriveError::Damaged("qcow2 marked corrupt".into()));
+            }
+            if incompatible & 0b100 != 0 {
+                return Err(XboxDriveError::Unsupported("an external qcow2 data file"));
+            }
+            if incompatible & !0b1001 != 0 {
+                return Err(XboxDriveError::Unsupported(
+                    "qcow2 features EmuWiz does not know",
+                ));
+            }
+        }
+        let l2_entries = 1u64 << (cluster_bits - 3);
+        let needed = size.div_ceil(l2_entries << cluster_bits);
+        if l1_size < needed || l1_size > 1 << 20 || l1_offset.saturating_add(l1_size * 8) > len {
+            return Err(XboxDriveError::Damaged("qcow2 L1 table".into()));
+        }
+        let mut raw = vec![0u8; (l1_size * 8) as usize];
+        file.seek(SeekFrom::Start(l1_offset)).map_err(io)?;
+        file.read_exact(&mut raw).map_err(io)?;
+        let l1 = raw.chunks_exact(8).map(|c| be64(c, 0)).collect();
+        Ok(Qcow2 {
+            cluster_bits,
+            l1,
+            size,
+            l2_cache: HashMap::new(),
+        })
+    }
+
+    /// The drive's size as the console sees it.
+    pub fn virtual_size(&self) -> u64 {
+        self.qcow2.as_ref().map_or(self.len, |q| q.size)
+    }
+
+    /// Reads `buf.len()` bytes at virtual offset `at`. Unallocated qcow2
+    /// clusters read as zeros (there is no backing file).
+    pub fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<(), XboxDriveError> {
+        if at
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.virtual_size())
+        {
+            return Err(XboxDriveError::Damaged(
+                "a read past the end of the drive".into(),
+            ));
+        }
+        if self.qcow2.is_none() {
+            self.file.seek(SeekFrom::Start(at)).map_err(io)?;
+            return self.file.read_exact(buf).map_err(io);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let offset = at + done as u64;
+            let (cluster_size, host) = self.qcow2_host(offset)?;
+            let within = offset % cluster_size;
+            let take = ((cluster_size - within) as usize).min(buf.len() - done);
+            let part = &mut buf[done..done + take];
+            match host {
+                None => part.fill(0),
+                Some(host) => {
+                    let host = host + within;
+                    if host + take as u64 > self.len {
+                        return Err(XboxDriveError::Damaged(
+                            "a qcow2 cluster past the end of the file".into(),
+                        ));
+                    }
+                    self.file.seek(SeekFrom::Start(host)).map_err(io)?;
+                    self.file.read_exact(part).map_err(io)?;
+                }
+            }
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// (cluster size, host offset of the cluster holding `offset`; `None`
+    /// when it reads as zeros).
+    fn qcow2_host(&mut self, offset: u64) -> Result<(u64, Option<u64>), XboxDriveError> {
+        let len = self.len;
+        let q = self.qcow2.as_mut().expect("qcow2 drive");
+        let cluster_size = 1u64 << q.cluster_bits;
+        let l2_bits = q.cluster_bits - 3;
+        let l1_index = (offset >> (q.cluster_bits + l2_bits)) as usize;
+        let l2_index = ((offset >> q.cluster_bits) & ((1 << l2_bits) - 1)) as usize;
+        let l1_entry = *q
+            .l1
+            .get(l1_index)
+            .ok_or_else(|| XboxDriveError::Damaged("qcow2 L1 index".into()))?;
+        let l2_offset = l1_entry & L2_OFFSET_MASK;
+        if l2_offset == 0 {
+            return Ok((cluster_size, None));
+        }
+        if !q.l2_cache.contains_key(&l2_offset) {
+            if l2_offset + cluster_size > len {
+                return Err(XboxDriveError::Damaged("qcow2 L2 table".into()));
+            }
+            let mut raw = vec![0u8; cluster_size as usize];
+            self.file.seek(SeekFrom::Start(l2_offset)).map_err(io)?;
+            self.file.read_exact(&mut raw).map_err(io)?;
+            if q.l2_cache.len() >= MAX_L2_CACHE {
+                q.l2_cache.clear();
+            }
+            q.l2_cache
+                .insert(l2_offset, raw.chunks_exact(8).map(|c| be64(c, 0)).collect());
+        }
+        let entry = q.l2_cache[&l2_offset][l2_index];
+        if entry & (1 << 62) != 0 {
+            return Err(XboxDriveError::Unsupported("compressed qcow2 clusters"));
+        }
+        // Version 3 "reads as zeros" flag, or no cluster at all.
+        let host = entry & L2_OFFSET_MASK;
+        if entry & 1 != 0 || host == 0 {
+            return Ok((cluster_size, None));
+        }
+        Ok((cluster_size, Some(host)))
+    }
+
+    fn check_fatx(&mut self) -> Result<(), XboxDriveError> {
+        Fatx::open(self).map(|_| ())
+    }
+}
+
+fn read_up_to(file: &mut File, at: u64, buf: &mut [u8]) -> Result<usize, XboxDriveError> {
+    file.seek(SeekFrom::Start(at)).map_err(io)?;
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read(&mut buf[got..]).map_err(io)? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+// ---------------------------------------------------------------------------
+// The FATX data partition
+// ---------------------------------------------------------------------------
+
+struct Fatx {
+    cluster_size: u64,
+    root_cluster: u32,
+    clusters: u32,
+    wide: bool,
+    fat_offset: u64,
+    data_offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    name: String,
+    directory: bool,
+    first_cluster: u32,
+    size: u32,
+}
+
+impl Fatx {
+    fn open(drive: &mut Drive) -> Result<Self, XboxDriveError> {
+        let base = DATA_PARTITION_OFFSET;
+        if drive.virtual_size() < base + DATA_PARTITION_SIZE {
+            return Err(XboxDriveError::Damaged(
+                "the drive is smaller than an Xbox drive".into(),
+            ));
+        }
+        let mut sb = [0u8; 18];
+        drive.read_at(base, &mut sb)?;
+        if &sb[..4] != b"FATX" {
+            return Err(XboxDriveError::Damaged(
+                "no FATX signature on the data partition".into(),
+            ));
+        }
+        let sectors_per_cluster = u64::from(le32(&sb, 8));
+        if !matches!(sectors_per_cluster, 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128) {
+            return Err(XboxDriveError::Damaged("cluster size".into()));
+        }
+        let cluster_size = sectors_per_cluster * SECTOR;
+        let clusters = DATA_PARTITION_SIZE / cluster_size;
+        let wide = clusters >= 0xFFF0;
+        let entry_bytes = if wide { 4 } else { 2 };
+        let fat_bytes = ((clusters + 1) * entry_bytes).next_multiple_of(SUPERBLOCK_BYTES);
+        let root_cluster = le32(&sb, 12);
+        let clusters =
+            u32::try_from(clusters).map_err(|_| XboxDriveError::Damaged("cluster count".into()))?;
+        if root_cluster == 0 || root_cluster > clusters {
+            return Err(XboxDriveError::Damaged("root folder cluster".into()));
+        }
+        Ok(Self {
+            cluster_size,
+            root_cluster,
+            clusters,
+            wide,
+            fat_offset: base + SUPERBLOCK_BYTES,
+            data_offset: base + SUPERBLOCK_BYTES + fat_bytes,
+        })
+    }
+
+    fn next(&self, drive: &mut Drive, cluster: u32) -> Result<Option<u32>, XboxDriveError> {
+        if self.wide {
+            let mut b = [0u8; 4];
+            drive.read_at(self.fat_offset + u64::from(cluster) * 4, &mut b)?;
+            let v = u32::from_le_bytes(b);
+            Ok((v != 0 && v < 0xFFFF_FFF0).then_some(v))
+        } else {
+            let mut b = [0u8; 2];
+            drive.read_at(self.fat_offset + u64::from(cluster) * 2, &mut b)?;
+            let v = u16::from_le_bytes(b);
+            Ok((v != 0 && v < 0xFFF0).then_some(u32::from(v)))
+        }
+    }
+
+    /// The clusters of a chain, refusing loops and out-of-range links.
+    fn chain(
+        &self,
+        drive: &mut Drive,
+        first: u32,
+        limit: usize,
+    ) -> Result<Vec<u32>, XboxDriveError> {
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut at = Some(first);
+        while let Some(cluster) = at {
+            if cluster == 0 || cluster > self.clusters || !seen.insert(cluster) {
+                return Err(XboxDriveError::Damaged("a broken cluster chain".into()));
+            }
+            chain.push(cluster);
+            if chain.len() > limit {
+                return Err(XboxDriveError::Damaged("an over-long cluster chain".into()));
+            }
+            at = self.next(drive, cluster)?;
+        }
+        Ok(chain)
+    }
+
+    fn cluster_offset(&self, cluster: u32) -> u64 {
+        self.data_offset + u64::from(cluster - 1) * self.cluster_size
+    }
+
+    fn list(&self, drive: &mut Drive, first: u32) -> Result<Vec<Entry>, XboxDriveError> {
+        let per_cluster = (self.cluster_size as usize) / DIR_ENTRY;
+        let limit = MAX_DIR_ENTRIES.div_ceil(per_cluster);
+        let mut entries = Vec::new();
+        let mut buf = vec![0u8; self.cluster_size as usize];
+        for cluster in self.chain(drive, first, limit)? {
+            drive.read_at(self.cluster_offset(cluster), &mut buf)?;
+            for raw in buf.chunks_exact(DIR_ENTRY) {
+                let name_len = raw[0];
+                if name_len == 0x00 || name_len == 0xFF {
+                    return Ok(entries);
+                }
+                if name_len == 0xE5 {
+                    continue; // deleted
+                }
+                let name_len = usize::from(name_len);
+                if name_len > MAX_NAME {
+                    return Err(XboxDriveError::Damaged("a folder entry name".into()));
+                }
+                let name = String::from_utf8_lossy(&raw[2..2 + name_len]).into_owned();
+                entries.push(Entry {
+                    name,
+                    directory: raw[1] & 0x10 != 0,
+                    first_cluster: le32(raw, 0x2C),
+                    size: le32(raw, 0x30),
+                });
+                if entries.len() > MAX_DIR_ENTRIES {
+                    return Err(XboxDriveError::Damaged("too many folder entries".into()));
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn read_file(
+        &self,
+        drive: &mut Drive,
+        entry: &Entry,
+        max: u64,
+    ) -> Result<Vec<u8>, XboxDriveError> {
+        let size = u64::from(entry.size);
+        if size > max {
+            return Err(XboxDriveError::Damaged(format!(
+                "{} is larger than expected",
+                entry.name
+            )));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let clusters = size.div_ceil(self.cluster_size) as usize;
+        let chain = self.chain(drive, entry.first_cluster, clusters)?;
+        if chain.len() < clusters {
+            return Err(XboxDriveError::Damaged(format!(
+                "{} is cut short",
+                entry.name
+            )));
+        }
+        let mut out = vec![0u8; size as usize];
+        for (i, cluster) in chain.iter().take(clusters).enumerate() {
+            let start = i * self.cluster_size as usize;
+            let end = (start + self.cluster_size as usize).min(out.len());
+            drive.read_at(self.cluster_offset(*cluster), &mut out[start..end])?;
+        }
+        Ok(out)
+    }
+
+    fn find(
+        &self,
+        drive: &mut Drive,
+        folder: u32,
+        name: &str,
+    ) -> Result<Option<Entry>, XboxDriveError> {
+        Ok(self
+            .list(drive, folder)?
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name)))
+    }
+}
+
+/// The value of `key` in an Xbox `.xbx` metadata file (UTF-16LE `Key=Value`
+/// lines, sometimes plain ASCII).
+fn meta_value(bytes: &[u8], key: &str) -> Option<String> {
+    let utf16 = (bytes.len() >= 2 && bytes[1] == 0) || bytes.starts_with(&[0xFF, 0xFE]);
+    let text = if utf16 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            k.trim()
+                .eq_ignore_ascii_case(key)
+                .then(|| v.trim().to_string())
+        })
+        .filter(|v| !v.is_empty())
+}
+
+fn is_hex_id(name: &str, len: usize) -> bool {
+    name.len() == len && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// ---------------------------------------------------------------------------
+// What callers see
+// ---------------------------------------------------------------------------
+
+/// One game's save on the drive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XboxSave {
+    /// The game's title ID (8 hex digits), from the folder the console made.
+    pub title_id: String,
+    /// The game's name from its `TitleMeta.xbx`, when it has one.
+    pub title_name: Option<String>,
+    /// The save's folder name on the drive (12 hex digits).
+    pub save_id: String,
+    /// The save's name from its `SaveMeta.xbx`, when it has one.
+    pub save_name: Option<String>,
+    pub files: Vec<(String, u64)>,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveListing {
+    pub format: ImageFormat,
+    pub saves: Vec<XboxSave>,
+    /// Title folders on the drive that hold no save (game settings only).
+    pub titles_without_saves: Vec<(String, Option<String>)>,
+}
+
+/// Every game's saves on the drive at `image`. Reads only.
+pub fn list_saves(image: &Path) -> Result<DriveListing, XboxDriveError> {
+    let mut drive = Drive::open(image)?;
+    let fatx = Fatx::open(&mut drive)?;
+    let mut listing = DriveListing {
+        format: drive.format(),
+        saves: Vec::new(),
+        titles_without_saves: Vec::new(),
+    };
+    let Some(udata) = fatx.find(&mut drive, fatx.root_cluster, "UDATA")? else {
+        return Ok(listing);
+    };
+    if !udata.directory {
+        return Err(XboxDriveError::Damaged("UDATA is not a folder".into()));
+    }
+    for title in fatx.list(&mut drive, udata.first_cluster)? {
+        if !title.directory || !is_hex_id(&title.name, 8) {
+            continue;
+        }
+        let entries = fatx.list(&mut drive, title.first_cluster)?;
+        let title_name = match entries
+            .iter()
+            .find(|e| !e.directory && e.name.eq_ignore_ascii_case("TitleMeta.xbx"))
+        {
+            Some(meta) => fatx
+                .read_file(&mut drive, meta, MAX_META_BYTES)
+                .ok()
+                .and_then(|b| meta_value(&b, "TitleName")),
+            None => None,
+        };
+        let mut any = false;
+        for save in entries
+            .iter()
+            .filter(|e| e.directory && is_hex_id(&e.name, 12))
+        {
+            let files: Vec<Entry> = fatx
+                .list(&mut drive, save.first_cluster)?
+                .into_iter()
+                .filter(|e| !e.directory)
+                .collect();
+            let save_name = match files
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("SaveMeta.xbx"))
+            {
+                Some(meta) => fatx
+                    .read_file(&mut drive, meta, MAX_META_BYTES)
+                    .ok()
+                    .and_then(|b| meta_value(&b, "Name")),
+                None => None,
+            };
+            any = true;
+            listing.saves.push(XboxSave {
+                title_id: title.name.to_ascii_uppercase(),
+                title_name: title_name.clone(),
+                save_id: save.name.to_ascii_uppercase(),
+                save_name,
+                size_bytes: files.iter().map(|f| u64::from(f.size)).sum(),
+                files: files
+                    .iter()
+                    .map(|f| (f.name.clone(), u64::from(f.size)))
+                    .collect(),
+            });
+        }
+        if !any {
+            listing
+                .titles_without_saves
+                .push((title.name.to_ascii_uppercase(), title_name));
+        }
+    }
+    Ok(listing)
+}
+
+/// Copies one save's files out of the drive into a new folder
+/// `<destination>/<title id>-<save id>` (refused if it exists). The drive is
+/// only read; nothing is ever written back into it.
+pub fn export_save(
+    image: &Path,
+    title_id: &str,
+    save_id: &str,
+    destination: &Path,
+) -> Result<PathBuf, XboxDriveError> {
+    if !is_hex_id(title_id, 8) || !is_hex_id(save_id, 12) {
+        return Err(XboxDriveError::NotFound);
+    }
+    let mut drive = Drive::open(image)?;
+    let fatx = Fatx::open(&mut drive)?;
+    let folder = |found: Option<Entry>| {
+        found
+            .filter(|e| e.directory)
+            .ok_or(XboxDriveError::NotFound)
+    };
+    let udata = folder(fatx.find(&mut drive, fatx.root_cluster, "UDATA")?)?;
+    let title = folder(fatx.find(&mut drive, udata.first_cluster, title_id)?)?;
+    let save = folder(fatx.find(&mut drive, title.first_cluster, save_id)?)?;
+    let files: Vec<Entry> = fatx
+        .list(&mut drive, save.first_cluster)?
+        .into_iter()
+        .filter(|e| !e.directory)
+        .collect();
+    let mut contents = Vec::new();
+    for file in &files {
+        // Names come from the drive: plain names only, never a path.
+        if file.name.is_empty()
+            || file.name.contains(['/', '\\', '\0'])
+            || file.name == "."
+            || file.name == ".."
+        {
+            return Err(XboxDriveError::Damaged("a file name in the save".into()));
+        }
+        contents.push((
+            file.name.clone(),
+            fatx.read_file(&mut drive, file, MAX_EXPORT_FILE)?,
+        ));
+    }
+    let target = destination.join(format!(
+        "{}-{}",
+        title_id.to_ascii_uppercase(),
+        save_id.to_ascii_uppercase()
+    ));
+    std::fs::create_dir(&target).map_err(io)?;
+    for (name, bytes) in contents {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target.join(&name))
+            .map_err(io)?;
+        std::io::Write::write_all(&mut out, &bytes).map_err(io)?;
+        out.sync_all().map_err(io)?;
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests;

@@ -47,6 +47,7 @@ pub mod states;
 pub mod storage;
 #[cfg(test)]
 mod tests;
+pub mod xbox_drive;
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const MAX_GAME_INDEX_BYTES: u64 = 32 * 1024 * 1024;
