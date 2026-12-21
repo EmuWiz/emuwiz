@@ -916,8 +916,14 @@ mod tests {
             &images,
             &|_| None,
         );
-        assert_eq!(inv.installations.len(), 1);
-        let i = &inv.installations[0];
+        let cemu: Vec<_> = inv
+            .installations
+            .iter()
+            .filter(|i| i.emulator == InventoryEmulator::Cemu)
+            .collect();
+        assert_eq!(cemu.len(), 1, "joined once");
+        assert_eq!(inv.installations.len(), 2, "Mesen joins as its own entry");
+        let i = cemu[0];
         assert_eq!(i.emulator, InventoryEmulator::Cemu);
         assert_eq!(i.installation_type, InstallationType::AppImage);
         assert_eq!(i.version.as_deref(), Some("2.6"));

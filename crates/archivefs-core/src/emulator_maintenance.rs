@@ -340,11 +340,12 @@ pub fn parse_apt_simulation(text: &str) -> (Vec<String>, Vec<String>, Vec<String
         let (Some(kind), Some(name)) = (words.next(), words.next()) else {
             continue;
         };
+        let has_old_version = words.next().is_some_and(|w| w.starts_with('['));
         if !valid_package_name(name) {
             continue;
         }
         match kind {
-            "Inst" if line.contains('[') => up.push(name.to_string()),
+            "Inst" if has_old_version => up.push(name.to_string()),
             "Inst" => new.push(name.to_string()),
             "Remv" => rem.push(name.to_string()),
             _ => {}
@@ -1158,8 +1159,13 @@ mod tests {
         );
         let plan = bulk_update_plan(&[kvm, distro, system_flatpak, appimage], &prefs);
         assert!(matches!(plan[0].lane, UpdateLane::Manual { .. }) && !plan[0].automatic);
+        // A dpkg-owned file (host-dependent) gets the package lane; otherwise
+        // the plain command. Never automatic either way.
         assert!(
-            matches!(plan[1].lane, UpdateLane::DistributionCommand { .. }) && !plan[1].automatic
+            matches!(
+                plan[1].lane,
+                UpdateLane::DistributionCommand { .. } | UpdateLane::DistributionPackage { .. }
+            ) && !plan[1].automatic
         );
         assert!(
             matches!(plan[2].lane, UpdateLane::DistributionCommand { .. }) && !plan[2].automatic
@@ -1329,7 +1335,8 @@ mod tests {
                 "VICE",
                 Path::new("/usr/bin/x64sc"),
                 dir.path(),
-                UpdateTrigger::User
+                UpdateTrigger::User,
+                false
             )
             .is_err()
         );

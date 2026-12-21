@@ -45,8 +45,8 @@ mod duplicate_undo;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
-mod emulator_centre;
 mod emulator_bulk_setup;
+mod emulator_centre;
 mod emulator_coverage_panel;
 mod environment;
 mod equivalent_duplicates;

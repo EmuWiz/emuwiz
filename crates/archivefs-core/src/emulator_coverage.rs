@@ -301,7 +301,7 @@ pub fn bulk_install(
     journal: &std::path::Path,
 ) -> Vec<BulkOutcome> {
     use std::io::Write;
-    let mut note = |line: serde_json::Value| {
+    let note = |line: serde_json::Value| {
         if let Some(parent) = journal.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

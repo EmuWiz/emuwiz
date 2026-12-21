@@ -135,6 +135,21 @@ impl EmulatorInventoryPageState {
                 }
             });
         }
+        let mut names: Vec<&str> = self.blue.plan.iter().map(|p| p.emulator.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let mut opted_out = prefs.opted_out.contains(name);
+            if ui
+                .checkbox(&mut opted_out, format!("Never update {name} automatically"))
+                .changed()
+            {
+                *intent = Some(Intent::Maint(MaintIntent::SetOptOut(
+                    name.to_string(),
+                    opted_out,
+                )));
+            }
+        }
         let flatpaks = self
             .blue
             .plan
@@ -294,7 +309,7 @@ impl EmulatorInventoryPageState {
                                 &dir,
                                 UpdateTrigger::User,
                             )
-                            .map(|r| format!("{emulator} updated. Undo is available."))
+                            .map(|_| format!("{emulator} updated. Undo is available."))
                             .map_err(|e| format!("{emulator} was not updated: {e}")),
                         )
                     },

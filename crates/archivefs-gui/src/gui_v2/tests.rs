@@ -105,6 +105,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         indices: Vec::new(),
         filter: Filter::default(),
         collections: Default::default(),
+        bulk_setup: Default::default(),
         game_rename: Default::default(),
         rename_rule: Default::default(),
         rename_games: Default::default(),
