@@ -958,7 +958,7 @@ pub(super) fn show_about_contents(
                 format!("Release {}", env!("CARGO_PKG_VERSION")),
                 widgets::StatusTone::Info,
             );
-            ui.label(format!("Build {}", crate::build_identity::build_summary()));
+            ui.label(format!("Build: {}", crate::build_identity::build_summary()));
             ui.label(format!(
                 "{} · {}",
                 std::env::consts::OS,

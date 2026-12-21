@@ -4,6 +4,6 @@ Name=EmuWiz
 Exec=@EMUWIZ_EXEC@
 Icon=io.github.kiehntre.emuwiz
 Terminal=false
-Categories=Game;Emulator;
+Categories=Game;
 StartupWMClass=io.github.kiehntre.emuwiz
 SingleMainWindow=true

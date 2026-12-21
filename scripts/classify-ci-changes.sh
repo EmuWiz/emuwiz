@@ -49,6 +49,8 @@ PACKAGING_SOURCES=(
   # it is an input to the byte-for-byte reproducibility comparison.
   crates/archivefs-core/src/sram_provenance/capture.rs
   crates/archivefs-core/src/sram_provenance/tests.rs
+  # Embeds the build label and commit that crates/archivefs-gui/build.rs records.
+  crates/archivefs-gui/src/build_identity.rs
 )
 
 # The code tier needs every path to be a plain .rs file below src/ or tests/ of

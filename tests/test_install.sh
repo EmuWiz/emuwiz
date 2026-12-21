@@ -2046,6 +2046,31 @@ assert_contains "desktop entry now has real EmuWiz content" "$desktop_content" \
     "Icon=io.github.kiehntre.emuwiz"
 rm -rf -- "$work"
 
+echo "=== test: an older EmuWiz desktop entry (Game;Emulator;) is migrated, not treated as foreign ==="
+work=$(mktemp -d)
+make_bundle "$work/bundle"
+home="$work/home"
+mkdir -p -- "$home/.local/share/applications"
+bin_dir="$work/bin"
+
+desktop_file="$home/.local/share/applications/io.github.kiehntre.emuwiz.desktop"
+# What earlier releases wrote (only the Categories line differs from today's entry).
+sed -e 's|^Categories=.*|Categories=Game;Emulator;|' \
+    -e "s|^Exec=.*|Exec=\"$bin_dir/emuwiz\"|" \
+    "$work/bundle/assets/linux/io.github.kiehntre.emuwiz.desktop.in" >"$desktop_file"
+assert_contains "the old entry really has the old categories" "$(cat "$desktop_file")" "Categories=Game;Emulator;"
+
+warn=$(env HOME="$home" sh "$work/bundle/install.sh" --developer-unchecked-install --prefix "$bin_dir" 2>&1 1>/dev/null) || true
+case "$warn" in
+    *"leaving foreign path untouched"*) bad "an older EmuWiz-written entry was treated as foreign: $warn" ;;
+esac
+desktop_content=$(cat "$desktop_file")
+assert_contains "upgrade rewrites the entry to Games only" "$desktop_content" "Categories=Game;"
+case "$desktop_content" in
+    *Emulator*) bad "upgraded entry still lists the Emulator category (XFCE shows it twice)" ;;
+esac
+rm -rf -- "$work"
+
 echo "=== test: a foreign icon is not overwritten ==="
 work=$(mktemp -d)
 make_bundle "$work/bundle"

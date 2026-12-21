@@ -690,9 +690,9 @@ fn system_information_text_includes_all_labelled_fields() {
     assert!(
         text.contains(&format!(
             "Build: {}",
-            crate::build_identity::DEV_BUILD_LABEL
+            crate::build_identity::build_summary()
         )),
-        "system information must name the development build, separate from the release version"
+        "system information must name the build, separate from the release version"
     );
     assert!(text.contains("Database schema: v"));
     assert!(text.contains("Database path: /db/library.sqlite3"));
