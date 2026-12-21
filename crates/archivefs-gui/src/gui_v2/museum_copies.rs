@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use archivefs_core::patch_manager::{
-    EXPLORE_MAME, KnownAccess, KnownDiscovery, KnownExploration, KnownFit, KnownGap, KnownTier,
+    EXPLORE_MAME, KnownAccess, KnownDiscovery, KnownExploration, KnownFit, KnownGap, KnownLoading,
+    KnownTier,
 };
 
 use super::library::Game;
@@ -164,6 +165,39 @@ impl Standing {
     }
 }
 
+/// How it was confirmed, in one sentence.
+pub(super) fn confirmed(entry: &KnownDiscovery) -> String {
+    match entry.tier() {
+        Some(KnownTier::Verified) => {}
+        Some(KnownTier::ResearchNote) => {
+            return "Found in research. Not tried in the game here.".into();
+        }
+        Some(KnownTier::Lead) => return "Only suspected. Nobody has confirmed it.".into(),
+        _ => return "Only reported by others. Nobody here has tried it.".into(),
+    }
+    let place = match entry.launch.as_ref().map_or("", |l| l.core.as_str()) {
+        EXPLORE_MAME => "MAME",
+        "scummvm" => "ScummVM",
+        "pcsx2" => "PCSX2",
+        _ if entry.loading_level() == KnownLoading::RetroArch => "RetroArch",
+        "" => return "Checked here. See how it was tested.".into(),
+        _ => "the emulator core only, not yet in RetroArch",
+    };
+    match Standing::of(entry) {
+        Standing::Working => format!("Seen working in the real game, in {place}."),
+        Standing::Partly if entry.exploration_level() == KnownExploration::NotReproduced => {
+            format!("It loads in {place}, but what it leads to could not be seen again.")
+        }
+        Standing::Partly if entry.exploration_level() == KnownExploration::Partly => {
+            format!("Partly seen working, in {place}.")
+        }
+        Standing::Partly => {
+            format!("It loads in {place}. What it leads to has not been checked yet.")
+        }
+        _ => format!("Checked in {place}."),
+    }
+}
+
 /// What the player calls the thing that is checked first.
 pub(super) fn checked_thing(entry: &KnownDiscovery) -> &'static str {
     match &entry.launch {
@@ -197,6 +231,15 @@ pub(super) enum Offer<'a> {
     No(String),
 }
 
+/// One of the player's own games, to play a discovery in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OwnGame {
+    pub title: String,
+    pub file: PathBuf,
+    /// Its checksum is the one the discovery was made for.
+    pub exact: bool,
+}
+
 /// The library's copies of each discovery's game, for one list.
 #[derive(Debug, Default)]
 pub(super) struct Copies {
@@ -204,7 +247,7 @@ pub(super) struct Copies {
     explore: HashMap<String, Vec<OwnedCopy>>,
     /// For every discovery: the player's own games it may work with. Never one
     /// known to be another version.
-    own: HashMap<String, Vec<(String, PathBuf)>>,
+    own: HashMap<String, Vec<OwnGame>>,
 }
 
 /// An id is not promised to be there or to be unique.
@@ -223,10 +266,11 @@ impl Copies {
         gap: Option<KnownGap>,
     ) {
         if fit != KnownFit::Other && game.not_here().is_none() {
-            self.own
-                .entry(key(entry))
-                .or_default()
-                .push((game.title.clone(), game.archive.absolute_path.clone()));
+            self.own.entry(key(entry)).or_default().push(OwnGame {
+                title: game.title.clone(),
+                file: game.archive.absolute_path.clone(),
+                exact: fit == KnownFit::Exact,
+            });
         }
         if exhibit_explorable(entry) {
             self.explore.entry(key(entry)).or_default().push(OwnedCopy {
@@ -239,8 +283,8 @@ impl Copies {
         }
     }
 
-    /// The player's own games to play this discovery in, by title and file.
-    pub(super) fn own(&self, entry: &KnownDiscovery) -> &[(String, PathBuf)] {
+    /// The player's own games to play this discovery in.
+    pub(super) fn own(&self, entry: &KnownDiscovery) -> &[OwnGame] {
         self.own.get(&key(entry)).map_or(&[][..], Vec::as_slice)
     }
 

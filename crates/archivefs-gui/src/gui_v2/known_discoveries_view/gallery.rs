@@ -562,10 +562,10 @@ impl KnownView {
             }
             // Not one Explore opens: the player's own game, with the steps in Details.
             if offer.is_none()
-                && let Some([(_, file)]) = copies.map(|copies| copies.own(entry))
+                && let Some([own]) = copies.map(|copies| copies.own(entry))
                 && kit::secondary_button(ui, "Play").clicked()
             {
-                self.code.play_file(file);
+                self.code.play_file(&own.file);
             }
             if kit::secondary_button(ui, "Details").clicked() {
                 self.gallery.open = Some(entry.id.clone());

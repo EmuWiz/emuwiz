@@ -17,7 +17,7 @@ use eframe::egui;
 
 use super::library::Game;
 use super::museum_copies::{
-    Copies, Offer, Reach, Standing, checked_thing, exhibit_explorable, explorable, reach,
+    Copies, Offer, Reach, Standing, checked_thing, confirmed, exhibit_explorable, explorable, reach,
 };
 use super::museum_explore::Explore;
 
@@ -1106,6 +1106,11 @@ fn row(
             );
         }
         restoration::facts(ui, entry);
+        ui.label(
+            egui::RichText::new(confirmed(entry))
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
         how_tested(ui, entry);
         if !entry.text.is_empty() {
             long_text(

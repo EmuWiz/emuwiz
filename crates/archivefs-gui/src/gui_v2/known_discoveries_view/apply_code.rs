@@ -256,16 +256,27 @@ pub(super) fn play_section(
             if fit.is_some() && kit::secondary_button(ui, "Play").clicked() {
                 env.code.play = Some(None);
             }
-            for (title, file) in own.iter().take(SHOWN) {
-                let pressed = kit::secondary_button(ui, &format!("Play {title}"))
-                    .on_hover_text(file.display().to_string())
+            for game in own.iter().take(SHOWN) {
+                let pressed = kit::secondary_button(ui, &format!("Play {}", game.title))
+                    .on_hover_text(game.file.display().to_string())
                     .clicked();
                 if pressed {
-                    env.code.play = Some(Some(file.clone()));
+                    env.code.play = Some(Some(game.file.clone()));
                 }
             }
         });
     });
+    let exact = match fit {
+        Some(fit) => fit == KnownFit::Exact,
+        None => own.iter().take(SHOWN).all(|game| game.exact),
+    };
+    if !exact {
+        small(
+            ui,
+            "Your version is not confirmed to be the one this was made for, so it may not work \
+             in it.",
+        );
+    }
     if explorable(entry) {
         small(
             ui,

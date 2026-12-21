@@ -788,6 +788,29 @@ mod tests {
         }
     }
 
+    /// The player edited the added cheat itself: their edit is not thrown away.
+    /// Undo says so and names the copy from before.
+    #[test]
+    fn an_edited_cheat_is_left_alone_and_the_backup_is_named() {
+        let b = bench();
+        std::fs::create_dir_all(b.file.parent().unwrap()).unwrap();
+        let before = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"AAAA-AAAA\"\n\
+                      cheat0_enable = false\n";
+        std::fs::write(&b.file, before).unwrap();
+        let run = apply(&make(&b).unwrap(), &b.data, &|_| Ok(())).unwrap();
+        let edited = std::fs::read_to_string(&b.file)
+            .unwrap()
+            .replace(CODE, "BBBB-BBBB");
+        std::fs::write(&b.file, &edited).unwrap();
+        let record = native_undo::records(&b.data).0.remove(0);
+        assert_eq!(record.state, UndoState::Refused);
+        let named = record.why.last().unwrap();
+        let backup = named.split_once("yourself: ").unwrap().1;
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), before);
+        assert!(undo(&b, &run).is_err());
+        assert_eq!(std::fs::read_to_string(&b.file).unwrap(), edited);
+    }
+
     /// Compound codes work only whole, so they are written exactly.
     #[test]
     fn a_compound_code_is_written_character_for_character() {

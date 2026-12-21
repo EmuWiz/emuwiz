@@ -352,6 +352,8 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
         .collect();
     let mut out: Vec<CheatFileRecord> = Vec::new();
     let mut now: Vec<Option<Sides>> = Vec::new();
+    // The untouched copy of each file from before its change.
+    let mut kept: Vec<Option<String>> = Vec::new();
     // Runs whose cheats a later Undo took out, unless that was undone too.
     let mut taken_out: Vec<String> = Vec::new();
     for j in &report.entries {
@@ -437,6 +439,11 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             })
             .flatten();
         now.push(sides);
+        kept.push(
+            (e.backup_path.as_ref())
+                .filter(|b| update && !b.lossy && Path::new(&b.display).is_file())
+                .map(|b| b.display.clone()),
+        );
         out.push(CheatFileRecord {
             run_id: j.run_id.clone(),
             journal: PathBuf::from(&j.journal_path.display),
@@ -548,6 +555,14 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             }
             Some(Err(why)) => out[i].why = refusal(sides, &why),
             None => out[i].why = refusal(None, ""),
+        }
+        if out[i].state == UndoState::Refused
+            && let Some(backup) = &kept[i]
+        {
+            out[i].why.push(format!(
+                "The file as it was before this change is kept here, if you want to go back to \
+                 it yourself: {backup}"
+            ));
         }
     }
     // Times are whole seconds; run ids carry the order within one.
