@@ -1045,7 +1045,7 @@ pub(crate) struct TosecManagedPreviewView {
     pub(crate) differs_from_active: bool,
     pub(crate) revision_comparison: TosecRevisionComparison,
     /// Ticked catalogues left out because they are not usable DATs, with why.
-    pub(crate) unusable: Vec<String>,
+    pub(crate) unusable: String,
 }
 
 impl TosecManagedLifecycleView {
@@ -6305,6 +6305,13 @@ impl DatSourcesPageState {
             ));
             return None;
         }
+        if inventory.dats.is_empty() && !inventory.unreadable_dats.is_empty() {
+            self.tosec_action_error = Some(
+                "Nothing imported: none of the catalogue files in this folder could be read. Check that the drive is connected and that you may read them, then try again."
+                    .to_string(),
+            );
+            return None;
+        }
         if self
             .tosec_packs
             .iter()
@@ -6655,7 +6662,7 @@ impl DatSourcesPageState {
                     total_snapshot_bytes: preview.total_snapshot_bytes,
                     differs_from_active: preview.differs_from_active,
                     revision_comparison: preview.revision_comparison,
-                    unusable: candidate.unusable.iter().map(|dat| dat.text()).collect(),
+                    unusable: candidate.unusable_text(),
                 });
                 self.tosec_managed_staged = Some(candidate);
             }
@@ -12707,17 +12714,7 @@ fn show_tosec_release_packs_section(
             };
             widgets::status_badge(ui, comparison, tone);
             if !preview.unusable.is_empty() {
-                ui.label(format!(
-                    "{} ticked catalogue(s) have files that can't be used. {}.",
-                    preview.unusable.len(),
-                    preview
-                        .unusable
-                        .iter()
-                        .take(10)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ));
+                ui.label(&preview.unusable);
             }
             ui.label(format!(
                 "Ready to use: {} · {} catalogue(s) · {} selected group(s) · {} bytes",
