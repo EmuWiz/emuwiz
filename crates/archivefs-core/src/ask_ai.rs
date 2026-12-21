@@ -12,10 +12,12 @@ use std::time::Duration;
 
 use crate::daedalus::redact_ai::AiRedactor;
 
-/// How long one request may take in total. A local model answers a short
-/// question in a few seconds, so waiting longer means it is busy with something
-/// else and the built-in answers are the better thing to read.
-pub const TIMEOUT: Duration = Duration::from_secs(25);
+/// How long one request may take in total. The reply is capped at 500 tokens and
+/// the local model writes 25-50 tokens a second (slower while it is also busy),
+/// so a normal answer needs up to about 20 s. 45 s leaves room for that and
+/// still stops a model that is stuck behind other work. The page shows the
+/// built-in answers first and offers Cancel while waiting.
+pub const TIMEOUT: Duration = Duration::from_secs(45);
 /// How long to wait to reach the model at all. A model that is switched off
 /// refuses at once; this only bounds a computer that does not answer.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
