@@ -161,6 +161,7 @@ use archivefs_core::patch_manager::{
 use collection_discovery_page::*;
 use platform_artwork_manager::{PlatformArtworkManager, PlatformArtworkManagerAction};
 mod activity_history;
+mod build_identity;
 mod administration_pages;
 mod app;
 mod app_frame;

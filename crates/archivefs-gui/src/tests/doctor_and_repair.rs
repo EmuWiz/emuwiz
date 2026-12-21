@@ -687,6 +687,13 @@ fn retroarch_profile_labels_cover_every_kind_and_scope() {
 fn system_information_text_includes_all_labelled_fields() {
     let text = system_information_text(Some("/db/library.sqlite3"), None, Some("/mnt/root"));
     assert!(text.contains(&format!("EmuWiz {}", env!("CARGO_PKG_VERSION"))));
+    assert!(
+        text.contains(&format!(
+            "Build: {}",
+            crate::build_identity::DEV_BUILD_LABEL
+        )),
+        "system information must name the development build, separate from the release version"
+    );
     assert!(text.contains("Database schema: v"));
     assert!(text.contains("Database path: /db/library.sqlite3"));
     assert!(
