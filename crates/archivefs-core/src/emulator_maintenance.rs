@@ -39,9 +39,11 @@ pub struct MaintenancePrefs {
     pub opted_out: BTreeSet<String>,
     #[serde(default)]
     pub last_check_unix: u64,
-    /// Emulator name -> the version the player rolled back from. That exact
-    /// version is never installed automatically again; the player can still
-    /// choose it by hand, and a newer one clears the hold.
+    /// Emulator name -> the version the player rolled back from (pinned
+    /// automatically after a successful rollback). That exact version is
+    /// never installed automatically again; checking for newer versions
+    /// continues, the player can still install it by hand, and
+    /// [`resume_automatic`](Self::resume_automatic) clears the pin.
     #[serde(default)]
     pub held_back: BTreeMap<String, String>,
 }
@@ -134,6 +136,11 @@ impl MaintenancePrefs {
             .insert(emulator.to_string(), rolled_back_from.to_string());
     }
 
+    /// "Resume automatic updates" for one emulator.
+    pub fn resume_automatic(&mut self, emulator: &str) -> bool {
+        self.held_back.remove(emulator).is_some()
+    }
+
     #[must_use]
     pub fn is_held(&self, emulator: &str, version: &str) -> bool {
         self.held_back.get(emulator).is_some_and(|v| v == version)
@@ -155,8 +162,18 @@ pub enum UpdateLane {
     /// `flatpak update` for the user's own installation, remembering the
     /// previous commit so it can be put back.
     FlatpakUser { app_id: String },
-    /// Owned by the distribution or the system: EmuWiz never replaces it. The
-    /// exact command to run is shown instead.
+    /// Owned by a distribution package. EmuWiz never replaces the program
+    /// with a download; the update runs through the package manager
+    /// (`in_app`: the system's polkit prompt is available, so the button can
+    /// do it after the player authenticates; otherwise only `command` is
+    /// offered to copy). Never automatic: it needs the player's password.
+    DistributionPackage {
+        package: String,
+        command: String,
+        in_app: bool,
+    },
+    /// Owned by the system in a way EmuWiz cannot drive (system Flatpak, or
+    /// a package that could not be identified): the exact command is shown.
     DistributionCommand { command: String },
     /// Nothing automatic is possible (hand-built or custom installs such as
     /// xemu-kvm, unknown methods); `why` says what to do.
@@ -203,9 +220,20 @@ pub fn bulk_update_plan(rows: &[UpdateCentreRow], prefs: &MaintenancePrefs) -> V
                 InstallMethod::FlatpakSystem => UpdateLane::DistributionCommand {
                     command: "flatpak update".into(),
                 },
-                InstallMethod::DistroPackage => UpdateLane::DistributionCommand {
-                    command: "sudo apt install --only-upgrade <package>".into(),
-                },
+                InstallMethod::DistroPackage => {
+                    match crate::emulator_resolve::package_owner(&result.executable_path)
+                        .filter(|o| o.manager == "dpkg" && valid_package_name(&o.package))
+                    {
+                        Some(owner) => UpdateLane::DistributionPackage {
+                            command: distribution_update_command(&owner.package),
+                            package: owner.package,
+                            in_app: privilege_route().is_some(),
+                        },
+                        None => UpdateLane::DistributionCommand {
+                            command: "Use your system's software updater for this program".into(),
+                        },
+                    }
+                }
                 InstallMethod::AppImage | InstallMethod::Binary => {
                     match &row.auto_unavailable_reason {
                         None => UpdateLane::SelfManaged,
@@ -235,6 +263,184 @@ pub fn bulk_update_plan(rows: &[UpdateCentreRow], prefs: &MaintenancePrefs) -> V
             })
         })
         .collect()
+}
+
+/// A Debian/Ubuntu package name.
+#[must_use]
+pub fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+}
+
+fn valid_package_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 100
+        && !version.starts_with('-')
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '~' | ':' | '-'))
+}
+
+/// The command a person can run themselves.
+#[must_use]
+pub fn distribution_update_command(package: &str) -> String {
+    format!("sudo apt-get install --only-upgrade {package}")
+}
+
+/// The system's own privilege prompt (polkit), if present. EmuWiz never asks
+/// for or stores a password and never runs anything as root by itself.
+#[must_use]
+pub fn privilege_route() -> Option<&'static str> {
+    ["/usr/bin/pkexec", "/bin/pkexec"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+}
+
+/// What an update through the package manager changed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DistributionUpdateRecord {
+    pub package: String,
+    pub emulator: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub finished_unix: u64,
+}
+
+fn installed_package_version(package: &str) -> Result<String, String> {
+    let v = run_command("dpkg-query", &["-W", "-f=${Version}", package], QUICK_LIMIT)?;
+    valid_package_version(&v)
+        .then_some(v)
+        .ok_or_else(|| "the package manager reported an unexpected version".into())
+}
+
+/// Updates one distribution package through apt behind the system's polkit
+/// prompt (`pkexec`). Refuses when the program is in use or the trigger is
+/// not allowed. The previous version is recorded first so
+/// [`distribution_rollback`] can install it again.
+pub fn distribution_update(
+    package: &str,
+    emulator: &str,
+    executable: &Path,
+    record_dir: &Path,
+    trigger: UpdateTrigger<'_>,
+) -> Result<DistributionUpdateRecord, String> {
+    trigger.permit()?;
+    if !valid_package_name(package) {
+        return Err("not a package name".into());
+    }
+    if crate::emulator_update::probe_executable_quiescence(executable)
+        != crate::emulator_update::QuiescenceEvidence::Stopped
+    {
+        return Err(format!(
+            "{emulator} may be running; close it before updating"
+        ));
+    }
+    let Some(route) = privilege_route() else {
+        return Err(format!(
+            "this computer has no system password prompt (polkit) EmuWiz can use; run this yourself: {}",
+            distribution_update_command(package)
+        ));
+    };
+    let from_version = installed_package_version(package)?;
+    write_json_atomic(
+        &record_dir.join(format!("{package}.apt-pending.json")),
+        &(package, &from_version, now_unix()),
+    )
+    .map_err(|e| format!("could not save the Undo information first: {e}"))?;
+    run_command(
+        route,
+        &[
+            "/usr/bin/env",
+            "DEBIAN_FRONTEND=noninteractive",
+            "apt-get",
+            "install",
+            "--only-upgrade",
+            "-y",
+            package,
+        ],
+        UPDATE_LIMIT,
+    )?;
+    let record = DistributionUpdateRecord {
+        package: package.to_string(),
+        emulator: emulator.to_string(),
+        from_version,
+        to_version: installed_package_version(package)?,
+        finished_unix: now_unix(),
+    };
+    write_json_atomic(
+        &record_dir.join(format!("{package}-apt-{}.json", record.finished_unix)),
+        &record,
+    )
+    .map_err(|e| format!("updated, but the Undo record could not be written: {e}"))?;
+    let _ = std::fs::remove_file(record_dir.join(format!("{package}.apt-pending.json")));
+    Ok(record)
+}
+
+/// Installs the earlier package version again (if the repositories still
+/// carry it) and pins the rejected one.
+pub fn distribution_rollback(
+    record: &DistributionUpdateRecord,
+    executable: &Path,
+    prefs_file: Option<&Path>,
+    record_dir: &Path,
+) -> Result<(), String> {
+    if !valid_package_name(&record.package)
+        || !valid_package_version(&record.from_version)
+        || !valid_package_version(&record.to_version)
+    {
+        return Err("the saved update record is not valid; nothing was rolled back".into());
+    }
+    if crate::emulator_update::probe_executable_quiescence(executable)
+        != crate::emulator_update::QuiescenceEvidence::Stopped
+    {
+        return Err("the program may be running; close it before rolling back".into());
+    }
+    let route = privilege_route().ok_or_else(|| {
+        format!(
+            "no system password prompt (polkit) is available; run: sudo apt-get install --allow-downgrades {}={}",
+            record.package, record.from_version
+        )
+    })?;
+    if installed_package_version(&record.package)? != record.to_version {
+        return Err("the package changed since this update; nothing was rolled back".into());
+    }
+    let target = format!("{}={}", record.package, record.from_version);
+    run_command(
+        route,
+        &[
+            "/usr/bin/env",
+            "DEBIAN_FRONTEND=noninteractive",
+            "apt-get",
+            "install",
+            "-y",
+            "--allow-downgrades",
+            &target,
+        ],
+        UPDATE_LIMIT,
+    )?;
+    if installed_package_version(&record.package)? != record.from_version {
+        return Err("the rollback did not reach the earlier version".into());
+    }
+    write_json_atomic(
+        &record_dir.join(format!(
+            "{}-apt-rolledback-{}.json",
+            record.package,
+            now_unix()
+        )),
+        record,
+    )
+    .map_err(|e| format!("rolled back, but the journal could not be written: {e}"))?;
+    if let Some(file) = prefs_file {
+        MaintenancePrefs::update(file, |p| {
+            p.hold_after_rollback(&record.emulator, &record.to_version);
+        })
+        .map_err(|e| format!("rolled back, but the pin could not be saved: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Who asks for a Flatpak update. An automatic trigger is refused here when
@@ -279,6 +485,12 @@ impl UpdateTrigger<'_> {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FlatpakUpdateRecord {
     pub app_id: String,
+    /// The emulator's name as labelled (the key the preferences use).
+    #[serde(default)]
+    pub emulator: String,
+    /// The version installed by this update: what a rollback rejects.
+    #[serde(default)]
+    pub to_version: Option<String>,
     pub from_commit: String,
     pub to_commit: String,
     pub from_version: Option<String>,
@@ -316,9 +528,13 @@ pub fn valid_commit(commit: &str) -> bool {
 }
 
 fn run_flatpak(args: &[&str], limit: std::time::Duration) -> Result<String, String> {
+    run_command("flatpak", args, limit)
+}
+
+fn run_command(program: &str, args: &[&str], limit: std::time::Duration) -> Result<String, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("flatpak")
+    let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
         .env("LANG", "C")
@@ -348,7 +564,7 @@ fn run_flatpak(args: &[&str], limit: std::time::Duration) -> Result<String, Stri
         if started.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("flatpak did not finish in time".into());
+            return Err(format!("{program} did not finish in time"));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
@@ -416,6 +632,42 @@ pub fn pending_flatpak_updates(record_dir: &Path) -> Vec<PendingFlatpakUpdate> {
         .collect()
 }
 
+/// The newest valid update record per Flatpak, for the Undo buttons.
+#[must_use]
+pub fn latest_flatpak_records(record_dir: &Path) -> Vec<FlatpakUpdateRecord> {
+    let mut newest: BTreeMap<String, FlatpakUpdateRecord> = BTreeMap::new();
+    for entry in std::fs::read_dir(record_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".json")
+            || name.contains(".pending.")
+            || name.contains("-rolledback-")
+            || name.contains("-apt-")
+        {
+            continue;
+        }
+        if let Ok(record) = load_record(&entry.path())
+            && newest
+                .get(&record.app_id)
+                .is_none_or(|old| old.finished_unix <= record.finished_unix)
+        {
+            newest.insert(record.app_id.clone(), record);
+        }
+    }
+    newest.into_values().collect()
+}
+
+/// Where update records are kept.
+#[must_use]
+pub fn default_record_dir() -> Option<PathBuf> {
+    crate::app_dirs::config_dir()
+        .ok()
+        .map(|d| d.join("emulator_update_records"))
+}
+
 /// Reads a saved record, refusing anything that is not a plain application id
 /// and commit (a record is data from disk, never trusted).
 pub fn load_record(path: &Path) -> Result<FlatpakUpdateRecord, String> {
@@ -443,6 +695,7 @@ fn validate_record(record: &FlatpakUpdateRecord) -> Result<(), String> {
 /// distribution packages are never touched here.
 pub fn flatpak_update_user(
     app_id: &str,
+    emulator: &str,
     record_dir: &Path,
     trigger: UpdateTrigger<'_>,
 ) -> Result<FlatpakUpdateRecord, String> {
@@ -478,8 +731,19 @@ pub fn flatpak_update_user(
         UPDATE_LIMIT,
     )?;
     let to_commit = flatpak_commit(app_id)?;
+    let to_version = run_flatpak(&["info", "--user", app_id], QUICK_LIMIT)
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("Version:")
+                    .map(|v| v.trim().to_string())
+            })
+        });
     let record = FlatpakUpdateRecord {
         app_id: app_id.to_string(),
+        emulator: emulator.to_string(),
+        to_version,
         from_commit,
         to_commit,
         from_version,
@@ -498,7 +762,11 @@ pub fn flatpak_update_user(
 /// while the app runs or if it changed since. Afterwards the caller should
 /// [`MaintenancePrefs::hold_after_rollback`] so an automatic update does not
 /// undo the rollback.
-pub fn flatpak_rollback_user(record: &FlatpakUpdateRecord) -> Result<(), String> {
+pub fn flatpak_rollback_user(
+    record: &FlatpakUpdateRecord,
+    prefs_file: Option<&Path>,
+    record_dir: &Path,
+) -> Result<(), String> {
     validate_record(record)?;
     if flatpak_running(&record.app_id)? {
         return Err(format!(
@@ -521,9 +789,40 @@ pub fn flatpak_rollback_user(record: &FlatpakUpdateRecord) -> Result<(), String>
         ],
         UPDATE_LIMIT,
     )?;
-    (flatpak_commit(&record.app_id)? == record.from_commit)
-        .then_some(())
-        .ok_or_else(|| "the rollback did not reach the earlier version".into())
+    if flatpak_commit(&record.app_id)? != record.from_commit {
+        return Err("the rollback did not reach the earlier version".into());
+    }
+    // A successful rollback pins automatically (recovery is never gated by
+    // the automatic-update settings): that version is not reinstalled by
+    // itself, newer ones are still looked for.
+    journal_rollback(record, prefs_file, record_dir)
+}
+
+/// Records a finished rollback and pins the rejected version.
+fn journal_rollback(
+    record: &FlatpakUpdateRecord,
+    prefs_file: Option<&Path>,
+    record_dir: &Path,
+) -> Result<(), String> {
+    let pinned = record
+        .to_version
+        .clone()
+        .unwrap_or_else(|| record.to_commit.clone());
+    write_json_atomic(
+        &record_dir.join(format!("{}-rolledback-{}.json", record.app_id, now_unix())),
+        &(record.clone(), &pinned),
+    )
+    .map_err(|e| format!("rolled back, but the journal could not be written: {e}"))?;
+    if let Some(file) = prefs_file {
+        let name = if record.emulator.is_empty() {
+            record.app_id.clone()
+        } else {
+            record.emulator.clone()
+        };
+        MaintenancePrefs::update(file, |p| p.hold_after_rollback(&name, &pinned))
+            .map_err(|e| format!("rolled back, but the pin could not be saved: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -690,6 +989,7 @@ mod tests {
         let off = MaintenancePrefs::default();
         let refused = flatpak_update_user(
             "net.pcsx2.PCSX2",
+            "PCSX2",
             dir.path(),
             UpdateTrigger::Automatic {
                 prefs: &off,
@@ -703,6 +1003,7 @@ mod tests {
         assert!(
             flatpak_update_user(
                 "net.pcsx2.PCSX2",
+                "PCSX2",
                 dir.path(),
                 UpdateTrigger::Automatic {
                     prefs: &opted,
@@ -730,18 +1031,20 @@ mod tests {
         assert!(!valid_commit(&"g".repeat(64)));
         let bad = FlatpakUpdateRecord {
             app_id: "--user".into(),
+            emulator: String::new(),
+            to_version: None,
             from_commit: "a".repeat(64),
             to_commit: "b".repeat(64),
             from_version: None,
             finished_unix: 0,
         };
         assert!(
-            flatpak_rollback_user(&bad)
+            flatpak_rollback_user(&bad, None, Path::new("."))
                 .unwrap_err()
                 .contains("not valid")
         );
         let dir = tempfile::tempdir().unwrap();
-        assert!(flatpak_update_user("--commit=abc", dir.path(), UpdateTrigger::User).is_err());
+        assert!(flatpak_update_user("--commit=abc", "X", dir.path(), UpdateTrigger::User).is_err());
     }
 
     #[test]
@@ -759,5 +1062,65 @@ mod tests {
         let found = pending_flatpak_updates(dir.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].from_commit, "c".repeat(64));
+    }
+
+    #[test]
+    fn turning_automatic_off_never_blocks_a_manual_request() {
+        assert!(UpdateTrigger::User.permit().is_ok());
+        let off = MaintenancePrefs::default();
+        assert!(
+            UpdateTrigger::Automatic {
+                prefs: &off,
+                emulator: "X",
+                to_version: "1"
+            }
+            .permit()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_successful_rollback_pins_and_resume_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        let record = FlatpakUpdateRecord {
+            app_id: "net.pcsx2.PCSX2".into(),
+            emulator: "PCSX2".into(),
+            to_version: Some("2.9.0".into()),
+            from_commit: "a".repeat(64),
+            to_commit: "b".repeat(64),
+            from_version: Some("2.8.2".into()),
+            finished_unix: 1,
+        };
+        journal_rollback(&record, Some(&prefs), dir.path()).unwrap();
+        let mut p = MaintenancePrefs::load(&prefs);
+        assert!(p.is_held("PCSX2", "2.9.0"));
+        assert!(!p.is_held("PCSX2", "2.9.1"), "a newer version is not held");
+        assert!(p.resume_automatic("PCSX2") && !p.is_held("PCSX2", "2.9.0"));
+    }
+
+    #[test]
+    fn package_names_and_versions_are_checked_before_any_command() {
+        assert!(valid_package_name("vice") && valid_package_name("libsdl2-2.0-0"));
+        for bad in ["", "-x", "a b", "A", "a;b", "$(x)"] {
+            assert!(!valid_package_name(bad), "{bad}");
+        }
+        assert!(valid_package_version("1:3.7.1+dfsg1-2build3"));
+        assert!(!valid_package_version("--force"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            distribution_update(
+                "--x",
+                "VICE",
+                Path::new("/usr/bin/x64sc"),
+                dir.path(),
+                UpdateTrigger::User
+            )
+            .is_err()
+        );
+        assert_eq!(
+            distribution_update_command("vice"),
+            "sudo apt-get install --only-upgrade vice"
+        );
     }
 }

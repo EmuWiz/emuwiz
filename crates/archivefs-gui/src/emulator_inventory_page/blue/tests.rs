@@ -404,6 +404,7 @@ fn progress_is_shown_while_a_worker_runs_and_controls_pause() {
             JobDone::Checked(
                 UpdateReport::default(),
                 Box::new(archivefs_core::emulator_inventory::EmulatorInventory::default()),
+                Vec::new(),
             )
         },
     );

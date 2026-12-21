@@ -1,0 +1,404 @@
+//! The maintenance part of Blue's Emulator updates page: automatic-update
+//! preferences, pin/rollback status, bulk and per-emulator update actions for
+//! Flatpaks and distribution packages. All logic lives in
+//! `archivefs_core::emulator_maintenance`; this only presents it and runs the
+//! slow parts on the shared worker.
+
+use super::{EmulatorInventoryPageState, Intent, JobDone};
+use archivefs_core::emulator_maintenance::{
+    self as maint, FlatpakUpdateRecord, MaintenancePrefs, UpdateLane, UpdateTrigger,
+};
+use archivefs_core::emulator_update::UpdateResult;
+use eframe::egui;
+use std::path::PathBuf;
+
+pub(super) enum MaintIntent {
+    SetAutoCheck(bool),
+    SetAutoInstall(bool),
+    SetOptOut(String, bool),
+    Resume(String),
+    UpdateFlatpak {
+        app_id: String,
+        emulator: String,
+    },
+    UpdateAllFlatpaks,
+    UpdateDistribution {
+        package: String,
+        emulator: String,
+        executable: PathBuf,
+    },
+    RollbackFlatpak(Box<FlatpakUpdateRecord>),
+}
+
+fn prefs_file() -> Option<PathBuf> {
+    MaintenancePrefs::default_path()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl EmulatorInventoryPageState {
+    fn prefs(&mut self) -> &MaintenancePrefs {
+        self.blue.prefs.get_or_insert_with(|| {
+            prefs_file()
+                .map(|p| MaintenancePrefs::load(&p))
+                .unwrap_or_default()
+        })
+    }
+
+    /// True once per page visit when automatic checking is on and due.
+    pub(super) fn scheduled_check_due(&mut self) -> bool {
+        if self.blue.auto_check_started || self.update_report.is_some() {
+            return false;
+        }
+        let due = self.prefs().check_due(now());
+        if due {
+            self.blue.auto_check_started = true;
+        }
+        due
+    }
+
+    /// A check finished: remember when, and refresh the Undo list.
+    pub(super) fn note_check_finished(&mut self) {
+        if let Some(file) = prefs_file() {
+            self.blue.prefs = MaintenancePrefs::update(&file, |p| p.last_check_unix = now()).ok();
+        }
+        self.blue.flatpak_records = maint::default_record_dir()
+            .map(|d| maint::latest_flatpak_records(&d))
+            .unwrap_or_default();
+    }
+
+    pub(super) fn blue_maintenance(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        intent: &mut Option<Intent>,
+    ) {
+        let prefs = self.prefs().clone();
+        ui.separator();
+        ui.strong("Automatic maintenance");
+        let mut auto_check = prefs.auto_check;
+        if ui
+            .checkbox(
+                &mut auto_check,
+                "Look for emulator updates automatically (once a day)",
+            )
+            .changed()
+        {
+            *intent = Some(Intent::Maint(MaintIntent::SetAutoCheck(auto_check)));
+        }
+        let mut auto_install = prefs.auto_install;
+        if ui
+            .checkbox(
+                &mut auto_install,
+                "Install safe updates automatically (your own Flatpaks; always with Undo)",
+            )
+            .changed()
+        {
+            *intent = Some(Intent::Maint(MaintIntent::SetAutoInstall(auto_install)));
+        }
+        ui.small(
+            "Turning these off never stops you updating, rolling back or recovering by hand. \\
+             Programs installed by your Linux system always ask for your password and are never automatic.",
+        );
+        for (emulator, version) in &prefs.held_back {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(235, 178, 76),
+                    format!(
+                        "{emulator}: rolled back from {version}; pinned. Newer versions are still looked for."
+                    ),
+                );
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Resume automatic updates"))
+                    .clicked()
+                {
+                    *intent = Some(Intent::Maint(MaintIntent::Resume(emulator.clone())));
+                }
+            });
+        }
+        let flatpaks = self
+            .blue
+            .plan
+            .iter()
+            .filter(|p| {
+                matches!(p.lane, UpdateLane::FlatpakUser { .. })
+                    && !prefs.is_held(&p.emulator, &p.to)
+            })
+            .count();
+        if flatpaks > 0
+            && ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(format!("Update all my Flatpak emulators ({flatpaks})")),
+                )
+                .on_hover_text("Each one is recorded first so it can be rolled back.")
+                .clicked()
+        {
+            *intent = Some(Intent::Maint(MaintIntent::UpdateAllFlatpaks));
+        }
+        for record in &self.blue.flatpak_records {
+            let label = record.emulator.clone();
+            let from = record
+                .from_version
+                .clone()
+                .unwrap_or_else(|| "the earlier version".into());
+            if ui
+                .add_enabled(!busy, egui::Button::new(format!("Roll back {label} to {from}")))
+                .on_hover_text("Puts the previous version back and pins it so it is not reinstalled by itself.")
+                .clicked()
+            {
+                *intent = Some(Intent::Maint(MaintIntent::RollbackFlatpak(Box::new(record.clone()))));
+            }
+        }
+        ui.separator();
+    }
+
+    /// Per-row actions under an available update.
+    pub(super) fn maintenance_actions(
+        &self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        result: &UpdateResult,
+        intent: &mut Option<Intent>,
+    ) {
+        let Some(planned) = self
+            .blue
+            .plan
+            .iter()
+            .find(|p| p.executable_path == result.executable_path)
+        else {
+            return;
+        };
+        if self
+            .blue
+            .prefs
+            .as_ref()
+            .is_some_and(|p| p.is_held(&planned.emulator, &planned.to))
+        {
+            ui.small("You rolled back from this version, so it is not installed automatically.");
+        }
+        match &planned.lane {
+            UpdateLane::FlatpakUser { app_id } => {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Update this Flatpak"))
+                    .on_hover_text("Uses Flatpak; the earlier version is recorded for Undo.")
+                    .clicked()
+                {
+                    *intent = Some(Intent::Maint(MaintIntent::UpdateFlatpak {
+                        app_id: app_id.clone(),
+                        emulator: planned.emulator.clone(),
+                    }));
+                }
+            }
+            UpdateLane::DistributionPackage {
+                package,
+                command,
+                in_app,
+            } => {
+                ui.small(format!(
+                    "Installed by your Linux system (package {package}); newest version it offers: {}.",
+                    planned.to
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if *in_app
+                        && ui
+                            .add_enabled(!busy, egui::Button::new("Update via system packages"))
+                            .on_hover_text(
+                                "Asks for your password through the system's own prompt.",
+                            )
+                            .clicked()
+                    {
+                        *intent = Some(Intent::Maint(MaintIntent::UpdateDistribution {
+                            package: package.clone(),
+                            emulator: planned.emulator.clone(),
+                            executable: planned.executable_path.clone(),
+                        }));
+                    }
+                    if ui.button("Copy the command").clicked() {
+                        ui.ctx().copy_text(command.clone());
+                    }
+                });
+                if !*in_app {
+                    ui.small(format!(
+                        "This computer has no system password prompt EmuWiz can use, so the update needs a terminal: {command}"
+                    ));
+                }
+            }
+            UpdateLane::DistributionCommand { command } => {
+                ui.small(command);
+            }
+            UpdateLane::SelfManaged | UpdateLane::Manual { .. } => {}
+        }
+    }
+
+    pub(super) fn start_maintenance(&mut self, ctx: &egui::Context, action: MaintIntent) {
+        let file = prefs_file();
+        let apply = |change: &dyn Fn(&mut MaintenancePrefs)| -> Option<MaintenancePrefs> {
+            file.as_deref()
+                .and_then(|f| MaintenancePrefs::update(f, change).ok())
+        };
+        match action {
+            MaintIntent::SetAutoCheck(on) => self.blue.prefs = apply(&|p| p.auto_check = on),
+            MaintIntent::SetAutoInstall(on) => self.blue.prefs = apply(&|p| p.auto_install = on),
+            MaintIntent::SetOptOut(name, out) => {
+                self.blue.prefs = apply(&|p| {
+                    if out {
+                        p.opted_out.insert(name.clone());
+                    } else {
+                        p.opted_out.remove(&name);
+                    }
+                });
+            }
+            MaintIntent::Resume(name) => {
+                self.blue.prefs = apply(&|p| {
+                    p.resume_automatic(&name);
+                });
+            }
+            MaintIntent::UpdateFlatpak { app_id, emulator } => {
+                let Some(dir) = maint::default_record_dir() else {
+                    self.error = Some("The folder for Undo records is not available.".into());
+                    return;
+                };
+                self.spawn(
+                    ctx,
+                    PathBuf::new(),
+                    "Updating through Flatpak…",
+                    move |_| {
+                        JobDone::Maintenance(
+                            maint::flatpak_update_user(
+                                &app_id,
+                                &emulator,
+                                &dir,
+                                UpdateTrigger::User,
+                            )
+                            .map(|r| format!("{emulator} updated. Undo is available."))
+                            .map_err(|e| format!("{emulator} was not updated: {e}")),
+                        )
+                    },
+                );
+            }
+            MaintIntent::UpdateAllFlatpaks => {
+                let Some(dir) = maint::default_record_dir() else {
+                    return;
+                };
+                let prefs = self.prefs().clone();
+                let jobs: Vec<(String, String)> = self
+                    .blue
+                    .plan
+                    .iter()
+                    .filter_map(|p| match &p.lane {
+                        UpdateLane::FlatpakUser { app_id }
+                            if !prefs.is_held(&p.emulator, &p.to) =>
+                        {
+                            Some((app_id.clone(), p.emulator.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                self.spawn(
+                    ctx,
+                    PathBuf::new(),
+                    "Updating your Flatpak emulators…",
+                    move |_| {
+                        let mut done = Vec::new();
+                        let mut failed = Vec::new();
+                        for (app_id, emulator) in jobs {
+                            match maint::flatpak_update_user(
+                                &app_id,
+                                &emulator,
+                                &dir,
+                                UpdateTrigger::User,
+                            ) {
+                                Ok(_) => done.push(emulator),
+                                Err(e) => failed.push(format!("{emulator}: {e}")),
+                            }
+                        }
+                        if failed.is_empty() {
+                            JobDone::Maintenance(Ok(format!("Updated: {}.", done.join(", "))))
+                        } else {
+                            JobDone::Maintenance(Err(format!(
+                                "Updated: {}. Not updated: {}",
+                                done.join(", "),
+                                failed.join("; ")
+                            )))
+                        }
+                    },
+                );
+            }
+            MaintIntent::UpdateDistribution {
+                package,
+                emulator,
+                executable,
+            } => {
+                let Some(dir) = maint::default_record_dir() else {
+                    return;
+                };
+                self.spawn(
+                    ctx,
+                    PathBuf::new(),
+                    "Waiting for the system password prompt and the package manager…",
+                    move |_| {
+                        JobDone::Maintenance(
+                            maint::distribution_update(
+                                &package,
+                                &emulator,
+                                &executable,
+                                &dir,
+                                UpdateTrigger::User,
+                            )
+                            .map(|r| {
+                                format!(
+                                    "{emulator} updated to {} through the package manager.",
+                                    r.to_version
+                                )
+                            })
+                            .map_err(|e| format!("{emulator} was not updated: {e}")),
+                        )
+                    },
+                );
+            }
+            MaintIntent::RollbackFlatpak(record) => {
+                let Some(dir) = maint::default_record_dir() else {
+                    return;
+                };
+                let file = prefs_file();
+                self.spawn(
+                    ctx,
+                    PathBuf::new(),
+                    "Putting the earlier version back…",
+                    move |_| {
+                        JobDone::Maintenance(
+                            maint::flatpak_rollback_user(&record, file.as_deref(), &dir)
+                                .map(|()| {
+                                    format!("{} was rolled back and pinned.", record.emulator)
+                                })
+                                .map_err(|e| format!("Rollback did not happen: {e}")),
+                        )
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn finish_maintenance(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(message) => {
+                self.error = None;
+                self.feedback = Some(message);
+            }
+            Err(message) => {
+                self.feedback = None;
+                self.error = Some(message);
+            }
+        }
+        // Prefs may have changed (a rollback pins); look again.
+        self.blue.prefs = None;
+        self.update_report = None;
+        self.blue.auto_check_started = true;
+    }
+}

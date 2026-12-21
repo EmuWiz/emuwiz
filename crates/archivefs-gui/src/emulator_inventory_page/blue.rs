@@ -29,6 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
+mod maintenance;
+use archivefs_core::emulator_maintenance::{FlatpakUpdateRecord, MaintenancePrefs, PlannedUpdate};
+
 /// Everything that touches the network or the process table.  The live
 /// implementation is the only one used outside tests; tests substitute
 /// disposable fixtures.  No method can relax a core check: the core still
@@ -38,6 +41,14 @@ pub(super) trait UpdateBackend: Send + Sync {
     /// Completes a discovered inventory (package ownership, Flatpak and
     /// AppImage versions). Runs on the worker, never on the window thread.
     fn resolve(&self, _inventory: &mut archivefs_core::emulator_inventory::EmulatorInventory) {}
+    /// How each pending update would be applied. Runs on the worker.
+    fn plan(
+        &self,
+        _installations: &[EmulatorInstallation],
+        _report: &UpdateReport,
+    ) -> Vec<PlannedUpdate> {
+        Vec::new()
+    }
     fn artifact(
         &self,
         installation: &EmulatorInstallation,
@@ -59,6 +70,26 @@ struct LiveBackend;
 impl UpdateBackend for LiveBackend {
     fn resolve(&self, inventory: &mut archivefs_core::emulator_inventory::EmulatorInventory) {
         archivefs_core::emulator_resolve::enrich_inventory(inventory);
+    }
+    fn plan(
+        &self,
+        installations: &[EmulatorInstallation],
+        report: &UpdateReport,
+    ) -> Vec<PlannedUpdate> {
+        let rows: Vec<_> = report
+            .results
+            .iter()
+            .filter_map(|r| {
+                let i = installations
+                    .iter()
+                    .find(|i| i.executable_path == r.executable_path)?;
+                Some(update_centre::row_for(i, r.clone()))
+            })
+            .collect();
+        let prefs = MaintenancePrefs::default_path()
+            .map(|p| MaintenancePrefs::load(&p))
+            .unwrap_or_default();
+        archivefs_core::emulator_maintenance::bulk_update_plan(&rows, &prefs)
     }
     fn check(&self, installations: &[EmulatorInstallation]) -> UpdateReport {
         emulator_update::check_updates(installations, &mut OfficialMetadataProvider::default())
@@ -119,7 +150,10 @@ enum JobDone {
     Checked(
         UpdateReport,
         Box<archivefs_core::emulator_inventory::EmulatorInventory>,
+        Vec<PlannedUpdate>,
     ),
+    /// A maintenance action finished: what to tell the player.
+    Maintenance(Result<String, String>),
     Prepared(Result<Box<UpdateReview>, String>),
     Applied(Box<Result<UpdateJournal, UpdateExecutionError>>),
     RolledBack(
@@ -146,6 +180,14 @@ pub(super) struct BlueUpdateState {
     backend: Option<Arc<dyn UpdateBackend>>,
     /// Saved update records have been read once for this page.
     records_loaded: bool,
+    /// Automatic-maintenance preferences, read once and rewritten on change.
+    prefs: Option<MaintenancePrefs>,
+    /// What each pending update would use, worked out on the worker.
+    plan: Vec<PlannedUpdate>,
+    /// The newest Undo record per Flatpak.
+    flatpak_records: Vec<FlatpakUpdateRecord>,
+    /// The scheduled check has been started once for this page.
+    auto_check_started: bool,
 }
 
 /// What the user asked for during one frame; applied after drawing.
@@ -157,6 +199,7 @@ enum Intent {
     ReviewUndo(PathBuf),
     Undo,
     Recover(PathBuf, Box<UpdateJournal>),
+    Maint(maintenance::MaintIntent),
 }
 
 impl EmulatorInventoryPageState {
@@ -236,8 +279,10 @@ impl EmulatorInventoryPageState {
         let root = job.root.clone();
         self.blue.job = None;
         match done {
-            JobDone::Checked(report, resolved) => {
+            JobDone::Checked(report, resolved, plan) => {
                 self.inventory = Some(*resolved);
+                self.blue.plan = plan;
+                self.note_check_finished();
                 self.error = None;
                 self.feedback = None;
                 // A preview was built from the previous check; never keep it
@@ -251,6 +296,7 @@ impl EmulatorInventoryPageState {
                 self.confirmation.clear();
                 self.review = Some(*review);
             }
+            JobDone::Maintenance(result) => self.finish_maintenance(result),
             JobDone::Prepared(Err(message)) => {
                 self.review = None;
                 self.error = Some(message);
@@ -320,7 +366,9 @@ impl EmulatorInventoryPageState {
                         installation.channel,
                     );
                 }
-                JobDone::Checked(backend.check(&installations), Box::new(resolved))
+                let report = backend.check(&installations);
+                let plan = backend.plan(&installations, &report);
+                JobDone::Checked(report, Box::new(resolved), plan)
             },
         );
     }
@@ -482,6 +530,10 @@ impl EmulatorInventoryPageState {
             );
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
+        // The scheduled check: once per page visit when it is due, on the worker.
+        if !busy && self.scheduled_check_due() {
+            intent = Some(Intent::Check);
+        }
         if ui
             .add_enabled(!busy, egui::Button::new("Check for emulator updates"))
             .on_hover_text("Contacts each emulator's official release source. Nothing is changed.")
@@ -502,6 +554,7 @@ impl EmulatorInventoryPageState {
             ui.colored_label(egui::Color32::from_rgb(110, 190, 120), feedback);
         }
 
+        self.blue_maintenance(ui, busy, &mut intent);
         self.blue_availability(ui, busy, &mut intent);
         self.blue_review(ui, busy, &mut intent);
         self.blue_undo(ui, busy, &mut intent);
@@ -521,6 +574,7 @@ impl EmulatorInventoryPageState {
             Some(Intent::ReviewUndo(target)) => self.review_undo_for(&target),
             Some(Intent::Undo) => self.start_undo(&ctx),
             Some(Intent::Recover(record, journal)) => self.start_recover(&ctx, record, *journal),
+            Some(Intent::Maint(action)) => self.start_maintenance(&ctx, action),
             None => {}
         }
     }
@@ -578,6 +632,9 @@ impl EmulatorInventoryPageState {
                     ui.small(result.executable_path.display().to_string());
                     if let Some(warning) = &result.warning {
                         ui.small(warning);
+                    }
+                    if result.status == UpdateStatus::UpdateAvailable {
+                        self.maintenance_actions(ui, busy, result, intent);
                     }
                     if result.status == UpdateStatus::UpdateAvailable
                         && let (Some(installation), Some(row)) = (installation, &row)
