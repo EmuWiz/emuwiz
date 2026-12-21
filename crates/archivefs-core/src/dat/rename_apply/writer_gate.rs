@@ -472,10 +472,230 @@ fn hidden_process_kind(process: &Path) -> HiddenKind {
         return HiddenKind::Unknown;
     };
     if names_emuwiz(&comm) || program_identity(&arguments).is_some_and(|name| names_emuwiz(&name)) {
-        HiddenKind::MaybeEmuwiz
+        // A Python helper of this repository's build tooling is not a journal
+        // writer. It is passed over only on positive evidence from the file
+        // system (see `is_build_housekeeping_script`); anything short of that
+        // keeps the refusal.
+        if is_build_housekeeping_script(process, &comm, &arguments) {
+            HiddenKind::NotEmuwiz
+        } else {
+            HiddenKind::MaybeEmuwiz
+        }
     } else {
         HiddenKind::NotEmuwiz
     }
+}
+
+/// Python flags that change no program and take no value, alone or combined
+/// (`-I`, `-IB`, `-OO`).
+fn is_plain_python_flag(flag: &str) -> bool {
+    flag.len() > 1 && flag.starts_with('-') && flag[1..].chars().all(|c| "IBEsSuOqPb".contains(c))
+}
+
+/// Scripts of this repository's build tooling that carry an EmuWiz name
+/// without being EmuWiz (`scripts/emuwiz-cargo-retention`, started by
+/// `scripts/cargo-iso` after builds). They are Python programs: they never open
+/// the library or a journal, and any EmuWiz binary they start is a process of
+/// its own that this gate inspects by itself.
+const BUILD_HOUSEKEEPING_SCRIPTS: &[&str] = &["emuwiz-cargo-retention", "emuwiz-cargo-maintain"];
+
+/// Whether a same-user process with an unreadable `exe` is a Python
+/// interpreter running one of [`BUILD_HOUSEKEEPING_SCRIPTS`]. The script's name
+/// is never enough on its own, because a misnamed or planted program must not
+/// open the gate. Every one of these must hold, and any that cannot be
+/// established (an unreadable working directory, a missing or moved script)
+/// means "not proven", so the process still refuses:
+///
+/// * argv[0] is a Python interpreter and the script is its first non-option
+///   argument;
+/// * the kernel's `comm` is the interpreter or the script's own (truncated)
+///   name, as for a script started through its `#!` line;
+/// * the script resolves (symlinks followed, relative to the process's own
+///   working directory) to a regular file with that same name, in a `scripts`
+///   folder directly inside a source checkout (`.git` beside it), owned by
+///   this user and not writable by anyone else;
+/// * the file really is a Python script: its first line is a `#!` line naming
+///   Python, so an EmuWiz binary or a shell wrapper renamed to the same
+///   name does not qualify.
+fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]) -> bool {
+    let Some(interpreter) = arguments
+        .first()
+        .and_then(|argument| Path::new(argument).file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    if !interpreter.starts_with("python") {
+        return false;
+    }
+    // Only plain mode flags may precede the script. An option that takes a
+    // value or runs other code (-c, -m, -W x, -X x, a bare - for stdin, ...)
+    // means the script name is not the program that runs.
+    let Some(script) = arguments.get(1..).and_then(|rest| {
+        rest.iter()
+            .position(|argument| !argument.starts_with('-'))
+            .filter(|at| rest[..*at].iter().all(|flag| is_plain_python_flag(flag)))
+            .map(|at| rest[at].as_str())
+    }) else {
+        return false;
+    };
+    let Some(name) = Path::new(script).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !BUILD_HOUSEKEEPING_SCRIPTS.contains(&name) {
+        return false;
+    }
+    // `comm` is at most 15 bytes: the interpreter, or the script's name cut off.
+    if !(comm.starts_with("python") || (!comm.is_empty() && name.starts_with(comm))) {
+        return false;
+    }
+    let path = if Path::new(script).is_absolute() {
+        PathBuf::from(script)
+    } else {
+        match std::fs::read_link(process.join("cwd")) {
+            Ok(cwd) => cwd.join(script),
+            Err(_) => return false,
+        }
+    };
+    let Ok(real) = std::fs::canonicalize(&path) else {
+        return false;
+    };
+    if real.file_name().and_then(|n| n.to_str()) != Some(name) {
+        return false;
+    }
+    let Some(folder) = real.parent() else {
+        return false;
+    };
+    if folder.file_name().and_then(|n| n.to_str()) != Some("scripts") {
+        return false;
+    }
+    if !folder
+        .parent()
+        .is_some_and(|root| root.join(".git").exists())
+    {
+        return false;
+    }
+    let Ok(metadata) = std::fs::metadata(&real) else {
+        return false;
+    };
+    // The script, its folder and the checkout must be this user's and not
+    // writable by anyone else, or the script could be swapped under its name.
+    let accounts = account_files(process);
+    for directory in [folder, folder.parent().unwrap_or(folder)] {
+        match std::fs::metadata(directory) {
+            Ok(meta) if meta.is_dir() && only_owner_can_write(&meta, &accounts) => {}
+            _ => return false,
+        }
+    }
+    if !metadata.is_file() || !only_owner_can_write(&metadata, &accounts) {
+        return false;
+    }
+    let mut head = [0u8; 128];
+    let read = std::fs::File::open(&real)
+        .and_then(|mut file| std::io::Read::read(&mut file, &mut head))
+        .unwrap_or(0);
+    let first_line = head[..read]
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or(&[]);
+    python_shebang(first_line)
+}
+
+/// The group and passwd files used to prove a group private. A test's fake
+/// process table carries its own copies; a missing or unreadable file means
+/// "cannot show it", which refuses.
+fn account_files(process: &Path) -> (PathBuf, PathBuf) {
+    if process_root_overridden() {
+        let root = process.parent().unwrap_or(process);
+        (root.join(".etc-group"), root.join(".etc-passwd"))
+    } else {
+        (PathBuf::from("/etc/group"), PathBuf::from("/etc/passwd"))
+    }
+}
+
+/// Whether nobody but this user can change the file or folder: it is owned by
+/// this user, never world-writable, and group-writable only when its group is
+/// this user's own effective group and that group is provably private.
+fn only_owner_can_write(meta: &std::fs::Metadata, accounts: &(PathBuf, PathBuf)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if meta.uid() != euid || meta.mode() & 0o002 != 0 {
+        return false;
+    }
+    meta.mode() & 0o020 == 0 || (meta.gid() == egid && group_is_private(egid, euid, accounts))
+}
+
+/// A user-private group: no other member is listed for it in the group file and
+/// no other account has it as its primary group. Unreadable files, or no entry
+/// for the group, mean it cannot be shown.
+fn group_is_private(gid: u32, uid: u32, (group_file, passwd_file): &(PathBuf, PathBuf)) -> bool {
+    let (Ok(groups), Ok(passwd)) = (
+        std::fs::read_to_string(group_file),
+        std::fs::read_to_string(passwd_file),
+    ) else {
+        return false;
+    };
+    // The user's own name, from the passwd entry for this uid.
+    let own_name = passwd.lines().find_map(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        (f.len() >= 4 && f[2].parse() == Ok(uid)).then_some(f[0])
+    });
+    let Some(own_name) = own_name else {
+        return false;
+    };
+    let mut listed = false;
+    for line in groups.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 4 && f[2].parse() == Ok(gid) {
+            listed = true;
+            if f[3]
+                .split(',')
+                .any(|member| !member.is_empty() && member != own_name)
+            {
+                return false;
+            }
+        }
+    }
+    let others_with_primary = passwd.lines().any(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        f.len() >= 4 && f[3].parse() == Ok(gid) && f[2].parse() != Ok(uid)
+    });
+    listed && !others_with_primary
+}
+
+/// A strict `#!` line: the interpreter is `python*` (or `env` followed by a
+/// `python*` program, with plain options only), nothing else.
+fn python_shebang(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"#!") else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(rest) else {
+        return false;
+    };
+    let mut words = text.split_whitespace();
+    let base = |word: &str| word.rsplit('/').next().unwrap_or("").to_owned();
+    // `python`, `python3`, `python3.12`: nothing that merely starts with it.
+    let python_name = |name: &str| {
+        name == "python"
+            || name.strip_prefix("python3").is_some_and(|rest| {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix('.')
+                        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            })
+    };
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let first = base(first);
+    if first == "env" {
+        let rest: Vec<&str> = words.collect();
+        let program = rest.iter().find(|word| !word.starts_with('-'));
+        return rest.len() <= 2
+            && rest.iter().all(|word| !word.contains('='))
+            && program.is_some_and(|word| !word.contains('/') && python_name(word));
+    }
+    python_name(&first) && words.all(|word| word.starts_with('-'))
 }
 
 /// Whether a program name is EmuWiz's own: it starts with `emuwiz` or
@@ -505,11 +725,18 @@ fn program_identity(arguments: &[String]) -> Option<String> {
     if !interpreter {
         return Some(program);
     }
-    arguments[1..]
+    interpreter_script(arguments)
+        .and_then(file_name)
+        .or(Some(program))
+}
+
+/// The script an interpreter runs: its first argument that is not an option.
+fn interpreter_script(arguments: &[String]) -> Option<&str> {
+    arguments
+        .get(1..)?
         .iter()
         .find(|argument| !argument.starts_with('-') && !argument.contains('='))
-        .and_then(|script| file_name(script))
-        .or(Some(program))
+        .map(String::as_str)
 }
 
 /// How long an exiting process is given to finish exiting (100 x 5 ms).
@@ -1518,6 +1745,413 @@ pub(crate) mod tests {
         assert!(refusal.contains("try again"), "{refusal}");
         assert!(!refusal.contains("cannot inspect"), "{refusal}");
         assert!(is_older_writer_refusal(&refusal));
+    }
+
+    /// A source checkout with `scripts/<name>` as a Python script, for the
+    /// build-housekeeping tests.
+    fn checkout_with_script(name: &str, content: &[u8], mode: u32) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
+        let scripts = checkout.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        // Independent of the umask of whoever runs the tests.
+        std::fs::set_permissions(&scripts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = scripts.join(name);
+        std::fs::write(&script, content).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+        checkout
+    }
+
+    const PYTHON_SCRIPT: &[u8] = b"#!/usr/bin/env python3\nprint('x')\n";
+
+    /// Adds a hidden process running with `cwd` as its working directory.
+    fn add_hidden_in(root: &Path, pid: u32, comm: &str, cmdline: &[u8], cwd: Option<&Path>) {
+        let process = add_hidden(root, pid, 1, comm, Some(cmdline), PLAIN);
+        if let Some(cwd) = cwd {
+            std::os::unix::fs::symlink(cwd, process.join("cwd")).unwrap();
+        }
+    }
+
+    /// Writes the fake group and passwd files of a test process table: this
+    /// user with their own group, `group_members` listed in that group, and
+    /// `other_passwd` extra account lines.
+    fn write_accounts(root: &Path, group_members: &str, other_passwd: &str) {
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        std::fs::write(
+            root.join(".etc-passwd"),
+            format!("me:x:{uid}:{gid}::/home/me:/bin/bash\n{other_passwd}"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".etc-group"),
+            format!("me:x:{gid}:{group_members}\n"),
+        )
+        .unwrap();
+    }
+
+    /// The owner's machine has umask 0002: the helper, `scripts/` and the
+    /// checkout are 0775 and group-owned by the user's own private group.
+    /// That must still be passed over, but a shared group, a listed member or
+    /// an unprovable group must not.
+    #[test]
+    fn a_group_writable_checkout_of_a_private_group_still_qualifies() {
+        use std::os::unix::fs::PermissionsExt;
+        let _reset = Reset;
+        let checkout = checkout_with_script("emuwiz-cargo-retention", PYTHON_SCRIPT, 0o775);
+        for directory in [
+            checkout.path().join("scripts"),
+            checkout.path().to_path_buf(),
+        ] {
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let absolute = format!(
+            "{}/scripts/emuwiz-cargo-retention",
+            checkout.path().display()
+        );
+        let line = format!("/usr/bin/python3\0-I\0{absolute}\0run\0");
+        let verdict = |accounts: Option<(&str, &str)>| {
+            let table = tempfile::tempdir().unwrap();
+            if let Some((members, other)) = accounts {
+                write_accounts(table.path(), members, other);
+            }
+            add_hidden_in(table.path(), 4_900_086, "python3", line.as_bytes(), None);
+            let result = gate(table.path());
+            hide_executable_for_this_thread(None);
+            result
+        };
+        verdict(Some(("", ""))).expect("private group");
+        verdict(Some(("me", ""))).expect("private group listing only the user");
+        assert!(verdict(Some(("someone", ""))).is_err(), "another member");
+        let gid = unsafe { libc::getegid() };
+        assert!(
+            verdict(Some(("", &format!("other:x:4242:{gid}::/h:/bin/sh\n")))).is_err(),
+            "another account has it as primary group"
+        );
+        assert!(verdict(None).is_err(), "group files unreadable");
+        // World-writable never qualifies, whatever the group.
+        std::fs::set_permissions(
+            checkout.path().join("scripts"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(verdict(Some(("", ""))).is_err(), "world-writable folder");
+    }
+
+    /// `emuwiz-cargo-maintain` is started by cargo-iso the same way.
+    #[test]
+    fn the_cargo_maintain_helper_is_passed_over_like_the_retention_helper() {
+        let _reset = Reset;
+        let checkout = checkout_with_script("emuwiz-cargo-maintain", PYTHON_SCRIPT, 0o755);
+        let absolute = format!(
+            "{}/scripts/emuwiz-cargo-maintain",
+            checkout.path().display()
+        );
+        let table = tempfile::tempdir().unwrap();
+        add_hidden_in(
+            table.path(),
+            4_900_087,
+            "python3",
+            format!("python3\0-I\0{absolute}\0admit\0--target\0/x\0").as_bytes(),
+            None,
+        );
+        gate(table.path()).unwrap();
+    }
+
+    /// Regression: `python3 -I scripts/emuwiz-cargo-retention run ...`, started
+    /// by `scripts/cargo-iso` after a build, was taken for another EmuWiz
+    /// whenever its `exe` was unreadable, and closed Organise, Rename and Undo
+    /// for as long as it ran. The script is a build helper, not a writer.
+    #[test]
+    fn a_hidden_build_housekeeping_script_does_not_block() {
+        let _reset = Reset;
+        let checkout = checkout_with_script("emuwiz-cargo-retention", PYTHON_SCRIPT, 0o755);
+        let absolute = format!(
+            "{}/scripts/emuwiz-cargo-retention",
+            checkout.path().display()
+        );
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "python3",
+                b"python3\0-I\0scripts/emuwiz-cargo-retention\0run\0--target\0/x/y\0".to_vec(),
+            ),
+            (
+                "python3",
+                format!("/usr/bin/python3\0-I\0{absolute}\0run\0").into_bytes(),
+            ),
+            // Started through its `#!` line: the kernel names it after the script.
+            (
+                "emuwiz-cargo-re",
+                b"/usr/bin/python3\0-I\0scripts/emuwiz-cargo-retention\0run\0".to_vec(),
+            ),
+        ];
+        for (comm, cmdline) in &cases {
+            let table = tempfile::tempdir().unwrap();
+            add_hidden_in(
+                table.path(),
+                4_900_081,
+                comm,
+                cmdline,
+                Some(checkout.path()),
+            );
+            gate(table.path()).unwrap_or_else(|e| panic!("{comm} {cmdline:?}: {e}"));
+            hide_executable_for_this_thread(None);
+        }
+        // The real incident: a non-dumpable helper hides `exe` AND `cwd`
+        // (comm and cmdline stay readable). `scripts/cargo-iso` starts the
+        // helper by absolute path, so the path in argv is the evidence.
+        for comm in ["python3", "emuwiz-cargo-re"] {
+            let table = tempfile::tempdir().unwrap();
+            add_hidden_in(
+                table.path(),
+                4_900_083,
+                comm,
+                format!("/usr/bin/python3\0-I\0{absolute}\0run\0--target\0/x\0").as_bytes(),
+                None,
+            );
+            gate(table.path()).unwrap_or_else(|e| panic!("{comm}: {e}"));
+            hide_executable_for_this_thread(None);
+        }
+        // Plain mode flags before the script are fine.
+        let table = tempfile::tempdir().unwrap();
+        add_hidden_in(
+            table.path(),
+            4_900_084,
+            "python3",
+            format!("python3\0-I\0-B\0{absolute}\0run\0").as_bytes(),
+            None,
+        );
+        gate(table.path()).unwrap();
+        hide_executable_for_this_thread(None);
+        let table = tempfile::tempdir().unwrap();
+        add_hidden_in(
+            table.path(),
+            4_900_085,
+            "python3",
+            format!("python3\0-IB\0{absolute}\0run\0").as_bytes(),
+            None,
+        );
+        gate(table.path()).unwrap();
+        hide_executable_for_this_thread(None);
+        // Scripts of other tools in a folder named emuwiz never counted.
+        let table = tempfile::tempdir().unwrap();
+        add_hidden_in(
+            table.path(),
+            4_900_082,
+            "python3",
+            b"/usr/bin/python3\0-I\0/home/me/emuwiz/scripts/cleanup.py\0",
+            None,
+        );
+        gate(table.path()).unwrap();
+    }
+
+    /// The housekeeping exemption is positive evidence, never a name: every
+    /// lookalike that the file system does not vouch for still refuses.
+    #[test]
+    fn lookalikes_of_the_housekeeping_script_still_refuse() {
+        let _reset = Reset;
+        let good = checkout_with_script("emuwiz-cargo-retention", PYTHON_SCRIPT, 0o755);
+        let cmd = b"python3\0-I\0scripts/emuwiz-cargo-retention\0run\0".to_vec();
+        let refuses = |label: &str, comm: &str, cmdline: &[u8], cwd: Option<&Path>| {
+            let table = tempfile::tempdir().unwrap();
+            add_hidden_in(table.path(), 4_900_091, comm, cmdline, cwd);
+            let refusal = gate(table.path()).expect_err(label);
+            assert!(
+                refusal.starts_with(HIDDEN_WRITER_RUNNING),
+                "{label}: {refusal}"
+            );
+            assert!(refusal.contains("PID 4900091"), "{label}: {refusal}");
+            hide_executable_for_this_thread(None);
+        };
+        // Working directory unreadable: a relative script cannot be located.
+        refuses("no cwd", "python3", &cmd, None);
+        // Script not where the process says (wrong directory, nothing there).
+        let empty = tempfile::tempdir().unwrap();
+        refuses("script missing", "python3", &cmd, Some(empty.path()));
+        // Not in a source checkout (no .git beside scripts/).
+        let no_git = checkout_with_script("emuwiz-cargo-retention", PYTHON_SCRIPT, 0o755);
+        std::fs::remove_dir(no_git.path().join(".git")).unwrap();
+        refuses("no checkout", "python3", &cmd, Some(no_git.path()));
+        // Writable by others.
+        let open = checkout_with_script("emuwiz-cargo-retention", PYTHON_SCRIPT, 0o777);
+        refuses("world-writable", "python3", &cmd, Some(open.path()));
+        // A binary or shell wrapper renamed to the same name.
+        let elf = checkout_with_script("emuwiz-cargo-retention", b"\x7fELF....", 0o755);
+        refuses("binary", "python3", &cmd, Some(elf.path()));
+        let shell = checkout_with_script(
+            "emuwiz-cargo-retention",
+            b"#!/bin/sh\nexec emuwiz-gui\n",
+            0o755,
+        );
+        refuses("shell wrapper", "python3", &cmd, Some(shell.path()));
+        // Another EmuWiz-named script, even in the same place.
+        let other = checkout_with_script("emuwiz-launch.py", PYTHON_SCRIPT, 0o755);
+        refuses(
+            "other script",
+            "python3",
+            b"python3\0scripts/emuwiz-launch.py\0",
+            Some(other.path()),
+        );
+        // Not a Python interpreter, or not named like the script or an interpreter.
+        refuses(
+            "shell interpreter",
+            "sh",
+            b"/bin/sh\0scripts/emuwiz-cargo-retention\0",
+            Some(good.path()),
+        );
+        refuses("odd comm", "emuwiz-gui", &cmd, Some(good.path()));
+        // An absolute path to a script that is not in a checkout.
+        refuses(
+            "absolute elsewhere",
+            "python3",
+            b"python3\0/tmp/emuwiz-cargo-retention\0",
+            None,
+        );
+        // The same helper by RELATIVE path with its working directory also
+        // hidden cannot be located, so it refuses (`no cwd` above); an option
+        // that runs other code before the script means the script is not the
+        // program.
+        for line in [
+            &b"python3\0-c\0emuwiz-cargo-retention\0run\0"[..],
+            &b"python3\0-m\0emuwiz-cargo-retention\0run\0"[..],
+            &b"python3\0-W\0emuwiz-cargo-retention\0run\0"[..],
+            &b"python3\0-X\0emuwiz-cargo-retention\0run\0"[..],
+            &b"python3\0-\0scripts/emuwiz-cargo-retention\0run\0"[..],
+            &b"python3\0-Ic\0emuwiz-cargo-retention\0run\0"[..],
+            &b"python3\0-I\0-c\0scripts/emuwiz-cargo-retention\0run\0"[..],
+        ] {
+            refuses("option before script", "python3", line, Some(good.path()));
+        }
+        // A folder or checkout others can write to, or a loose shebang.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let loose = checkout_with_script("emuwiz-cargo-retention", PYTHON_SCRIPT, 0o755);
+            std::fs::set_permissions(
+                loose.path().join("scripts"),
+                std::fs::Permissions::from_mode(0o775),
+            )
+            .unwrap();
+            refuses(
+                "group-writable scripts folder",
+                "python3",
+                &cmd,
+                Some(loose.path()),
+            );
+            let loose = checkout_with_script("emuwiz-cargo-retention", PYTHON_SCRIPT, 0o755);
+            std::fs::set_permissions(loose.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+            refuses(
+                "world-writable checkout",
+                "python3",
+                &cmd,
+                Some(loose.path()),
+            );
+        }
+        for shebang in [
+            &b"#!/bin/sh # python\nx\n"[..],
+            &b"#!/usr/bin/env sh python3\n"[..],
+            &b"#!/opt/emuwiz/emuwiz-gui\n"[..],
+            &b"# python\n"[..],
+            &b"#!/usr/bin/env -S bash -c python3\n"[..],
+        ] {
+            let loose = checkout_with_script("emuwiz-cargo-retention", shebang, 0o755);
+            refuses("shebang", "python3", &cmd, Some(loose.path()));
+        }
+        // Symlink to a differently named file.
+        let linked = checkout_with_script("other-tool", PYTHON_SCRIPT, 0o755);
+        std::os::unix::fs::symlink(
+            linked.path().join("scripts/other-tool"),
+            linked.path().join("scripts/emuwiz-cargo-retention"),
+        )
+        .unwrap();
+        refuses(
+            "symlink to other name",
+            "python3",
+            &cmd,
+            Some(linked.path()),
+        );
+    }
+
+    #[test]
+    fn only_a_strict_python_shebang_qualifies() {
+        for good in [
+            &b"#!/usr/bin/env python3"[..],
+            &b"#!/usr/bin/python3"[..],
+            &b"#!/usr/bin/python3 -I"[..],
+            &b"#!python3"[..],
+            &b"#!/usr/bin/python3.12"[..],
+            &b"#!/usr/bin/env python3.12"[..],
+            &b"#!/usr/bin/python"[..],
+        ] {
+            assert!(python_shebang(good), "{}", String::from_utf8_lossy(good));
+        }
+        for bad in [
+            &b"#!/bin/sh # python"[..],
+            &b"#!/usr/bin/env sh python3"[..],
+            &b"#!/usr/bin/env FOO=1 python3"[..],
+            &b"#!/usr/bin/env /x/python3"[..],
+            &b"#!/opt/emuwiz/emuwiz-gui"[..],
+            &b"#! python3 emuwiz"[..],
+            &b"python3"[..],
+            &b"#!"[..],
+            &b""[..],
+            &b"#!/usr/bin/python3x"[..],
+            &b"#!/usr/bin/env python-evil"[..],
+            &b"#!/usr/bin/python3."[..],
+            &b"#!/usr/bin/pythonista"[..],
+        ] {
+            assert!(!python_shebang(bad), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// Real competing EmuWiz processes still close the gate, hidden or not,
+    /// and so do wrappers that host one.
+    #[test]
+    fn genuine_competing_emuwiz_processes_still_refuse() {
+        let _reset = Reset;
+        for name in [
+            "emuwiz",
+            "emuwiz-gui",
+            "archivefs-gui",
+            "emuwiz-cli",
+            "archivefs-cli",
+        ] {
+            let table = fake_table(name, 4_900_101, "81");
+            let refusal = gate(table.path()).expect_err(name);
+            assert!(refusal.contains(OLDER_WRITER_RUNNING), "{name}: {refusal}");
+            set_process_root_for_this_thread(None);
+        }
+        let checkout = checkout_with_script("emuwiz-cargo-retention", PYTHON_SCRIPT, 0o755);
+        let cases: &[(&str, &[u8])] = &[
+            ("emuwiz", b"/opt/emuwiz/emuwiz\0"),
+            ("emuwiz-gui", b"/opt/emuwiz/emuwiz-gui\0--open\0"),
+            ("archivefs-gui", b"archivefs-gui\0"),
+            ("emuwiz-cli", b"emuwiz-cli\0rename\0"),
+            ("python3", b"/usr/bin/python3\0/opt/emuwiz/emuwiz-run.py\0"),
+            ("sh", b"/bin/sh\0/opt/emuwiz/emuwiz-launch.sh\0--go\0"),
+            // The housekeeping script's own name never exempts a program
+            // that is itself EmuWiz.
+            (
+                "emuwiz-gui",
+                b"/opt/emuwiz/emuwiz-gui\0scripts/emuwiz-cargo-retention\0",
+            ),
+        ];
+        for (comm, cmdline) in cases {
+            let table = tempfile::tempdir().unwrap();
+            add_hidden_in(
+                table.path(),
+                4_900_102,
+                comm,
+                cmdline,
+                Some(checkout.path()),
+            );
+            assert!(gate(table.path()).is_err(), "{comm} {cmdline:?}");
+            hide_executable_for_this_thread(None);
+        }
+        // Unreadable comm or command line stays closed.
+        let table = tempfile::tempdir().unwrap();
+        let process = add_hidden(table.path(), 4_900_103, 1, "python3", None, PLAIN);
+        assert!(candidate_executable(&process).is_err());
+        assert!(gate(table.path()).is_err());
     }
 
     /// A stale emulator wrapper script started from an EmuWiz launch sandbox
