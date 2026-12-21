@@ -961,7 +961,14 @@ impl App {
 
     fn saves_states(&mut self, ui: &mut egui::Ui, game_id: Option<i64>) {
         self.vmu_entry(ui);
-        if self.saves_states.inventory.is_none() && !self.saves_states.loading {
+        let library = std::sync::Arc::as_ptr(&self.library) as usize;
+        if !self.saves_states.loading
+            && (self.saves_states.inventory.is_none()
+                || self
+                    .saves_states
+                    .matched_library
+                    .is_some_and(|seen| seen != library))
+        {
             self.start_saves_inventory();
         }
         super::saves_states::show(self, ui, game_id);
