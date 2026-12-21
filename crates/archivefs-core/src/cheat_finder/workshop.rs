@@ -3461,18 +3461,18 @@ impl Workshop {
         match written {
             Ok((copy, journal)) => {
                 // Measured in W8: RetroArch rewrites the file when it
-                // closes and saves a cheat that was turned on as on; the
-                // rollback then refuses the changed file.
+                // closes and saves a cheat that was turned on as on. History
+                // then takes out only our cheats; the CLI rollback refuses.
                 let undo = journal.as_ref().map_or_else(
                     || "The install record could not be named, so it cannot be undone here.".into(),
                     |j| {
                         format!(
                             "RetroArch rewrites the file when it closes and remembers a cheat \
                              you turned on, so it stays on next time until you turn it off. \
-                             Undo it in History & Undo (RetroArch cheat files); that works only \
-                             until RetroArch has rewritten the file (after that it refuses and \
-                             changes nothing). The same from a terminal: emuwiz-cli \
-                             retroarch-cheat-rollback \"{}\" --cheat-destination-root \"{}\" --yes",
+                             Undo it in History & Undo (RetroArch cheat files), also after you \
+                             have played. From a terminal it works only until RetroArch has \
+                             rewritten the file (after that it refuses and changes nothing): \
+                             emuwiz-cli retroarch-cheat-rollback \"{}\" --cheat-destination-root \"{}\" --yes",
                             j.display(),
                             plan.cheat_root.display()
                         )
@@ -5222,6 +5222,7 @@ mod tests {
             rule: native_export::rule_for(native_export::GAME_BOY_PROFILE).unwrap(),
             cheat_root: root.clone(),
             core_file: Some(core),
+            applies_on_load: None,
         });
         let mut w = Workshop {
             profile_id: native_export::GAME_BOY_PROFILE,

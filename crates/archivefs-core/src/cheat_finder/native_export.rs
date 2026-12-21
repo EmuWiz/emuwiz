@@ -272,6 +272,9 @@ pub struct RetroArchTarget {
     pub core_file: Option<PathBuf>,
     /// The machine.
     pub rule: &'static ExportRule,
+    /// Whether RetroArch switches on a game's enabled cheats by itself when
+    /// the game starts (its own setting, only read); `None` when not known.
+    pub applies_on_load: Option<bool>,
 }
 
 /// The one RetroArch setup EmuWiz can use (the same discovery and choice as
@@ -308,6 +311,15 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
         cheat_root: PathBuf::from(&root.display),
         core_file,
         rule,
+        applies_on_load: Some(&profile.configuration_path)
+            .filter(|path| !path.lossy)
+            .and_then(|path| {
+                crate::patch_manager::read_config_bool(
+                    Path::new(&path.display),
+                    None,
+                    "apply_cheats_after_load",
+                )
+            }),
     })
 }
 
@@ -711,7 +723,7 @@ pub(super) fn read_cht(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Reads a cheat file only when nothing in it is uncertain. A cheat without
 /// a code is normal (memory cheats have none).
-fn read_certain(bytes: &[u8]) -> Result<ChtDocument, String> {
+pub(super) fn read_certain(bytes: &[u8]) -> Result<ChtDocument, String> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err("it starts with a byte-order mark".into());
     }
@@ -744,12 +756,15 @@ fn read_certain(bytes: &[u8]) -> Result<ChtDocument, String> {
     Ok(doc)
 }
 
-fn field(e: &ChtEntry, name: &str) -> Option<u32> {
-    let v = &e.extra_fields.iter().find(|(k, _)| k == name)?.1;
+pub(super) fn number(v: &str) -> Option<u32> {
     match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => v.parse().ok(),
     }
+}
+
+pub(super) fn field(e: &ChtEntry, name: &str) -> Option<u32> {
+    number(&e.extra_fields.iter().find(|(k, _)| k == name)?.1)
 }
 
 /// How an existing cheat relates to one of ours.
@@ -797,7 +812,7 @@ fn relation(rule: &ExportRule, e: &ChtEntry, c: &SavedCheat) -> Relation {
     }
 }
 
-fn fold(name: &str) -> String {
+pub(super) fn fold(name: &str) -> String {
     name.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -899,40 +914,44 @@ pub fn merge(
     if m.additions.is_empty() {
         return Ok((m, old.to_string()));
     }
-    let text = append(rule, old, doc.entries.len(), &m.additions)?;
+    let text = append(old, doc.entries.len(), m.additions.len(), |i, n| {
+        render_entry(rule, i, &m.additions[n])
+    })?;
     check_merged(rule, &doc, &m, &text)?;
     Ok((m, text))
 }
 
-/// `old` with its `cheats` count raised and `add` after it, in its own line
-/// endings. Nothing else changes.
-fn append(
-    rule: &ExportRule,
+/// The line that says how many cheats there are, saying `count` instead.
+pub(super) fn recounted(line: &str, count: usize) -> Option<String> {
+    let (key, value) = line.split_once('=').filter(|(k, _)| k.trim() == "cheats")?;
+    let start = value.find(|ch: char| ch.is_ascii_digit())?;
+    let end = start
+        + value[start..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+    Some(format!("{key}={}{count}{}", &value[..start], &value[end..]))
+}
+
+/// `old` with its `cheats` count raised and `add` new entries after it, in its
+/// own line endings. Nothing else changes. `render` gives the text of new entry
+/// `n` at file index `i`.
+pub(super) fn append(
     old: &str,
     count: usize,
-    add: &[SavedCheat],
+    add: usize,
+    render: impl Fn(usize, usize) -> String,
 ) -> Result<String, String> {
     let eol = if old.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = String::with_capacity(old.len() + add.len() * 700);
+    let mut out = String::with_capacity(old.len() + add * 700);
     let mut counted = false;
     for line in old.split_inclusive('\n') {
-        match line.split_once('=') {
-            Some((key, value)) if !counted && key.trim() == "cheats" => {
-                let start = value
-                    .find(|ch: char| ch.is_ascii_digit())
-                    .ok_or("its cheat count could not be found")?;
-                let digits = value[start..]
-                    .bytes()
-                    .take_while(u8::is_ascii_digit)
-                    .count();
-                out.push_str(key);
-                out.push('=');
-                out.push_str(&value[..start]);
-                out.push_str(&(count + add.len()).to_string());
-                out.push_str(&value[start + digits..]);
+        match recounted(line, count + add).filter(|_| !counted) {
+            Some(new) => {
+                out.push_str(&new);
                 counted = true;
             }
-            _ => out.push_str(line),
+            None => out.push_str(line),
         }
     }
     if !counted {
@@ -941,11 +960,26 @@ fn append(
     if !out.ends_with('\n') {
         out.push_str(eol);
     }
-    for (i, c) in add.iter().enumerate() {
+    for n in 0..add {
         out.push_str(eol);
-        out.push_str(&render_entry(rule, count + i, c).replace('\n', eol));
+        out.push_str(&render(count + n, n).replace('\n', eol));
     }
     Ok(out)
+}
+
+/// Every entry of `old` is in `new`, at the same index and unchanged.
+pub(super) fn same_entries(old: &[ChtEntry], new: &[ChtEntry]) -> bool {
+    let values = |e: &ChtEntry| {
+        e.source_fields
+            .iter()
+            .map(|f| (f.field.clone(), f.raw_source.clone(), f.full_value_sha256))
+            .collect::<Vec<_>>()
+    };
+    old.len() <= new.len()
+        && old
+            .iter()
+            .zip(new)
+            .all(|(a, b)| a.index == b.index && values(a) == values(b))
 }
 
 /// The merged text must read back as every old cheat unchanged, then the
@@ -960,17 +994,7 @@ fn check_merged(rule: &ExportRule, old: &ChtDocument, m: &Merge, text: &str) -> 
     {
         return Err(bad());
     }
-    let values = |e: &ChtEntry| {
-        e.source_fields
-            .iter()
-            .map(|f| (f.field.clone(), f.raw_source.clone(), f.full_value_sha256))
-            .collect::<Vec<_>>()
-    };
-    let same = old
-        .entries
-        .iter()
-        .zip(&new.entries)
-        .all(|(a, b)| a.index == b.index && values(a) == values(b));
+    let same = same_entries(&old.entries, &new.entries);
     let added = m.additions.iter().zip(&new.entries[n..]).all(|(c, e)| {
         !e.enabled_by_default
             && e.description.as_deref() == Some(description(c).as_str())
@@ -1065,80 +1089,126 @@ pub fn describe_change(recorded: &[u8], current: &[u8]) -> Change {
 /// `plan.text`). The match is this game's own file identity: the cheats
 /// were saved for it, never matched by name.
 pub fn installer_entry(plan: &Plan, source: &Path, game_sha256: &str) -> CheatAvailabilityEntry {
-    let stem = plan.file_name.trim_end_matches(".cht").to_string();
-    let hash = sha_hex(plan.text.as_bytes());
-    let (action, state, reason) = match &plan.existing {
-        Existing::Absent => (
-            CheatStagingAction::InstallNew,
-            CheatInstalledState::NotInstalled,
-            "emuwiz_cheat_finder_export",
-        ),
-        Existing::Present(m) if m.additions.is_empty() => (
-            CheatStagingAction::AlreadyInstalled,
-            CheatInstalledState::ExactFilePresent,
-            "emuwiz_cheat_finder_nothing_to_add",
-        ),
-        Existing::Present(_) => (
-            CheatStagingAction::ReplaceDifferent,
-            CheatInstalledState::DestinationOccupiedDifferentContent,
-            "emuwiz_cheat_finder_update",
-        ),
-        Existing::Unreadable(_) => (
-            CheatStagingAction::Conflict,
-            CheatInstalledState::DestinationOccupiedDifferentContent,
-            "existing_cheat_file_not_readable",
-        ),
+    let change = match &plan.existing {
+        Existing::Absent => FileChange::New,
+        Existing::Present(m) if m.additions.is_empty() => {
+            FileChange::Same(m.previous_sha256.clone())
+        }
+        Existing::Present(m) => FileChange::Update(m.previous_sha256.clone()),
+        Existing::Unreadable(_) => FileChange::Refused,
     };
-    let previous = match &plan.existing {
-        Existing::Present(m) => Some(m.previous_sha256.clone()),
-        _ => None,
-    };
-    let record = CheatGameRecord {
-        source_game_name: stem,
-        source_platform: Some(plan.rule.platform.into()),
-        source_region: None,
-        source_revision: None,
-        source_identifier: None,
-        source_content_hash: Some(game_sha256.to_string()),
-        target_emulator: Some(plan.rule.emulator.into()),
-        cheat_count: plan.chosen.included.len(),
-        cheats: Vec::new(),
-        enabled_by_default_count: 0,
-        source_file_path: EncodedPath::from_path(source),
-        source_file_hash: Some(hash.clone()),
-        format: CheatCatalogueFormat::RetroarchChtDirectory,
-        parsing_complete: true,
-        parsing_diagnostics: Vec::new(),
-    };
-    CheatAvailabilityEntry {
-        game: record,
-        game_match: CheatGameMatch {
-            confidence: CheatMatchConfidence::Exact,
-            evidence: vec![CheatMatchEvidence {
-                tier: "exact_content_hash",
-                detail: format!(
-                    "EmuWiz Cheat Finder cheats saved for game file sha256 {game_sha256}"
-                ),
-            }],
-            candidates: Vec::new(),
-        },
-        installed_state: state,
-        installed_state_detail: Vec::new(),
-        staging_candidate: matches!(
-            action,
-            CheatStagingAction::InstallNew
-                | CheatStagingAction::AlreadyInstalled
-                | CheatStagingAction::ReplaceDifferent
-        ),
-        destructive_if_applied: matches!(action, CheatStagingAction::ReplaceDifferent),
-        staging_plan: CheatStagingPlan {
-            source_cheat_path: EncodedPath::from_path(source),
-            proposed_destination_path: Some(EncodedPath::from_path(&plan.destination)),
-            source_file_hash: Some(hash),
-            existing_destination_hash: previous,
-            planned_action: action,
-            reason,
-        },
+    StagedCht {
+        file_name: &plan.file_name,
+        destination: &plan.destination,
+        text: &plan.text,
+        platform: Some(plan.rule.platform),
+        emulator: plan.rule.emulator,
+        cheats: plan.chosen.included.len(),
+        change,
+        game_sha256: Some(game_sha256),
+        evidence: format!("EmuWiz Cheat Finder cheats saved for game file sha256 {game_sha256}"),
+    }
+    .installer_entry(source)
+}
+
+/// What writing a staged file does to the one there now (its SHA-256).
+pub(super) enum FileChange {
+    New,
+    Same(String),
+    Update(String),
+    /// It cannot be read with certainty, so it is never changed.
+    Refused,
+}
+
+/// One cheat file ready for the installer, whoever planned it.
+pub(super) struct StagedCht<'a> {
+    pub file_name: &'a str,
+    pub destination: &'a Path,
+    pub text: &'a str,
+    pub platform: Option<&'a str>,
+    pub emulator: &'a str,
+    pub cheats: usize,
+    pub change: FileChange,
+    pub game_sha256: Option<&'a str>,
+    /// How the exact game was recognised.
+    pub evidence: String,
+}
+
+impl StagedCht<'_> {
+    pub(super) fn installer_entry(self, source: &Path) -> CheatAvailabilityEntry {
+        let stem = self.file_name.trim_end_matches(".cht").to_string();
+        let hash = sha_hex(self.text.as_bytes());
+        let (action, state, reason, previous) = match self.change {
+            FileChange::New => (
+                CheatStagingAction::InstallNew,
+                CheatInstalledState::NotInstalled,
+                "emuwiz_cheat_finder_export",
+                None,
+            ),
+            FileChange::Same(previous) => (
+                CheatStagingAction::AlreadyInstalled,
+                CheatInstalledState::ExactFilePresent,
+                "emuwiz_cheat_finder_nothing_to_add",
+                Some(previous),
+            ),
+            FileChange::Update(previous) => (
+                CheatStagingAction::ReplaceDifferent,
+                CheatInstalledState::DestinationOccupiedDifferentContent,
+                "emuwiz_cheat_finder_update",
+                Some(previous),
+            ),
+            FileChange::Refused => (
+                CheatStagingAction::Conflict,
+                CheatInstalledState::DestinationOccupiedDifferentContent,
+                "existing_cheat_file_not_readable",
+                None,
+            ),
+        };
+        let record = CheatGameRecord {
+            source_game_name: stem,
+            source_platform: self.platform.map(Into::into),
+            source_region: None,
+            source_revision: None,
+            source_identifier: None,
+            source_content_hash: self.game_sha256.map(Into::into),
+            target_emulator: Some(self.emulator.into()),
+            cheat_count: self.cheats,
+            cheats: Vec::new(),
+            enabled_by_default_count: 0,
+            source_file_path: EncodedPath::from_path(source),
+            source_file_hash: Some(hash.clone()),
+            format: CheatCatalogueFormat::RetroarchChtDirectory,
+            parsing_complete: true,
+            parsing_diagnostics: Vec::new(),
+        };
+        CheatAvailabilityEntry {
+            game: record,
+            game_match: CheatGameMatch {
+                confidence: CheatMatchConfidence::Exact,
+                evidence: vec![CheatMatchEvidence {
+                    tier: "exact_content_hash",
+                    detail: self.evidence,
+                }],
+                candidates: Vec::new(),
+            },
+            installed_state: state,
+            installed_state_detail: Vec::new(),
+            staging_candidate: matches!(
+                action,
+                CheatStagingAction::InstallNew
+                    | CheatStagingAction::AlreadyInstalled
+                    | CheatStagingAction::ReplaceDifferent
+            ),
+            destructive_if_applied: matches!(action, CheatStagingAction::ReplaceDifferent),
+            staging_plan: CheatStagingPlan {
+                source_cheat_path: EncodedPath::from_path(source),
+                proposed_destination_path: Some(EncodedPath::from_path(self.destination)),
+                source_file_hash: Some(hash),
+                existing_destination_hash: previous,
+                planned_action: action,
+                reason,
+            },
+        }
     }
 }
 
@@ -1159,27 +1229,87 @@ pub fn install(
     update: bool,
     idle: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<CheatInstallRunOutcome, String> {
+    let entry = installer_entry(plan, source, game_sha256);
+    let into = (plan.cheat_root.as_path(), plan.rule.folder);
+    install_entry(&entry, into, data_dir, (run_id, now), update, idle)
+}
+
+/// [`install`] for a ready entry: `into` is RetroArch's cheat folder and the
+/// core's own folder in it, `run` the run's id and time.
+fn install_entry(
+    entry: &CheatAvailabilityEntry,
+    into: (&Path, &str),
+    data_dir: &Path,
+    run: (&str, u64),
+    update: bool,
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<CheatInstallRunOutcome, String> {
     use crate::patch_manager::{
         CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME, CHEAT_INSTALL_RUNS_DIRECTORY_NAME,
     };
-    let entry = installer_entry(plan, source, game_sha256);
     let options = CheatInstallOptions {
-        destination_root: plan.cheat_root.clone(),
+        destination_root: into.0.to_path_buf(),
         allow_replace_different: update,
         dry_run: false,
         confirmed: true,
         journal_directory: data_dir.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME),
         backup_directory: data_dir.join(CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME),
-        run_id: run_id.to_string(),
-        started_at_unix_seconds: now,
+        run_id: run.0.to_string(),
+        started_at_unix_seconds: run.1,
         catalogue_source: CATALOGUE_SOURCE.into(),
-        destination_folder: Some(plan.rule.folder.into()),
+        destination_folder: Some(into.1.into()),
     };
-    idle(&plan.cheat_root)?;
+    idle(into.0)?;
     Ok(execute_cheat_install_run(
-        std::slice::from_ref(&entry),
+        std::slice::from_ref(entry),
         &options,
     ))
+}
+
+/// Writes one staged file into `into` (RetroArch's cheat folder and the core's
+/// folder in it) and keeps the copy History compares with where it looks for it.
+pub(super) fn write_staged(
+    staged: StagedCht<'_>,
+    into: (&Path, &str),
+    data_dir: &Path,
+    run: (&str, u64),
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use super::cheat_store;
+    let update = matches!(staged.change, FileChange::Update(_));
+    let kept = cheat_store::default_export_dir(&data_dir.join("cheat-workshop"))?.join("retroarch");
+    cheat_store::real_dir(&kept)?;
+    let stem = staged.file_name.trim_end_matches(".cht");
+    let source = kept.join(format!("{stem}-{}.cht", run.0));
+    cheat_store::write_export_file(&source, staged.text.as_bytes())?;
+    let entry = staged.installer_entry(&source);
+    let outcome = install_entry(&entry, into, data_dir, run, update, idle)?;
+    let written = outcome
+        .run
+        .entries
+        .first()
+        .ok_or("the installer reported nothing")?;
+    // The installer's one failure that leaves the new file in place: the old
+    // one changed in the very moment of the exchange and is kept beside it.
+    if written.reason_code == "displaced_file_kept" {
+        return Err(format!(
+            "The cheat file changed while it was being written, so please check it: {}.",
+            written.detail.join("; ")
+        ));
+    }
+    if !written.applied {
+        return Err(format!(
+            "Nothing was changed: {} ({}).",
+            written.detail.join("; "),
+            written.reason_code
+        ));
+    }
+    match &outcome.journal_error {
+        Some(why) => Err(format!(
+            "The file was changed, but its record could not be completed: {why}. Check History."
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ pub(in crate::gui_v2) fn export(dir: &Path, run: &str, at: u64, cheats: &[SavedC
         rule: native_export::rule_for(GAME_BOY_PROFILE).unwrap(),
         cheat_root: dir.join("cheats"),
         core_file: None,
+        applies_on_load: None,
     };
     std::fs::create_dir_all(&target.cheat_root).unwrap();
     let plan = native_export::plan(
@@ -68,6 +69,7 @@ impl Page {
         let mut page = Self {
             state: State {
                 test_source: Some(Source {
+                    applies_on_load: None,
                     data_dir: dir.join("data"),
                     target_root: Ok(dir.join("cheats")),
                     idle,

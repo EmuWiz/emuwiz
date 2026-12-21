@@ -1,22 +1,26 @@
-//! Where a cheat code belongs: what kind of code it is and, in plain steps,
-//! which emulator menu takes it. One place, so the Museum, the Cheat Finder
-//! and the saved cheats all say the same thing and nobody keeps a second copy.
+//! Where a cheat code belongs, in plain steps for typing it in by hand.
 //!
-//! The steps describe RetroArch (the emulator EmuWiz plays most systems in).
-//! They are instructions for typing a code in by hand; they never claim that
-//! EmuWiz has applied anything.
+//! Decided only from what is known about the code: the format it is recorded
+//! in and the emulator core it was tested on. Never from the console's name: one
+//! console's codes come in several formats and play in several emulators, so a
+//! code with no known place says so. Nothing here claims EmuWiz applied it.
 
-/// What the code is, in words a person would search for.
+/// What is known about one code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodeFacts<'a> {
+    /// The recorded format (`retroarch_cht`, `gameshark`, ...); empty when unknown.
+    pub format: &'a str,
+    /// The RetroArch core it was tested on, as RetroArch names it.
+    pub tested_core: Option<&'a str>,
+}
+
+/// Where one code goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    /// "Game Genie code", "GameShark code", "Memory code"...
     pub kind: &'static str,
-    /// Plain steps for putting the code in RetroArch.
     pub steps: Vec<String>,
-    /// Extra honest caveats ("one line per code").
+    /// How sure this is, and what to watch for.
     pub notes: Vec<String>,
-    /// Several codes joined with `+` must be entered as separate cheats.
-    pub parts: Vec<String>,
 }
 
 impl Placement {
@@ -33,126 +37,119 @@ impl Placement {
     }
 }
 
-fn is_hex(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// Game Genie letters for the NES (no vowels but A, E, O, U via the table).
-fn is_nes_genie(s: &str) -> bool {
-    matches!(s.len(), 6 | 8) && s.chars().all(|c| "APZLGITYEOXUKSVN".contains(c))
-}
-
-/// The family of code a text is, judged by its shape and the system.
-fn kind_of(system: &str, code: &str) -> &'static str {
-    let s = system.to_ascii_lowercase();
-    let first = code.split('+').next().unwrap_or("").trim();
-    let compact: String = first.chars().filter(|c| !c.is_whitespace()).collect();
-    if let Some((addr, val)) = compact.split_once(':') {
-        if is_hex(addr) && is_hex(val) {
-            return "Memory code (address and value)";
+/// Where `code` goes.
+pub fn placement(facts: CodeFacts<'_>, code: &str) -> Placement {
+    let kind = match facts.format {
+        "retroarch_cht" => "RetroArch cheat code",
+        "gameshark" => "GameShark code",
+        "action_replay" => "Action Replay code",
+        "game_genie" => "Game Genie code",
+        "memory_address" => "Memory address",
+        _ => "Cheat code",
+    };
+    let mut steps = Vec::new();
+    let mut notes = Vec::new();
+    if facts.format == "retroarch_cht" {
+        steps.push(match facts.tested_core {
+            Some(core) => format!("Start the game in RetroArch with the {core} core."),
+            None => "Start the game in RetroArch.".to_string(),
+        });
+        steps.extend(
+            [
+                "Press F1 for the menu, then choose Quick Menu, Cheats, Add New Cheat to Top.",
+                "Open the new cheat, paste the whole code into Code, and switch Enabled on.",
+                "Go back and choose Apply Changes. Some codes only work after a restart from the \
+                 Quick Menu.",
+            ]
+            .map(String::from),
+        );
+        if facts.tested_core.is_none() {
+            notes.push(
+                "Not tested here: it is recorded as a RetroArch cheat, but nobody here has seen it \
+                 work, and it may need a particular core."
+                    .to_string(),
+            );
         }
-    }
-    if s.contains("nintendo entertainment") || s.contains("famicom") {
-        if is_nes_genie(&compact.to_ascii_uppercase()) {
-            return "Game Genie code";
-        }
-    }
-    if compact.len() == 9 && compact.as_bytes().get(4) == Some(&b'-') {
-        return "Game Genie code";
-    }
-    if first.contains(' ')
-        && first.split_whitespace().map(is_hex).all(|b| b)
-        && s.contains("playstation")
-    {
-        return "GameShark code";
-    }
-    if is_hex(&compact) && compact.len() == 8 {
-        if s.contains("super nintendo") {
-            return "Pro Action Replay code";
-        }
-        if s.contains("game boy") {
-            return "GameShark code";
-        }
-        return "Action Replay or GameShark code";
-    }
-    "Cheat code"
-}
-
-/// Where `code` belongs for a game on `system` (the catalogue's system name).
-pub fn placement(system: &str, code: &str) -> Placement {
-    let kind = kind_of(system, code);
-    let parts: Vec<String> = code
-        .split('+')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    let mut steps = vec![
-        "Open the game in RetroArch with the same emulator core EmuWiz uses for it.".to_string(),
-        "Open the RetroArch menu (F1), then Quick Menu, then Cheats.".to_string(),
-        "Choose Add New Cheat to Top (or Load Cheat File to use a saved .cht file).".to_string(),
-        if parts.len() > 1 {
-            "Paste the first part into Code, give it a description, and turn it On. Repeat for each part.".to_string()
-        } else {
-            "Paste the code into Code, give it a description, and turn it On.".to_string()
-        },
-        "Choose Apply Changes. Some codes only take effect after a reset or when you change screen."
-            .to_string(),
-    ];
-    let mut notes =
-        vec!["A code only works for the exact game version it was made for.".to_string()];
-    if parts.len() > 1 {
-        notes.push(format!(
-            "This is {} codes joined with +. Enter each one as its own cheat.",
-            parts.len()
-        ));
-    }
-    if kind.starts_with("Memory code") {
+    } else if facts.format == "memory_address" {
         notes.push(
-            "A memory code writes one value; it only works in a core that gives RetroArch the memory map."
+            "This is a place in the game's memory, for a cheat finder. It is not a code to type \
+             into a cheat menu."
                 .to_string(),
         );
-        steps.truncate(5);
+    } else {
+        notes.push(
+            "Not tested here, and EmuWiz does not know which emulator takes it. Look for Cheats in \
+             the menu of the emulator you play this game in."
+                .to_string(),
+        );
     }
-    Placement {
-        kind,
-        steps,
-        notes,
-        parts,
+    if code.trim().contains(['+', ';', '\n']) {
+        notes.push(
+            "Every part belongs together: paste all of it as one cheat, exactly as it is written."
+                .to_string(),
+        );
     }
+    notes.push("A code only works for the exact game version it was made for.".to_string());
+    Placement { kind, steps, notes }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn at(format: &str, tested_core: Option<&str>, code: &str) -> Placement {
+        placement(
+            CodeFacts {
+                format,
+                tested_core,
+            },
+            code,
+        )
+    }
+
+    /// `D001E0D0+0004+...` is one conditional code: in pieces it is broken.
     #[test]
-    fn a_multi_part_game_genie_code_is_split_into_cheats() {
-        let p = placement("Sega - Mega Drive - Genesis", "ATBT-AA5G+A4GA-L5EW");
-        assert_eq!(p.kind, "Game Genie code");
-        assert_eq!(p.parts, vec!["ATBT-AA5G", "A4GA-L5EW"]);
-        assert!(p.notes.iter().any(|n| n.contains("2 codes")));
-        assert!(p.text().contains("Cheats"));
+    fn a_compound_code_is_kept_whole() {
+        for code in [
+            "D001E0D0+0004+800B9D00+0101",
+            "D001E0D0 0004\n800B9D00 0101",
+            "030-4EB-E6A;C53-D8F-2AC",
+        ] {
+            let text = at("retroarch_cht", None, code).text();
+            assert!(text.contains("paste all of it as one cheat"), "{text}");
+        }
+        assert!(
+            !at("retroarch_cht", None, "FFFA4C:01")
+                .text()
+                .contains("Every part")
+        );
     }
 
     #[test]
-    fn a_playstation_code_is_a_gameshark_code() {
-        let p = placement("Sony - PlayStation", "800C3404 0002");
-        assert_eq!(p.kind, "GameShark code");
-        assert_eq!(p.parts.len(), 1);
+    fn a_tested_code_names_its_core_and_an_untested_one_says_so() {
+        let tested = at("retroarch_cht", Some("Genesis Plus GX"), "ATBT-AA5G").text();
+        assert!(tested.contains("with the Genesis Plus GX core"), "{tested}");
+        assert!(!tested.contains("Not tested"), "{tested}");
+        assert!(
+            at("retroarch_cht", None, "0050:00")
+                .text()
+                .contains("Not tested here")
+        );
     }
 
+    /// Only the recorded format can name RetroArch.
     #[test]
-    fn an_address_value_code_is_a_memory_code_and_is_honest_about_cores() {
-        let p = placement("Sega - Mega Drive - Genesis", "FFFA4C:01");
-        assert!(p.kind.starts_with("Memory code"));
-        assert!(p.notes.iter().any(|n| n.contains("memory map")));
-    }
-
-    #[test]
-    fn the_steps_never_claim_emuwiz_applied_anything() {
-        let p = placement("Nintendo - Game Boy", "01FF4CD0");
-        let t = p.text().to_lowercase();
-        assert!(!t.contains("emuwiz has") && !t.contains("applied for you"));
-        assert_eq!(p.kind, "GameShark code");
+    fn a_code_of_another_format_is_never_sent_to_retroarch() {
+        for format in [
+            "gameshark",
+            "action_replay",
+            "game_genie",
+            "memory_address",
+            "",
+        ] {
+            let p = at(format, None, "8018EDEF 0002");
+            assert!(p.steps.is_empty(), "{format}");
+            assert!(!p.text().contains("RetroArch"), "{format}");
+        }
     }
 }

@@ -1,8 +1,9 @@
 //! GUI-v2 History: RetroArch cheat files the Cheat Finder wrote or updated,
 //! with Undo. No undo engine of its own: records and Undo are
 //! [`native_undo`], which reads the cheat installer's journals and runs the
-//! existing exact-match rollback. A changed file or a running RetroArch is
-//! refused there and explained here; nothing is ever forced.
+//! existing exact-match rollback, or takes out only our cheats once the file
+//! has changed. A running RetroArch, or a cheat that cannot be told for sure,
+//! is refused there and explained here; nothing is ever forced.
 //!
 //! Reading and undoing run off the UI thread.
 
@@ -25,15 +26,20 @@ pub(super) struct Source {
     pub data_dir: PathBuf,
     pub target_root: Result<PathBuf, String>,
     pub idle: fn(&Path) -> Result<(), String>,
+    /// RetroArch switches on a game's enabled cheats by itself; `None` when
+    /// its setting is not known.
+    pub applies_on_load: Option<bool>,
 }
 
 /// The person's own (never in tests).
 #[cfg(not(test))]
-fn real_source() -> Option<Source> {
+pub(super) fn real_source() -> Option<Source> {
     use archivefs_core::cheat_finder::{cheat_store::CheatStore, native_export, running_guard};
+    let target = native_export::discover_target(&native_export::RULES[0]);
     Some(Source {
         data_dir: CheatStore::default_root().ok()?.parent()?.to_path_buf(),
-        target_root: native_export::discover_target(&native_export::RULES[0]).map(|t| t.cheat_root),
+        applies_on_load: target.as_ref().ok().and_then(|t| t.applies_on_load),
+        target_root: target.map(|t| t.cheat_root),
         idle: running_guard::retroarch_idle,
     })
 }
@@ -175,9 +181,10 @@ impl State {
             }
         });
         ui.label(
-            "Cheat files the Cheat Finder wrote for RetroArch. Undo puts back exactly what was \
-             there before, only while the file is exactly as EmuWiz left it and RetroArch is \
-             closed. Cheats you or RetroArch changed since are never discarded.",
+            "Cheats EmuWiz added to RetroArch's cheat files. While RetroArch is closed, Undo puts \
+             back exactly what was there before. Once you have played and RetroArch has saved the \
+             file, it takes out only the cheats EmuWiz added. Your own cheats and changes are \
+             never discarded.",
         );
         for warning in &self.warnings {
             ui.weak(warning);
@@ -191,7 +198,9 @@ impl State {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(format!(
                             "{} · {}",
-                            if record.update {
+                            if record.took_out {
+                                "Cheats taken out of the RetroArch file"
+                            } else if record.update {
                                 "Cheats added to the RetroArch file"
                             } else {
                                 "RetroArch cheat file written"
@@ -233,7 +242,13 @@ impl State {
                     });
                     if record.state == UndoState::Available {
                         if self.confirm.as_deref() == Some(&record.run_id) {
-                            ui.label(if record.update {
+                            ui.label(if record.only_added {
+                                "Take out only what EmuWiz added? Everything else in the file \
+                                 stays. Close RetroArch first."
+                            } else if record.took_out {
+                                "Put back the file as it was before the cheats were taken out? \
+                                 Close RetroArch first."
+                            } else if record.update {
                                 "Put back the file as it was before these cheats were added? \
                                  Close RetroArch first."
                             } else {

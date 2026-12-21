@@ -65,18 +65,6 @@ fn platform_label(platform: GameGeniePlatform) -> &'static str {
     }
 }
 
-/// The catalogue name of a platform, which the placement words key on.
-fn placement_system(platform: GameGeniePlatform) -> &'static str {
-    match platform {
-        GameGeniePlatform::Nes => "Nintendo - Nintendo Entertainment System",
-        GameGeniePlatform::Snes => "Nintendo - Super Nintendo Entertainment System",
-        GameGeniePlatform::GameBoy => "Nintendo - Game Boy",
-        GameGeniePlatform::Genesis => "Sega - Mega Drive - Genesis",
-        GameGeniePlatform::MasterSystem => "Sega - Master System - Mark III",
-        GameGeniePlatform::GameGear => "Sega - Game Gear",
-    }
-}
-
 /// How a provider's material reaches EmuWiz, in plain words.
 pub(super) fn mode_badge(mode: OpenCheatProviderMode) -> (&'static str, StatusTone) {
     match mode {
@@ -229,10 +217,14 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut CheatExtrasState) {
                         .color(blue::PRIMARY_TEXT),
                 );
                 super::copy_button::copy_button(ui, "Copy code", code);
+                // Pasted here, so nothing is known about where it was tested.
                 super::known_discoveries_view::where_it_goes(
                     ui,
                     &format!("genie-{index}"),
-                    placement_system(state.platform),
+                    archivefs_core::cheat_placement::CodeFacts {
+                        format: "game_genie",
+                        tested_core: None,
+                    },
                     code,
                     false,
                 );

@@ -21,6 +21,7 @@ use super::museum_copies::{
 };
 use super::museum_explore::Explore;
 
+mod apply_code;
 mod gallery;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
@@ -68,6 +69,7 @@ pub(super) struct KnownView {
     list_folder: Option<PathBuf>,
     thumbs: Thumbs,
     explore: Explore,
+    pub(super) code: apply_code::CodeApply,
     gallery: gallery::Gallery,
 }
 
@@ -90,6 +92,7 @@ impl Default for KnownView {
             list_folder: None,
             thumbs: Thumbs::default(),
             explore: Explore::default(),
+            code: Default::default(),
             gallery: gallery::Gallery::default(),
         }
     }
@@ -347,6 +350,7 @@ impl KnownView {
     pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
+        self.code.poll();
         self.poll_refresh(ui.ctx());
         let Some(game) = self.museum_game.take() else {
             if !self.show_gallery(ui) {
@@ -372,6 +376,7 @@ impl KnownView {
     fn show_with(&mut self, ui: &mut egui::Ui, game: Option<&Game>, heading: bool) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
+        self.code.poll();
         self.poll_refresh(ui.ctx());
         if heading {
             kit::section_title(ui, "Known discoveries");
@@ -541,6 +546,7 @@ impl KnownView {
                     explore: &mut self.explore,
                     copies: copies.as_deref(),
                     want: &mut want,
+                    code: &mut self.code,
                 };
                 for (entry, fit, gap) in &self.for_game {
                     row(ui, entry, Some(*fit), gap.as_ref(), &mut env);
@@ -555,6 +561,8 @@ impl KnownView {
                         .size(kit::SMALL),
                     );
                 }
+                let own = game.archive.absolute_path.as_path();
+                self.code.name_copy(Some(own));
                 if let Some((entry, _)) = want {
                     let rom = game.archive.absolute_path.clone();
                     self.explore
@@ -644,6 +652,7 @@ impl KnownView {
                     explore: &mut self.explore,
                     copies: copies.as_deref(),
                     want: &mut want,
+                    code: &mut self.code,
                 };
                 for entry in &featured {
                     row(ui, entry, None, None, &mut env);
@@ -671,6 +680,7 @@ impl KnownView {
             explore: &mut self.explore,
             copies: copies.as_deref(),
             want: &mut want,
+            code: &mut self.code,
         };
         for entry in &self.found {
             row(ui, entry, None, None, &mut env);
@@ -680,6 +690,7 @@ impl KnownView {
 
     /// Starts the exhibit whose button was pressed, with the copy it named.
     fn start_wanted(&mut self, ctx: &egui::Context, want: Want) {
+        self.code.name_copy(None);
         if let Some((entry, Some(rom))) = want {
             self.explore
                 .start(ctx, &entry, rom, self.list_folder.clone());
@@ -1139,8 +1150,13 @@ fn row(
                         egui::RichText::new(format!("Where it goes: {where_to}")).size(kit::SMALL),
                     );
                 } else {
-                    where_it_goes(ui, &entry.id, &entry.system, code, true);
+                    let facts = archivefs_core::cheat_placement::CodeFacts {
+                        format: entry.native.as_ref().map_or("", |n| n.format.as_str()),
+                        tested_core: archivefs_core::cheat_finder::code_export::tested_core(entry),
+                    };
+                    where_it_goes(ui, &entry.id, facts, code, true);
                 }
+                apply_code::section(ui, entry, fit, env);
             }
             None if fit == Some(KnownFit::Other) && entry.code().is_some() => {
                 ui.label(
@@ -1230,6 +1246,8 @@ struct RowEnv<'a> {
     copies: Option<&'a Copies>,
     /// Set when the person pressed Explore on an entry.
     want: &'a mut Want,
+    /// The code being added to RetroArch, if one is.
+    code: &'a mut apply_code::CodeApply,
 }
 
 fn safe_id(id: &str) -> bool {
@@ -1335,6 +1353,36 @@ impl Thumbs {
     }
 }
 
+/// Under a copyable code: what kind of code it is and exactly where it goes,
+/// with one button that copies those steps too.
+pub(super) fn where_it_goes(
+    ui: &mut egui::Ui,
+    id: &str,
+    facts: archivefs_core::cheat_placement::CodeFacts<'_>,
+    code: &str,
+    open: bool,
+) {
+    let placement = archivefs_core::cheat_placement::placement(facts, code);
+    egui::CollapsingHeader::new(
+        egui::RichText::new(format!("Where this goes ({})", placement.kind)).size(kit::SMALL),
+    )
+    .id_salt(("where-it-goes", id))
+    .default_open(open)
+    .show(ui, |ui| {
+        for (i, step) in placement.steps.iter().enumerate() {
+            ui.label(egui::RichText::new(format!("{}. {step}", i + 1)).size(kit::BODY));
+        }
+        for note in &placement.notes {
+            ui.label(
+                egui::RichText::new(note)
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
+        super::copy_button::copy_button(ui, "Copy where it goes", &placement.text());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,6 +1413,7 @@ mod tests {
                             explore: &mut explore,
                             copies: None,
                             want: &mut want,
+                            code: &mut Default::default(),
                         };
                         for entry in list.search("", 10) {
                             row(ui, entry, None, None, &mut env);
@@ -1511,28 +1560,4 @@ mod tests {
         view.match_game(&list, &game);
         assert_eq!(view.for_game[0].1, KnownFit::Exact);
     }
-}
-
-/// Under a copyable code: what kind of code it is and exactly where it goes,
-/// with one button that copies those steps too.
-pub(super) fn where_it_goes(ui: &mut egui::Ui, id: &str, system: &str, code: &str, open: bool) {
-    let placement = archivefs_core::cheat_placement::placement(system, code);
-    egui::CollapsingHeader::new(
-        egui::RichText::new(format!("Where this goes ({})", placement.kind)).size(kit::SMALL),
-    )
-    .id_salt(("where-it-goes", id))
-    .default_open(open)
-    .show(ui, |ui| {
-        for (i, step) in placement.steps.iter().enumerate() {
-            ui.label(egui::RichText::new(format!("{}. {step}", i + 1)).size(kit::BODY));
-        }
-        for note in &placement.notes {
-            ui.label(
-                egui::RichText::new(note)
-                    .size(kit::SMALL)
-                    .color(blue::SECONDARY_TEXT),
-            );
-        }
-        super::copy_button::copy_button(ui, "Copy where it goes", &placement.text());
-    });
 }

@@ -2,19 +2,28 @@
 //! Undo shows them. No undo engine of its own: the records are the cheat
 //! installer's journals ([`discover_cheat_history`]) and Undo is the
 //! existing rollback ([`execute_cheat_rollback_run`], the same one as
-//! `emuwiz-cli retroarch-cheat-rollback`), exact-match rule included. This
-//! module only picks the Cheat Finder's records and says why one cannot be
-//! undone, from what is actually in the file now.
+//! `emuwiz-cli retroarch-cheat-rollback`), exact-match rule included.
+//!
+//! RetroArch rewrites its cheat file whenever a game closes, so after a play
+//! session the file is never the exact one any more. Undo then takes out only
+//! the cheats EmuWiz added ([`take_out`]): each must be found exactly once,
+//! and everything else in the file stays. That is an ordinary update through
+//! the same installer, with its own backup, journal and History entry. Undo in
+//! an emulator added later should follow the same rule.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::native_export::{self, CATALOGUE_SOURCE, describe_change, sha_hex};
+use super::code_export::same_code;
+use super::native_export::{
+    self, CATALOGUE_SOURCE, FileChange, StagedCht, describe_change, field, number, read_certain,
+    recounted, same_entries, sha_hex, write_staged,
+};
 use crate::patch_manager::{
     CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME, CHEAT_INSTALL_RUNS_DIRECTORY_NAME,
     CHEAT_ROLLBACK_RUNS_DIRECTORY_NAME, CheatDestinationAssessment, CheatHistoryEntry,
     CheatHistoryOptions, CheatInstallOutcome, CheatRollbackAvailability, CheatRollbackOptions,
-    CheatRollbackOutcome, discover_cheat_history, execute_cheat_rollback_run,
+    CheatRollbackOutcome, ChtEntry, discover_cheat_history, execute_cheat_rollback_run,
     parse_cheat_install_run,
 };
 
@@ -46,8 +55,153 @@ pub struct CheatFileRecord {
     pub did: Vec<String>,
     pub state: UndoState,
     pub why: Vec<String>,
+    /// The file changed since, so Undo takes out only what was added.
+    pub only_added: bool,
+    /// This record is itself such an Undo.
+    pub took_out: bool,
+    taken: Option<TakenOut>,
     installed_hash: Option<String>,
     observed_hash: Option<String>,
+}
+
+/// The file without the cheats one change added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TakenOut {
+    names: Vec<String>,
+    text: String,
+}
+
+/// What one change was made from, what it wrote, and the file now.
+struct Sides {
+    before: Option<Vec<u8>>,
+    written: Option<Vec<u8>>,
+    current: Vec<u8>,
+}
+
+/// Run ids of an Undo that took cheats out name the run they undo.
+const TOOK_OUT: &str = "cheat-undo-";
+
+fn run_mark(run_id: &str) -> String {
+    // Short, so the backup's file name is no longer than the first one's.
+    sha_hex(run_id.as_bytes())[..10].to_string()
+}
+
+/// Whether `now` is the cheat EmuWiz wrote as `ours`. On or off does not
+/// matter, nor do the settings RetroArch adds to every cheat it saves.
+fn same_cheat(ours: &ChtEntry, now: &ChtEntry) -> bool {
+    let code = |e: &ChtEntry| e.code.clone().unwrap_or_default();
+    let handler = |e: &ChtEntry| field(e, "handler").unwrap_or(0);
+    ours.description == now.description
+        && code(ours) == code(now)
+        && handler(ours) == handler(now)
+        && ours.extra_fields.iter().all(|(key, value)| {
+            now.extra_fields.iter().any(|(k, v)| {
+                k == key && (v == value || number(v).is_some_and(|n| number(value) == Some(n)))
+            })
+        })
+}
+
+/// It may be our cheat after someone changed it.
+fn resembles(ours: &ChtEntry, now: &ChtEntry) -> bool {
+    let code = |e: &ChtEntry| same_code(e.code.as_deref().unwrap_or_default());
+    // A memory cheat has no code, only its address.
+    let address = |e: &ChtEntry| {
+        field(e, "address").filter(|_| field(e, "handler").is_some_and(|handler| handler != 0))
+    };
+    ours.description == now.description
+        || (!code(ours).is_empty() && code(ours) == code(now))
+        || (address(ours).is_some() && address(ours) == address(now))
+}
+
+/// The file as it is now without the cheats this change added, everything else
+/// kept line for line. `None` when none of them is in it any more.
+fn take_out(sides: &Sides) -> Result<Option<TakenOut>, String> {
+    let (Some(before), Some(written)) = (&sides.before, &sides.written) else {
+        return Err("EmuWiz's own copy of the change is missing or was altered".into());
+    };
+    let unknown = |_| "what EmuWiz added could not be read back".to_string();
+    let before = read_certain(before).map_err(unknown)?;
+    let written = read_certain(written).map_err(unknown)?;
+    let kept = before.entries.len();
+    if !same_entries(&before.entries, &written.entries) || written.entries.len() == kept {
+        return Err("this change did not only add cheats".into());
+    }
+    let now = read_certain(&sides.current)
+        .map_err(|why| format!("the file there now cannot be read with certainty ({why})"))?;
+    let mut out: Vec<&ChtEntry> = Vec::new();
+    for ours in &written.entries[kept..] {
+        let name = ours.effective_description();
+        let mut found = now.entries.iter().filter(|e| same_cheat(ours, e));
+        match (found.next(), found.next()) {
+            (Some(e), None) if out.iter().all(|o| o.index != e.index) => out.push(e),
+            (Some(_), _) => return Err(format!("\"{name}\" is in the file more than once")),
+            (None, _) if now.entries.iter().any(|e| resembles(ours, e)) => {
+                return Err(format!("\"{name}\" was changed since it was added"));
+            }
+            (None, _) => {}
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    let gone = |index: u32| out.iter().any(|e| e.index == index);
+    let left: Vec<&ChtEntry> = now.entries.iter().filter(|e| !gone(e.index)).collect();
+    let mut text = String::with_capacity(sides.current.len());
+    let current = std::str::from_utf8(&sides.current).map_err(|e| e.to_string())?;
+    let mut counted = false;
+    for line in current.split_inclusive('\n') {
+        if let Some(new) = recounted(line, left.len()).filter(|_| !counted) {
+            text.push_str(&new);
+            counted = true;
+            continue;
+        }
+        let Some((lead, index, rest)) = entry_line(line) else {
+            text.push_str(line);
+            continue;
+        };
+        if !gone(index) {
+            let earlier = out.iter().filter(|e| e.index < index).count() as u32;
+            text.push_str(&format!("{lead}cheat{}{rest}", index - earlier));
+        }
+    }
+    // It must read back as every other cheat unchanged, and nothing else.
+    let same = |a: &ChtEntry, b: &ChtEntry| {
+        let values = |e: &ChtEntry| {
+            e.source_fields
+                .iter()
+                .map(|f| (f.value.clone(), f.full_value_sha256))
+                .collect::<Vec<_>>()
+        };
+        a.description == b.description
+            && a.code == b.code
+            && a.enabled_by_default == b.enabled_by_default
+            && a.extra_fields == b.extra_fields
+            && values(a) == values(b)
+    };
+    let good = counted
+        && read_certain(text.as_bytes()).is_ok_and(|new| {
+            new.declared_count == u32::try_from(left.len()).ok()
+                && new.global_fields == now.global_fields
+                && new.preserved_comments == now.preserved_comments
+                && new.entries.len() == left.len()
+                && left.iter().zip(&new.entries).all(|(a, b)| same(a, b))
+        });
+    if !good {
+        return Err("the file without it could not be checked".into());
+    }
+    let names = out.iter().map(|e| e.effective_description()).collect();
+    Ok(Some(TakenOut { names, text }))
+}
+
+/// A `cheat<N>_…` line as what comes before it, `N`, and the rest.
+fn entry_line(line: &str) -> Option<(&str, u32, &str)> {
+    let start = line.len() - line.trim_start().len();
+    let after = line[start..].strip_prefix("cheat")?;
+    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = &after[digits..];
+    let index = after[..digits].parse().ok()?;
+    rest.starts_with('_')
+        .then_some((&line[..start], index, rest))
 }
 
 fn options(data_dir: &Path) -> CheatHistoryOptions {
@@ -83,7 +237,9 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
         .map(|w| format!("{}: {}", w.path.display, w.message))
         .collect();
     let mut out: Vec<CheatFileRecord> = Vec::new();
-    let mut now: Vec<Option<(Vec<u8>, Vec<u8>)>> = Vec::new();
+    let mut now: Vec<Option<Sides>> = Vec::new();
+    // Runs whose cheats a later Undo took out, unless that was undone too.
+    let mut taken_out: Vec<String> = Vec::new();
     for j in &report.entries {
         if j.catalogue_source != CATALOGUE_SOURCE || j.dry_run {
             continue;
@@ -101,18 +257,28 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
         let update = e.original_outcome == CheatInstallOutcome::ReplacedWithBackup;
         let copy = written(data_dir, e);
         let mut did = Vec::new();
-        if let Some(new) = &copy {
-            // `cheats = 0` stands for "no file before".
-            let before = match (&e.backup_path, update) {
-                (Some(b), true) if !b.lossy => {
-                    read_known(Path::new(&b.display), e.previous_hash.as_deref())
-                }
-                (_, false) => Some(b"cheats = 0\n".to_vec()),
-                _ => None,
-            };
-            if let Some(before) = before {
-                did = describe_change(&before, new).lines;
+        // `cheats = 0` stands for "no file before".
+        let before = match (&e.backup_path, update) {
+            (Some(b), true) if !b.lossy => {
+                read_known(Path::new(&b.display), e.previous_hash.as_deref())
             }
+            (_, false) => Some(b"cheats = 0\n".to_vec()),
+            _ => None,
+        };
+        if let (Some(before), Some(new)) = (&before, &copy) {
+            did = describe_change(before, new).lines;
+        }
+        let took_out = j.run_id.starts_with(TOOK_OUT);
+        if took_out
+            && update
+            // Undone again, or stopped before it changed anything.
+            && !matches!(
+                e.rollback_availability,
+                CheatRollbackAvailability::AlreadyCompleted | CheatRollbackAvailability::Unnecessary
+            )
+            && let Some((_, mark)) = j.run_id.rsplit_once('-')
+        {
+            taken_out.push(mark.to_string());
         }
         let (state, why) = match e.rollback_availability {
             CheatRollbackAvailability::Available => (UndoState::Available, Vec::new()),
@@ -145,7 +311,11 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
         let sides = (state == UndoState::Refused && why.is_empty())
             .then(|| {
                 let current = read_known(&destination, e.destination_observed_hash.as_deref())?;
-                Some((copy?, current))
+                Some(Sides {
+                    before,
+                    written: copy,
+                    current,
+                })
             })
             .flatten();
         now.push(sides);
@@ -165,37 +335,94 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             did,
             state,
             why,
+            only_added: false,
+            took_out,
+            taken: None,
             installed_hash: e.installed_hash.clone(),
             observed_hash: e.destination_observed_hash.clone(),
         });
     }
+    let was_taken_out =
+        |r: &CheatFileRecord| !r.took_out && taken_out.contains(&run_mark(&r.run_id));
+    let already = |r: &mut CheatFileRecord| {
+        r.state = UndoState::AlreadyUndone;
+        r.why.clear();
+    };
     for i in 0..out.len() {
+        if was_taken_out(&out[i]) && out[i].state != UndoState::Available {
+            // Unless it is in the file again: RetroArch, started during the
+            // Undo, can write it back.
+            match now[i].as_ref().map(take_out) {
+                Some(Ok(Some(_))) => {}
+                _ => {
+                    already(&mut out[i]);
+                    continue;
+                }
+            }
+        }
         if out[i].state != UndoState::Refused || !out[i].why.is_empty() {
             continue;
         }
         let by_emuwiz = out.iter().enumerate().any(|(k, o)| {
             k != i
+                && (!o.took_out || out[i].took_out)
+                && !o.only_added
                 && o.destination == out[i].destination
                 && o.state == UndoState::Available
                 && o.installed_hash.is_some()
                 && o.installed_hash == out[i].observed_hash
         });
-        out[i].why = if by_emuwiz {
-            vec!["A later EmuWiz update changed this file. Undo that one first.".to_string()]
-        } else {
-            refusal(now[i].take())
-        };
+        if by_emuwiz {
+            out[i].why =
+                vec!["A later EmuWiz update changed this file. Undo that one first.".to_string()];
+            continue;
+        }
+        if out[i].took_out {
+            out[i].why = vec![
+                "The file has changed since, so it is left as it is now. To have the cheat back, \
+                 add it again."
+                    .to_string(),
+            ];
+            continue;
+        }
+        let sides = now[i].take();
+        match sides.as_ref().map(take_out) {
+            Some(Ok(Some(taken))) => {
+                out[i].state = UndoState::Available;
+                out[i].only_added = true;
+                out[i].why = vec![
+                    "The file has changed since; RetroArch saves it whenever a game closes. Undo \
+                     takes out only what EmuWiz added and keeps everything else."
+                        .to_string(),
+                ];
+                out[i].taken = Some(taken);
+            }
+            Some(Ok(None)) => {
+                out[i].state = UndoState::NothingToUndo;
+                out[i].why = vec!["What EmuWiz added is not in the file any more.".to_string()];
+            }
+            Some(Err(why)) => out[i].why = refusal(sides, &why),
+            None => out[i].why = refusal(None, ""),
+        }
     }
     // Times are whole seconds; run ids carry the order within one.
     out.sort_by(|a, b| (b.at, &b.run_id).cmp(&(a.at, &a.run_id)));
     // Two records whose files are byte-identical both match: newest first,
     // so an Undo always goes back one step (found in the live run).
     for i in 0..out.len() {
-        let newer = out[..i]
-            .iter()
-            .any(|o| o.state == UndoState::Available && o.destination == out[i].destination);
-        if newer && out[i].state == UndoState::Available {
+        let newer = out[..i].iter().any(|o| {
+            o.state == UndoState::Available
+                && (!o.took_out || out[i].took_out)
+                && o.destination == out[i].destination
+                // Taking out one change's cheats does not depend on another's.
+                && (!(o.only_added || out[i].only_added)
+                    || o.did.iter().any(|line| out[i].did.contains(line)))
+        });
+        if newer && out[i].state == UndoState::Available && was_taken_out(&out[i]) {
+            already(&mut out[i]);
+        } else if newer && out[i].state == UndoState::Available {
             out[i].state = UndoState::Refused;
+            out[i].only_added = false;
             out[i].why =
                 vec!["A later EmuWiz change made this file. Undo that one first.".to_string()];
         }
@@ -203,8 +430,8 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
     (out, warnings)
 }
 
-fn refusal(sides: Option<(Vec<u8>, Vec<u8>)>) -> Vec<String> {
-    let Some((recorded, current)) = sides else {
+fn refusal(sides: Option<Sides>, reason: &str) -> Vec<String> {
+    let Some((Some(recorded), current)) = sides.map(|s| (s.written, s.current)) else {
         return vec![
             "The file is not the one EmuWiz wrote, so it is left exactly as it is. What changed \
              could not be worked out."
@@ -221,7 +448,9 @@ fn refusal(sides: Option<(Vec<u8>, Vec<u8>)>) -> Vec<String> {
             .to_string()
     }];
     why.extend(change.lines);
-    why.push("Undo only ever works on the exact file EmuWiz wrote, so nothing is changed.".into());
+    why.push(format!(
+        "Undo cannot be sure which cheat to take out: {reason}. Nothing is changed."
+    ));
     why
 }
 
@@ -261,6 +490,9 @@ pub fn undo(
     let now = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
+    if record.only_added {
+        return undo_added(data_dir, &record, target_root, now, idle);
+    }
     let run = |dry_run: bool| {
         execute_cheat_rollback_run(
             &record.journal,
@@ -283,7 +515,7 @@ pub fn undo(
             again
                 .into_iter()
                 .find(|r| r.run_id == run_id)
-                .filter(|r| !r.why.is_empty())
+                .filter(|r| r.state == UndoState::Refused && !r.why.is_empty())
                 .map_or_else(
                     || "the file changed, so nothing was undone".to_string(),
                     |r| r.why.join(" "),
@@ -332,6 +564,66 @@ pub fn undo(
         None => Ok(said),
         Some(e) => Ok(format!("{said} But its record could not be completed: {e}")),
     }
+}
+
+/// Takes out only what `record` added, from the file exactly as it was when the
+/// record was read (the installer refuses any other), backed up and recorded.
+fn undo_added(
+    data_dir: &Path,
+    record: &CheatFileRecord,
+    target_root: &Path,
+    now: std::time::Duration,
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<String, String> {
+    let name = |path: Option<&Path>| Some(path?.file_name()?.to_str()?.to_string());
+    let (Some(folder), Some(file_name), Some(taken), Some(current)) = (
+        name(record.destination.parent()),
+        name(Some(&record.destination)),
+        &record.taken,
+        &record.observed_hash,
+    ) else {
+        return Err("this change's record is not complete".into());
+    };
+    if record.destination != target_root.join(&folder).join(&file_name) {
+        return Err("this change's file is not in RetroArch's cheat folder".into());
+    }
+    let run_id = format!(
+        "{TOOK_OUT}{:x}-{}",
+        now.as_nanos(),
+        run_mark(&record.run_id)
+    );
+    let staged = StagedCht {
+        file_name: &file_name,
+        destination: &record.destination,
+        text: &taken.text,
+        // The folder is the one the file is in already.
+        platform: None,
+        emulator: "retroarch",
+        cheats: taken.names.len(),
+        change: FileChange::Update(current.clone()),
+        game_sha256: None,
+        evidence: format!("undo of {}", record.run_id),
+    };
+    let into = (target_root, folder.as_str());
+    write_staged(staged, into, data_dir, (&run_id, now.as_secs()), idle)?;
+    let said = format!(
+        "Undone: {} was taken out. Everything else in {} was kept, and the file was backed up \
+         first.",
+        taken
+            .names
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect::<Vec<_>>()
+            .join(", "),
+        record.destination.display()
+    );
+    Ok(match idle(target_root) {
+        Ok(()) => said,
+        Err(_) => format!(
+            "{said} But RetroArch was started meanwhile and may write its own version back when \
+             it closes; check the file then."
+        ),
+    })
 }
 
 /// For the CLI rollback: `Err` when `journal` is a Cheat Finder record and

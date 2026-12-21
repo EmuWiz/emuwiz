@@ -392,6 +392,64 @@ fn disc_in_playlist(playlist: &Path, game: &str) -> Result<PathBuf, String> {
 
 const ARCHIVE_SUFFIXES: [&str; 3] = ["rar", "tar", "gz"];
 
+/// The player's game as a plain file, ready to be checked.
+pub(super) struct OpenedGame {
+    path: PathBuf,
+    /// The playlist it came from, when the game is on several discs.
+    playlist: Option<PathBuf>,
+    /// Keeps a game taken out of an archive available.
+    _staged: Option<archivefs_core::zip_cartridge_stage::StagedCartridge>,
+}
+
+impl OpenedGame {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file the emulator is given when the game is played.
+    pub(super) fn played_as(&self) -> &Path {
+        self.playlist.as_deref().unwrap_or(&self.path)
+    }
+}
+
+/// Opens the player's copy: the right disc of a playlist, or the one game in a
+/// ZIP (taken out into a private temporary folder) or 7z (read through a
+/// read-only mount). Goes away when the result is dropped; the copy itself is
+/// only read.
+pub(super) fn open_game(entry: &KnownDiscovery, file: &Path) -> Result<OpenedGame, String> {
+    let extension = |path: &Path| {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default()
+    };
+    let playlist = (extension(file) == "m3u").then(|| file.to_path_buf());
+    let path = match &playlist {
+        Some(playlist) => disc_in_playlist(playlist, &entry.game)?,
+        None => file.to_path_buf(),
+    };
+    let kind = extension(&path);
+    if kind == "zip" || kind == "7z" {
+        let staged = archivefs_core::research_launch::stage_zipped_game(&entry.system, &path)?;
+        return Ok(OpenedGame {
+            path: staged.path().to_path_buf(),
+            playlist,
+            _staged: Some(staged),
+        });
+    }
+    if ARCHIVE_SUFFIXES.contains(&kind.as_str()) {
+        return Err(format!(
+            "EmuWiz needs the plain game file, and this copy is inside a .{kind} archive. \
+             Extract the game next to it (or use the unpacked copy), then try again."
+        ));
+    }
+    Ok(OpenedGame {
+        path,
+        playlist,
+        _staged: None,
+    })
+}
+
 pub(super) fn run(
     entry: &KnownDiscovery,
     rom: &Path,
@@ -406,43 +464,15 @@ pub(super) fn run(
     };
     let arcade = launch.core == EXPLORE_MAME;
     // MAME reads its own archives; every other emulator needs the plain file.
-    let disc;
-    let rom = if rom
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
-    {
-        match disc_in_playlist(rom, &entry.game) {
-            Ok(path) => {
-                disc = path;
-                disc.as_path()
-            }
+    let opened = if arcade {
+        None
+    } else {
+        match open_game(entry, rom) {
+            Ok(opened) => Some(opened),
             Err(why) => return fail(why),
         }
-    } else {
-        rom
     };
-    let extension = rom
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    // A game in a ZIP is taken out into a private temporary folder, and one in
-    // a 7z is read through a read-only mount; either only until the session has
-    // its own copy.
-    let mut staged = None;
-    let rom: &Path = if !arcade && (extension == "zip" || extension == "7z") {
-        match archivefs_core::research_launch::stage_zipped_game(&entry.system, rom) {
-            Ok(copy) => staged.insert(copy).path(),
-            Err(message) => return fail(message),
-        }
-    } else if !arcade && ARCHIVE_SUFFIXES.contains(&extension.as_str()) {
-        return fail(format!(
-            "Explore needs the plain game file, and this copy is inside a .{extension} archive. \
-             Extract the game next to it (or use the unpacked copy), then try again."
-        ));
-    } else {
-        rom
-    };
+    let rom = opened.as_ref().map_or(rom, OpenedGame::path);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let Some(parent) = session_parent(home.as_deref(), &fail) else {
         return;
@@ -519,7 +549,7 @@ pub(super) fn run(
     };
     // The session now holds its own copy. Removing this one before the emulator
     // starts means a killed EmuWiz cannot leave it behind.
-    drop(staged);
+    drop(opened);
     play(&parent, &prepared, &[], say);
 }
 

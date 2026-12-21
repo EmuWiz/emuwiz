@@ -425,6 +425,51 @@ pub(super) fn check(env: &EnvSnapshot, job: &Job, cancel: &AtomicBool) -> Outcom
     }
 }
 
+/// The emulator a game would be played in, as Play decides it. Not known when
+/// nothing is settled yet or the answer needs the game to be selected.
+pub(super) fn plays_in(
+    env: Option<&EnvSnapshot>,
+    job: Option<&Job>,
+) -> archivefs_core::cheat_finder::code_export::PlaysIn {
+    use archivefs_core::cheat_finder::code_export::PlaysIn;
+    use archivefs_core::launch::LaunchTarget;
+    let (Some(env), Some(job)) = (env, job) else {
+        return PlaysIn::NotKnown;
+    };
+    if selection_bound_platform(&job.catalogue_platform, &job.archive.absolute_path) {
+        return PlaysIn::NotKnown;
+    }
+    let input = crate::storage_gate::waiting(|| build_input(env, job, &AtomicBool::new(false)));
+    let Ok((crate::launch_readiness_page::LaunchReadinessInput::Plan { plan, .. }, _)) = &input
+    else {
+        return PlaysIn::NotKnown;
+    };
+    match super::launch_readiness_summary::selected_candidate(plan).map(|c| &c.target) {
+        Some(LaunchTarget::RetroArchCore {
+            core_stem, profile, ..
+        }) => {
+            // Cheats go into the one RetroArch setup this finds; it must be
+            // the one Play starts.
+            let writes_to = env.retroarch.as_ref().and_then(|discovery| {
+                archivefs_core::patch_manager::resolve_retroarch_cheat_setup_profile(
+                    discovery, None,
+                )
+                .ok()
+            });
+            match writes_to {
+                Some(p)
+                    if (p.installation_type, p.scope) != (profile.profile_kind, profile.scope) =>
+                {
+                    PlaysIn::OtherRetroArch
+                }
+                _ => PlaysIn::Core(core_stem.clone()),
+            }
+        }
+        Some(LaunchTarget::Standalone { adapter_id, .. }) => PlaysIn::Other(adapter_id.to_string()),
+        None => PlaysIn::NotKnown,
+    }
+}
+
 /// The readiness input a background check plans from: the same sources and
 /// builder the selected game uses, from this job's file and the snapshot.
 /// `Err` carries the outcome when nothing honest can be said (unreadable or
