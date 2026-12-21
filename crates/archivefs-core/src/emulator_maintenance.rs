@@ -548,6 +548,13 @@ impl AptPreview {
             && self.rollback_available
     }
 
+    /// Whether the confirmation may be accepted: never with removals, and
+    /// without a rollback only after the player ticked that they understand.
+    #[must_use]
+    pub fn may_install(&self, accepted_no_rollback: bool) -> bool {
+        self.removed.is_empty() && (self.rollback_available || accepted_no_rollback)
+    }
+
     /// The part of the preview an approval covers: what will change.
     fn same_change_as(&self, other: &Self) -> bool {
         self.package == other.package
@@ -1059,6 +1066,37 @@ pub fn latest_scheduled_report() -> Option<std::sync::Arc<ScheduledReport>> {
 /// Retry delay after a check that reached nothing.
 const OFFLINE_RETRY_SECS: u64 = 3600;
 
+/// Installs the automatic Flatpak entries of `plan`, one at a time. The
+/// preferences are read from `prefs_file` again before each install, so an
+/// opt-out, a pin, or automatic installs switched off while earlier ones ran
+/// (or while the check was running) are respected. Returns (installed,
+/// failed-or-refused) emulator names.
+pub fn apply_scheduled_plan(
+    r: &dyn CommandRunner,
+    plan: &[PlannedUpdate],
+    prefs_file: &Path,
+    record_dir: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let (mut installed, mut failed) = (Vec::new(), Vec::new());
+    for item in plan.iter().filter(|p| p.automatic) {
+        let UpdateLane::FlatpakUser { app_id } = &item.lane else {
+            continue;
+        };
+        let fresh = MaintenancePrefs::load(prefs_file);
+        let trigger = UpdateTrigger::Automatic {
+            prefs: &fresh,
+            emulator: &item.emulator,
+            to_version: &item.to,
+        };
+        match flatpak_update_user_with(r, app_id, &item.emulator, record_dir, trigger) {
+            Ok(rec) if rec.from_commit != rec.to_commit => installed.push(item.emulator.clone()),
+            Ok(_) => {}
+            Err(e) => failed.push(format!("{}: {e}", item.emulator)),
+        }
+    }
+    (installed, failed)
+}
+
 /// One scheduled pass: check when due, install only what the saved
 /// preferences allow without asking (own Flatpaks, with Undo), publish the
 /// result. Blocking: run on a low-priority worker. Returns None when not due.
@@ -1087,28 +1125,10 @@ pub fn run_scheduled_maintenance(now: u64) -> Option<std::sync::Arc<ScheduledRep
         let _ = MaintenancePrefs::update(&prefs_file, |p| p.last_check_unix = retry_from);
     }
     let plan = bulk_update_plan(&rows, &prefs);
-    let (mut installed, mut failed) = (Vec::new(), Vec::new());
-    if let Some(dir) = default_record_dir() {
-        for item in plan.iter().filter(|p| p.automatic) {
-            if let UpdateLane::FlatpakUser { app_id } = &item.lane {
-                // The preferences are read again for each install: a change
-                // made while earlier ones ran (an opt-out, a pin) counts.
-                let fresh = MaintenancePrefs::load(&prefs_file);
-                let trigger = UpdateTrigger::Automatic {
-                    prefs: &fresh,
-                    emulator: &item.emulator,
-                    to_version: &item.to,
-                };
-                match flatpak_update_user(app_id, &item.emulator, &dir, trigger) {
-                    Ok(rec) if rec.from_commit != rec.to_commit => {
-                        installed.push(item.emulator.clone())
-                    }
-                    Ok(_) => {}
-                    Err(e) => failed.push(format!("{}: {e}", item.emulator)),
-                }
-            }
-        }
-    }
+    let (installed, failed) = match default_record_dir() {
+        Some(dir) => apply_scheduled_plan(&SystemRunner, &plan, &prefs_file, &dir),
+        None => (Vec::new(), Vec::new()),
+    };
     let report = std::sync::Arc::new(ScheduledReport {
         checked_unix: now,
         rows,
@@ -2227,6 +2247,163 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    fn killed_update_fake(reads: Vec<Result<String, String>>) -> Fake {
+        let fake = flatpak_fake(reads, &c('b'));
+        fake.script
+            .lock()
+            .unwrap()
+            .retain(|(_, prefix, _)| prefix != "update");
+        fake.on("flatpak", "update", vec![Err("killed".into())])
+    }
+
+    fn calls_that_change(fake: &Fake) -> usize {
+        fake.calls()
+            .iter()
+            .filter(|l| l.contains("update --user"))
+            .count()
+    }
+
+    #[test]
+    fn killed_before_deployment_keeps_the_old_build_and_put_back_is_safe_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        // The run dies during the update; the commit then cannot be read by it.
+        let fake = killed_update_fake(vec![Ok(c('a')), Err("process gone".into())]);
+        let err = flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+            .unwrap_err();
+        assert!(err.contains("marker was kept"), "{err}");
+        let pending = pending_flatpak_updates(dir.path());
+        assert_eq!(pending.len(), 1);
+        assert!(latest_flatpak_records(dir.path()).is_empty());
+        // The next update is blocked while the marker stands.
+        let blocked = flatpak_fake(vec![Ok(c('a'))], &c('b'));
+        assert!(
+            flatpak_update_user_with(&blocked, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+                .is_err()
+        );
+        assert_eq!(calls_that_change(&blocked), 0);
+        // Put back: still the old build, so nothing is changed; twice is fine.
+        let put_back = flatpak_fake(vec![Ok(c('a'))], &c('b'));
+        flatpak_restore_pending_with(&put_back, &pending[0], dir.path()).unwrap();
+        flatpak_restore_pending_with(&put_back, &pending[0], dir.path()).unwrap();
+        assert_eq!(calls_that_change(&put_back), 0);
+        assert!(pending_flatpak_updates(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn killed_after_deployment_is_put_back_to_the_old_build_once_and_twice_is_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = killed_update_fake(vec![Ok(c('a')), Err("process gone".into())]);
+        let _ = flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User);
+        let pending = pending_flatpak_updates(dir.path());
+        assert_eq!(pending.len(), 1, "the marker survives the kill");
+        // The new build had in fact been deployed: it reads b, then a again
+        // once put back.
+        let put_back = flatpak_fake(vec![Ok(c('b')), Ok(c('a'))], &c('b'));
+        flatpak_restore_pending_with(&put_back, &pending[0], dir.path()).unwrap();
+        assert_eq!(calls_that_change(&put_back), 1, "restored exactly once");
+        assert!(
+            put_back
+                .calls()
+                .iter()
+                .any(|l| l.contains(&format!("--commit={}", c('a'))))
+        );
+        assert!(pending_flatpak_updates(dir.path()).is_empty());
+        // A second Put back (a double click, a restart) changes nothing more.
+        flatpak_restore_pending_with(&put_back, &pending[0], dir.path()).unwrap();
+        assert_eq!(calls_that_change(&put_back), 1);
+    }
+
+    fn planned(name: &str, app: &str) -> PlannedUpdate {
+        PlannedUpdate {
+            emulator: name.into(),
+            executable_path: PathBuf::from("/x"),
+            from: Some("1.0".into()),
+            to: "2.0".into(),
+            lane: UpdateLane::FlatpakUser { app_id: app.into() },
+            automatic: true,
+        }
+    }
+
+    #[test]
+    fn a_scheduled_pass_installs_what_the_saved_settings_still_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        MaintenancePrefs::update(&prefs, |p| p.auto_install = true).unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        let (done, failed) =
+            apply_scheduled_plan(&fake, &[planned("Y", "app.x.Y")], &prefs, dir.path());
+        assert_eq!((done, failed), (vec!["Y".to_string()], Vec::new()));
+        assert_eq!(latest_flatpak_records(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_scheduled_pass_respects_an_opt_out_saved_while_it_was_checking() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        MaintenancePrefs::update(&prefs, |p| p.auto_install = true).unwrap();
+        // The plan was made with the emulator allowed; then the person opts out.
+        MaintenancePrefs::update(&prefs, |p| {
+            p.opted_out.insert("Y".into());
+        })
+        .unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        let (done, failed) =
+            apply_scheduled_plan(&fake, &[planned("Y", "app.x.Y")], &prefs, dir.path());
+        assert!(done.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert_eq!(calls_that_change(&fake), 0, "nothing was installed");
+    }
+
+    #[test]
+    fn a_scheduled_pass_respects_automatic_install_switched_off_during_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        MaintenancePrefs::update(&prefs, |p| p.auto_install = true).unwrap();
+        MaintenancePrefs::update(&prefs, |p| p.auto_install = false).unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        let plan = [planned("Y", "app.x.Y"), planned("Z", "app.x.Z")];
+        let (done, _) = apply_scheduled_plan(&fake, &plan, &prefs, dir.path());
+        assert!(done.is_empty());
+        assert_eq!(calls_that_change(&fake), 0);
+    }
+
+    #[test]
+    fn a_scheduled_pass_respects_a_rollback_pin_made_during_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        MaintenancePrefs::update(&prefs, |p| {
+            p.auto_install = true;
+            p.hold_after_rollback("Y", "2.0");
+        })
+        .unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        let (done, failed) =
+            apply_scheduled_plan(&fake, &[planned("Y", "app.x.Y")], &prefs, dir.path());
+        assert!(done.is_empty() && failed.len() == 1);
+        assert_eq!(calls_that_change(&fake), 0);
+    }
+
+    #[test]
+    fn an_apt_confirmation_blocks_removals_and_needs_a_ticked_box_without_rollback() {
+        let with_rollback = AptPreview {
+            package: "vice".into(),
+            rollback_available: true,
+            ..AptPreview::default()
+        };
+        assert!(with_rollback.may_install(false));
+        let without = AptPreview {
+            rollback_available: false,
+            ..with_rollback.clone()
+        };
+        assert!(!without.may_install(false), "no promise of a rollback");
+        assert!(without.may_install(true), "accepted by the person");
+        let removes = AptPreview {
+            removed: vec!["libfoo".into()],
+            ..with_rollback
+        };
+        assert!(!removes.may_install(true), "removals are never accepted");
     }
 
     #[test]

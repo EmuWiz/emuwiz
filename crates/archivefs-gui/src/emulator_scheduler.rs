@@ -14,7 +14,19 @@ const LOOK_EVERY: Duration = Duration::from_secs(300);
 /// Nothing runs for this long after launch, so start-up stays quick.
 const STARTUP_GRACE: Duration = Duration::from_secs(90);
 
+type Job = fn(u64) -> Option<std::sync::Arc<maint::ScheduledReport>>;
+
+fn saved_schedule_is_due(now: u64) -> bool {
+    maint::MaintenancePrefs::default_path()
+        .map(|p| maint::MaintenancePrefs::load(&p).check_due(now))
+        .unwrap_or(false)
+}
+
 pub(crate) struct EmulatorScheduler {
+    /// What a due pass runs (replaceable in tests).
+    job: Job,
+    /// Whether the saved schedule says a pass is due (replaceable in tests).
+    due: fn(u64) -> bool,
     started: Instant,
     last_look: Option<Instant>,
     worker: Option<mpsc::Receiver<Option<std::sync::Arc<maint::ScheduledReport>>>>,
@@ -23,6 +35,8 @@ pub(crate) struct EmulatorScheduler {
 impl Default for EmulatorScheduler {
     fn default() -> Self {
         Self {
+            job: maint::run_scheduled_maintenance,
+            due: saved_schedule_is_due,
             started: Instant::now(),
             last_look: None,
             worker: None,
@@ -31,6 +45,25 @@ impl Default for EmulatorScheduler {
 }
 
 impl EmulatorScheduler {
+    /// A scheduler past its start-up grace whose schedule is always due and
+    /// whose pass is `job`.
+    #[cfg(test)]
+    pub(crate) fn for_test(job: Job) -> Self {
+        Self {
+            job,
+            due: |_| true,
+            started: Instant::now() - STARTUP_GRACE - Duration::from_secs(1),
+            last_look: None,
+            worker: None,
+        }
+    }
+
+    /// True while a pass is running on its worker.
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.worker.is_some()
+    }
+
     /// Not during start-up, not while a game or library work is running, and
     /// not more often than every few minutes.
     fn may_look(&self, hold_off: bool) -> bool {
@@ -71,16 +104,14 @@ impl EmulatorScheduler {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let due = maint::MaintenancePrefs::default_path()
-            .map(|p| maint::MaintenancePrefs::load(&p).check_due(now))
-            .unwrap_or(false);
-        if due {
+        if (self.due)(now) {
             let (tx, rx) = mpsc::channel();
             let repaint = ctx.clone();
+            let job = self.job;
             let _ = std::thread::Builder::new()
                 .name("emulator-maintenance".into())
                 .spawn(move || {
-                    let _ = tx.send(maint::run_scheduled_maintenance(now));
+                    let _ = tx.send(job(now));
                     repaint.request_repaint();
                 });
             self.worker = Some(rx);

@@ -531,6 +531,9 @@ pub(super) struct App {
     filter: Filter,
     collections: collections::State,
     bulk_setup: emulator_bulk_setup::BulkSetup,
+    /// Scheduled emulator maintenance: owned here, not by a page, so it runs
+    /// whichever page is showing (and before any native page was opened).
+    emulator_scheduler: crate::emulator_scheduler::EmulatorScheduler,
     one_per_game: one_per_game::State,
     game_rename: game_rename::State,
     rename_rule: rename_by_rule::RuleState,
@@ -740,6 +743,7 @@ impl App {
             indices: Vec::new(),
             filter: Filter::default(),
             bulk_setup: emulator_bulk_setup::BulkSetup::default(),
+            emulator_scheduler: Default::default(),
             collections: collections::State::with_database(
                 archivefs_core::default_database_path().ok(),
                 context.clone(),
@@ -1277,6 +1281,25 @@ impl App {
             .as_ref()
             .is_some_and(|workflows| !workflows.app.native_writers_idle())
     }
+    /// Every frame, whatever page is showing: runs the saved maintenance
+    /// schedule on a worker, waiting while a game or library work is running.
+    fn tick_emulator_maintenance(&mut self, context: &egui::Context) {
+        let hold_off = self
+            .native_workflows
+            .as_ref()
+            .is_some_and(|w| w.maintenance_hold_off());
+        if let Some(summary) = self.emulator_scheduler.tick(context, hold_off) {
+            let job = self.activity.queue(
+                "Emulator maintenance",
+                routes::Route::Section(routes::Section::Emulators),
+                false,
+            );
+            self.activity.not_library_work(job);
+            self.activity.start(job);
+            self.activity.finish(job, summary, None);
+        }
+    }
+
     fn refresh_environment(&mut self, context: &egui::Context) {
         if self.environment_job.is_some() {
             return;
@@ -3478,6 +3501,7 @@ impl eframe::App for App {
         // read and its slot emptied.
         self.poll_finder_and_report();
         self.poll_library_repair();
+        self.tick_emulator_maintenance(ui.ctx());
         let mut reload_library = false;
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {

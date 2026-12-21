@@ -630,14 +630,26 @@ impl EmulatorInventoryPageState {
                         );
                     });
                     ui.label(format!(
-                        "Installed {}  \u{2192}  Latest {}",
-                        result.installed_version.as_deref().unwrap_or("version unknown"),
-                        result.available_version.as_deref().unwrap_or("unknown")
+                        "You have {}  \u{2192}  newest is {}",
+                        result.installed_version.as_deref().unwrap_or("a version EmuWiz cannot read"),
+                        result.available_version.as_deref().unwrap_or("not known yet")
                     ));
-                    ui.small(result.executable_path.display().to_string());
-                    if let Some(warning) = &result.warning {
-                        ui.small(warning);
-                    }
+                    // Where the file is and why a check was uncertain are
+                    // for troubleshooting, not for the first glance.
+                    egui::CollapsingHeader::new("Advanced Details")
+                        .id_salt(("blue_update_details", &result.executable_path))
+                        .show(ui, |ui| {
+                            ui.small(format!("Program: {}", result.executable_path.display()));
+                            if let Some(warning) = &result.warning {
+                                ui.small(warning);
+                            }
+                            if let Some(manual) = row.as_ref().and_then(|r| r.manual.as_ref()) {
+                                ui.small(format!(
+                                    "Official download: {} ({}, {}).",
+                                    manual.url, manual.package_name, manual.arch
+                                ));
+                            }
+                        });
                     if result.status == UpdateStatus::UpdateAvailable {
                         self.maintenance_actions(ui, busy, result, intent);
                     }
@@ -661,12 +673,6 @@ impl EmulatorInventoryPageState {
                             }
                             Some(reason) => {
                                 ui.small(reason);
-                                if let Some(manual) = &row.manual {
-                                    ui.small(format!(
-                                        "Official download: {} ({}, {}).",
-                                        manual.url, manual.package_name, manual.arch
-                                    ));
-                                }
                             }
                         }
                     }

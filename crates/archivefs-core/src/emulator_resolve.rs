@@ -940,6 +940,54 @@ mod tests {
         assert_eq!(i.version.as_deref(), Some("2.6"));
     }
 
+    /// Launch, Save Centre, Cheats and Mods take their programs from the
+    /// launch resolver. The Setup inventory must show exactly those programs
+    /// at exactly those paths, drop none of them, and leave the player's
+    /// xemu-kvm choice alone beside an ordinary xemu.
+    #[test]
+    fn the_inventory_shows_every_program_the_launch_resolver_found_at_the_same_path() {
+        let mut inv = EmulatorInventory::default();
+        let images = vec![
+            (
+                "xemu".to_string(),
+                PathBuf::from("/home/u/bin/xemu-kvm"),
+                false,
+            ),
+            (
+                "xemu".to_string(),
+                PathBuf::from("/home/u/Applications/xemu/xemu-v0.8.0-x86_64.AppImage"),
+                false,
+            ),
+            (
+                "Cemu".to_string(),
+                PathBuf::from("/home/u/Applications/Cemu/Cemu-2.6-x86_64.AppImage"),
+                false,
+            ),
+        ];
+        let before = images.clone();
+        enrich_with(
+            &mut inv,
+            Some(Path::new("/home/u")),
+            &[],
+            &|_| None,
+            &images,
+            &|_| None,
+        );
+        assert_eq!(images, before, "the launch resolver's list is not altered");
+        let shown: Vec<_> = inv
+            .installations
+            .iter()
+            .map(|i| i.executable_path.clone())
+            .collect();
+        for (_, path, _) in &images {
+            assert!(
+                shown.contains(path),
+                "{} is missing from the inventory: {shown:?}",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn flatpak_wrapper_takes_the_flatpak_version_and_lane() {
         let dir = tempfile::tempdir().unwrap();

@@ -1260,6 +1260,67 @@ fn create_download_temporary(directory: &Path, binary: &str) -> Result<PathBuf, 
     ))
 }
 
+/// Finishes an install that was cut short between its two renames.
+///
+/// `install_validated_file` renames the verified program into place and then
+/// renames its provenance (`install.json`). A crash between the two leaves the
+/// new program with no current `install.json`, which a later install would
+/// treat as somebody else's program and refuse to touch (and "Clear this
+/// note" in bulk setup must never be able to cause that). The provenance is
+/// written and synced *before* the first rename, so it is still there under
+/// its temporary name. It is adopted only when the program on disk really has
+/// the SHA-256 it records; otherwise nothing is changed. Leftovers that do not
+/// match are removed only if they are EmuWiz's own temporary names.
+fn adopt_interrupted_install(directory: &Path, spec: &EmulatorDownloadSpec) -> bool {
+    let prefix = format!(".install-{}.json-", spec.id);
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    let leftovers: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .collect();
+    if leftovers.is_empty() {
+        return false;
+    }
+    let destination = directory.join(spec.installed_binary);
+    let on_disk = fs::symlink_metadata(&destination)
+        .ok()
+        .filter(|m| m.is_file() && !m.file_type().is_symlink())
+        .and_then(|_| {
+            let mut file = fs::File::open(&destination).ok()?;
+            let mut hash = Sha256::new();
+            io::copy(&mut file, &mut hash).ok()?;
+            Some(
+                hash.finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            )
+        });
+    let mut adopted = false;
+    for leftover in leftovers {
+        let matches = on_disk.as_ref().is_some_and(|digest| {
+            fs::read(&leftover)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<InstallProvenance>(&b).ok())
+                .is_some_and(|p| {
+                    p.emulator == spec.id
+                        && p.installed_path == spec.installed_binary
+                        && &p.sha256 == digest
+                })
+        });
+        if matches && !adopted {
+            adopted = fs::rename(&leftover, directory.join("install.json")).is_ok();
+        } else {
+            let _ = fs::remove_file(&leftover);
+        }
+    }
+    adopted
+}
+
 fn install_validated_file(
     directory: &Path,
     spec: &EmulatorDownloadSpec,
@@ -1269,6 +1330,9 @@ fn install_validated_file(
     upstream_digest: Option<&str>,
 ) -> Result<PathBuf, DownloadError> {
     let destination = directory.join(spec.installed_binary);
+    // A crash between the two renames below leaves the new program in place
+    // and its provenance beside it, not yet renamed: finish that first.
+    adopt_interrupted_install(directory, spec);
     match fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             return Err(DownloadError::Unsupported(
@@ -1821,6 +1885,51 @@ mod tests {
             install_appimage_at(root.path(), spec(), &image(), None),
             Err(DownloadError::Unsupported(_))
         ));
+        assert_eq!(
+            std::fs::read(directory.join(spec().installed_binary)).unwrap(),
+            b"user file"
+        );
+    }
+
+    /// A crash between the two renames of an install: the new program is in
+    /// place and its provenance is still under its temporary name.
+    #[test]
+    fn a_crash_between_the_two_renames_is_finished_by_the_next_install() {
+        let root = tempfile::tempdir().unwrap();
+        let first = install_appimage_at(root.path(), spec(), &image(), None).unwrap();
+        let directory = first.parent().unwrap().to_path_buf();
+        // Simulate the crash: provenance back under its temporary name.
+        std::fs::rename(
+            directory.join("install.json"),
+            directory.join(format!(".install-{}.json-4242", spec().id)),
+        )
+        .unwrap();
+        assert!(!is_emuwiz_managed(&directory));
+        // The next install does not refuse as "not ours"; it completes.
+        install_appimage_at(root.path(), spec(), &image(), None).unwrap();
+        assert!(directory.join("install.json").is_file());
+        assert!(
+            !std::fs::read_dir(&directory)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".install-"))
+        );
+    }
+
+    /// A user's own program with a stray temporary file that does not match
+    /// it is still never touched.
+    #[test]
+    fn a_stray_temporary_provenance_does_not_make_a_users_file_ours() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("emulators/pcsx2");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(spec().installed_binary), b"user file").unwrap();
+        std::fs::write(
+            directory.join(format!(".install-{}.json-1", spec().id)),
+            b"{}",
+        )
+        .unwrap();
+        assert!(install_appimage_at(root.path(), spec(), &image(), None).is_err());
         assert_eq!(
             std::fs::read(directory.join(spec().installed_binary)).unwrap(),
             b"user file"

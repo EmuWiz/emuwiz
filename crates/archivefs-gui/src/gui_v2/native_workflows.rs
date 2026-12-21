@@ -783,6 +783,11 @@ impl NativeWorkflows {
         self.app.source_action_available()
     }
 
+    /// A game or library work is running: scheduled maintenance waits.
+    pub(super) fn maintenance_hold_off(&self) -> bool {
+        self.launch_active() || !self.app.database_writers_idle()
+    }
+
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
         self.show_save_choice(context);
         self.show_disc_choice(context);
@@ -807,21 +812,6 @@ impl NativeWorkflows {
             .emulator_readiness
             .emulator_inventory_page
             .sync_blue(emulator_running);
-
-        // Scheduled emulator maintenance runs from here, whichever page is
-        // showing, and waits while a game or library work is running.
-        let hold_off =
-            emulator_running || self.launch_active() || !self.app.database_writers_idle();
-        if let Some(summary) = self.app.emulator_scheduler.tick(context, hold_off) {
-            let job = activity.queue(
-                "Emulator maintenance",
-                Route::Section(super::routes::Section::Emulators),
-                false,
-            );
-            activity.not_library_work(job);
-            activity.start(job);
-            activity.finish(job, summary, None);
-        }
 
         self.app.launch_standalone.show_disc_progress(context);
         let changed = self.app.launch_retroarch.poll()
