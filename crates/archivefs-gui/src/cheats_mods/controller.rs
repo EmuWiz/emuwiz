@@ -901,7 +901,17 @@ impl ArchiveFsApp {
                     None,
                 ),
                 CheatPreviewWork::RetroArch(request) => {
-                    match materialize_retroarch_shared_preview(&request) {
+                    let made = materialize_retroarch_shared_preview(&request).and_then(|made| {
+                        own_cheats_kept(&made.preview).map_err(|detail| {
+                            RetroArchMaterializationError {
+                                kind: RetroArchMaterializationErrorKind::PreviewFailed,
+                                path: None,
+                                detail,
+                            }
+                        })?;
+                        Ok(made)
+                    });
+                    match made {
                         Ok(materialized) => (
                             CheatPreviewOutcome::Ready(materialized.preview.clone()),
                             Some(materialized),
@@ -1941,6 +1951,11 @@ impl ArchiveFsApp {
                     staged: staged.clone(),
                     match_strength,
                 })?;
+                own_cheats_kept(&preview.report).map_err(|detail| CheatInstallPlanError {
+                    kind: CheatInstallPlanErrorKind::PreviewFailed,
+                    path: Some(destination.path.clone()),
+                    detail,
+                })?;
                 Ok::<_, CheatInstallPlanError>((preview, destination, staged, staging_root))
             })();
             let message = match response {
@@ -2679,8 +2694,7 @@ impl ArchiveFsApp {
             ),
         ));
         thread::spawn(move || {
-            let result = execute_shared_rollback(&preview, &options);
-            let _ = sender.send(Ok(result));
+            let _ = sender.send(execute_guarded_cheat_rollback(&preview, &options));
             context.request_repaint();
         });
     }
@@ -2907,8 +2921,7 @@ impl ArchiveFsApp {
                     return;
                 }
             }
-            let result = execute_shared_apply(&plan, &options);
-            let _ = sender.send(Ok(result));
+            let _ = sender.send(execute_guarded_cheat_apply(&plan, &options));
             context.request_repaint();
         });
     }
@@ -6629,6 +6642,13 @@ pub(crate) fn apply_pcsx2_pending_legacy_migration(
         outcome,
         legacy_migration_history_detail(&result),
     ))
+}
+
+/// A replacement that would lose the player's own RetroArch cheats is never
+/// offered for approval.
+fn own_cheats_kept(report: &SharedPreviewReport) -> Result<(), String> {
+    let history = default_shared_history_root().map_err(|error| error.detail)?;
+    archivefs_core::patch_manager::retroarch_preview_replaceable(report, &history)
 }
 
 fn legacy_migration_history_detail(result: &SharedApplyResult) -> String {
