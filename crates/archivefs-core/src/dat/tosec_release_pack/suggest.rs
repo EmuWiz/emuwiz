@@ -623,9 +623,17 @@ impl PackRefresh {
 /// that is not connected leaves an empty folder), rather than saving it. Never
 /// touches any DAT file.
 pub fn refresh_pack(pack: &super::PersistedTosecPack) -> Result<PackRefresh, TosecPackError> {
-    const WHAT_TO_DO: &str = "Nothing was changed. Check that the drive is connected and that you may read those files, then press Refresh catalogues";
-    let mut inventory = super::inventory_release_pack(&pack.root_path)
+    let inventory = super::inventory_release_pack(&pack.root_path)
         .map_err(|error| TosecPackError::Unreadable(format!("{error}. {WHAT_TO_DO}")))?;
+    refresh_from(pack, inventory)
+}
+
+const WHAT_TO_DO: &str = "Nothing was changed. Check that the drive is connected and that you may read those files, then press Refresh catalogues";
+
+fn refresh_from(
+    pack: &super::PersistedTosecPack,
+    mut inventory: super::TosecPackInventory,
+) -> Result<PackRefresh, TosecPackError> {
     if let Some(problem) = inventory.incomplete_reason() {
         return Err(TosecPackError::Unreadable(format!(
             "The pack's folder is not fully available: {problem}. {WHAT_TO_DO}"
@@ -1358,6 +1366,16 @@ mod tests {
         let before = c.pack.clone();
         c.refresh();
         assert_eq!(c.pack, before);
+        // One folder entry that failed: what it was is not known.
+        let mut partial = inventory_release_pack(c.temp.path()).unwrap();
+        partial.dats.pop();
+        partial.scan_complete = false;
+        partial.unreadable.push("X could not be read".into());
+        let error = refresh_from(&c.pack, partial).unwrap_err().to_string();
+        assert!(
+            error.contains("X could not be read. Nothing was changed"),
+            "{error}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
