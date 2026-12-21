@@ -75,8 +75,9 @@ pub fn tested_core(entry: &KnownDiscovery) -> Option<&'static str> {
 /// The emulator the player's copy plays in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaysIn {
-    /// RetroArch with this core (its file name without `_libretro`).
-    Core(String),
+    /// RetroArch with this core (its file name without `_libretro`), and the
+    /// cheat folder of that installation, when it is known.
+    Core(String, Option<PathBuf>),
     /// A RetroArch installation other than the one whose cheat file is written.
     OtherRetroArch,
     /// Another emulator, by name.
@@ -197,9 +198,11 @@ pub fn plan(
     let core = launch.core.trim_end_matches("_libretro");
     let tested = cheat_folder(&launch.core).unwrap_or(core);
     let elsewhere = match plays_in {
-        PlaysIn::Core(own) if own.trim_end_matches("_libretro") == core => None,
-        PlaysIn::Core(own) => Some(format!("RetroArch's {own} core")),
-        PlaysIn::OtherRetroArch => {
+        PlaysIn::Core(own, _) if own.trim_end_matches("_libretro") != core => {
+            Some(format!("RetroArch's {own} core"))
+        }
+        PlaysIn::Core(_, Some(folder)) if folder == cheat_root => None,
+        PlaysIn::Core(_, Some(_)) | PlaysIn::OtherRetroArch => {
             return Err(
                 "This game starts in a different RetroArch installation from the one whose cheat \
                  folder EmuWiz can use, so the cheat was not added: it would do nothing there."
@@ -207,7 +210,7 @@ pub fn plan(
             );
         }
         PlaysIn::Other(name) => Some(name.clone()),
-        PlaysIn::NotKnown => None,
+        PlaysIn::Core(_, None) | PlaysIn::NotKnown => None,
     };
     if let Some(own) = elsewhere {
         return Err(format!(
@@ -253,7 +256,7 @@ pub fn plan(
         name: cheat.name,
         core_folder,
         enabled,
-        core_known: *plays_in != PlaysIn::NotKnown,
+        core_known: matches!(plays_in, PlaysIn::Core(_, Some(_))),
         cheat_root: cheat_root.to_path_buf(),
         file_name,
         text,
@@ -662,18 +665,22 @@ mod tests {
     fn it_is_added_only_where_the_game_plays_in_the_tested_core() {
         let b = bench();
         let e = entry(serde_json::json!({}));
-        let own = PlaysIn::Core("genesis_plus_gx".into());
+        let core = |folder| PlaysIn::Core("genesis_plus_gx".into(), folder);
+        let own = core(Some(b.root.clone()));
         assert!(ask(&b, &e, &own, false).unwrap().core_known);
-        let unknown = ask(&b, &e, &PlaysIn::NotKnown, false).unwrap();
-        assert!(!unknown.core_known);
+        for unknown in [core(None), PlaysIn::NotKnown] {
+            assert!(!ask(&b, &e, &unknown, false).unwrap().core_known);
+        }
         for other in [
-            PlaysIn::Core("picodrive".into()),
+            PlaysIn::Core("picodrive".into(), Some(b.root.clone())),
             PlaysIn::Other("BlastEm".into()),
         ] {
             let why = ask(&b, &e, &other, false).unwrap_err();
             assert!(why.contains("only tested in RetroArch's Genesis Plus GX"));
         }
-        let why = ask(&b, &e, &PlaysIn::OtherRetroArch, false).unwrap_err();
-        assert!(why.contains("different RetroArch installation"), "{why}");
+        for other in [PlaysIn::OtherRetroArch, core(Some("/other/cheats".into()))] {
+            let why = ask(&b, &e, &other, false).unwrap_err();
+            assert!(why.contains("different RetroArch installation"), "{why}");
+        }
     }
 }

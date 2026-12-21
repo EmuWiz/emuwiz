@@ -322,8 +322,21 @@ fn a_cheat_that_is_still_there_is_never_called_undone() {
         r.undo("run-1").unwrap();
         assert!(names(&r.text()).is_empty());
     }
+    // One that was really undone may be the player's own now: it says so.
+    std::fs::write(
+        &r.dest,
+        saved.replace("rumble_type = \"0\"", "rumble_type = \"2\""),
+    )
+    .unwrap();
+    let rec = r.get("run-1");
+    assert!(
+        rec.back_again && rec.why[0].contains("added it yourself"),
+        "{rec:?}"
+    );
+    r.undo("run-1").unwrap();
     // Added again later: that is the newer change's cheat.
     r.export("run-2", 6, &[time()]);
+    assert_eq!(r.get("run-1").state, UndoState::AlreadyUndone);
     std::fs::write(&r.dest, as_retroarch_saves_it(&r.text())).unwrap();
     assert_eq!(r.get("run-1").state, UndoState::AlreadyUndone);
     assert_eq!(r.get("run-2").state, UndoState::Available);

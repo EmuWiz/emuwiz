@@ -242,7 +242,10 @@ impl State {
                     });
                     if record.state == UndoState::Available {
                         if self.confirm.as_deref() == Some(&record.run_id) {
-                            ui.label(if record.only_added {
+                            ui.label(if record.back_again {
+                                "Take this cheat out again? If you added it yourself, that is the \
+                                 one that goes. Close RetroArch first."
+                            } else if record.only_added {
                                 "Take out only what EmuWiz added? Everything else in the file \
                                  stays. Close RetroArch first."
                             } else if record.took_out {

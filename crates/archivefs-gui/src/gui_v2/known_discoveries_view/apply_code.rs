@@ -601,7 +601,10 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Add cheat"), "{texts:?}");
         code.name_copy(Some(&game));
         assert_eq!(code.pressed_copy().as_deref(), Some(game.as_path()));
-        code.start_pressed(&ctx, || PlaysIn::Core("genesis_plus_gx".into()));
+        let folder = dir.path().join("cheats");
+        code.start_pressed(&ctx, || {
+            PlaysIn::Core("genesis_plus_gx".into(), Some(folder))
+        });
         wait(&mut code);
         assert!(!file.exists(), "nothing is written before a yes");
         let texts = draw(&entry, &mut code, Some("Yes, add and enable it"));

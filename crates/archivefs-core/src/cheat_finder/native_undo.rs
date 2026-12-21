@@ -57,6 +57,9 @@ pub struct CheatFileRecord {
     pub why: Vec<String>,
     /// The file changed since, so Undo takes out only what was added.
     pub only_added: bool,
+    /// It was undone before and the cheat is in the file again, written back by
+    /// RetroArch or added by the player.
+    pub back_again: bool,
     /// This record is itself such an Undo.
     pub took_out: bool,
     taken: Option<TakenOut>,
@@ -336,6 +339,7 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             state,
             why,
             only_added: false,
+            back_again: false,
             took_out,
             taken: None,
             installed_hash: e.installed_hash.clone(),
@@ -372,6 +376,10 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
                 && o.installed_hash.is_some()
                 && o.installed_hash == out[i].observed_hash
         });
+        if by_emuwiz && was_taken_out(&out[i]) {
+            already(&mut out[i]);
+            continue;
+        }
         if by_emuwiz {
             out[i].why =
                 vec!["A later EmuWiz update changed this file. Undo that one first.".to_string()];
@@ -390,10 +398,17 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             Some(Ok(Some(taken))) => {
                 out[i].state = UndoState::Available;
                 out[i].only_added = true;
+                out[i].back_again = was_taken_out(&out[i]);
                 out[i].why = vec![
-                    "The file has changed since; RetroArch saves it whenever a game closes. Undo \
-                     takes out only what EmuWiz added and keeps everything else."
-                        .to_string(),
+                    if out[i].back_again {
+                        "This was undone, but the same cheat is in the file again. RetroArch may \
+                         have written it back, or you may have added it yourself. Undo takes out \
+                         only that cheat."
+                    } else {
+                        "The file has changed since; RetroArch saves it whenever a game closes. \
+                         Undo takes out only what EmuWiz added and keeps everything else."
+                    }
+                    .to_string(),
                 ];
                 out[i].taken = Some(taken);
             }

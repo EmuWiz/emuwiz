@@ -462,7 +462,13 @@ pub(super) fn plays_in(
                 {
                     PlaysIn::OtherRetroArch
                 }
-                _ => PlaysIn::Core(core_stem.clone()),
+                // The folder is compared again with the one found at that time.
+                p => PlaysIn::Core(
+                    core_stem.clone(),
+                    p.and_then(|p| p.cheat_destination_root)
+                        .filter(|root| !root.lossy)
+                        .map(|root| root.display.into()),
+                ),
             }
         }
         Some(LaunchTarget::Standalone { adapter_id, .. }) => PlaysIn::Other(adapter_id.to_string()),
