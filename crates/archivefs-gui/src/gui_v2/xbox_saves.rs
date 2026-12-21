@@ -4,16 +4,25 @@
 //! The drives are read by the worker, only while the process scan proves no
 //! xemu is running (`archivefs_core::save_library::xbox_drive`). A save is
 //! this game's when the console's own folder for it is named after the
-//! game's verified Xbox title ID. A copy of one save can be exported; nothing
-//! is ever written into a drive from here.
+//! game's verified Xbox title ID. A copy of one save can be exported.
+//!
+//! A whole drive can be backed up and put back. Putting one back changes
+//! every game's saves on it, so the confirmation lists each save that would
+//! be lost, go back in time or come back, and only exactly that drive and
+//! that backup are exchanged, behind a verified backup with Undo.
 
 use crate::ui::theme;
-use archivefs_core::save_library::xbox_drive::{self, DriveSaves};
+use archivefs_core::save_library::xbox_drive::{self, DriveRestorePreview, DriveSaves, SaveChange};
+use archivefs_core::save_snapshots::{SaveRestoreReceipt, SaveSnapshot};
 use eframe::egui;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Said under the list: what this page does and does not do with a drive.
-pub(super) const DRIVE_NOTE: &str = "Original Xbox saves live inside xemu's virtual hard drive. EmuWiz reads the drive only while xemu is closed and never writes into it from here. Export a copy keeps one save outside the drive. These saves cannot be edited in the Save Editor yet.";
+pub(super) const DRIVE_NOTE: &str = "Original Xbox saves live inside xemu's virtual hard drive. EmuWiz reads it only while xemu is closed. Export a copy keeps one save outside the drive. One save cannot be put back on its own yet: a drive goes back whole. These saves cannot be edited in the Save Editor yet.";
+
+/// Above the list in the whole-drive restore confirmation.
+pub(super) const WHOLE_DRIVE_WARNING: &str = "This puts the whole drive back as it was. It changes every game's saves on it, not only this game's. The current drive is backed up first, and Undo puts it back.";
 
 const PICK_SLOT: &str = "xbox_save_export";
 
@@ -27,6 +36,16 @@ pub(super) struct State {
     /// The save waiting for the person to choose where its copy goes:
     /// (drive, title ID, save ID).
     export: Option<(PathBuf, String, String)>,
+    /// Per drive: its whole-drive backups and its restores, newest first.
+    pub(super) history: BTreeMap<PathBuf, DriveHistory>,
+    /// The whole-drive restore waiting for the person's confirmation.
+    confirm: Option<(SaveSnapshot, DriveRestorePreview)>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct DriveHistory {
+    pub(super) backups: Vec<SaveSnapshot>,
+    pub(super) restores: Vec<SaveRestoreReceipt>,
 }
 
 pub(super) enum Job {
@@ -37,17 +56,95 @@ pub(super) enum Job {
         save_id: String,
         destination: PathBuf,
     },
+    Backup {
+        drive: PathBuf,
+        profile: String,
+    },
+    Preview {
+        snapshot: Box<SaveSnapshot>,
+        drive: PathBuf,
+    },
+    Restore {
+        snapshot: Box<SaveSnapshot>,
+        preview: Box<DriveRestorePreview>,
+    },
+    Undo(Box<SaveRestoreReceipt>),
 }
 
 pub(super) enum Outcome {
-    Read(Vec<DriveSaves>),
+    Read(Vec<DriveSaves>, BTreeMap<PathBuf, DriveHistory>),
     Exported(Result<PathBuf, String>),
+    BackedUp(Result<(), String>),
+    Previewed(Result<(Box<SaveSnapshot>, Box<DriveRestorePreview>), String>),
+    Restored(Result<(), String>),
+    Undone(Result<(), String>),
+}
+
+fn roots() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let snapshots =
+        archivefs_core::save_snapshots::default_snapshot_root().map_err(|e| e.to_string())?;
+    let (backups, receipts) = archivefs_core::save_snapshots::default_single_file_restore_roots()
+        .map_err(|e| e.to_string())?;
+    Ok((snapshots, backups, receipts))
+}
+
+fn history_of(drives: &[DriveSaves]) -> BTreeMap<PathBuf, DriveHistory> {
+    let Ok((snapshots, backups, receipts)) = roots() else {
+        return BTreeMap::new();
+    };
+    drives
+        .iter()
+        .map(|d| {
+            (
+                d.drive.clone(),
+                DriveHistory {
+                    backups: xbox_drive::drive_backups(&d.drive, &snapshots),
+                    restores: xbox_drive::drive_restores(&d.drive, &backups, &receipts),
+                },
+            )
+        })
+        .collect()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Backend worker entry point.
 pub(super) fn run(job: Job) -> Outcome {
     match job {
-        Job::Read => Outcome::Read(read_drives()),
+        Job::Read => {
+            let drives = read_drives();
+            let history = history_of(&drives);
+            Outcome::Read(drives, history)
+        }
+        Job::Backup { drive, profile } => {
+            Outcome::BackedUp(roots().and_then(|(snapshots, _, _)| {
+                xbox_drive::backup_drive(&drive, &profile, &snapshots, &observer()).map(|_| ())
+            }))
+        }
+        Job::Preview { snapshot, drive } => Outcome::Previewed(
+            xbox_drive::preview_drive_restore(&snapshot, &drive, &observer())
+                .map(|preview| (snapshot, Box::new(preview))),
+        ),
+        Job::Restore { snapshot, preview } => {
+            Outcome::Restored(roots().and_then(|(_, backups, receipts)| {
+                xbox_drive::restore_drive(
+                    &snapshot,
+                    &preview,
+                    &backups,
+                    &receipts,
+                    &observer(),
+                    now(),
+                )
+                .map(|_| ())
+            }))
+        }
+        Job::Undo(receipt) => {
+            Outcome::Undone(xbox_drive::undo_drive_restore(&receipt, &observer()))
+        }
         Job::Export {
             drive,
             title_id,
@@ -69,6 +166,10 @@ pub(super) fn run(job: Job) -> Outcome {
             )
         }
     }
+}
+
+fn observer() -> impl archivefs_core::save_snapshots::tree_restore::safety::QuiescenceProvider {
+    archivefs_core::save_snapshots::history::default_closure_observer()
 }
 
 /// Every xemu that could be started, each with the drive its own settings
@@ -107,9 +208,46 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
         state.job = None;
     }
     match outcome {
-        Outcome::Read(drives) => {
+        Outcome::Read(drives, history) => {
             state.drives = Some(drives);
+            state.history = history;
             ("Xbox drives checked. No files were changed.".into(), true)
+        }
+        Outcome::BackedUp(result) => {
+            state.drives = None;
+            settle(
+                state,
+                result.map(|()| "The whole drive is backed up. The drive was not changed.".into()),
+                "The drive was not backed up. The drive was not changed.",
+            )
+        }
+        Outcome::Previewed(Ok((snapshot, preview))) => {
+            state.confirm = Some((*snapshot, *preview));
+            (
+                "Checked what putting the drive back would change. Nothing was changed yet.".into(),
+                true,
+            )
+        }
+        Outcome::Previewed(Err(why)) => settle(
+            state,
+            Err(why),
+            "The backup cannot be put back. Nothing was changed.",
+        ),
+        Outcome::Restored(result) => {
+            state.drives = None;
+            settle(
+                state,
+                result.map(|()| "The drive is back as it was in the backup. Undo puts the previous drive back.".into()),
+                "The drive was not replaced. It is as it was.",
+            )
+        }
+        Outcome::Undone(result) => {
+            state.drives = None;
+            settle(
+                state,
+                result.map(|()| "The previous drive is back.".into()),
+                "Undo did not finish. The drive was not changed.",
+            )
         }
         Outcome::Exported(Ok(folder)) => {
             let message = format!(
@@ -125,6 +263,15 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             (message, false)
         }
     }
+}
+
+fn settle(state: &mut State, result: Result<String, String>, failed: &str) -> (String, bool) {
+    let (ok, message) = match result {
+        Ok(done) => (true, done),
+        Err(why) => (false, format!("{failed} {why}")),
+    };
+    state.feedback = Some((ok, message.clone()));
+    (message, ok)
 }
 
 pub(super) fn job_failed(app: &mut super::App, error: &str) {
@@ -249,6 +396,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
             }
         });
     }
+    show_drives(ui, app, &drives, busy);
     if let Some((ok, message)) = &app.saves_states.xbox.feedback {
         let color = if *ok {
             theme::success(ui)
@@ -258,4 +406,133 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
         ui.colored_label(color, message);
     }
     ui.weak(DRIVE_NOTE);
+}
+
+fn change_text(change: SaveChange) -> &'static str {
+    match change {
+        SaveChange::Lost => "would be lost: it is not in the backup",
+        SaveChange::GoesBack => "goes back to how it was in the backup",
+        SaveChange::ComesBack => "comes back from the backup",
+        SaveChange::Unchanged => "stays the same",
+    }
+}
+
+/// Whole-drive backup, restore and Undo, one group per drive.
+fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], busy: bool) {
+    if let Some((snapshot, preview)) = app.saves_states.xbox.confirm.clone() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(format!(
+                "Put back the drive from {}?",
+                super::history_view::format_time(snapshot.manifest.snapshot_unix_seconds)
+            ));
+            ui.colored_label(theme::warning(ui), WHOLE_DRIVE_WARNING);
+            let mut unchanged = 0;
+            for line in &preview.lines {
+                if line.change == SaveChange::Unchanged {
+                    unchanged += 1;
+                    continue;
+                }
+                ui.label(format!(
+                    "• {} – {}: {}",
+                    line.save
+                        .title_name
+                        .as_deref()
+                        .unwrap_or(&line.save.title_id),
+                    line.save.save_name.as_deref().unwrap_or("Unnamed save"),
+                    change_text(line.change)
+                ));
+            }
+            if unchanged > 0 {
+                ui.weak(format!("{unchanged} other save(s) stay the same."));
+            }
+            if preview
+                .lines
+                .iter()
+                .all(|l| l.change == SaveChange::Unchanged)
+            {
+                ui.weak("No save would change.");
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Replace the whole drive"))
+                    .clicked()
+                {
+                    app.saves_states.xbox.confirm = None;
+                    app.start_xbox_saves(
+                        "Putting an Xbox drive back",
+                        Job::Restore {
+                            snapshot: Box::new(snapshot.clone()),
+                            preview: Box::new(preview.clone()),
+                        },
+                    );
+                }
+                if ui.button("Cancel").clicked() {
+                    app.saves_states.xbox.confirm = None;
+                }
+            });
+        });
+        return;
+    }
+    ui.collapsing("Whole drive backups", |ui| {
+        for drive in drives {
+            let history = app
+                .saves_states
+                .xbox
+                .history
+                .get(&drive.drive)
+                .cloned()
+                .unwrap_or_default();
+            ui.strong(drive.drive.display().to_string());
+            ui.horizontal_wrapped(|ui| {
+                let readable = drive.listing.is_ok();
+                if ui
+                    .add_enabled(!busy && readable, egui::Button::new("Back up whole drive"))
+                    .on_hover_text("Keeps a full copy of this drive: every game's saves on it. The drive is only read.")
+                    .clicked()
+                {
+                    app.start_xbox_saves(
+                        "Backing up an Xbox drive",
+                        Job::Backup {
+                            drive: drive.drive.clone(),
+                            profile: drive.used_by.first().cloned().unwrap_or_default(),
+                        },
+                    );
+                }
+                if let Some(last) = history.restores.first()
+                    && ui
+                        .add_enabled(!busy, egui::Button::new("Undo last drive restore"))
+                        .on_hover_text("Puts back the drive that the last restore replaced.")
+                        .clicked()
+                {
+                    app.start_xbox_saves("Undoing an Xbox drive restore", Job::Undo(Box::new(last.clone())));
+                }
+            });
+            if history.backups.is_empty() {
+                ui.weak("No whole-drive backups yet.");
+            }
+            for snapshot in history.backups.iter().take(5) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "Backup from {} · {}",
+                        super::history_view::format_time(snapshot.manifest.snapshot_unix_seconds),
+                        size_text(snapshot.manifest.source_size_bytes)
+                    ));
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Put this backup back…"))
+                        .on_hover_text("Shows every save that would change before anything happens.")
+                        .clicked()
+                    {
+                        app.start_xbox_saves(
+                            "Checking an Xbox drive backup",
+                            Job::Preview {
+                                snapshot: Box::new(snapshot.clone()),
+                                drive: drive.drive.clone(),
+                            },
+                        );
+                    }
+                });
+            }
+            ui.add_space(theme::SPACE_SM);
+        }
+    });
 }

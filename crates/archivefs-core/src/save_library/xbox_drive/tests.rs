@@ -448,6 +448,8 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
     let running = Sees(EmulatorQuiescence::Running);
     assert!(backup_drive(&drive, "xemu-kvm", &snapshots, &running).is_err());
     let backup = backup_drive(&drive, "xemu-kvm", &snapshots, &closed).unwrap();
+    assert_eq!(drive_backups(&drive, &snapshots), vec![backup.clone()]);
+    assert!(drive_backups(&snapshots.join("elsewhere.qcow2"), &snapshots).is_empty());
 
     // Played since: the save's bytes change.
     let (mut played_disk, _) = console_drive();

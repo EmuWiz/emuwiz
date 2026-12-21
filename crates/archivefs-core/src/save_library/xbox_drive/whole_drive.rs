@@ -253,3 +253,19 @@ pub fn drive_restores(
         .filter(|receipt| receipt.target_binding.target_path == drive)
         .collect()
 }
+
+/// The whole-drive backups of `drive` under `snapshot_root`, newest first.
+pub fn drive_backups(drive: &Path, snapshot_root: &Path) -> Vec<SaveSnapshot> {
+    let mut found: Vec<SaveSnapshot> =
+        crate::save_snapshots::history::list_snapshots(snapshot_root)
+            .snapshots
+            .into_iter()
+            .filter(|snapshot| backup_image(snapshot, drive).is_ok())
+            .collect();
+    found.sort_by(|a, b| {
+        b.manifest
+            .snapshot_unix_seconds
+            .cmp(&a.manifest.snapshot_unix_seconds)
+    });
+    found
+}

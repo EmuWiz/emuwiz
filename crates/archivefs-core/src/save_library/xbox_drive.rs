@@ -861,7 +861,7 @@ pub fn saves_for_title<'a>(
 
 mod whole_drive;
 pub use whole_drive::{
-    DRIVE_BACKUP_IDENTITY, DriveRestorePreview, backup_drive, drive_restores,
+    DRIVE_BACKUP_IDENTITY, DriveRestorePreview, backup_drive, drive_backups, drive_restores,
     preview_drive_restore, restore_drive, undo_drive_restore,
 };
 
