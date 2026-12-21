@@ -83,7 +83,20 @@ pub enum PrecedingSession {
         saves_compared_afterwards: bool,
     },
     /// It was stopped from outside (killed or terminated) rather than closed.
-    ForcedStop { session_id: String, signal: i32 },
+    ForcedStop {
+        session_id: String,
+        signal: i32,
+        /// The person closed it by force through EmuWiz, and it ended because
+        /// of that request. `signal` is then the one EmuWiz sent. Absent
+        /// (false) on older snapshots and for any other forced stop.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_emuwiz: bool,
+        /// What the emulator's own output said in that session about a save
+        /// it could not write, when it said so. Absent when nothing proves
+        /// a failed write.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_write_failed: Option<String>,
+    },
     /// It exited by itself with an error status.
     ErrorExit { session_id: String, code: i32 },
     /// A session was running and EmuWiz did not see it end (EmuWiz was
@@ -168,6 +181,19 @@ impl PrecedingSession {
                     ". EmuWiz was not running when that session ended, so the save was not compared then and may also have changed since"
                 }
             ),
+            // EmuWiz itself sent the request, so how it ended is known; what
+            // was lost is only what the emulator would have written on the
+            // way out. Saves written earlier in that session are on disk.
+            Self::ForcedStop {
+                by_emuwiz: true,
+                save_write_failed,
+                ..
+            } => match save_write_failed {
+                Some(failed) => format!(
+                    "You closed the emulator by force in the session before this snapshot, and in that session it reported that a save could not be written ({failed}). This copy may not include your most recent progress; saves the game wrote successfully earlier are not affected"
+                ),
+                None => FORCED_BY_EMUWIZ.to_string(),
+            },
             Self::ForcedStop { signal, .. } => format!(
                 "Abnormal termination detected: the emulator's process was stopped by signal {signal} in the session before this snapshot rather than closing by itself. Why is not known. This does not show that the save is damaged; if the emulator was saving at that moment the save may be incomplete"
             ),
@@ -183,6 +209,10 @@ impl PrecedingSession {
         })
     }
 }
+
+/// After a close the person forced through EmuWiz, with nothing proving a
+/// failed write: say what is known and no more.
+pub const FORCED_BY_EMUWIZ: &str = "You closed the emulator by force in the session before this snapshot. The last in-game save may not have been written, so this copy may not include your most recent progress; saves the game wrote earlier in that session are not affected";
 
 /// Signals that mean the program itself failed.
 const CRASH_SIGNALS: [i32; 6] = [
