@@ -310,10 +310,7 @@ fn a_cheat_that_is_still_there_is_never_called_undone() {
     let saved = as_retroarch_saves_it(&r.text());
     // Stopped after its record and before the change: the same file. Then
     // RetroArch's own next save: a slightly different one.
-    for back in [
-        saved.clone(),
-        saved.replace("rumble_type = \"0\"", "rumble_type = \"1\""),
-    ] {
+    for back in [saved.clone(), format!("{saved}other = \"1\"\n")] {
         std::fs::write(&r.dest, &saved).unwrap();
         r.undo("run-1").unwrap();
         assert_eq!(r.get("run-1").state, UndoState::AlreadyUndone);
@@ -323,11 +320,7 @@ fn a_cheat_that_is_still_there_is_never_called_undone() {
         assert!(names(&r.text()).is_empty());
     }
     // One that was really undone may be the player's own now: it says so.
-    std::fs::write(
-        &r.dest,
-        saved.replace("rumble_type = \"0\"", "rumble_type = \"2\""),
-    )
-    .unwrap();
+    std::fs::write(&r.dest, format!("{saved}other = \"2\"\n")).unwrap();
     let rec = r.get("run-1");
     assert!(
         rec.back_again && rec.why[0].contains("added it yourself"),
