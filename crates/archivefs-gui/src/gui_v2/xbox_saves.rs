@@ -76,6 +76,8 @@ pub(super) enum Job {
     Restore {
         snapshot: Box<SaveSnapshot>,
         preview: Box<DriveRestorePreview>,
+        profile: String,
+        eeprom: Option<PathBuf>,
     },
     Undo(Box<SaveRestoreReceipt>),
 }
@@ -173,27 +175,31 @@ pub(super) fn run(job: Job) -> Outcome {
             xbox_drive::preview_drive_restore(&snapshot, &context, &observer())
                 .map(|preview| (snapshot, Box::new(preview)))
         })),
-        Job::Restore { snapshot, preview } => {
-            Outcome::Restored(roots().and_then(|(_, backups, receipts)| {
-                xbox_drive::restore_drive(
-                    &snapshot,
-                    &preview,
-                    &backups,
-                    &receipts,
-                    &observer(),
-                    now(),
-                )
-                .map(|_| {
-                    // xemu started while the drive was being exchanged: the
-                    // person is told to close it and check before playing.
-                    use archivefs_core::save_snapshots::tree_restore::safety::{
-                        EmulatorQuiescence, QuiescenceProvider,
-                    };
-                    observer().observe(&xbox_drive::drive_binding(&preview.drive))
-                        != EmulatorQuiescence::Closed
-                })
-            }))
-        }
+        Job::Restore {
+            snapshot,
+            preview,
+            profile,
+            eeprom,
+        } => Outcome::Restored(roots().and_then(|(snapshots, backups, receipts)| {
+            let consoles = console_root(&snapshots);
+            let context = xbox_drive::DriveContext {
+                drive: &preview.drive,
+                profile: &profile,
+                eeprom: eeprom.as_deref(),
+                snapshot_root: &snapshots,
+                console_root: &consoles,
+            };
+            xbox_drive::restore_drive(
+                &snapshot,
+                &preview,
+                &context,
+                &backups,
+                &receipts,
+                &observer(),
+                now(),
+            )
+            .map(|done| done.opened_during)
+        })),
         Job::Undo(receipt) => {
             Outcome::Undone(xbox_drive::undo_drive_restore(&receipt, &observer()))
         }
@@ -203,19 +209,16 @@ pub(super) fn run(job: Job) -> Outcome {
             save_id,
             destination,
         } => {
-            let observer = archivefs_core::save_snapshots::history::default_closure_observer();
-            use archivefs_core::save_snapshots::tree_restore::safety::{
-                EmulatorQuiescence, QuiescenceProvider,
-            };
-            if observer.observe(&xbox_drive::drive_binding(&drive)) != EmulatorQuiescence::Closed {
-                return Outcome::Exported(Err(
-                    "Close xemu first: EmuWiz never reads a drive xemu may be using.".into(),
-                ));
-            }
-            Outcome::Exported(
-                xbox_drive::export_save(&drive, &title_id, &save_id, &destination)
-                    .map_err(|e| e.to_string()),
-            )
+            let observer = observer();
+            Outcome::Exported(xbox_drive::DriveClosed::prove(&observer, &drive).and_then(|held| {
+                let folder = xbox_drive::export_save(&drive, &title_id, &save_id, &destination)
+                    .map_err(|e| e.to_string())?;
+                if held.still_closed() {
+                    Ok(folder)
+                } else {
+                    Err(format!("xemu or another program opened the drive while the save was being copied, so the copy in {} may not match. Close it and export again.", folder.display()))
+                }
+            }))
         }
     }
 }
@@ -313,7 +316,7 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             settle(
                 state,
                 result.map(|()| "The previous drive is back.".into()),
-                "Undo did not finish. The drive was not changed.",
+                "Undo did not finish. The drive was not changed. The drive as it was before the restore is also kept as a backup (\"kept before the restore\"); Put this backup back uses it.",
             )
         }
         Outcome::Exported(Ok(folder)) => {
@@ -534,11 +537,28 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                     .clicked()
                 {
                     app.saves_states.xbox.confirm = None;
+                    let eeprom = app
+                        .saves_states
+                        .xbox
+                        .history
+                        .get(&preview.drive)
+                        .and_then(|h| h.eeprom.clone());
+                    let profile = app
+                        .saves_states
+                        .xbox
+                        .drives
+                        .iter()
+                        .flatten()
+                        .find(|d| d.drive == preview.drive)
+                        .and_then(|d| d.used_by.first().cloned())
+                        .unwrap_or_default();
                     app.start_xbox_saves(
                         "Putting an Xbox drive back",
                         Job::Restore {
                             snapshot: Box::new(snapshot.clone()),
                             preview: Box::new(preview.clone()),
+                            profile,
+                            eeprom,
                         },
                     );
                 }
@@ -589,8 +609,17 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             }
             for snapshot in history.backups.iter().take(5) {
                 ui.horizontal_wrapped(|ui| {
+                    let kind = if snapshot
+                        .manifest
+                        .snapshot_id
+                        .ends_with(xbox_drive::BEFORE_RESTORE_SUFFIX)
+                    {
+                        "Kept before the restore on"
+                    } else {
+                        "Backup from"
+                    };
                     ui.label(format!(
-                        "Backup from {} · {}",
+                        "{kind} {} · {}",
                         super::history_view::format_time(snapshot.manifest.snapshot_unix_seconds),
                         size_text(snapshot.manifest.source_size_bytes)
                     ));

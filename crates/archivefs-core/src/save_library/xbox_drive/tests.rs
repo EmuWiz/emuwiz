@@ -478,6 +478,7 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
         restore_drive(
             &backup,
             &preview,
+            &context,
             &backups,
             &receipts,
             &running,
@@ -490,16 +491,32 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
         played,
         "nothing changed while xemu ran"
     );
-    let swap = restore_drive(
+    let done = restore_drive(
         &backup,
         &preview,
+        &context,
         &backups,
         &receipts,
         &closed,
         1_800_000_000,
     )
     .unwrap();
+    assert!(!done.opened_during);
+    let swap = done.swap;
     assert_eq!(first_save_bytes(&drive), data);
+    // The drive as it was just before the restore is kept untouched, as an
+    // ordinary backup that can be put back like any other.
+    assert!(
+        done.before
+            .manifest
+            .snapshot_id
+            .ends_with(BEFORE_RESTORE_SUFFIX)
+    );
+    assert_eq!(
+        first_save_bytes(&done.before.storage_path.join("files/xbox_hdd.qcow2")),
+        played
+    );
+    assert_eq!(drive_backups(&drive, &snapshots).len(), 2);
     // The stored backup is untouched and no staged copy is left beside the drive.
     assert!(backup.storage_path.join("files/xbox_hdd.qcow2").is_file());
     assert_eq!(
@@ -559,6 +576,7 @@ fn a_drive_backup_only_goes_back_onto_the_same_unchanged_drive() {
         restore_drive(
             &backup,
             &preview,
+            &context(&drive, &snapshots, &consoles),
             &temp.path().join("b"),
             &temp.path().join("r"),
             &closed,

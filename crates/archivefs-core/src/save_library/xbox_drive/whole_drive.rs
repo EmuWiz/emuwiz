@@ -7,16 +7,22 @@
 //! exchange to the reviewed image swap (`save_snapshots::large_file_swap`):
 //! verified backup of the current drive, durable receipt, atomic move, Undo.
 //!
-//! Every step checks first that no xemu is running and nothing holds the
-//! drive open, and asks again immediately before the drive changes.
+//! Every step first proves that no xemu is running and nothing holds the
+//! drive open ([`DriveClosed`], backed by a kernel lease), keeps that proof
+//! for the whole step, and asks again immediately before the drive changes.
+//!
+//! Before a restore changes anything, a full backup of the drive as it is
+//! is kept (named `…-before-restore`). Undo normally uses the swap's own
+//! backup; if that was disturbed (a program opened the old drive during
+//! the restore), the kept copy is still there, untouched, to put back.
 
-use super::{DriveRestoreLine, XboxDriveError, compare_drives, drive_binding};
+use super::{DriveClosed, DriveRestoreLine, XboxDriveError, compare_drives};
 use crate::save_snapshots::large_file_swap::{
     ImageSwap, ImageSwapOptions, ImageSwapRequest, ReplaceDecision, hash_large_file, list_swaps,
     swap_in, undo_swap,
 };
 use crate::save_snapshots::tree_restore::safety::{
-    EmulatorQuiescence, FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider,
+    FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider,
 };
 use crate::save_snapshots::{
     EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveQuiescenceRequirement,
@@ -28,27 +34,8 @@ use std::path::{Path, PathBuf};
 /// no single game.
 pub const DRIVE_BACKUP_IDENTITY: &str = "xbox-hard-drive";
 
-fn use_status(observer: &dyn QuiescenceProvider, drive: &Path) -> EmulatorUseStatus {
-    match observer.observe(&drive_binding(drive)) {
-        EmulatorQuiescence::Closed => EmulatorUseStatus::NotDetected,
-        EmulatorQuiescence::Running => EmulatorUseStatus::Running,
-        EmulatorQuiescence::CardInUse => EmulatorUseStatus::CardInUse,
-        EmulatorQuiescence::Unknown => EmulatorUseStatus::Unknown,
-    }
-}
-
-fn closed(observer: &dyn QuiescenceProvider, drive: &Path) -> Result<(), String> {
-    match use_status(observer, drive) {
-        EmulatorUseStatus::NotDetected => Ok(()),
-        EmulatorUseStatus::Running => Err("xemu is running. Close it first.".into()),
-        EmulatorUseStatus::CardInUse => {
-            Err("Another program has this drive open. Close it first.".into())
-        }
-        EmulatorUseStatus::Unknown => {
-            Err("EmuWiz could not confirm xemu is closed, so nothing was changed.".into())
-        }
-    }
-}
+/// The end of the id of the backup kept automatically before a restore.
+pub const BEFORE_RESTORE_SUFFIX: &str = "-before-restore";
 
 /// Where the drive and its console are, and where EmuWiz keeps its records.
 pub struct DriveContext<'a> {
@@ -87,6 +74,15 @@ pub fn backup_drive(
     context: &DriveContext<'_>,
     observer: &dyn QuiescenceProvider,
 ) -> Result<SaveSnapshot, String> {
+    let held = DriveClosed::prove(observer, context.drive)?;
+    backup_drive_held(context, &held, None)
+}
+
+fn backup_drive_held(
+    context: &DriveContext<'_>,
+    held: &DriveClosed<'_>,
+    snapshot_id: Option<String>,
+) -> Result<SaveSnapshot, String> {
     let (drive, profile, snapshot_root) = (context.drive, context.profile, context.snapshot_root);
     super::list_saves(drive).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(snapshot_root).map_err(|e| e.to_string())?;
@@ -102,12 +98,13 @@ pub fn backup_drive(
         platform: Some("Xbox".into()),
         storage_root: snapshot_root.to_path_buf(),
         available_space_bytes: FilesystemSpace.available_bytes(snapshot_root).ok(),
-        snapshot_id: None,
+        snapshot_id,
         now_unix_seconds: None,
-        emulator_use: use_status(observer, drive),
+        // Proved by `held`, and asked again before the copy is published.
+        emulator_use: EmulatorUseStatus::NotDetected,
     };
-    let snapshot = create_snapshot_checked(&request, &|| closed(observer, drive).is_ok())
-        .map_err(|e| e.to_string())?;
+    let snapshot =
+        create_snapshot_checked(&request, &|| held.still_closed()).map_err(|e| e.to_string())?;
     // Best effort: without the record a later restore says it cannot tell.
     let _ = std::fs::create_dir_all(context.console_root).and_then(|()| {
         let mut file = std::fs::OpenOptions::new()
@@ -190,7 +187,7 @@ pub fn preview_drive_restore(
     if std::fs::symlink_metadata(drive).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("xemu's settings point to a link to the drive, not the drive itself. EmuWiz does not replace a drive through a link; point xemu at the drive file to restore it.".into());
     }
-    closed(observer, drive)?;
+    let held = DriveClosed::prove(observer, drive)?;
     let (image, recorded) = backup_image(snapshot, drive)?;
     let backup = hash_large_file(&image).map_err(|e| e.to_string())?;
     if backup.sha256 != recorded {
@@ -200,7 +197,9 @@ pub fn preview_drive_restore(
     }
     let current = hash_large_file(drive).map_err(|e| e.to_string())?;
     let lines = compare_drives(drive, &image).map_err(|e: XboxDriveError| e.to_string())?;
-    closed(observer, drive)?;
+    if !held.still_closed() {
+        return Err("xemu or another program opened the drive while it was being checked. Close it and try again.".into());
+    }
     Ok(DriveRestorePreview {
         drive: drive.to_path_buf(),
         lines,
@@ -212,20 +211,38 @@ pub fn preview_drive_restore(
     })
 }
 
+/// A finished whole-drive restore.
+#[derive(Debug)]
+pub struct DriveRestoreDone {
+    /// The exchange; its receipt is what Undo uses.
+    pub swap: ImageSwap,
+    /// The full, untouched backup of the drive as it was just before the
+    /// restore, kept whatever happens to the swap's own backup.
+    pub before: SaveSnapshot,
+    /// xemu or another program may have opened a drive while it was being
+    /// exchanged. Nothing is reversed automatically; the person is told.
+    pub opened_during: bool,
+}
+
 /// Puts `snapshot` back onto the drive, exactly as `preview` showed and the
-/// person confirmed. The current drive is backed up first by the image swap
-/// (its receipt is the Undo). A copy of the backup is staged beside the
-/// drive, so the stored backup itself is never moved or changed.
+/// person confirmed. First a full backup of the drive as it is now is kept;
+/// then the image swap backs it up again (its receipt is the Undo) and
+/// moves a staged copy of the backup into place, so the stored backup
+/// itself is never moved or changed.
 pub fn restore_drive(
     snapshot: &SaveSnapshot,
     preview: &DriveRestorePreview,
+    context: &DriveContext<'_>,
     backup_root: &Path,
     receipt_root: &Path,
     observer: &dyn QuiescenceProvider,
     now_unix_seconds: u64,
-) -> Result<ImageSwap, String> {
+) -> Result<DriveRestoreDone, String> {
     let drive = preview.drive.as_path();
-    closed(observer, drive)?;
+    if context.drive != drive {
+        return Err("The confirmed restore is for another drive.".into());
+    }
+    let held = DriveClosed::prove(observer, drive)?;
     let (image, recorded) = backup_image(snapshot, drive)?;
     if recorded != preview.decision.with_sha256 {
         return Err("The backup is not the one that was confirmed.".into());
@@ -245,6 +262,22 @@ pub fn restore_drive(
             free / (1024 * 1024)
         ));
     }
+    if hash_large_file(drive).map_err(|e| e.to_string())?.sha256 != preview.decision.replace_sha256
+    {
+        return Err(
+            "The drive has changed since you confirmed. Nothing was changed; check again.".into(),
+        );
+    }
+    // The untouched copy of the drive as it is now, kept before anything
+    // changes (its own free-space check is in the snapshot).
+    let before = backup_drive_held(
+        context,
+        &held,
+        Some(format!("{now_unix_seconds}{BEFORE_RESTORE_SUFFIX}")),
+    )
+    .map_err(|why| {
+        format!("The drive could not be backed up first, so nothing was changed. {why}")
+    })?;
     let name = drive
         .file_name()
         .ok_or("The drive path has no file name.")?;
@@ -291,7 +324,7 @@ pub fn restore_drive(
         profile: snapshot.manifest.emulator_profile.clone(),
         game_identity: Some(DRIVE_BACKUP_IDENTITY.into()),
     };
-    let still_safe = || closed(observer, drive).is_ok();
+    let still_safe = || held.still_closed();
     let options = ImageSwapOptions {
         backup_root: backup_root.to_path_buf(),
         receipt_root: receipt_root.to_path_buf(),
@@ -306,7 +339,15 @@ pub fn restore_drive(
     if result.is_err() && staged.exists() {
         let _ = std::fs::remove_file(&staged);
     }
-    result.map_err(|e| e.to_string())
+    let swap = result.map_err(|e| e.to_string())?;
+    // The old drive (now the swap's backup) still unopened for writing, and
+    // the new drive provably closed under a fresh lease of its own.
+    let opened_during = !held.lease_intact() || DriveClosed::prove(observer, drive).is_err();
+    Ok(DriveRestoreDone {
+        swap,
+        before,
+        opened_during,
+    })
 }
 
 /// Puts back the drive a [`restore_drive`] replaced.
@@ -315,8 +356,8 @@ pub fn undo_drive_restore(
     observer: &dyn QuiescenceProvider,
 ) -> Result<(), String> {
     let drive = receipt.target_binding.target_path.clone();
-    closed(observer, &drive)?;
-    let still_safe = || closed(observer, &drive).is_ok();
+    let held = DriveClosed::prove(observer, &drive)?;
+    let still_safe = || held.still_closed();
     undo_swap(
         receipt,
         SaveQuiescenceRequirement::ConfirmedClosed,

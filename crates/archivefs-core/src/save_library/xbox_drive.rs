@@ -773,6 +773,7 @@ pub fn compare_drives(
 // Every xemu's drive, read only while xemu is closed
 // ---------------------------------------------------------------------------
 
+use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
 use crate::save_snapshots::SaveArtifactType;
 use crate::save_snapshots::tree_restore::safety::{
     DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider, ResolvedSaveGame,
@@ -786,6 +787,86 @@ pub fn drive_binding(drive: &Path) -> DirectorySaveBinding {
         emulator: "xemu".into(),
         profile: drive.to_string_lossy().into_owned(),
         artifact_type: SaveArtifactType::Other,
+    }
+}
+
+/// Proof that no xemu runs and nothing has the drive open, kept alive while
+/// this is held.
+///
+/// The kernel answers for every process: a read lease on the drive file is
+/// granted only while no process at all has it open, and it breaks the
+/// moment any process opens it for writing. Under it, the process scan may
+/// leave the open-file question for processes this account cannot inspect
+/// (root's, other users', containers') to the kernel, and refuses only on
+/// emulator identity. On this server most processes are not inspectable,
+/// so without the lease every check would say "cannot tell". Where no lease
+/// can be taken (another owner, an unsupported filesystem, a link), the
+/// strict scan decides alone and any uninspectable process refuses.
+pub struct DriveClosed<'a> {
+    observer: &'a dyn QuiescenceProvider,
+    drive: PathBuf,
+    lease: Option<CardWriteLease>,
+}
+
+fn refusal(state: EmulatorQuiescence) -> String {
+    match state {
+        EmulatorQuiescence::Closed => String::new(),
+        EmulatorQuiescence::Running => {
+            "xemu is running. Close it first; EmuWiz never uses a drive xemu may be using.".into()
+        }
+        EmulatorQuiescence::CardInUse => {
+            "Another program has this drive open. Close it first.".into()
+        }
+        EmulatorQuiescence::Unknown => {
+            "EmuWiz could not confirm that xemu is closed and nothing has the drive open, so nothing was done.".into()
+        }
+    }
+}
+
+impl<'a> DriveClosed<'a> {
+    pub fn prove(observer: &'a dyn QuiescenceProvider, drive: &Path) -> Result<Self, String> {
+        let binding = drive_binding(drive);
+        let (state, lease) = match CardWriteLease::acquire(drive, None) {
+            CardLeaseAttempt::Held(lease) => (
+                observer.observe_under_card_lease(&binding, &lease),
+                Some(lease),
+            ),
+            CardLeaseAttempt::Writers => (EmulatorQuiescence::CardInUse, None),
+            CardLeaseAttempt::Changed => (EmulatorQuiescence::Unknown, None),
+            CardLeaseAttempt::Unavailable => (observer.observe(&binding), None),
+        };
+        if state != EmulatorQuiescence::Closed {
+            return Err(refusal(state));
+        }
+        Ok(Self {
+            observer,
+            drive: drive.to_path_buf(),
+            lease,
+        })
+    }
+
+    /// Nothing opened the drive for writing since, and no xemu started.
+    pub fn still_closed(&self) -> bool {
+        let binding = drive_binding(&self.drive);
+        match &self.lease {
+            Some(lease) => {
+                lease.intact()
+                    && self.observer.observe_under_card_lease(&binding, lease)
+                        == EmulatorQuiescence::Closed
+            }
+            None => self.observer.observe(&binding) == EmulatorQuiescence::Closed,
+        }
+    }
+
+    /// The leased drive was not opened for writing since (true without a
+    /// lease: then only the scan speaks).
+    pub fn lease_intact(&self) -> bool {
+        self.lease.as_ref().is_none_or(CardWriteLease::intact)
+    }
+
+    /// Whether the kernel lease backs this proof (for the result text).
+    pub fn kernel_backed(&self) -> bool {
+        self.lease.is_some()
     }
 }
 
@@ -817,20 +898,14 @@ pub fn saves_on_drives(
             known.in_use_by_play |= play_profile == Some(profile.as_str());
             continue;
         }
-        let listing = match observer.observe(&drive_binding(drive)) {
-            EmulatorQuiescence::Closed => list_saves(drive).map_err(|e| e.to_string()),
-            EmulatorQuiescence::Running => Err(
-                "xemu is running. Close it to see the saves on this drive; EmuWiz never reads a drive xemu is using."
-                    .into(),
-            ),
-            EmulatorQuiescence::CardInUse => Err(
-                "Another program has this drive open. Close it to see the saves on this drive."
-                    .into(),
-            ),
-            EmulatorQuiescence::Unknown => Err(
-                "EmuWiz could not confirm xemu is closed, so this drive was not read.".into(),
-            ),
-        };
+        let listing = DriveClosed::prove(observer, drive).and_then(|held| {
+            let listing = list_saves(drive).map_err(|e| e.to_string())?;
+            if held.still_closed() {
+                Ok(listing)
+            } else {
+                Err("xemu or another program opened the drive while it was being read. Close it and look again.".into())
+            }
+        });
         out.push(DriveSaves {
             drive: drive.clone(),
             used_by: vec![profile.clone()],
@@ -861,8 +936,9 @@ pub fn saves_for_title<'a>(
 
 mod whole_drive;
 pub use whole_drive::{
-    ConsoleMatch, DRIVE_BACKUP_IDENTITY, DriveContext, DriveRestorePreview, backup_drive,
-    drive_backups, drive_restores, preview_drive_restore, restore_drive, undo_drive_restore,
+    BEFORE_RESTORE_SUFFIX, ConsoleMatch, DRIVE_BACKUP_IDENTITY, DriveContext, DriveRestoreDone,
+    DriveRestorePreview, backup_drive, drive_backups, drive_restores, preview_drive_restore,
+    restore_drive, undo_drive_restore,
 };
 
 #[cfg(test)]
