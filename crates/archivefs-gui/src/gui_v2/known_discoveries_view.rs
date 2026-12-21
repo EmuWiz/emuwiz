@@ -1134,9 +1134,12 @@ fn row(
                     super::copy_button::copy_button(ui, "Copy code", code);
                 });
                 if let Some(where_to) = entry.where_it_goes_here() {
+                    // ZX, WHDLoad and VICE codes have their own place.
                     ui.label(
                         egui::RichText::new(format!("Where it goes: {where_to}")).size(kit::SMALL),
                     );
+                } else {
+                    where_it_goes(ui, &entry.id, &entry.system, code, true);
                 }
             }
             None if fit == Some(KnownFit::Other) && entry.code().is_some() => {
@@ -1508,4 +1511,28 @@ mod tests {
         view.match_game(&list, &game);
         assert_eq!(view.for_game[0].1, KnownFit::Exact);
     }
+}
+
+/// Under a copyable code: what kind of code it is and exactly where it goes,
+/// with one button that copies those steps too.
+pub(super) fn where_it_goes(ui: &mut egui::Ui, id: &str, system: &str, code: &str, open: bool) {
+    let placement = archivefs_core::cheat_placement::placement(system, code);
+    egui::CollapsingHeader::new(
+        egui::RichText::new(format!("Where this goes ({})", placement.kind)).size(kit::SMALL),
+    )
+    .id_salt(("where-it-goes", id))
+    .default_open(open)
+    .show(ui, |ui| {
+        for (i, step) in placement.steps.iter().enumerate() {
+            ui.label(egui::RichText::new(format!("{}. {step}", i + 1)).size(kit::BODY));
+        }
+        for note in &placement.notes {
+            ui.label(
+                egui::RichText::new(note)
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
+        super::copy_button::copy_button(ui, "Copy where it goes", &placement.text());
+    });
 }

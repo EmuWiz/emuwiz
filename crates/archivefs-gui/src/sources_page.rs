@@ -2682,6 +2682,14 @@ pub(super) fn show_bsfree_game_browser(
                             if let Some(note) = &cheat.note {
                                 ui.label(note);
                             }
+                            if ui.button("Copy code").clicked() {
+                                ui.ctx().copy_text(cheat.code.clone());
+                            }
+                            ui.label(format!(
+                                "Where it goes: your emulator's cheat list for this game, \
+                                 entered as a {} code. Not every emulator reads this format.",
+                                cheat.device.name
+                            ));
                             ui.collapsing("Raw code and provenance", |ui| {
                                 ui.monospace(&cheat.code);
                                 ui.label(format!(
