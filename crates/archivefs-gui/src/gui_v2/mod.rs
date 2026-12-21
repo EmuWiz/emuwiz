@@ -196,6 +196,7 @@ mod mods_patches;
 mod nav_groups;
 mod page_memory;
 mod play_history_settings;
+mod psp_folder_restore;
 mod quick_actions;
 mod recently_played;
 mod recording_integrity;
@@ -226,7 +227,6 @@ mod shared_scroll_tests;
 mod shortcuts;
 mod simple_shell;
 mod single_file_restore;
-mod psp_folder_restore;
 mod source_impact;
 mod sources_providers;
 #[cfg(test)]
