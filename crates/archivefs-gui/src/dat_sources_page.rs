@@ -1600,6 +1600,19 @@ impl RecoveryTransactionView {
     /// Builds the compact Quick Rename view from the same transaction facts
     /// Repair History presents. Folder relevance and layout remain Quick
     /// Rename concerns; tier and safe action meaning do not.
+    #[cfg(test)]
+    fn from_transaction(
+        transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
+        exact_resume: ExactResumeStatusView,
+    ) -> Self {
+        Self::from_facts(
+            transaction,
+            exact_resume,
+            classify_recovery_cleanup(transaction),
+        )
+    }
+
+    /// Like `from_transaction`, with the cleanup classification supplied.
     ///
     /// The cleanup classification is supplied: it reads and hashes every game
     /// file the journal names, so the page computes it once per journal load,
