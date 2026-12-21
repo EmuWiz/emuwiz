@@ -46,6 +46,18 @@ pub struct MaintenancePrefs {
     /// [`resume_automatic`](Self::resume_automatic) clears the pin.
     #[serde(default)]
     pub held_back: BTreeMap<String, String>,
+    /// Emulator name -> the exact build (commit) that was rolled back, so a
+    /// differently written version string cannot let it back in.
+    #[serde(default)]
+    pub held_commits: BTreeMap<String, String>,
+}
+
+/// One spelling of a version for comparing holds: trimmed, lower case, no
+/// leading `v`. Used for storing and for comparing, nowhere else.
+#[must_use]
+pub fn normalise_version(version: &str) -> String {
+    let v = version.trim().to_ascii_lowercase();
+    v.strip_prefix('v').unwrap_or(&v).to_string()
 }
 
 fn yes() -> bool {
@@ -64,6 +76,7 @@ impl Default for MaintenancePrefs {
             opted_out: BTreeSet::new(),
             last_check_unix: 0,
             held_back: BTreeMap::new(),
+            held_commits: BTreeMap::new(),
         }
     }
 }
@@ -117,6 +130,14 @@ impl MaintenancePrefs {
     /// this process cannot overwrite each other.
     pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> std::io::Result<Self> {
         let _guard = PREFS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        // And across processes: a second EmuWiz cannot interleave a write.
+        let _file_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("json.lock"))
+            .ok()
+            .and_then(|f| f.lock().ok().map(|()| f));
         let mut prefs = Self::load(path);
         change(&mut prefs);
         prefs.save_locked(path)?;
@@ -133,17 +154,33 @@ impl MaintenancePrefs {
     /// After a rollback: do not put that version back by itself.
     pub fn hold_after_rollback(&mut self, emulator: &str, rolled_back_from: &str) {
         self.held_back
-            .insert(emulator.to_string(), rolled_back_from.to_string());
+            .insert(emulator.to_string(), normalise_version(rolled_back_from));
+    }
+
+    /// Pins the exact build that was rolled back.
+    pub fn hold_commit(&mut self, emulator: &str, commit: &str) {
+        self.held_commits
+            .insert(emulator.to_string(), commit.to_ascii_lowercase());
+    }
+
+    #[must_use]
+    pub fn is_commit_held(&self, emulator: &str, commit: &str) -> bool {
+        self.held_commits
+            .get(emulator)
+            .is_some_and(|c| c.eq_ignore_ascii_case(commit))
     }
 
     /// "Resume automatic updates" for one emulator.
     pub fn resume_automatic(&mut self, emulator: &str) -> bool {
-        self.held_back.remove(emulator).is_some()
+        let commit = self.held_commits.remove(emulator).is_some();
+        self.held_back.remove(emulator).is_some() || commit
     }
 
     #[must_use]
     pub fn is_held(&self, emulator: &str, version: &str) -> bool {
-        self.held_back.get(emulator).is_some_and(|v| v == version)
+        self.held_back
+            .get(emulator)
+            .is_some_and(|v| *v == normalise_version(version))
     }
 
     /// May an update of `emulator` start without the player asking?
@@ -206,46 +243,59 @@ pub fn bulk_update_plan(rows: &[UpdateCentreRow], prefs: &MaintenancePrefs) -> V
             let name = result.emulator.label().to_string();
             // Every install method is named: a new one will not compile until
             // it is placed here deliberately.
-            let lane = match row.install_method {
-                InstallMethod::FlatpakUser => {
-                    match crate::emulator_resolve::wrapper_target(&result.executable_path) {
-                        Some(crate::emulator_resolve::WrapperTarget::Flatpak(app_id)) => {
-                            UpdateLane::FlatpakUser { app_id }
+            // The owner's own xemu-kvm build is never replaced, whatever
+            // discovery labelled it.
+            let owners_build = result
+                .executable_path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("xemu-kvm"));
+            let lane = if owners_build {
+                UpdateLane::Manual {
+                    why: "This is your own build; EmuWiz never replaces it.".into(),
+                }
+            } else {
+                match row.install_method {
+                    InstallMethod::FlatpakUser => {
+                        match crate::emulator_resolve::wrapper_target(&result.executable_path) {
+                            Some(crate::emulator_resolve::WrapperTarget::Flatpak(app_id)) => {
+                                UpdateLane::FlatpakUser { app_id }
+                            }
+                            _ => UpdateLane::Manual {
+                                why: "Update it with: flatpak update --user".into(),
+                            },
                         }
-                        _ => UpdateLane::Manual {
-                            why: "Update it with: flatpak update --user".into(),
-                        },
                     }
-                }
-                InstallMethod::FlatpakSystem => UpdateLane::DistributionCommand {
-                    command: "flatpak update".into(),
-                },
-                InstallMethod::DistroPackage => {
-                    match crate::emulator_resolve::package_owner(&result.executable_path)
-                        .filter(|o| o.manager == "dpkg" && valid_package_name(&o.package))
-                    {
-                        Some(owner) => UpdateLane::DistributionPackage {
-                            command: distribution_update_command(&owner.package),
-                            package: owner.package,
-                            in_app: privilege_route().is_some(),
-                        },
-                        None => UpdateLane::DistributionCommand {
-                            command: "Use your system's software updater for this program".into(),
-                        },
+                    InstallMethod::FlatpakSystem => UpdateLane::DistributionCommand {
+                        command: "flatpak update".into(),
+                    },
+                    InstallMethod::DistroPackage => {
+                        match crate::emulator_resolve::package_owner(&result.executable_path)
+                            .filter(|o| o.manager == "dpkg" && valid_package_name(&o.package))
+                        {
+                            Some(owner) => UpdateLane::DistributionPackage {
+                                command: distribution_update_command(&owner.package),
+                                package: owner.package,
+                                in_app: privilege_route().is_some(),
+                            },
+                            None => UpdateLane::DistributionCommand {
+                                command: "Use your system's software updater for this program"
+                                    .into(),
+                            },
+                        }
                     }
-                }
-                InstallMethod::AppImage | InstallMethod::Binary => {
-                    match &row.auto_unavailable_reason {
-                        None => UpdateLane::SelfManaged,
-                        Some(why) => UpdateLane::Manual { why: why.clone() },
+                    InstallMethod::AppImage | InstallMethod::Binary => {
+                        match &row.auto_unavailable_reason {
+                            None => UpdateLane::SelfManaged,
+                            Some(why) => UpdateLane::Manual { why: why.clone() },
+                        }
                     }
+                    InstallMethod::Custom => UpdateLane::Manual {
+                        why: row.auto_unavailable_reason.clone().unwrap_or_else(|| {
+                            "This install was set up by hand; update it the way you installed it."
+                                .into()
+                        }),
+                    },
                 }
-                InstallMethod::Custom => UpdateLane::Manual {
-                    why: row.auto_unavailable_reason.clone().unwrap_or_else(|| {
-                        "This install was set up by hand; update it the way you installed it."
-                            .into()
-                    }),
-                },
             };
             let automatic = prefs.allows_automatic(&name)
                 && !prefs.is_held(&name, &to)
@@ -276,6 +326,19 @@ pub fn valid_package_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
 }
 
+/// A name as `apt-get -s` prints it: a package, optionally `:architecture`.
+fn valid_apt_name(name: &str) -> bool {
+    match name.split_once(':') {
+        Some((package, arch)) => {
+            valid_package_name(package)
+                && !arch.is_empty()
+                && arch.len() <= 20
+                && arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        }
+        None => valid_package_name(name),
+    }
+}
+
 fn valid_package_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 100
@@ -300,9 +363,165 @@ pub fn privilege_route() -> Option<&'static str> {
         .find(|p| Path::new(p).is_file())
 }
 
+const QUICK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+const UPDATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Runs external programs. The real one is [`SystemRunner`]; tests inject a
+/// fake so successful, failed and interrupted runs (and the order of what is
+/// written around them) can be checked without touching the system.
+pub trait CommandRunner: Sync {
+    /// A read-only or user-level command.
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> Result<String, String>;
+    /// A command that changes the system as root: never killed on timeout,
+    /// because stopping a privileged package run half way can leave the
+    /// package database damaged.
+    fn run_privileged(
+        &self,
+        program: &str,
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> Result<String, String>;
+}
+
+/// The real thing.
+pub struct SystemRunner;
+
+impl CommandRunner for SystemRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> Result<String, String> {
+        run_command_opts(program, args, limit, true)
+    }
+    fn run_privileged(
+        &self,
+        program: &str,
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> Result<String, String> {
+        run_command_opts(program, args, limit, false)
+    }
+}
+
+fn run_command_opts(
+    program: &str,
+    args: &[&str],
+    limit: std::time::Duration,
+    kill_on_timeout: bool,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    // Read both pipes while waiting, so a large answer cannot block the child.
+    let mut out = child.stdout.take().ok_or("no output pipe")?;
+    let mut err = child.stderr.take().ok_or("no error pipe")?;
+    let out_reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.by_ref().take(4 << 20).read_to_end(&mut b);
+        b
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err.by_ref().take(1 << 20).read_to_end(&mut b);
+        b
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if started.elapsed() > limit {
+            if kill_on_timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} did not finish in time"));
+            }
+            // Left running on purpose; reap it in the background.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Err(format!(
+                "{program} is still running after the time limit; it was not stopped. Check the package manager before trying again"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(String::from_utf8_lossy(&stderr)
+            .trim()
+            .chars()
+            .take(400)
+            .collect());
+    }
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path.parent().ok_or("no folder for the record")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(&serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+/// Holds the folder's lock (across processes) until dropped, so two EmuWiz
+/// processes never update, roll back or record at the same time.
+struct DirLock(std::fs::File);
+
+impl DirLock {
+    fn take(dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".emuwiz-maintenance.lock"))
+            .map_err(|e| e.to_string())?;
+        file.lock().map_err(|e| e.to_string())?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+// ---------------------------------------------------------------- apt ----
+
 /// What apt says it would do, worked out read-only (`apt-get -s`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AptPreview {
+    pub package: String,
     pub installed_version: String,
     pub candidate_version: String,
     /// Packages that would be upgraded (including the target).
@@ -320,38 +539,53 @@ pub struct AptPreview {
 pub const SMALL_DEPENDENCY_SET: usize = 5;
 
 impl AptPreview {
-    /// Whether this change is small and safe enough to ever run without a
-    /// detailed look. (Distribution updates are never automatic; this
-    /// decides whether the confirmation is a simple one.)
+    /// Whether this change is small and safe enough for a simple
+    /// confirmation. (Distribution updates are never automatic.)
     #[must_use]
     pub fn is_simple(&self) -> bool {
         self.removed.is_empty()
             && self.newly_installed.len() <= SMALL_DEPENDENCY_SET
             && self.rollback_available
     }
+
+    /// The part of the preview an approval covers: what will change.
+    fn same_change_as(&self, other: &Self) -> bool {
+        self.package == other.package
+            && self.installed_version == other.installed_version
+            && self.candidate_version == other.candidate_version
+            && self.upgraded == other.upgraded
+            && self.newly_installed == other.newly_installed
+            && self.removed == other.removed
+    }
 }
 
-/// Parses `apt-get -s` output: `Inst name [old] (new source)`, `Remv name [ver]`.
-#[must_use]
-pub fn parse_apt_simulation(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+/// Parses `apt-get -s` output: `Inst name [old] (new source)`, `Remv name [ver]`,
+/// `Purg name [ver]`. Names may carry `:architecture` (a removal of an i386
+/// library must not be missed). Any Inst/Remv/Purg line that cannot be read
+/// is an error: the caller refuses rather than guess.
+/// Upgraded, newly installed and removed package names.
+pub type AptLists = (Vec<String>, Vec<String>, Vec<String>);
+
+pub fn parse_apt_simulation(text: &str) -> Result<AptLists, String> {
     let (mut up, mut new, mut rem) = (Vec::new(), Vec::new(), Vec::new());
     for line in text.lines() {
         let mut words = line.split_whitespace();
-        let (Some(kind), Some(name)) = (words.next(), words.next()) else {
-            continue;
-        };
-        let has_old_version = words.next().is_some_and(|w| w.starts_with('['));
-        if !valid_package_name(name) {
+        let Some(kind) = words.next() else { continue };
+        if !matches!(kind, "Inst" | "Remv" | "Purg") {
             continue;
         }
+        let name = words
+            .next()
+            .filter(|n| valid_apt_name(n))
+            .ok_or_else(|| format!("could not read this apt line, so nothing was run: {line}"))?;
+        let has_old_version = words.next().is_some_and(|w| w.starts_with('['));
         match kind {
             "Inst" if has_old_version => up.push(name.to_string()),
             "Inst" => new.push(name.to_string()),
-            "Remv" => rem.push(name.to_string()),
-            _ => {}
+            _ => rem.push(name.to_string()),
         }
     }
-    (up, new, rem)
+    Ok((up, new, rem))
 }
 
 /// True if `apt-cache policy` lists `version` with a source other than the
@@ -379,13 +613,27 @@ pub fn policy_serves_version(policy: &str, version: &str) -> bool {
     false
 }
 
+fn installed_package_version(r: &dyn CommandRunner, package: &str) -> Result<String, String> {
+    let v = r.run("dpkg-query", &["-W", "-f=${Version}", package], QUICK_LIMIT)?;
+    valid_package_version(&v)
+        .then_some(v)
+        .ok_or_else(|| "the package manager reported an unexpected version".into())
+}
+
 /// Read-only: what would an update of `package` do, and can it be undone?
 pub fn apt_preview(package: &str) -> Result<AptPreview, String> {
+    apt_preview_with(&SystemRunner, package)
+}
+
+/// [`apt_preview`] with an injectable command runner. Rollback availability
+/// is the same rule [`distribution_rollback`] enforces: a repository must
+/// still serve the exact current version.
+pub fn apt_preview_with(r: &dyn CommandRunner, package: &str) -> Result<AptPreview, String> {
     if !valid_package_name(package) {
         return Err("not a package name".into());
     }
-    let installed_version = installed_package_version(package)?;
-    let policy = run_command("apt-cache", &["policy", package], QUICK_LIMIT)?;
+    let installed_version = installed_package_version(r, package)?;
+    let policy = r.run("apt-cache", &["policy", package], QUICK_LIMIT)?;
     let candidate_version = policy
         .lines()
         .find_map(|l| {
@@ -395,37 +643,23 @@ pub fn apt_preview(package: &str) -> Result<AptPreview, String> {
         })
         .filter(|v| valid_package_version(v))
         .ok_or("apt offers no candidate version")?;
-    let sim = run_command(
+    let sim = r.run(
         "apt-get",
-        &["-s", "install", "--only-upgrade", package],
+        &["-s", "install", "--only-upgrade", "--no-remove", package],
         UPDATE_LIMIT,
     )?;
-    let (upgraded, newly_installed, removed) = parse_apt_simulation(&sim);
-    let cached = std::fs::read_dir("/var/cache/apt/archives")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            let v = installed_version.replace(':', "%3a");
-            n.starts_with(&format!("{package}_{v}_")) && n.ends_with(".deb")
-        });
-    let served = policy_serves_version(&policy, &installed_version);
-    let (rollback_available, rollback_note) = if served {
+    let (upgraded, newly_installed, removed) = parse_apt_simulation(&sim)?;
+    let (rollback_available, rollback_note) = if policy_serves_version(&policy, &installed_version)
+    {
         (
             true,
-            "The repositories still carry the current version, so it can be put back.".into(),
-        )
-    } else if cached {
-        (
-            true,
-            "The current version's package file is in the local cache, so it can be put back."
-                .into(),
+            "The repositories still carry the current version, so it can be put back.".to_string(),
         )
     } else {
-        (false, "Rollback not available for this update: the repositories no longer serve the current version and no copy is cached.".into())
+        (false, "Rollback not available for this update: the repositories no longer serve the current version.".to_string())
     };
     Ok(AptPreview {
+        package: package.to_string(),
         installed_version,
         candidate_version,
         upgraded,
@@ -446,30 +680,176 @@ pub struct DistributionUpdateRecord {
     pub finished_unix: u64,
 }
 
-fn installed_package_version(package: &str) -> Result<String, String> {
-    let v = run_command("dpkg-query", &["-W", "-f=${Version}", package], QUICK_LIMIT)?;
-    valid_package_version(&v)
-        .then_some(v)
-        .ok_or_else(|| "the package manager reported an unexpected version".into())
+#[derive(Debug, Deserialize, Serialize)]
+struct AptPendingRecord {
+    package: String,
+    emulator: String,
+    from_version: String,
+    started_unix: u64,
+}
+
+fn apt_pending_path(dir: &Path, package: &str) -> PathBuf {
+    dir.join(format!("{package}.apt-pending.json"))
+}
+
+fn apt_record_path(dir: &Path, package: &str, finished: u64) -> PathBuf {
+    dir.join(format!("{package}-apt-{finished}.json"))
+}
+
+fn apt_rolledback_path(dir: &Path, package: &str, finished: u64) -> PathBuf {
+    dir.join(format!("{package}-apt-rolledback-{finished}.json"))
+}
+
+/// Settles an apt update that started but never recorded its end (a crash or
+/// a closed window): if the package version changed, the Undo record is
+/// written now; otherwise the marker is simply removed.
+pub fn reconcile_distribution_pending(
+    r: &dyn CommandRunner,
+    record_dir: &Path,
+    package: &str,
+) -> Result<(), String> {
+    let path = apt_pending_path(record_dir, package);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    let Ok(pending) = serde_json::from_slice::<AptPendingRecord>(&bytes) else {
+        return Err("an unreadable unfinished-update marker is in the way; it was kept".into());
+    };
+    if pending.package != package || !valid_package_version(&pending.from_version) {
+        return Err("an invalid unfinished-update marker was kept".into());
+    }
+    let now = installed_package_version(r, package)?;
+    if now != pending.from_version {
+        let record = DistributionUpdateRecord {
+            package: package.to_string(),
+            emulator: pending.emulator,
+            from_version: pending.from_version,
+            to_version: now,
+            finished_unix: now_unix(),
+        };
+        write_json_atomic(
+            &apt_record_path(record_dir, package, record.finished_unix),
+            &record,
+        )
+        .map_err(|e| format!("could not write the Undo record: {e}"))?;
+    }
+    let _ = std::fs::remove_file(path);
+    Ok(())
+}
+
+/// Settles every unfinished apt marker in `record_dir` (see
+/// [`reconcile_distribution_pending`]); run on a worker at start-up/schedule.
+pub fn reconcile_all_distribution_pending(r: &dyn CommandRunner, record_dir: &Path) {
+    for entry in std::fs::read_dir(record_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(package) = name.strip_suffix(".apt-pending.json")
+            && valid_package_name(package)
+        {
+            let _ = reconcile_distribution_pending(r, record_dir, package);
+        }
+    }
+}
+
+/// The newest update record per package that has not been rolled back.
+#[must_use]
+pub fn latest_distribution_records(record_dir: &Path) -> Vec<DistributionUpdateRecord> {
+    let mut done: BTreeSet<(String, u64)> = BTreeSet::new();
+    let mut found: Vec<DistributionUpdateRecord> = Vec::new();
+    for entry in std::fs::read_dir(record_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_slice::<DistributionUpdateRecord>(&bytes) else {
+            continue;
+        };
+        if !valid_package_name(&rec.package)
+            || !valid_package_version(&rec.from_version)
+            || !valid_package_version(&rec.to_version)
+        {
+            continue;
+        }
+        if name.contains("-apt-rolledback-") {
+            done.insert((rec.package, rec.finished_unix));
+        } else if name.contains("-apt-") && name.ends_with(".json") {
+            found.push(rec);
+        }
+    }
+    let mut newest: BTreeMap<String, DistributionUpdateRecord> = BTreeMap::new();
+    for rec in found
+        .into_iter()
+        .filter(|r| !done.contains(&(r.package.clone(), r.finished_unix)))
+    {
+        if newest
+            .get(&rec.package)
+            .is_none_or(|old| old.finished_unix <= rec.finished_unix)
+        {
+            newest.insert(rec.package.clone(), rec);
+        }
+    }
+    newest.into_values().collect()
 }
 
 /// Updates one distribution package through apt behind the system's polkit
-/// prompt (`pkexec`). Refuses when the program is in use or the trigger is
-/// not allowed. The previous version is recorded first so
-/// [`distribution_rollback`] can install it again.
+/// prompt (`pkexec`). `approved` is the preview the player confirmed: the run
+/// is refused if what would change is no longer the same, and it installs
+/// exactly `package=candidate`.
 pub fn distribution_update(
     package: &str,
     emulator: &str,
     executable: &Path,
     record_dir: &Path,
     trigger: UpdateTrigger<'_>,
+    approved: &AptPreview,
+    accept_no_rollback: bool,
+) -> Result<DistributionUpdateRecord, String> {
+    let stopped = crate::emulator_update::probe_executable_quiescence(executable)
+        == crate::emulator_update::QuiescenceEvidence::Stopped;
+    distribution_update_with(
+        &SystemRunner,
+        privilege_route(),
+        stopped,
+        package,
+        emulator,
+        record_dir,
+        trigger,
+        approved,
+        accept_no_rollback,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn distribution_update_with(
+    r: &dyn CommandRunner,
+    route: Option<&str>,
+    stopped: bool,
+    package: &str,
+    emulator: &str,
+    record_dir: &Path,
+    trigger: UpdateTrigger<'_>,
+    approved: &AptPreview,
     accept_no_rollback: bool,
 ) -> Result<DistributionUpdateRecord, String> {
     trigger.permit()?;
-    if !valid_package_name(package) {
-        return Err("not a package name".into());
+    if !valid_package_name(package) || approved.package != package {
+        return Err("not the package that was approved".into());
     }
-    let preview = apt_preview(package)?;
+    let _lock = DirLock::take(record_dir)?;
+    reconcile_distribution_pending(r, record_dir, package)?;
+    let preview = apt_preview_with(r, package)?;
+    if !preview.same_change_as(approved) {
+        return Err(
+            "what apt would change is different from what you were shown; look again".into(),
+        );
+    }
     if !preview.removed.is_empty() {
         return Err(format!(
             "this update would remove {}; do it yourself in a terminal after reading what apt says",
@@ -479,26 +859,30 @@ pub fn distribution_update(
     if !preview.rollback_available && !accept_no_rollback {
         return Err("rollback not available for this update; confirm explicitly to go on".into());
     }
-    if crate::emulator_update::probe_executable_quiescence(executable)
-        != crate::emulator_update::QuiescenceEvidence::Stopped
-    {
+    if !stopped {
         return Err(format!(
             "{emulator} may be running; close it before updating"
         ));
     }
-    let Some(route) = privilege_route() else {
+    let Some(route) = route else {
         return Err(format!(
             "this computer has no system password prompt (polkit) EmuWiz can use; run this yourself: {}",
             distribution_update_command(package)
         ));
     };
-    let from_version = installed_package_version(package)?;
+    let from_version = preview.installed_version.clone();
     write_json_atomic(
-        &record_dir.join(format!("{package}.apt-pending.json")),
-        &(package, &from_version, now_unix()),
+        &apt_pending_path(record_dir, package),
+        &AptPendingRecord {
+            package: package.to_string(),
+            emulator: emulator.to_string(),
+            from_version: from_version.clone(),
+            started_unix: now_unix(),
+        },
     )
     .map_err(|e| format!("could not save the Undo information first: {e}"))?;
-    run_command(
+    let target = format!("{package}={}", preview.candidate_version);
+    let outcome = r.run_privileged(
         route,
         &[
             "/usr/bin/env",
@@ -506,32 +890,85 @@ pub fn distribution_update(
             "apt-get",
             "install",
             "--only-upgrade",
+            "--no-remove",
             "-y",
-            package,
+            &target,
         ],
         UPDATE_LIMIT,
-    )?;
-    let record = DistributionUpdateRecord {
-        package: package.to_string(),
-        emulator: emulator.to_string(),
-        from_version,
-        to_version: installed_package_version(package)?,
-        finished_unix: now_unix(),
-    };
-    write_json_atomic(
-        &record_dir.join(format!("{package}-apt-{}.json", record.finished_unix)),
-        &record,
-    )
-    .map_err(|e| format!("updated, but the Undo record could not be written: {e}"))?;
-    let _ = std::fs::remove_file(record_dir.join(format!("{package}.apt-pending.json")));
-    Ok(record)
+    );
+    // Whatever apt said, look at what is installed now and record it.
+    let now = installed_package_version(r, package);
+    let changed = now.as_ref().is_ok_and(|v| *v != from_version);
+    if let (Ok(v), true) = (&now, changed) {
+        let record = DistributionUpdateRecord {
+            package: package.to_string(),
+            emulator: emulator.to_string(),
+            from_version,
+            to_version: v.clone(),
+            finished_unix: now_unix(),
+        };
+        write_json_atomic(
+            &apt_record_path(record_dir, package, record.finished_unix),
+            &record,
+        )
+        .map_err(|e| {
+            format!("the package changed, but the Undo record could not be written: {e}")
+        })?;
+        let _ = std::fs::remove_file(apt_pending_path(record_dir, package));
+        return match outcome {
+            Ok(_) => Ok(record),
+            Err(e) => Err(format!(
+                "apt reported a problem ({e}) but the package is now {v}; Undo is available"
+            )),
+        };
+    }
+    match (outcome, now) {
+        (Ok(_), Ok(v)) => {
+            let _ = std::fs::remove_file(apt_pending_path(record_dir, package));
+            Ok(DistributionUpdateRecord {
+                package: package.to_string(),
+                emulator: emulator.to_string(),
+                from_version: from_version.clone(),
+                to_version: v,
+                finished_unix: now_unix(),
+            })
+        }
+        (Err(e), Ok(_)) => {
+            let _ = std::fs::remove_file(apt_pending_path(record_dir, package));
+            Err(format!("{e} (the package was not changed)"))
+        }
+        // The version cannot be read: keep the marker so it is settled later.
+        (_, Err(e)) => Err(format!(
+            "could not confirm what apt did ({e}); the unfinished-update marker was kept"
+        )),
+    }
 }
 
-/// Installs the earlier package version again (if the repositories still
-/// carry it) and pins the rejected one.
+/// Installs the earlier package version again (the repositories must still
+/// serve it) and pins the rejected one.
 pub fn distribution_rollback(
     record: &DistributionUpdateRecord,
     executable: &Path,
+    prefs_file: Option<&Path>,
+    record_dir: &Path,
+) -> Result<(), String> {
+    let stopped = crate::emulator_update::probe_executable_quiescence(executable)
+        == crate::emulator_update::QuiescenceEvidence::Stopped;
+    distribution_rollback_with(
+        &SystemRunner,
+        privilege_route(),
+        stopped,
+        record,
+        prefs_file,
+        record_dir,
+    )
+}
+
+pub fn distribution_rollback_with(
+    r: &dyn CommandRunner,
+    route: Option<&str>,
+    stopped: bool,
+    record: &DistributionUpdateRecord,
     prefs_file: Option<&Path>,
     record_dir: &Path,
 ) -> Result<(), String> {
@@ -541,30 +978,28 @@ pub fn distribution_rollback(
     {
         return Err("the saved update record is not valid; nothing was rolled back".into());
     }
-    if crate::emulator_update::probe_executable_quiescence(executable)
-        != crate::emulator_update::QuiescenceEvidence::Stopped
-    {
+    if !stopped {
         return Err("the program may be running; close it before rolling back".into());
     }
-    let route = privilege_route().ok_or_else(|| {
+    let route = route.ok_or_else(|| {
         format!(
             "no system password prompt (polkit) is available; run: sudo apt-get install --allow-downgrades {}={}",
             record.package, record.from_version
         )
     })?;
-    if installed_package_version(&record.package)? != record.to_version {
+    let _lock = DirLock::take(record_dir)?;
+    if installed_package_version(r, &record.package)? != record.to_version {
         return Err("the package changed since this update; nothing was rolled back".into());
     }
-    // The exact version must be one the repositories still list.
-    let policy = run_command("apt-cache", &["policy", &record.package], QUICK_LIMIT)?;
+    let policy = r.run("apt-cache", &["policy", &record.package], QUICK_LIMIT)?;
     if !policy_serves_version(&policy, &record.from_version) {
         return Err(format!(
-            "the repositories no longer carry {} {}, so it cannot be put back by EmuWiz",
+            "rollback not available: the repositories no longer carry {} {}",
             record.package, record.from_version
         ));
     }
     let target = format!("{}={}", record.package, record.from_version);
-    run_command(
+    let outcome = r.run_privileged(
         route,
         &[
             "/usr/bin/env",
@@ -576,16 +1011,17 @@ pub fn distribution_rollback(
             &target,
         ],
         UPDATE_LIMIT,
-    )?;
-    if installed_package_version(&record.package)? != record.from_version {
-        return Err("the rollback did not reach the earlier version".into());
+    );
+    let now = installed_package_version(r, &record.package);
+    if now.as_deref().ok() != Some(record.from_version.as_str()) {
+        return Err(match (outcome, now) {
+            (Err(e), _) => format!("the rollback did not happen: {e}"),
+            (_, Ok(v)) => format!("the rollback did not reach the earlier version (now {v})"),
+            (_, Err(e)) => format!("could not confirm the rollback: {e}"),
+        });
     }
     write_json_atomic(
-        &record_dir.join(format!(
-            "{}-apt-rolledback-{}.json",
-            record.package,
-            now_unix()
-        )),
+        &apt_rolledback_path(record_dir, &record.package, record.finished_unix),
         record,
     )
     .map_err(|e| format!("rolled back, but the journal could not be written: {e}"))?;
@@ -598,6 +1034,8 @@ pub fn distribution_rollback(
     Ok(())
 }
 
+// ------------------------------------------------------ scheduled run ----
+
 /// What the last scheduled maintenance run found; pages just display it.
 #[derive(Clone, Debug, Default)]
 pub struct ScheduledReport {
@@ -606,6 +1044,8 @@ pub struct ScheduledReport {
     pub plan: Vec<PlannedUpdate>,
     pub installed: Vec<String>,
     pub failed: Vec<String>,
+    /// No release source could be reached (offline): checked again sooner.
+    pub offline: bool,
 }
 
 static LATEST: Mutex<Option<std::sync::Arc<ScheduledReport>>> = Mutex::new(None);
@@ -615,6 +1055,9 @@ static LATEST: Mutex<Option<std::sync::Arc<ScheduledReport>>> = Mutex::new(None)
 pub fn latest_scheduled_report() -> Option<std::sync::Arc<ScheduledReport>> {
     LATEST.lock().ok().and_then(|g| g.clone())
 }
+
+/// Retry delay after a check that reached nothing.
+const OFFLINE_RETRY_SECS: u64 = 3600;
 
 /// One scheduled pass: check when due, install only what the saved
 /// preferences allow without asking (own Flatpaks, with Undo), publish the
@@ -628,19 +1071,39 @@ pub fn run_scheduled_maintenance(now: u64) -> Option<std::sync::Arc<ScheduledRep
     }
     // Recorded first so a failure cannot make this retry every minute.
     let _ = MaintenancePrefs::update(&prefs_file, |p| p.last_check_unix = now);
+    if let Some(dir) = default_record_dir() {
+        reconcile_all_distribution_pending(&SystemRunner, &dir);
+    }
     let rows = crate::emulator_update_centre::check_all();
+    let offline = !rows.is_empty()
+        && rows.iter().all(|r| {
+            r.result.status != UpdateStatus::UpdateAvailable && r.result.available_version.is_none()
+        });
+    if offline {
+        // Nothing could be reached: look again in an hour, not a full interval.
+        let retry_from = now.saturating_sub(
+            (u64::from(prefs.check_hours.max(1)) * 3600).saturating_sub(OFFLINE_RETRY_SECS),
+        );
+        let _ = MaintenancePrefs::update(&prefs_file, |p| p.last_check_unix = retry_from);
+    }
     let plan = bulk_update_plan(&rows, &prefs);
     let (mut installed, mut failed) = (Vec::new(), Vec::new());
     if let Some(dir) = default_record_dir() {
         for item in plan.iter().filter(|p| p.automatic) {
             if let UpdateLane::FlatpakUser { app_id } = &item.lane {
+                // The preferences are read again for each install: a change
+                // made while earlier ones ran (an opt-out, a pin) counts.
+                let fresh = MaintenancePrefs::load(&prefs_file);
                 let trigger = UpdateTrigger::Automatic {
-                    prefs: &prefs,
+                    prefs: &fresh,
                     emulator: &item.emulator,
                     to_version: &item.to,
                 };
                 match flatpak_update_user(app_id, &item.emulator, &dir, trigger) {
-                    Ok(_) => installed.push(item.emulator.clone()),
+                    Ok(rec) if rec.from_commit != rec.to_commit => {
+                        installed.push(item.emulator.clone())
+                    }
+                    Ok(_) => {}
                     Err(e) => failed.push(format!("{}: {e}", item.emulator)),
                 }
             }
@@ -652,6 +1115,7 @@ pub fn run_scheduled_maintenance(now: u64) -> Option<std::sync::Arc<ScheduledRep
         plan,
         installed,
         failed,
+        offline,
     });
     if let Ok(mut g) = LATEST.lock() {
         *g = Some(report.clone());
@@ -659,8 +1123,11 @@ pub fn run_scheduled_maintenance(now: u64) -> Option<std::sync::Arc<ScheduledRep
     Some(report)
 }
 
+// ------------------------------------------------------------ flatpak ----
+
 /// Who asks for a Flatpak update. An automatic trigger is refused here when
-/// the preferences do not allow it, whatever the caller decided.
+/// the preferences do not allow it, whatever the caller decided. A manual
+/// request (`User`) is never gated by the automatic settings.
 #[derive(Clone, Copy, Debug)]
 pub enum UpdateTrigger<'a> {
     /// The player pressed the button.
@@ -722,9 +1189,6 @@ pub struct PendingFlatpakUpdate {
     pub started_unix: u64,
 }
 
-const QUICK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
-const UPDATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
 /// Application ids are reverse-DNS names; nothing else is ever passed on.
 #[must_use]
 pub fn valid_app_id(id: &str) -> bool {
@@ -743,97 +1207,68 @@ pub fn valid_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64) && commit.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn run_flatpak(args: &[&str], limit: std::time::Duration) -> Result<String, String> {
-    run_command("flatpak", args, limit)
-}
-
-fn run_command(program: &str, args: &[&str], limit: std::time::Duration) -> Result<String, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    // Read both pipes while waiting, so a large answer cannot block the child.
-    let mut out = child.stdout.take().ok_or("no output pipe")?;
-    let mut err = child.stderr.take().ok_or("no error pipe")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.by_ref().take(4 << 20).read_to_end(&mut b);
-        b
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = err.by_ref().take(1 << 20).read_to_end(&mut b);
-        b
-    });
-    let started = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
-        }
-        if started.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{program} did not finish in time"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(String::from_utf8_lossy(&stderr)
-            .trim()
-            .chars()
-            .take(400)
-            .collect());
-    }
-    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
-}
-
-fn flatpak_commit(app_id: &str) -> Result<String, String> {
-    let commit = run_flatpak(&["info", "--user", "--show-commit", app_id], QUICK_LIMIT)?;
+fn flatpak_commit(r: &dyn CommandRunner, app_id: &str) -> Result<String, String> {
+    let commit = r.run(
+        "flatpak",
+        &["info", "--user", "--show-commit", app_id],
+        QUICK_LIMIT,
+    )?;
     valid_commit(&commit)
         .then_some(commit)
         .ok_or_else(|| "flatpak reported an unexpected commit id".into())
 }
 
-fn flatpak_running(app_id: &str) -> Result<bool, String> {
-    Ok(run_flatpak(&["ps", "--columns=application"], QUICK_LIMIT)?
-        .lines()
-        .any(|l| l.trim() == app_id))
+fn flatpak_version(r: &dyn CommandRunner, app_id: &str) -> Option<String> {
+    r.run("flatpak", &["info", "--user", app_id], QUICK_LIMIT)
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("Version:")
+                    .map(|v| v.trim().to_string())
+            })
+        })
 }
 
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+/// The commit the remote currently offers for an installed Flatpak.
+fn flatpak_remote_commit(r: &dyn CommandRunner, app_id: &str) -> Result<String, String> {
+    let origin = r.run(
+        "flatpak",
+        &["info", "--user", "--show-origin", app_id],
+        QUICK_LIMIT,
+    )?;
+    let origin = origin.trim();
+    if origin.is_empty()
+        || !origin
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("flatpak reported an unexpected remote name".into());
+    }
+    let commit = r.run(
+        "flatpak",
+        &["remote-info", "--user", "--show-commit", origin, app_id],
+        QUICK_LIMIT * 3,
+    )?;
+    valid_commit(commit.trim())
+        .then(|| commit.trim().to_string())
+        .ok_or_else(|| "the remote reported an unexpected commit id".into())
 }
 
-fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    use std::io::Write;
-    let dir = path.parent().ok_or("no folder for the record")?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    tmp.write_all(&serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-    tmp.persist(path).map_err(|e| e.error.to_string())?;
-    Ok(())
+fn flatpak_running(r: &dyn CommandRunner, app_id: &str) -> Result<bool, String> {
+    Ok(
+        r.run("flatpak", &["ps", "--columns=application"], QUICK_LIMIT)?
+            .lines()
+            .any(|l| l.trim() == app_id),
+    )
 }
 
 fn pending_path(dir: &Path, app_id: &str) -> PathBuf {
     dir.join(format!("{app_id}.pending.json"))
 }
 
-/// Updates that started but never recorded their end (a crash or power
-/// loss): each can be put back with its `from_commit`.
+/// Updates that started but never recorded their end (a crash, a power loss
+/// or a closed window): each can be put back with [`flatpak_restore_pending`].
 #[must_use]
 pub fn pending_flatpak_updates(record_dir: &Path) -> Vec<PendingFlatpakUpdate> {
     std::fs::read_dir(record_dir)
@@ -848,27 +1283,83 @@ pub fn pending_flatpak_updates(record_dir: &Path) -> Vec<PendingFlatpakUpdate> {
         .collect()
 }
 
-/// The newest valid update record per Flatpak, for the Undo buttons.
+/// "Put back" for an unfinished update: if the app is already at the saved
+/// commit the marker is just removed; otherwise the app is returned to it.
+pub fn flatpak_restore_pending(
+    pending: &PendingFlatpakUpdate,
+    record_dir: &Path,
+) -> Result<(), String> {
+    flatpak_restore_pending_with(&SystemRunner, pending, record_dir)
+}
+
+pub fn flatpak_restore_pending_with(
+    r: &dyn CommandRunner,
+    pending: &PendingFlatpakUpdate,
+    record_dir: &Path,
+) -> Result<(), String> {
+    if !valid_app_id(&pending.app_id) || !valid_commit(&pending.from_commit) {
+        return Err("the saved marker is not valid; nothing was changed".into());
+    }
+    let _lock = DirLock::take(record_dir)?;
+    if flatpak_running(r, &pending.app_id)? {
+        return Err(format!("{} is running; close it first", pending.app_id));
+    }
+    if flatpak_commit(r, &pending.app_id)? != pending.from_commit {
+        let commit = format!("--commit={}", pending.from_commit);
+        r.run(
+            "flatpak",
+            &[
+                "update",
+                "--user",
+                "-y",
+                "--noninteractive",
+                &commit,
+                &pending.app_id,
+            ],
+            UPDATE_LIMIT,
+        )?;
+        if flatpak_commit(r, &pending.app_id)? != pending.from_commit {
+            return Err("the app did not return to the saved version; the marker was kept".into());
+        }
+    }
+    let _ = std::fs::remove_file(pending_path(record_dir, &pending.app_id));
+    Ok(())
+}
+
+/// The newest valid update record per Flatpak that has not been rolled back,
+/// for the Undo buttons.
 #[must_use]
 pub fn latest_flatpak_records(record_dir: &Path) -> Vec<FlatpakUpdateRecord> {
-    let mut newest: BTreeMap<String, FlatpakUpdateRecord> = BTreeMap::new();
+    let mut rolled_back: BTreeSet<(String, u64)> = BTreeSet::new();
+    let mut found: Vec<FlatpakUpdateRecord> = Vec::new();
     for entry in std::fs::read_dir(record_dir)
         .into_iter()
         .flatten()
         .flatten()
     {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".json")
-            || name.contains(".pending.")
-            || name.contains("-rolledback-")
-            || name.contains("-apt-")
-        {
+        if !name.ends_with(".json") || name.contains(".pending.") || name.contains("-apt-") {
             continue;
         }
-        if let Ok(record) = load_record(&entry.path())
-            && newest
-                .get(&record.app_id)
-                .is_none_or(|old| old.finished_unix <= record.finished_unix)
+        if name.contains("-rolledback-") {
+            if let Ok(bytes) = std::fs::read(entry.path())
+                && let Ok((rec, _)) =
+                    serde_json::from_slice::<(FlatpakUpdateRecord, String)>(&bytes)
+            {
+                rolled_back.insert((rec.app_id, rec.finished_unix));
+            }
+        } else if let Ok(record) = load_record(&entry.path()) {
+            found.push(record);
+        }
+    }
+    let mut newest: BTreeMap<String, FlatpakUpdateRecord> = BTreeMap::new();
+    for record in found
+        .into_iter()
+        .filter(|r| !rolled_back.contains(&(r.app_id.clone(), r.finished_unix)))
+    {
+        if newest
+            .get(&record.app_id)
+            .is_none_or(|old| old.finished_unix <= record.finished_unix)
         {
             newest.insert(record.app_id.clone(), record);
         }
@@ -905,11 +1396,22 @@ fn validate_record(record: &FlatpakUpdateRecord) -> Result<(), String> {
 }
 
 /// Updates one of the player's own (user-level) Flatpaks. Refuses while it is
-/// running and, for an automatic trigger, when the preferences forbid it. The
-/// commit before the update is saved first, so a crash can be put right and
-/// [`flatpak_rollback_user`] can restore it. System-level Flatpaks and
-/// distribution packages are never touched here.
+/// running, while an earlier update is unresolved, and, for an automatic
+/// trigger, when the preferences forbid it or the remote's newest commit is
+/// the one that was rolled back. System-level Flatpaks and distribution
+/// packages are never touched here. When nothing changed no record is
+/// written and the returned record has equal commits.
 pub fn flatpak_update_user(
+    app_id: &str,
+    emulator: &str,
+    record_dir: &Path,
+    trigger: UpdateTrigger<'_>,
+) -> Result<FlatpakUpdateRecord, String> {
+    flatpak_update_user_with(&SystemRunner, app_id, emulator, record_dir, trigger)
+}
+
+pub fn flatpak_update_user_with(
+    r: &dyn CommandRunner,
     app_id: &str,
     emulator: &str,
     record_dir: &Path,
@@ -919,19 +1421,41 @@ pub fn flatpak_update_user(
     if !valid_app_id(app_id) {
         return Err("not a Flatpak application id".into());
     }
-    if flatpak_running(app_id)? {
+    let _lock = DirLock::take(record_dir)?;
+    if pending_path(record_dir, app_id).exists() {
+        return Err(format!(
+            "an earlier update of {emulator} did not finish; put it back first (it is listed on the Updates page)"
+        ));
+    }
+    if flatpak_running(r, app_id)? {
         return Err(format!("{app_id} is running; close it before updating"));
     }
-    let from_commit = flatpak_commit(app_id)?;
-    let from_version = run_flatpak(&["info", "--user", app_id], QUICK_LIMIT)
-        .ok()
-        .and_then(|t| {
-            t.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("Version:")
-                    .map(|v| v.trim().to_string())
-            })
-        });
+    let from_commit = flatpak_commit(r, app_id)?;
+    let remote_commit = flatpak_remote_commit(r, app_id);
+    if let UpdateTrigger::Automatic { prefs, .. } = trigger {
+        // An automatic update must know what it is about to install.
+        let remote = remote_commit
+            .as_ref()
+            .map_err(|e| format!("could not check what is on offer ({e}); not updated"))?;
+        if prefs.is_commit_held(emulator, remote) {
+            return Err(format!(
+                "{emulator}'s newest build is the one you rolled back from; it was not updated"
+            ));
+        }
+    }
+    let from_version = flatpak_version(r, app_id);
+    let unchanged = |from_commit: &str| FlatpakUpdateRecord {
+        app_id: app_id.to_string(),
+        emulator: emulator.to_string(),
+        to_version: from_version.clone(),
+        from_commit: from_commit.to_string(),
+        to_commit: from_commit.to_string(),
+        from_version: from_version.clone(),
+        finished_unix: now_unix(),
+    };
+    if remote_commit.as_deref().ok() == Some(from_commit.as_str()) {
+        return Ok(unchanged(&from_commit));
+    }
     let pending = pending_path(record_dir, app_id);
     write_json_atomic(
         &pending,
@@ -942,24 +1466,30 @@ pub fn flatpak_update_user(
         },
     )
     .map_err(|e| format!("could not save the Undo information first: {e}"))?;
-    run_flatpak(
+    let outcome = r.run(
+        "flatpak",
         &["update", "--user", "-y", "--noninteractive", app_id],
         UPDATE_LIMIT,
-    )?;
-    let to_commit = flatpak_commit(app_id)?;
-    let to_version = run_flatpak(&["info", "--user", app_id], QUICK_LIMIT)
-        .ok()
-        .and_then(|t| {
-            t.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("Version:")
-                    .map(|v| v.trim().to_string())
-            })
-        });
+    );
+    let to_commit = match flatpak_commit(r, app_id) {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(format!(
+                "could not confirm what the update did ({e}); the unfinished-update marker was kept so it can be put back"
+            ));
+        }
+    };
+    if to_commit == from_commit {
+        let _ = std::fs::remove_file(&pending);
+        return match outcome {
+            Ok(_) => Ok(unchanged(&from_commit)),
+            Err(e) => Err(format!("{e} (nothing was changed)")),
+        };
+    }
     let record = FlatpakUpdateRecord {
         app_id: app_id.to_string(),
         emulator: emulator.to_string(),
-        to_version,
+        to_version: flatpak_version(r, app_id),
         from_commit,
         to_commit,
         from_version,
@@ -971,30 +1501,45 @@ pub fn flatpak_update_user(
     )
     .map_err(|e| format!("updated, but the Undo record could not be written: {e}"))?;
     let _ = std::fs::remove_file(&pending);
-    Ok(record)
+    match outcome {
+        Ok(_) => Ok(record),
+        Err(e) => Err(format!(
+            "flatpak reported a problem ({e}) but the app changed; Undo is available"
+        )),
+    }
 }
 
 /// Puts a Flatpak back to the commit recorded before its update. Refuses
-/// while the app runs or if it changed since. Afterwards the caller should
-/// [`MaintenancePrefs::hold_after_rollback`] so an automatic update does not
-/// undo the rollback.
+/// while the app runs or if it changed since. On success the rejected version
+/// and build are pinned so automatic updates do not undo the rollback.
 pub fn flatpak_rollback_user(
     record: &FlatpakUpdateRecord,
     prefs_file: Option<&Path>,
     record_dir: &Path,
 ) -> Result<(), String> {
+    flatpak_rollback_user_with(&SystemRunner, record, prefs_file, record_dir)
+}
+
+pub fn flatpak_rollback_user_with(
+    r: &dyn CommandRunner,
+    record: &FlatpakUpdateRecord,
+    prefs_file: Option<&Path>,
+    record_dir: &Path,
+) -> Result<(), String> {
     validate_record(record)?;
-    if flatpak_running(&record.app_id)? {
+    let _lock = DirLock::take(record_dir)?;
+    if flatpak_running(r, &record.app_id)? {
         return Err(format!(
             "{} is running; close it before rolling back",
             record.app_id
         ));
     }
-    if flatpak_commit(&record.app_id)? != record.to_commit {
+    if flatpak_commit(r, &record.app_id)? != record.to_commit {
         return Err("the application changed since this update; nothing was rolled back".into());
     }
     let commit = format!("--commit={}", record.from_commit);
-    run_flatpak(
+    let outcome = r.run(
+        "flatpak",
         &[
             "update",
             "--user",
@@ -1004,17 +1549,17 @@ pub fn flatpak_rollback_user(
             &record.app_id,
         ],
         UPDATE_LIMIT,
-    )?;
-    if flatpak_commit(&record.app_id)? != record.from_commit {
-        return Err("the rollback did not reach the earlier version".into());
+    );
+    if flatpak_commit(r, &record.app_id)? != record.from_commit {
+        return Err(match outcome {
+            Err(e) => format!("the rollback did not happen: {e}"),
+            Ok(_) => "the rollback did not reach the earlier version".into(),
+        });
     }
-    // A successful rollback pins automatically (recovery is never gated by
-    // the automatic-update settings): that version is not reinstalled by
-    // itself, newer ones are still looked for.
     journal_rollback(record, prefs_file, record_dir)
 }
 
-/// Records a finished rollback and pins the rejected version.
+/// Records a finished rollback and pins the rejected version and build.
 fn journal_rollback(
     record: &FlatpakUpdateRecord,
     prefs_file: Option<&Path>,
@@ -1025,7 +1570,10 @@ fn journal_rollback(
         .clone()
         .unwrap_or_else(|| record.to_commit.clone());
     write_json_atomic(
-        &record_dir.join(format!("{}-rolledback-{}.json", record.app_id, now_unix())),
+        &record_dir.join(format!(
+            "{}-rolledback-{}.json",
+            record.app_id, record.finished_unix
+        )),
         &(record.clone(), &pinned),
     )
     .map_err(|e| format!("rolled back, but the journal could not be written: {e}"))?;
@@ -1035,8 +1583,11 @@ fn journal_rollback(
         } else {
             record.emulator.clone()
         };
-        MaintenancePrefs::update(file, |p| p.hold_after_rollback(&name, &pinned))
-            .map_err(|e| format!("rolled back, but the pin could not be saved: {e}"))?;
+        MaintenancePrefs::update(file, |p| {
+            p.hold_after_rollback(&name, &pinned);
+            p.hold_commit(&name, &record.to_commit);
+        })
+        .map_err(|e| format!("rolled back, but the pin could not be saved: {e}"))?;
     }
     Ok(())
 }
@@ -1184,7 +1735,7 @@ mod tests {
             "/h/Cemu.AppImage",
             None,
         );
-        let plan = bulk_update_plan(&[cemu.clone()], &prefs);
+        let plan = bulk_update_plan(std::slice::from_ref(&cemu), &prefs);
         assert_eq!(
             plan[0].lane,
             UpdateLane::SelfManaged,
@@ -1336,6 +1887,7 @@ mod tests {
                 Path::new("/usr/bin/x64sc"),
                 dir.path(),
                 UpdateTrigger::User,
+                &AptPreview::default(),
                 false
             )
             .is_err()
@@ -1349,7 +1901,7 @@ mod tests {
     #[test]
     fn apt_simulation_and_policy_are_read_correctly() {
         let sim = "Inst vice [3.7.1-2build3] (3.7.1-2build4 Ubuntu:24.04/noble [amd64])\nInst libnew (1.0 Ubuntu:24.04/noble [amd64])\nRemv oldthing [1.0]\nConf vice (x)\n";
-        let (up, new, rem) = parse_apt_simulation(sim);
+        let (up, new, rem) = parse_apt_simulation(sim).unwrap();
         assert_eq!(
             (up, new, rem),
             (
@@ -1380,5 +1932,550 @@ mod tests {
             .map(|i| format!("l{i}"))
             .collect();
         assert!(!p.is_simple());
+    }
+
+    /// Real-world demonstration, never run by default: one Flatpak update and
+    /// one rollback in a SCRATCH Flatpak user dir. Needs `EMUWIZ_DEMO_DIR`
+    /// (scratch folder) and a `FLATPAK_USER_DIR` inside it, holding an app
+    /// installed at an older commit, named by `EMUWIZ_DEMO_APP`.
+    #[test]
+    #[ignore = "real Flatpak update in a scratch user installation"]
+    fn demo_flatpak_update_then_rollback_pins() {
+        let scratch = PathBuf::from(std::env::var("EMUWIZ_DEMO_DIR").expect("EMUWIZ_DEMO_DIR"));
+        let user_dir = PathBuf::from(std::env::var("FLATPAK_USER_DIR").expect("FLATPAK_USER_DIR"));
+        assert!(
+            user_dir.starts_with(&scratch),
+            "FLATPAK_USER_DIR must be inside the scratch folder"
+        );
+        let app = std::env::var("EMUWIZ_DEMO_APP").expect("EMUWIZ_DEMO_APP");
+        let records = scratch.join("records");
+        let prefs_file = scratch.join("prefs.json");
+        std::fs::create_dir_all(&records).unwrap();
+        let before = flatpak_commit(&SystemRunner, &app).unwrap();
+        println!("before: {before}");
+        // Automatic updates are OFF by default: a manual update still works.
+        let off = MaintenancePrefs::default();
+        assert!(!off.auto_install);
+        let rec = flatpak_update_user(&app, "Demo app", &records, UpdateTrigger::User).unwrap();
+        println!(
+            "updated: {} -> {} (version {:?})",
+            rec.from_commit, rec.to_commit, rec.to_version
+        );
+        assert_eq!(rec.from_commit, before);
+        assert_ne!(rec.to_commit, before);
+        assert_eq!(latest_flatpak_records(&records).len(), 1);
+        flatpak_rollback_user(&rec, Some(&prefs_file), &records).unwrap();
+        assert_eq!(flatpak_commit(&SystemRunner, &app).unwrap(), before);
+        let p = MaintenancePrefs::load(&prefs_file);
+        println!("pinned: {:?}", p.held_back);
+        assert!(p.held_back.contains_key("Demo app"));
+        // Automatic trigger now refuses the rejected version.
+        let mut auto = p.clone();
+        auto.auto_install = true;
+        let refused = flatpak_update_user(
+            &app,
+            "Demo app",
+            &records,
+            UpdateTrigger::Automatic {
+                prefs: &auto,
+                emulator: "Demo app",
+                to_version: rec.to_version.as_deref().unwrap_or(""),
+            },
+        );
+        println!("automatic after rollback: {refused:?}");
+        assert!(refused.is_err() || rec.to_version.is_none());
+        assert_eq!(
+            flatpak_commit(&SystemRunner, &app).unwrap(),
+            before,
+            "no silent reinstall"
+        );
+    }
+
+    // ---- injectable runner -------------------------------------------------
+
+    use std::sync::Mutex as StdMutex;
+
+    type Scripted = (String, String, Vec<Result<String, String>>);
+
+    /// Answers commands from a script and records every call in order.
+    struct Fake {
+        calls: StdMutex<Vec<String>>,
+        /// (program, first-args prefix) -> answers, popped in order; the last repeats.
+        script: StdMutex<Vec<Scripted>>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Self {
+                calls: StdMutex::default(),
+                script: StdMutex::default(),
+            }
+        }
+        fn on(
+            self,
+            program: &str,
+            args_prefix: &str,
+            answers: Vec<Result<String, String>>,
+        ) -> Self {
+            self.script
+                .lock()
+                .unwrap()
+                .push((program.into(), args_prefix.into(), answers));
+            self
+        }
+        fn answer(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let line = format!("{program} {}", args.join(" "));
+            self.calls.lock().unwrap().push(line.clone());
+            let mut script = self.script.lock().unwrap();
+            for (p, prefix, answers) in script.iter_mut() {
+                if p == program && line[program.len() + 1..].starts_with(prefix.as_str()) {
+                    return if answers.len() > 1 {
+                        answers.remove(0)
+                    } else {
+                        answers[0].clone()
+                    };
+                }
+            }
+            Err(format!("unscripted: {line}"))
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CommandRunner for Fake {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _l: std::time::Duration,
+        ) -> Result<String, String> {
+            self.answer(program, args)
+        }
+        fn run_privileged(
+            &self,
+            program: &str,
+            args: &[&str],
+            _l: std::time::Duration,
+        ) -> Result<String, String> {
+            self.answer(program, args)
+        }
+    }
+
+    fn c(n: char) -> String {
+        n.to_string().repeat(64)
+    }
+
+    fn flatpak_fake(commits: Vec<Result<String, String>>, remote: &str) -> Fake {
+        Fake::new()
+            .on("flatpak", "ps", vec![Ok(String::new())])
+            .on("flatpak", "info --user --show-commit", commits)
+            .on(
+                "flatpak",
+                "info --user --show-origin",
+                vec![Ok("flathub".into())],
+            )
+            .on("flatpak", "remote-info", vec![Ok(remote.to_string())])
+            .on(
+                "flatpak",
+                "info --user app",
+                vec![Ok("Version: 1.0".into())],
+            )
+            .on("flatpak", "update", vec![Ok(String::new())])
+    }
+
+    #[test]
+    fn a_flatpak_update_writes_the_pending_marker_first_then_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        let rec = flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+            .unwrap();
+        assert_eq!(
+            (rec.from_commit.as_str(), rec.to_commit.as_str()),
+            (c('a').as_str(), c('b').as_str())
+        );
+        let calls = fake.calls();
+        let update_at = calls
+            .iter()
+            .position(|l| l.contains("update --user"))
+            .unwrap();
+        assert!(update_at > 0);
+        assert!(
+            pending_flatpak_updates(dir.path()).is_empty(),
+            "pending removed after the record"
+        );
+        assert_eq!(latest_flatpak_records(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_noop_update_writes_no_record_and_keeps_the_real_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = FlatpakUpdateRecord {
+            app_id: "app.x.Y".into(),
+            emulator: "Y".into(),
+            to_version: None,
+            from_commit: c('a'),
+            to_commit: c('b'),
+            from_version: None,
+            finished_unix: 5,
+        };
+        write_json_atomic(&dir.path().join("app.x.Y-5.json"), &real).unwrap();
+        let fake = flatpak_fake(vec![Ok(c('b'))], &c('b'));
+        let rec = flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+            .unwrap();
+        assert_eq!(rec.from_commit, rec.to_commit);
+        assert!(
+            !fake.calls().iter().any(|l| l.contains("update --user")),
+            "nothing to update"
+        );
+        assert_eq!(latest_flatpak_records(dir.path()), vec![real]);
+    }
+
+    #[test]
+    fn an_interrupted_update_keeps_the_marker_and_blocks_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // The update "fails" and the commit cannot be read afterwards.
+        let fake = Fake::new()
+            .on("flatpak", "ps", vec![Ok(String::new())])
+            .on(
+                "flatpak",
+                "info --user --show-commit",
+                vec![Ok(c('a')), Err("gone".into())],
+            )
+            .on(
+                "flatpak",
+                "info --user --show-origin",
+                vec![Ok("flathub".into())],
+            )
+            .on("flatpak", "remote-info", vec![Ok(c('b'))])
+            .on(
+                "flatpak",
+                "info --user app",
+                vec![Ok("Version: 1.0".into())],
+            )
+            .on("flatpak", "update", vec![Err("killed".into())]);
+        let err = flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+            .unwrap_err();
+        assert!(err.contains("marker was kept"), "{err}");
+        assert_eq!(pending_flatpak_updates(dir.path()).len(), 1);
+        let again = flatpak_update_user_with(
+            &flatpak_fake(vec![Ok(c('a'))], &c('b')),
+            "app.x.Y",
+            "Y",
+            dir.path(),
+            UpdateTrigger::User,
+        );
+        assert!(
+            again.unwrap_err().contains("did not finish"),
+            "never overwrites an unresolved marker"
+        );
+        // Put it back: already at the saved commit, so the marker just goes.
+        let p = pending_flatpak_updates(dir.path()).remove(0);
+        flatpak_restore_pending_with(&flatpak_fake(vec![Ok(c('a'))], &c('b')), &p, dir.path())
+            .unwrap();
+        assert!(pending_flatpak_updates(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_rolled_back_flatpak_is_pinned_by_a_prefixed_version_and_by_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        let rec = FlatpakUpdateRecord {
+            app_id: "app.x.Y".into(),
+            emulator: "Y".into(),
+            to_version: Some("v2.0".into()),
+            from_commit: c('a'),
+            to_commit: c('b'),
+            from_version: Some("1.0".into()),
+            finished_unix: 7,
+        };
+        write_json_atomic(&dir.path().join("app.x.Y-7.json"), &rec).unwrap();
+        let fake = flatpak_fake(vec![Ok(c('b')), Ok(c('a'))], &c('b'));
+        flatpak_rollback_user_with(&fake, &rec, Some(&prefs), dir.path()).unwrap();
+        assert!(
+            latest_flatpak_records(dir.path()).is_empty(),
+            "a rolled-back update has no Undo left"
+        );
+        let p = MaintenancePrefs::load(&prefs);
+        assert!(p.is_held("Y", "2.0") && p.is_held("Y", "v2.0") && p.is_held("Y", "V2.0"));
+        assert!(p.is_commit_held("Y", &c('b')));
+        // Automatic: offers the same build under another spelling of the version.
+        let mut auto = p.clone();
+        auto.auto_install = true;
+        let fake = flatpak_fake(vec![Ok(c('a'))], &c('b'));
+        let refused = flatpak_update_user_with(
+            &fake,
+            "app.x.Y",
+            "Y",
+            dir.path(),
+            UpdateTrigger::Automatic {
+                prefs: &auto,
+                emulator: "Y",
+                to_version: "9.9",
+            },
+        );
+        assert!(refused.unwrap_err().contains("rolled back"));
+        assert!(!fake.calls().iter().any(|l| l.contains("update --user")));
+        // A manual request still goes ahead.
+        assert!(
+            flatpak_update_user_with(
+                &flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b')),
+                "app.x.Y",
+                "Y",
+                dir.path(),
+                UpdateTrigger::User
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn apt_lines_for_other_architectures_are_not_skipped() {
+        let sim = "Remv libfoo:i386 [1.0]\nPurg libbar:i386 [1.0]\nInst vice [1] (2 x [amd64])\n";
+        let (_, _, rem) = parse_apt_simulation(sim).unwrap();
+        assert_eq!(
+            rem,
+            vec!["libfoo:i386".to_string(), "libbar:i386".to_string()]
+        );
+        assert!(
+            parse_apt_simulation("Remv $(evil) [1]\n").is_err(),
+            "unreadable lines refuse"
+        );
+        assert!(parse_apt_simulation("Inst\n").is_err());
+    }
+
+    fn apt_fake(installed: Vec<Result<String, String>>, sim: &str, policy: &str) -> Fake {
+        Fake::new()
+            .on("dpkg-query", "-W", installed)
+            .on("apt-cache", "policy", vec![Ok(policy.to_string())])
+            .on("apt-get", "-s", vec![Ok(sim.to_string())])
+            .on("/usr/bin/pkexec", "/usr/bin/env", vec![Ok(String::new())])
+    }
+
+    const POLICY: &str = "vice:\n  Installed: 1.0\n  Candidate: 2.0\n  Version table:\n     2.0 500\n        500 http://a.b/ubuntu noble/universe amd64 Packages\n *** 1.0 500\n        500 http://a.b/ubuntu noble/universe amd64 Packages\n";
+
+    #[test]
+    fn an_apt_update_runs_only_what_was_approved_with_no_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let sim = "Inst vice [1.0] (2.0 x [amd64])\n";
+        let fake = apt_fake(
+            vec![Ok("1.0".into()), Ok("1.0".into()), Ok("2.0".into())],
+            sim,
+            POLICY,
+        );
+        let approved = apt_preview_with(&fake, "vice").unwrap();
+        assert!(approved.rollback_available);
+        let rec = distribution_update_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            true,
+            "vice",
+            "VICE",
+            dir.path(),
+            UpdateTrigger::User,
+            &approved,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (rec.from_version.as_str(), rec.to_version.as_str()),
+            ("1.0", "2.0")
+        );
+        let real = fake
+            .calls()
+            .into_iter()
+            .find(|l| l.starts_with("/usr/bin/pkexec"))
+            .unwrap();
+        assert!(
+            real.contains("--no-remove") && real.ends_with("vice=2.0"),
+            "{real}"
+        );
+        assert_eq!(latest_distribution_records(dir.path()), vec![rec]);
+        assert!(!apt_pending_path(dir.path(), "vice").exists());
+    }
+
+    #[test]
+    fn an_apt_change_that_differs_from_the_preview_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = apt_fake(
+            vec![Ok("1.0".into())],
+            "Inst vice [1.0] (2.0 x [amd64])\n",
+            POLICY,
+        );
+        let approved = apt_preview_with(&shown, "vice").unwrap();
+        // By the time of the run apt also wants to remove something.
+        let now = apt_fake(
+            vec![Ok("1.0".into())],
+            "Inst vice [1.0] (2.0 x [amd64])\nRemv libfoo:i386 [1]\n",
+            POLICY,
+        );
+        let err = distribution_update_with(
+            &now,
+            Some("/usr/bin/pkexec"),
+            true,
+            "vice",
+            "VICE",
+            dir.path(),
+            UpdateTrigger::User,
+            &approved,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("different"), "{err}");
+        assert!(!now.calls().iter().any(|l| l.starts_with("/usr/bin/pkexec")));
+    }
+
+    #[test]
+    fn an_apt_error_that_still_changed_the_package_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let sim = "Inst vice [1.0] (2.0 x [amd64])\n";
+        let mut fake = apt_fake(
+            vec![Ok("1.0".into()), Ok("1.0".into()), Ok("2.0".into())],
+            sim,
+            POLICY,
+        );
+        fake.script
+            .lock()
+            .unwrap()
+            .retain(|(p, _, _)| p != "/usr/bin/pkexec");
+        fake = fake.on(
+            "/usr/bin/pkexec",
+            "/usr/bin/env",
+            vec![Err("interrupted".into())],
+        );
+        let approved = apt_preview_with(&fake, "vice").unwrap();
+        let err = distribution_update_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            true,
+            "vice",
+            "VICE",
+            dir.path(),
+            UpdateTrigger::User,
+            &approved,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("Undo is available"), "{err}");
+        assert_eq!(latest_distribution_records(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_cached_deb_alone_is_not_a_promise_of_rollback() {
+        let policy = "vice:\n  Candidate: 2.0\n  Version table:\n     2.0 500\n        500 http://a.b x Packages\n *** 1.0 100\n        100 /var/lib/dpkg/status\n";
+        let fake = apt_fake(
+            vec![Ok("1.0".into())],
+            "Inst vice [1.0] (2.0 x [amd64])\n",
+            policy,
+        );
+        let p = apt_preview_with(&fake, "vice").unwrap();
+        assert!(!p.rollback_available && p.rollback_note.contains("not available"));
+        let dir = tempfile::tempdir().unwrap();
+        let err = distribution_update_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            true,
+            "vice",
+            "VICE",
+            dir.path(),
+            UpdateTrigger::User,
+            &p,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("rollback not available"));
+    }
+
+    #[test]
+    fn an_apt_rollback_uses_the_same_rule_and_clears_the_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        let rec = DistributionUpdateRecord {
+            package: "vice".into(),
+            emulator: "VICE".into(),
+            from_version: "1.0".into(),
+            to_version: "2.0".into(),
+            finished_unix: 9,
+        };
+        write_json_atomic(&apt_record_path(dir.path(), "vice", 9), &rec).unwrap();
+        let fake = apt_fake(vec![Ok("2.0".into()), Ok("1.0".into())], "", POLICY);
+        distribution_rollback_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            true,
+            &rec,
+            Some(&prefs),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(latest_distribution_records(dir.path()).is_empty());
+        assert!(MaintenancePrefs::load(&prefs).is_held("VICE", "v2.0"));
+    }
+
+    #[test]
+    fn a_stale_unfinished_apt_marker_becomes_an_undo_record() {
+        let dir = tempfile::tempdir().unwrap();
+        write_json_atomic(
+            &apt_pending_path(dir.path(), "vice"),
+            &AptPendingRecord {
+                package: "vice".into(),
+                emulator: "VICE".into(),
+                from_version: "1.0".into(),
+                started_unix: 1,
+            },
+        )
+        .unwrap();
+        let fake = apt_fake(vec![Ok("2.0".into())], "", POLICY);
+        reconcile_distribution_pending(&fake, dir.path(), "vice").unwrap();
+        let found = latest_distribution_records(dir.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].to_version, "2.0");
+    }
+
+    /// Demonstration part 2: an update is started and its process is cut
+    /// off (the demo kills the test process mid-update); this finds the
+    /// unfinished marker and puts the app back. Scratch Flatpak dir only.
+    #[test]
+    #[ignore = "real Flatpak update in a scratch user installation"]
+    fn demo_update_for_interruption() {
+        let scratch = PathBuf::from(std::env::var("EMUWIZ_DEMO_DIR").expect("EMUWIZ_DEMO_DIR"));
+        let user_dir = PathBuf::from(std::env::var("FLATPAK_USER_DIR").expect("FLATPAK_USER_DIR"));
+        assert!(user_dir.starts_with(&scratch));
+        let app = std::env::var("EMUWIZ_DEMO_APP").expect("EMUWIZ_DEMO_APP");
+        let _ = flatpak_update_user(
+            &app,
+            "Demo app",
+            &scratch.join("records"),
+            UpdateTrigger::User,
+        );
+    }
+
+    #[test]
+    #[ignore = "real Flatpak update in a scratch user installation"]
+    fn demo_put_back_after_interruption() {
+        let scratch = PathBuf::from(std::env::var("EMUWIZ_DEMO_DIR").expect("EMUWIZ_DEMO_DIR"));
+        let user_dir = PathBuf::from(std::env::var("FLATPAK_USER_DIR").expect("FLATPAK_USER_DIR"));
+        assert!(user_dir.starts_with(&scratch));
+        let records = scratch.join("records");
+        let pending = pending_flatpak_updates(&records);
+        println!("unfinished: {pending:?}");
+        assert_eq!(pending.len(), 1, "the interrupted update left its marker");
+        // A new update is refused while the marker exists.
+        let app = std::env::var("EMUWIZ_DEMO_APP").expect("EMUWIZ_DEMO_APP");
+        let refused = flatpak_update_user(&app, "Demo app", &records, UpdateTrigger::User);
+        println!("second update while unresolved: {refused:?}");
+        assert!(refused.is_err());
+        flatpak_restore_pending(&pending[0], &records).unwrap();
+        assert!(pending_flatpak_updates(&records).is_empty());
+        println!(
+            "restored to {}",
+            flatpak_commit(&SystemRunner, &app).unwrap()
+        );
+        // Put back twice is safe: the second time there is nothing to do.
+        flatpak_restore_pending(&pending[0], &records).unwrap();
+        println!(
+            "put back a second time: ok, still {}",
+            flatpak_commit(&SystemRunner, &app).unwrap()
+        );
     }
 }

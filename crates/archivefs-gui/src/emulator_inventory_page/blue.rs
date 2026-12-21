@@ -189,6 +189,10 @@ pub(super) struct BlueUpdateState {
     flatpak_records: Vec<FlatpakUpdateRecord>,
     /// A package update waiting for the player's confirmation.
     apt_pending: Option<maintenance::AptPending>,
+    /// Package updates that can be rolled back.
+    apt_records: Vec<archivefs_core::emulator_maintenance::DistributionUpdateRecord>,
+    /// Updates that started and never finished.
+    pending: Vec<archivefs_core::emulator_maintenance::PendingFlatpakUpdate>,
     /// The player ticked 'I understand there is no rollback'.
     apt_accept_no_rollback: bool,
 }
@@ -325,6 +329,7 @@ impl EmulatorInventoryPageState {
             return;
         }
         self.blue.records_loaded = true;
+        self.refresh_maintenance_records();
         if self.inventory.is_some() {
             return;
         }

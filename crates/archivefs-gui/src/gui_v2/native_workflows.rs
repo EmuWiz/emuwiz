@@ -808,6 +808,21 @@ impl NativeWorkflows {
             .emulator_inventory_page
             .sync_blue(emulator_running);
 
+        // Scheduled emulator maintenance runs from here, whichever page is
+        // showing, and waits while a game or library work is running.
+        let hold_off =
+            emulator_running || self.launch_active() || !self.app.database_writers_idle();
+        if let Some(summary) = self.app.emulator_scheduler.tick(context, hold_off) {
+            let job = activity.queue(
+                "Emulator maintenance",
+                Route::Section(super::routes::Section::Emulators),
+                false,
+            );
+            activity.not_library_work(job);
+            activity.start(job);
+            activity.finish(job, summary, None);
+        }
+
         self.app.launch_standalone.show_disc_progress(context);
         let changed = self.app.launch_retroarch.poll()
             | self.app.launch_dolphin.poll()

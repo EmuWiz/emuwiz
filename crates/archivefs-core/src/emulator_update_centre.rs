@@ -36,7 +36,11 @@ impl InstallMethod {
         let path = installation.executable_path.to_string_lossy();
         match installation.installation_type {
             InstallationType::Flatpak => {
-                if path.starts_with("/var/lib/flatpak") {
+                if path.starts_with("/var/lib/flatpak")
+                    || installation
+                        .installation_root
+                        .starts_with("/var/lib/flatpak")
+                {
                     Self::FlatpakSystem
                 } else {
                     Self::FlatpakUser

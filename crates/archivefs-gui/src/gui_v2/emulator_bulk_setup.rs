@@ -5,7 +5,9 @@
 use std::sync::Mutex;
 use std::sync::mpsc;
 
-use archivefs_core::emulator_coverage::{BulkOutcome, BulkSetupItem, bulk_install, bulk_resolve};
+use archivefs_core::emulator_coverage::{
+    BulkOutcome, BulkSetupItem, bulk_clear_unfinished, bulk_install, bulk_resolve, bulk_unfinished,
+};
 use archivefs_core::emulator_download::{EmulatorDownloadPlan, HttpsEmulatorDownloadTransport};
 use eframe::egui;
 
@@ -19,15 +21,37 @@ enum Stage {
     Done(Vec<BulkOutcome>),
 }
 
-pub(super) struct BulkSetup(Mutex<Stage>);
+pub(super) struct BulkSetup(Mutex<Stage>, Mutex<Option<String>>);
+
+fn journal_path() -> Option<std::path::PathBuf> {
+    archivefs_core::app_dirs::data_dir()
+        .ok()
+        .map(|d| d.join("emulators").join("bulk-setup-journal.jsonl"))
+}
 
 impl Default for BulkSetup {
     fn default() -> Self {
-        Self(Mutex::new(Stage::Idle))
+        Self(Mutex::new(Stage::Idle), Mutex::new(None))
     }
 }
 
 impl BulkSetup {
+    /// A one-line summary once after an install finished: the caller records
+    /// it in Activity and re-reads what is installed so lists are not stale.
+    pub(super) fn take_finished(&self) -> Option<String> {
+        self.1.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn finished(&self, outcomes: &[BulkOutcome]) {
+        let ok = outcomes.iter().filter(|o| o.result.is_ok()).count();
+        let bad = outcomes.len() - ok;
+        if let Ok(mut g) = self.1.lock() {
+            *g = Some(format!(
+                "Emulator setup: {ok} installed, {bad} not installed."
+            ));
+        }
+    }
+
     /// Draws the bulk-setup controls under the coverage plan.
     pub(super) fn show(&self, ui: &mut egui::Ui, items: &[BulkSetupItem]) {
         let Ok(mut stage) = self.0.lock() else {
@@ -35,8 +59,31 @@ impl BulkSetup {
         };
         // Collect finished workers first.
         let next = match &*stage {
-            Stage::Resolving(rx) => rx.try_recv().ok().map(Stage::Preview),
-            Stage::Installing(rx) => rx.try_recv().ok().map(Stage::Done),
+            Stage::Resolving(rx) => match rx.try_recv() {
+                Ok(plans) => Some(Stage::Preview(plans)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Stage::Done(vec![BulkOutcome {
+                    emulator: "Looking up releases".into(),
+                    result: Err("the lookup stopped unexpectedly; nothing was installed".into()),
+                }])),
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
+            Stage::Installing(rx) => match rx.try_recv() {
+                Ok(done) => {
+                    self.finished(&done);
+                    Some(Stage::Done(done))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let lost = vec![BulkOutcome {
+                        emulator: "Installing".into(),
+                        result: Err(
+                            "the installer stopped unexpectedly; see the unfinished list".into(),
+                        ),
+                    }];
+                    self.finished(&lost);
+                    Some(Stage::Done(lost))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
             _ => None,
         };
         if let Some(next) = next {
@@ -45,9 +92,37 @@ impl BulkSetup {
         let ctx = ui.ctx().clone();
         match &*stage {
             Stage::Idle => {
-                if page_kit::primary_button(ui, "Set up everything my library needs").clicked() {
+                if let Some(journal) = journal_path() {
+                    let unfinished = bulk_unfinished(&journal);
+                    if !unfinished.is_empty() {
+                        let names: Vec<&str> = unfinished.iter().map(|u| u.0.as_str()).collect();
+                        ui.label(format!(
+                            "An earlier setup did not finish for: {}. Setting up again completes it; the unfinished file is not used until then.",
+                            names.join(", ")
+                        ));
+                        if ui.button("Clear this note").clicked() {
+                            bulk_clear_unfinished(&journal);
+                        }
+                    }
+                }
+                let optional: Vec<&str> = items
+                    .iter()
+                    .filter(|i| !i.fills_a_gap)
+                    .map(|i| i.emulator.as_str())
+                    .collect();
+                if !optional.is_empty() {
+                    ui.small(format!(
+                        "Optional (a system already plays through something else): {}. Not part of the one-click setup.",
+                        optional.join(", ")
+                    ));
+                }
+                let gap_items: Vec<BulkSetupItem> =
+                    items.iter().filter(|i| i.fills_a_gap).cloned().collect();
+                if !gap_items.is_empty()
+                    && page_kit::primary_button(ui, "Set up what my library is missing").clicked()
+                {
                     let (tx, rx) = mpsc::channel();
-                    let items = items.to_vec();
+                    let items = gap_items;
                     let repaint = ctx.clone();
                     std::thread::spawn(move || {
                         let out = archivefs_core::app_dirs::data_dir()
@@ -73,17 +148,19 @@ impl BulkSetup {
                 for (name, plan) in plans {
                     match plan {
                         Ok(p) => {
-                            let digest = if p.expected_sha256.is_some() {
-                                "checked against the published SHA-256"
+                            if p.expected_sha256.is_none() {
+                                ui.label(format!(
+                                    "{name}: {} from {} has no published checksum, so it is not part of the one-click setup. Use Choose one at a time to install it yourself.",
+                                    p.release_tag, p.official_project
+                                ));
                             } else {
-                                "no published checksum; file validated"
-                            };
-                            ui.label(format!(
-                                "{name}: {} from {} ({digest})",
-                                p.release_tag, p.official_project
-                            ));
-                            if !p.replaces_existing_managed {
-                                install.push(p.clone());
+                                ui.label(format!(
+                                    "{name}: {} from {} (checked against the published SHA-256)",
+                                    p.release_tag, p.official_project
+                                ));
+                                if !p.replaces_existing_managed {
+                                    install.push(p.clone());
+                                }
                             }
                         }
                         Err(why) => {

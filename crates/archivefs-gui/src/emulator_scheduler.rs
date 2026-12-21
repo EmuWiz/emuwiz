@@ -31,10 +31,20 @@ impl Default for EmulatorScheduler {
 }
 
 impl EmulatorScheduler {
+    /// Not during start-up, not while a game or library work is running, and
+    /// not more often than every few minutes.
+    fn may_look(&self, hold_off: bool) -> bool {
+        !hold_off
+            && self.started.elapsed() >= STARTUP_GRACE
+            && !self.last_look.is_some_and(|t| t.elapsed() < LOOK_EVERY)
+    }
+
     /// Called every frame. `hold_off` is true while a game is launching or
     /// playing, or other library work is running: the check waits.
     /// Returns a one-line summary when a pass that did something finishes.
     pub(crate) fn tick(&mut self, ctx: &egui::Context, hold_off: bool) -> Option<String> {
+        // An idle window still wakes up to look at the schedule again.
+        ctx.request_repaint_after(LOOK_EVERY);
         if let Some(rx) = &self.worker {
             match rx.try_recv() {
                 Ok(done) => {
@@ -53,11 +63,7 @@ impl EmulatorScheduler {
             }
             return None;
         }
-        if hold_off || self.started.elapsed() < STARTUP_GRACE {
-            ctx.request_repaint_after(LOOK_EVERY);
-            return None;
-        }
-        if self.last_look.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
+        if !self.may_look(hold_off) {
             return None;
         }
         self.last_look = Some(Instant::now());
@@ -81,5 +87,21 @@ impl EmulatorScheduler {
         }
         ctx.request_repaint_after(LOOK_EVERY);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_waits_for_start_up_games_and_library_work() {
+        let mut s = EmulatorScheduler::default();
+        assert!(!s.may_look(false), "not during the start-up grace");
+        s.started = Instant::now() - STARTUP_GRACE - Duration::from_secs(1);
+        assert!(!s.may_look(true), "not while a game or library work runs");
+        assert!(s.may_look(false));
+        s.last_look = Some(Instant::now());
+        assert!(!s.may_look(false), "not again straight away");
     }
 }

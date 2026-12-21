@@ -393,10 +393,14 @@ pub fn enrich_with(
             continue;
         }
         let mut item = new_installation(emulator, path.clone());
+        // Only a real AppImage is one: a loose program (such as a hand-built
+        // xemu) is a manual install and is never replaced.
         item.installation_type = if *portable {
             InstallationType::Portable
-        } else {
+        } else if appimage_squashfs_offset(path).is_some() {
             InstallationType::AppImage
+        } else {
+            InstallationType::Manual
         };
         inventory.installations.push(item);
     }
@@ -420,6 +424,12 @@ pub fn enrich_with(
         if let Some(id) = flatpak_id {
             i.installation_type = InstallationType::Flatpak;
             i.update_capability = UpdateCapability::Flatpak;
+            // The scope comes from `flatpak list`, not from where the
+            // wrapper script lives: a system install behind a home-folder
+            // wrapper is a system install (never updated as the user's own).
+            if flatpak_for(flatpaks, &id).is_some_and(|a| a.scope.as_deref() == Some("system")) {
+                i.installation_root = PathBuf::from("/var/lib/flatpak/app").join(&id);
+            }
             if let Some(app) = flatpak_for(flatpaks, &id)
                 && i.version.is_none()
                 && let Some(v) = app.version.as_deref()
@@ -925,7 +935,8 @@ mod tests {
         assert_eq!(inv.installations.len(), 2, "Mesen joins as its own entry");
         let i = cemu[0];
         assert_eq!(i.emulator, InventoryEmulator::Cemu);
-        assert_eq!(i.installation_type, InstallationType::AppImage);
+        // Not a readable AppImage on disk, so it is not called one.
+        assert_eq!(i.installation_type, InstallationType::Manual);
         assert_eq!(i.version.as_deref(), Some("2.6"));
     }
 

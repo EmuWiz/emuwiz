@@ -291,41 +291,101 @@ pub fn bulk_resolve(
         .collect()
 }
 
+/// Appends one JSON line (fsynced). False when it could not be saved.
+fn journal_line(journal: &std::path::Path, line: &serde_json::Value) -> bool {
+    use std::io::Write;
+    if let Some(parent) = journal.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal)
+        .and_then(|mut f| {
+            writeln!(f, "{line}")?;
+            f.sync_all()
+        })
+        .is_ok()
+}
+
+/// Emulators whose bulk install started but never recorded an end (a crash
+/// or a closed window), with the file it was writing. The program file, if
+/// it exists, is not trusted until the install is finished or cleared.
+#[must_use]
+pub fn bulk_unfinished(journal: &std::path::Path) -> Vec<(String, String)> {
+    let mut last: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for line in std::fs::read_to_string(journal).unwrap_or_default().lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let (Some(e), Some(step)) = (v["emulator"].as_str(), v["step"].as_str()) else {
+            continue;
+        };
+        last.insert(
+            e.to_string(),
+            (
+                step.to_string(),
+                v["destination"].as_str().unwrap_or("").to_string(),
+            ),
+        );
+    }
+    last.into_iter()
+        .filter(|(_, (step, _))| step == "start")
+        .map(|(e, (_, d))| (e, d))
+        .collect()
+}
+
+/// "Clear" for unfinished entries: the journal says they were looked at.
+pub fn bulk_clear_unfinished(journal: &std::path::Path) -> bool {
+    bulk_unfinished(journal).iter().all(|(e, _)| {
+        journal_line(
+            journal,
+            &serde_json::json!({"emulator": e, "step": "cleared"}),
+        )
+    })
+}
+
 /// Installs each approved plan through the existing verified download path.
-/// A plan that would replace an existing managed install is skipped, never
-/// replaced. Every step is appended to `journal` (one JSON line each).
+/// Only downloads with a published SHA-256 are installed here. A plan that
+/// would replace an existing managed install is skipped, never replaced
+/// (except the half-written file of an unfinished earlier bulk install).
+/// Every step is appended to `journal`; if the start line cannot be saved,
+/// that emulator is not touched.
 pub fn bulk_install(
     root: &std::path::Path,
     plans: &[crate::emulator_download::EmulatorDownloadPlan],
     transport: &dyn crate::emulator_download::EmulatorDownloadTransport,
     journal: &std::path::Path,
 ) -> Vec<BulkOutcome> {
-    use std::io::Write;
-    let note = |line: serde_json::Value| {
-        if let Some(parent) = journal.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(journal)
-        {
-            let _ = writeln!(f, "{line}");
-            let _ = f.sync_all();
-        }
-    };
+    let unfinished: BTreeSet<String> = bulk_unfinished(journal)
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
     plans
         .iter()
         .map(|plan| {
             let emulator = plan.emulator_id.clone();
-            if plan.replaces_existing_managed {
-                note(serde_json::json!({"emulator": emulator, "step": "skipped", "why": "would replace an existing install"}));
-                return BulkOutcome {
-                    emulator,
-                    result: Err("already installed by EmuWiz; not replaced".into()),
-                };
+            let fail = |why: &str| BulkOutcome {
+                emulator: emulator.clone(),
+                result: Err(why.to_string()),
+            };
+            if plan.expected_sha256.is_none() {
+                journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "skipped", "why": "no published checksum"}));
+                return fail("no published checksum, so it is not installed by one click");
             }
-            note(serde_json::json!({"emulator": emulator, "step": "start", "release": plan.release_tag, "asset": plan.asset_name}));
+            if plan.replaces_existing_managed && !unfinished.contains(&emulator) {
+                journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "skipped", "why": "would replace an existing install"}));
+                return fail("already installed by EmuWiz; not replaced");
+            }
+            let started = journal_line(
+                journal,
+                &serde_json::json!({"emulator": emulator, "step": "start", "release": plan.release_tag, "asset": plan.asset_name, "destination": plan.destination_path}),
+            );
+            if !started {
+                return fail("the setup journal cannot be written, so nothing was installed");
+            }
             let outcome = crate::emulator_download::download_and_install_resolved(
                 root,
                 plan,
@@ -334,15 +394,15 @@ pub fn bulk_install(
             );
             match outcome {
                 Ok(receipt) => {
-                    note(serde_json::json!({"emulator": emulator, "step": "installed", "path": receipt.installed_path, "sha256": receipt.sha256, "digest_verified": receipt.digest_verified}));
+                    journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "installed", "path": receipt.installed_path, "sha256": receipt.sha256, "digest_verified": receipt.digest_verified}));
                     BulkOutcome {
                         emulator,
                         result: Ok(format!("{} installed", receipt.release_tag)),
                     }
                 }
                 Err(e) => {
-                    note(serde_json::json!({"emulator": emulator, "step": "failed", "error": e.to_string()}));
-                    BulkOutcome { emulator, result: Err(e.to_string()) }
+                    journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "failed", "error": e.to_string()}));
+                    fail(&e.to_string())
                 }
             }
         })
@@ -626,5 +686,94 @@ mod tests {
             automatic: true,
         });
         assert!(text.contains("can be set up for you"));
+    }
+
+    struct NoNetwork;
+    impl crate::emulator_download::EmulatorDownloadTransport for NoNetwork {
+        fn get(
+            &self,
+            _url: &str,
+            _maximum_bytes: u64,
+            _destination: &mut dyn std::io::Write,
+            _context: crate::emulator_download::EmulatorTransferContext<'_>,
+        ) -> Result<
+            crate::emulator_download::EmulatorHttpResponse,
+            crate::emulator_download::DownloadError,
+        > {
+            panic!("the network must not be touched")
+        }
+    }
+
+    fn plan(sha: Option<&str>, replaces: bool) -> crate::emulator_download::EmulatorDownloadPlan {
+        crate::emulator_download::EmulatorDownloadPlan {
+            emulator_id: "Demo".into(),
+            display_name: "Demo".into(),
+            distribution: EmulatorDistribution::GithubAppImage,
+            official_project: "p".into(),
+            project_url: "https://example.invalid".into(),
+            release_tag: "v1".into(),
+            release_name: None,
+            asset_name: "a.AppImage".into(),
+            asset_url: "https://example.invalid/a".into(),
+            expected_sha256: sha.map(String::from),
+            upstream_digest: None,
+            destination_path: "/nonexistent/x".into(),
+            selection_policy: Default::default(),
+            replaces_existing_managed: replaces,
+        }
+    }
+
+    #[test]
+    fn bulk_install_skips_unchecked_and_replacing_plans_and_journals_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.jsonl");
+        let out = bulk_install(
+            dir.path(),
+            &[plan(None, false), plan(Some(&"a".repeat(64)), true)],
+            &NoNetwork,
+            &journal,
+        );
+        assert!(out.iter().all(|o| o.result.is_err()));
+        assert!(out[0].result.clone().unwrap_err().contains("checksum"));
+        assert!(out[1].result.clone().unwrap_err().contains("not replaced"));
+        assert!(bulk_unfinished(&journal).is_empty());
+    }
+
+    #[test]
+    fn an_unwritable_journal_stops_the_install_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let out = bulk_install(
+            dir.path(),
+            &[plan(Some(&"a".repeat(64)), false)],
+            &NoNetwork,
+            &blocker.join("j.jsonl"),
+        );
+        assert!(out[0].result.clone().unwrap_err().contains("journal"));
+    }
+
+    #[test]
+    fn a_start_without_an_end_is_unfinished_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.jsonl");
+        journal_line(
+            &journal,
+            &serde_json::json!({"emulator":"A","step":"start","destination":"/x/A"}),
+        );
+        journal_line(
+            &journal,
+            &serde_json::json!({"emulator":"B","step":"start","destination":"/x/B"}),
+        );
+        journal_line(
+            &journal,
+            &serde_json::json!({"emulator":"B","step":"installed"}),
+        );
+        assert_eq!(
+            bulk_unfinished(&journal),
+            vec![("A".to_string(), "/x/A".to_string())]
+        );
+        assert!(bulk_clear_unfinished(&journal));
+        assert!(bulk_unfinished(&journal).is_empty());
     }
 }

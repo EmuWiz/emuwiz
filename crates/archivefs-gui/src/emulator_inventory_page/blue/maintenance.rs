@@ -35,6 +35,8 @@ pub(super) enum MaintIntent {
     },
     CancelDistribution,
     RollbackFlatpak(Box<FlatpakUpdateRecord>),
+    RollbackDistribution(Box<maint::DistributionUpdateRecord>, PathBuf),
+    RestorePending(Box<maint::PendingFlatpakUpdate>),
 }
 
 /// A package update the player has been shown and may confirm.
@@ -70,8 +72,24 @@ impl EmulatorInventoryPageState {
         if let Some(file) = prefs_file() {
             self.blue.prefs = MaintenancePrefs::update(&file, |p| p.last_check_unix = now()).ok();
         }
-        self.blue.flatpak_records = maint::default_record_dir()
-            .map(|d| maint::latest_flatpak_records(&d))
+        self.refresh_maintenance_records();
+    }
+
+    /// Reads the Undo records and unfinished-update markers from disk. Done
+    /// when the page opens and after every action.
+    pub(super) fn refresh_maintenance_records(&mut self) {
+        let dir = maint::default_record_dir();
+        self.blue.flatpak_records = dir
+            .as_deref()
+            .map(maint::latest_flatpak_records)
+            .unwrap_or_default();
+        self.blue.apt_records = dir
+            .as_deref()
+            .map(maint::latest_distribution_records)
+            .unwrap_or_default();
+        self.blue.pending = dir
+            .as_deref()
+            .map(maint::pending_flatpak_updates)
             .unwrap_or_default();
     }
 
@@ -116,7 +134,7 @@ impl EmulatorInventoryPageState {
             *intent = Some(Intent::Maint(MaintIntent::SetAutoInstall(auto_install)));
         }
         ui.small(
-            "Turning these off never stops you updating, rolling back or recovering by hand. \\
+            "Turning these off never stops you updating, rolling back or recovering by hand. \
              Programs installed by your Linux system always ask for your password and are never automatic.",
         );
         for (emulator, version) in &prefs.held_back {
@@ -135,10 +153,20 @@ impl EmulatorInventoryPageState {
                 }
             });
         }
-        let mut names: Vec<&str> = self.blue.plan.iter().map(|p| p.emulator.as_str()).collect();
+        let mut names: Vec<String> = self
+            .inventory
+            .iter()
+            .flat_map(|i| {
+                i.installations
+                    .iter()
+                    .map(|x| x.emulator.label().to_string())
+            })
+            .chain(self.blue.plan.iter().map(|p| p.emulator.clone()))
+            .collect();
         names.sort_unstable();
         names.dedup();
         for name in names {
+            let name = name.as_str();
             let mut opted_out = prefs.opted_out.contains(name);
             if ui
                 .checkbox(&mut opted_out, format!("Never update {name} automatically"))
@@ -183,6 +211,54 @@ impl EmulatorInventoryPageState {
             {
                 *intent = Some(Intent::Maint(MaintIntent::RollbackFlatpak(Box::new(record.clone()))));
             }
+        }
+        for rec in &self.blue.apt_records {
+            let exe = self
+                .inventory
+                .iter()
+                .flat_map(|i| i.installations.iter())
+                .find(|x| x.emulator.label() == rec.emulator)
+                .map(|x| x.executable_path.clone());
+            let text = format!(
+                "Roll back {} to {} (system package)",
+                rec.emulator, rec.from_version
+            );
+            let tip = "Asks for your password and puts the earlier package version back. Only possible while the repositories still carry it.";
+            match exe {
+                Some(exe) => {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(text))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        *intent = Some(Intent::Maint(MaintIntent::RollbackDistribution(
+                            Box::new(rec.clone()),
+                            exe,
+                        )));
+                    }
+                }
+                None => {
+                    ui.add_enabled(false, egui::Button::new(text))
+                        .on_hover_text("EmuWiz cannot find this program right now, so it cannot check that it is closed.");
+                }
+            }
+        }
+        for p in &self.blue.pending {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(235, 178, 76),
+                    format!("{}: an update did not finish.", p.app_id),
+                );
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Put back"))
+                    .on_hover_text("Returns it to the version it had before the update started.")
+                    .clicked()
+                {
+                    *intent = Some(Intent::Maint(MaintIntent::RestorePending(Box::new(
+                        p.clone(),
+                    ))));
+                }
+            });
         }
         self.apt_confirmation(ui, busy, intent);
         ui.separator();
@@ -394,7 +470,9 @@ impl EmulatorInventoryPageState {
                 executable,
                 accept_no_rollback,
             } => {
-                self.blue.apt_pending = None;
+                let Some(approved) = self.blue.apt_pending.take().map(|p| p.preview) else {
+                    return;
+                };
                 self.blue.apt_accept_no_rollback = false;
                 let Some(dir) = maint::default_record_dir() else {
                     return;
@@ -411,6 +489,7 @@ impl EmulatorInventoryPageState {
                                 &executable,
                                 &dir,
                                 UpdateTrigger::User,
+                                &approved,
                                 accept_no_rollback,
                             )
                             .map(|r| {
@@ -420,6 +499,51 @@ impl EmulatorInventoryPageState {
                                 )
                             })
                             .map_err(|e| format!("{emulator} was not updated: {e}")),
+                        )
+                    },
+                );
+            }
+            MaintIntent::RollbackDistribution(record, executable) => {
+                let Some(dir) = maint::default_record_dir() else {
+                    return;
+                };
+                let file = prefs_file();
+                self.spawn(
+                    ctx,
+                    PathBuf::new(),
+                    "Waiting for the system password prompt and the package manager…",
+                    move |_| {
+                        JobDone::Maintenance(
+                            maint::distribution_rollback(
+                                &record,
+                                &executable,
+                                file.as_deref(),
+                                &dir,
+                            )
+                            .map(|()| format!("{} was rolled back and pinned.", record.emulator))
+                            .map_err(|e| format!("Rollback did not happen: {e}")),
+                        )
+                    },
+                );
+            }
+            MaintIntent::RestorePending(pending) => {
+                let Some(dir) = maint::default_record_dir() else {
+                    return;
+                };
+                self.spawn(
+                    ctx,
+                    PathBuf::new(),
+                    "Putting the earlier version back…",
+                    move |_| {
+                        JobDone::Maintenance(
+                            maint::flatpak_restore_pending(&pending, &dir)
+                                .map(|()| {
+                                    format!(
+                                        "{} is back to the version it had before.",
+                                        pending.app_id
+                                    )
+                                })
+                                .map_err(|e| format!("Could not put it back: {e}")),
                         )
                     },
                 );
@@ -537,5 +661,8 @@ impl EmulatorInventoryPageState {
         // Prefs may have changed (a rollback pins); look again.
         self.blue.prefs = None;
         self.update_report = None;
+        // What was planned is out of date after any action.
+        self.blue.plan.clear();
+        self.refresh_maintenance_records();
     }
 }
