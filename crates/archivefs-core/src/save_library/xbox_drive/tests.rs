@@ -517,6 +517,18 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
         played
     );
     assert_eq!(drive_backups(&drive, &snapshots).len(), 2);
+    assert!(preview.space.beside_drive_needed > 0);
+    // A kept backup is deleted only for exactly this drive, when asked.
+    assert!(
+        delete_drive_backup(
+            &done.before,
+            &temp.path().join("other.qcow2"),
+            &snapshots,
+            &consoles
+        )
+        .is_err()
+    );
+    let kept_before = done.before.clone();
     // The stored backup is untouched and no staged copy is left beside the drive.
     assert!(backup.storage_path.join("files/xbox_hdd.qcow2").is_file());
     assert_eq!(
@@ -530,6 +542,9 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
 
     undo_drive_restore(&swap.receipt, &closed).unwrap();
     assert_eq!(first_save_bytes(&drive), played);
+    delete_drive_backup(&kept_before, &drive, &snapshots, &consoles).unwrap();
+    assert!(!kept_before.storage_path.exists());
+    assert_eq!(drive_backups(&drive, &snapshots), vec![backup.clone()]);
 
     // A different console identity now is said before any confirmation.
     std::fs::write(&eeprom, [8u8; 256]).unwrap();
@@ -598,4 +613,55 @@ fn a_drive_backup_only_goes_back_onto_the_same_unchanged_drive() {
         0,
         "a refused restore leaves no staged copy"
     );
+}
+
+/// Another process opening the drive for writing while a long step runs:
+/// the kernel holds it back until the lease is released. The step notices
+/// within moments, releases the lease so that program is not frozen (the
+/// kernel would otherwise wait `fs.lease-break-time`, 45 s here), and the
+/// step's last check fails, so nothing is changed. The same check is what
+/// reports a write open that arrives just before the rename.
+#[test]
+fn a_program_opening_the_drive_for_writing_stops_the_step_and_is_not_held_up() {
+    use std::time::{Duration, Instant};
+    let temp = tempdir().unwrap();
+    let drive = temp.path().join("xbox_hdd.qcow2");
+    std::fs::write(&drive, b"drive").unwrap();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let held = DriveClosed::prove(&closed, &drive).unwrap();
+    if !held.kernel_backed() {
+        // No lease on this filesystem: the strict scan decides instead.
+        return;
+    }
+    assert!(held.still_closed());
+    let waited = held.guard(|| {
+        // A separate process opens the drive for writing (appending
+        // nothing): `: >>` is held back by the kernel while the lease lasts.
+        let started = Instant::now();
+        let mut writer = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(": >> \"$1\"")
+            .arg("sh")
+            .arg(&drive)
+            .spawn()
+            .unwrap();
+        // The long step keeps running meanwhile.
+        loop {
+            if writer.try_wait().unwrap().is_some() {
+                break started.elapsed();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "writer held up"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    assert!(
+        waited < Duration::from_secs(5),
+        "released promptly: {waited:?}"
+    );
+    assert!(!held.still_closed(), "the step must not carry on");
+    assert!(!held.lease_intact());
+    assert_eq!(std::fs::read(&drive).unwrap(), b"drive");
 }

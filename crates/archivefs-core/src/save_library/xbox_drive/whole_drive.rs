@@ -75,7 +75,7 @@ pub fn backup_drive(
     observer: &dyn QuiescenceProvider,
 ) -> Result<SaveSnapshot, String> {
     let held = DriveClosed::prove(observer, context.drive)?;
-    backup_drive_held(context, &held, None)
+    held.guard(|| backup_drive_held(context, &held, None))
 }
 
 fn backup_drive_held(
@@ -173,6 +173,47 @@ pub struct DriveRestorePreview {
     /// The two exact images the person is asked to exchange.
     pub decision: ReplaceDecision,
     pub console: ConsoleMatch,
+    /// Free space the restore needs: beside the drive (the staged copy and,
+    /// at worst, a copied backup of the current drive) and where backups
+    /// are kept (the untouched copy of the drive as it is now).
+    pub space: RestoreSpace,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreSpace {
+    pub beside_drive_needed: u64,
+    pub beside_drive_free: Option<u64>,
+    pub backups_needed: u64,
+    pub backups_free: Option<u64>,
+}
+
+impl RestoreSpace {
+    pub fn enough(&self) -> bool {
+        self.beside_drive_free
+            .is_some_and(|free| free >= self.beside_drive_needed)
+            && self
+                .backups_free
+                .is_some_and(|free| free >= self.backups_needed)
+    }
+}
+
+fn restore_space(drive: &Path, image: &Path, snapshot_root: &Path) -> Result<RestoreSpace, String> {
+    let size = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|m| m.len())
+            .map_err(|e| e.to_string())
+    };
+    let (current, backup) = (size(drive)?, size(image)?);
+    let free = |dir: Option<&Path>| {
+        dir.and_then(crate::save_snapshots::history::nearest_existing_directory)
+            .and_then(|dir| FilesystemSpace.available_bytes(&dir).ok())
+    };
+    Ok(RestoreSpace {
+        beside_drive_needed: backup.saturating_add(current),
+        beside_drive_free: free(drive.parent()),
+        backups_needed: current,
+        backups_free: free(Some(snapshot_root)),
+    })
 }
 
 /// Reads both images (only while xemu is closed) and lists, save by save,
@@ -188,6 +229,15 @@ pub fn preview_drive_restore(
         return Err("xemu's settings point to a link to the drive, not the drive itself. EmuWiz does not replace a drive through a link; point xemu at the drive file to restore it.".into());
     }
     let held = DriveClosed::prove(observer, drive)?;
+    held.guard(|| preview_held(snapshot, context, &held))
+}
+
+fn preview_held(
+    snapshot: &SaveSnapshot,
+    context: &DriveContext<'_>,
+    held: &DriveClosed<'_>,
+) -> Result<DriveRestorePreview, String> {
+    let drive = context.drive;
     let (image, recorded) = backup_image(snapshot, drive)?;
     let backup = hash_large_file(&image).map_err(|e| e.to_string())?;
     if backup.sha256 != recorded {
@@ -208,6 +258,7 @@ pub fn preview_drive_restore(
             with_sha256: backup.sha256,
         },
         console: console_match(context, snapshot),
+        space: restore_space(drive, &image, context.snapshot_root)?,
     })
 }
 
@@ -243,23 +294,43 @@ pub fn restore_drive(
         return Err("The confirmed restore is for another drive.".into());
     }
     let held = DriveClosed::prove(observer, drive)?;
+    held.guard(|| {
+        restore_held(
+            snapshot,
+            preview,
+            context,
+            backup_root,
+            receipt_root,
+            observer,
+            &held,
+            now_unix_seconds,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_held(
+    snapshot: &SaveSnapshot,
+    preview: &DriveRestorePreview,
+    context: &DriveContext<'_>,
+    backup_root: &Path,
+    receipt_root: &Path,
+    observer: &dyn QuiescenceProvider,
+    held: &DriveClosed<'_>,
+    now_unix_seconds: u64,
+) -> Result<DriveRestoreDone, String> {
+    let drive = preview.drive.as_path();
     let (image, recorded) = backup_image(snapshot, drive)?;
     if recorded != preview.decision.with_sha256 {
         return Err("The backup is not the one that was confirmed.".into());
     }
     let parent = drive.parent().ok_or("The drive has no folder.")?;
-    let size = std::fs::metadata(&image).map_err(|e| e.to_string())?.len();
-    let free = FilesystemSpace
-        .available_bytes(parent)
-        .map_err(|e| e.to_string())?;
-    // A staged copy beside the drive, then (worst case) a copied backup of
-    // the current drive.
-    let needed = size.saturating_add(std::fs::metadata(drive).map_err(|e| e.to_string())?.len());
-    if free < needed {
+    let space = restore_space(drive, &image, context.snapshot_root)?;
+    if !space.enough() {
         return Err(format!(
-            "Not enough free space beside the drive: {} MB needed, {} MB free. Nothing was changed.",
-            needed / (1024 * 1024),
-            free / (1024 * 1024)
+            "Not enough free space: {} MB needed beside the drive and {} MB where backups are kept. Nothing was changed.",
+            space.beside_drive_needed / (1024 * 1024),
+            space.backups_needed / (1024 * 1024)
         ));
     }
     if hash_large_file(drive).map_err(|e| e.to_string())?.sha256 != preview.decision.replace_sha256
@@ -272,7 +343,7 @@ pub fn restore_drive(
     // changes (its own free-space check is in the snapshot).
     let before = backup_drive_held(
         context,
-        &held,
+        held,
         Some(format!("{now_unix_seconds}{BEFORE_RESTORE_SUFFIX}")),
     )
     .map_err(|why| {
@@ -358,12 +429,14 @@ pub fn undo_drive_restore(
     let drive = receipt.target_binding.target_path.clone();
     let held = DriveClosed::prove(observer, &drive)?;
     let still_safe = || held.still_closed();
-    undo_swap(
-        receipt,
-        SaveQuiescenceRequirement::ConfirmedClosed,
-        &FilesystemSpace,
-        &still_safe,
-    )
+    held.guard(|| {
+        undo_swap(
+            receipt,
+            SaveQuiescenceRequirement::ConfirmedClosed,
+            &FilesystemSpace,
+            &still_safe,
+        )
+    })
     .map_err(|e| e.to_string())
 }
 
@@ -393,4 +466,29 @@ pub fn drive_backups(drive: &Path, snapshot_root: &Path) -> Vec<SaveSnapshot> {
             .cmp(&a.manifest.snapshot_unix_seconds)
     });
     found
+}
+
+/// Deletes one whole-drive backup of `drive`, only when the person chose
+/// it. Only a folder EmuWiz made for exactly this drive, directly under
+/// `snapshot_root/xbox-hard-drive`, is ever removed. Never called
+/// automatically.
+pub fn delete_drive_backup(
+    snapshot: &SaveSnapshot,
+    drive: &Path,
+    snapshot_root: &Path,
+    console_root: &Path,
+) -> Result<(), String> {
+    backup_image(snapshot, drive)?;
+    let folder = &snapshot.storage_path;
+    let expected_parent = snapshot_root.join(DRIVE_BACKUP_IDENTITY);
+    let real = |path: &Path| std::fs::canonicalize(path).map_err(|e| e.to_string());
+    let is_plain_folder =
+        std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if !is_plain_folder || folder.parent().map(real).transpose()? != Some(real(&expected_parent)?) {
+        return Err("This is not a drive backup EmuWiz made, so it was not deleted.".into());
+    }
+    let record = console_record(console_root, snapshot);
+    std::fs::remove_dir_all(folder).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(record);
+    Ok(())
 }

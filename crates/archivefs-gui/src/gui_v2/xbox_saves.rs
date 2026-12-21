@@ -45,6 +45,9 @@ pub(super) struct State {
     pub(super) history: BTreeMap<PathBuf, DriveHistory>,
     /// The whole-drive restore waiting for the person's confirmation.
     confirm: Option<(SaveSnapshot, DriveRestorePreview)>,
+    /// The drive backup the person asked to delete, waiting for their
+    /// confirmation: (drive, backup).
+    delete: Option<(PathBuf, SaveSnapshot)>,
 }
 
 #[derive(Clone, Default)]
@@ -80,6 +83,10 @@ pub(super) enum Job {
         eeprom: Option<PathBuf>,
     },
     Undo(Box<SaveRestoreReceipt>),
+    Delete {
+        drive: PathBuf,
+        snapshot: Box<SaveSnapshot>,
+    },
 }
 
 pub(super) enum Outcome {
@@ -90,6 +97,7 @@ pub(super) enum Outcome {
     /// Ok(true) when xemu was found running again right after the swap.
     Restored(Result<bool, String>),
     Undone(Result<(), String>),
+    Deleted(Result<(), String>),
 }
 
 fn roots() -> Result<(PathBuf, PathBuf, PathBuf), String> {
@@ -200,6 +208,16 @@ pub(super) fn run(job: Job) -> Outcome {
             )
             .map(|done| done.opened_during)
         })),
+        Job::Delete { drive, snapshot } => {
+            Outcome::Deleted(roots().and_then(|(snapshots, _, _)| {
+                xbox_drive::delete_drive_backup(
+                    &snapshot,
+                    &drive,
+                    &snapshots,
+                    &console_root(&snapshots),
+                )
+            }))
+        }
         Job::Undo(receipt) => {
             Outcome::Undone(xbox_drive::undo_drive_restore(&receipt, &observer()))
         }
@@ -309,6 +327,14 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
                     }
                 }),
                 "The drive was not replaced. It is as it was.",
+            )
+        }
+        Outcome::Deleted(result) => {
+            state.drives = None;
+            settle(
+                state,
+                result.map(|()| "The drive backup was deleted. The drive was not changed.".into()),
+                "The drive backup was not deleted.",
             )
         }
         Outcome::Undone(result) => {
@@ -531,9 +557,25 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             {
                 ui.weak("No save would change.");
             }
+            let space = &preview.space;
+            let free = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_string(), size_text);
+            ui.weak(format!(
+                "Needs {} free beside the drive ({} free) and {} where backups are kept ({} free). The drive as it is now is kept as a backup first.",
+                size_text(space.beside_drive_needed),
+                free(space.beside_drive_free),
+                size_text(space.backups_needed),
+                free(space.backups_free),
+            ));
+            let enough = space.enough();
+            if !enough {
+                ui.colored_label(
+                    theme::warning(ui),
+                    "Not enough free space. Free some space, or delete an old drive backup below, then try again.",
+                );
+            }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Replace the whole drive"))
+                    .add_enabled(!busy && enough, egui::Button::new("Replace the whole drive"))
                     .clicked()
                 {
                     app.saves_states.xbox.confirm = None;
@@ -564,6 +606,55 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                 }
                 if ui.button("Cancel").clicked() {
                     app.saves_states.xbox.confirm = None;
+                }
+            });
+        });
+        return;
+    }
+    if let Some((drive, snapshot)) = app.saves_states.xbox.delete.clone() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(format!(
+                "Delete the drive backup from {}?",
+                super::history_view::format_time(snapshot.manifest.snapshot_unix_seconds)
+            ));
+            ui.label(format!(
+                "This frees {}. The backup cannot be brought back. The drive itself is not changed.",
+                size_text(snapshot.manifest.source_size_bytes)
+            ));
+            let restored_after = app
+                .saves_states
+                .xbox
+                .history
+                .get(&drive)
+                .and_then(|h| h.restores.first())
+                .is_some_and(|last| last.applied_unix_seconds >= snapshot.manifest.snapshot_unix_seconds);
+            if snapshot
+                .manifest
+                .snapshot_id
+                .ends_with(xbox_drive::BEFORE_RESTORE_SUFFIX)
+                && restored_after
+            {
+                ui.colored_label(
+                    theme::warning(ui),
+                    "This is the copy kept before the last restore. If Undo cannot put the drive back, this copy is the way back.",
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Delete this backup"))
+                    .clicked()
+                {
+                    app.saves_states.xbox.delete = None;
+                    app.start_xbox_saves(
+                        "Deleting an Xbox drive backup",
+                        Job::Delete {
+                            drive: drive.clone(),
+                            snapshot: Box::new(snapshot.clone()),
+                        },
+                    );
+                }
+                if ui.button("Keep it").clicked() {
+                    app.saves_states.xbox.delete = None;
                 }
             });
         });
@@ -606,8 +697,19 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             });
             if history.backups.is_empty() {
                 ui.weak("No whole-drive backups yet.");
+            } else {
+                let used: u64 = history
+                    .backups
+                    .iter()
+                    .map(|b| b.manifest.source_size_bytes)
+                    .sum();
+                ui.weak(format!(
+                    "{} backup(s) of this drive use {}. EmuWiz never deletes them by itself.",
+                    history.backups.len(),
+                    size_text(used)
+                ));
             }
-            for snapshot in history.backups.iter().take(5) {
+            for snapshot in &history.backups {
                 ui.horizontal_wrapped(|ui| {
                     let kind = if snapshot
                         .manifest
@@ -623,6 +725,13 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                         super::history_view::format_time(snapshot.manifest.snapshot_unix_seconds),
                         size_text(snapshot.manifest.source_size_bytes)
                     ));
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Delete…"))
+                        .clicked()
+                    {
+                        app.saves_states.xbox.delete =
+                            Some((drive.drive.clone(), snapshot.clone()));
+                    }
                     if ui
                         .add_enabled(!busy, egui::Button::new("Put this backup back…"))
                         .on_hover_text("Shows every save that would change before anything happens.")

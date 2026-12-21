@@ -793,19 +793,33 @@ pub fn drive_binding(drive: &Path) -> DirectorySaveBinding {
 /// Proof that no xemu runs and nothing has the drive open, kept alive while
 /// this is held.
 ///
-/// The kernel answers for every process: a read lease on the drive file is
-/// granted only while no process at all has it open, and it breaks the
-/// moment any process opens it for writing. Under it, the process scan may
-/// leave the open-file question for processes this account cannot inspect
-/// (root's, other users', containers') to the kernel, and refuses only on
-/// emulator identity. On this server most processes are not inspectable,
-/// so without the lease every check would say "cannot tell". Where no lease
-/// can be taken (another owner, an unsupported filesystem, a link), the
-/// strict scan decides alone and any uninspectable process refuses.
+/// What the kernel proves (`card_lease`, fcntl(2) `F_SETLEASE`): when the
+/// proof is taken, a write lease is granted, so at that instant no process
+/// of any user had the drive open at all, readers included; it is then
+/// downgraded to a read lease, which other readers may share and which any
+/// open of the drive for writing (or a truncate) breaks. So: nothing had the
+/// drive open when we started, and nothing has opened it for writing since.
+/// Under it the process scan leaves the open-file question for processes
+/// this account cannot inspect (root's, other users', containers': most of
+/// them on a server) to the kernel and refuses on emulator identity only.
+/// Where no lease can be taken (another owner, an untrusted filesystem, a
+/// link) the strict scan decides alone and any uninspectable process
+/// refuses.
+///
+/// A program opening the drive for writing is held back by the kernel
+/// until the lease is released (at most `fs.lease-break-time`). [`guard`]
+/// watches for that while a long step runs and releases the lease within
+/// about 50 ms, so xemu is not held up; the step then fails its last check
+/// and changes nothing.
+///
+/// [`guard`]: DriveClosed::guard
 pub struct DriveClosed<'a> {
     observer: &'a dyn QuiescenceProvider,
     drive: PathBuf,
-    lease: Option<CardWriteLease>,
+    lease: std::sync::Mutex<Option<CardWriteLease>>,
+    had_lease: bool,
+    /// The lease was broken and has been released for the opener.
+    broken: std::sync::atomic::AtomicBool,
 }
 
 fn refusal(state: EmulatorQuiescence) -> String {
@@ -822,6 +836,31 @@ fn refusal(state: EmulatorQuiescence) -> String {
         }
     }
 }
+
+fn lock_lease(
+    lease: &std::sync::Mutex<Option<CardWriteLease>>,
+) -> std::sync::MutexGuard<'_, Option<CardWriteLease>> {
+    lease
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Releases a broken lease at once, so the program opening the drive is not
+/// held up. True if it was broken (now or before).
+fn release_if_broken(
+    lease: &std::sync::Mutex<Option<CardWriteLease>>,
+    broken: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let mut held = lock_lease(lease);
+    if held.as_ref().is_some_and(|lease| !lease.intact()) {
+        *held = None;
+        broken.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    broken.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How often a running step looks for a lease break.
+const BREAK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl<'a> DriveClosed<'a> {
     pub fn prove(observer: &'a dyn QuiescenceProvider, drive: &Path) -> Result<Self, String> {
@@ -841,19 +880,58 @@ impl<'a> DriveClosed<'a> {
         Ok(Self {
             observer,
             drive: drive.to_path_buf(),
-            lease,
+            had_lease: lease.is_some(),
+            lease: std::sync::Mutex::new(lease),
+            broken: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn lease(&self) -> std::sync::MutexGuard<'_, Option<CardWriteLease>> {
+        lock_lease(&self.lease)
+    }
+
+    fn release_if_broken(&self) -> bool {
+        release_if_broken(&self.lease, &self.broken)
+    }
+
+    /// Runs a long step (copying or hashing a whole drive) while watching
+    /// for a lease break; a break releases the lease within [`BREAK_POLL`].
+    /// The step itself runs to its end; its last check then fails.
+    pub fn guard<T>(&self, step: impl FnOnce() -> T) -> T {
+        if !self.had_lease {
+            return step();
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        // Only the lease and the flag go to the watcher (the observer need
+        // not be shareable between threads).
+        let (lease, broken) = (&self.lease, &self.broken);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if release_if_broken(lease, broken) {
+                        return;
+                    }
+                    std::thread::sleep(BREAK_POLL);
+                }
+            });
+            let result = step();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            result
         })
     }
 
     /// Nothing opened the drive for writing since, and no xemu started.
     pub fn still_closed(&self) -> bool {
+        if self.release_if_broken() {
+            return false;
+        }
         let binding = drive_binding(&self.drive);
-        match &self.lease {
+        match self.lease().as_ref() {
             Some(lease) => {
-                lease.intact()
-                    && self.observer.observe_under_card_lease(&binding, lease)
-                        == EmulatorQuiescence::Closed
+                self.observer.observe_under_card_lease(&binding, lease)
+                    == EmulatorQuiescence::Closed
             }
+            None if self.had_lease => false,
             None => self.observer.observe(&binding) == EmulatorQuiescence::Closed,
         }
     }
@@ -861,12 +939,12 @@ impl<'a> DriveClosed<'a> {
     /// The leased drive was not opened for writing since (true without a
     /// lease: then only the scan speaks).
     pub fn lease_intact(&self) -> bool {
-        self.lease.as_ref().is_none_or(CardWriteLease::intact)
+        !self.release_if_broken()
     }
 
     /// Whether the kernel lease backs this proof (for the result text).
     pub fn kernel_backed(&self) -> bool {
-        self.lease.is_some()
+        self.had_lease
     }
 }
 
@@ -899,7 +977,7 @@ pub fn saves_on_drives(
             continue;
         }
         let listing = DriveClosed::prove(observer, drive).and_then(|held| {
-            let listing = list_saves(drive).map_err(|e| e.to_string())?;
+            let listing = held.guard(|| list_saves(drive)).map_err(|e| e.to_string())?;
             if held.still_closed() {
                 Ok(listing)
             } else {
@@ -937,8 +1015,8 @@ pub fn saves_for_title<'a>(
 mod whole_drive;
 pub use whole_drive::{
     BEFORE_RESTORE_SUFFIX, ConsoleMatch, DRIVE_BACKUP_IDENTITY, DriveContext, DriveRestoreDone,
-    DriveRestorePreview, backup_drive, drive_backups, drive_restores, preview_drive_restore,
-    restore_drive, undo_drive_restore,
+    DriveRestorePreview, RestoreSpace, backup_drive, delete_drive_backup, drive_backups,
+    drive_restores, preview_drive_restore, restore_drive, undo_drive_restore,
 };
 
 #[cfg(test)]
