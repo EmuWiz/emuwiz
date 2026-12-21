@@ -129,11 +129,11 @@ use crate::{
     database_state_path,
 };
 
+mod auto_adopt;
+mod auto_card;
 mod custom;
 mod family_status_panel;
 mod libretro_card;
-mod auto_adopt;
-mod auto_card;
 mod native_verification;
 mod pack_check;
 mod platform_corrections_panel;
