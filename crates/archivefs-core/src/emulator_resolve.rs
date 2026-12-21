@@ -1,0 +1,959 @@
+//! Finishes the emulator inventory so Setup, Launch and Updates agree on what
+//! is installed: what a program really is (a wrapper for a Flatpak, a link to
+//! a distribution package, an AppImage, a portable folder or a program built
+//! by hand), who owns it, and which version it is, all without starting any
+//! emulator.
+//!
+//! Reuses the existing pieces: PATH inventory ([`crate::emulator_inventory`]),
+//! package ownership and Flatpak listing ([`crate::emulator_lifecycle`]) and
+//! the known-location discovery of the launch resolver
+//! ([`crate::launch::installation_support`]). Nothing is installed or
+//! changed. Blocking (runs `dpkg-query`, `flatpak list`, bounded): call it
+//! from a worker thread.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::emulator_inventory::{
+    BuildChannel, EmulatorInstallation, EmulatorInventory, InstallationType, InventoryEmulator,
+    InventoryWarning, SaveStateRisk, UpdateCapability, VersionConfidence, VersionSource,
+};
+use crate::emulator_lifecycle::{FlatpakInstallation, bounded_command, discover_flatpak};
+
+/// What a small launcher script in `PATH` really starts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WrapperTarget {
+    Flatpak(String),
+    Executable(PathBuf),
+}
+
+/// Reads a short `#!` script (never runs it) and says what it launches:
+/// `exec flatpak run net.pcsx2.PCSX2 "$@"` is a Flatpak,
+/// `exec /usr/games/mame "$@"` is that program.
+#[must_use]
+pub fn wrapper_target(path: &Path) -> Option<WrapperTarget> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(path).ok()?.read_to_string(&mut text).ok()?;
+    wrapper_target_from_text(&text)
+}
+
+fn unquote(token: &str) -> &str {
+    token.trim_matches(['"', '\''])
+}
+
+fn wrapper_target_from_text(text: &str) -> Option<WrapperTarget> {
+    if !text.starts_with("#!") {
+        return None;
+    }
+    for line in text.lines().skip(1) {
+        let line = line.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().map(unquote).collect();
+        let Some(exec_at) = tokens.iter().position(|t| *t == "exec") else {
+            continue;
+        };
+        let rest = &tokens[exec_at + 1..];
+        let program = rest
+            .iter()
+            .position(|t| !t.contains('=') && !t.starts_with('-'));
+        let Some(program) = program else { continue };
+        let name = Path::new(rest[program]).file_name()?.to_str()?;
+        if name == "flatpak" {
+            let after = &rest[program + 1..];
+            let run = after.iter().position(|t| *t == "run")?;
+            let id = after[run + 1..].iter().find(|t| {
+                !t.starts_with('-') && t.contains('.') && !t.contains('/') && !t.contains('$')
+            })?;
+            return Some(WrapperTarget::Flatpak((*id).to_string()));
+        }
+        if rest[program].starts_with('/') && !rest[program].contains('$') {
+            return Some(WrapperTarget::Executable(PathBuf::from(rest[program])));
+        }
+        return None;
+    }
+    None
+}
+
+/// `0.264+dfsg.1-1ubuntu0.1~esm1` is MAME 0.264; `3.7.1+dfsg1-2build3` is
+/// VICE 3.7.1. Epoch, packaging revision and repack markers are not the
+/// program's version.
+#[must_use]
+pub fn upstream_version(package_version: &str) -> String {
+    let v = package_version.trim();
+    let v = v.split_once(':').map_or(v, |(epoch, rest)| {
+        if epoch.chars().all(|c| c.is_ascii_digit()) {
+            rest
+        } else {
+            v
+        }
+    });
+    let v = v.split(['+', '~']).next().unwrap_or(v);
+    let v = match v.rsplit_once('-') {
+        Some((upstream, revision))
+            if revision.chars().next().is_some_and(|c| c.is_ascii_digit()) =>
+        {
+            upstream
+        }
+        _ => v,
+    };
+    v.to_string()
+}
+
+/// One installed package that owns a file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Owner {
+    pub manager: &'static str,
+    pub package: String,
+    pub package_version: Option<String>,
+}
+
+/// Asks the distribution's own package database which package owns `path`.
+/// `None` means no package owns it: a genuinely self-managed program.
+#[must_use]
+pub fn package_owner(path: &Path) -> Option<Owner> {
+    let real = fs::canonicalize(path).ok()?;
+    let p = real.to_str()?;
+    if let Ok(out) = bounded_command("dpkg-query", &["-S", "--", p]) {
+        // `pkg[, pkg2]: /path` per line; diversion notes are not owners.
+        let line = out
+            .lines()
+            .find(|l| !l.starts_with("diversion by") && l.contains(": "))?;
+        let package = line
+            .split(": ")
+            .next()?
+            .split([',', ':'])
+            .next()?
+            .trim()
+            .to_string();
+        if !package.is_empty() {
+            let version = bounded_command("dpkg-query", &["-W", "-f=${Version}", &package]).ok();
+            return Some(Owner {
+                manager: "dpkg",
+                package,
+                package_version: version,
+            });
+        }
+    }
+    if let Ok(out) = bounded_command(
+        "rpm",
+        &["-qf", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n", "--", p],
+    ) {
+        let mut parts = out.lines().next()?.split_whitespace();
+        let package = parts.next()?.to_string();
+        return Some(Owner {
+            manager: "rpm",
+            package,
+            package_version: parts.next().map(str::to_string),
+        });
+    }
+    None
+}
+
+fn under(path: &Path, root: Option<&Path>) -> bool {
+    root.is_some_and(|r| path.starts_with(r))
+}
+
+/// Where the squashfs image starts inside a type-2 AppImage: the end of its
+/// ELF runtime (section headers last). `None` for anything that is not a
+/// plain type-2 AppImage (type 1, a script, another ELF). The file is only
+/// read, never executed.
+fn appimage_squashfs_offset(path: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let mut h = [0u8; 64];
+    f.read_exact(&mut h).ok()?;
+    // ELF64 little endian, with the AppImage type-2 marker `AI\x02` at 8.
+    if &h[0..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 || &h[8..11] != b"AI\x02" {
+        return None;
+    }
+    let shoff = u64::from_le_bytes(h[40..48].try_into().ok()?);
+    let shentsize = u64::from(u16::from_le_bytes(h[58..60].try_into().ok()?));
+    let shnum = u64::from(u16::from_le_bytes(h[60..62].try_into().ok()?));
+    let offset = shoff.checked_add(shentsize.checked_mul(shnum)?)?;
+    let mut magic = [0u8; 4];
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    f.read_exact(&mut magic).ok()?;
+    (&magic == b"hsqs").then_some(offset)
+}
+
+/// Unpacks just `pattern` from the AppImage's squashfs into `scratch` with
+/// `unsquashfs` (bounded to 10 s). The AppImage itself is never run.
+fn appimage_extract(path: &Path, offset: u64, pattern: &str, scratch: &Path) -> bool {
+    // An absolute path can never be read as an option.
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(mut child) = std::process::Command::new("unsquashfs")
+        .args(["-no-progress", "-force", "-offset"])
+        .arg(offset.to_string())
+        .arg("-dest")
+        .arg(scratch.join("squashfs-root"))
+        .arg(path)
+        .arg(pattern)
+        .current_dir(scratch)
+        .env_clear()
+        .env("HOME", scratch)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn version_in_text(text: &str) -> Option<String> {
+    let clean = |v: &str| {
+        let v = v.trim().trim_start_matches(['v', 'V']).to_string();
+        v.starts_with(|c: char| c.is_ascii_digit()).then_some(v)
+    };
+    text.lines()
+        .find_map(|l| l.strip_prefix("X-AppImage-Version=").and_then(clean))
+        .or_else(|| {
+            // AppStream: `<release version="1.20.4" ...>`.
+            let at = text.find("<release ")?;
+            let rest = &text[at..];
+            let v = rest.split("version=\"").nth(1)?.split('"').next()?;
+            clean(v)
+        })
+}
+
+/// The version an AppImage declares in its own desktop entry
+/// (`X-AppImage-Version`) or AppStream metadata, read from its files without
+/// running it. `None` when it is not a type-2 AppImage, `unsquashfs` is
+/// missing, or the image declares no version.
+#[must_use]
+pub fn appimage_declared_version(path: &Path) -> Option<String> {
+    let offset = appimage_squashfs_offset(path)?;
+    let scratch = tempfile::Builder::new()
+        .prefix("emuwiz-appimage-meta-")
+        .tempdir()
+        .ok()?;
+    let root = scratch.path().join("squashfs-root");
+    for pattern in ["*.desktop", "usr/share/metainfo/*", "usr/share/appdata/*"] {
+        if !appimage_extract(path, offset, pattern, scratch.path()) {
+            continue;
+        }
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            // One unreadable folder does not end the search.
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten().take(32) {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() && dirs.len() < 8 {
+                    dirs.push(p);
+                } else if meta.is_file()
+                    && meta.len() < 1_000_000
+                    && let Ok(text) = fs::read_to_string(&p)
+                    && let Some(v) = version_in_text(&text)
+                {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn flatpak_for<'a>(apps: &'a [FlatpakInstallation], id: &str) -> Option<&'a FlatpakInstallation> {
+    let mut hits = apps.iter().filter(|a| a.app_id == id);
+    let first = hits.next()?;
+    // Prefer the user's own installation, then the first listed.
+    let user = std::iter::once(first)
+        .chain(hits)
+        .find(|a| a.scope.as_deref() == Some("user"));
+    user.or(Some(first))
+}
+
+fn set_version(
+    i: &mut EmulatorInstallation,
+    version: String,
+    source: VersionSource,
+    conf: VersionConfidence,
+) {
+    i.version = Some(version);
+    i.version_source = source;
+    i.version_confidence = conf;
+    i.warnings
+        .retain(|w| !w.message.contains("version could not be verified"));
+}
+
+fn new_installation(emulator: InventoryEmulator, path: PathBuf) -> EmulatorInstallation {
+    EmulatorInstallation {
+        emulator,
+        installation_root: path.parent().unwrap_or(&path).to_path_buf(),
+        executable_path: path,
+        version: None,
+        version_confidence: VersionConfidence::Unknown,
+        version_source: VersionSource::Unknown,
+        channel: BuildChannel::Unknown,
+        installation_type: InstallationType::Unknown,
+        update_capability: UpdateCapability::ManualUnknown,
+        preferred: None,
+        save_state_risk: if matches!(
+            emulator,
+            InventoryEmulator::Dolphin
+                | InventoryEmulator::Rpcs3
+                | InventoryEmulator::Pcsx2
+                | InventoryEmulator::Ppsspp
+                | InventoryEmulator::DuckStation
+                | InventoryEmulator::Xemu
+        ) {
+            SaveStateRisk::VersionSensitive
+        } else {
+            SaveStateRisk::Unknown
+        },
+        warnings: Vec::new(),
+    }
+}
+
+fn emulator_named(id: &str) -> Option<InventoryEmulator> {
+    use InventoryEmulator::*;
+    [
+        Mame,
+        Dolphin,
+        Rpcs3,
+        Pcsx2,
+        Ppsspp,
+        DuckStation,
+        Xemu,
+        ShadPs4,
+        Flycast,
+        Stella,
+        Hatari,
+        FsUae,
+        Azahar,
+        Vice,
+        Atari800,
+        ScummVm,
+        DosBox,
+        Caprice32,
+        Beebjit,
+        Cemu,
+        Amiberry,
+    ]
+    .into_iter()
+    .find(|e| e.label().eq_ignore_ascii_case(id))
+}
+
+/// Completes `inventory` in place. `home` and `flatpaks` are injected so the
+/// logic is testable; [`enrich_inventory`] supplies the real ones.
+pub fn enrich_with(
+    inventory: &mut EmulatorInventory,
+    home: Option<&Path>,
+    flatpaks: &[FlatpakInstallation],
+    owner_of: &dyn Fn(&Path) -> Option<Owner>,
+    appimages: &[(String, PathBuf, bool)],
+    appimage_version: &dyn Fn(&Path) -> Option<String>,
+) {
+    // Programs the launch resolver found in the usual places (AppImages,
+    // portable folders, xemu-kvm): the same list Setup already shows.
+    for (id, path, portable) in appimages {
+        let Some(emulator) = emulator_named(id) else {
+            continue;
+        };
+        if inventory
+            .installations
+            .iter()
+            .any(|i| i.executable_path == *path)
+        {
+            continue;
+        }
+        let mut item = new_installation(emulator, path.clone());
+        item.installation_type = if *portable {
+            InstallationType::Portable
+        } else {
+            InstallationType::AppImage
+        };
+        inventory.installations.push(item);
+    }
+    let mut kept: Vec<EmulatorInstallation> = Vec::new();
+    for mut i in std::mem::take(&mut inventory.installations) {
+        // 1. A launcher script stands for what it launches.
+        let mut flatpak_id = None;
+        for _ in 0..3 {
+            match wrapper_target(&i.executable_path) {
+                Some(WrapperTarget::Flatpak(id)) => {
+                    flatpak_id = Some(id);
+                    break;
+                }
+                Some(WrapperTarget::Executable(target)) if target.is_file() => {
+                    i.installation_root = target.parent().unwrap_or(&target).to_path_buf();
+                    i.executable_path = target;
+                }
+                _ => break,
+            }
+        }
+        if let Some(id) = flatpak_id {
+            i.installation_type = InstallationType::Flatpak;
+            i.update_capability = UpdateCapability::Flatpak;
+            if let Some(app) = flatpak_for(flatpaks, &id)
+                && i.version.is_none()
+                && let Some(v) = app.version.as_deref()
+            {
+                set_version(
+                    &mut i,
+                    v.trim_start_matches(['v', 'V']).to_string(),
+                    VersionSource::PackageMetadata,
+                    VersionConfidence::PackageMetadata,
+                );
+            }
+            kept.push(i);
+            continue;
+        }
+        // 2. Who owns the file? A package manager's answer beats the path.
+        let real =
+            fs::canonicalize(&i.executable_path).unwrap_or_else(|_| i.executable_path.clone());
+        let mut owned = false;
+        if !under(&real, home)
+            && let Some(owner) = owner_of(&real)
+        {
+            i.installation_type = InstallationType::SystemPackage;
+            i.update_capability = UpdateCapability::PackageManager;
+            if let Some(v) = owner.package_version.as_deref() {
+                set_version(
+                    &mut i,
+                    v.to_string(),
+                    VersionSource::PackageMetadata,
+                    VersionConfidence::PackageMetadata,
+                );
+            }
+            i.warnings.push(InventoryWarning {
+                message: format!("Installed by {} package {}.", owner.manager, owner.package),
+            });
+            owned = true;
+        }
+        if !owned {
+            let name = real
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let is_image = name.to_ascii_lowercase().ends_with(".appimage");
+            if i.installation_type == InstallationType::Unknown {
+                i.installation_type = if is_image {
+                    InstallationType::AppImage
+                } else {
+                    InstallationType::Manual
+                };
+            }
+            if i.update_capability == UpdateCapability::ManualUnknown {
+                i.update_capability = UpdateCapability::UpstreamRelease;
+            }
+            if i.version.is_none() {
+                let named = crate::emulator_inventory::version_from_file_name(&name);
+                if let Some(v) = named {
+                    set_version(
+                        &mut i,
+                        v,
+                        VersionSource::FileName,
+                        VersionConfidence::FileName,
+                    );
+                } else if is_image && let Some(v) = appimage_version(&real) {
+                    set_version(
+                        &mut i,
+                        v,
+                        VersionSource::PackageMetadata,
+                        VersionConfidence::PackageMetadata,
+                    );
+                }
+            }
+            if !is_image && i.installation_type == InstallationType::Manual && !under(&real, home) {
+                i.warnings.push(InventoryWarning {
+                    message: "Installed by hand outside any package manager.".into(),
+                });
+            }
+        }
+        kept.push(i);
+    }
+    // 3. One program reached by several names is one installation.
+    kept.sort_by(|a, b| (a.emulator, &a.executable_path).cmp(&(b.emulator, &b.executable_path)));
+    kept.dedup_by(|b, a| {
+        let same = a.emulator == b.emulator && a.executable_path == b.executable_path;
+        if same {
+            // Merge, never drop: keep what either entry knew.
+            if a.version.is_none() && b.version.is_some() {
+                a.version = b.version.take();
+                a.version_source = b.version_source;
+                a.version_confidence = b.version_confidence;
+            }
+            a.preferred = a.preferred.or(b.preferred);
+            a.warnings.append(&mut b.warnings);
+        }
+        same
+    });
+    // 4. VICE is one suite: its machine programs are not separate emulators.
+    kept.sort_by_key(|i| {
+        let vice_rank = i.emulator == InventoryEmulator::Vice
+            && i.executable_path.file_name().and_then(|n| n.to_str()) != Some("x64sc");
+        (i.emulator, vice_rank, i.executable_path.clone())
+    });
+    let machines: Vec<String> = kept
+        .iter()
+        .filter(|i| i.emulator == InventoryEmulator::Vice)
+        .filter_map(|i| i.executable_path.file_name()?.to_str().map(str::to_string))
+        .collect();
+    if machines.len() > 1 {
+        let mut seen_suite = false;
+        kept.retain_mut(|i| {
+            if i.emulator != InventoryEmulator::Vice {
+                return true;
+            }
+            if seen_suite {
+                return false;
+            }
+            seen_suite = true;
+            i.warnings.push(InventoryWarning {
+                message: format!("VICE suite; machines: {}.", machines.join(", ")),
+            });
+            true
+        });
+    }
+    inventory.installations = kept;
+}
+
+/// [`enrich_with`] against this machine.
+pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let flatpaks = discover_flatpak().unwrap_or_default();
+    let appimages: Vec<(String, PathBuf, bool)> =
+        crate::launch::installation_known::KnownInstallRoots::from_environment()
+            .map(|known| crate::launch::installation_support::discover_known_programs(&known))
+            .unwrap_or_default()
+            .iter()
+            .map(|a| {
+                (
+                    a.emulator_id.to_string(),
+                    a.path.clone(),
+                    a.portable_marker.is_some(),
+                )
+            })
+            .collect();
+    enrich_with(
+        inventory,
+        home.as_deref(),
+        &flatpaks,
+        &package_owner,
+        &appimages,
+        &appimage_declared_version,
+    );
+}
+
+/// The newest version the distribution's own repositories offer for
+/// `package`, from the local package lists (no network, no root).
+#[must_use]
+pub fn apt_candidate(package: &str) -> Option<(String, String)> {
+    let out = bounded_command("apt-cache", &["policy", package]).ok()?;
+    let candidate = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Candidate:"))?
+        .trim()
+        .to_string();
+    (candidate != "(none)").then(|| (upstream_version(&candidate), candidate))
+}
+
+/// The version Flathub (or the app's own remote) currently publishes for an
+/// installed Flatpak, via `flatpak remote-info`. Read-only; installs nothing.
+pub fn flatpak_remote_version(app_id: &str) -> Result<String, FlatpakRemoteError> {
+    let list = run_with_timeout(
+        "flatpak",
+        &["list", "--app", "--columns=application,origin,installation"],
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(FlatpakRemoteError::Unreachable)?;
+    let found = list.lines().find_map(|l| {
+        let f: Vec<&str> = l.split('\t').map(str::trim).collect();
+        if f.first() != Some(&app_id) {
+            return None;
+        }
+        Some((f.get(1)?.to_string(), f.get(2)?.to_string()))
+    });
+    let (remote, scope) = found.ok_or(FlatpakRemoteError::NotInstalledHere)?;
+    let scope_flag = if scope == "user" {
+        "--user"
+    } else {
+        "--system"
+    };
+    let out = run_with_timeout(
+        "flatpak",
+        &["remote-info", scope_flag, &remote, app_id],
+        std::time::Duration::from_secs(20),
+    )
+    .map_err(FlatpakRemoteError::Unreachable)?;
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("Version:"))
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or(FlatpakRemoteError::NoVersionField)
+}
+
+/// Why Flathub's version could not be read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FlatpakRemoteError {
+    NotInstalledHere,
+    /// `flatpak remote-info` failed or timed out: the remote is unreachable.
+    Unreachable(String),
+    /// The remote answered but publishes no `Version:` for the application.
+    NoVersionField,
+}
+
+/// Runs a read-only provider command with its own time limit (a network
+/// call needs far longer than a local package query).
+fn run_with_timeout(
+    command: &str,
+    args: &[&str],
+    limit: std::time::Duration,
+) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    // Drain the output while waiting so a large answer cannot fill the pipe.
+    let mut stdout = child.stdout.take().ok_or("no output pipe")?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let _ = stdout.by_ref().take(1 << 20).read_to_end(&mut bytes);
+        bytes
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{command} did not answer within {} s",
+                limit.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("{command} exited with {status}"));
+    }
+    String::from_utf8(bytes).map_err(|_| "provider output was not UTF-8".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapper_scripts_resolve_to_their_real_target() {
+        let f = "#!/usr/bin/env bash\nexec flatpak run \"net.pcsx2.PCSX2\" \"$@\"\n";
+        assert_eq!(
+            wrapper_target_from_text(f),
+            Some(WrapperTarget::Flatpak("net.pcsx2.PCSX2".into()))
+        );
+        let f = "#!/usr/bin/env bash\nexec flatpak run --branch=stable --arch=x86_64 org.azahar_emu.Azahar \"$@\"\n";
+        assert_eq!(
+            wrapper_target_from_text(f),
+            Some(WrapperTarget::Flatpak("org.azahar_emu.Azahar".into()))
+        );
+        let f = "#!/usr/bin/env bash\n\nexec /usr/games/mame \"$@\"\n";
+        assert_eq!(
+            wrapper_target_from_text(f),
+            Some(WrapperTarget::Executable("/usr/games/mame".into()))
+        );
+        assert_eq!(wrapper_target_from_text("#!/bin/sh\necho hi\n"), None);
+        assert_eq!(wrapper_target_from_text("not a script exec /x"), None);
+    }
+
+    #[test]
+    fn package_versions_reduce_to_the_programs_own_version() {
+        assert_eq!(upstream_version("0.264+dfsg.1-1ubuntu0.1~esm1"), "0.264");
+        assert_eq!(upstream_version("3.7.1+dfsg1-2build3"), "3.7.1");
+        assert_eq!(upstream_version("2.4.1+dfsg-2build2"), "2.4.1");
+        assert_eq!(upstream_version("1:2.8.0+dfsg-1build5"), "2.8.0");
+        assert_eq!(upstream_version("2.8.0-1"), "2.8.0");
+    }
+
+    fn found(e: InventoryEmulator, path: &str) -> EmulatorInstallation {
+        new_installation(e, path.into())
+    }
+
+    #[test]
+    fn a_package_owned_binary_is_a_distribution_install_not_custom() {
+        let mut inv = EmulatorInventory {
+            installations: vec![found(InventoryEmulator::Hatari, "/usr/bin/hatari")],
+            ..Default::default()
+        };
+        let owner = |_: &Path| {
+            Some(Owner {
+                manager: "dpkg",
+                package: "hatari".into(),
+                package_version: Some("2.4.1+dfsg-2build2".into()),
+            })
+        };
+        enrich_with(
+            &mut inv,
+            Some(Path::new("/home/u")),
+            &[],
+            &owner,
+            &[],
+            &|_| None,
+        );
+        let i = &inv.installations[0];
+        assert_eq!(i.installation_type, InstallationType::SystemPackage);
+        assert_eq!(i.version.as_deref(), Some("2.4.1+dfsg-2build2"));
+        assert_eq!(i.version_source, VersionSource::PackageMetadata);
+    }
+
+    #[test]
+    fn vice_machines_collapse_into_one_suite() {
+        let mut inv = EmulatorInventory {
+            installations: ["x64sc", "x128", "xvic"]
+                .iter()
+                .map(|n| found(InventoryEmulator::Vice, &format!("/usr/bin/{n}")))
+                .collect(),
+            ..Default::default()
+        };
+        let owner = |_: &Path| {
+            Some(Owner {
+                manager: "dpkg",
+                package: "vice".into(),
+                package_version: Some("3.7.1+dfsg1-2build3".into()),
+            })
+        };
+        enrich_with(&mut inv, None, &[], &owner, &[], &|_| None);
+        assert_eq!(inv.installations.len(), 1);
+        assert!(
+            inv.installations[0]
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("x128"))
+        );
+    }
+
+    #[test]
+    fn a_hand_built_program_with_no_owner_stays_manual() {
+        let mut inv = EmulatorInventory {
+            installations: vec![found(InventoryEmulator::Beebjit, "/usr/local/bin/beebjit")],
+            ..Default::default()
+        };
+        enrich_with(
+            &mut inv,
+            Some(Path::new("/home/u")),
+            &[],
+            &|_| None,
+            &[],
+            &|_| None,
+        );
+        assert_eq!(
+            inv.installations[0].installation_type,
+            InstallationType::Manual
+        );
+    }
+
+    #[test]
+    fn programs_found_by_the_launch_resolver_join_the_inventory_once() {
+        let mut inv = EmulatorInventory::default();
+        let images = vec![
+            (
+                "Cemu".to_string(),
+                PathBuf::from("/home/u/Applications/Cemu/Cemu-2.6-x86_64.AppImage"),
+                false,
+            ),
+            (
+                "Mesen".to_string(),
+                PathBuf::from("/home/u/Applications/Mesen/Mesen"),
+                false,
+            ),
+        ];
+        enrich_with(
+            &mut inv,
+            Some(Path::new("/home/u")),
+            &[],
+            &|_| None,
+            &images,
+            &|_| None,
+        );
+        assert_eq!(inv.installations.len(), 1);
+        let i = &inv.installations[0];
+        assert_eq!(i.emulator, InventoryEmulator::Cemu);
+        assert_eq!(i.installation_type, InstallationType::AppImage);
+        assert_eq!(i.version.as_deref(), Some("2.6"));
+    }
+
+    #[test]
+    fn flatpak_wrapper_takes_the_flatpak_version_and_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("azahar");
+        fs::write(
+            &wrapper,
+            "#!/usr/bin/env bash\nexec flatpak run org.azahar_emu.Azahar \"$@\"\n",
+        )
+        .unwrap();
+        let mut inv = EmulatorInventory {
+            installations: vec![found(InventoryEmulator::Azahar, wrapper.to_str().unwrap())],
+            ..Default::default()
+        };
+        let fp = FlatpakInstallation {
+            app_id: "org.azahar_emu.Azahar".into(),
+            installed_ref: None,
+            version: Some("2127.1.1".into()),
+            branch: Some("stable".into()),
+            scope: Some("user".into()),
+        };
+        enrich_with(&mut inv, Some(dir.path()), &[fp], &|_| None, &[], &|_| None);
+        let i = &inv.installations[0];
+        assert_eq!(i.installation_type, InstallationType::Flatpak);
+        assert_eq!(i.version.as_deref(), Some("2127.1.1"));
+    }
+
+    #[test]
+    fn real_release_shapes_compare_for_the_emulators_that_were_unusable() {
+        use crate::emulator_update::{compare_versions, release_version};
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        // RPCS3: tag is an opaque build id, the title carries the version.
+        let latest = release_version("build-1f2e2eb9", Some("Build 0.0.43-20376-1f2e2eb9"));
+        assert_eq!(latest, "0.0.43-20376-1f2e2eb9");
+        assert_eq!(
+            compare_versions("0.0.42-19872-48d2b248", &latest),
+            Some(Less)
+        );
+        assert_eq!(compare_versions(&latest, &latest), Some(Equal));
+        // PCSX2, xemu, Azahar, MAME.
+        assert_eq!(
+            compare_versions("v2.8.2", &release_version("v2.9.1", None)),
+            Some(Less)
+        );
+        assert_eq!(
+            compare_versions("0.8.136", &release_version("v0.8.136", None)),
+            Some(Equal)
+        );
+        assert_eq!(
+            compare_versions("2127.1.1", &release_version("2127.1.1", None)),
+            Some(Equal)
+        );
+        assert_eq!(release_version("mame0278", None), "0.278");
+        assert_eq!(compare_versions("0.264", "0.278"), Some(Less));
+        assert_eq!(compare_versions("0.278", "0.264"), Some(Greater));
+    }
+
+    /// Prints this machine's resolved inventory and its local update lanes.
+    /// Run only inside the isolated sandbox (see the task evidence folder):
+    /// `cargo test -p archivefs-core --lib real_inventory -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads the real machine; sandbox only"]
+    fn real_inventory_report() {
+        let mut inv = crate::emulator_inventory::discover_installed_emulators_read_only();
+        enrich_inventory(&mut inv);
+        for i in &inv.installations {
+            println!(
+                "{:<12} {:<14?} {:<14} {:<10?} {}{}",
+                i.emulator.label(),
+                i.installation_type,
+                i.version.as_deref().unwrap_or("UNKNOWN"),
+                i.version_source,
+                i.executable_path.display(),
+                i.warnings
+                    .iter()
+                    .map(|w| format!(" [{}]", w.message))
+                    .collect::<String>(),
+            );
+        }
+        if std::env::var_os("EMUWIZ_REAL_INVENTORY_NETWORK").is_some() {
+            let rows = crate::emulator_update_centre::rows_with(
+                &inv.installations,
+                &mut crate::emulator_update::OfficialMetadataProvider::default(),
+            );
+            for r in rows {
+                println!(
+                    "UPDATE {:<12} {:?} installed={:?} latest={:?} src={:?} auto_reason={:?} warn={:?}",
+                    r.result.emulator.label(),
+                    r.result.status,
+                    r.result.installed_version,
+                    r.result.available_version,
+                    r.result.source,
+                    r.auto_unavailable_reason,
+                    r.result.warning,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_appimages_own_metadata_gives_its_version() {
+        assert_eq!(
+            version_in_text("[Desktop Entry]\nName=X\nX-AppImage-Version=v1.20.4\n").as_deref(),
+            Some("1.20.4")
+        );
+        assert_eq!(
+            version_in_text("<component><releases><release version=\"2.6\" date=\"1\"/>")
+                .as_deref(),
+            Some("2.6")
+        );
+        assert_eq!(version_in_text("[Desktop Entry]\nName=X\n"), None);
+    }
+
+    #[test]
+    fn distribution_versions_order_by_the_package_managers_rules() {
+        use crate::emulator_update::debian_compare;
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        assert_eq!(
+            debian_compare("3.7.1+dfsg1-2build3", "3.7.1+dfsg1-2build4"),
+            Less
+        );
+        assert_eq!(
+            debian_compare("3.7.1+dfsg1-2build3", "3.7.1+dfsg1-2build3"),
+            Equal
+        );
+        assert_eq!(debian_compare("1.0~rc1", "1.0"), Less);
+        assert_eq!(debian_compare("1:1.0", "2.0"), Greater);
+        assert_eq!(
+            debian_compare("0.264+dfsg.1-1ubuntu0.1~esm1", "0.264+dfsg.1-1ubuntu0.1"),
+            Less
+        );
+        assert_eq!(debian_compare("0.10", "0.9"), Greater);
+    }
+
+    #[test]
+    fn a_script_named_appimage_is_never_run_to_read_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let fake = dir.path().join("Fake.AppImage");
+        fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(appimage_declared_version(&fake), None);
+        assert!(!marker.exists());
+    }
+}
