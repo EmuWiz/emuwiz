@@ -213,3 +213,21 @@ fn the_tosec_x68000_list_is_offered_from_its_own_folder_with_its_own_provenance(
     assert!(shown.licence_text.contains("not TOSEC-verified"));
     assert!(!shown.licence_text.contains("Redump"));
 }
+
+/// Both libretro X68000 lists carry the header "Sharp - X68000"; on import
+/// they must resolve to the X68000 game catalogue, not to "no system", so the
+/// verification planner can pick them for the person's X68000 games.
+#[test]
+fn the_libretro_x68000_header_resolves_to_the_x68000_game_catalogue() {
+    use crate::dat::catalogue_recognition::{CatalogueRecognition, recognise_catalogue};
+    let recognised = recognise_catalogue(Some("Sharp - X68000"), None);
+    assert!(
+        matches!(
+            recognised,
+            CatalogueRecognition::Games {
+                platform: "Sharp X68000"
+            }
+        ),
+        "{recognised:?}"
+    );
+}

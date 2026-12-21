@@ -22,6 +22,61 @@ pub(super) struct State {
     started: bool,
     job: Option<u64>,
     receiver: Option<Receiver<Outcomes>>,
+    /// The background check of the registered TOSEC packs, run beside it.
+    packs: Option<Receiver<PackCheck>>,
+}
+
+/// What the pack check's worker hands back.
+type PackCheck =
+    Result<archivefs_core::dat::tosec_release_pack::background::PackCheckReport, String>;
+
+/// The real pack check: the registered packs against their folders, for the
+/// systems in the library, at low priority. Reads no game and no DAT of an
+/// unchanged pack.
+fn production_pack_check() -> PackCheck {
+    use archivefs_core::dat::tosec_release_pack::{
+        background::check_registered_packs, default_tosec_packs_path, load_tosec_packs,
+    };
+    archivefs_core::dat::auto_identify::lower_this_thread_priority();
+    let packs_path = default_tosec_packs_path().map_err(|e| e.to_string())?;
+    let packs = load_tosec_packs(&packs_path).map_err(|e| e.to_string())?;
+    if packs.is_empty() {
+        return Ok(Default::default());
+    }
+    let owned: std::collections::BTreeSet<String> = archivefs_core::default_database_path()
+        .ok()
+        .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+        .and_then(|db| db.library_platform_counts().ok())
+        .map(|counts| counts.into_keys().collect())
+        .unwrap_or_default();
+    let stamps = packs_path.with_file_name("tosec_pack_check.json");
+    Ok(check_registered_packs(&packs, &stamps, &owned))
+}
+
+/// The one line Activity shows for a pack check that found something.
+pub(super) fn pack_check_summary(
+    report: &archivefs_core::dat::tosec_release_pack::background::PackCheckReport,
+    applied: usize,
+) -> String {
+    let offered: usize = report.offers.iter().map(|(_, offers)| offers.len()).sum();
+    let mut parts = Vec::new();
+    if applied > 0 {
+        parts.push(format!(
+            "{applied} TOSEC pack list(s) brought up to date with the folder"
+        ));
+    }
+    if offered > 0 {
+        parts.push(format!(
+            "{offered} new catalogue(s) for your library are in your TOSEC pack: open DATs & Verification and use Refresh catalogues to see what each can verify"
+        ));
+    }
+    if !report.problems.is_empty() {
+        parts.push(format!(
+            "{} pack(s) could not be checked",
+            report.problems.len()
+        ));
+    }
+    format!("{}.", parts.join("; "))
 }
 
 /// What a finished run says in Activity: (summary, technical detail,
@@ -143,8 +198,14 @@ impl super::App {
             // Tests never reach the network or the person's catalogues.
             if !cfg!(test) {
                 self.start_dat_auto_update(production_run);
+                let (sender, receiver) = mpsc::channel();
+                self.dat_auto_update.packs = Some(receiver);
+                super::backend::spawn_worker(move || {
+                    let _ = sender.send(production_pack_check());
+                });
             }
         }
+        self.poll_pack_check();
         let Some(receiver) = &self.dat_auto_update.receiver else {
             return false;
         };
@@ -186,5 +247,51 @@ impl super::App {
         super::backend::spawn_worker(move || {
             let _ = sender.send(run());
         });
+    }
+
+    /// Takes the pack check's answer: refreshed lists are adopted (into the
+    /// open DAT page, or the saved file when the page is not open), offers
+    /// are announced. Nothing is ticked or added, no result is touched.
+    fn poll_pack_check(&mut self) {
+        let Some(receiver) = &self.dat_auto_update.packs else {
+            return;
+        };
+        let report = match receiver.try_recv() {
+            Ok(report) => report,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the pack check stopped unexpectedly".into()),
+        };
+        self.dat_auto_update.packs = None;
+        let Ok(report) = report else { return };
+        if report.is_quiet() {
+            return;
+        }
+        let applied = if report.refreshes.is_empty() {
+            0
+        } else if let Some(workflows) = self.native_workflows.as_mut() {
+            match workflows.app.sources_ui.dat_sources_page.as_mut() {
+                Some(page) => page.apply_background_pack_refreshes(&report.refreshes),
+                None => archivefs_core::dat::tosec_release_pack::default_tosec_packs_path()
+                    .ok()
+                    .and_then(|path| {
+                        archivefs_core::dat::tosec_release_pack::background::apply_refreshes_to_file(
+                            &path,
+                            &report.refreshes,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(0),
+            }
+        } else {
+            0
+        };
+        let job = self.activity.queue(
+            "TOSEC catalogue packs",
+            super::routes::Route::Section(super::routes::Section::Setup),
+            false,
+        );
+        self.activity.start(job);
+        self.activity
+            .finish(job, pack_check_summary(&report, applied), None);
     }
 }

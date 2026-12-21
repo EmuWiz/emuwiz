@@ -2208,3 +2208,97 @@ fn an_offer_says_what_it_can_verify_and_how_to_use_it() {
     assert!(line.contains("tick its group below"), "{line}");
     assert!(offer_summary(&offer, None).contains("entry counts unavailable"));
 }
+
+mod background_check {
+    use super::*;
+    use crate::dat::tosec_release_pack::background::{
+        apply_refreshes_to_file, check_registered_packs,
+    };
+
+    const X68K: &str = "Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)";
+
+    fn saved_from(fixture: &PackFixture) -> PersistedTosecPack {
+        let inventory = inventory_release_pack(&fixture.pack_root).unwrap();
+        PersistedTosecPack {
+            pack_id: inventory.pack_id,
+            root_path: inventory.pack_root,
+            imported_unix_seconds: 0,
+            selections: BTreeSet::new(),
+            dats: inventory.dats,
+        }
+    }
+
+    fn owned_x68k() -> BTreeSet<String> {
+        BTreeSet::from(["Sharp X68000".to_string()])
+    }
+
+    /// A pack saved before it was complete (the old 2,000 cap) is re-read and
+    /// the X68000 catalogue it was missing is offered, once; the second
+    /// check finds the stamp unchanged and reads nothing.
+    #[test]
+    fn a_pack_saved_short_is_completed_and_offers_the_missing_catalogue_once() {
+        let fixture = PackFixture::standard();
+        let saved = saved_from(&fixture);
+        let short = saved.dats.len();
+        fixture.write_dat(
+            &["Sharp X68000", &format!("{X68K}.dat")],
+            &dat_xml("Sharp X68000 - Games - [DIM]", X68K, "2014-05-13"),
+        );
+        let stamps = fixture.pack_root.parent().unwrap().join("stamps.json");
+
+        let first = check_registered_packs(std::slice::from_ref(&saved), &stamps, &owned_x68k());
+        assert_eq!(first.refreshes.len(), 1);
+        assert_eq!(first.refreshes[0].after, short + 1);
+        assert_eq!(first.offers.len(), 1);
+        assert_eq!(first.offers[0].1[0].format.as_deref(), Some("DIM"));
+
+        // The list was adopted: nothing is left to refresh or offer, and the
+        // folder is not read again.
+        let adopted = first.refreshes[0].pack.clone();
+        let second = check_registered_packs(std::slice::from_ref(&adopted), &stamps, &owned_x68k());
+        assert!(second.is_quiet(), "{second:?}");
+        assert_eq!(second.unchanged, 1);
+    }
+
+    /// Selections the person ticked survive, and a list changed meanwhile is
+    /// not overwritten by the stale check.
+    #[test]
+    fn applying_keeps_selections_and_never_overwrites_a_list_changed_meanwhile() {
+        let fixture = PackFixture::standard();
+        let mut saved = saved_from(&fixture);
+        let ticked = saved.dats[0].selection_key();
+        saved.selections.insert(ticked.clone());
+        fixture.write_dat(
+            &["Sharp X68000", &format!("{X68K}.dat")],
+            &dat_xml("Sharp X68000 - Games - [DIM]", X68K, "2014-05-13"),
+        );
+        let stamps = fixture.pack_root.parent().unwrap().join("stamps.json");
+        let report = check_registered_packs(std::slice::from_ref(&saved), &stamps, &owned_x68k());
+        let packs_file = fixture.pack_root.parent().unwrap().join("packs.json");
+
+        save_tosec_packs(&packs_file, std::slice::from_ref(&saved)).unwrap();
+        assert_eq!(
+            apply_refreshes_to_file(&packs_file, &report.refreshes).unwrap(),
+            1
+        );
+        let after = load_tosec_packs(&packs_file).unwrap();
+        assert_eq!(after[0].dats.len(), saved.dats.len() + 1);
+        assert!(after[0].selections.contains(&ticked));
+
+        // The file now holds a different list than the check started from.
+        assert_eq!(
+            apply_refreshes_to_file(&packs_file, &report.refreshes).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_is_left_alone() {
+        let fixture = PackFixture::standard();
+        let mut saved = saved_from(&fixture);
+        saved.root_path = PathBuf::from("/nowhere/not-mounted");
+        let stamps = fixture.pack_root.parent().unwrap().join("stamps.json");
+        let report = check_registered_packs(&[saved], &stamps, &owned_x68k());
+        assert!(report.is_quiet());
+    }
+}
