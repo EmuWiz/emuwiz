@@ -44,6 +44,8 @@ pub enum InventoryEmulator {
     DosBox,
     Caprice32,
     Beebjit,
+    Cemu,
+    Amiberry,
 }
 
 impl InventoryEmulator {
@@ -68,6 +70,8 @@ impl InventoryEmulator {
             Self::DosBox => "DOSBox",
             Self::Caprice32 => "Caprice32",
             Self::Beebjit => "beebjit",
+            Self::Cemu => "Cemu",
+            Self::Amiberry => "Amiberry",
         }
     }
 
@@ -94,6 +98,8 @@ impl InventoryEmulator {
             Self::DosBox => &["dosbox", "dosbox-staging"],
             Self::Caprice32 => &["caprice32", "cap32"],
             Self::Beebjit => &["beebjit"],
+            Self::Cemu => &["cemu", "Cemu"],
+            Self::Amiberry => &["amiberry"],
         }
     }
 }
@@ -427,6 +433,8 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
             | InventoryEmulator::DosBox
             | InventoryEmulator::Caprice32
             | InventoryEmulator::Beebjit
+            | InventoryEmulator::Cemu
+            | InventoryEmulator::Amiberry
             | InventoryEmulator::Pcsx2
             | InventoryEmulator::Xemu
             | InventoryEmulator::Rpcs3
@@ -556,6 +564,8 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
             InventoryEmulator::DosBox,
             InventoryEmulator::Caprice32,
             InventoryEmulator::Beebjit,
+            InventoryEmulator::Cemu,
+            InventoryEmulator::Amiberry,
         ] {
             for name in emulator.executable_names() {
                 let path = directory.join(name);

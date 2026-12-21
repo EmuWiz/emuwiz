@@ -1866,6 +1866,17 @@ pub trait UpdateMetadataProvider {
         emulator: InventoryEmulator,
         channel: BuildChannel,
     ) -> Result<AvailableVersion, MetadataError>;
+
+    /// The latest version through the channel this very installation updates
+    /// by. Fixtures answer per emulator; the official provider asks the
+    /// package manager or Flatpak for installations they own.
+    fn latest_for(
+        &mut self,
+        installation: &EmulatorInstallation,
+        channel: BuildChannel,
+    ) -> Result<AvailableVersion, MetadataError> {
+        self.latest(installation.emulator, channel)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1894,14 +1905,8 @@ impl Default for OfficialMetadataProvider {
     }
 }
 
-impl UpdateMetadataProvider for OfficialMetadataProvider {
-    fn latest(
-        &mut self,
-        emulator: InventoryEmulator,
-        channel: BuildChannel,
-    ) -> Result<AvailableVersion, MetadataError> {
-        let url = official_metadata_url(emulator, InstallationType::Manual)
-            .ok_or_else(|| MetadataError::Unsupported("No official metadata endpoint".into()))?;
+impl OfficialMetadataProvider {
+    fn fetch_release(&mut self, url: &'static str) -> Result<AvailableVersion, MetadataError> {
         let mut response = self
             .agent
             .get(url)
@@ -1945,9 +1950,8 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
         } else {
             BuildChannel::Stable
         };
-        let _requested_channel = channel;
         Ok(AvailableVersion {
-            version: tag.trim_start_matches('v').into(),
+            version: release_version(tag, json.get("name").and_then(|v| v.as_str())),
             channel: detected,
             source: UpdateMetadataSource::OfficialReleaseApi,
             provenance: url.into(),
@@ -1956,6 +1960,119 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                 .unwrap_or_default()
                 .as_secs(),
         })
+    }
+}
+
+/// The version a release publishes, from its tag (and title, for projects
+/// whose tag is not a version). `mame0278` is MAME 0.278, `build-<sha>` with a
+/// title `Build 0.0.43-20376-1f2e2eb9` is that build, `v2.8.2` is 2.8.2.
+#[must_use]
+pub fn release_version(tag: &str, title: Option<&str>) -> String {
+    let tag = tag.trim();
+    if let Some(rest) = tag.strip_prefix("mame")
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("0.{}", rest.trim_start_matches('0'));
+    }
+    let plain = tag.trim_start_matches(['v', 'V']);
+    if plain.starts_with(|c: char| c.is_ascii_digit()) {
+        return plain.to_string();
+    }
+    if let Some(title) = title {
+        for word in title.split_whitespace() {
+            let w = word.trim_start_matches(['v', 'V']);
+            if w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.') {
+                return w.trim_end_matches([',', ';']).to_string();
+            }
+        }
+    }
+    plain.to_string()
+}
+
+impl UpdateMetadataProvider for OfficialMetadataProvider {
+    fn latest(
+        &mut self,
+        emulator: InventoryEmulator,
+        _channel: BuildChannel,
+    ) -> Result<AvailableVersion, MetadataError> {
+        let url = official_metadata_url(emulator, InstallationType::Manual)
+            .ok_or_else(|| MetadataError::Unsupported("No official metadata endpoint".into()))?;
+        self.fetch_release(url)
+    }
+
+    fn latest_for(
+        &mut self,
+        installation: &EmulatorInstallation,
+        channel: BuildChannel,
+    ) -> Result<AvailableVersion, MetadataError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        // What the project itself has released, shown beside the compatible
+        // version for installs that update through another channel. Never an
+        // instruction to replace them.
+        let upstream = |this: &mut Self| {
+            upstream_release_url(installation.emulator)
+                .and_then(|url| this.fetch_release(url).ok())
+                .map(|a| format!(" |upstream={}", a.version))
+                .unwrap_or_default()
+        };
+        match installation.installation_type {
+            InstallationType::SystemPackage => {
+                let owner = crate::emulator_resolve::package_owner(&installation.executable_path)
+                    .ok_or_else(|| {
+                    MetadataError::Unsupported(
+                        "The package that owns this program could not be identified".into(),
+                    )
+                })?;
+                let (version, full) = crate::emulator_resolve::apt_candidate(&owner.package)
+                    .ok_or_else(|| {
+                        MetadataError::Unsupported(format!(
+                            "The package lists offer no version of {}",
+                            owner.package
+                        ))
+                    })?;
+                let note = upstream(self);
+                Ok(AvailableVersion {
+                    version,
+                    channel: BuildChannel::Stable,
+                    source: UpdateMetadataSource::PackageMetadata,
+                    provenance: format!(
+                        "apt-cache policy {} (candidate {full}){note}",
+                        owner.package
+                    ),
+                    checked_unix_seconds: now,
+                })
+            }
+            InstallationType::Flatpak => {
+                let app_id = match crate::emulator_resolve::wrapper_target(
+                    &installation.executable_path,
+                ) {
+                    Some(crate::emulator_resolve::WrapperTarget::Flatpak(id)) => id,
+                    _ => {
+                        return Err(MetadataError::Unsupported(
+                            "The Flatpak application behind this launcher could not be identified"
+                                .into(),
+                        ));
+                    }
+                };
+                let version =
+                    crate::emulator_resolve::flatpak_remote_version(&app_id).ok_or_else(|| {
+                        MetadataError::Offline("Flathub did not report a version".into())
+                    })?;
+                let note = upstream(self);
+                Ok(AvailableVersion {
+                    version,
+                    channel: BuildChannel::Stable,
+                    source: UpdateMetadataSource::FlatpakMetadata,
+                    provenance: format!("flatpak remote-info {app_id}{note}"),
+                    checked_unix_seconds: now,
+                })
+            }
+            _ => self.latest(installation.emulator, channel),
+        }
     }
 }
 
@@ -2063,7 +2180,22 @@ fn compare_numeric_parts(left: &[u64], right: &[u64]) -> std::cmp::Ordering {
 /// Compare only versions whose scheme and ordering are explicit. Leading
 /// `v` is insignificant. Opaque labels and revision hashes remain unknown;
 /// no lexical ordering is used.
+fn hashed_build(value: &str) -> Option<(Vec<u64>, u64)> {
+    let value = normalized_version(value)?;
+    let mut parts = value.splitn(3, '-');
+    let core = numeric_parts(parts.next()?, '.')?;
+    let build = parts.next()?.parse().ok()?;
+    let hash = parts.next()?;
+    (core.len() >= 2 && hash.len() >= 6 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+        .then_some((core, build))
+}
+
 pub fn compare_versions(installed: &str, available: &str) -> Option<std::cmp::Ordering> {
+    // RPCS3 `0.0.42-19872-48d2b248`: ordered by the numeric build after the
+    // core; the trailing revision hash only identifies it.
+    if let (Some(left), Some(right)) = (hashed_build(installed), hashed_build(available)) {
+        return Some(left.cmp(&right));
+    }
     match (
         comparable_version(installed)?,
         comparable_version(available)?,
@@ -2175,6 +2307,28 @@ pub fn compare_installation(
             Some(format!("{error:?}")),
         ),
     };
+    // A package-manager or Flatpak answer may carry the project's own newest
+    // release for information: say so, but it never decides the status.
+    let (provenance, warning) = match provenance.split_once(" |upstream=") {
+        Some((base, upstream)) => {
+            let lane = if source == UpdateMetadataSource::FlatpakMetadata {
+                "Flatpak"
+            } else {
+                "your distribution"
+            };
+            let note = format!(
+                "Newest release from the project itself: {upstream}. Updates for this install come from {lane}, which may be behind."
+            );
+            (
+                base.to_string(),
+                Some(match warning {
+                    Some(w) => format!("{w} {note}"),
+                    None => note,
+                }),
+            )
+        }
+        None => (provenance, warning),
+    };
     UpdateResult {
         emulator: installation.emulator,
         executable_path: installation.executable_path.clone(),
@@ -2203,7 +2357,7 @@ pub fn check_updates<P: UpdateMetadataProvider>(
         .map(|installation| {
             compare_installation(
                 installation,
-                provider.latest(installation.emulator, installation.channel),
+                provider.latest_for(installation, installation.channel),
             )
         })
         .collect();
@@ -2223,17 +2377,40 @@ pub fn official_metadata_url(
     ) {
         return None;
     }
+    upstream_release_url(emulator)
+}
+
+/// The emulator project's own release feed, whatever way this machine got the
+/// program. Informational for package-manager and Flatpak installs (they
+/// update through their own channel); an update is only ever applied from here
+/// to a self-managed install.
+#[must_use]
+pub fn upstream_release_url(emulator: InventoryEmulator) -> Option<&'static str> {
     match emulator {
-        InventoryEmulator::Mame
-        | InventoryEmulator::Hatari
+        InventoryEmulator::Hatari
         | InventoryEmulator::FsUae
         | InventoryEmulator::Vice
         | InventoryEmulator::Atari800
-        | InventoryEmulator::ScummVm
         | InventoryEmulator::DosBox
-        | InventoryEmulator::Caprice32
-        | InventoryEmulator::Beebjit
-        | InventoryEmulator::Stella => None,
+        | InventoryEmulator::Beebjit => None,
+        InventoryEmulator::Caprice32 => {
+            Some("https://api.github.com/repos/ColinPitrat/caprice32/releases/latest")
+        }
+        InventoryEmulator::Stella => {
+            Some("https://api.github.com/repos/stella-emu/stella/releases/latest")
+        }
+        InventoryEmulator::ScummVm => {
+            Some("https://api.github.com/repos/scummvm/scummvm/releases/latest")
+        }
+        InventoryEmulator::Mame => {
+            Some("https://api.github.com/repos/mamedev/mame/releases/latest")
+        }
+        InventoryEmulator::Cemu => {
+            Some("https://api.github.com/repos/cemu-project/Cemu/releases/latest")
+        }
+        InventoryEmulator::Amiberry => {
+            Some("https://api.github.com/repos/BlitterStudio/amiberry/releases/latest")
+        }
         InventoryEmulator::Dolphin => {
             Some("https://api.github.com/repos/dolphin-emu/dolphin/releases/latest")
         }
