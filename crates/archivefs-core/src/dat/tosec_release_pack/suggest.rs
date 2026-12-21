@@ -1362,7 +1362,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt as _;
             let file = c.temp.path().join(Choices::file("B", "2021-01-01"));
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
             // The system administrator can read it all the same.
             if std::fs::File::open(&file).is_err() {
                 let done = refresh_pack(&c.pack).unwrap();
@@ -1374,7 +1374,7 @@ mod tests {
                 // holds is not known, so the whole re-read is refused.
                 let inner = c.temp.path().join("inner");
                 std::fs::create_dir(&inner).unwrap();
-                std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0)).unwrap();
+                std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o000)).unwrap();
                 let error = refresh_pack(&c.pack).unwrap_err().to_string();
                 std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
                 assert!(
