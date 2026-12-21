@@ -2457,6 +2457,31 @@ mod first_matching {
             ));
         }
 
+        /// A record whose file a scan found gone from its place waits as
+        /// 'file not reachable', not as 'no catalogue available', even when its
+        /// kind is one no installed list covers: it is an old location, not a
+        /// game that needs a catalogue.
+        #[test]
+        fn a_moved_file_of_an_uncovered_kind_waits_as_unreachable_not_as_no_catalogue() {
+            let c = c64();
+            c.f.add(51, "install.hdf", Some(b"hard disk image"), Some(C64));
+            c.f.add(52, "moved.hdf", Some(b"hard disk image"), Some(C64));
+            c.f.mark_missing(52);
+            let plan = c.plan();
+            assert!(matches!(
+                plan.waiting_games.get(&51),
+                Some((_, FirstMatchWait::KindNotListed))
+            ));
+            assert!(
+                matches!(
+                    plan.waiting_games.get(&52),
+                    Some((_, FirstMatchWait::FileUnavailable))
+                ),
+                "{:?}",
+                plan.waiting_games.get(&52)
+            );
+        }
+
         /// An X68000-shaped zip of `.dim` disk images, where the installed
         /// lists name flux dumps only, is never read; a zip holding a kind a
         /// list does name still is.

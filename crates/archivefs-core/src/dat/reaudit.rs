@@ -878,6 +878,15 @@ pub fn plan_first_matching_in(
             first.already_checked += 1;
             continue;
         }
+        // Before the kind check: a file that is gone from this place is an old
+        // location, not a game that needs a catalogue.
+        // Disconnected storage, a deleted file, or a row the last scan found
+        // missing: nothing can be read now.
+        let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
+        if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
+            wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
+            continue;
+        }
         // Nothing is read when no installed catalogue of the system could
         // match this kind of file (a hard-disk image or an Amiga archive when
         // the lists hold floppy images only): it waits as 'no catalogue
@@ -889,13 +898,6 @@ pub fn plan_first_matching_in(
             &kinds,
         ) {
             wait((Some(platform.to_string()), FirstMatchWait::KindNotListed));
-            continue;
-        }
-        // Disconnected storage, a deleted file, or a row the last scan found
-        // missing: nothing can be read now.
-        let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
-        if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
-            wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
             continue;
         }
         // Read against this very catalogue set before, listed in none, and
