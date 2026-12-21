@@ -970,6 +970,28 @@ impl UnusableDat {
 }
 
 impl TosecManagedCandidate {
+    /// The ticked catalogues whose files cannot be used, for the preview;
+    /// empty for none. Those about to be removed come first and are all named.
+    pub fn unusable_text(&self) -> String {
+        if self.unusable.is_empty() {
+            return String::new();
+        }
+        let (removed, others): (Vec<&UnusableDat>, Vec<&UnusableDat>) = self
+            .unusable
+            .iter()
+            .partition(|dat| dat.in_use == InUse::Damaged);
+        let mut lines: Vec<String> = removed.iter().map(|dat| dat.text()).collect();
+        if !others.is_empty() {
+            let others: Vec<String> = others.iter().map(|dat| dat.text()).collect();
+            lines.push(suggest::named(&others, 10));
+        }
+        format!(
+            "{} ticked catalogue(s) have files that can't be used. {}.",
+            self.unusable.len(),
+            lines.join("; ")
+        )
+    }
+
     /// Looks up, for each catalogue left out, whether an earlier version of it
     /// is in use, so the person is told before starting to use the release.
     pub fn look_up_catalogues_in_use(
@@ -1053,9 +1075,11 @@ impl PersistedTosecPack {
     }
 
     fn adopt(&mut self, dats: Vec<TosecPackDat>, ticks: suggest::CarriedTicks) {
-        let news = ticks.notes();
-        if !news.is_empty() {
-            self.news = news;
+        // Added to what has not been acted on yet, never in place of it.
+        for line in ticks.notes() {
+            if !self.news.contains(&line) {
+                self.news.push(line);
+            }
         }
         self.dats = dats;
         self.selections = ticks.selections;

@@ -527,7 +527,7 @@ impl DatSourcesPageState {
                             total_snapshot_bytes: preview.total_snapshot_bytes,
                             differs_from_active: preview.differs_from_active,
                             revision_comparison: preview.revision_comparison,
-                            unusable: candidate.unusable.iter().map(|dat| dat.text()).collect(),
+                            unusable: candidate.unusable_text(),
                         });
                         // The person has now seen and used what the last re-read said.
                         let pack_id = &candidate.snapshot.pack_id;

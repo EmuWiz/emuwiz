@@ -125,7 +125,11 @@ pub fn check_registered_packs(
         }
         match refresh_pack(pack) {
             Ok(done) => {
-                if let Some((dat_files, newest)) = current {
+                if !done.unreadable.is_empty() {
+                    // Making a file readable again changes neither its time
+                    // nor the count, so look again at the next start.
+                    stamps.remove(&pack.pack_id);
+                } else if let Some((dat_files, newest)) = current {
                     stamps.insert(
                         pack.pack_id.clone(),
                         FolderStamp {

@@ -10377,3 +10377,18 @@ fn a_choice_changed_while_the_folders_are_read_is_kept_and_new_ticks_are_said() 
     let output = render(&view, &mut DatSourcesPageUi::default());
     assert!(rendered_text_contains(&output, "Since your last choices"));
 }
+
+#[test]
+fn a_pack_with_no_readable_catalogue_is_not_imported() {
+    let fixture = Fixture::new();
+    let (mut page, new) = page_with_an_older_release(&fixture);
+    let before = page.tosec_packs.len();
+    let mut inventory =
+        archivefs_core::dat::tosec_release_pack::inventory_release_pack(&new).unwrap();
+    let dats = inventory.dats.drain(..).map(|dat| dat.relative_path);
+    inventory.unreadable_dats = dats.collect();
+    assert!(page.register_inventory(inventory).is_none());
+    assert_eq!(page.tosec_packs.len(), before);
+    let error = page.tosec_action_error.unwrap();
+    assert!(error.contains("Nothing imported"), "{error}");
+}

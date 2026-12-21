@@ -2611,6 +2611,22 @@ fn a_damaged_new_file_does_not_drop_the_working_version_in_use() {
             .text()
             .contains("no working version to keep")
     );
+    // However many others there are, the one that is removed is named, first.
+    let mut many = second.clone();
+    for n in 0..12 {
+        many.unusable.insert(
+            0,
+            UnusableDat {
+                relative_path: PathBuf::from(format!("other{n}.dat")),
+                reason: "damaged".into(),
+                in_use: InUse::No,
+            },
+        );
+    }
+    let text = many.unusable_text();
+    assert!(text.contains("no working version to keep"), "{text}");
+    assert!(text.find("Amiga") < text.find("other"), "{text}");
+    assert!(text.contains("; and 2 more"), "{text}");
 
     // Unticked by the person: it goes, whatever its file is like.
     let outcome = store
