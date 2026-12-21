@@ -408,6 +408,14 @@ pub fn distribution_rollback(
     if installed_package_version(&record.package)? != record.to_version {
         return Err("the package changed since this update; nothing was rolled back".into());
     }
+    // The exact version must be one the repositories still list.
+    let policy = run_command("apt-cache", &["policy", &record.package], QUICK_LIMIT)?;
+    if !policy.split_whitespace().any(|w| w == record.from_version) {
+        return Err(format!(
+            "the repositories no longer carry {} {}, so it cannot be put back by EmuWiz",
+            record.package, record.from_version
+        ));
+    }
     let target = format!("{}={}", record.package, record.from_version);
     run_command(
         route,
