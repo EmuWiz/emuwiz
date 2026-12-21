@@ -187,6 +187,8 @@ mod computer_play;
 mod disc_play_settings;
 mod game_enhancements_card;
 #[cfg(test)]
+mod folder_check_scope_tests;
+#[cfg(test)]
 mod installed_game_guard_tests;
 mod keep_progress_view;
 mod kept_copies;
@@ -1693,6 +1695,7 @@ impl App {
             beginner_hints_enabled: self.beginner_hints_enabled,
             amiga_display: self.amiga_display,
             auto_identify: self.auto_identify.enabled,
+            auto_identify_remote: self.auto_identify.include_remote,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
             document_reading: self.document_preferences.reading.clone(),
@@ -1711,6 +1714,7 @@ impl App {
         self.saves_states.cheat_tracking_dismissed = preferences.cheat_tracking_dismissed.clone();
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
+        self.auto_identify.include_remote = preferences.auto_identify_remote;
         self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);

@@ -208,6 +208,36 @@ pub(super) fn grouped(findings: &[Finding]) -> BTreeMap<String, BTreeMap<Tier, V
     out
 }
 
+/// Why a library record is or is not judged by this page. One place, so the
+/// games checked and the explanation of the games not checked cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Judged {
+    /// The person chose this game's system; never second-guessed here.
+    ChosenByHand,
+    /// An installed game's system comes from its installer and its folder is
+    /// never read or moved by this check.
+    Installed,
+    /// A system this page does not judge (only cartridge systems and games
+    /// with no system are looked at); identified elsewhere, by its catalogue.
+    OtherSystem,
+    /// Looked at here; the system it is filed under now (empty: none).
+    Checked(String),
+}
+
+fn judged(game: &Game, cartridge: &[&'static str]) -> Judged {
+    if game.archive.platform_source.as_deref() == Some("manual") {
+        return Judged::ChosenByHand;
+    }
+    if game.is_installed_game() {
+        return Judged::Installed;
+    }
+    match archivefs_core::canonical_platform_for_alias(&game.platform) {
+        Some(platform) if cartridge.contains(&platform) => Judged::Checked(platform.to_string()),
+        Some(_) => Judged::OtherSystem,
+        None => Judged::Checked(String::new()),
+    }
+}
+
 /// Cartridge games (judged against every system) and games with no system
 /// at all (so they can be identified, or offered as Unknown). A system the
 /// person chose is never second-guessed here.
@@ -215,16 +245,9 @@ pub(super) fn candidates_of(games: &[Game]) -> Vec<Candidate> {
     let cartridge = fpc::cartridge_platforms();
     let mut out: Vec<Candidate> = games
         .iter()
-        .filter(|g| g.archive.platform_source.as_deref() != Some("manual"))
-        // An installed game's system comes from its installer and its
-        // folder is never read or moved by this check.
-        .filter(|g| !g.is_installed_game())
         .filter_map(|g| {
-            let assigned = archivefs_core::canonical_platform_for_alias(&g.platform);
-            let assigned = match assigned {
-                Some(platform) if cartridge.contains(&platform) => platform.to_string(),
-                Some(_) => return None,
-                None => String::new(),
+            let Judged::Checked(assigned) = judged(g, &cartridge) else {
+                return None;
             };
             Some(Candidate {
                 archive_id: g.archive.id,
@@ -239,12 +262,116 @@ pub(super) fn candidates_of(games: &[Game]) -> Vec<Candidate> {
     out
 }
 
+/// Every library record, and the one reason it is or is not looked at by
+/// this page. The parts always add up to `records`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Scope {
+    pub records: usize,
+    /// Looked at here (cartridge systems and games with no system).
+    pub checked: usize,
+    /// Of those, files no longer at their recorded place: counted, not read.
+    pub checked_moved: usize,
+    /// Games of systems identified by their own catalogue, not on this page.
+    pub other_systems: usize,
+    pub chosen_by_hand: usize,
+    pub installed: usize,
+    /// Older versions a current game replaces; kept, not listed.
+    pub older_versions: usize,
+    /// Records of library folders removed from settings; kept, not listed.
+    pub removed_locations: usize,
+}
+
+impl Scope {
+    pub(super) fn accounted(&self) -> usize {
+        self.checked
+            + self.other_systems
+            + self.chosen_by_hand
+            + self.installed
+            + self.older_versions
+            + self.removed_locations
+    }
+
+    /// The plain explanation, each record in exactly one part.
+    pub(super) fn text(&self) -> String {
+        let mut parts = vec![format!(
+            "{} are looked at on this page (cartridge-system games and games with no system yet{})",
+            self.checked,
+            if self.checked_moved > 0 {
+                format!(
+                    "; {} of them have moved and are counted but not read",
+                    self.checked_moved
+                )
+            } else {
+                String::new()
+            }
+        )];
+        if self.other_systems > 0 {
+            parts.push(format!(
+                "{} belong to systems identified by their own catalogue under Check Games, not here",
+                self.other_systems
+            ));
+        }
+        if self.chosen_by_hand > 0 {
+            parts.push(format!(
+                "{} have a system you chose yourself, which is never second-guessed",
+                self.chosen_by_hand
+            ));
+        }
+        if self.installed > 0 {
+            parts.push(format!(
+                "{} are installed games, never moved",
+                self.installed
+            ));
+        }
+        if self.older_versions > 0 {
+            parts.push(format!(
+                "{} are older versions a current game replaces (kept, not listed)",
+                self.older_versions
+            ));
+        }
+        if self.removed_locations > 0 {
+            parts.push(format!(
+                "{} are records of library folders you removed (kept, not listed)",
+                self.removed_locations
+            ));
+        }
+        format!("Of {} library records: {}.", self.records, parts.join("; "))
+    }
+}
+
+pub(super) fn scope_of(games: &[Game], older_versions: usize, removed_locations: usize) -> Scope {
+    let cartridge = fpc::cartridge_platforms();
+    let mut scope = Scope {
+        older_versions,
+        removed_locations,
+        ..Default::default()
+    };
+    for game in games {
+        match judged(game, &cartridge) {
+            Judged::ChosenByHand => scope.chosen_by_hand += 1,
+            Judged::Installed => scope.installed += 1,
+            Judged::OtherSystem => scope.other_systems += 1,
+            Judged::Checked(_) => {
+                scope.checked += 1;
+                if game.archive.last_verified_missing_at.is_some() {
+                    scope.checked_moved += 1;
+                }
+            }
+        }
+    }
+    scope.records = scope.accounted();
+    scope
+}
+
 enum Message {
     Done(Result<(Arc<Vec<Catalogue>>, bool, RunOutput), String>),
 }
 
 #[derive(Default)]
 pub(super) struct State {
+    /// What this page looks at and why the rest is left out, for the loaded
+    /// library (keyed so it is counted once, not every frame).
+    scope_cache: Option<((usize, usize, usize, usize), Scope)>,
     pub candidates: Vec<Candidate>,
     pub next: usize,
     pub findings: Vec<Finding>,
@@ -596,7 +723,7 @@ impl App {
             ));
         }
         crate::ui::page_kit::advanced_section(ui, "organise-explained", |ui| {
-            ui.label("Select a folder by adding it as a source in Setup; EmuWiz then identifies every game by its content, shows where each one belongs, and moves only what you approve.");
+            ui.label("Select a folder by adding it as a source in Setup; EmuWiz then identifies the cartridge-system games and the games with no system by their content, shows where each one belongs, and moves only what you approve.");
             ui.small(READ_ONLY_NOTE);
             ui.small("Results: Confirmed = the game's SHA-1 is in a catalogue for that system. Platform confirmed = a calibrated content check establishes the system, though not the exact game. Probable = only the file structure suggests a system. Ambiguous = the evidence disagrees. Unknown = nothing matched any system. A file name, extension or folder alone is never evidence, and no catalogue match never means \"unknown system\".");
             ui.small(KNOWN_LIMITS);
@@ -667,6 +794,20 @@ impl App {
             ));
         } else {
             ui.label("Nothing has been read yet.");
+        }
+        // Counted once per loaded library, never every frame.
+        let key = (
+            self.library.games.as_ptr() as usize,
+            self.library.games.len(),
+            self.library.historical.len(),
+            self.library.retired.len(),
+        );
+        if self.folder_check.scope_cache.map(|(k, _)| k) != Some(key) {
+            let scope = scope_of(&self.library.games, key.2, key.3);
+            self.folder_check.scope_cache = Some((key, scope));
+        }
+        if let Some((_, scope)) = self.folder_check.scope_cache {
+            ui.small(scope.text());
         }
         self.folder_check_remote(ui, busy || organising);
         if let Some(error) = &self.folder_check.error {

@@ -40,6 +40,8 @@ pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
 /// How often the running programs are looked at for a game or a stream.
 pub(super) const GAMING_LOOK: Duration = Duration::from_secs(5);
 
+pub(super) const REMOTE_TOGGLE: &str =
+    "Identify games on archive-mounted and network storage automatically in the background";
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
 
 /// The plans a run keeps between passes, and how often they were dropped:
@@ -94,6 +96,10 @@ pub(super) struct Running {
 pub(super) struct State {
     /// The person's setting (saved with the Blue preferences; on by default).
     pub enabled: bool,
+    /// The person's standing opt-in (saved with the Blue preferences; off by
+    /// default) to also identify games on network storage and on archive
+    /// mounts not backed by local storage, in the same bounded pass.
+    pub include_remote: bool,
     /// The person stopped it until EmuWiz is opened again.
     pub stopped_for_session: bool,
     /// Something asked for a pass, not before this moment.
@@ -148,6 +154,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             enabled: true,
+            include_remote: false,
             stopped_for_session: false,
             due: None,
             running: None,
@@ -410,6 +417,23 @@ impl State {
         }
     }
 
+    /// The standing opt-in for network and archive-mounted storage. Plans
+    /// made without it are dropped, so the next pass includes (or leaves out)
+    /// those games; results already saved are kept and never read again.
+    pub(super) fn set_include_remote(&mut self, include: bool, now: Instant) {
+        if self.include_remote == include {
+            return;
+        }
+        self.include_remote = include;
+        self.forget_plans();
+        self.counts_stale = true;
+        if include && self.enabled {
+            self.ask(now);
+        } else if !include {
+            self.request_stop();
+        }
+    }
+
     pub(super) fn poll(&mut self, now: Instant) {
         loop {
             let message = match self.receiver.as_ref().map(Receiver::try_recv) {
@@ -599,6 +623,9 @@ impl State {
         if let Some(line) = self.counts_line() {
             ui.weak(line);
         }
+        if self.enabled && self.show_remote_offer(ui, now) {
+            changed = Some(self.enabled);
+        }
         if let Some(counts) = &self.counts {
             for proposal in &counts.extras {
                 if self
@@ -654,6 +681,52 @@ impl State {
                 ui.label(details);
             });
         }
+        changed
+    }
+}
+
+/// The games waiting only because they are on network or archive-mounted
+/// storage (a catalogue lists their kind, so reading them can verify them).
+pub(super) fn remote_waiting(counts: &CollectionCounts) -> usize {
+    counts
+        .all
+        .waiting
+        .get(&WaitingFor::NetworkStorage)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The plain wording of the standing opt-in.
+pub(super) fn remote_offer_text(games: usize, on: bool) -> String {
+    if on {
+        format!(
+            "On: games on network storage and archive mounts are identified in the background too, only when EmuWiz is idle, one drive at a time and at low priority. Results already saved are not read again, and a match that is only probable is never made verified. {} still waiting.",
+            count(games)
+        )
+    } else {
+        format!(
+            "{} games on network storage or archive mounts are only read when you ask. Games whose kind no catalogue lists are not counted here: reading them could not verify them.",
+            count(games)
+        )
+    }
+}
+
+impl State {
+    /// The one-time offer / standing setting. Returns whether it changed.
+    fn show_remote_offer(&mut self, ui: &mut egui::Ui, now: Instant) -> bool {
+        let games = self.counts.as_ref().map_or(0, remote_waiting);
+        if games == 0 && !self.include_remote {
+            return false;
+        }
+        let mut include = self.include_remote;
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut include, REMOTE_TOGGLE).changed() {
+                self.set_include_remote(include, now);
+                changed = true;
+            }
+            ui.weak(remote_offer_text(games, self.include_remote));
+        });
         changed
     }
 }
@@ -725,7 +798,9 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
                 "no catalogue available for this kind of game, nothing is read"
             }
             WaitingFor::FileAccess => "file not reachable now",
-            WaitingFor::NetworkStorage => "on network storage or an archive mount not ready",
+            WaitingFor::NetworkStorage => {
+                "on network storage or an archive mount, read only when you opt in below or ask"
+            }
         };
         parts.push(format!("{} waiting ({why})", count(*n)));
     }
@@ -776,7 +851,10 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
             why.push(format!("{} not reachable now", count(*n)));
         }
         if let Some(n) = b.waiting.get(&WaitingFor::NetworkStorage) {
-            why.push(format!("{} on storage read only when you ask", count(*n)));
+            why.push(format!(
+                "{} on network or archive-mounted storage, read only when you opt in or ask",
+                count(*n)
+            ));
         }
         if b.needs_checking_again > 0 {
             why.push(format!(
@@ -804,6 +882,7 @@ fn production_pass(
     others: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
     plans: &Mutex<KeptPlans>,
+    include_remote: bool,
 ) -> Result<AutoPassReport, String> {
     lower_this_thread_priority();
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
@@ -835,6 +914,7 @@ fn production_pass(
                 )
             },
             busy: &|| others.load(Ordering::Relaxed),
+            include_remote,
         },
         AutoPassLimits::default(),
         cancel,
@@ -905,9 +985,10 @@ impl super::App {
         // Tests never read the person's library: they start passes explicitly.
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();
+            let include_remote = self.auto_identify.include_remote;
             self.auto_identify
                 .start_with(move |cancel, others, progress| {
-                    production_pass(cancel, others, progress, &plans)
+                    production_pass(cancel, others, progress, &plans, include_remote)
                 });
         }
     }

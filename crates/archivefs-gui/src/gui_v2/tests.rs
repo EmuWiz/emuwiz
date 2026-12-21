@@ -3785,6 +3785,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             beginner_hints_enabled: true,
             amiga_display: Default::default(),
             auto_identify: true,
+            auto_identify_remote: false,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
             document_reading: std::collections::BTreeMap::new(),
