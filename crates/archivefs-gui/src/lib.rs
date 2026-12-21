@@ -171,6 +171,7 @@ mod app_reactions;
 mod app_shell;
 mod arcade_mame_probe;
 mod archive_context;
+mod build_identity;
 mod mame_folders;
 use archive_context::ArchiveContext;
 mod archive_inspector_controller;

@@ -912,8 +912,9 @@ pub(super) fn system_information_text(
     mount_root: Option<&str>,
 ) -> String {
     format!(
-        "EmuWiz {}\nOS: {} ({})\nDesktop: {}\nSession: {}\nDatabase schema: v{}\nDatabase path: {}\nConfiguration path: {}\nMount root: {}",
+        "EmuWiz {}\nBuild: {}\nOS: {} ({})\nDesktop: {}\nSession: {}\nDatabase schema: v{}\nDatabase path: {}\nConfiguration path: {}\nMount root: {}",
         env!("CARGO_PKG_VERSION"),
+        crate::build_identity::build_summary(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unset".to_string()),
@@ -954,9 +955,10 @@ pub(super) fn show_about_contents(
         ui.horizontal_wrapped(|ui| {
             widgets::status_badge(
                 ui,
-                format!("Version {}", env!("CARGO_PKG_VERSION")),
+                format!("Release {}", crate::build_identity::RELEASE_VERSION),
                 widgets::StatusTone::Info,
             );
+            ui.label(format!("Build: {}", crate::build_identity::build_summary()));
             ui.label(format!(
                 "{} · {}",
                 std::env::consts::OS,
