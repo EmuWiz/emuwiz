@@ -134,6 +134,9 @@ pub(super) struct NativeWorkflows {
     /// The pass number is the last egui pass this game's Launch page was
     /// drawn in: see [`pending_play_is_live`].
     pending_play: Option<(i64, u64)>,
+    /// The game whose "Set up emulator" or "Check BIOS / Firmware" opened
+    /// Emulators or Firmware, so those pages can name it and lead back.
+    pub(super) setup_for_game: Option<i64>,
     /// The pending Play waits on the card it was pressed on, not on the
     /// Launch page: only its BIOS check is unfinished.
     pending_on_card: bool,
@@ -732,6 +735,7 @@ impl NativeWorkflows {
             launch_refusal_new: false,
             shown_readiness: None,
             pending_play: None,
+            setup_for_game: None,
             pending_on_card: false,
             play_asked: None,
             waiting_for_bios: false,
@@ -1739,6 +1743,14 @@ impl NativeWorkflows {
         action: ReadinessAction,
         game_id: i64,
     ) -> Option<Route> {
+        if matches!(
+            action,
+            ReadinessAction::SetUpEmulator
+                | ReadinessAction::CheckFirmware
+                | ReadinessAction::AddArcadeFolder
+        ) {
+            self.setup_for_game = Some(game_id);
+        }
         if action == ReadinessAction::PlayWithoutCheats {
             return self.play_without_cheats(context, game_id);
         }

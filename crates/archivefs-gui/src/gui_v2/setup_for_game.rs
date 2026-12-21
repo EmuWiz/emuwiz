@@ -1,0 +1,240 @@
+//! "Setting up for <game>": the panel at the top of Emulators and Firmware
+//! when the player arrived from a game's "Set up emulator" or "Check BIOS /
+//! Firmware". It names the game, lists what plays its system (best first,
+//! from the shared candidate list), says plainly how to get each missing
+//! option, and leads back to the game, where readiness is checked again.
+//!
+//! Read-only: nothing is installed, downloaded or written from here. Links
+//! open the emulator's official page in the browser; the existing Download
+//! emulator section keeps its own confirmation.
+
+use std::collections::BTreeSet;
+
+use archivefs_core::emulator_candidates::candidates_for;
+use archivefs_core::emulator_download::{EmulatorDistribution, emulator_download_spec};
+use archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection;
+use archivefs_core::emulator_recommendation::Choice;
+use eframe::egui;
+
+/// The game the player came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SetupGame {
+    pub id: i64,
+    pub title: String,
+    pub platform: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    BackToGame(i64),
+    CheckAgain,
+    Dismiss,
+}
+
+/// How the player gets one option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum How {
+    Ready,
+    /// EmuWiz can download it on this page (Download emulator, below).
+    DownloadBelow,
+    /// Install it from the official page, then check again.
+    Official {
+        url: &'static str,
+    },
+    /// No download EmuWiz knows: install it the usual way for this computer.
+    Manual,
+    /// The core needs RetroArch, which is not installed.
+    RetroArchFirst {
+        url: &'static str,
+    },
+    /// RetroArch is installed; the core comes from its Core Downloader.
+    CoreDownloader,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    pub name: String,
+    pub how: How,
+}
+
+/// Emulators the Download emulator section offers today (the bootstrap
+/// lanes); others are installed outside EmuWiz.
+const DOWNLOAD_HERE: &[&str] = &["pcsx2", "ppsspp"];
+
+/// One row per option for `platform`, best first.
+pub(super) fn rows(
+    platform: &str,
+    lifecycle: &[EmulatorLifecycleProjection],
+    retroarch_cores: &BTreeSet<String>,
+) -> Vec<Row> {
+    let candidates = candidates_for(platform, lifecycle, retroarch_cores);
+    let retroarch_installed = lifecycle
+        .iter()
+        .any(|p| p.emulator_id.eq_ignore_ascii_case("RetroArch") && !p.installations.is_empty());
+    candidates
+        .iter()
+        .map(|choice| row(choice, retroarch_installed))
+        .collect()
+}
+
+fn row(choice: &Choice, retroarch_installed: bool) -> Row {
+    let name = match &choice.core {
+        Some(core) => format!("RetroArch with the {core} core"),
+        None => choice.emulator.clone(),
+    };
+    let how = if choice.installed {
+        How::Ready
+    } else if choice.core.is_some() {
+        if retroarch_installed {
+            How::CoreDownloader
+        } else {
+            How::RetroArchFirst {
+                url: emulator_download_spec("retroarch")
+                    .map_or("https://www.retroarch.com/", |s| s.project_url),
+            }
+        }
+    } else {
+        let id = choice.emulator.to_ascii_lowercase();
+        match emulator_download_spec(&id) {
+            Some(spec)
+                if spec.distribution == EmulatorDistribution::GithubAppImage
+                    && DOWNLOAD_HERE.contains(&spec.id) =>
+            {
+                How::DownloadBelow
+            }
+            Some(spec) => How::Official {
+                url: spec.project_url,
+            },
+            None => How::Manual,
+        }
+    };
+    Row { name, how }
+}
+
+fn how_text(how: &How) -> &'static str {
+    match how {
+        How::Ready => "Installed. Go back to the game to play.",
+        How::DownloadBelow => {
+            "EmuWiz can download it: use Download emulator further down this page."
+        }
+        How::Official { .. } => "Install it from its official page, then press Check again.",
+        How::Manual => "Install it the usual way for your computer, then press Check again.",
+        How::RetroArchFirst { .. } => {
+            "Needs RetroArch. Install RetroArch first, then download this core inside RetroArch."
+        }
+        How::CoreDownloader => {
+            "In RetroArch open Main Menu, Online Updater, Core Downloader and download this core, then press Check again."
+        }
+    }
+}
+
+/// The Emulators page panel. `rows` empty means EmuWiz knows no emulator
+/// for the system.
+pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) -> Option<Action> {
+    let mut action = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.heading(format!("Setting up for {}", game.title));
+        if rows.is_empty() {
+            ui.label(format!(
+                "EmuWiz does not know an emulator for {} yet, so it cannot suggest one.",
+                game.platform
+            ));
+        } else if let Some(ready) = rows.iter().find(|row| row.how == How::Ready) {
+            ui.label(format!(
+                "{} games can play with {}, which is installed.",
+                game.platform, ready.name
+            ));
+        } else {
+            ui.label(format!(
+                "Nothing that plays {} games is installed yet. Best first:",
+                game.platform
+            ));
+        }
+        for row in rows {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&row.name);
+                ui.label(how_text(&row.how));
+                match row.how {
+                    How::Official { url } | How::RetroArchFirst { url } => {
+                        ui.hyperlink_to("Official page", url);
+                    }
+                    _ => {}
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Back to game").clicked() {
+                action = Some(Action::BackToGame(game.id));
+            }
+            if ui.button("Check again").clicked() {
+                action = Some(Action::CheckAgain);
+            }
+            if ui.small_button("Hide").clicked() {
+                action = Some(Action::Dismiss);
+            }
+        });
+    });
+    action
+}
+
+/// The Firmware page panel: which game, and the way back.
+pub(super) fn firmware_panel(ui: &mut egui::Ui, game: &SetupGame) -> Option<Action> {
+    let mut action = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.heading(format!("Firmware for {}", game.title));
+        match firmware_key(&game.platform) {
+            Some(_) => ui.label(format!(
+                "Showing {} firmware. When it is in place, go back to the game: EmuWiz checks again before it starts.",
+                game.platform
+            )),
+            None => ui.label(format!(
+                "EmuWiz has no firmware list for {}; choose the platform below if it needs one.",
+                game.platform
+            )),
+        };
+        ui.horizontal(|ui| {
+            if ui.button("Back to game").clicked() {
+                action = Some(Action::BackToGame(game.id));
+            }
+            if ui.small_button("Hide").clicked() {
+                action = Some(Action::Dismiss);
+            }
+        });
+    });
+    action
+}
+
+/// The Firmware page's platform key for a library platform name.
+pub(super) fn firmware_key(platform: &str) -> Option<&'static str> {
+    const KEYS: &[(&str, &str)] = &[
+        ("PSX", "ps1"),
+        ("PS1", "ps1"),
+        ("PlayStation", "ps1"),
+        ("PS2", "ps2"),
+        ("PS3", "ps3"),
+        ("PSP", "psp"),
+        ("GameCube", "gamecube"),
+        ("Nintendo 3DS", "3ds"),
+        ("3DS", "3ds"),
+        ("Switch", "switch"),
+        ("Saturn", "saturn"),
+        ("Dreamcast", "dreamcast"),
+        ("Xbox", "xbox"),
+        ("Amiga", "amiga"),
+        ("AmigaCD32", "amiga"),
+        ("AtariST", "atari-st"),
+        ("Atari ST", "atari-st"),
+    ];
+    let key = KEYS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(platform))
+        .map(|(_, key)| *key)?;
+    archivefs_core::retrobios_viewer::FIRMWARE_PLATFORMS
+        .iter()
+        .find(|p| p.key == key)
+        .map(|p| p.key)
+}
+
+#[cfg(test)]
+#[path = "setup_for_game_tests.rs"]
+mod tests;
