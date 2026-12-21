@@ -222,9 +222,21 @@ pub(super) fn report(
 
 /// Collapsed by default; text only, no buttons.
 pub(super) fn show(ui: &mut egui::Ui, game_id: i64, report: &GameDoctorReport) {
+    show_with(ui, game_id, report, false);
+}
+
+/// The same words, optionally open. Mr Wizzy shows it open so a person who asks
+/// "why won't this game start?" gets the answer without hunting for it; its
+/// own id keeps the page's open or closed state unchanged.
+fn show_with(ui: &mut egui::Ui, game_id: i64, report: &GameDoctorReport, open: bool) {
+    let salt = if open {
+        "game-doctor-ask"
+    } else {
+        "game-doctor"
+    };
     egui::CollapsingHeader::new("Game Doctor")
-        .id_salt(("game-doctor", game_id))
-        .default_open(false)
+        .id_salt((salt, game_id))
+        .default_open(open)
         .show(ui, |ui| {
             ui.small("Read-only: explains what EmuWiz already knows. Nothing is changed.");
             ui.add_space(theme::SPACE_SM);
@@ -285,6 +297,25 @@ impl super::App {
         );
         ui.add_space(theme::SPACE_SM);
         show(ui, id, &report);
+    }
+
+    /// The Game Doctor's answer for one game, open, for Ask Mr Wizzy. Same
+    /// evidence and wording as Game Details; it reads only what is held.
+    pub(super) fn show_game_doctor_open(&self, ui: &mut egui::Ui, id: i64) {
+        let Some(current) = self.library.game(id) else {
+            return;
+        };
+        let identity = self.detail_identity(current);
+        let review = self.identity_review_for(id);
+        let readiness = self
+            .native_workflows
+            .as_ref()
+            .and_then(|workflows| workflows.shown_readiness(id, &current.archive.absolute_path));
+        let report = report(
+            identity_diagnosis(identity.as_ref(), current, review.as_ref()),
+            readiness,
+        );
+        show_with(ui, id, &report, true);
     }
 }
 
