@@ -261,13 +261,10 @@ fn check_now(
         ..Default::default()
     };
     let wanted: std::collections::BTreeSet<i64> = ids.iter().filter_map(|(_, id)| *id).collect();
+    let set_base = AtomicUsize::new(0);
+    let limit = wanted.len();
     let progress = |event: archivefs_core::dat::reaudit::ReauditProgress| {
-        if let archivefs_core::dat::reaudit::ReauditProgress::SetStarted {
-            done: finished, ..
-        } = event
-        {
-            done.store(finished, Ordering::Relaxed);
-        }
+        advance_done(&event, &set_base, done, limit);
     };
     let result = archivefs_core::dat::bulk_verify::verify_games(
         database,
@@ -311,6 +308,32 @@ fn check_now(
     }
     done.store(paths.len(), Ordering::Relaxed);
     Ok(summary)
+}
+
+/// Moves the "games checked" count on from one progress event. A catalogue
+/// set is one engine step, and a system with thousands of games is one set, so
+/// counting only finished sets left the count on its first game for the whole
+/// run: the games read inside the running set count as well. The count only
+/// ever moves forward and never passes the number of games asked about.
+pub(super) fn advance_done(
+    event: &archivefs_core::dat::reaudit::ReauditProgress,
+    set_base: &AtomicUsize,
+    done: &AtomicUsize,
+    limit: usize,
+) {
+    use archivefs_core::dat::reaudit::ReauditProgress as P;
+    use archivefs_core::dat::sources::audit_run::DatAuditProgress as A;
+    match event {
+        P::SetStarted { done: finished, .. } => {
+            set_base.store(*finished, Ordering::Relaxed);
+            done.fetch_max((*finished).min(limit), Ordering::Relaxed);
+        }
+        P::Audit(A::Hashing { index, .. }) => {
+            let read = set_base.load(Ordering::Relaxed).saturating_add(*index);
+            done.fetch_max(read.min(limit), Ordering::Relaxed);
+        }
+        _ => {}
+    }
 }
 
 /// What Mr Wizzy says when games wait for a check, in plain words.
@@ -414,6 +437,47 @@ mod tests {
             Summary::default().line(),
             "Nothing new was found for these games."
         );
+    }
+
+    #[test]
+    fn games_read_inside_one_big_set_move_the_count_on() {
+        use archivefs_core::dat::reaudit::ReauditProgress as P;
+        use archivefs_core::dat::sources::audit_run::DatAuditProgress as A;
+        let base = AtomicUsize::new(0);
+        let done = AtomicUsize::new(0);
+        let started = P::SetStarted {
+            source_id: "set".into(),
+            platform: "Sharp X68000".into(),
+            games: 9_380,
+            done: 0,
+            planned: 9_380,
+        };
+        advance_done(&started, &base, &done, 9_380);
+        let hashing = |index| {
+            P::Audit(A::Hashing {
+                index,
+                total: 9_380,
+                file_name: "game.zip".into(),
+            })
+        };
+        advance_done(&hashing(250), &base, &done, 9_380);
+        assert_eq!(done.load(Ordering::Relaxed), 250);
+        // A later set counts on from the games of the sets already finished.
+        let next = P::SetStarted {
+            source_id: "next".into(),
+            platform: "Amiga".into(),
+            games: 100,
+            done: 9_380,
+            planned: 9_480,
+        };
+        advance_done(&next, &base, &done, 9_480);
+        advance_done(&hashing(10), &base, &done, 9_480);
+        assert_eq!(done.load(Ordering::Relaxed), 9_390);
+        // Never backwards, never past the games asked about.
+        advance_done(&hashing(3), &base, &done, 9_480);
+        assert_eq!(done.load(Ordering::Relaxed), 9_390);
+        advance_done(&hashing(5_000), &base, &done, 9_480);
+        assert_eq!(done.load(Ordering::Relaxed), 9_480);
     }
 
     #[test]

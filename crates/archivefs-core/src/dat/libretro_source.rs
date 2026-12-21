@@ -2,15 +2,17 @@
 //!
 //! libretro-database (<https://github.com/libretro/libretro-database>, licence
 //! CC-BY-SA-4.0) keeps a periodic community snapshot of Redump data in its
-//! `metadat/redump` folder. This module lets a person add those lists through
+//! `metadat/redump` folder, and of TOSEC and No-Intro data in its
+//! `metadat/tosec` and `metadat/no-intro` folders (every list there carries
+//! the hashes of each file, so a match is by content). This module lets a person add those lists through
 //! the existing custom-source lifecycle ([`crate::dat::custom_sources`]) and
 //! nothing else:
 //!
 //! * nothing is fetched until the person adds the lists from the catalogue
 //!   page and confirms the preview ([`preview`]); no recommended, weekly or
 //!   Update-All set ever includes them (they are not managed-source rows);
-//! * only fixed file names below the libretro-database folder on GitHub's raw
-//!   host over HTTPS are accepted ([`is_allowed_url`]); the person cannot make
+//! * only fixed file names below those three libretro-database folders on
+//!   GitHub's raw host over HTTPS are accepted ([`is_allowed_url`]); the person cannot make
 //!   this module fetch from any other address, and it never touches
 //!   redump.org (whose robots.txt forbids automatic downloads);
 //! * the lists are never official Redump data: trust stays user-provided and
@@ -32,6 +34,10 @@ use crate::{ArchiveFsError, Result};
 pub const ALLOWED_HOST: &str = "raw.githubusercontent.com";
 /// The only folder (on [`ALLOWED_HOST`]) it may be fetched from.
 pub const ALLOWED_PATH_PREFIX: &str = "/libretro/libretro-database/master/metadat/redump/";
+/// The libretro snapshot of TOSEC data (opt-in, like the Redump folder).
+pub const TOSEC_PATH_PREFIX: &str = "/libretro/libretro-database/master/metadat/tosec/";
+/// The libretro snapshot of No-Intro data (opt-in, like the Redump folder).
+pub const NO_INTRO_PATH_PREFIX: &str = "/libretro/libretro-database/master/metadat/no-intro/";
 /// Source label shown wherever the lists are named.
 pub const SOURCE_LABEL: &str = "libretro-database (Redump folder)";
 /// Shown next to every list and result that came from this source.
@@ -44,9 +50,66 @@ pub const LICENCE_URL: &str = "https://creativecommons.org/licenses/by-sa/4.0/";
 pub const FOLDER_URL: &str =
     "https://github.com/libretro/libretro-database/tree/master/metadat/redump";
 
-/// One system list in libretro-database's `metadat/redump` folder.
+/// The libretro-database folder a list comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibretroFolder {
+    Redump,
+    Tosec,
+    NoIntro,
+}
+
+impl LibretroFolder {
+    const ALL: [Self; 3] = [Self::Redump, Self::Tosec, Self::NoIntro];
+
+    /// The fixed path below [`ALLOWED_HOST`].
+    pub const fn path_prefix(self) -> &'static str {
+        match self {
+            Self::Redump => ALLOWED_PATH_PREFIX,
+            Self::Tosec => TOSEC_PATH_PREFIX,
+            Self::NoIntro => NO_INTRO_PATH_PREFIX,
+        }
+    }
+
+    /// The provider whose data the folder snapshots.
+    pub const fn provider(self) -> &'static str {
+        match self {
+            Self::Redump => "Redump",
+            Self::Tosec => "TOSEC",
+            Self::NoIntro => "No-Intro",
+        }
+    }
+
+    /// Source label shown wherever a list of this folder is named.
+    pub const fn source_label(self) -> &'static str {
+        match self {
+            Self::Redump => SOURCE_LABEL,
+            Self::Tosec => "libretro-database (TOSEC folder)",
+            Self::NoIntro => "libretro-database (No-Intro folder)",
+        }
+    }
+
+    /// Shown next to every list and result of this folder.
+    pub const fn provenance(self) -> &'static str {
+        match self {
+            Self::Redump => PROVENANCE,
+            Self::Tosec => "via libretro (snapshot of TOSEC data, not TOSEC-verified)",
+            Self::NoIntro => "via libretro (snapshot of No-Intro data, not No-Intro-verified)",
+        }
+    }
+
+    fn of_path(path: &str) -> Option<(Self, &str)> {
+        Self::ALL.into_iter().find_map(|folder| {
+            path.strip_prefix(folder.path_prefix())
+                .map(|file| (folder, file))
+        })
+    }
+}
+
+/// One system list in a libretro-database `metadat` folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LibretroSystem {
+    /// The folder the list is in.
+    pub folder: LibretroFolder,
     /// File name in the folder, also the display label without `.dat`.
     pub file: &'static str,
     /// Approximate size when the table was written (2026-11-14 snapshot).
@@ -62,42 +125,70 @@ impl LibretroSystem {
     /// The fixed download address (file name percent-encoded).
     pub fn url(&self) -> String {
         format!(
-            "https://{ALLOWED_HOST}{ALLOWED_PATH_PREFIX}{}",
+            "https://{ALLOWED_HOST}{}{}",
+            self.folder.path_prefix(),
             self.file.replace(' ', "%20")
         )
     }
 }
 
 macro_rules! systems {
-    ($(($file:expr, $bytes:expr)),* $(,)?) => {
-        &[$(LibretroSystem { file: $file, approx_bytes: $bytes }),*]
+    ($(($folder:expr, $file:expr, $bytes:expr)),* $(,)?) => {
+        &[$(LibretroSystem { folder: $folder, file: $file, approx_bytes: $bytes }),*]
     };
 }
 
 const SYSTEMS: &[LibretroSystem] = systems![
-    ("Atari - Jaguar CD.dat", 8_073),
-    ("Commodore - CD32.dat", 52_399),
-    ("Commodore - CDTV.dat", 16_808),
-    ("Fujitsu - FM Towns.dat", 265_191),
-    ("Microsoft - Xbox 360.dat", 1_313_674),
-    ("Microsoft - Xbox.dat", 761_059),
-    ("NEC - PC Engine CD - TurboGrafx-CD.dat", 141_019),
-    ("NEC - PC-98.dat", 39_041),
-    ("NEC - PC-FX.dat", 27_183),
-    ("Nintendo - GameCube.dat", 646_171),
-    ("Nintendo - Wii.dat", 1_268_318),
-    ("Philips - CD-i.dat", 844_710),
-    ("SNK - Neo Geo CD.dat", 50_952),
-    ("Sega - Dreamcast.dat", 572_392),
-    ("Sega - Mega-CD - Sega CD.dat", 150_366),
-    ("Sega - Naomi 2.dat", 4_053),
-    ("Sega - Naomi.dat", 15_461),
-    ("Sega - Saturn.dat", 770_144),
-    ("Sony - PlayStation 2.dat", 4_209_602),
-    ("Sony - PlayStation 3.dat", 1_999_794),
-    ("Sony - PlayStation Portable.dat", 1_272_702),
-    ("Sony - PlayStation.dat", 3_945_098),
-    ("The 3DO Company - 3DO.dat", 183_976),
+    (LibretroFolder::Redump, "Atari - Jaguar CD.dat", 8_073),
+    (LibretroFolder::Redump, "Commodore - CD32.dat", 52_399),
+    (LibretroFolder::Redump, "Commodore - CDTV.dat", 16_808),
+    (LibretroFolder::Redump, "Fujitsu - FM Towns.dat", 265_191),
+    (
+        LibretroFolder::Redump,
+        "Microsoft - Xbox 360.dat",
+        1_313_674
+    ),
+    (LibretroFolder::Redump, "Microsoft - Xbox.dat", 761_059),
+    (
+        LibretroFolder::Redump,
+        "NEC - PC Engine CD - TurboGrafx-CD.dat",
+        141_019
+    ),
+    (LibretroFolder::Redump, "NEC - PC-98.dat", 39_041),
+    (LibretroFolder::Redump, "NEC - PC-FX.dat", 27_183),
+    (LibretroFolder::Redump, "Nintendo - GameCube.dat", 646_171),
+    (LibretroFolder::Redump, "Nintendo - Wii.dat", 1_268_318),
+    (LibretroFolder::Redump, "Philips - CD-i.dat", 844_710),
+    (LibretroFolder::Redump, "SNK - Neo Geo CD.dat", 50_952),
+    (LibretroFolder::Redump, "Sega - Dreamcast.dat", 572_392),
+    (
+        LibretroFolder::Redump,
+        "Sega - Mega-CD - Sega CD.dat",
+        150_366
+    ),
+    (LibretroFolder::Redump, "Sega - Naomi 2.dat", 4_053),
+    (LibretroFolder::Redump, "Sega - Naomi.dat", 15_461),
+    (LibretroFolder::Redump, "Sega - Saturn.dat", 770_144),
+    (
+        LibretroFolder::Redump,
+        "Sony - PlayStation 2.dat",
+        4_209_602
+    ),
+    (
+        LibretroFolder::Redump,
+        "Sony - PlayStation 3.dat",
+        1_999_794
+    ),
+    (
+        LibretroFolder::Redump,
+        "Sony - PlayStation Portable.dat",
+        1_272_702
+    ),
+    (LibretroFolder::Redump, "Sony - PlayStation.dat", 3_945_098),
+    (LibretroFolder::Redump, "The 3DO Company - 3DO.dat", 183_976),
+    // The one list that holds `.dim` disk images for the Sharp X68000 (the
+    // installed TOSEC and No-Intro lists name flux dumps only).
+    (LibretroFolder::Tosec, "Sharp - X68000.dat", 831_106),
 ];
 
 /// Every list EmuWiz knows how to offer.
@@ -106,7 +197,7 @@ pub fn systems() -> &'static [LibretroSystem] {
 }
 
 /// True only for an https address on [`ALLOWED_HOST`] inside the libretro
-/// `metadat/redump` folder naming one `.dat` file: no credentials, no port,
+/// `metadat/redump`, `metadat/tosec` or `metadat/no-intro` folder naming one `.dat` file: no credentials, no port,
 /// no query, no fragment, no path tricks.
 pub fn is_allowed_url(value: &str) -> bool {
     let Ok(url) = Url::parse(value) else {
@@ -122,7 +213,7 @@ pub fn is_allowed_url(value: &str) -> bool {
     {
         return false;
     }
-    let Some(file) = url.path().strip_prefix(ALLOWED_PATH_PREFIX) else {
+    let Some((_, file)) = LibretroFolder::of_path(url.path()) else {
         return false;
     };
     !file.is_empty()
@@ -141,7 +232,10 @@ pub fn source_for(system: &LibretroSystem) -> Result<CustomDatSource> {
             "the libretro list address is not allowed".into(),
         ));
     }
-    CustomDatSource::github(&url, format!("{SOURCE_LABEL}: {}", system.label()))
+    CustomDatSource::github(
+        &url,
+        format!("{}: {}", system.folder.source_label(), system.label()),
+    )
 }
 
 /// "via libretro ..." when the source is one of these lists, else `None`.
@@ -151,7 +245,8 @@ pub fn provenance(source: &CustomDatSource) -> Option<&'static str> {
         (CustomDatSourceKind::Github, ManagedSourceReference::RemoteUrl(url))
             if is_allowed_url(url) =>
         {
-            Some(PROVENANCE)
+            let path = Url::parse(url).ok()?;
+            LibretroFolder::of_path(path.path()).map(|(folder, _)| folder.provenance())
         }
         _ => None,
     }
@@ -167,13 +262,25 @@ pub struct Preview {
 
 /// Side-effect-free description of adding `chosen` (no network, no files).
 pub fn preview(chosen: &[LibretroSystem]) -> Preview {
+    let mut providers: Vec<&'static str> = chosen.iter().map(|s| s.folder.provider()).collect();
+    providers.sort_unstable();
+    providers.dedup();
+    if providers.is_empty() {
+        providers.push("Redump");
+    }
+    let not_verified = providers
+        .iter()
+        .map(|provider| format!("{provider}-verified"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let providers = providers.join(" and ");
     Preview {
         systems: chosen.iter().map(LibretroSystem::label).collect(),
         approx_total_bytes: chosen.iter().map(|s| s.approx_bytes).sum(),
         licence_text: format!(
-            "{ATTRIBUTION}. These lists are a community snapshot of Redump data, shared under the \
+            "{ATTRIBUTION}. These lists are a community snapshot of {providers} data, shared under the \
              {LICENCE} licence (you may copy and share them if you credit libretro-database and keep \
-             the same licence). They are not Redump-verified and may lag behind Redump. Nothing is \
+             the same licence). They are not {not_verified} and may lag behind {providers}. Nothing is \
              downloaded until you confirm."
         ),
     }

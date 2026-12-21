@@ -61,7 +61,7 @@ fn threedo() -> LibretroSystem {
 
 #[test]
 fn every_list_has_an_allowed_address_a_unique_name_and_user_provided_trust() {
-    assert_eq!(systems().len(), 23);
+    assert_eq!(systems().len(), 24);
     let mut seen = std::collections::BTreeSet::new();
     for system in systems() {
         assert!(is_allowed_url(&system.url()), "{}", system.file);
@@ -69,8 +69,12 @@ fn every_list_has_an_allowed_address_a_unique_name_and_user_provided_trust() {
         assert!(!system.url().contains("redump.org"));
         let source = source_for(system).unwrap();
         assert_eq!(source.trust, DatAcquisitionTrust::UserProvided);
-        assert_eq!(provenance(&source), Some(PROVENANCE));
-        assert!(source.display_name.starts_with(SOURCE_LABEL));
+        assert_eq!(provenance(&source), Some(system.folder.provenance()));
+        assert!(
+            source
+                .display_name
+                .starts_with(system.folder.source_label())
+        );
     }
 }
 
@@ -102,7 +106,7 @@ fn the_address_check_refuses_other_hosts_http_and_tricks() {
         format!("{good}?x=1"),
         format!("{good}#frag"),
         good.replace("libretro/libretro-database", "someone/else"),
-        good.replace("/metadat/redump/", "/metadat/no-intro/"),
+        good.replace("/metadat/redump/", "/metadat/mame/"),
         good.replace("/metadat/redump/", "/metadat/redump/../"),
         good.replace(".dat", ".zip"),
         "https://redump.org/datfile/psx/".to_string(),
@@ -126,6 +130,7 @@ fn another_source_is_refused_before_any_network_use() {
     assert_eq!(*fake.fetches.borrow(), 0);
     assert!(
         source_for(&LibretroSystem {
+            folder: LibretroFolder::Redump,
             file: "../x.dat",
             approx_bytes: 1
         })
@@ -168,4 +173,43 @@ fn a_confirmed_list_downloads_from_the_fixed_address_and_is_not_classified_as_re
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn the_tosec_x68000_list_is_offered_from_its_own_folder_with_its_own_provenance() {
+    let list = systems()
+        .iter()
+        .find(|s| s.file == "Sharp - X68000.dat")
+        .expect("the X68000 TOSEC list is offered");
+    assert_eq!(list.folder, LibretroFolder::Tosec);
+    let url = list.url();
+    assert!(
+        url.contains("/metadat/tosec/Sharp%20-%20X68000.dat"),
+        "{url}"
+    );
+    assert!(is_allowed_url(&url));
+    let source = source_for(list).unwrap();
+    assert!(
+        provenance(&source)
+            .unwrap()
+            .contains("snapshot of TOSEC data, not TOSEC-verified")
+    );
+    assert!(
+        source
+            .display_name
+            .starts_with("libretro-database (TOSEC folder)")
+    );
+    // The No-Intro folder is allowed too; another folder is not.
+    assert!(is_allowed_url(
+        &url.replace("/metadat/tosec/", "/metadat/no-intro/")
+    ));
+    assert!(!is_allowed_url(
+        &url.replace("/metadat/tosec/", "/metadat/mame/")
+    ));
+    // Nothing is fetched before the person confirms: the preview names TOSEC,
+    // not Redump.
+    let shown = preview(&[*list]);
+    assert_eq!(shown.systems, ["Sharp - X68000"]);
+    assert!(shown.licence_text.contains("not TOSEC-verified"));
+    assert!(!shown.licence_text.contains("Redump"));
 }

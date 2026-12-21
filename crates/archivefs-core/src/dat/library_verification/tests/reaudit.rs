@@ -2453,7 +2453,7 @@ mod first_matching {
             assert_eq!(ids(set), vec![1, 2, 3, 4, 5, 6]);
             assert!(matches!(
                 plan.waiting_games.get(&51),
-                Some((_, FirstMatchWait::NoCatalogue))
+                Some((_, FirstMatchWait::KindNotListed))
             ));
         }
 
@@ -2479,6 +2479,40 @@ mod first_matching {
             assert!(no_catalogue_lists_kind(&dim, &["tap".to_string()].into()));
             assert!(!no_catalogue_lists_kind(&tap, &["tap".to_string()].into()));
             assert!(!no_catalogue_lists_kind(&dim, &["dim".to_string()].into()));
+        }
+
+        /// Planning asks the same question of every zip each time it runs, so
+        /// the answer is kept while the file (recorded size and time) and the
+        /// lists' extensions stay the same: an unchanged zip is not opened
+        /// again, a changed file or a different list set is judged afresh, and
+        /// a zip that could not be opened is never remembered as "no list".
+        #[test]
+        fn the_no_list_covers_this_kind_answer_is_kept_for_an_unchanged_zip() {
+            use crate::dat::reaudit::no_catalogue_lists_kind_remembered as remembered;
+            use std::io::Write;
+            let c = c64();
+            let path = c.f.dir.path().join("remembered-kind.zip");
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file("disk.hdm", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"disk").unwrap();
+            zip.finish().unwrap();
+            let flux: std::collections::BTreeSet<String> =
+                ["hfe", "scp"].iter().map(|k| k.to_string()).collect();
+            let with_hdm: std::collections::BTreeSet<String> =
+                ["hdm"].iter().map(|k| k.to_string()).collect();
+            assert!(remembered(&path, Some(4), Some(7), &flux));
+            // The file is gone, yet the unchanged zip's answer is remembered.
+            std::fs::remove_file(&path).unwrap();
+            assert!(remembered(&path, Some(4), Some(7), &flux));
+            // A changed file (size or time) is judged afresh: unreadable here,
+            // so it is not refused, and that is not remembered either.
+            assert!(!remembered(&path, Some(5), Some(7), &flux));
+            assert!(!remembered(&path, Some(4), Some(8), &flux));
+            // A list set that now holds the kind is judged afresh as well.
+            assert!(!remembered(&path, Some(4), Some(7), &with_hdm));
+            // No recorded size and time: never remembered.
+            assert!(!remembered(&path, None, None, &flux));
         }
 
         /// The same exact file under names that mean different releases to a

@@ -82,7 +82,7 @@ pub(super) fn add_lists(
                 lines.push(format!(
                     "{}: {entries} entries, {}.",
                     system.label(),
-                    libretro::PROVENANCE
+                    system.folder.provenance()
                 ));
             }
             Err(error) => lines.push(format!("{}: not added ({error}).", system.label())),
@@ -119,7 +119,7 @@ impl Controller {
         self.chosen.resize(systems.len(), false);
         let mut start = false;
         ui.collapsing("Add the libretro lists (optional)", |ui| {
-            ui.label("Catalogue lists for the Redump systems, from the libretro community's own snapshot. They are kept separate from official Redump data and shown as \"via libretro\". Nothing is downloaded until you confirm below.");
+            ui.label("Catalogue lists for Redump systems and the Sharp X68000 (disk images the installed lists do not cover), from the libretro community's own snapshot. They are kept separate from the official lists and shown as \"via libretro\". Nothing is downloaded until you confirm below.");
             ui.horizontal(|ui| {
                 if ui.button("Tick all").clicked() {
                     self.chosen.iter_mut().for_each(|c| *c = true);
@@ -132,7 +132,12 @@ impl Controller {
             });
             for (system, tick) in systems.iter().zip(self.chosen.iter_mut()) {
                 if ui
-                    .checkbox(tick, format!("{} (about {})", system.label(), size_text(system.approx_bytes)))
+                    .checkbox(tick, format!(
+                        "{} ({} list, about {})",
+                        system.label(),
+                        system.folder.provider(),
+                        size_text(system.approx_bytes)
+                    ))
                     .changed()
                 {
                     self.confirmed = false;
