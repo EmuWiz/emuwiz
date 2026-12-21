@@ -373,6 +373,7 @@ fn managed_snapshot_refuses_oversized_dat_before_import() {
         }],
         skipped: Vec::new(),
         scan_complete: true,
+        unreadable: None,
     };
     let (_store_root, store) = managed_store();
     let mut selections = BTreeSet::new();
@@ -631,6 +632,7 @@ fn persisted_from_inventory(inventory: &TosecPackInventory) -> PersistedTosecPac
         // Conservative default: importing enables nothing.
         selections: BTreeSet::new(),
         ticked_dats: Default::default(),
+        away_dats: Default::default(),
         dats: inventory.dats.clone(),
     }
 }
@@ -2093,6 +2095,7 @@ mod pack_offers {
             imported_unix_seconds: 0,
             selections,
             ticked_dats: Default::default(),
+            away_dats: Default::default(),
             dats,
         }
     }
@@ -2227,6 +2230,7 @@ mod background_check {
             imported_unix_seconds: 0,
             selections: BTreeSet::new(),
             ticked_dats: Default::default(),
+            away_dats: Default::default(),
             dats: inventory.dats,
         }
     }
@@ -2465,17 +2469,31 @@ fn the_saved_pack_file_is_read_by_the_version_before_and_after_single_ticks() {
         imported_unix_seconds: 1,
         selections: BTreeSet::new(),
         ticked_dats: BTreeSet::new(),
+        away_dats: Default::default(),
         dats: Vec::new(),
     };
     save_tosec_packs(&path, std::slice::from_ref(&pack)).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("ticked_dats"), "written only when needed");
+    assert!(!text.contains("ticked_dats") && !text.contains("away_dats"));
     let older: Vec<Dev103Pack> = serde_json::from_str(&text).unwrap();
     std::fs::write(&path, serde_json::to_string(&older).unwrap()).unwrap();
     assert_eq!(load_tosec_packs(&path).unwrap(), vec![pack.clone()]);
 
     // A tick for a catalogue that is not in the list loads with the rest.
     pack.ticked_dats = [PathBuf::from("TOSEC/one.dat")].into();
+    pack.away_dats = vec![AwayDat {
+        dat: TosecPackDat {
+            relative_path: PathBuf::from("TOSEC/two.dat"),
+            raw_catalogue_name: "two".into(),
+            system: "two".into(),
+            category: TosecFriendlyCategory::Games,
+            media: TosecMediaType::Other,
+            raw_category_label: String::new(),
+            classification_confident: false,
+            content_sha256: None,
+        },
+        on: true,
+    }];
     save_tosec_packs(&path, std::slice::from_ref(&pack)).unwrap();
     assert_eq!(load_tosec_packs(&path).unwrap(), vec![pack]);
     let text = std::fs::read_to_string(&path).unwrap();
@@ -2483,67 +2501,120 @@ fn the_saved_pack_file_is_read_by_the_version_before_and_after_single_ticks() {
     assert_eq!(older[0].pack_id, "TOSEC-1");
 }
 
+/// A catalogue ticked by itself is staged, activated and registered; the one
+/// left off in the same pack is not.
+#[test]
+fn a_single_tick_reaches_the_active_snapshot() {
+    let (fixture, inventory, _) = managed_fixture();
+    let ticked = find_dat(&inventory, "Amiga - Games - Floppy");
+    let pack = PersistedTosecPack {
+        pack_id: inventory.pack_id.clone(),
+        root_path: inventory.pack_root.clone(),
+        imported_unix_seconds: 1,
+        selections: BTreeSet::new(),
+        ticked_dats: [ticked.relative_path.clone()].into(),
+        away_dats: Vec::new(),
+        dats: inventory.dats.clone(),
+    };
+    let (_store_root, store) = managed_store();
+    let candidate = store.stage_saved_pack(&pack, 123).unwrap();
+    store.activate(&candidate, None).unwrap();
+    let active = store.active_snapshot().unwrap().unwrap();
+    let names: Vec<_> = active.dats.iter().map(|dat| &dat.0.relative_path).collect();
+    assert_eq!(names, [&ticked.relative_path]);
+    let registry = fixture.pack_root.parent().unwrap().join("dat_sources.toml");
+    let outcome = store
+        .register_active_snapshot_to_registry(&registry, 124)
+        .unwrap();
+    assert_eq!(outcome.registered.len(), 1);
+}
+
 /// Acceptance harness, never run by CI: runs the startup pack check on a COPY
 /// of a saved pack file (`EMUWIZ_ACCEPTANCE_PACKS`) against the real folders
-/// and compares, catalogue by catalogue, what was on with what is on after.
-/// Reads only; its one write is a temporary stamp file.
+/// and compares, catalogue by catalogue, what was on and off with what is
+/// after: as saved, and with every third group turned off first, since a pack
+/// that is all on cannot show something wrongly turned on. Also a start with
+/// the pack's folder empty. Reads only; it writes in a temporary folder.
 #[test]
 #[ignore = "acceptance harness: run by hand against a copy"]
 fn acceptance_ticks_after_the_startup_check() {
     let Ok(path) = std::env::var("EMUWIZ_ACCEPTANCE_PACKS") else {
         return;
     };
-    let packs = load_tosec_packs(Path::new(&path)).unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let report = background::check_registered_packs(
-        &packs,
-        &temp.path().join("stamps.json"),
-        &BTreeSet::new(),
-    );
-    assert!(report.problems.is_empty(), "{:?}", report.problems);
-    for done in &report.refreshes {
-        let before = packs
+    let empty = temp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let stamps = temp.path().join("stamps.json");
+    let start = |pack: &PersistedTosecPack| {
+        let _ = std::fs::remove_file(&stamps);
+        let owned = BTreeSet::new();
+        background::check_registered_packs(std::slice::from_ref(pack), &stamps, &owned)
+    };
+    let paths = |pack: &PersistedTosecPack, on: bool| -> BTreeSet<PathBuf> {
+        pack.dats
             .iter()
-            .find(|p| p.pack_id == done.pack.pack_id)
-            .unwrap();
-        let mut after = before.clone();
-        assert!(done.apply_to(&mut after));
-        let on = |pack: &PersistedTosecPack| -> BTreeSet<PathBuf> {
-            pack.selected_dats()
+            .filter(|dat| pack.is_ticked(dat) == on)
+            .map(|dat| dat.relative_path.clone())
+            .collect()
+    };
+    for saved in load_tosec_packs(Path::new(&path)).unwrap() {
+        let mut some_off = saved.clone();
+        for key in saved.selections.iter().step_by(3) {
+            some_off.set_group(key, false);
+        }
+        for (what, before) in [("AS SAVED", saved), ("EVERY THIRD GROUP OFF", some_off)] {
+            let mut offline = before.clone();
+            offline.root_path = empty.clone();
+            let report = start(&offline);
+            assert!(report.refreshes.is_empty() && report.problems.len() == 1);
+            println!("{what}\tempty folder\trefused, nothing changed");
+
+            let report = start(&before);
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            let mut after = before.clone();
+            for done in &report.refreshes {
+                assert!(done.apply_to(&mut after));
+            }
+            let present: BTreeSet<PathBuf> =
+                after.dats.iter().map(|d| d.relative_path.clone()).collect();
+            let here = |set: BTreeSet<PathBuf>| -> BTreeSet<PathBuf> {
+                set.intersection(&present).cloned().collect()
+            };
+            let (was_on, was_off) = (here(paths(&before, true)), here(paths(&before, false)));
+            let now = paths(&after, true);
+            // The rule up to dev.10.3 and main 57084872: a tick lived by its
+            // group's name.
+            let old_rule: BTreeSet<PathBuf> = after
+                .dats
+                .iter()
+                .filter(|d| before.selections.contains(&d.selection_key()))
                 .map(|d| d.relative_path.clone())
-                .collect()
-        };
-        let present: BTreeSet<PathBuf> =
-            after.dats.iter().map(|d| d.relative_path.clone()).collect();
-        let was: BTreeSet<PathBuf> = on(before).intersection(&present).cloned().collect();
-        // The rule up to dev.10.3 and main 57084872: a tick lived by its name.
-        let by_name = after
-            .dats
-            .iter()
-            .filter(|d| before.selections.contains(&d.selection_key()))
-            .map(|d| d.relative_path.clone())
-            .collect::<BTreeSet<_>>();
-        let now = on(&after);
-        println!(
-            "PACK\t{}\tticked groups {} -> {}\tticked DATs still in the folder {}\ton by the old rule {}\ton now {}\tlost {}\tgone {}\tmixed {}",
-            before.pack_id,
-            before.selections.len(),
-            after.selections.len(),
-            was.len(),
-            was.intersection(&by_name).count(),
-            was.intersection(&now).count(),
-            was.difference(&now).count(),
-            done.gone.len(),
-            done.mixed.len()
-        );
-        assert!(was.is_subset(&now), "every ticked catalogue stays on");
-        // The next start changes nothing.
-        let again = background::check_registered_packs(
-            std::slice::from_ref(&after),
-            &temp.path().join("second.json"),
-            &BTreeSet::new(),
-        );
-        assert!(again.refreshes.is_empty() && again.problems.is_empty());
-        println!("SECOND START\t{}\tno change", after.pack_id);
+                .collect();
+            println!(
+                "{what}\tfirst start\t{}\tcatalogues {} -> {}\twere on {}\tstill on {}\tLOST {}\twere off {}\tTURNED ON {}\tnew and on {}\told rule: lost {}, turned on {}\tgroups partly on {}",
+                before.pack_id,
+                before.dats.len(),
+                after.dats.len(),
+                was_on.len(),
+                was_on.intersection(&now).count(),
+                was_on.difference(&now).count(),
+                was_off.len(),
+                was_off.intersection(&now).count(),
+                now.difference(&was_on).count(),
+                was_on.difference(&old_rule).count(),
+                was_off.intersection(&old_rule).count(),
+                report
+                    .refreshes
+                    .iter()
+                    .map(|r| r.ticks.mixed.len())
+                    .sum::<usize>(),
+            );
+            assert!(was_on.is_subset(&now), "every ticked catalogue stays on");
+            assert!(was_off.is_disjoint(&now), "nothing left off is turned on");
+
+            let report = start(&after);
+            assert!(report.refreshes.is_empty() && report.problems.is_empty());
+            println!("{what}\tsecond start\tno change");
+        }
     }
 }

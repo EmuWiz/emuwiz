@@ -662,12 +662,22 @@ fn acceptance_identification_counts() {
             .iter()
             .map(|c| row.get(c).copied().unwrap_or(0))
             .collect();
-        let records = if *system == "ALL" {
-            counts.archive_records
+        // The library's own totals, not this list's: excluded records are the
+        // ones it does not count as current games.
+        let excluded: usize = row
+            .iter()
+            .filter(|(category, _)| category.starts_with("excluded_"))
+            .map(|(_, count)| count)
+            .sum();
+        let records: usize = cells.iter().sum();
+        let current = if *system == "ALL" {
+            assert_eq!(records, counts.archive_records, "every record is listed");
+            counts.all.current_games
         } else {
-            games.iter().filter(|game| game.1 == *system).count()
+            counts.by_system.get(*system).map_or(0, |b| b.current_games)
         };
-        assert_eq!(cells.iter().sum::<usize>(), records, "{system} adds up");
+        assert_eq!(records - excluded, current, "{system} adds up");
+        assert_eq!(row.get("unplaced"), None, "{system} has unplaced games");
         let cells: Vec<String> = cells.iter().map(usize::to_string).collect();
         println!("{system}\t{records}\t{}", cells.join("\t"));
     }

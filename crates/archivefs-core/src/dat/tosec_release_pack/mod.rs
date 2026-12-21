@@ -163,6 +163,11 @@ pub struct TosecPackDat {
 }
 
 impl TosecPackDat {
+    /// The catalogue's name without the release marker.
+    pub fn plain_name(&self) -> String {
+        strip_tosec_version_marker(&self.raw_catalogue_name)
+    }
+
     /// The selection group this DAT belongs to.
     pub fn selection_key(&self) -> TosecSelectionKey {
         TosecSelectionKey {
@@ -209,6 +214,9 @@ pub struct TosecPackInventory {
     /// Whether discovery reached the end of every directory. When false the
     /// inventory is partial and must be presented as such.
     pub scan_complete: bool,
+    /// The first thing that could not be read, when that is why.
+    #[serde(default)]
+    pub unreadable: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -627,6 +635,8 @@ struct WalkState {
     skipped: Vec<SkippedPackEntry>,
     examined: usize,
     complete: bool,
+    /// The first thing that could not be read.
+    unreadable: Option<String>,
 }
 
 impl WalkState {
@@ -637,6 +647,15 @@ impl WalkState {
                 reason: reason.to_string(),
             });
         }
+    }
+}
+
+impl WalkState {
+    fn push_unreadable(&mut self, path: String, error: &std::io::Error) {
+        self.unreadable
+            .get_or_insert_with(|| format!("{path} could not be read ({error})"));
+        self.complete = false;
+        self.push_skipped(path, &format!("could not be read: {error}"));
     }
 }
 
@@ -658,13 +677,23 @@ fn walk_pack_directory(
             state.complete = false;
             return Ok(());
         }
-        let Ok(entry) = entry else {
-            continue;
+        // What cannot be read makes the listing partial, never shorter.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let folder = directory.to_string_lossy().into_owned();
+                state.push_unreadable(folder, &error);
+                continue;
+            }
         };
         // DirEntry::file_type does not follow symlinks: a link is recorded and
         // never traversed, so nothing outside the chosen root can be reached.
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                state.push_unreadable(entry.path().to_string_lossy().into_owned(), &error);
+                continue;
+            }
         };
         let relative = entry
             .path()
@@ -703,7 +732,7 @@ fn walk_pack_directory(
         let content_sha256 = match sha256_file_bounded(&entry.path()) {
             Ok(digest) => digest,
             Err(error) => {
-                state.push_skipped(relative_display, &format!("could not be read: {error}"));
+                state.push_unreadable(relative_display, &error);
                 continue;
             }
         };
@@ -734,6 +763,7 @@ pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPa
         skipped: Vec::new(),
         examined: 0,
         complete: true,
+        unreadable: None,
     };
     walk_pack_directory(&canonical_root, &canonical_root, 0, &mut state)
         .map_err(TosecPackError::Unreadable)?;
@@ -746,7 +776,23 @@ pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPa
         dats: state.dats,
         skipped: state.skipped,
         scan_complete: state.complete,
+        unreadable: state.unreadable,
     })
+}
+
+impl TosecPackInventory {
+    /// Why this is not the whole pack, or `None` when it is.
+    pub fn incomplete_reason(&self) -> Option<String> {
+        if self.scan_complete {
+            return None;
+        }
+        Some(self.unreadable.clone().unwrap_or_else(|| {
+            format!(
+                "EmuWiz could not list every catalogue (it stopped after {}; the limit is {MAX_PACK_DATS}, or the folder is nested too deeply)",
+                self.dats.len()
+            )
+        }))
+    }
 }
 
 /// Re-lists a saved pack's folder and confirms the saved DAT list is the whole
@@ -755,10 +801,9 @@ pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPa
 /// from a list that may silently miss DATs.
 pub fn verify_persisted_pack_is_complete(pack: &PersistedTosecPack) -> Result<(), String> {
     let fresh = inventory_release_pack(&pack.root_path).map_err(|error| error.to_string())?;
-    if !fresh.scan_complete {
+    if let Some(problem) = fresh.incomplete_reason() {
         return Err(format!(
-            "Not staged: EmuWiz cannot list every DAT in {} (more than {MAX_PACK_DATS} DATs, \
-             more than {MAX_PACK_ENTRIES_EXAMINED} entries, or nested too deeply).",
+            "Not staged: {} is not fully available: {problem}.",
             pack.root_path.display()
         ));
     }
@@ -807,12 +852,36 @@ pub struct PersistedTosecPack {
     /// Single catalogues (relative paths) that are on although their group is
     /// not: ticked under an earlier grouping that has since been merged with
     /// catalogues the user left off. A version that does not know this field
-    /// ignores it and reads the rest of the file as before.
+    /// or the next ignores it and reads the rest of the file as before.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ticked_dats: BTreeSet<PathBuf>,
+    /// Catalogues an earlier listing had and this one does not, with the
+    /// user's choice for each, so that it applies again when they come back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub away_dats: Vec<AwayDat>,
     /// The inventory projection needed to reopen the selection view without a
     /// rescan (raw names and relative paths are preserved verbatim).
     pub dats: Vec<TosecPackDat>,
+}
+
+/// A catalogue that is not in the pack's folder now, and whether it was on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwayDat {
+    pub dat: TosecPackDat,
+    pub on: bool,
+}
+
+impl AwayDat {
+    /// The group it was filed under and the one it would be filed under today.
+    pub fn groups(&self) -> [TosecSelectionKey; 2] {
+        let now = classify_tosec_catalogue_name(&self.dat.raw_catalogue_name);
+        let today = TosecSelectionKey {
+            system: now.system,
+            category: now.category,
+            media: now.media,
+        };
+        [self.dat.selection_key(), today]
+    }
 }
 
 /// Whether the underlying pack folder still exists. A missing pack is
@@ -843,7 +912,29 @@ impl PersistedTosecPack {
             || self.ticked_dats.contains(&dat.relative_path)
     }
 
-    /// Turns a whole group on or off.
+    /// The names of ticked catalogues the list does not have now.
+    pub fn waiting_ticks(&self) -> Vec<String> {
+        self.away_dats
+            .iter()
+            .filter(|away| away.on)
+            .map(|away| away.dat.raw_catalogue_name.clone())
+            .collect()
+    }
+
+    /// Every group that is on, wholly or partly, or has a tick waiting.
+    pub fn groups_with_ticks(&self) -> BTreeSet<TosecSelectionKey> {
+        let away = self.away_dats.iter().filter(|away| away.on);
+        self.selections
+            .iter()
+            .cloned()
+            .chain(self.selected_dats().map(TosecPackDat::selection_key))
+            .chain(away.flat_map(AwayDat::groups))
+            .collect()
+    }
+
+    /// Turns a whole group on or off. Off also covers its catalogues that are
+    /// not there now. On covers only what is there: a catalogue that was left
+    /// off and comes back later is still off.
     pub fn set_group(&mut self, key: &TosecSelectionKey, on: bool) {
         for dat in self.dats.iter().filter(|dat| dat.selection_key() == *key) {
             self.ticked_dats.remove(&dat.relative_path);
@@ -852,7 +943,17 @@ impl PersistedTosecPack {
             self.selections.insert(key.clone());
         } else {
             self.selections.remove(key);
+            for away in &mut self.away_dats {
+                away.on &= !away.groups().contains(key);
+            }
         }
+    }
+
+    fn adopt(&mut self, dats: Vec<TosecPackDat>, ticks: suggest::CarriedTicks) {
+        self.dats = dats;
+        self.selections = ticks.selections;
+        self.ticked_dats = ticks.ticked_dats;
+        self.away_dats = ticks.away_dats;
     }
 }
 
@@ -1113,6 +1214,7 @@ impl TosecManagedSnapshotStore {
             dats: pack.dats.clone(),
             skipped: Vec::new(),
             scan_complete: true,
+            unreadable: None,
         };
         self.stage_dats(&inventory, now_unix_seconds, |dat| pack.is_ticked(dat))
     }
@@ -1401,6 +1503,7 @@ impl TosecManagedSnapshotStore {
             imported_unix_seconds: active.imported_unix_seconds,
             selections: active.selected_groups,
             ticked_dats: Default::default(),
+            away_dats: Default::default(),
             dats: paths
                 .into_iter()
                 .map(|(dat, _)| TosecPackDat {

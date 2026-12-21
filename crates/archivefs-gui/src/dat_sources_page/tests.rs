@@ -6923,6 +6923,7 @@ fn a_partial_tosec_pack_inventory_is_refused_and_nothing_is_saved() {
     }
     let mut page = fixture.page();
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack });
+    page.wait_tosec_job();
 
     let view = page.view();
     assert!(
@@ -6949,6 +6950,7 @@ fn tosec_pack_inventory_starts_with_empty_selection_and_renders_bounded_groups()
     );
     let mut page = fixture.page();
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.wait_tosec_job();
 
     let view = page.view();
     assert_eq!(view.tosec_packs.len(), 1);
@@ -6983,6 +6985,7 @@ fn deferred_tosec_groups_cannot_be_enabled_even_through_a_direct_page_action() {
         imported_unix_seconds: 0,
         selections: Default::default(),
         ticked_dats: Default::default(),
+        away_dats: Default::default(),
         dats: vec![TosecPackDat {
             relative_path: PathBuf::from("TOSEC-ISO - PC.dat"),
             raw_catalogue_name: "TOSEC-ISO - PC".to_string(),
@@ -7032,6 +7035,7 @@ fn tosec_group_rendering_never_draws_more_than_two_hundred_rows() {
         imported_unix_seconds: 0,
         selections: Default::default(),
         ticked_dats: Default::default(),
+        away_dats: Default::default(),
         dats,
     }];
 
@@ -7060,6 +7064,7 @@ fn tosec_missing_pack_is_honest_after_restart_and_selection_is_explicit() {
     );
     let mut page = fixture.page();
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.wait_tosec_job();
     let group = page.view().tosec_packs[0].groups[0].key.clone();
     let pack_id = page.view().tosec_packs[0].pack_id.clone();
     page.apply(DatSourcesPageAction::SetTosecSelection {
@@ -7089,6 +7094,7 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
     );
     let mut page = fixture.page();
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.wait_tosec_job();
     let view = page.view();
     let pack_id = view.tosec_packs[0].pack_id.clone();
     let key = view.tosec_packs[0].groups[0].key.clone();
@@ -10119,6 +10125,7 @@ fn ticked_tosec_groups_survive_the_startup_check_and_a_restart() {
         imported_unix_seconds: 1,
         selections: dats.iter().map(|dat| dat.selection_key()).collect(),
         ticked_dats: Default::default(),
+        away_dats: Default::default(),
         dats,
     };
     assert_eq!(saved.selections.len(), 2);
@@ -10142,4 +10149,172 @@ fn ticked_tosec_groups_survive_the_startup_check_and_a_restart() {
     );
     let on_disk = load_tosec_packs(&packs_path).unwrap();
     assert_eq!(on_disk[0].selected_dats().count(), 2);
+}
+
+/// An imported pack of three Archimedes catalogues and an older release of it
+/// that is already installed, with choices about each.
+fn page_with_an_older_release(fixture: &Fixture) -> (DatSourcesPageState, PathBuf) {
+    use archivefs_core::dat::tosec_release_pack::{inventory_release_pack, save_tosec_packs};
+    for (folder, names) in [
+        (
+            "old",
+            &["Games - [ADF]", "Demos - [ADF]", "Applications - [ADF]"][..],
+        ),
+        (
+            "new",
+            &[
+                "Games - [ADF]",
+                "Demos - [ADF]",
+                "Applications - [ADF]",
+                "Games - [DSK]",
+            ],
+        ),
+    ] {
+        for name in names {
+            fixture.write(
+                &format!("{folder}/Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat"),
+                &format!("{TOSEC_AMIGA_FLOPPY}<!-- {folder} {name} -->"),
+            );
+        }
+    }
+    let inventory = inventory_release_pack(&fixture.root.join("old")).unwrap();
+    let demos = inventory
+        .dats
+        .iter()
+        .find(|dat| dat.raw_catalogue_name.contains("Demos"))
+        .unwrap()
+        .selection_key();
+    let saved = PersistedTosecPack {
+        pack_id: inventory.pack_id.clone(),
+        root_path: inventory.pack_root.clone(),
+        imported_unix_seconds: 5,
+        selections: [demos].into(),
+        ticked_dats: Default::default(),
+        away_dats: Default::default(),
+        dats: inventory.dats,
+    };
+    // An even older release, with everything on: its choices are out of date.
+    let mut oldest = saved.clone();
+    oldest.pack_id = "a-much-older-release".into();
+    oldest.imported_unix_seconds = 1;
+    oldest.selections = saved.dats.iter().map(|dat| dat.selection_key()).collect();
+    for dat in &mut oldest.dats {
+        dat.content_sha256 = None;
+    }
+    save_tosec_packs(&fixture.page().tosec_packs_path, &[oldest, saved]).unwrap();
+    (fixture.page(), fixture.root.join("new"))
+}
+
+fn ticked_names(page: &DatSourcesPageState, folder: &str) -> Vec<String> {
+    let pack = page
+        .tosec_packs
+        .iter()
+        .find(|pack| pack.root_path.ends_with(folder))
+        .unwrap();
+    pack.selected_dats()
+        .map(|dat| dat.raw_catalogue_name.clone())
+        .collect()
+}
+
+#[test]
+fn importing_an_updated_pack_neither_loses_a_choice_nor_turns_one_on() {
+    use archivefs_core::dat::tosec_release_pack::inventory_release_pack;
+    let fixture = Fixture::new();
+    let (mut page, new) = page_with_an_older_release(&fixture);
+    // The one-step import, for someone who has Archimedes games: Games was
+    // left off before, so it is not suggested again.
+    let inventory = inventory_release_pack(&new).unwrap();
+    let registered = page.register_inventory(inventory).expect("an update");
+    let owned = ["Acorn Archimedes".to_string()].into();
+    page.finish_pack_import(registered, owned, &Default::default(), false);
+    let ticked = ticked_names(&page, "new");
+    assert_eq!(ticked.len(), 1, "{ticked:?}");
+    assert!(ticked[0].contains("Demos"));
+    let notes = page.take_activity_notes();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("choices were kept"));
+    assert_eq!(page.tosec_action_error, None);
+    let staged = page.view().tosec_managed.staged_preview.unwrap();
+    assert_eq!(staged.dat_count, 1, "what is ticked is staged");
+}
+
+#[test]
+fn choosing_an_updated_release_folder_keeps_choices_and_says_so() {
+    let fixture = Fixture::new();
+    let (mut page, new) = page_with_an_older_release(&fixture);
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: new });
+    assert!(page.is_busy(), "read off the window thread");
+    page.wait_tosec_job();
+    let ticked = ticked_names(&page, "new");
+    assert!(
+        ticked.len() == 1 && ticked[0].contains("Demos"),
+        "{ticked:?}"
+    );
+    let notice = page.view().pack_notice.unwrap();
+    assert!(notice.contains("choices were kept"), "{notice}");
+    assert_eq!(page.take_activity_notes(), [notice]);
+    assert!(page.take_activity_notes().is_empty(), "said once");
+}
+
+#[test]
+fn refresh_names_a_missing_ticked_catalogue_and_disable_all_lets_it_go() {
+    let fixture = Fixture::new();
+    let (mut page, _) = page_with_an_older_release(&fixture);
+    page.tosec_packs
+        .retain(|pack| pack.root_path.ends_with("old"));
+    page.tosec_packs
+        .retain(|pack| pack.imported_unix_seconds == 5);
+    let pack_id = page.tosec_packs[0].pack_id.clone();
+    let demos = fixture
+        .root
+        .join("old/Acorn Archimedes - Demos - [ADF] (TOSEC-v2025-01-01_CM).dat");
+    let content = std::fs::read(&demos).unwrap();
+    std::fs::remove_file(&demos).unwrap();
+    page.apply(DatSourcesPageAction::RefreshCatalogues);
+    assert!(page.is_busy(), "read off the window thread");
+    page.wait_tosec_job();
+    let view = page.view();
+    assert!(view.tosec_packs[0].gone[0].contains("Demos"));
+    assert!(view.pack_notice.as_ref().unwrap().contains("Demos"));
+    assert!(page.take_activity_notes()[0].contains("Demos"));
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, "are not available"));
+
+    page.apply(DatSourcesPageAction::SetTosecSelectionMatching {
+        pack_id,
+        filter: String::new(),
+        enabled: false,
+    });
+    assert!(page.view().tosec_packs[0].gone.is_empty());
+    std::fs::write(&demos, content).unwrap();
+    page.apply(DatSourcesPageAction::RefreshCatalogues);
+    page.wait_tosec_job();
+    assert_eq!(page.view().tosec_packs[0].dat_count, 3);
+    assert_eq!(page.view().tosec_packs[0].selected_dat_count, 0);
+}
+
+#[test]
+fn undo_stays_available_when_the_pack_list_cannot_be_saved() {
+    let fixture = Fixture::new();
+    let copy = fixture.write("config/dat_sources.toml.before-pack-update-42", "");
+    archivefs_core::dat::tosec_release_pack::write_pack_update_journal(
+        &archivefs_core::dat::tosec_release_pack::PackUpdateJournal {
+            new_pack_id: "new".into(),
+            older_packs: Vec::new(),
+            registry_copy: copy,
+            created_unix_seconds: 42,
+        },
+    )
+    .unwrap();
+    let mut page = fixture.page();
+    // A folder where the file belongs: it cannot be replaced.
+    page.tosec_packs_path = fixture.dir("config/not-a-file");
+    fixture.write("config/not-a-file/inside", "x");
+    page.apply(DatSourcesPageAction::UndoTosecPackUpdate);
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("Nothing was undone"), "{error}");
+    assert!(
+        fixture.page().view().pack_undo_available,
+        "can be tried again"
+    );
 }

@@ -986,9 +986,18 @@ pub(crate) struct TosecPackView {
     pub(crate) dat_count: usize,
     pub(crate) selected_dat_count: usize,
     pub(crate) groups: Vec<TosecSelectionGroupView>,
-    /// Ticked groups no catalogue of the pack belongs to now.
-    pub(crate) gone: Vec<TosecSelectionKey>,
+    /// Ticked catalogues the pack does not have now, by name.
+    pub(crate) gone: Vec<String>,
     pub(crate) deferred_count: usize,
+}
+
+/// A pack that an import has just saved.
+struct RegisteredPack {
+    pack_id: String,
+    /// Groups the user already chose about in the release it updates.
+    decided: BTreeSet<TosecSelectionKey>,
+    /// What the update changed, when it is one.
+    update_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5018,7 +5027,9 @@ impl DatSourcesPageState {
             DatSourcesPageAction::RollbackManagedDat { source_id } => {
                 self.rollback_managed_dat(source_id);
             }
-            DatSourcesPageAction::ImportTosecReleasePack { root } => self.import_tosec_pack(root),
+            DatSourcesPageAction::ImportTosecReleasePack { root } => {
+                self.start_pack_folder_import(root);
+            }
             DatSourcesPageAction::OpenTosecDownloads => {
                 if let Some(error) = open_tosec_downloads_page() {
                     self.tosec_action_error = Some(error);
@@ -6273,46 +6284,22 @@ impl DatSourcesPageState {
         }
     }
 
-    /// Imports a user-selected, already-extracted release-pack directory.
-    /// Inventory is strictly read-only; registration remains a separate,
-    /// explicit action after the user has enabled groups.
-    fn import_tosec_pack(&mut self, root: PathBuf) {
-        self.tosec_action_error = None;
-        if self.tosec_load_error.is_some() {
-            self.tosec_action_error = Some(
-                "Not changing TOSEC release packs: existing pack configuration could not be read."
-                    .to_string(),
-            );
-            return;
-        }
-        let inventory = match inventory_release_pack(&root) {
-            Ok(inventory) => inventory,
-            Err(error) => {
-                self.tosec_action_error = Some(error.to_string());
-                return;
-            }
-        };
-        self.register_inventory(inventory);
-    }
-
-    /// Checks a finished inventory and, when it is new, saves the pack. Shared
-    /// by the synchronous folder import and the background ZIP import.
+    /// Checks a finished inventory and, when it is new, saves the pack. `None`
+    /// when nothing was saved; the page then says why.
     fn register_inventory(
         &mut self,
         inventory: archivefs_core::dat::tosec_release_pack::TosecPackInventory,
-    ) {
+    ) -> Option<RegisteredPack> {
         self.tosec_action_error = None;
         // A partial inventory must never be saved: staging later treats the
         // saved list as the whole pack, so the DATs the walk stopped before
         // would silently vanish from every selection.
-        if !inventory.scan_complete {
+        if let Some(problem) = inventory.incomplete_reason() {
             self.tosec_action_error = Some(format!(
-                "Nothing imported: EmuWiz could not list every DAT in this folder \
-                 (it stopped after {} DATs, or the folder is nested too deeply). \
-                 Choose a smaller folder, such as the TOSEC folder inside the release.",
-                inventory.dats.len()
+                "Nothing imported: {problem}. Check that the folder can be read, or choose a \
+                 smaller one, such as the TOSEC folder inside the release."
             ));
-            return;
+            return None;
         }
         if self
             .tosec_packs
@@ -6323,18 +6310,20 @@ impl DatSourcesPageState {
                 "This TOSEC release pack is already configured. Remove it first before importing a new inventory."
                     .to_string(),
             );
-            return;
+            return None;
         }
         // The same release imported again (or an updated one) is recognised by
         // the exact content of its catalogues, so a re-import never registers
-        // the same data twice and an update keeps what the user had ticked.
+        // the same data twice and an update keeps what the user had chosen.
+        // With several older releases, the most recent one's choices count.
         use archivefs_core::dat::tosec_release_pack::suggest::{
-            PackRelation, carry_ticks, compare_pack_dats, gone_text, mixed_text,
+            CarriedTicks, PackRelation, carry_ticks, compare_pack_dats,
         };
-        let mut inherited = BTreeSet::new();
-        let mut inherited_dats = BTreeSet::new();
+        let mut ticks = CarriedTicks::default();
         let mut update_note = None;
-        for pack in &self.tosec_packs {
+        let mut newest_first: Vec<&PersistedTosecPack> = self.tosec_packs.iter().collect();
+        newest_first.sort_by_key(|pack| std::cmp::Reverse(pack.imported_unix_seconds));
+        for pack in newest_first {
             match compare_pack_dats(&inventory.dats, &pack.dats) {
                 PackRelation::Identical => {
                     // Not a failure: the pack is already installed.
@@ -6342,52 +6331,62 @@ impl DatSourcesPageState {
                         "Nothing to update: this is the same release as the pack you already have ({} catalogues, identical content). Your catalogues are unchanged.",
                         pack.dats.len()
                     ));
-                    return;
+                    return None;
                 }
                 PackRelation::Update {
                     unchanged,
                     changed,
                     added,
                     removed,
-                } => {
-                    let carried = carry_ticks(pack, &inventory.dats);
-                    inherited.extend(carried.selections);
-                    inherited_dats.extend(carried.ticked_dats);
-                    let mut choices = "Your previous choices were kept.".to_string();
-                    for (key, left_off) in &carried.mixed {
-                        choices.push_str(&format!(" {}: {}.", key.label(), mixed_text(left_off)));
-                    }
-                    if !carried.gone.is_empty() {
-                        choices.push_str(&format!(" {}.", gone_text(&carried.gone)));
-                    }
+                } if update_note.is_none() => {
+                    ticks = carry_ticks(pack, &inventory.dats);
+                    let notes: String = ticks
+                        .notes()
+                        .iter()
+                        .map(|note| format!(" {note}."))
+                        .collect();
                     update_note = Some(format!(
-                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. {choices} The older pack stays until you remove it."
+                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. Your previous choices were kept.{notes} The older pack stays until you remove it."
                     ));
                 }
-                PackRelation::Unrelated => {}
+                PackRelation::Update { .. } | PackRelation::Unrelated => {}
             }
-        }
-        if update_note.is_some() {
-            self.update_all.pack_update_note = update_note;
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        let pack_id = inventory.pack_id.clone();
         let mut next = self.tosec_packs.clone();
         next.push(PersistedTosecPack {
             pack_id: inventory.pack_id,
             root_path: inventory.pack_root,
             imported_unix_seconds: now,
-            selections: inherited,
-            ticked_dats: inherited_dats,
+            selections: ticks.selections,
+            ticked_dats: ticks.ticked_dats,
+            away_dats: ticks.away_dats,
             dats: inventory.dats,
         });
         next.sort_by(|left, right| left.pack_id.cmp(&right.pack_id));
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next,
-            Err(error) => self.tosec_action_error = Some(error.to_string()),
+            Ok(()) => {
+                self.tosec_packs = next;
+                Some(RegisteredPack {
+                    pack_id,
+                    decided: ticks.decided,
+                    update_note,
+                })
+            }
+            Err(error) => {
+                self.tosec_action_error = Some(error.to_string());
+                None
+            }
         }
+    }
+
+    /// Lines for Activity since the last call.
+    pub(crate) fn take_activity_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.update_all.activity_notes)
     }
 
     /// Removing a pack changes its saved selection/inventory configuration
@@ -6492,11 +6491,19 @@ impl DatSourcesPageState {
             }
         }
         if !enabled {
-            // Ticks waiting for a catalogue that is not there now go too.
-            let present: BTreeSet<_> = pack.dats.iter().map(TosecPackDat::selection_key).collect();
-            pack.selections.retain(|key| {
-                present.contains(key) || !tosec_group_label_matches(&key.label(), &normalized)
-            });
+            // So do ticks waiting for catalogues that are not there now.
+            for key in pack.groups_with_ticks() {
+                if tosec_group_label_matches(&key.label(), &normalized) {
+                    pack.set_group(&key, false);
+                }
+            }
+            // The page names those by catalogue, so the filter does too.
+            for away in &mut pack.away_dats {
+                away.on &= !tosec_group_label_matches(&away.dat.raw_catalogue_name, &normalized);
+            }
+            if normalized.is_empty() {
+                pack.ticked_dats.clear();
+            }
         }
         if next == self.tosec_packs {
             return;
@@ -12509,17 +12516,15 @@ fn tosec_pack_view(pack: &PersistedTosecPack) -> TosecPackView {
         entry.1 += usize::from(deferred);
         entry.2.insert(dat.raw_category_label.clone());
     }
-    // Groups that are only partly on, with the catalogues that are off.
-    let partly: BTreeSet<TosecSelectionKey> = pack
-        .dats
-        .iter()
-        .filter(|dat| pack.ticked_dats.contains(&dat.relative_path))
+    // Groups with something on, and in those the catalogues that are off.
+    let on: BTreeSet<TosecSelectionKey> = pack
+        .selected_dats()
         .map(TosecPackDat::selection_key)
         .collect();
     let mut left_off: BTreeMap<TosecSelectionKey, Vec<String>> = BTreeMap::new();
     for dat in pack.dats.iter().filter(|dat| !pack.is_ticked(dat)) {
         let key = dat.selection_key();
-        if partly.contains(&key) {
+        if on.contains(&key) {
             left_off
                 .entry(key)
                 .or_default()
@@ -12533,17 +12538,12 @@ fn tosec_pack_view(pack: &PersistedTosecPack) -> TosecPackView {
         imported_at: format_unix_timestamp(pack.imported_unix_seconds),
         dat_count: pack.dats.len(),
         selected_dat_count: pack.selected_dats().count(),
-        gone: pack
-            .selections
-            .iter()
-            .filter(|key| !groups.contains_key(*key))
-            .cloned()
-            .collect(),
+        gone: pack.waiting_ticks(),
         groups: groups
             .into_iter()
             .map(
                 |(key, (dat_count, deferred_count, raw_categories))| TosecSelectionGroupView {
-                    selected: pack.selections.contains(&key),
+                    selected: on.contains(&key) && !left_off.contains_key(&key),
                     left_off: left_off.remove(&key).unwrap_or_default(),
                     key,
                     dat_count,
@@ -12829,7 +12829,7 @@ fn show_tosec_release_packs_section(
                 + pack
                     .gone
                     .iter()
-                    .filter(|key| tosec_group_label_matches(&key.label(), &normalized_filter))
+                    .filter(|name| tosec_group_label_matches(name, &normalized_filter))
                     .count();
             let gone = archivefs_core::dat::tosec_release_pack::suggest::gone_text(&pack.gone);
             if !gone.is_empty() {

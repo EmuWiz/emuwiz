@@ -248,93 +248,160 @@ pub struct PackRefresh {
     pub pack: super::PersistedTosecPack,
     pub before: usize,
     pub after: usize,
-    /// As in [`CarriedTicks`].
-    pub mixed: Vec<(TosecSelectionKey, Vec<String>)>,
-    pub gone: Vec<TosecSelectionKey>,
+    pub ticks: CarriedTicks,
 }
 
-/// A pack's ticks after its catalogue list was rebuilt.
+/// A pack's on/off choices after its catalogue list was rebuilt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CarriedTicks {
     pub selections: BTreeSet<TosecSelectionKey>,
     pub ticked_dats: BTreeSet<PathBuf>,
-    /// Groups that now hold catalogues the person ticked together with ones
-    /// they left off, with the names of those left off. Only the ticked ones
-    /// are on, each by itself.
+    pub away_dats: Vec<super::AwayDat>,
+    /// Groups this listing newly mixes: catalogues of a ticked group together
+    /// with ones left off, whose names are given. Only the ticked ones are on,
+    /// each by itself.
     pub mixed: Vec<(TosecSelectionKey, Vec<String>)>,
-    /// Ticked groups whose catalogues are all gone. The tick stays in
-    /// `selections` and applies again if they come back.
-    pub gone: Vec<TosecSelectionKey>,
+    /// Ticked catalogues this listing no longer has, by name.
+    pub gone: Vec<String>,
+    /// Catalogues left off because the earlier ones of the same name had
+    /// different choices, and nothing tells which one they continue.
+    pub unclear: Vec<String>,
+    /// Groups in which the person already chose about some catalogue, on or
+    /// off, so nothing may be suggested for them.
+    pub decided: BTreeSet<TosecSelectionKey>,
 }
 
-/// Carries a saved pack's ticks to a new listing, following the catalogues
+/// Carries a saved pack's choices to a new listing, following the catalogues
 /// rather than the group names: EmuWiz can file the same catalogue under
 /// another system, category or media group later (`Acorn Archimedes -
 /// Compilations` became `Acorn Archimedes`, `[ADF]` became floppy disk). What
-/// was on stays on, and what was left off stays off. A catalogue is the same
-/// when its path is, or else its name without the release marker. One that is
-/// new follows the group it joins.
+/// was on stays on, what was left off stays off, and both are remembered for a
+/// catalogue the listing does not have. A catalogue is the same when its path
+/// is; else its name without the release marker; else its exact content, when
+/// only one has it. A new one follows the group it joins, and never one that
+/// is only partly on.
 pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> CarriedTicks {
-    use std::collections::{BTreeMap, HashMap};
-    struct Was {
-        group: TosecSelectionKey,
-        ticked: bool,
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    struct Known<'a> {
+        dat: &'a TosecPackDat,
+        on: bool,
+        by_group: bool,
+        /// In the saved list, not remembered from before it.
+        listed: bool,
+        still_here: bool,
     }
-    let was = |dat: &TosecPackDat| Was {
-        group: dat.selection_key(),
-        ticked: pack.is_ticked(dat),
-    };
-    let by_path: HashMap<&Path, Was> = pack
+    let new_paths: HashSet<&Path> = new.iter().map(|dat| dat.relative_path.as_path()).collect();
+    let listed: HashSet<&Path> = pack
         .dats
         .iter()
-        .map(|dat| (dat.relative_path.as_path(), was(dat)))
+        .map(|dat| dat.relative_path.as_path())
         .collect();
-    let mut by_name: HashMap<String, Vec<Was>> = HashMap::new();
-    for dat in &pack.dats {
-        by_name
-            .entry(super::strip_tosec_version_marker(&dat.raw_catalogue_name))
-            .or_default()
-            .push(was(dat));
+    let known: Vec<Known<'_>> = pack
+        .dats
+        .iter()
+        .map(|dat| (dat, pack.is_ticked(dat), true))
+        .chain(
+            pack.away_dats
+                .iter()
+                .filter(|away| !listed.contains(away.dat.relative_path.as_path()))
+                .map(|away| (&away.dat, away.on, false)),
+        )
+        .map(|(dat, on, listed)| Known {
+            dat,
+            on,
+            by_group: on && pack.selections.contains(&dat.selection_key()),
+            listed,
+            still_here: new_paths.contains(dat.relative_path.as_path()),
+        })
+        .collect();
+    let mut by_path: HashMap<&Path, usize> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_content: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, was) in known.iter().enumerate() {
+        by_path.insert(was.dat.relative_path.as_path(), index);
+        by_name.entry(was.dat.plain_name()).or_default().push(index);
+        if let Some(digest) = was.dat.content_sha256.as_deref() {
+            by_content.entry(digest).or_default().push(index);
+        }
     }
+    let mut new_content: HashMap<&str, usize> = HashMap::new();
+    for digest in new.iter().filter_map(|dat| dat.content_sha256.as_deref()) {
+        *new_content.entry(digest).or_default() += 1;
+    }
+    // The saved catalogues of the same name, narrowed step by step to the ones
+    // `dat` most likely continues.
+    let same_name = |dat: &TosecPackDat| -> Vec<usize> {
+        let mut found = by_name.get(&dat.plain_name()).cloned().unwrap_or_default();
+        let steps: [&dyn Fn(&Known<'_>) -> bool; 3] = [
+            &|was| was.listed,
+            &|was| was.dat.relative_path.parent() == dat.relative_path.parent(),
+            &|was| !was.still_here,
+        ];
+        for step in steps {
+            let narrowed: Vec<usize> = found.iter().copied().filter(|i| step(&known[*i])).collect();
+            if !narrowed.is_empty() {
+                found = narrowed;
+            }
+        }
+        found
+    };
 
     #[derive(Default)]
     struct Group<'a> {
-        ticked: Vec<&'a TosecPackDat>,
+        on: Vec<&'a TosecPackDat>,
+        by_group: bool,
         left_off: Vec<&'a TosecPackDat>,
     }
-    let mut groups: BTreeMap<TosecSelectionKey, Group<'_>> = BTreeMap::new();
-    let mut survived: BTreeSet<&TosecSelectionKey> = BTreeSet::new();
     let mut carried = CarriedTicks::default();
+    let mut groups: BTreeMap<TosecSelectionKey, Group<'_>> = BTreeMap::new();
+    // Saved catalogues that are in the new listing, as themselves or renamed.
+    let mut followed: HashSet<usize> = HashSet::new();
     for dat in new {
         let group = groups.entry(dat.selection_key()).or_default();
-        let ticked = if let Some(was) = by_path.get(dat.relative_path.as_path()) {
-            survived.insert(&was.group);
-            was.ticked
-        } else if let Some(same) =
-            by_name.get(&super::strip_tosec_version_marker(&dat.raw_catalogue_name))
+        let mut same = match by_path.get(dat.relative_path.as_path()) {
+            Some(index) => vec![*index],
+            None => same_name(dat),
+        };
+        if same.is_empty()
+            && let Some(digest) = dat.content_sha256.as_deref()
+            && new_content.get(digest) == Some(&1)
+            && let Some([only]) = by_content.get(digest).map(Vec::as_slice)
+            && !known[*only].still_here
         {
-            survived.extend(same.iter().map(|was| &was.group));
-            same.iter().any(|was| was.ticked)
-        } else if pack.ticked_dats.contains(&dat.relative_path) {
-            // Ticked by itself, and back after it was gone.
-            true
-        } else {
+            same = vec![*only];
+        }
+        let Some(first) = same.first().map(|index| &known[*index]) else {
             continue;
         };
-        if ticked {
-            group.ticked.push(dat);
+        if same.iter().any(|index| known[*index].on != first.on) {
+            carried.unclear.push(dat.raw_catalogue_name.clone());
+            group.left_off.push(dat);
+            continue;
+        }
+        if first.on {
+            group.on.push(dat);
+            group.by_group |= same.iter().any(|index| known[*index].by_group);
         } else {
             group.left_off.push(dat);
         }
+        followed.extend(same);
     }
+
     for (key, group) in &groups {
-        if group.left_off.is_empty() {
-            if !group.ticked.is_empty() || pack.selections.contains(key) {
-                carried.selections.insert(key.clone());
-            }
-        } else if !group.ticked.is_empty() {
-            let paths = group.ticked.iter().map(|dat| dat.relative_path.clone());
-            carried.ticked_dats.extend(paths);
+        if !group.on.is_empty() || !group.left_off.is_empty() {
+            carried.decided.insert(key.clone());
+        }
+        if group.left_off.is_empty()
+            && (group.by_group || (group.on.is_empty() && pack.selections.contains(key)))
+        {
+            carried.selections.insert(key.clone());
+            continue;
+        }
+        // Single ticks stay single: turning them into a group tick would turn
+        // on whatever else joins or comes back to the group.
+        let paths = group.on.iter().map(|dat| dat.relative_path.clone());
+        carried.ticked_dats.extend(paths);
+        if group.by_group {
             let names = group
                 .left_off
                 .iter()
@@ -342,83 +409,102 @@ pub fn carry_ticks(pack: &super::PersistedTosecPack, new: &[TosecPackDat]) -> Ca
             carried.mixed.push((key.clone(), names.collect()));
         }
     }
-    // A single tick whose catalogue is gone waits too, unless an updated
-    // release of that catalogue took it over.
-    let paths: BTreeSet<&Path> = new.iter().map(|dat| dat.relative_path.as_path()).collect();
-    let names: BTreeSet<String> = new
-        .iter()
-        .map(|dat| super::strip_tosec_version_marker(&dat.raw_catalogue_name))
-        .collect();
-    let waiting = pack.ticked_dats.iter().filter(|path| {
-        let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        !paths.contains(path.as_path())
-            && !names.contains(&super::strip_tosec_version_marker(&name))
-    });
-    carried.ticked_dats.extend(waiting.cloned());
-    let had: BTreeSet<TosecSelectionKey> =
-        pack.dats.iter().map(TosecPackDat::selection_key).collect();
-    for key in &pack.selections {
-        if had.contains(key) && !survived.contains(key) && !groups.contains_key(key) {
-            carried.gone.push(key.clone());
+
+    let is_here = |index: usize| known[index].still_here || followed.contains(&index);
+    let mut present_groups: BTreeSet<TosecSelectionKey> = groups.keys().cloned().collect();
+    for (index, was) in known.iter().enumerate() {
+        if is_here(index) {
+            present_groups.insert(was.dat.selection_key());
+            continue;
         }
-        // Waiting since now, or since an earlier listing.
-        if !survived.contains(key) && !groups.contains_key(key) {
-            carried.selections.insert(key.clone());
+        let away = super::AwayDat {
+            dat: was.dat.clone(),
+            on: was.on,
+        };
+        carried.decided.extend(away.groups());
+        carried.away_dats.push(away);
+        if was.on && was.listed {
+            carried.gone.push(was.dat.raw_catalogue_name.clone());
         }
     }
+    // A single tick for a path no list has named yet is kept as it is.
+    let named: HashSet<&Path> = known
+        .iter()
+        .map(|was| was.dat.relative_path.as_path())
+        .collect();
+    let unnamed = pack
+        .ticked_dats
+        .iter()
+        .filter(|path| !named.contains(path.as_path()));
+    carried.ticked_dats.extend(unnamed.cloned());
+    // A ticked group with nothing in this listing waits as a group too.
+    let waiting = pack
+        .selections
+        .iter()
+        .filter(|key| !present_groups.contains(*key));
+    carried.selections.extend(waiting.cloned());
     carried
 }
 
-/// Names the ticked groups whose catalogues are gone; empty when there are none.
-pub fn gone_text(groups: &[TosecSelectionKey]) -> String {
-    const NAMED: usize = 10;
-    if groups.is_empty() {
-        return String::new();
-    }
-    let names: Vec<String> = groups.iter().take(NAMED).map(|key| key.label()).collect();
-    let more = match groups.len().saturating_sub(NAMED) {
+fn named(names: &[String], limit: usize) -> String {
+    let more = match names.len().saturating_sub(limit) {
         0 => String::new(),
         n => format!("; and {n} more"),
     };
+    let shown: Vec<&str> = names.iter().take(limit).map(String::as_str).collect();
+    format!("{}{more}", shown.join("; "))
+}
+
+/// Names the ticked catalogues that are gone; empty when there are none.
+pub fn gone_text(gone: &[String]) -> String {
+    if gone.is_empty() {
+        return String::new();
+    }
     format!(
-        "{} ticked group(s) have no catalogue in the folder now: {}{more}. The ticks are kept and apply again if the catalogues come back",
-        groups.len(),
-        names.join("; ")
+        "{} ticked catalogue(s) are not available, because the folder no longer has them: {}. The ticks are kept and apply again if they come back",
+        gone.len(),
+        named(gone, 10)
     )
 }
 
 /// Says what a group that is only partly on holds, naming what is off.
 pub fn mixed_text(left_off: &[String]) -> String {
-    const NAMED: usize = 5;
-    let more = match left_off.len().saturating_sub(NAMED) {
-        0 => String::new(),
-        n => format!("; and {n} more"),
-    };
     format!(
-        "this group now also contains catalogues you left off: {}{more}. The ones you ticked stay on",
-        left_off
-            .iter()
-            .take(NAMED)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("; ")
+        "this group now also contains catalogues you left off: {}. The ones you ticked stay on",
+        named(left_off, 5)
     )
 }
 
-impl PackRefresh {
-    /// What the re-read changed about the person's ticks, in plain words.
-    pub fn tick_notes(&self) -> Vec<String> {
+impl CarriedTicks {
+    /// What the new listing changed about the person's choices, in plain words.
+    pub fn notes(&self) -> Vec<String> {
+        const GROUPS: usize = 10;
         let mut notes: Vec<String> = self
             .mixed
             .iter()
+            .take(GROUPS)
             .map(|(key, left_off)| format!("{}: {}", key.label(), mixed_text(left_off)))
             .collect();
+        if self.mixed.len() > GROUPS {
+            notes.push(format!(
+                "{} more groups are partly on in the same way",
+                self.mixed.len() - GROUPS
+            ));
+        }
         if !self.gone.is_empty() {
             notes.push(gone_text(&self.gone));
         }
+        if !self.unclear.is_empty() {
+            notes.push(format!(
+                "Left off, because earlier catalogues of the same name were partly on and partly off: {}",
+                named(&self.unclear, 10)
+            ));
+        }
         notes
     }
+}
 
+impl PackRefresh {
     /// Adopts this re-read list into `pack`, unless its list changed since the
     /// re-read began. Ticks are carried from what `pack` holds now, so one
     /// changed while the folder was being read is not undone.
@@ -426,37 +512,37 @@ impl PackRefresh {
         if pack.pack_id != self.pack.pack_id || pack.dats.len() != self.before {
             return false;
         }
-        let carried = carry_ticks(pack, &self.pack.dats);
-        pack.selections = carried.selections;
-        pack.ticked_dats = carried.ticked_dats;
-        pack.dats = self.pack.dats.clone();
+        pack.adopt(self.pack.dats.clone(), carry_ticks(pack, &self.pack.dats));
         true
     }
 }
 
 /// Re-reads a saved pack's folder and rebuilds its DAT list, keeping every
-/// tick (see [`carry_ticks`]). A saved list taken earlier (before the
+/// choice (see [`carry_ticks`]). A saved list taken earlier (before the
 /// folder grew or was updated) can no longer drift from the folder. Refuses a
-/// partial listing rather than saving it, and never touches any DAT file.
+/// partial listing, and an empty one of a pack that had catalogues (a drive
+/// that is not connected leaves an empty folder), rather than saving it. Never
+/// touches any DAT file.
 pub fn refresh_pack(pack: &super::PersistedTosecPack) -> Result<PackRefresh, TosecPackError> {
     let inventory = super::inventory_release_pack(&pack.root_path)?;
-    if !inventory.scan_complete {
+    if let Some(problem) = inventory.incomplete_reason() {
         return Err(TosecPackError::Unreadable(format!(
-            "EmuWiz could not list every catalogue in {} (more than {} files, or folders nested too deeply). Nothing was changed.",
-            pack.root_path.display(),
-            super::MAX_PACK_DATS
+            "The pack's folder is not fully available: {problem}. Nothing was changed."
         )));
     }
-    let carried = carry_ticks(pack, &inventory.dats);
+    if inventory.dats.is_empty() && !pack.dats.is_empty() {
+        return Err(TosecPackError::Unreadable(format!(
+            "The pack's folder is unavailable: {} has no catalogues in it now (is the drive connected?). Nothing was changed.",
+            pack.root_path.display()
+        )));
+    }
+    let ticks = carry_ticks(pack, &inventory.dats);
     let mut refreshed = pack.clone();
-    refreshed.dats = inventory.dats;
-    refreshed.selections = carried.selections;
-    refreshed.ticked_dats = carried.ticked_dats;
+    refreshed.adopt(inventory.dats, ticks.clone());
     Ok(PackRefresh {
         before: pack.dats.len(),
         after: refreshed.dats.len(),
-        mixed: carried.mixed,
-        gone: carried.gone,
+        ticks,
         pack: refreshed,
     })
 }
@@ -791,26 +877,32 @@ mod tests {
             imported_unix_seconds: 1,
             selections: [key.clone()].into(),
             ticked_dats: Default::default(),
+            away_dats: Default::default(),
             dats: inventory.dats,
         };
         // The folder grows after the import.
-        std::fs::write(root.join(name("Applications")), DAT).unwrap();
+        let other = [DAT, b" "].concat();
+        std::fs::write(root.join(name("Applications")), other).unwrap();
         let refreshed = refresh_pack(&pack).unwrap();
         assert_eq!((refreshed.before, refreshed.after), (1, 2));
         assert!(refreshed.pack.selections.contains(&key), "selection kept");
-        assert!(refreshed.gone.is_empty() && refreshed.mixed.is_empty());
+        assert!(refreshed.ticks.notes().is_empty());
         assert_eq!(refreshed.pack.imported_unix_seconds, 1);
         // A selected group that disappeared is reported and its tick waits.
         std::fs::remove_file(root.join(name("Games"))).unwrap();
         let shrunk = refresh_pack(&pack).unwrap();
-        assert_eq!(shrunk.gone, vec![key.clone()]);
-        assert!(shrunk.pack.selections.contains(&key));
+        assert_eq!(
+            shrunk.ticks.gone,
+            vec![name("Games").trim_end_matches(".dat").to_string()]
+        );
+        assert_eq!(shrunk.pack.waiting_ticks(), shrunk.ticks.gone);
         // Said once, and applied again when the catalogue is back.
         let again = refresh_pack(&shrunk.pack).unwrap();
-        assert!(again.gone.is_empty() && again.pack.selections.contains(&key));
+        assert!(again.ticks.gone.is_empty() && again.pack.waiting_ticks().len() == 1);
         std::fs::write(root.join(name("Games")), DAT).unwrap();
         let back = refresh_pack(&again.pack).unwrap().pack;
         assert_eq!(back.selected_dats().count(), 1);
+        assert!(back.selections.contains(&key) && back.away_dats.is_empty());
     }
 
     /// The owner's case (87 of 888 ticked groups were unticked at startup),
@@ -853,6 +945,7 @@ mod tests {
             imported_unix_seconds: 1,
             selections: ticked.iter().map(|name| group(&old, name)).collect(),
             ticked_dats: Default::default(),
+            away_dats: Default::default(),
             dats: old.clone(),
         };
         let on = |pack: &PersistedTosecPack| -> BTreeSet<String> {
@@ -875,7 +968,7 @@ mod tests {
         ] {
             let done = refresh_pack(&saved(ticked)).unwrap();
             assert_eq!(on(&done.pack), names(ticked));
-            assert!(done.gone.is_empty());
+            assert!(done.ticks.gone.is_empty());
             // And again after the next start.
             assert_eq!(on(&refresh_pack(&done.pack).unwrap().pack), names(ticked));
         }
@@ -883,15 +976,15 @@ mod tests {
         // Both of the merged pair: the group itself is on, nothing to explain.
         let both = refresh_pack(&saved(&[ADF, COMPILATION])).unwrap();
         assert!(both.pack.selections.contains(&merged));
-        assert!(both.pack.ticked_dats.is_empty() && both.tick_notes().is_empty());
+        assert!(both.pack.ticked_dats.is_empty() && both.ticks.notes().is_empty());
 
         // One of them: it stays on by itself and the other one is named.
         let mut one = refresh_pack(&saved(&[ADF])).unwrap();
         assert_eq!(
-            one.mixed,
+            one.ticks.mixed,
             vec![(merged.clone(), vec![COMPILATION.to_string()])]
         );
-        assert!(one.tick_notes()[0].contains(COMPILATION));
+        assert!(one.ticks.notes()[0].contains(COMPILATION));
         // One click turns the whole group on, and off.
         one.pack.set_group(&merged, true);
         assert_eq!(on(&one.pack), names(&[ADF, COMPILATION]));
@@ -909,14 +1002,6 @@ mod tests {
         let done = refresh_pack(&kept_name).unwrap();
         assert_eq!(on(&done.pack), names(&[ADF]));
 
-        // A single tick waits while its file is away, and nothing else moves.
-        let file = root.join(format!("{ADF}.dat"));
-        std::fs::remove_file(&file).unwrap();
-        let away = refresh_pack(&done.pack).unwrap().pack;
-        assert!(on(&away).is_empty());
-        std::fs::write(&file, DAT).unwrap();
-        assert_eq!(on(&refresh_pack(&away).unwrap().pack), names(&[ADF]));
-
         // Choices changed while the folder was being read win.
         let done = refresh_pack(&saved(&[ADF])).unwrap();
         let mut meanwhile = saved(&[APPLICATIONS]);
@@ -931,6 +1016,233 @@ mod tests {
         }
         let carried = carry_ticks(&saved(&[ADF, COMPILATION]), &newer);
         assert_eq!(carried.selections, [merged].into());
+    }
+
+    /// A pack folder with catalogues of one group (`A`, `B`, ...), each with
+    /// its own content, and the saved pack of it with some of them on.
+    struct Choices {
+        temp: tempfile::TempDir,
+        pack: crate::dat::tosec_release_pack::PersistedTosecPack,
+    }
+
+    impl Choices {
+        /// `on` holds single ticks; the group itself is off.
+        fn new(all: &[&str], on: &[&str]) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            for name in all {
+                Self::put(temp.path(), name, "2021-01-01");
+            }
+            let inventory = inventory_release_pack(temp.path()).unwrap();
+            let pack = crate::dat::tosec_release_pack::PersistedTosecPack {
+                pack_id: inventory.pack_id,
+                root_path: inventory.pack_root,
+                imported_unix_seconds: 1,
+                selections: Default::default(),
+                ticked_dats: on
+                    .iter()
+                    .map(|name| PathBuf::from(Self::file(name, "2021-01-01")))
+                    .collect(),
+                away_dats: Default::default(),
+                dats: inventory.dats,
+            };
+            Self { temp, pack }
+        }
+        fn file(name: &str, version: &str) -> String {
+            format!("Commodore C64 - Games - {name} (TOSEC-v{version}_CM).dat")
+        }
+        fn put(folder: &Path, name: &str, version: &str) {
+            std::fs::create_dir_all(folder).unwrap();
+            let content = [DAT, format!("<!-- {name} -->").as_bytes()].concat();
+            std::fs::write(folder.join(Self::file(name, version)), content).unwrap();
+        }
+        fn remove(&self, name: &str) {
+            let file = self.temp.path().join(Self::file(name, "2021-01-01"));
+            std::fs::remove_file(file).unwrap();
+        }
+        fn refresh(&mut self) -> CarriedTicks {
+            let done = refresh_pack(&self.pack).unwrap();
+            self.pack = done.pack;
+            done.ticks
+        }
+        /// (on, off) as `A`, `B`, ... in the order listed.
+        fn now(&self) -> (String, String) {
+            let names = |on: bool| {
+                self.pack
+                    .dats
+                    .iter()
+                    .filter(|dat| self.pack.is_ticked(dat) == on)
+                    .map(|dat| {
+                        let name = dat.raw_catalogue_name.split(" - Games - ").nth(1);
+                        name.unwrap().split(" (").next().unwrap().to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .concat()
+            };
+            (names(true), names(false))
+        }
+    }
+
+    #[test]
+    fn a_catalogue_that_is_away_for_a_while_comes_back_as_it_was_left() {
+        for (away, meanwhile) in [("A", ("", "BC")), ("B", ("A", "C")), ("C", ("A", "B"))] {
+            let mut c = Choices::new(&["A", "B", "C"], &["A"]);
+            c.remove(away);
+            let ticks = c.refresh();
+            assert_eq!(c.now(), (meanwhile.0.into(), meanwhile.1.into()), "{away}");
+            assert_eq!(ticks.gone.len(), usize::from(away == "A"));
+            c.refresh();
+            Choices::put(c.temp.path(), away, "2021-01-01");
+            c.refresh();
+            assert_eq!(c.now(), ("A".into(), "BC".into()), "{away} is back");
+            assert!(c.pack.away_dats.is_empty());
+        }
+        // Every one left off is away at once: the single tick stays single.
+        let mut c = Choices::new(&["A", "B", "C"], &["A"]);
+        c.remove("B");
+        c.remove("C");
+        c.refresh();
+        assert!(c.pack.selections.is_empty(), "never a whole-group tick");
+        Choices::put(c.temp.path(), "B", "2021-01-01");
+        Choices::put(c.temp.path(), "D", "2021-01-01");
+        c.refresh();
+        assert_eq!(c.now(), ("A".into(), "BD".into()));
+        // One left off comes back into a group turned on meanwhile: still off,
+        // and said.
+        let key = c.pack.dats[0].selection_key();
+        c.pack.set_group(&key, true);
+        Choices::put(c.temp.path(), "C", "2021-01-01");
+        let ticks = c.refresh();
+        assert_eq!(c.now(), ("ABD".into(), "C".into()));
+        assert!(ticks.notes()[0].contains("Games - C"), "{ticks:?}");
+    }
+
+    #[test]
+    fn a_returning_catalogue_is_known_by_name_or_by_content() {
+        // As a newer release, for one that was on and one that was off.
+        let mut c = Choices::new(&["A", "B", "C"], &["A"]);
+        c.remove("A");
+        c.remove("B");
+        c.refresh();
+        c.refresh();
+        for name in ["A", "B"] {
+            Choices::put(c.temp.path(), name, "2026-01-01");
+        }
+        let ticks = c.refresh();
+        assert_eq!(c.now(), ("A".into(), "BC".into()));
+        assert!(ticks.notes().is_empty() && c.pack.away_dats.is_empty());
+        // Renamed outright: the same content, which nothing else has.
+        let from = c.temp.path().join(Choices::file("A", "2026-01-01"));
+        let to = c.temp.path().join(Choices::file("Z", "2026-01-01"));
+        std::fs::rename(from, to).unwrap();
+        assert!(c.refresh().notes().is_empty());
+        assert_eq!(c.now(), ("Z".into(), "BC".into()));
+        // The same content twice says nothing: named as gone, not guessed.
+        let z = c.temp.path().join(Choices::file("Z", "2026-01-01"));
+        for name in ["X", "Y"] {
+            std::fs::copy(&z, c.temp.path().join(Choices::file(name, "2026-01-01"))).unwrap();
+        }
+        std::fs::remove_file(z).unwrap();
+        assert_eq!(c.refresh().gone.len(), 1);
+        assert_eq!(c.now(), ("".into(), "BCXY".into()));
+    }
+
+    #[test]
+    fn one_name_in_two_folders_keeps_two_choices() {
+        let mut c = Choices::new(&[], &[]);
+        let folder = |name: &str| c.temp.path().join(name);
+        let (one, two, three) = (folder("one"), folder("two"), folder("three"));
+        Choices::put(&one, "A", "2021-01-01");
+        Choices::put(&two, "A", "2021-01-01");
+        c.refresh();
+        let ticked = Path::new("one").join(Choices::file("A", "2021-01-01"));
+        c.pack.ticked_dats = [ticked].into();
+        // Updated in their own folders: each keeps its own choice.
+        for folder in [&one, &two] {
+            Choices::put(folder, "A", "2026-01-01");
+            std::fs::remove_file(folder.join(Choices::file("A", "2021-01-01"))).unwrap();
+        }
+        c.refresh();
+        let on: Vec<_> = c
+            .pack
+            .selected_dats()
+            .map(|d| d.relative_path.clone())
+            .collect();
+        assert_eq!(
+            on,
+            [Path::new("one").join(Choices::file("A", "2026-01-01"))]
+        );
+        // Both replaced by one elsewhere: off, said, and the tick is kept.
+        Choices::put(&three, "A", "2027-01-01");
+        std::fs::remove_dir_all(&one).unwrap();
+        std::fs::remove_dir_all(&two).unwrap();
+        let ticks = c.refresh();
+        assert_eq!(ticks.unclear.len(), 1);
+        assert!(ticks.notes().iter().any(|note| note.contains("Left off")));
+        assert_eq!(c.now(), ("".into(), "A".into()));
+        assert_eq!(c.pack.waiting_ticks().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_that_is_empty_or_unreadable_changes_nothing() {
+        let c = Choices::new(&["A", "B"], &["A"]);
+        // The drive is not connected: its folder is there, and empty.
+        c.remove("A");
+        c.remove("B");
+        let error = refresh_pack(&c.pack).unwrap_err().to_string();
+        assert!(error.contains("unavailable") && error.contains("Nothing was changed"));
+        // Connected again: every choice as before.
+        let mut c = c;
+        Choices::put(c.temp.path(), "A", "2021-01-01");
+        Choices::put(c.temp.path(), "B", "2021-01-01");
+        let before = c.pack.clone();
+        c.refresh();
+        assert_eq!(c.pack, before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file = c.temp.path().join(Choices::file("B", "2021-01-01"));
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+            // The system administrator can read it all the same.
+            if std::fs::File::open(&file).is_err() {
+                let error = refresh_pack(&c.pack).unwrap_err().to_string();
+                assert!(error.contains("could not be read"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn turning_a_group_off_covers_its_catalogues_that_are_away() {
+        let mut c = Choices::new(&["A", "B"], &["A"]);
+        let key = c.pack.dats[0].selection_key();
+        c.remove("A");
+        c.refresh();
+        assert_eq!(c.pack.waiting_ticks().len(), 1);
+        assert_eq!(c.pack.groups_with_ticks(), [key.clone()].into());
+        c.pack.set_group(&key, false);
+        assert!(c.pack.waiting_ticks().is_empty() && c.pack.groups_with_ticks().is_empty());
+        Choices::put(c.temp.path(), "A", "2021-01-01");
+        c.refresh();
+        assert_eq!(c.now(), ("".into(), "AB".into()));
+    }
+
+    /// A ticked group's own catalogue goes, and its name is now used by one
+    /// the person left off.
+    #[test]
+    fn a_reused_group_name_turns_nothing_on_and_the_tick_waits() {
+        let mut c = Choices::new(&["A", "B"], &[]);
+        let key = c.pack.dats[0].selection_key();
+        c.pack.dats[1].system = "Commodore C64 - Elsewhere".into();
+        c.pack.set_group(&key, true);
+        assert_eq!(c.now(), ("A".into(), "B".into()));
+        c.remove("A");
+        let ticks = c.refresh();
+        assert_eq!(c.now(), ("".into(), "B".into()));
+        assert!(ticks.notes()[0].contains("Games - A"), "{ticks:?}");
+        c.refresh();
+        assert_eq!(c.pack.waiting_ticks().len(), 1);
+        Choices::put(c.temp.path(), "A", "2026-01-01");
+        c.refresh();
+        assert_eq!(c.now(), ("A".into(), "B".into()));
     }
 
     #[test]

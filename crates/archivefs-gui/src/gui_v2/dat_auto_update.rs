@@ -132,7 +132,7 @@ pub(super) fn pack_check_summary(
     }
     if applied > 0 {
         for done in &report.refreshes {
-            parts.extend(done.tick_notes());
+            parts.extend(done.ticks.notes());
         }
     }
     if offered > 0 {
@@ -142,8 +142,9 @@ pub(super) fn pack_check_summary(
     }
     if !report.problems.is_empty() {
         parts.push(format!(
-            "{} pack(s) could not be checked",
-            report.problems.len()
+            "{} pack(s) could not be checked: {}",
+            report.problems.len(),
+            report.problems.join(" ")
         ));
     }
     format!("{}.", parts.join("; "))
@@ -281,6 +282,7 @@ impl super::App {
             }
         }
         self.poll_pack_check();
+        self.poll_pack_notes();
         self.poll_auto_catalogues();
         let Some(receiver) = &self.dat_auto_update.receiver else {
             return false;
@@ -369,6 +371,27 @@ impl super::App {
         self.activity.start(job);
         self.activity
             .finish(job, pack_check_summary(&report, applied), None);
+    }
+
+    /// Shows in Activity what a pack import or refresh on the DAT page did to
+    /// the person's choices, so it is still there after the page moves on.
+    fn poll_pack_notes(&mut self) {
+        let Some(page) = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_mut())
+        else {
+            return;
+        };
+        for note in page.take_activity_notes() {
+            let job = self.activity.queue(
+                "TOSEC catalogue packs",
+                super::routes::Route::Section(super::routes::Section::Setup),
+                false,
+            );
+            self.activity.start(job);
+            self.activity.finish(job, note, None);
+        }
     }
 
     /// Takes the automatic catalogue run's answer: each list it registered
