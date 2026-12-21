@@ -678,7 +678,8 @@ fn classify_path(emulator: StateEmulator, path: &Path) -> PersistentStateType {
     {
         return PersistentStateType::NandOrVirtualDisk;
     }
-    if matches!(extension.as_str(), "state" | "savestate" | "sta" | "sst" | "uss")
+    // PPSSPP: `<disc id>_<version>_<slot>.ppst` in `PSP/PPSSPP_STATE`.
+    if matches!(extension.as_str(), "state" | "savestate" | "sta" | "sst" | "uss" | "ppst")
         // RetroArch slots `game.state1`..`game.state999` and `game.state.auto`.
         || extension
             .strip_prefix("state")

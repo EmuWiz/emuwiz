@@ -142,6 +142,22 @@ fn psp_none_found(app: &App, game: &Game) -> (&'static str, &'static str) {
     }
 }
 
+/// A PPSSPP save state whose FILE NAME starts with this game's disc ID: a
+/// labelled "matched by file name" suggestion, never identity.
+fn ppsspp_state_named_for(record: &PersistentStateRecord, disc: Option<&str>) -> bool {
+    let plain = |id: &str| id.replace('-', "").to_ascii_uppercase();
+    record.emulator == StateEmulator::Ppsspp
+        && record.state_type == PersistentStateType::SaveState
+        && disc.is_some_and(|disc| {
+            record
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(archivefs_core::save_library::psp_saves::state_name_disc_id)
+                .is_some_and(|named| plain(named) == plain(disc))
+        })
+}
+
 /// A PSP save whose own PARAM.SFO names exactly this game's disc id.
 fn psp_save_matches(record: &PersistentStateRecord, disc: Option<&str>) -> bool {
     use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
@@ -413,7 +429,10 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
         add_state_folder(&mut roots, folder);
     }
     // PSP saves of every PPSSPP found and of RetroArch's PPSSPP core.
-    for root in archivefs_core::save_library::psp_saves::savedata_roots() {
+    let psp = archivefs_core::save_library::psp_saves::savedata_roots()
+        .into_iter()
+        .chain(archivefs_core::save_library::psp_saves::state_roots());
+    for root in psp {
         if !roots.iter().any(|known| known.path == root.path) {
             roots.push(root);
         }
@@ -777,6 +796,22 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             // backups go only back into the same folder (Core checks).
             .filter(|record| record_belongs_to_game(record, game) || psp_folder_save(record))
             .filter_map(|record| super::save_snapshots::snapshot_target(record, game).ok())
+            // States matched by file name show their backups too.
+            .chain(
+                records
+                    .iter()
+                    .filter(|record| {
+                        game_association_listed(
+                            record,
+                            game,
+                            &app.library.games,
+                            &app.saves_states.state_names,
+                            &app.saves_states.name_matches,
+                            psp_disc.as_deref(),
+                        ) == Some(GameAssociation::MatchedByFilename)
+                    })
+                    .map(|record| super::save_snapshots::filename_target(record, game)),
+            )
             .collect();
         let key = super::save_snapshots::pre_cheat_key(game);
         super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
@@ -1617,6 +1652,8 @@ pub(super) fn game_association_listed(
         || psp_save_matches(record, psp_disc)
     {
         Some(GameAssociation::MatchedBySaveSerial)
+    } else if ppsspp_state_named_for(record, psp_disc) {
+        Some(GameAssociation::MatchedByFilename)
     } else if listed_name_match(record, library, names, found)
         == Some(FilenameMatch::Unique(game.archive.id))
         || written_while_emuwiz_ran(record, game)

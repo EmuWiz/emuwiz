@@ -101,6 +101,45 @@ pub fn savedata_roots() -> Vec<PersistentStateRoot> {
     roots
 }
 
+/// PPSSPP's save-state folders (`PSP/PPSSPP_STATE`) of every installation
+/// found. Each `.ppst` is listed as a save state with the version warning
+/// every state carries; screenshots beside them are not states.
+pub fn state_roots() -> Vec<PersistentStateRoot> {
+    let Ok(environment) = PpssppProfileDiscoveryRoots::from_environment() else {
+        return Vec::new();
+    };
+    discover_ppsspp_profiles(&environment)
+        .profiles
+        .iter()
+        .filter(|profile| real_folder(&profile.state_path))
+        .map(|profile| {
+            let mut root = PersistentStateRoot::configured(
+                StateEmulator::Ppsspp,
+                profile.state_path.clone(),
+                None,
+            );
+            root.path_origin = if profile.installation_type == PpssppInstallationType::FlatpakUser {
+                StatePathOrigin::Flatpak
+            } else {
+                StatePathOrigin::Native
+            };
+            root
+        })
+        .collect()
+}
+
+/// The disc ID a PPSSPP state's FILE NAME starts with
+/// (`ULUS10336_1.00_0.ppst`). A name only: a labelled "matched by file
+/// name" suggestion, never identity.
+pub fn state_name_disc_id(file_name: &str) -> Option<&str> {
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".ppst") {
+        return None;
+    }
+    let code = product_code(file_name)?;
+    (file_name.as_bytes().get(9) == Some(&b'_')).then_some(code)
+}
+
 fn ppsspp_roots(profiles: &[PpssppProfile], chosen: Option<&Choice>) -> Vec<PersistentStateRoot> {
     profiles
         .iter()
@@ -553,6 +592,34 @@ pub(crate) mod tests {
         assert_eq!(record.game_identity[0].value.as_deref(), Some("UCUS98737"));
         assert_eq!(record.game_identity[0].status, IdentityStatus::Candidate);
         assert!(record.size_bytes > 110);
+    }
+
+    #[test]
+    fn a_ppsspp_state_name_only_suggests_its_disc_id() {
+        assert_eq!(
+            state_name_disc_id("ULUS10336_1.00_0.ppst"),
+            Some("ULUS10336")
+        );
+        assert_eq!(state_name_disc_id("ULUS10336_1.00_0.jpg"), None);
+        assert_eq!(state_name_disc_id("ULUS10336.ppst"), None);
+        assert_eq!(state_name_disc_id("god of war.ppst"), None);
+        let temp = tempdir().unwrap();
+        let folder = temp.path().join("PSP/PPSSPP_STATE");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("ULUS10336_1.00_0.ppst"), b"state").unwrap();
+        fs::write(folder.join("ULUS10336_1.00_0.jpg"), b"picture").unwrap();
+        let root = PersistentStateRoot::configured(StateEmulator::Ppsspp, &folder, None);
+        let inventory = inventory_persistent_state(&[root]);
+        let states: Vec<_> = inventory
+            .records
+            .iter()
+            .filter(|r| r.state_type == PersistentStateType::SaveState)
+            .collect();
+        assert_eq!(states.len(), 1, "{:?}", inventory.records);
+        assert!(
+            states[0].game_identity.is_empty(),
+            "a name is never identity"
+        );
     }
 
     #[test]
