@@ -110,6 +110,9 @@ pub(super) struct State {
     pub problem: Option<String>,
     /// The exact technical reason behind `problem`, shown under Advanced.
     pub problem_details: Option<String>,
+    /// The Activity entry of the running pass, so a background pass shows up
+    /// there (start, how many done, paused, finished).
+    pub(super) activity_job: Option<u64>,
     /// The last finished pass left nothing for later.
     pub up_to_date: bool,
     /// The verified library backup taken this session before the first save.
@@ -163,6 +166,7 @@ impl Default for State {
             problem_details: None,
             backup_taken: None,
             up_to_date: false,
+            activity_job: None,
             waiting_for_other_work: false,
             receiver: None,
             cancel: None,
@@ -712,6 +716,23 @@ pub(super) fn remote_offer_text(games: usize, on: bool) -> String {
 }
 
 impl State {
+    /// The same stored choice, in Settings: always shown, in plain words.
+    /// Returns whether it changed.
+    pub(super) fn show_remote_setting(&mut self, ui: &mut egui::Ui, now: Instant) -> bool {
+        let mut include = self.include_remote;
+        let mut changed = false;
+        if ui.checkbox(&mut include, REMOTE_TOGGLE).changed() {
+            self.set_include_remote(include, now);
+            changed = true;
+        }
+        ui.weak(remote_offer_text(
+            self.counts.as_ref().map_or(0, remote_waiting),
+            self.include_remote,
+        ));
+        ui.weak("Off by default. You can pause or stop it any time from Activity.");
+        changed
+    }
+
     /// The one-time offer / standing setting. Returns whether it changed.
     fn show_remote_offer(&mut self, ui: &mut egui::Ui, now: Instant) -> bool {
         let games = self.counts.as_ref().map_or(0, remote_waiting);
@@ -946,6 +967,56 @@ impl super::App {
     }
 
     /// Called every frame from the application's poll, whatever page shows.
+    /// One Activity line for the background pass that is running: it starts
+    /// with the pass, shows how many games are done, and ends with what
+    /// happened. It is display only, so it never holds the pass back.
+    fn sync_activity(&mut self) {
+        let running = self
+            .auto_identify
+            .running
+            .as_ref()
+            .map(|running| (running.done, running.planned));
+        match (running, self.auto_identify.activity_job) {
+            (Some(_), None) => {
+                let id = self.activity.queue(
+                    "Identifying games in the background",
+                    super::routes::Route::Section(super::routes::Section::OrganisationFamily),
+                    false,
+                );
+                self.activity.not_library_work(id);
+                self.activity.start(id);
+                self.auto_identify.activity_job = Some(id);
+            }
+            (Some((done, planned)), Some(id)) => {
+                if let Some(job) = self.activity.jobs.get_mut(&id) {
+                    job.summary = format!(
+                        "{} of {} games. Runs at low priority; pause it from this page.",
+                        count(done),
+                        count(planned)
+                    );
+                }
+            }
+            (None, Some(id)) => {
+                self.auto_identify.activity_job = None;
+                let summary = if self.auto_identify.stopped_for_session {
+                    "Paused. Finished results are kept; resume it from Activity.".to_string()
+                } else if let Some(problem) = &self.auto_identify.problem {
+                    format!("Stopped: {problem}")
+                } else {
+                    let t = &self.auto_identify.totals;
+                    format!(
+                        "Finished. This session: {} verified, {} in no installed catalogue, {} need a choice.",
+                        count(t.verified),
+                        count(t.no_match),
+                        count(t.need_choice)
+                    )
+                };
+                self.activity.finish(id, summary, None);
+            }
+            (None, None) => {}
+        }
+    }
+
     pub(super) fn poll_auto_identify(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.auto_identify.poll(now);
@@ -969,6 +1040,7 @@ impl super::App {
             others_busy: self.other_library_work(),
             gaming: self.auto_identify.gaming.is_some(),
         };
+        self.sync_activity();
         self.auto_identify.poll_counts();
         if self.auto_identify.counts_wanted(frame) && !cfg!(test) {
             self.auto_identify.start_counts(|| {
