@@ -130,11 +130,12 @@ impl App {
                     }
                     ui.label(
                         egui::RichText::new(
-                            "Only emulators you do not have yet. Nothing already installed is replaced and your settings are not touched. You confirm each download first.",
+                            "Only emulators you do not have yet. Nothing already installed is replaced and your settings are not touched. You see the exact releases and confirm before anything downloads.",
                         )
                         .size(page_kit::SMALL),
                     );
-                    if page_kit::primary_button(ui, "Review missing emulators").clicked() {
+                    self.bulk_setup.show(ui, &plan);
+                    if page_kit::secondary_button(ui, "Choose one at a time").clicked() {
                         go = Some(Route::Section(Section::Emulators));
                     }
                 }

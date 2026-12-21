@@ -46,6 +46,7 @@ mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
 mod emulator_centre;
+mod emulator_bulk_setup;
 mod emulator_coverage_panel;
 mod environment;
 mod equivalent_duplicates;
@@ -529,6 +530,7 @@ pub(super) struct App {
     indices: Vec<usize>,
     filter: Filter,
     collections: collections::State,
+    bulk_setup: emulator_bulk_setup::BulkSetup,
     one_per_game: one_per_game::State,
     game_rename: game_rename::State,
     rename_rule: rename_by_rule::RuleState,
@@ -737,6 +739,7 @@ impl App {
             library: Arc::new(Library::default()),
             indices: Vec::new(),
             filter: Filter::default(),
+            bulk_setup: emulator_bulk_setup::BulkSetup::default(),
             collections: collections::State::with_database(
                 archivefs_core::default_database_path().ok(),
                 context.clone(),

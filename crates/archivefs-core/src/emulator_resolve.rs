@@ -489,6 +489,15 @@ pub fn enrich_with(
                         VersionSource::PackageMetadata,
                         VersionConfidence::PackageMetadata,
                     );
+                } else if let Some(v) = sibling_name_version(&real) {
+                    // The player's own naming: a link such as
+                    // `Cemu-2.6-x86_64.AppImage` pointing at this file.
+                    set_version(
+                        &mut i,
+                        v,
+                        VersionSource::FileName,
+                        VersionConfidence::FileName,
+                    );
                 }
             }
             if !is_image && i.installation_type == InstallationType::Manual && !under(&real, home) {
@@ -653,6 +662,21 @@ fn cached_appimage_version(path: &Path) -> Option<String> {
         .ok()
         .map(|d| d.join(VERSION_CACHE_FILE));
     cached_version_with(file.as_deref(), path, &appimage_declared_version)
+}
+
+/// A version carried by another name in the same folder that resolves to
+/// `real` (a symlink the player or an installer made). Read-only, bounded.
+fn sibling_name_version(real: &Path) -> Option<String> {
+    let dir = real.parent()?;
+    std::fs::read_dir(dir)
+        .ok()?
+        .take(200)
+        .flatten()
+        .filter(|e| e.path() != real)
+        .filter(|e| std::fs::canonicalize(e.path()).ok().as_deref() == Some(real))
+        .find_map(|e| {
+            crate::emulator_inventory::version_from_file_name(&e.file_name().to_string_lossy())
+        })
 }
 
 /// The newest version the distribution's own repositories offer for
@@ -1076,5 +1100,17 @@ mod tests {
             Some("1.2.3")
         );
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_link_named_with_a_version_names_the_file_it_points_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("Cemu.AppImage");
+        std::fs::write(&real, b"x").unwrap();
+        assert_eq!(sibling_name_version(&real), None);
+        std::os::unix::fs::symlink(&real, real.with_file_name("Cemu-2.6-x86_64.AppImage")).unwrap();
+        assert_eq!(sibling_name_version(&real).as_deref(), Some("2.6"));
     }
 }

@@ -1,7 +1,7 @@
 //! Which of the player's game systems have a working emulator, and which
 //! emulators are genuinely missing.
 //!
-//! Pure and read-only: callers pass what is installed and what the library
+//! Coverage and planning are pure and read-only (only `bulk_resolve`/`bulk_install` reach the network or disk): callers pass what is installed and what the library
 //! holds; nothing here touches disk, a network or an emulator. The preference
 //! table is data (one row per system, best first) so it can grow without new
 //! logic. It never changes a launch choice: it only describes coverage and
@@ -249,6 +249,104 @@ pub struct BulkSetupItem {
     pub systems: Vec<(String, usize)>,
     /// True when the system has no working option at all today.
     pub fills_a_gap: bool,
+}
+
+/// One emulator's outcome in a bulk setup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BulkOutcome {
+    pub emulator: String,
+    /// `Ok` carries what was installed; `Err` says why nothing changed.
+    pub result: Result<String, String>,
+}
+
+/// Read-only: the exact release for each planned emulator, so the player
+/// sees the sources and versions before anything is downloaded.
+pub fn bulk_resolve(
+    root: &std::path::Path,
+    items: &[BulkSetupItem],
+    transport: &dyn crate::emulator_download::EmulatorDownloadTransport,
+) -> Vec<(
+    String,
+    Result<crate::emulator_download::EmulatorDownloadPlan, String>,
+)> {
+    use crate::emulator_download::{
+        EmulatorDownloadOptions, emulator_download_spec, resolve_download_plan,
+    };
+    items
+        .iter()
+        .map(|item| {
+            let plan = emulator_download_spec(&item.emulator)
+                .ok_or_else(|| "no verified download recipe".to_string())
+                .and_then(|spec| {
+                    resolve_download_plan(
+                        root,
+                        spec,
+                        transport,
+                        &EmulatorDownloadOptions::default(),
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            (item.emulator.clone(), plan)
+        })
+        .collect()
+}
+
+/// Installs each approved plan through the existing verified download path.
+/// A plan that would replace an existing managed install is skipped, never
+/// replaced. Every step is appended to `journal` (one JSON line each).
+pub fn bulk_install(
+    root: &std::path::Path,
+    plans: &[crate::emulator_download::EmulatorDownloadPlan],
+    transport: &dyn crate::emulator_download::EmulatorDownloadTransport,
+    journal: &std::path::Path,
+) -> Vec<BulkOutcome> {
+    use std::io::Write;
+    let mut note = |line: serde_json::Value| {
+        if let Some(parent) = journal.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(journal)
+        {
+            let _ = writeln!(f, "{line}");
+            let _ = f.sync_all();
+        }
+    };
+    plans
+        .iter()
+        .map(|plan| {
+            let emulator = plan.emulator_id.clone();
+            if plan.replaces_existing_managed {
+                note(serde_json::json!({"emulator": emulator, "step": "skipped", "why": "would replace an existing install"}));
+                return BulkOutcome {
+                    emulator,
+                    result: Err("already installed by EmuWiz; not replaced".into()),
+                };
+            }
+            note(serde_json::json!({"emulator": emulator, "step": "start", "release": plan.release_tag, "asset": plan.asset_name}));
+            let outcome = crate::emulator_download::download_and_install_resolved(
+                root,
+                plan,
+                transport,
+                &crate::emulator_download::EmulatorDownloadOptions::default(),
+            );
+            match outcome {
+                Ok(receipt) => {
+                    note(serde_json::json!({"emulator": emulator, "step": "installed", "path": receipt.installed_path, "sha256": receipt.sha256, "digest_verified": receipt.digest_verified}));
+                    BulkOutcome {
+                        emulator,
+                        result: Ok(format!("{} installed", receipt.release_tag)),
+                    }
+                }
+                Err(e) => {
+                    note(serde_json::json!({"emulator": emulator, "step": "failed", "error": e.to_string()}));
+                    BulkOutcome { emulator, result: Err(e.to_string()) }
+                }
+            }
+        })
+        .collect()
 }
 
 /// Emulators EmuWiz can fetch itself that are not installed and would serve
