@@ -166,6 +166,7 @@ fn zero_selected_disables_staging_without_an_error() {
 
     // Even if the action arrives anyway it is a quiet no-op, not a banner.
     page.apply(DatSourcesPageAction::ApplyTosecSelection { pack_id });
+    page.wait_tosec_job();
     assert!(page.tosec_action_error.is_none());
     assert!(page.tosec_managed_error.is_none());
     assert!(page.view().tosec_managed.staged_preview.is_none());

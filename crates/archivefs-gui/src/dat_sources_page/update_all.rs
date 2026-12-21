@@ -458,30 +458,10 @@ impl DatSourcesPageState {
         });
     }
 
-    /// One-step pack import: a downloaded TOSEC ZIP (or an extracted folder)
-    /// is inventoried, the groups for the systems in the library are ticked
-    /// ("suggested for your library") and staged. Activation, and anything
-    /// that touches a game, stays an explicit later step.
-    pub(super) fn import_pack_one_step(&mut self, source: PathBuf) {
-        let parent = if source.is_file() {
-            match archivefs_core::app_dirs::data_path("tosec_pack_zips").and_then(|dir| {
-                std::fs::create_dir_all(&dir)
-                    .map(|_| dir)
-                    .map_err(Into::into)
-            }) {
-                Ok(parent) => Some(parent),
-                Err(error) => {
-                    self.tosec_action_error = Some(error.to_string());
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        self.import_pack_one_step_in(source, parent.as_deref());
-    }
-
+    /// Synchronous form of the one-step import, for tests; the page uses
+    /// `start_pack_import` so the window never waits on the disk.
     /// `unpack_into` is where a ZIP is unpacked (`None` for a folder).
+    #[cfg(test)]
     fn import_pack_one_step_in(&mut self, source: PathBuf, unpack_into: Option<&Path>) {
         let mut extracted: Option<PathBuf> = None;
         let root = match unpack_into {
@@ -516,13 +496,19 @@ impl DatSourcesPageState {
             }
             return;
         };
-        let owned: BTreeSet<String> = self
-            .database_path
-            .as_deref()
-            .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
-            .and_then(|db| db.library_platform_counts().ok())
-            .map(|counts| counts.into_keys().collect())
-            .unwrap_or_default();
+        let owned = owned_platforms(self.database_path.as_deref());
+        self.finish_pack_import(pack_id, owned, false);
+    }
+
+    /// Everything after a pack is registered: tick the groups suggested for
+    /// the library, save, and stage them. `stage_in_background` is how the
+    /// window stays responsive; the synchronous form is for tests only.
+    pub(super) fn finish_pack_import(
+        &mut self,
+        pack_id: String,
+        owned: BTreeSet<String>,
+        stage_in_background: bool,
+    ) {
         let mut next = self.tosec_packs.clone();
         let Some(pack) = next.iter_mut().find(|p| p.pack_id == pack_id) else {
             return;
@@ -554,7 +540,9 @@ impl DatSourcesPageState {
         if let (Some(note), Some(notice)) = (update_note, self.update_all.pack_notice.as_mut()) {
             notice.insert_str(0, &format!("{note} "));
         }
-        if !suggested.is_empty() {
+        if !suggested.is_empty() && stage_in_background {
+            self.start_tosec_stage(&pack_id, true, true);
+        } else if !suggested.is_empty() {
             self.stage_tosec_selection(&pack_id);
             // Say honestly whether staging happened.
             let staged = !dirty && self.tosec_action_error.is_none();
@@ -864,3 +852,12 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
 
 #[cfg(test)]
 mod tests;
+
+/// The platforms the person's library holds games for (read-only query).
+pub(super) fn owned_platforms(database_path: Option<&Path>) -> BTreeSet<String> {
+    database_path
+        .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+        .and_then(|db| db.library_platform_counts().ok())
+        .map(|counts| counts.into_keys().collect())
+        .unwrap_or_default()
+}

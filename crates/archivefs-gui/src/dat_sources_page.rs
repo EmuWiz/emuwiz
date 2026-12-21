@@ -138,6 +138,7 @@ mod native_verification;
 mod pack_check;
 mod platform_corrections_panel;
 mod save_result;
+mod tosec_job;
 #[cfg(test)]
 pub(crate) use save_result::{DatSaveOutcome as FixtureDatSaveOutcome, persist_audit};
 pub(crate) mod canonical_preview;
@@ -3593,6 +3594,8 @@ pub(crate) struct DatSourcesPageState {
     audit_elapsed_seconds: Option<u64>,
     job: Option<RunningJob>,
     mame_replacement_job: Option<RunningMameReplacementJob>,
+    /// A TOSEC pack import/staging running on its own worker thread.
+    tosec_job: Option<tosec_job::RunningTosecJob>,
     mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Decides whether a symlinked ROM may be followed while hashing, exactly
     /// as it does everywhere else in the build.
@@ -3936,6 +3939,7 @@ impl DatSourcesPageState {
             audit_elapsed_seconds: None,
             job: None,
             mame_replacement_job: None,
+            tosec_job: None,
             mame_replacement_candidate: None,
             trusted,
             library_folders,
@@ -4071,6 +4075,7 @@ impl DatSourcesPageState {
         self.job.is_some()
             || self.native_verification_busy
             || self.mame_replacement_job.is_some()
+            || self.tosec_job.is_some()
             || self.apply_job.is_some()
             || self.managed_job.is_some()
             || self.update_health.job.is_some()
@@ -4097,6 +4102,12 @@ impl DatSourcesPageState {
                     JobKind::Audit => "Rechecking library",
                 },
                 detail: job.latest.clone(),
+            });
+        }
+        if let Some(job) = &self.tosec_job {
+            return Some(DatBackgroundActivity {
+                title: "Preparing TOSEC catalogues",
+                detail: job.detail.clone(),
             });
         }
         if let Some(job) = &self.mame_replacement_job {
@@ -4474,6 +4485,7 @@ impl DatSourcesPageState {
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
+        changed |= self.poll_tosec_job();
         // Surface (and reconcile) interrupted transactions so the recovery
         // banner appears as soon as the page is entered, and again whenever
         // the journal folder changes. Re-reading and re-parsing every journal
@@ -4949,7 +4961,7 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::SetUpRecommendedCatalogues => self.set_up_recommended(),
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
-                self.import_pack_one_step(path);
+                self.start_pack_import(path);
             }
             DatSourcesPageAction::RetryManagedDat { source_id } => {
                 self.start_update_all(Some(source_id));
@@ -4991,7 +5003,7 @@ impl DatSourcesPageState {
                 enabled,
             } => self.set_tosec_selection_matching(&pack_id, &filter, enabled),
             DatSourcesPageAction::ApplyTosecSelection { pack_id } => {
-                self.stage_tosec_selection(&pack_id);
+                self.start_tosec_stage(&pack_id, false, false);
             }
             DatSourcesPageAction::ActivateTosecSnapshot { pack_id } => {
                 self.activate_tosec_snapshot(&pack_id);
@@ -6187,6 +6199,16 @@ impl DatSourcesPageState {
                 return;
             }
         };
+        self.register_inventory(inventory);
+    }
+
+    /// Checks a finished inventory and, when it is new, saves the pack. Shared
+    /// by the synchronous folder import and the background ZIP import.
+    fn register_inventory(
+        &mut self,
+        inventory: archivefs_core::dat::tosec_release_pack::TosecPackInventory,
+    ) {
+        self.tosec_action_error = None;
         // A partial inventory must never be saved: staging later treats the
         // saved list as the whole pack, so the DATs the walk stopped before
         // would silently vanish from every selection.
