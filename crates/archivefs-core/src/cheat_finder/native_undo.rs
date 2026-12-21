@@ -62,16 +62,21 @@ pub struct CheatFileRecord {
     pub back_again: bool,
     /// This record is itself such an Undo.
     pub took_out: bool,
+    /// It added nothing: it only switched one cheat on (`true`) or off.
+    pub switched: Option<bool>,
     taken: Option<TakenOut>,
     installed_hash: Option<String>,
     observed_hash: Option<String>,
 }
 
-/// The file without the cheats one change added.
+/// The file without the cheats one change added, or with the cheat it
+/// switched on or off switched back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TakenOut {
     names: Vec<String>,
     text: String,
+    /// The state the cheat goes back to, for a switch.
+    back_to: Option<bool>,
 }
 
 /// What one change was made from, what it wrote, and the file now.
@@ -126,6 +131,9 @@ fn take_out(sides: &Sides) -> Result<Option<TakenOut>, String> {
     let before = read_certain(before).map_err(unknown)?;
     let written = read_certain(written).map_err(unknown)?;
     let kept = before.entries.len();
+    if let Some(ours) = switched_entry(&before.entries, &written.entries) {
+        return switch_back(ours, &sides.current);
+    }
     if !same_entries(&before.entries, &written.entries) || written.entries.len() == kept {
         return Err("this change did not only add cheats".into());
     }
@@ -193,7 +201,110 @@ fn take_out(sides: &Sides) -> Result<Option<TakenOut>, String> {
         return Err("the file without it could not be checked".into());
     }
     let names = out.iter().map(|e| e.effective_description()).collect();
-    Ok(Some(TakenOut { names, text }))
+    Ok(Some(TakenOut {
+        names,
+        text,
+        back_to: None,
+    }))
+}
+
+/// The one cheat, as written, that a change switched on or off without
+/// changing anything else.
+fn switched_entry<'a>(before: &[ChtEntry], written: &'a [ChtEntry]) -> Option<&'a ChtEntry> {
+    if before.len() != written.len() {
+        return None;
+    }
+    let mut found = None;
+    for (a, b) in before.iter().zip(written) {
+        if a.description != b.description || a.code != b.code || a.extra_fields != b.extra_fields {
+            return None;
+        }
+        if a.enabled_by_default != b.enabled_by_default && found.replace(b).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+/// The file now with the cheat that was switched as `ours` switched back.
+/// `None` when it is not in that state any more, or not there.
+fn switch_back(ours: &ChtEntry, current: &[u8]) -> Result<Option<TakenOut>, String> {
+    let now = read_certain(current)
+        .map_err(|why| format!("the file there now cannot be read with certainty ({why})"))?;
+    let name = ours.effective_description();
+    let mut found = now.entries.iter().filter(|e| same_cheat(ours, e));
+    let entry = match (found.next(), found.next()) {
+        (Some(e), None) => e,
+        (Some(_), _) => return Err(format!("\"{name}\" is in the file more than once")),
+        (None, _) if now.entries.iter().any(|e| resembles(ours, e)) => {
+            return Err(format!("\"{name}\" was changed since it was switched"));
+        }
+        (None, _) => return Ok(None),
+    };
+    if entry.enabled_by_default != ours.enabled_by_default {
+        return Ok(None);
+    }
+    let back_to = !ours.enabled_by_default;
+    Ok(Some(TakenOut {
+        text: with_switch(current, entry.index, back_to)?,
+        names: vec![name],
+        back_to: Some(back_to),
+    }))
+}
+
+/// `current` with cheat `index` on or off and every other byte kept. The
+/// result is read back and compared; anything unexpected is refused.
+pub(super) fn with_switch(current: &[u8], index: u32, on: bool) -> Result<String, String> {
+    let old = read_certain(current)?;
+    let text = std::str::from_utf8(current).map_err(|e| e.to_string())?;
+    let mut new = String::with_capacity(text.len() + 1);
+    let mut changed = 0;
+    for line in text.split_inclusive('\n') {
+        let value = entry_line(line)
+            .filter(|(_, i, _)| *i == index)
+            .and_then(|(_, _, rest)| rest.strip_prefix("_enable"))
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .map(str::trim_start);
+        let word = value.and_then(|v| {
+            let v = v.strip_prefix('"').unwrap_or(v);
+            ["true", "false"]
+                .into_iter()
+                .find(|w| v.starts_with(w))
+                .map(|w| (v, w))
+        });
+        let Some((value, word)) = word else {
+            new.push_str(line);
+            continue;
+        };
+        new.push_str(&line[..line.len() - value.len()]);
+        new.push_str(if on { "true" } else { "false" });
+        new.push_str(&value[word.len()..]);
+        changed += 1;
+    }
+    let good = changed == 1
+        && read_certain(new.as_bytes()).is_ok_and(|read| {
+            read.declared_count == old.declared_count
+                && read.global_fields == old.global_fields
+                && read.preserved_comments == old.preserved_comments
+                && read.entries.len() == old.entries.len()
+                && old.entries.iter().zip(&read.entries).all(|(a, b)| {
+                    a.index == b.index
+                        && a.description == b.description
+                        && a.code == b.code
+                        && a.extra_fields == b.extra_fields
+                        && b.enabled_by_default
+                            == if a.index == index {
+                                on
+                            } else {
+                                a.enabled_by_default
+                            }
+                })
+        });
+    if good {
+        Ok(new)
+    } else {
+        Err("the file with the cheat switched could not be checked".into())
+    }
 }
 
 /// A `cheat<N>_…` line as what comes before it, `N`, and the rest.
@@ -268,8 +379,12 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             (_, false) => Some(b"cheats = 0\n".to_vec()),
             _ => None,
         };
+        let mut switched = None;
         if let (Some(before), Some(new)) = (&before, &copy) {
             did = describe_change(before, new).lines;
+            if let (Ok(a), Ok(b)) = (read_certain(before), read_certain(new)) {
+                switched = switched_entry(&a.entries, &b.entries).map(|e| e.enabled_by_default);
+            }
         }
         let took_out = j.run_id.starts_with(TOOK_OUT);
         if took_out
@@ -341,6 +456,7 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             only_added: false,
             back_again: false,
             took_out,
+            switched,
             taken: None,
             installed_hash: e.installed_hash.clone(),
             observed_hash: e.destination_observed_hash.clone(),
@@ -387,9 +503,13 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
         }
         if out[i].took_out {
             out[i].why = vec![
-                "The file has changed since, so it is left as it is now. To have the cheat back, \
-                 add it again."
-                    .to_string(),
+                if out[i].switched.is_some() {
+                    "The file has changed since, so it is left as it is now."
+                } else {
+                    "The file has changed since, so it is left as it is now. To have the cheat \
+                     back, add it again."
+                }
+                .to_string(),
             ];
             continue;
         }
@@ -400,7 +520,10 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
                 out[i].only_added = true;
                 out[i].back_again = was_taken_out(&out[i]);
                 out[i].why = vec![
-                    if out[i].back_again {
+                    if out[i].switched.is_some() {
+                        "The file has changed since; RetroArch saves it whenever a game closes. \
+                         Undo switches only this cheat back and keeps everything else."
+                    } else if out[i].back_again {
                         "An Undo was started for this before, but the same cheat is in the file. \
                          The Undo may not have finished, RetroArch may have written the cheat \
                          back, or you may have added it yourself. Undo takes out only that cheat."
@@ -414,7 +537,14 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             }
             Some(Ok(None)) => {
                 out[i].state = UndoState::NothingToUndo;
-                out[i].why = vec!["What EmuWiz added is not in the file any more.".to_string()];
+                out[i].why = vec![
+                    if out[i].switched.is_some() {
+                        "The cheat is not in the file any more, or was switched back since."
+                    } else {
+                        "What EmuWiz added is not in the file any more."
+                    }
+                    .to_string(),
+                ];
             }
             Some(Err(why)) => out[i].why = refusal(sides, &why),
             None => out[i].why = refusal(None, ""),
@@ -581,7 +711,7 @@ pub fn undo(
     }
 }
 
-/// Takes out only what `record` added, from the file exactly as it was when the
+/// Takes out only what `record` added, or switches its cheat back, from the file exactly as it was when the
 /// record was read (the installer refuses any other), backed up and recorded.
 fn undo_added(
     data_dir: &Path,
@@ -621,8 +751,13 @@ fn undo_added(
     };
     let into = (target_root, folder.as_str());
     write_staged(staged, into, data_dir, (&run_id, now.as_secs()), idle)?;
+    let what = match taken.back_to {
+        None => "taken out",
+        Some(true) => "switched on again",
+        Some(false) => "switched off again",
+    };
     let said = format!(
-        "Undone: {} was taken out. Everything else in {} was kept, and the file was backed up \
+        "Undone: {} was {what}. Everything else in {} was kept, and the file was backed up \
          first.",
         taken
             .names

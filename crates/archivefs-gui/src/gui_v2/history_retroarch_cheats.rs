@@ -198,7 +198,13 @@ impl State {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(format!(
                             "{} · {}",
-                            if record.took_out {
+                            if let Some(on) = record.switched {
+                                if on {
+                                    "Cheat switched on in the RetroArch file"
+                                } else {
+                                    "Cheat switched off in the RetroArch file"
+                                }
+                            } else if record.took_out {
                                 "Cheats taken out of the RetroArch file"
                             } else if record.update {
                                 "Cheats added to the RetroArch file"
@@ -242,7 +248,10 @@ impl State {
                     });
                     if record.state == UndoState::Available {
                         if self.confirm.as_deref() == Some(&record.run_id) {
-                            ui.label(if record.back_again {
+                            ui.label(if record.switched.is_some() {
+                                "Switch this cheat back? Everything else in the file stays. Close \
+                                 RetroArch first."
+                            } else if record.back_again {
                                 "Take this cheat out again? If you added it yourself, that is the \
                                  one that goes. Close RetroArch first."
                             } else if record.only_added {

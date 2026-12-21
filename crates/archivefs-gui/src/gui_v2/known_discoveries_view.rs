@@ -17,7 +17,7 @@ use eframe::egui;
 
 use super::library::Game;
 use super::museum_copies::{
-    Copies, Offer, Reach, checked_thing, exhibit_explorable, explorable, reach,
+    Copies, Offer, Reach, Standing, checked_thing, exhibit_explorable, explorable, reach,
 };
 use super::museum_explore::Explore;
 
@@ -365,6 +365,9 @@ impl KnownView {
                     .size(kit::H3)
                     .strong(),
             );
+            if kit::primary_button(ui, "Play this game").clicked() {
+                self.code.play_file(&game.archive.absolute_path);
+            }
             whole = kit::secondary_button(ui, "Show the whole Museum").clicked();
         });
         self.show_with(ui, Some(&game), false);
@@ -942,6 +945,84 @@ fn explore_section(
     }
 }
 
+/// How far the entry was tested, closed until asked for: the chip above it
+/// already gives the plain answer.
+fn how_tested(ui: &mut egui::Ui, entry: &KnownDiscovery) {
+    let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
+    egui::CollapsingHeader::new(egui::RichText::new("How this was tested").size(kit::SMALL))
+        .id_salt((&entry.id, "how-tested"))
+        .show(ui, |ui| {
+            let gap = entry.playable_gap().filter(|_| tier == KnownTier::Verified);
+            ui.label(
+                egui::RichText::new(match gap {
+                    Some(gap) => format!("{}. {gap}.", tier.label()),
+                    None => format!("{}.", tier.label()),
+                })
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+            if entry.has_kind(MuseumKind::Playable) {
+                // A complete recipe is not proof that activation worked in EmuWiz.
+                let core = entry.launch.as_ref().map_or("", |l| l.core.as_str());
+                let checked = if core == EXPLORE_MAME {
+                    "Checked with the emulator version named below. Your copy is checked when you \
+                 press Explore."
+                } else if entry.recipe_verified_in_retroarch() {
+                    "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
+                } else if core == "scummvm" {
+                    "Recipe checked in ScummVM itself."
+                } else {
+                    "Recipe checked in the test host only. Not yet shown working through EmuWiz."
+                };
+                ui.label(
+                    egui::RichText::new(checked)
+                        .size(kit::SMALL)
+                        .color(blue::SECONDARY_TEXT),
+                );
+            }
+            let loading = entry.loading_level();
+            if loading != KnownLoading::NotStated {
+                ui.horizontal_wrapped(|ui| {
+                    match loading {
+                        KnownLoading::RetroArch => {
+                            wrap_chip(ui, "Loading verified in RetroArch", Chip::Good)
+                        }
+                        _ => wrap_chip(
+                            ui,
+                            "Verified in the emulator core only, not yet in RetroArch",
+                            Chip::Attention,
+                        ),
+                    };
+                    match entry.exploration_level() {
+                        KnownExploration::Verified => {
+                            wrap_chip(ui, "Playable exploration verified", Chip::Good)
+                        }
+                        KnownExploration::Partly => {
+                            wrap_chip(ui, "Exploration partly verified", Chip::Attention)
+                        }
+                        KnownExploration::NotReproduced => {
+                            wrap_chip(ui, "Exploration not reproduced", Chip::Problem)
+                        }
+                        KnownExploration::Untested => {
+                            wrap_chip(ui, "Exploration not tested", Chip::Neutral)
+                        }
+                    };
+                });
+            }
+            if !entry.tested.is_empty() {
+                long_text(
+                    ui,
+                    &entry.id,
+                    "tested",
+                    "Tested",
+                    &entry.tested,
+                    kit::SMALL,
+                    true,
+                );
+            }
+        });
+}
+
 fn row(
     ui: &mut egui::Ui,
     entry: &KnownDiscovery,
@@ -949,12 +1030,6 @@ fn row(
     gap: Option<&KnownGap>,
     env: &mut RowEnv<'_>,
 ) {
-    let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
-    let chip = match tier {
-        KnownTier::Verified => Chip::Good,
-        KnownTier::ResearchNote => Chip::Neutral,
-        KnownTier::Lead | KnownTier::KnownUntested => Chip::Attention,
-    };
     kit::card_frame(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -975,26 +1050,10 @@ fn row(
                 }
                 None => {}
             }
-            wrap_chip(ui, tier.label(), chip);
-            for kind in entry.kinds() {
-                match kind {
-                    MuseumKind::Playable => {
-                        wrap_chip(ui, entry.activation_way().label(), Chip::Good)
-                    }
-                    MuseumKind::Documented => wrap_chip(ui, "Documented", Chip::Neutral),
-                    MuseumKind::Mystery => wrap_chip(ui, "Unsolved mystery", Chip::Attention),
-                    MuseumKind::Limited => wrap_chip(ui, "Emulator limit", Chip::Problem),
-                };
-            }
-            if entry.tier() == Some(KnownTier::Verified)
-                && let Some(gap) = entry.playable_gap()
-            {
-                let chip = if gap.starts_with("Verified") {
-                    gap.to_string()
-                } else {
-                    format!("Verified · {gap}")
-                };
-                wrap_chip(ui, &chip, Chip::Attention);
+            let standing = Standing::of(entry);
+            wrap_chip(ui, standing.label(), standing.tone());
+            if entry.has_kind(MuseumKind::Mystery) {
+                wrap_chip(ui, "Unsolved mystery", Chip::Attention);
             }
             if let Some(provenance) = &entry.provenance {
                 match provenance.class.as_str() {
@@ -1046,64 +1105,8 @@ fn row(
                     .color(ui.visuals().warn_fg_color),
             );
         }
-        if entry.has_kind(MuseumKind::Playable) {
-            // A complete recipe is not proof that activation worked in EmuWiz.
-            ui.label(
-                egui::RichText::new(if entry.launch.as_ref().is_some_and(|l| l.core == EXPLORE_MAME) {
-                    "Checked with the emulator version named below. Your copy is checked when \
-                     you press Explore."
-                } else if entry.recipe_verified_in_retroarch() {
-                    "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
-                } else if entry.launch.as_ref().is_some_and(|l| l.core == "scummvm") {
-                    "Recipe checked in ScummVM itself."
-                } else {
-                    "Recipe checked in the test host only. Not yet shown working through EmuWiz."
-                })
-                .size(kit::SMALL)
-                .color(blue::SECONDARY_TEXT),
-            );
-        }
-        let loading = entry.loading_level();
-        if loading != KnownLoading::NotStated {
-            ui.horizontal_wrapped(|ui| {
-                match loading {
-                    KnownLoading::RetroArch => {
-                        wrap_chip(ui, "Loading verified in RetroArch", Chip::Good)
-                    }
-                    _ => wrap_chip(
-                        ui,
-                        "Verified in the emulator core only, not yet in RetroArch",
-                        Chip::Attention,
-                    ),
-                };
-                match entry.exploration_level() {
-                    KnownExploration::Verified => {
-                        wrap_chip(ui, "Playable exploration verified", Chip::Good)
-                    }
-                    KnownExploration::Partly => {
-                        wrap_chip(ui, "Exploration partly verified", Chip::Attention)
-                    }
-                    KnownExploration::NotReproduced => {
-                        wrap_chip(ui, "Exploration not reproduced", Chip::Problem)
-                    }
-                    KnownExploration::Untested => {
-                        wrap_chip(ui, "Exploration not tested", Chip::Neutral)
-                    }
-                };
-            });
-        }
         restoration::facts(ui, entry);
-        if !entry.tested.is_empty() {
-            long_text(
-                ui,
-                &entry.id,
-                "tested",
-                "Tested",
-                &entry.tested,
-                kit::SMALL,
-                true,
-            );
-        }
+        how_tested(ui, entry);
         if !entry.text.is_empty() {
             long_text(
                 ui,
@@ -1191,6 +1194,7 @@ fn row(
         if let Some(mystery) = &entry.mystery {
             mystery_card(ui, mystery);
         }
+        apply_code::play_section(ui, entry, fit, env);
         explore_section(ui, entry, fit, env);
         let names = entry.evidence_files();
         if !names.is_empty() {

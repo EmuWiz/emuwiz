@@ -103,6 +103,57 @@ impl Way {
     }
 }
 
+/// The one plain answer to "can I use this?", before any copy is looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// Tested here, and EmuWiz can start it or add its code.
+    Working,
+    /// Tested here; the player does it by hand.
+    Steps,
+    /// Published, reported or suspected: nobody here has made it work.
+    NotTested,
+    /// Something is known to stop it.
+    NotSupported,
+}
+
+impl Standing {
+    pub(super) fn of(entry: &KnownDiscovery) -> Self {
+        if entry.compat_limit().is_some()
+            || entry.restoration_blocked().is_some()
+            || entry.launch_unreadable
+        {
+            Self::NotSupported
+        } else if entry.tier() != Some(KnownTier::Verified) {
+            Self::NotTested
+        } else if explorable(entry)
+            || archivefs_core::cheat_finder::code_export::not_offered(entry).is_none()
+        {
+            Self::Working
+        } else {
+            Self::Steps
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Working => "Tested and working",
+            Self::Steps => "Tested: follow the steps",
+            Self::NotTested => "Not tested",
+            Self::NotSupported => "Not supported yet",
+        }
+    }
+
+    pub(super) fn tone(self) -> crate::ui::page_kit::Chip {
+        use crate::ui::page_kit::Chip;
+        match self {
+            Self::Working => Chip::Good,
+            Self::Steps => Chip::Neutral,
+            Self::NotTested => Chip::Attention,
+            Self::NotSupported => Chip::Problem,
+        }
+    }
+}
+
 /// What the player calls the thing that is checked first.
 pub(super) fn checked_thing(entry: &KnownDiscovery) -> &'static str {
     match &entry.launch {
@@ -136,9 +187,15 @@ pub(super) enum Offer<'a> {
     No(String),
 }
 
-/// Every explorable exhibit's copies, for one library and one list.
+/// The library's copies of each discovery's game, for one list.
 #[derive(Debug, Default)]
-pub(super) struct Copies(HashMap<String, Vec<OwnedCopy>>);
+pub(super) struct Copies {
+    /// For the exhibits Explore can open.
+    explore: HashMap<String, Vec<OwnedCopy>>,
+    /// For every discovery: the player's own games it may work with. Never one
+    /// known to be another version.
+    own: HashMap<String, Vec<(String, PathBuf)>>,
+}
 
 /// An id is not promised to be there or to be unique.
 fn key(entry: &KnownDiscovery) -> String {
@@ -155,8 +212,14 @@ impl Copies {
         fit: KnownFit,
         gap: Option<KnownGap>,
     ) {
+        if fit != KnownFit::Other && game.not_here().is_none() {
+            self.own
+                .entry(key(entry))
+                .or_default()
+                .push((game.title.clone(), game.archive.absolute_path.clone()));
+        }
         if exhibit_explorable(entry) {
-            self.0.entry(key(entry)).or_default().push(OwnedCopy {
+            self.explore.entry(key(entry)).or_default().push(OwnedCopy {
                 title: game.title.clone(),
                 path: game.archive.absolute_path.clone(),
                 fit,
@@ -166,10 +229,15 @@ impl Copies {
         }
     }
 
+    /// The player's own games to play this discovery in, by title and file.
+    pub(super) fn own(&self, entry: &KnownDiscovery) -> &[(String, PathBuf)] {
+        self.own.get(&key(entry)).map_or(&[][..], Vec::as_slice)
+    }
+
     /// How well the player's best copy fits this exhibit: an exact copy beats a
     /// possible one beats the same title; no copy is `Other`.
     pub(super) fn best_fit(&self, entry: &KnownDiscovery) -> KnownFit {
-        let all = self.0.get(&key(entry)).map_or(&[][..], Vec::as_slice);
+        let all = self.explore.get(&key(entry)).map_or(&[][..], Vec::as_slice);
         [KnownFit::Exact, KnownFit::Partial, KnownFit::Unchecked]
             .into_iter()
             .find(|wanted| all.iter().any(|copy| copy.fit == *wanted))
@@ -191,7 +259,7 @@ impl Copies {
 
     /// An exact copy is always preferred to one that has to be checked.
     pub(super) fn offer(&self, entry: &KnownDiscovery) -> Offer<'_> {
-        let all = self.0.get(&key(entry)).map_or(&[][..], Vec::as_slice);
+        let all = self.explore.get(&key(entry)).map_or(&[][..], Vec::as_slice);
         for wanted in [Reach::Exact, Reach::CheckFirst] {
             let copies: Vec<&OwnedCopy> = all
                 .iter()
@@ -335,6 +403,45 @@ mod tests {
         let other = library("MegaDrive", &["Zed (Europe)"]);
         assert!(place(&owned) < place(&other));
         assert_eq!(place(&other), place(&library("MegaDrive", &[])));
+    }
+
+    #[test]
+    fn every_discovery_has_one_plain_standing_and_only_tested_ones_say_working() {
+        let base = |more: serde_json::Value| {
+            let mut json = serde_json::json!({
+                "id": "a", "system": "Sega - Mega Drive - Genesis", "game": "Zed (USA)",
+                "title": "Warp", "tier": "verified", "sha1": SHA,
+                "verification": "retroarch_verified",
+                "native": {"format": "retroarch_cht", "code": "ABCD-1234"},
+                "launch": {"core": "genesis_plus_gx_libretro", "rom_sha1": SHA,
+                           "verified_with": "RetroArch 1.22.2"},
+            });
+            for (key, value) in more.as_object().unwrap() {
+                json[key] = value.clone();
+            }
+            Standing::of(&serde_json::from_value(json).unwrap())
+        };
+        assert_eq!(base(serde_json::json!({})), Standing::Working);
+        assert_eq!(base(serde_json::json!({"launch": null})), Standing::Steps);
+        assert_eq!(
+            base(serde_json::json!({"compat_issue": "The core cannot draw it"})),
+            Standing::NotSupported
+        );
+        for tier in ["known_untested", "lead", "research_note"] {
+            assert_eq!(base(serde_json::json!({"tier": tier})), Standing::NotTested);
+        }
+    }
+
+    /// Also a discovery Explore cannot open leads to the player's own game, and
+    /// never to one known to be another version.
+    #[test]
+    fn a_discovery_to_read_still_names_the_players_own_game() {
+        let list = list("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
+        let mut library = library("MegaDrive", &["Zed (USA)"]);
+        let entry = list.search("", 1)[0].clone();
+        assert_eq!(look(&library, &list).copies.own(&entry).len(), 1);
+        identify(&mut library.games[0], &"f".repeat(40));
+        assert!(look(&library, &list).copies.own(&entry).is_empty());
     }
 
     #[test]
