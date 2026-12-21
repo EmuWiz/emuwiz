@@ -580,7 +580,6 @@ pub fn apt_candidate(package: &str) -> Option<(String, String)> {
 
 /// The version Flathub (or the app's own remote) currently publishes for an
 /// installed Flatpak, via `flatpak remote-info`. Read-only; installs nothing.
-#[must_use]
 pub fn flatpak_remote_version(app_id: &str) -> Result<String, FlatpakRemoteError> {
     let list = run_with_timeout(
         "flatpak",
