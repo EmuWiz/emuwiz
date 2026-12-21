@@ -518,7 +518,6 @@ const BUILD_HOUSEKEEPING_SCRIPTS: &[&str] = &["emuwiz-cargo-retention", "emuwiz-
 ///   Python, so an EmuWiz binary or a shell wrapper renamed to the same
 ///   name does not qualify.
 fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let Some(interpreter) = arguments
         .first()
         .and_then(|argument| Path::new(argument).file_name())
