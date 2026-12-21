@@ -60,6 +60,132 @@ pub fn suggest_selection(
         .collect()
 }
 
+/// A game catalogue a TOSEC pack holds for a system the person owns and that
+/// the person's saved list of the pack did not know about, so nothing could
+/// have been offered for it before the pack was re-read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackOffer {
+    pub system: String,
+    /// The catalogue's own name, as in the pack.
+    pub catalogue: String,
+    /// The file format TOSEC names the catalogue for (`DIM`, `D88`...), when
+    /// its name gives one. Entries of a format only match files of that format.
+    pub format: Option<String>,
+    /// The pack's path to the DAT, relative to the pack folder.
+    pub relative_path: PathBuf,
+    /// Whether the catalogue's group is already ticked, so adding it is the
+    /// ordinary next step and nothing new has to be chosen.
+    pub already_ticked: bool,
+}
+
+/// The `[FORMAT]` in a TOSEC catalogue name such as
+/// `Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)`.
+pub fn catalogue_format(raw_catalogue_name: &str) -> Option<String> {
+    let start = raw_catalogue_name.find('[')? + 1;
+    let end = start + raw_catalogue_name[start..].find(']')?;
+    let label = raw_catalogue_name[start..end].trim();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+/// The game catalogues of `fresh` (a new listing of the pack's folder) for the
+/// systems in `owned_platforms` that `saved` did not list. Organisation only:
+/// nothing is ticked or activated here, and a DAT already in `saved` is never
+/// offered again.
+pub fn new_offers(
+    saved: &super::PersistedTosecPack,
+    fresh: &[TosecPackDat],
+    owned_platforms: &BTreeSet<String>,
+) -> Vec<PackOffer> {
+    let known: BTreeSet<&Path> = saved
+        .dats
+        .iter()
+        .map(|dat| dat.relative_path.as_path())
+        .collect();
+    let owned_keys = suggest_selection(fresh, owned_platforms);
+    let mut offers: Vec<PackOffer> = fresh
+        .iter()
+        .filter(|dat| !known.contains(dat.relative_path.as_path()))
+        .filter(|dat| owned_keys.contains(&dat.selection_key()))
+        .filter(|dat| dat.category == TosecFriendlyCategory::Games)
+        .map(|dat| PackOffer {
+            system: dat.system.clone(),
+            catalogue: dat.raw_catalogue_name.clone(),
+            format: catalogue_format(&dat.raw_catalogue_name),
+            relative_path: dat.relative_path.clone(),
+            already_ticked: saved.selections.contains(&dat.selection_key()),
+        })
+        .collect();
+    offers.sort_by(|a, b| (&a.system, &a.catalogue).cmp(&(&b.system, &b.catalogue)));
+    offers
+}
+
+/// What one catalogue can verify: how many entries it lists and how many of
+/// its files there are of each extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueCoverage {
+    pub entries: usize,
+    /// Lower-case extension (`dim`, `d88`; `none` for no extension) -> files.
+    pub files_by_format: std::collections::BTreeMap<String, usize>,
+}
+
+impl CatalogueCoverage {
+    /// ".dim x 3026" style text, most common first, at most `limit`.
+    pub fn formats_text(&self, limit: usize) -> String {
+        let mut formats: Vec<(&String, &usize)> = self.files_by_format.iter().collect();
+        formats.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        formats
+            .into_iter()
+            .take(limit)
+            .map(|(format, count)| format!(".{format} x {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Reads one DAT of the pack (read-only, bounded) and counts what it lists.
+/// `None` when it cannot be read; the caller then simply shows no counts.
+pub fn catalogue_coverage(dat_path: &Path) -> Option<CatalogueCoverage> {
+    let outcome = crate::dat::parsers::parse_dat_file(dat_path, Default::default()).ok()?;
+    let mut files_by_format = std::collections::BTreeMap::new();
+    for game in &outcome.dat.games {
+        for rom in &game.roms {
+            let format = Path::new(&rom.name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|| "none".to_string());
+            *files_by_format.entry(format).or_insert(0usize) += 1;
+        }
+    }
+    Some(CatalogueCoverage {
+        entries: outcome.dat.games.len(),
+        files_by_format,
+    })
+}
+
+/// One line for the preview of an offer: what the catalogue lists, in which
+/// file formats, and the honest limit that only files of those formats can be
+/// verified from it (a hash of a `.dim` disk image never matches a `.hdm`).
+pub fn offer_summary(offer: &PackOffer, coverage: Option<&CatalogueCoverage>) -> String {
+    let what = match offer.format.as_deref() {
+        Some(format) => format!("{} games [{format}]", offer.system),
+        None => format!("{} games", offer.system),
+    };
+    let detail = match coverage {
+        Some(coverage) if coverage.entries > 0 => format!(
+            "{} entries ({}); only files of those formats can be verified from it",
+            coverage.entries,
+            coverage.formats_text(4)
+        ),
+        _ => "entry counts unavailable".to_string(),
+    };
+    let tick = if offer.already_ticked {
+        ""
+    } else {
+        "; tick its group below to use it"
+    };
+    format!("{what}: {detail}{tick}")
+}
+
 /// What a refresh found, for a plain-English summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackRefresh {

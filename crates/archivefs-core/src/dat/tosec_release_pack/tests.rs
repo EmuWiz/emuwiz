@@ -2061,3 +2061,150 @@ fn a_corrected_inventory_does_not_rewrite_persisted_classification_or_evidence()
     assert_eq!(load_tosec_packs(&config).unwrap(), vec![legacy]);
     assert_eq!(std::fs::read(config).unwrap(), config_bytes);
 }
+
+mod pack_offers {
+    use super::*;
+    use crate::dat::tosec_release_pack::suggest::{
+        catalogue_coverage, catalogue_format, new_offers,
+    };
+
+    fn dat_named(name: &str) -> TosecPackDat {
+        let class = classify_tosec_catalogue_name(name);
+        TosecPackDat {
+            relative_path: PathBuf::from(format!("{name}.dat")),
+            raw_catalogue_name: name.to_string(),
+            system: class.system,
+            category: class.category,
+            media: class.media,
+            raw_category_label: class.raw_category_label,
+            classification_confident: class.confident,
+            content_sha256: None,
+        }
+    }
+
+    fn pack(
+        dats: Vec<TosecPackDat>,
+        selections: BTreeSet<TosecSelectionKey>,
+    ) -> PersistedTosecPack {
+        PersistedTosecPack {
+            pack_id: "TOSEC-test".into(),
+            root_path: PathBuf::from("/nowhere"),
+            imported_unix_seconds: 0,
+            selections,
+            dats,
+        }
+    }
+
+    #[test]
+    fn the_format_is_the_bracketed_part_of_the_catalogue_name() {
+        assert_eq!(
+            catalogue_format("Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)").as_deref(),
+            Some("DIM")
+        );
+        assert_eq!(
+            catalogue_format("Dragon Data Dragon - Games - [CAS] (TOSEC-v2024-01-15_CM)")
+                .as_deref(),
+            Some("CAS")
+        );
+        assert_eq!(
+            catalogue_format("Sharp X68000 - Demos (TOSEC-v2024-01-15_CM)"),
+            None
+        );
+    }
+
+    /// The saved list was taken before the pack folder grew (the owner's was
+    /// cut off at 2,000 of 3,111 DATs and so never held the X68000 DIM list).
+    /// Re-reading the folder offers the games of the systems in the library
+    /// that the saved list did not know, never ones it already had, and never
+    /// ones for systems the person does not own.
+    #[test]
+    fn a_re_read_pack_offers_only_new_game_catalogues_for_owned_systems() {
+        let flux = dat_named("Sharp X68000 - Games - [HFE] (TOSEC-v2023-06-14_CM)");
+        let dim = dat_named("Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)");
+        let dragon = dat_named("Dragon Data Dragon - Games - [CAS] (TOSEC-v2024-01-15_CM)");
+        let apps = dat_named("Sharp X68000 - Applications (TOSEC-v2014-05-13_CM)");
+        let other = dat_named("Sinclair ZX Spectrum - Games - [TAP] (TOSEC-v2020-01-01_CM)");
+        let saved = pack(vec![flux.clone()], BTreeSet::from([flux.selection_key()]));
+        let fresh = vec![
+            flux.clone(),
+            dim.clone(),
+            dragon.clone(),
+            apps.clone(),
+            other.clone(),
+        ];
+        let owned: BTreeSet<String> = ["Sharp X68000", "Dragon / Tandy CoCo"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let offers = new_offers(&saved, &fresh, &owned);
+        let names: Vec<(&str, Option<&str>, bool)> = offers
+            .iter()
+            .map(|o| (o.system.as_str(), o.format.as_deref(), o.already_ticked))
+            .collect();
+        // Only what the saved list did not know, only owned systems, games
+        // only; "already ticked" says whether the group was already chosen.
+        assert_eq!(
+            names,
+            vec![
+                (
+                    "Dragon Data Dragon",
+                    Some("CAS"),
+                    saved.selections.contains(&dragon.selection_key())
+                ),
+                (
+                    "Sharp X68000",
+                    Some("DIM"),
+                    saved.selections.contains(&dim.selection_key())
+                ),
+            ]
+        );
+        // Nothing owned: nothing offered.
+        assert!(new_offers(&saved, &fresh, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn coverage_counts_entries_and_the_formats_they_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x68k.dat");
+        std::fs::write(
+            &path,
+            "clrmamepro (\n\tname \"Sharp - X68000\"\n\tversion \"1\"\n)\n\
+             game (\n\tname \"A\"\n\trom ( name \"A.dim\" size 4 crc 00000001 sha1 0000000000000000000000000000000000000001 )\n)\n\
+             game (\n\tname \"B\"\n\trom ( name \"B.dim\" size 4 crc 00000002 sha1 0000000000000000000000000000000000000002 )\n)\n\
+             game (\n\tname \"C\"\n\trom ( name \"C.img\" size 4 crc 00000003 sha1 0000000000000000000000000000000000000003 )\n)\n",
+        )
+        .unwrap();
+        let coverage = catalogue_coverage(&path).expect("readable");
+        assert_eq!(coverage.entries, 3);
+        assert_eq!(coverage.formats_text(5), ".dim x 2, .img x 1");
+        assert!(catalogue_coverage(&dir.path().join("missing.dat")).is_none());
+    }
+}
+
+#[test]
+fn an_offer_says_what_it_can_verify_and_how_to_use_it() {
+    use crate::dat::tosec_release_pack::suggest::{CatalogueCoverage, PackOffer, offer_summary};
+    let offer = PackOffer {
+        system: "Sharp X68000".into(),
+        catalogue: "Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)".into(),
+        format: Some("DIM".into()),
+        relative_path: PathBuf::from("x.dat"),
+        already_ticked: false,
+    };
+    let coverage = CatalogueCoverage {
+        entries: 3_150,
+        files_by_format: [("dim".to_string(), 3_026), ("img".to_string(), 24)].into(),
+    };
+    let line = offer_summary(&offer, Some(&coverage));
+    assert!(line.contains("Sharp X68000 games [DIM]"), "{line}");
+    assert!(
+        line.contains("3150 entries (.dim x 3026, .img x 24)"),
+        "{line}"
+    );
+    assert!(
+        line.contains("only files of those formats can be verified"),
+        "{line}"
+    );
+    assert!(line.contains("tick its group below"), "{line}");
+    assert!(offer_summary(&offer, None).contains("entry counts unavailable"));
+}

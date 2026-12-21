@@ -1015,7 +1015,16 @@ pub const PLATFORMS: &[Platform] = &[
     Platform {
         id: "Dragon / Tandy CoCo",
         display_name: "Dragon / Tandy CoCo",
-        folder_aliases: &[],
+        // The folder names real collections use for Dragon 32/64 sets
+        // (`dragon-32-slash-64`, `Dragon 32`, `Dragon 64`), in the same
+        // letters-and-digits-only form every other alias here takes.
+        folder_aliases: &[
+            "dragon",
+            "dragon32",
+            "dragon64",
+            "dragon3264",
+            "dragon32slash64",
+        ],
         filename_aliases: &[],
         // Ordinary CAS evidence is deliberately family-level. It does not
         // identify a Dragon/CoCo machine variant, so no extension or magic
