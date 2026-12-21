@@ -668,5 +668,95 @@ pub fn export_save(
     Ok(target)
 }
 
+// ---------------------------------------------------------------------------
+// Every xemu's drive, read only while xemu is closed
+// ---------------------------------------------------------------------------
+
+use crate::save_snapshots::SaveArtifactType;
+use crate::save_snapshots::tree_restore::safety::{
+    DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider, ResolvedSaveGame,
+};
+
+/// The binding the process scan is asked about for one drive: any xemu
+/// running, or any program holding the drive open, keeps it unread.
+pub fn drive_binding(drive: &Path) -> DirectorySaveBinding {
+    DirectorySaveBinding {
+        game: ResolvedSaveGame::Unique("xbox hard drive".into()),
+        emulator: "xemu".into(),
+        profile: drive.to_string_lossy().into_owned(),
+        artifact_type: SaveArtifactType::Other,
+    }
+}
+
+/// One drive and what is on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveSaves {
+    pub drive: PathBuf,
+    /// The xemu installations that use this drive (profile ids), the one
+    /// Play uses first when it is among them.
+    pub used_by: Vec<String>,
+    /// Whether Play's xemu uses this drive.
+    pub in_use_by_play: bool,
+    /// The saves, or why they were not read (in plain words).
+    pub listing: Result<DriveListing, String>,
+}
+
+/// The saves on every xemu drive in `drives` ((profile id, drive), the one
+/// Play uses first). Each drive is read once, and only after the process
+/// scan proves no xemu is running and nothing holds it open.
+pub fn saves_on_drives(
+    drives: &[(String, PathBuf)],
+    play_profile: Option<&str>,
+    observer: &dyn QuiescenceProvider,
+) -> Vec<DriveSaves> {
+    let mut out: Vec<DriveSaves> = Vec::new();
+    for (profile, drive) in drives {
+        if let Some(known) = out.iter_mut().find(|d| d.drive == *drive) {
+            known.used_by.push(profile.clone());
+            known.in_use_by_play |= play_profile == Some(profile.as_str());
+            continue;
+        }
+        let listing = match observer.observe(&drive_binding(drive)) {
+            EmulatorQuiescence::Closed => list_saves(drive).map_err(|e| e.to_string()),
+            EmulatorQuiescence::Running => Err(
+                "xemu is running. Close it to see the saves on this drive; EmuWiz never reads a drive xemu is using."
+                    .into(),
+            ),
+            EmulatorQuiescence::CardInUse => Err(
+                "Another program has this drive open. Close it to see the saves on this drive."
+                    .into(),
+            ),
+            EmulatorQuiescence::Unknown => Err(
+                "EmuWiz could not confirm xemu is closed, so this drive was not read.".into(),
+            ),
+        };
+        out.push(DriveSaves {
+            drive: drive.clone(),
+            used_by: vec![profile.clone()],
+            in_use_by_play: play_profile == Some(profile.as_str()),
+            listing,
+        });
+    }
+    out
+}
+
+/// The saves on `drives` that belong to the game with this verified Xbox
+/// title ID: the console names each game's save folder after its title ID.
+pub fn saves_for_title<'a>(
+    drives: &'a [DriveSaves],
+    title_id: &str,
+) -> Vec<(&'a DriveSaves, &'a XboxSave)> {
+    drives
+        .iter()
+        .filter_map(|d| d.listing.as_ref().ok().map(|l| (d, l)))
+        .flat_map(|(d, l)| {
+            l.saves
+                .iter()
+                .filter(move |s| s.title_id.eq_ignore_ascii_case(title_id))
+                .map(move |s| (d, s))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

@@ -726,6 +726,10 @@ impl EmulatorIdentity {
                     "org.ppsspp.PPSSPP",
                     &["ppsspp"],
                 ),
+                // xemu keeps its virtual hard drive open and writes it while
+                // it runs: the drive is never read for saves meanwhile.
+                // `xemu-kvm` is the owner's preferred build.
+                "xemu" => (&["xemu", "xemu-kvm"], "app.xemu.xemu", &["xemu"]),
                 // Computer emulators that write a kept disk in place. Names
                 // as measured on a running instance of each (2026-12-05,
                 // owner instruction on process identity): native packages of

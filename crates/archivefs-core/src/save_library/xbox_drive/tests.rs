@@ -348,3 +348,39 @@ fn xbx_metadata_is_read_as_utf16_or_plain_text() {
     );
     assert_eq!(meta_value(b"Other=1", "Name"), None);
 }
+
+struct Sees(EmulatorQuiescence);
+impl QuiescenceProvider for Sees {
+    fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        assert_eq!(binding.emulator, "xemu");
+        self.0
+    }
+}
+
+/// Two xemu installations sharing one drive list it once; a running xemu
+/// (or one EmuWiz cannot rule out) keeps every drive unread.
+#[test]
+fn every_xemu_drive_is_read_once_and_never_while_xemu_runs() {
+    let temp = tempdir().unwrap();
+    let image = temp.path().join("xbox_hdd.qcow2");
+    console_drive().0.qcow2(&image, |_, _| {});
+    let drives = vec![
+        ("flatpak".to_string(), image.clone()),
+        ("xemu-kvm".to_string(), image.clone()),
+    ];
+    let found = saves_on_drives(&drives, Some("xemu-kvm"), &Sees(EmulatorQuiescence::Closed));
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].used_by,
+        vec!["flatpak".to_string(), "xemu-kvm".to_string()]
+    );
+    assert!(found[0].in_use_by_play);
+    let halo = saves_for_title(&found, "4d530004");
+    assert_eq!(halo.len(), 1);
+    assert_eq!(halo[0].1.save_name.as_deref(), Some("Campaign"));
+    assert!(saves_for_title(&found, "41560017").is_empty());
+    for state in [EmulatorQuiescence::Running, EmulatorQuiescence::Unknown] {
+        let found = saves_on_drives(&drives, None, &Sees(state));
+        assert!(found[0].listing.is_err(), "{state:?}");
+    }
+}
