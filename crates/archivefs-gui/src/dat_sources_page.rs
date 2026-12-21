@@ -5778,6 +5778,10 @@ impl DatSourcesPageState {
                 for id in old_pack_ids {
                     let _ = self.draft.remove(&id);
                 }
+                let mut name_counts = std::collections::BTreeMap::<String, usize>::new();
+                for source in &report.import.accepted {
+                    *name_counts.entry(source.system_name.clone()).or_default() += 1;
+                }
                 for source in report.import.accepted {
                     if self
                         .draft
@@ -5787,12 +5791,18 @@ impl DatSourcesPageState {
                     {
                         continue;
                     }
+                    let name =
+                        archivefs_core::identity_source::no_intro::pack_catalogue_display_name(
+                            &source.system_name,
+                            source.upstream_version.as_deref(),
+                            name_counts.get(&source.system_name).copied().unwrap_or(0) > 1,
+                        );
                     let entry = DatSourceEntry {
-                        display_name: format!("No-Intro: {}", source.system_name),
+                        display_name: name.clone(),
                         origin: Some("browser-assisted No-Intro pack import".to_string()),
                         ..DatSourceEntry::new(
                             self.draft.suggest_id(&source.artifact_path),
-                            format!("No-Intro: {}", source.system_name),
+                            name,
                             source.artifact_path,
                             DatSourceKind::File,
                         )
@@ -5840,6 +5850,10 @@ impl DatSourcesPageState {
                 for id in old_pack_ids {
                     let _ = self.draft.remove(&id);
                 }
+                let mut name_counts = std::collections::BTreeMap::<String, usize>::new();
+                for source in &report.import.accepted {
+                    *name_counts.entry(source.system_name.clone()).or_default() += 1;
+                }
                 for source in report.import.accepted {
                     if self
                         .draft
@@ -5849,12 +5863,18 @@ impl DatSourcesPageState {
                     {
                         continue;
                     }
+                    let name =
+                        archivefs_core::identity_source::no_intro::pack_catalogue_display_name(
+                            &source.system_name,
+                            source.upstream_version.as_deref(),
+                            name_counts.get(&source.system_name).copied().unwrap_or(0) > 1,
+                        );
                     let entry = DatSourceEntry {
-                        display_name: format!("No-Intro: {}", source.system_name),
+                        display_name: name.clone(),
                         origin: Some("browser-assisted No-Intro pack import".to_string()),
                         ..DatSourceEntry::new(
                             self.draft.suggest_id(&source.artifact_path),
-                            format!("No-Intro: {}", source.system_name),
+                            name,
                             source.artifact_path,
                             DatSourceKind::File,
                         )
@@ -6190,6 +6210,48 @@ impl DatSourcesPageState {
             );
             return;
         }
+        // The same release imported again (or an updated one) is recognised by
+        // the exact content of its catalogues, so a re-import never registers
+        // the same data twice and an update keeps what the user had ticked.
+        use archivefs_core::dat::tosec_release_pack::suggest::{PackRelation, compare_pack_dats};
+        let mut inherited = BTreeSet::new();
+        let mut update_note = None;
+        for pack in &self.tosec_packs {
+            match compare_pack_dats(&inventory.dats, &pack.dats) {
+                PackRelation::Identical => {
+                    self.tosec_action_error = Some(format!(
+                        "Nothing to update: this is the same release as the pack you already have ({} catalogues, identical content). Your catalogues are unchanged.",
+                        pack.dats.len()
+                    ));
+                    return;
+                }
+                PackRelation::Update {
+                    unchanged,
+                    changed,
+                    added,
+                    removed,
+                } => {
+                    let groups: BTreeSet<_> = inventory
+                        .dats
+                        .iter()
+                        .map(archivefs_core::dat::tosec_release_pack::TosecPackDat::selection_key)
+                        .collect();
+                    inherited.extend(
+                        pack.selections
+                            .iter()
+                            .filter(|k| groups.contains(*k))
+                            .cloned(),
+                    );
+                    update_note = Some(format!(
+                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. Your previous choices were kept and the older pack stays until you remove it."
+                    ));
+                }
+                PackRelation::Unrelated => {}
+            }
+        }
+        if update_note.is_some() {
+            self.update_all.pack_update_note = update_note;
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -6199,7 +6261,7 @@ impl DatSourcesPageState {
             pack_id: inventory.pack_id,
             root_path: inventory.pack_root,
             imported_unix_seconds: now,
-            selections: BTreeSet::new(),
+            selections: inherited,
             dats: inventory.dats,
         });
         next.sort_by(|left, right| left.pack_id.cmp(&right.pack_id));

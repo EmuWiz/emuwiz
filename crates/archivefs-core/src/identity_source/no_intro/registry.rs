@@ -224,6 +224,34 @@ fn not_no_intro_memo() -> &'static std::sync::Mutex<std::collections::HashSet<Fi
 /// The `origin` the No-Intro pack import writes for each catalogue.
 const PACK_IMPORT_ORIGIN: &str = "browser-assisted No-Intro pack import";
 
+/// Separates a pack catalogue's system name from its release label when two
+/// catalogues of one pack share a system name (for example a dated release and
+/// a numbered release of the same system). Everything before it is the
+/// catalogue's own header name.
+const VERSION_SEPARATOR: &str = " \u{b7} release ";
+
+/// The registry name for a catalogue imported from a No-Intro pack. When the
+/// pack holds more than one catalogue for the same system, the release label
+/// is appended so the entries can be told apart in the list.
+pub fn pack_catalogue_display_name(
+    system_name: &str,
+    upstream_version: Option<&str>,
+    shares_name_with_another: bool,
+) -> String {
+    match upstream_version.filter(|v| shares_name_with_another && !v.trim().is_empty()) {
+        Some(version) => format!("No-Intro: {system_name}{VERSION_SEPARATOR}{version}"),
+        None => format!("No-Intro: {system_name}"),
+    }
+}
+
+/// The catalogue's own header system name inside a registry name made by
+/// [`pack_catalogue_display_name`] (without the "No-Intro: " prefix).
+fn system_name_of(registry_suffix: &str) -> &str {
+    registry_suffix
+        .split_once(VERSION_SEPARATOR)
+        .map_or(registry_suffix, |(system, _)| system)
+}
+
 /// True only when this file catalogue's recorded, still-current header names
 /// one or more systems and none of them is `platform_id`. Anything unchecked,
 /// changed, unrecognised or multi-system is kept (never skipped on a guess).
@@ -246,7 +274,7 @@ fn header_names_other_systems(entry: &DatSourceEntry, platform_id: &str) -> bool
             let Some(name) = entry.display_name.strip_prefix("No-Intro: ") else {
                 return false;
             };
-            crate::dat::catalogue_recognition::recognise_catalogue(Some(name), None)
+            crate::dat::catalogue_recognition::recognise_catalogue(Some(system_name_of(name)), None)
         }
         _ => return false,
     };
@@ -302,4 +330,33 @@ pub fn no_intro_selection_fingerprint(
         }
     }
     hasher.finish()
+}
+
+#[cfg(test)]
+mod pack_name_tests {
+    use super::*;
+
+    #[test]
+    fn same_system_catalogues_get_their_release_label_and_still_recognise() {
+        assert_eq!(
+            pack_catalogue_display_name("Commodore - Amiga", Some("20260817-003537"), false),
+            "No-Intro: Commodore - Amiga"
+        );
+        let a = pack_catalogue_display_name("Commodore - Amiga", Some("20260817-003537"), true);
+        let b = pack_catalogue_display_name("Commodore - Amiga", Some("#3157 + x072"), true);
+        assert_ne!(a, b);
+        assert_eq!(
+            system_name_of(a.strip_prefix("No-Intro: ").unwrap()),
+            "Commodore - Amiga"
+        );
+        assert_eq!(
+            system_name_of(b.strip_prefix("No-Intro: ").unwrap()),
+            "Commodore - Amiga"
+        );
+        // No label to add: the plain name is kept.
+        assert_eq!(
+            pack_catalogue_display_name("Commodore - Amiga", None, true),
+            "No-Intro: Commodore - Amiga"
+        );
+    }
 }

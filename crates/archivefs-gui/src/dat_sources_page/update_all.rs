@@ -33,6 +33,8 @@ pub(crate) struct CoverageRow {
 pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
+    /// Set by a pack import that recognised an updated release; folded into the notice.
+    pub(super) pack_update_note: Option<String>,
     pub(super) coverage: Vec<CoverageRow>,
     /// The recommended-catalogues preview is showing, waiting for a Confirm.
     pub(super) confirm_recommended: bool,
@@ -529,7 +531,7 @@ impl DatSourcesPageState {
             archivefs_core::dat::tosec_release_pack::suggest::suggest_selection(&pack.dats, &owned);
         let total = pack.dats.len();
         let systems: BTreeSet<String> = suggested.iter().map(|k| k.system.clone()).collect();
-        pack.selections = suggested.clone();
+        pack.selections.extend(suggested.iter().cloned());
         if archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
             .is_err()
         {
@@ -537,6 +539,7 @@ impl DatSourcesPageState {
         }
         self.tosec_packs = next;
         let dirty = self.is_dirty();
+        let update_note = self.update_all.pack_update_note.take();
         self.update_all.pack_notice = Some(if suggested.is_empty() {
             format!(
                 "Imported {total} TOSEC catalogues. None match the systems in your library, so none are ticked; tick any you want below."
@@ -548,6 +551,9 @@ impl DatSourcesPageState {
                 systems.into_iter().collect::<Vec<_>>().join(", ")
             )
         });
+        if let (Some(note), Some(notice)) = (update_note, self.update_all.pack_notice.as_mut()) {
+            notice.insert_str(0, &format!("{note} "));
+        }
         if !suggested.is_empty() {
             self.stage_tosec_selection(&pack_id);
             // Say honestly whether staging happened.
