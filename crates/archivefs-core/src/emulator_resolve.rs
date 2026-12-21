@@ -357,6 +357,13 @@ fn emulator_named(id: &str) -> Option<InventoryEmulator> {
         Beebjit,
         Cemu,
         Amiberry,
+        Mesen,
+        Mgba,
+        Vita3k,
+        Xenia,
+        Eden,
+        Rmg,
+        MelonDs,
     ]
     .into_iter()
     .find(|e| e.label().eq_ignore_ascii_case(id))
@@ -561,8 +568,91 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
         &flatpaks,
         &package_owner,
         &appimages,
-        &appimage_declared_version,
+        &cached_appimage_version,
     );
+}
+
+const VERSION_CACHE_FILE: &str = "emulator_version_cache.json";
+const VERSION_CACHE_MAX: usize = 256;
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+struct VersionCache {
+    entries: std::collections::BTreeMap<String, CacheEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+struct CacheEntry {
+    size: u64,
+    mtime: u64,
+    version: Option<String>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let m = fs::metadata(path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((m.len(), mtime))
+}
+
+/// `compute` for one AppImage, remembered on disk until the file's size or
+/// modification time changes (so a page open never re-reads every AppImage).
+/// A missing or damaged cache just means computing again.
+fn cached_version_with(
+    cache_file: Option<&Path>,
+    path: &Path,
+    compute: &dyn Fn(&Path) -> Option<String>,
+) -> Option<String> {
+    let stamp = file_stamp(path);
+    let key = path.to_string_lossy().into_owned();
+    let mut cache: VersionCache = cache_file
+        .and_then(|f| fs::read(f).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if let (Some((size, mtime)), Some(hit)) = (stamp, cache.entries.get(&key))
+        && hit.size == size
+        && hit.mtime == mtime
+    {
+        return hit.version.clone();
+    }
+    let version = compute(path);
+    if let (Some((size, mtime)), Some(file)) = (stamp, cache_file) {
+        cache.entries.insert(
+            key,
+            CacheEntry {
+                size,
+                mtime,
+                version: version.clone(),
+            },
+        );
+        while cache.entries.len() > VERSION_CACHE_MAX {
+            let Some(first) = cache.entries.keys().next().cloned() else {
+                break;
+            };
+            cache.entries.remove(&first);
+        }
+        if let Some(dir) = file.parent()
+            && fs::create_dir_all(dir).is_ok()
+            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+            && let Ok(bytes) = serde_json::to_vec(&cache)
+        {
+            use std::io::Write;
+            if tmp.write_all(&bytes).is_ok() {
+                let _ = tmp.persist(file);
+            }
+        }
+    }
+    version
+}
+
+fn cached_appimage_version(path: &Path) -> Option<String> {
+    let file = crate::app_dirs::data_dir()
+        .ok()
+        .map(|d| d.join(VERSION_CACHE_FILE));
+    cached_version_with(file.as_deref(), path, &appimage_declared_version)
 }
 
 /// The newest version the distribution's own repositories offer for
@@ -955,5 +1045,36 @@ mod tests {
         }
         assert_eq!(appimage_declared_version(&fake), None);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_version_is_read_once_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("X.AppImage");
+        fs::write(&image, b"one").unwrap();
+        let cache = dir.path().join("cache.json");
+        let calls = std::cell::Cell::new(0);
+        let compute = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Some("1.2.3".to_string())
+        };
+        assert_eq!(
+            cached_version_with(Some(&cache), &image, &compute).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            cached_version_with(Some(&cache), &image, &compute).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(calls.get(), 1);
+        fs::write(&image, b"a different, larger file").unwrap();
+        cached_version_with(Some(&cache), &image, &compute);
+        assert_eq!(calls.get(), 2);
+        fs::write(&cache, b"{ damaged").unwrap();
+        assert_eq!(
+            cached_version_with(Some(&cache), &image, &compute).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(calls.get(), 3);
     }
 }

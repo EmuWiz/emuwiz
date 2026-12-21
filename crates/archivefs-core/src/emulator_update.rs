@@ -2525,6 +2525,19 @@ pub fn upstream_release_url(emulator: InventoryEmulator) -> Option<&'static str>
         InventoryEmulator::Cemu => {
             Some("https://api.github.com/repos/cemu-project/Cemu/releases/latest")
         }
+        InventoryEmulator::Vita3k | InventoryEmulator::Xenia | InventoryEmulator::Eden => None,
+        InventoryEmulator::Mesen => {
+            Some("https://api.github.com/repos/SourMesen/Mesen2/releases/latest")
+        }
+        InventoryEmulator::Mgba => {
+            Some("https://api.github.com/repos/mgba-emu/mgba/releases/latest")
+        }
+        InventoryEmulator::Rmg => {
+            Some("https://api.github.com/repos/Rosalie241/RMG/releases/latest")
+        }
+        InventoryEmulator::MelonDs => {
+            Some("https://api.github.com/repos/melonDS-emu/melonDS/releases/latest")
+        }
         InventoryEmulator::Amiberry => {
             Some("https://api.github.com/repos/BlitterStudio/amiberry/releases/latest")
         }

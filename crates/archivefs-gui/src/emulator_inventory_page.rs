@@ -643,6 +643,13 @@ fn update_artifact(
         InventoryEmulator::Beebjit => "beebjit",
         InventoryEmulator::Cemu => "cemu",
         InventoryEmulator::Amiberry => "amiberry",
+        InventoryEmulator::Mesen => "mesen",
+        InventoryEmulator::Mgba => "mgba",
+        InventoryEmulator::Vita3k => "vita3k",
+        InventoryEmulator::Xenia => "xenia",
+        InventoryEmulator::Eden => "eden",
+        InventoryEmulator::Rmg => "rmg",
+        InventoryEmulator::MelonDs => "melonds",
     };
     let spec = emulator_download_spec(id).ok_or_else(|| {
         "No official artifact resolver is configured for this emulator.".to_string()
