@@ -61,6 +61,20 @@ fn the_weekly_switch_and_counts_cover_every_configured_source() {
     assert_eq!(counts.missing, 2, "{counts:?}");
     assert_eq!(counts.failed, 0);
 
+    // An installed catalogue that was never checked is "not checked yet",
+    // never "up to date": currency is unknown until a provider check says so.
+    let mut installed = view.redump_bios_rows[0].clone();
+    installed.configured = true;
+    installed.installed = true;
+    installed.status = ManagedDatStatusView::Idle;
+    let counts = count_catalogues([&installed]);
+    assert_eq!(counts.installed, 1);
+    assert_eq!(counts.unchecked, 1, "{counts:?}");
+    assert_eq!(counts.up_to_date, 0, "{counts:?}");
+    installed.status = ManagedDatStatusView::UpToDate;
+    let counts = count_catalogues([&installed]);
+    assert_eq!((counts.up_to_date, counts.unchecked), (1, 0));
+
     page.set_all_update_policy(true);
     let view = page.view();
     assert!(

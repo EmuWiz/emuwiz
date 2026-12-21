@@ -40,6 +40,7 @@ pub mod archive_mounts;
 pub mod audit;
 pub mod authority;
 pub mod auto_catalogues;
+pub mod pack_detect;
 pub mod auto_identify;
 pub mod bulk_verify;
 pub mod catalogue_recognition;

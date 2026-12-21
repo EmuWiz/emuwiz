@@ -19,7 +19,10 @@ type Staged = Result<(TosecManagedCandidate, tosec::TosecSnapshotPreview), Strin
 
 pub(super) enum TosecJobResult {
     Prepared(Result<Prepared, String>),
-    Staged { from_import: bool, result: Staged },
+    Staged {
+        from_import: bool,
+        result: Box<Staged>,
+    },
 }
 
 pub(super) struct RunningTosecJob {
@@ -60,7 +63,7 @@ fn prepare_pack(
     })
 }
 
-impl DatSourcesPage {
+impl DatSourcesPageState {
     /// Starts a one-step pack import (a ZIP or an extracted folder) off the
     /// window thread.
     pub(super) fn start_pack_import(&mut self, source: PathBuf) {
@@ -189,7 +192,7 @@ impl DatSourcesPage {
                 })();
                 let _ = sender.send(TosecJobResult::Staged {
                     from_import,
-                    result,
+                    result: Box::new(result),
                 });
             });
         if spawned.is_err() {
@@ -246,7 +249,7 @@ impl DatSourcesPage {
                 from_import,
                 result,
             } => {
-                match result {
+                match *result {
                     Ok((candidate, preview)) => {
                         self.tosec_managed_preview = Some(TosecManagedPreviewView {
                             release_identifier: preview.release_identifier,
@@ -258,10 +261,8 @@ impl DatSourcesPage {
                             revision_comparison: preview.revision_comparison,
                         });
                         self.tosec_managed_staged = Some(candidate);
-                        if from_import {
-                            if let Some(notice) = self.update_all.pack_notice.as_mut() {
-                                notice.push_str(" They are staged and ready to activate.");
-                            }
+                        if from_import && let Some(notice) = self.update_all.pack_notice.as_mut() {
+                            notice.push_str(" They are staged and ready to activate.");
                         }
                     }
                     Err(error) => {

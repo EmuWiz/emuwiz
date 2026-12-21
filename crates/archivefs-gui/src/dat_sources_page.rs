@@ -135,6 +135,7 @@ mod custom;
 mod family_status_panel;
 mod libretro_card;
 mod native_verification;
+mod pack_autodetect;
 mod pack_check;
 mod platform_corrections_panel;
 mod save_result;
@@ -3596,6 +3597,10 @@ pub(crate) struct DatSourcesPageState {
     mame_replacement_job: Option<RunningMameReplacementJob>,
     /// A TOSEC pack import/staging running on its own worker thread.
     tosec_job: Option<tosec_job::RunningTosecJob>,
+    /// The once-per-session look at Downloads for a freshly downloaded pack.
+    pack_detect: Option<Receiver<Vec<archivefs_core::dat::pack_detect::DetectedPack>>>,
+    pack_detect_started: bool,
+    pack_detect_pending: Vec<archivefs_core::dat::pack_detect::DetectedPack>,
     mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Decides whether a symlinked ROM may be followed while hashing, exactly
     /// as it does everywhere else in the build.
@@ -3940,6 +3945,9 @@ impl DatSourcesPageState {
             job: None,
             mame_replacement_job: None,
             tosec_job: None,
+            pack_detect: None,
+            pack_detect_started: false,
+            pack_detect_pending: Vec::new(),
             mame_replacement_candidate: None,
             trusted,
             library_folders,
@@ -4486,6 +4494,12 @@ impl DatSourcesPageState {
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
         changed |= self.poll_tosec_job();
+        self.start_pack_detect_once();
+        changed |= self.poll_pack_detect();
+        if !self.pack_detect_pending.is_empty() && !self.is_busy() {
+            let pending = std::mem::take(&mut self.pack_detect_pending);
+            changed |= self.act_on_detected_packs(pending);
+        }
         // Surface (and reconcile) interrupted transactions so the recovery
         // banner appears as soon as the page is entered, and again whenever
         // the journal folder changes. Re-reading and re-parsing every journal
@@ -6241,7 +6255,8 @@ impl DatSourcesPageState {
         for pack in &self.tosec_packs {
             match compare_pack_dats(&inventory.dats, &pack.dats) {
                 PackRelation::Identical => {
-                    self.tosec_action_error = Some(format!(
+                    // Not a failure: the pack is already installed.
+                    self.update_all.pack_notice = Some(format!(
                         "Nothing to update: this is the same release as the pack you already have ({} catalogues, identical content). Your catalogues are unchanged.",
                         pack.dats.len()
                     ));

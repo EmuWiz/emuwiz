@@ -59,6 +59,9 @@ pub(crate) struct CatalogueCounts {
     pub(crate) installed: usize,
     pub(crate) up_to_date: usize,
     pub(crate) outdated: usize,
+    /// Installed, but no check against the provider has produced a result:
+    /// whether it is current is unknown, and is never shown as current.
+    pub(crate) unchecked: usize,
     pub(crate) missing: usize,
     pub(crate) failed: usize,
 }
@@ -81,6 +84,7 @@ pub(crate) fn count_catalogues<'a>(
             ManagedDatStatusView::Failed { .. }
             | ManagedDatStatusView::Offline
             | ManagedDatStatusView::RateLimited { .. } => counts.failed += 1,
+            _ if row.installed => counts.unchecked += 1,
             _ => {}
         }
     }
@@ -646,16 +650,20 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         ui.weak("Only the lists EmuWiz can fetch itself are counted here. Lists you imported by hand are counted below.");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
-                ("downloaded", counts.installed),
-                ("up to date", counts.up_to_date),
-                ("outdated", counts.outdated),
-                ("not downloaded yet", counts.missing),
-                ("failed", counts.failed),
+                ("installed", counts.installed),
+                ("confirmed up to date", counts.up_to_date),
+                ("update available", counts.outdated),
+                ("not checked yet", counts.unchecked),
+                ("not installed yet", counts.missing),
+                ("could not be checked", counts.failed),
             ] {
                 ui.label(format!("{value} {label}"));
                 ui.separator();
             }
         });
+        if counts.unchecked > 0 {
+            ui.weak("\"Confirmed up to date\" appears only after a check against the provider. Until then a catalogue is installed and working, but whether it is the newest is not known.");
+        }
         ui.horizontal_wrapped(|ui| {
             let can_run = !view.background_busy
                 && view.managed_load_error.is_none()
