@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use archivefs_core::patch_manager::{
-    EXPLORE_MAME, KnownAccess, KnownDiscovery, KnownFit, KnownGap, KnownTier,
+    EXPLORE_MAME, KnownAccess, KnownDiscovery, KnownExploration, KnownFit, KnownGap, KnownTier,
 };
 
 use super::library::Game;
@@ -108,6 +108,8 @@ impl Way {
 pub(super) enum Standing {
     /// Tested here, and EmuWiz can start it or add its code.
     Working,
+    /// The same, but only part of what it leads to was seen working, or none yet.
+    Partly,
     /// Tested here; the player does it by hand.
     Steps,
     /// Published, reported or suspected: nobody here has made it work.
@@ -128,7 +130,14 @@ impl Standing {
         } else if explorable(entry)
             || archivefs_core::cheat_finder::code_export::not_offered(entry).is_none()
         {
-            Self::Working
+            // The emulator-verified ones were watched working in the test host.
+            if entry.exploration_level() == KnownExploration::Verified
+                || entry.exploration.is_empty() && entry.verification == "emulator_verified"
+            {
+                Self::Working
+            } else {
+                Self::Partly
+            }
         } else {
             Self::Steps
         }
@@ -137,6 +146,7 @@ impl Standing {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Working => "Tested and working",
+            Self::Partly => "Partly tested",
             Self::Steps => "Tested: follow the steps",
             Self::NotTested => "Not tested",
             Self::NotSupported => "Not supported yet",
@@ -148,7 +158,7 @@ impl Standing {
         match self {
             Self::Working => Chip::Good,
             Self::Steps => Chip::Neutral,
-            Self::NotTested => Chip::Attention,
+            Self::Partly | Self::NotTested => Chip::Attention,
             Self::NotSupported => Chip::Problem,
         }
     }
@@ -406,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn every_discovery_has_one_plain_standing_and_only_tested_ones_say_working() {
+    fn every_discovery_has_one_plain_standing_and_only_proven_ones_say_working() {
         let base = |more: serde_json::Value| {
             let mut json = serde_json::json!({
                 "id": "a", "system": "Sega - Mega Drive - Genesis", "game": "Zed (USA)",
@@ -421,7 +431,12 @@ mod tests {
             }
             Standing::of(&serde_json::from_value(json).unwrap())
         };
-        assert_eq!(base(serde_json::json!({})), Standing::Working);
+        let seen = serde_json::json!({"exploration": "verified"});
+        assert_eq!(base(seen), Standing::Working);
+        for part in ["partly", "not_reproduced", "untested", ""] {
+            let part = serde_json::json!({"exploration": part});
+            assert_eq!(base(part), Standing::Partly);
+        }
         assert_eq!(base(serde_json::json!({"launch": null})), Standing::Steps);
         assert_eq!(
             base(serde_json::json!({"compat_issue": "The core cannot draw it"})),
