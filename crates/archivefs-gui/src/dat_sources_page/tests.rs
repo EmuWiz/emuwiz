@@ -10061,3 +10061,28 @@ fn recovery_list_is_re_read_only_when_the_journal_folder_changes() {
             .any(|t| t.transaction_id == "interrupted-stamp-test")
     );
 }
+
+#[test]
+fn a_journalled_pack_update_can_still_be_undone_after_a_restart() {
+    let fixture = Fixture::new();
+    assert!(
+        !fixture.page().view().pack_undo_available,
+        "nothing to undo yet"
+    );
+    let copy = fixture.write("config/dat_sources.toml.before-pack-update-42", "");
+    archivefs_core::dat::tosec_release_pack::write_pack_update_journal(
+        &archivefs_core::dat::tosec_release_pack::PackUpdateJournal {
+            new_pack_id: "new".into(),
+            older_packs: Vec::new(),
+            registry_copy: copy,
+            created_unix_seconds: 42,
+        },
+    )
+    .unwrap();
+    // A fresh page is what EmuWiz builds after it restarts.
+    let reopened = fixture.page();
+    assert!(
+        reopened.view().pack_undo_available,
+        "the recovery record on disk offers Undo after a restart"
+    );
+}

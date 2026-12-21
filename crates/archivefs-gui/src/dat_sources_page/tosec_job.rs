@@ -13,6 +13,7 @@ pub(super) struct Prepared {
     extracted: Option<PathBuf>,
     inventory: tosec::TosecPackInventory,
     owned: BTreeSet<String>,
+    owned_formats: super::update_all::OwnedFormats,
 }
 
 type Staged = Result<(TosecManagedCandidate, tosec::TosecSnapshotPreview), String>;
@@ -77,10 +78,12 @@ fn prepare_pack(
         Err(error) => return fail(error.to_string(), &extracted),
     };
     let owned = super::update_all::owned_platforms(database_path.as_deref());
+    let owned_formats = super::update_all::owned_formats(database_path.as_deref(), &owned);
     Ok(Prepared {
         extracted,
         inventory,
         owned,
+        owned_formats,
     })
 }
 
@@ -472,7 +475,12 @@ impl DatSourcesPageState {
                     .map(|p| p.pack_id.clone())
                     .find(|id| !before.contains(id));
                 match new_id {
-                    Some(pack_id) => self.finish_pack_import(pack_id, prepared.owned, true),
+                    Some(pack_id) => self.finish_pack_import(
+                        pack_id,
+                        prepared.owned,
+                        &prepared.owned_formats,
+                        true,
+                    ),
                     None => {
                         if let Some(folder) = prepared.extracted {
                             let _ = std::fs::remove_dir_all(folder);

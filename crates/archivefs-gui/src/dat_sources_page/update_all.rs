@@ -561,7 +561,8 @@ impl DatSourcesPageState {
             return;
         };
         let owned = owned_platforms(self.database_path.as_deref());
-        self.finish_pack_import(pack_id, owned, false);
+        let formats = owned_formats(self.database_path.as_deref(), &owned);
+        self.finish_pack_import(pack_id, owned, &formats, false);
     }
 
     /// Everything after a pack is registered: tick the groups suggested for
@@ -571,14 +572,19 @@ impl DatSourcesPageState {
         &mut self,
         pack_id: String,
         owned: BTreeSet<String>,
+        owned_formats: &OwnedFormats,
         stage_in_background: bool,
     ) {
         let mut next = self.tosec_packs.clone();
         let Some(pack) = next.iter_mut().find(|p| p.pack_id == pack_id) else {
             return;
         };
-        let suggested =
-            archivefs_core::dat::tosec_release_pack::suggest::suggest_selection(&pack.dats, &owned);
+        let (suggested, left_out) =
+            archivefs_core::dat::tosec_release_pack::suggest::suggest_selection_for_formats(
+                &pack.dats,
+                &owned,
+                &|platform| owned_formats.get(platform).cloned().unwrap_or_default(),
+            );
         let total = pack.dats.len();
         let systems: BTreeSet<String> = suggested.iter().map(|k| k.system.clone()).collect();
         pack.selections.extend(suggested.iter().cloned());
@@ -601,6 +607,15 @@ impl DatSourcesPageState {
                 systems.into_iter().collect::<Vec<_>>().join(", ")
             )
         });
+        if !left_out.is_empty()
+            && let Some(notice) = self.update_all.pack_notice.as_mut()
+        {
+            let labels: Vec<String> = left_out.iter().map(|key| key.label()).collect();
+            notice.push_str(&format!(
+                " Not ticked because none of your files for that system are in its formats: {}.",
+                labels.join(", ")
+            ));
+        }
         if let (Some(note), Some(notice)) = (update_note, self.update_all.pack_notice.as_mut()) {
             notice.insert_str(0, &format!("{note} "));
         }
@@ -969,6 +984,34 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
 mod tests;
 
 /// The platforms the person's library holds games for (read-only query).
+/// The lower-case formats of the person's files, by canonical platform.
+pub(super) type OwnedFormats = std::collections::BTreeMap<String, BTreeSet<String>>;
+
+/// The formats of the person's files for each owned platform, keyed by its
+/// canonical id (the existing format-aware acquisition rule,
+/// [`archivefs_core::dat::auto_catalogues::owned_formats`]). Reads the
+/// library index only, never a game file's content. Empty without a library.
+pub(super) fn owned_formats(
+    database_path: Option<&Path>,
+    owned: &BTreeSet<String>,
+) -> OwnedFormats {
+    let mut formats = OwnedFormats::new();
+    let Some(db) =
+        database_path.and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+    else {
+        return formats;
+    };
+    for platform in owned {
+        let canonical = archivefs_core::canonical_platform_for_alias(platform)
+            .unwrap_or(platform)
+            .to_string();
+        formats.entry(canonical).or_default().extend(
+            archivefs_core::dat::auto_catalogues::owned_formats(&db, platform),
+        );
+    }
+    formats
+}
+
 pub(super) fn owned_platforms(database_path: Option<&Path>) -> BTreeSet<String> {
     database_path
         .and_then(|path| archivefs_core::Database::open_read_only(path).ok())

@@ -552,3 +552,77 @@ fn an_extras_list_is_only_ever_used_after_the_persons_own_request() {
     state.note_extras_answer("other", "NES", Err("Not saved".into()));
     assert!(state.extras_applied.is_empty());
 }
+
+/// Acceptance harness, never run by CI: prints the identification counts of
+/// the library and catalogues EmuWiz would use, per system, as tab-separated
+/// lines. Refuses unless `EMUWIZ_ACCEPTANCE_COUNTS=1` and both
+/// `EMUWIZ_DATA_HOME` and `EMUWIZ_CONFIG_HOME` point inside
+/// `EMUWIZ_ACCEPTANCE_SCRATCH` (a disposable copy). Opens the library
+/// read-only and reads no game content.
+#[test]
+#[ignore = "acceptance harness: run by hand against a disposable copy"]
+fn acceptance_identification_counts() {
+    if std::env::var("EMUWIZ_ACCEPTANCE_COUNTS").as_deref() != Ok("1") {
+        return;
+    }
+    let scratch = std::fs::canonicalize(std::env::var("EMUWIZ_ACCEPTANCE_SCRATCH").unwrap())
+        .expect("scratch folder");
+    for name in ["EMUWIZ_DATA_HOME", "EMUWIZ_CONFIG_HOME"] {
+        let path = std::fs::canonicalize(std::env::var(name).unwrap()).expect(name);
+        assert!(
+            path.starts_with(&scratch),
+            "{name} is outside the scratch copy"
+        );
+    }
+    let database = archivefs_core::default_database_path().unwrap();
+    assert!(
+        std::fs::canonicalize(&database)
+            .unwrap()
+            .starts_with(&scratch)
+    );
+    let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot().unwrap();
+    let started = std::time::Instant::now();
+    let counts =
+        archivefs_core::dat::collection_counts::collection_counts(&database, snapshot.inputs())
+            .unwrap();
+    println!("COUNTS_SECONDS\t{:.2}", started.elapsed().as_secs_f64());
+    let conn = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let probable: i64 = conn
+        .query_row(
+            "SELECT count(DISTINCT archive_id) FROM library_dat_identities WHERE verification_state = 'probable'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    println!("PROBABLE_GAMES\t{probable}");
+    println!(
+        "system\tgames\tverified\tunconfirmed\tnot_listed\tunsettled\tneeds_choice\trecheck\tready\tno_catalogue\twaiting_other"
+    );
+    let line = |name: &str, b: &archivefs_core::dat::collection_counts::Buckets| {
+        let no_catalogue = b
+            .waiting
+            .get(&archivefs_core::dat::collection_counts::WaitingFor::Catalogue)
+            .copied()
+            .unwrap_or(0);
+        println!(
+            "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{no_catalogue}\t{}",
+            b.current_games,
+            b.verified,
+            b.verified_unconfirmed,
+            b.checked_no_match,
+            b.checked_unsettled,
+            b.needs_choice,
+            b.needs_checking_again,
+            b.ready_to_check,
+            b.waiting_total() - no_catalogue
+        );
+    };
+    line("ALL", &counts.all);
+    for (system, buckets) in &counts.by_system {
+        line(system, buckets);
+    }
+}

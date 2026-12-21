@@ -60,6 +60,62 @@ pub fn suggest_selection(
         .collect()
 }
 
+/// The lower-case file formats a TOSEC catalogue name declares (`[ADF]`,
+/// `[DSK, WOZ]`), empty when its name gives none.
+pub fn catalogue_formats(raw_catalogue_name: &str) -> BTreeSet<String> {
+    catalogue_format(raw_catalogue_name)
+        .map(|label| {
+            label
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|part| !part.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// [`suggest_selection`] with the format dimension: a suggested group is kept
+/// only when one of its catalogues can match a kind of file the person has
+/// for that system. `owned_formats` gives the lower-case formats of the
+/// person's files of a canonical platform (as
+/// [`crate::dat::auto_catalogues::owned_formats`] finds them); an empty set
+/// means the formats are not known and the system decides alone. A catalogue
+/// whose name declares no format may list any kind of file and is kept.
+/// Returns the groups to tick and the ones left out for their formats.
+pub fn suggest_selection_for_formats(
+    dats: &[TosecPackDat],
+    owned_platforms: &BTreeSet<String>,
+    owned_formats: &dyn Fn(&str) -> BTreeSet<String>,
+) -> (BTreeSet<TosecSelectionKey>, BTreeSet<TosecSelectionKey>) {
+    let suggested = suggest_selection(dats, owned_platforms);
+    let mut kept = BTreeSet::new();
+    let mut left_out = BTreeSet::new();
+    for key in suggested {
+        let platform = match platform_for_tosec_system(&key.system) {
+            PlatformForTosecSystem::Platform(platform) => platform,
+            _ => {
+                kept.insert(key);
+                continue;
+            }
+        };
+        let owned = owned_formats(platform);
+        let usable = owned.is_empty()
+            || dats
+                .iter()
+                .filter(|dat| dat.selection_key() == key)
+                .any(|dat| {
+                    let formats = catalogue_formats(&dat.raw_catalogue_name);
+                    formats.is_empty() || formats.iter().any(|f| owned.contains(f))
+                });
+        if usable {
+            kept.insert(key);
+        } else {
+            left_out.insert(key);
+        }
+    }
+    (kept, left_out)
+}
+
 /// A game catalogue a TOSEC pack holds for a system the person owns and that
 /// the person's saved list of the pack did not know about, so nothing could
 /// have been offered for it before the pack was re-read.
@@ -506,6 +562,25 @@ mod tests {
         assert_eq!(key.category, TosecFriendlyCategory::Games);
         // Nothing owned -> nothing suggested.
         assert!(suggest_selection(&inventory.dats, &BTreeSet::new()).is_empty());
+        // Formats: Archimedes floppies are kept for someone with .adf files,
+        // left out for someone whose Archimedes files are all hard-disk images.
+        let adf = |_: &str| -> BTreeSet<String> { ["adf".to_string()].into() };
+        let hdf = |_: &str| -> BTreeSet<String> { ["hdf".to_string()].into() };
+        let unknown = |_: &str| -> BTreeSet<String> { BTreeSet::new() };
+        let (kept, left) = suggest_selection_for_formats(&inventory.dats, &owned, &adf);
+        assert_eq!((kept.len(), left.len()), (1, 0));
+        let (kept, left) = suggest_selection_for_formats(&inventory.dats, &owned, &hdf);
+        assert_eq!(
+            (kept.len(), left.len()),
+            (0, 1),
+            "no owned format: not ticked"
+        );
+        let (kept, _) = suggest_selection_for_formats(&inventory.dats, &owned, &unknown);
+        assert_eq!(kept, suggested, "unknown formats: the system decides");
+        assert_eq!(
+            catalogue_formats("Apple II - Games - [DSK, WOZ] (TOSEC)"),
+            ["dsk".to_string(), "woz".to_string()].into()
+        );
         // Importing the same ZIP twice is refused, not merged.
         assert!(extract_pack_zip(&zip_path, &parent).is_err());
     }
