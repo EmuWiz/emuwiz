@@ -874,7 +874,7 @@ pub fn distribution_update_with(
     }
     if !stopped {
         return Err(format!(
-            "{emulator} may be running; close it before updating"
+            "{emulator} is running, or EmuWiz can't confirm it is closed; close it before updating"
         ));
     }
     let Some(route) = route else {
@@ -992,7 +992,7 @@ pub fn distribution_rollback_with(
         return Err("the saved update record is not valid; nothing was rolled back".into());
     }
     if !stopped {
-        return Err("the program may be running; close it before rolling back".into());
+        return Err("the program is running, or EmuWiz can't confirm it is closed; close it before rolling back".into());
     }
     let route = route.ok_or_else(|| {
         format!(
@@ -2410,6 +2410,99 @@ mod tests {
             ..with_rollback
         };
         assert!(!removes.may_install(true), "removals are never accepted");
+    }
+
+    // -- SAFETY CHECK: Flatpak "is it running" does not depend on /proc ------
+
+    /// A made-up /proc with a process whose exe link cannot be read (what
+    /// another user's or root's process looks like). `/proc` evidence for a
+    /// standalone program is therefore Unknown, and stays strict.
+    fn proc_with_unreadable_process() -> tempfile::TempDir {
+        let proc = tempfile::tempdir().unwrap();
+        let pid = proc.path().join("4242");
+        std::fs::create_dir_all(&pid).unwrap();
+        // Not a symlink: read_link fails, exactly as for an unreadable exe.
+        std::fs::write(pid.join("exe"), b"").unwrap();
+        proc
+    }
+
+    #[test]
+    fn an_unreadable_process_keeps_the_standalone_check_strict() {
+        let proc = proc_with_unreadable_process();
+        let program = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(
+            crate::emulator_update::probe_executable_quiescence_at(program.path(), proc.path()),
+            crate::emulator_update::QuiescenceEvidence::Unknown
+        );
+    }
+
+    #[test]
+    fn a_flatpak_update_asks_flatpak_not_proc_and_goes_ahead_when_it_is_not_running() {
+        // The unreadable process exists, yet the Flatpak route never looks at it.
+        let _proc = proc_with_unreadable_process();
+        let dir = tempfile::tempdir().unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        assert!(
+            flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+                .is_ok()
+        );
+        assert!(
+            fake.calls().iter().any(|l| l.starts_with("flatpak ps")),
+            "it asked Flatpak which apps are running"
+        );
+    }
+
+    #[test]
+    fn a_running_flatpak_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        fake.script
+            .lock()
+            .unwrap()
+            .retain(|(_, prefix, _)| prefix != "ps");
+        let fake = fake.on("flatpak", "ps", vec![Ok("app.x.Y\n".into())]);
+        let err = flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+            .unwrap_err();
+        assert!(err.contains("running"), "{err}");
+        assert!(!fake.calls().iter().any(|l| l.contains("update --user")));
+    }
+
+    #[test]
+    fn a_failed_flatpak_query_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        fake.script
+            .lock()
+            .unwrap()
+            .retain(|(_, prefix, _)| prefix != "ps");
+        let fake = fake.on("flatpak", "ps", vec![Err("no session".into())]);
+        assert!(
+            flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+                .is_err()
+        );
+        assert!(!fake.calls().iter().any(|l| l.contains("update --user")));
+    }
+
+    /// Reads real system processes (not a separate process space); changes
+    /// nothing. Run by hand: `--ignored`.
+    #[test]
+    #[ignore = "reads the real /proc and asks the real flatpak; read-only"]
+    fn real_processes_do_not_stop_the_flatpak_check() {
+        let unreadable = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+            })
+            .filter(|e| std::fs::read_link(e.path().join("exe")).is_err())
+            .count();
+        eprintln!("processes with an unreadable exe link: {unreadable}");
+        if let Ok(running) = flatpak_running(&SystemRunner, "org.example.NotInstalled") {
+            assert!(!running);
+        }
     }
 
     #[test]

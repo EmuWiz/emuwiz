@@ -217,7 +217,7 @@ impl std::fmt::Display for UpdateExecutionError {
             Self::TargetChanged(message) => write!(f, "undo refused, executable changed: {message}"),
             Self::BackupChanged(message) => write!(f, "undo refused, backup changed: {message}"),
             Self::QuiescenceUnknown => f.write_str(
-                "could not establish that the emulator is stopped; unknown is not treated as stopped",
+                "EmuWiz can't confirm the emulator is closed (some programs it is not allowed to look at could be hiding it). Close it and try again; nothing was changed",
             ),
             Self::Concurrent(message) => write!(f, "another update is in progress: {message}"),
             Self::Record(message) => write!(f, "operation record problem: {message}"),
