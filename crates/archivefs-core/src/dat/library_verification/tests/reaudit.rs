@@ -2470,7 +2470,7 @@ mod first_matching {
             let plan = c.plan();
             assert!(matches!(
                 plan.waiting_games.get(&51),
-                Some((_, FirstMatchWait::NoCatalogue))
+                Some((_, FirstMatchWait::KindNotListed))
             ));
             assert!(
                 matches!(
