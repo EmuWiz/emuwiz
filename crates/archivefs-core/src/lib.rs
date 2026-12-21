@@ -94,8 +94,8 @@ pub mod emulator_inventory;
 pub mod emulator_lifecycle;
 pub mod emulator_profile_resolver;
 pub mod emulator_recommendation;
-pub mod emulator_update;
 pub mod emulator_resolve;
+pub mod emulator_update;
 pub mod emulator_update_centre;
 /// Emulator-neutral list of the enhancements one game can have.
 pub mod enhancements;

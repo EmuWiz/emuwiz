@@ -1888,6 +1888,8 @@ pub struct LocalMetadataProvider {
 #[derive(Clone, Debug)]
 pub struct OfficialMetadataProvider {
     agent: ureq::Agent,
+    /// Project release looked up this session, so one check asks each feed once.
+    upstream_cache: std::collections::BTreeMap<&'static str, Option<String>>,
 }
 
 impl Default for OfficialMetadataProvider {
@@ -1901,6 +1903,7 @@ impl Default for OfficialMetadataProvider {
         });
         Self {
             agent: config.new_agent(),
+            upstream_cache: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -2014,9 +2017,16 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
         // version for installs that update through another channel. Never an
         // instruction to replace them.
         let upstream = |this: &mut Self| {
-            upstream_release_url(installation.emulator)
-                .and_then(|url| this.fetch_release(url).ok())
-                .map(|a| format!(" |upstream={}", a.version))
+            let Some(url) = upstream_release_url(installation.emulator) else {
+                return String::new();
+            };
+            if !this.upstream_cache.contains_key(url) {
+                let found = this.fetch_release(url).ok().map(|a| a.version);
+                this.upstream_cache.insert(url, found);
+            }
+            this.upstream_cache[url]
+                .as_ref()
+                .map(|v| format!(" |upstream={v}"))
                 .unwrap_or_default()
         };
         match installation.installation_type {
@@ -2027,7 +2037,7 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                         "The package that owns this program could not be identified".into(),
                     )
                 })?;
-                let (version, full) = crate::emulator_resolve::apt_candidate(&owner.package)
+                let (_, version) = crate::emulator_resolve::apt_candidate(&owner.package)
                     .ok_or_else(|| {
                         MetadataError::Unsupported(format!(
                             "The package lists offer no version of {}",
@@ -2039,29 +2049,39 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                     version,
                     channel: BuildChannel::Stable,
                     source: UpdateMetadataSource::PackageMetadata,
-                    provenance: format!(
-                        "apt-cache policy {} (candidate {full}){note}",
-                        owner.package
-                    ),
+                    provenance: format!("apt-cache policy {}{note}", owner.package),
                     checked_unix_seconds: now,
                 })
             }
             InstallationType::Flatpak => {
-                let app_id = match crate::emulator_resolve::wrapper_target(
-                    &installation.executable_path,
-                ) {
-                    Some(crate::emulator_resolve::WrapperTarget::Flatpak(id)) => id,
-                    _ => {
-                        return Err(MetadataError::Unsupported(
+                let app_id =
+                    match crate::emulator_resolve::wrapper_target(&installation.executable_path) {
+                        Some(crate::emulator_resolve::WrapperTarget::Flatpak(id)) => id,
+                        _ => {
+                            return Err(MetadataError::Unsupported(
                             "The Flatpak application behind this launcher could not be identified"
                                 .into(),
                         ));
-                    }
-                };
-                let version =
-                    crate::emulator_resolve::flatpak_remote_version(&app_id).ok_or_else(|| {
-                        MetadataError::Offline("Flathub did not report a version".into())
-                    })?;
+                        }
+                    };
+                let version = crate::emulator_resolve::flatpak_remote_version(&app_id).map_err(
+                    |e| match e {
+                        crate::emulator_resolve::FlatpakRemoteError::Unreachable(m) => {
+                            MetadataError::Offline(m)
+                        }
+                        crate::emulator_resolve::FlatpakRemoteError::NoVersionField => {
+                            MetadataError::Unsupported(
+                                "Flathub lists this application but publishes no version number for it"
+                                    .into(),
+                            )
+                        }
+                        crate::emulator_resolve::FlatpakRemoteError::NotInstalledHere => {
+                            MetadataError::Unsupported(
+                                "This Flatpak is not installed in a way EmuWiz can query".into(),
+                            )
+                        }
+                    },
+                )?;
                 let note = upstream(self);
                 Ok(AvailableVersion {
                     version,
@@ -2177,9 +2197,78 @@ fn compare_numeric_parts(left: &[u64], right: &[u64]) -> std::cmp::Ordering {
         .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-/// Compare only versions whose scheme and ordering are explicit. Leading
-/// `v` is insignificant. Opaque labels and revision hashes remain unknown;
-/// no lexical ordering is used.
+/// Debian version ordering (epoch, upstream, revision; `~` sorts before
+/// everything), as `dpkg --compare-versions` defines it.
+#[must_use]
+pub fn debian_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(v: &str) -> (u64, &str, &str) {
+        let (epoch, rest) = match v.split_once(':') {
+            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) && !e.is_empty() => {
+                (e.parse().unwrap_or(0), r)
+            }
+            _ => (0, v),
+        };
+        match rest.rsplit_once('-') {
+            Some((u, r)) => (epoch, u, r),
+            None => (epoch, rest, ""),
+        }
+    }
+    fn order(c: Option<u8>) -> i32 {
+        match c {
+            None => 0,
+            Some(b'~') => -1,
+            Some(c) if c.is_ascii_alphabetic() => i32::from(c),
+            Some(c) => i32::from(c) + 256,
+        }
+    }
+    fn part(a: &str, b: &str) -> std::cmp::Ordering {
+        let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+        loop {
+            // non-digit prefix
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() && !a[i].is_ascii_digit() || j < b.len() && !b[j].is_ascii_digit() {
+                let (x, y) = (
+                    order(a.get(i).copied().filter(|c| !c.is_ascii_digit())),
+                    order(b.get(j).copied().filter(|c| !c.is_ascii_digit())),
+                );
+                if x != y {
+                    return x.cmp(&y);
+                }
+                if i < a.len() && !a[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if j < b.len() && !b[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            a = &a[i..];
+            b = &b[j..];
+            let na = a.iter().take_while(|c| c.is_ascii_digit()).count();
+            let nb = b.iter().take_while(|c| c.is_ascii_digit()).count();
+            let da = std::str::from_utf8(&a[..na])
+                .unwrap_or("0")
+                .trim_start_matches('0');
+            let db = std::str::from_utf8(&b[..nb])
+                .unwrap_or("0")
+                .trim_start_matches('0');
+            let c = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+            a = &a[na..];
+            b = &b[nb..];
+            if a.is_empty() && b.is_empty() {
+                return std::cmp::Ordering::Equal;
+            }
+        }
+    }
+    let (ea, ua, ra) = split(a);
+    let (eb, ub, rb) = split(b);
+    ea.cmp(&eb)
+        .then_with(|| part(ua, ub))
+        .then_with(|| part(ra, rb))
+}
+
 fn hashed_build(value: &str) -> Option<(Vec<u64>, u64)> {
     let value = normalized_version(value)?;
     let mut parts = value.splitn(3, '-');
@@ -2190,6 +2279,9 @@ fn hashed_build(value: &str) -> Option<(Vec<u64>, u64)> {
         .then_some((core, build))
 }
 
+/// Compare only versions whose scheme and ordering are explicit. Leading
+/// `v` is insignificant. Opaque labels and revision hashes remain unknown;
+/// no lexical ordering is used.
 pub fn compare_versions(installed: &str, available: &str) -> Option<std::cmp::Ordering> {
     // RPCS3 `0.0.42-19872-48d2b248`: ordered by the numeric build after the
     // core; the trailing revision hash only identifies it.
@@ -2262,10 +2354,22 @@ pub fn compare_installation(
                     UpdateStatus::VersionUnknown,
                     Some("Installed version is unknown, so no comparison was made.".into()),
                 )
-            } else if let Some(ordering) = compare_versions(
-                installation.version.as_deref().unwrap_or_default(),
-                &metadata.version,
-            ) {
+            } else if let Some(ordering) = if metadata.source
+                == UpdateMetadataSource::PackageMetadata
+                && installation.installation_type == InstallationType::SystemPackage
+            {
+                // Distribution versions order by the package manager's own
+                // rules, revision included: `-2build4` is newer than `-2build3`.
+                Some(debian_compare(
+                    installation.version.as_deref().unwrap_or_default(),
+                    &metadata.version,
+                ))
+            } else {
+                compare_versions(
+                    installation.version.as_deref().unwrap_or_default(),
+                    &metadata.version,
+                )
+            } {
                 let status = match ordering {
                     std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
                     std::cmp::Ordering::Equal => UpdateStatus::UpToDate,

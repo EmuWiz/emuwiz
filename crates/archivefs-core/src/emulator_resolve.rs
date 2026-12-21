@@ -120,8 +120,18 @@ pub struct Owner {
 pub fn package_owner(path: &Path) -> Option<Owner> {
     let real = fs::canonicalize(path).ok()?;
     let p = real.to_str()?;
-    if let Ok(out) = bounded_command("dpkg-query", &["-S", p]) {
-        let package = out.lines().next()?.split(':').next()?.trim().to_string();
+    if let Ok(out) = bounded_command("dpkg-query", &["-S", "--", p]) {
+        // `pkg[, pkg2]: /path` per line; diversion notes are not owners.
+        let line = out
+            .lines()
+            .find(|l| !l.starts_with("diversion by") && l.contains(": "))?;
+        let package = line
+            .split(": ")
+            .next()?
+            .split([',', ':'])
+            .next()?
+            .trim()
+            .to_string();
         if !package.is_empty() {
             let version = bounded_command("dpkg-query", &["-W", "-f=${Version}", &package]).ok();
             return Some(Owner {
@@ -133,7 +143,7 @@ pub fn package_owner(path: &Path) -> Option<Owner> {
     }
     if let Ok(out) = bounded_command(
         "rpm",
-        &["-qf", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n", p],
+        &["-qf", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n", "--", p],
     ) {
         let mut parts = out.lines().next()?.split_whitespace();
         let package = parts.next()?.to_string();
@@ -150,16 +160,42 @@ fn under(path: &Path, root: Option<&Path>) -> bool {
     root.is_some_and(|r| path.starts_with(r))
 }
 
-/// Asks an AppImage's own runtime to unpack just `pattern` into `scratch`.
-/// The emulator inside is never started; the runtime is bounded to 10 s.
-fn appimage_extract(path: &Path, pattern: &str, scratch: &Path) -> bool {
-    let Ok(mut child) = std::process::Command::new(path)
-        .arg("--appimage-extract")
+/// Where the squashfs image starts inside a type-2 AppImage: the end of its
+/// ELF runtime (section headers last). `None` for anything that is not a
+/// plain type-2 AppImage (type 1, a script, another ELF). The file is only
+/// read, never executed.
+fn appimage_squashfs_offset(path: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let mut h = [0u8; 64];
+    f.read_exact(&mut h).ok()?;
+    // ELF64 little endian, with the AppImage type-2 marker `AI\x02` at 8.
+    if &h[0..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 || &h[8..11] != b"AI\x02" {
+        return None;
+    }
+    let shoff = u64::from_le_bytes(h[40..48].try_into().ok()?);
+    let shentsize = u64::from(u16::from_le_bytes(h[58..60].try_into().ok()?));
+    let shnum = u64::from(u16::from_le_bytes(h[60..62].try_into().ok()?));
+    let offset = shoff.checked_add(shentsize.checked_mul(shnum)?)?;
+    let mut magic = [0u8; 4];
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    f.read_exact(&mut magic).ok()?;
+    (&magic == b"hsqs").then_some(offset)
+}
+
+/// Unpacks just `pattern` from the AppImage's squashfs into `scratch` with
+/// `unsquashfs` (bounded to 10 s). The AppImage itself is never run.
+fn appimage_extract(path: &Path, offset: u64, pattern: &str, scratch: &Path) -> bool {
+    let Ok(mut child) = std::process::Command::new("unsquashfs")
+        .args(["-no-progress", "-force", "-offset"])
+        .arg(offset.to_string())
+        .arg("-dest")
+        .arg(scratch.join("squashfs-root"))
+        .arg(path)
         .arg(pattern)
         .current_dir(scratch)
+        .env_clear()
         .env("HOME", scratch)
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -200,34 +236,40 @@ fn version_in_text(text: &str) -> Option<String> {
 }
 
 /// The version an AppImage declares in its own desktop entry
-/// (`X-AppImage-Version`) or AppStream metadata, read from the AppImage's
-/// own files in a throwaway folder.
+/// (`X-AppImage-Version`) or AppStream metadata, read from its files without
+/// running it. `None` when it is not a type-2 AppImage, `unsquashfs` is
+/// missing, or the image declares no version.
 #[must_use]
 pub fn appimage_declared_version(path: &Path) -> Option<String> {
+    let offset = appimage_squashfs_offset(path)?;
     let scratch = tempfile::Builder::new()
         .prefix("emuwiz-appimage-meta-")
         .tempdir()
         .ok()?;
     let root = scratch.path().join("squashfs-root");
     for pattern in ["*.desktop", "usr/share/metainfo/*", "usr/share/appdata/*"] {
-        if !appimage_extract(path, pattern, scratch.path()) {
+        if !appimage_extract(path, offset, pattern, scratch.path()) {
             return None;
         }
         let mut dirs = vec![root.clone()];
         while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(&dir).ok()?.flatten().take(32) {
+            // One unreadable folder does not end the search.
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten().take(32) {
                 let p = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
                 };
                 if meta.is_dir() && dirs.len() < 8 {
                     dirs.push(p);
-                } else if meta.is_file() && meta.len() < 1_000_000 {
-                    if let Ok(text) = fs::read_to_string(&p)
-                        && let Some(v) = version_in_text(&text)
-                    {
-                        return Some(v);
-                    }
+                } else if meta.is_file()
+                    && meta.len() < 1_000_000
+                    && let Ok(text) = fs::read_to_string(&p)
+                    && let Some(v) = version_in_text(&text)
+                {
+                    return Some(v);
                 }
             }
         }
@@ -393,7 +435,7 @@ pub fn enrich_with(
             if let Some(v) = owner.package_version.as_deref() {
                 set_version(
                     &mut i,
-                    upstream_version(v),
+                    v.to_string(),
                     VersionSource::PackageMetadata,
                     VersionConfidence::PackageMetadata,
                 );
@@ -448,7 +490,20 @@ pub fn enrich_with(
     }
     // 3. One program reached by several names is one installation.
     kept.sort_by(|a, b| (a.emulator, &a.executable_path).cmp(&(b.emulator, &b.executable_path)));
-    kept.dedup_by(|b, a| a.emulator == b.emulator && a.executable_path == b.executable_path);
+    kept.dedup_by(|b, a| {
+        let same = a.emulator == b.emulator && a.executable_path == b.executable_path;
+        if same {
+            // Merge, never drop: keep what either entry knew.
+            if a.version.is_none() && b.version.is_some() {
+                a.version = b.version.take();
+                a.version_source = b.version_source;
+                a.version_confidence = b.version_confidence;
+            }
+            a.preferred = a.preferred.or(b.preferred);
+            a.warnings.append(&mut b.warnings);
+        }
+        same
+    });
     // 4. VICE is one suite: its machine programs are not separate emulators.
     kept.sort_by_key(|i| {
         let vice_rank = i.emulator == InventoryEmulator::Vice
@@ -522,29 +577,84 @@ pub fn apt_candidate(package: &str) -> Option<(String, String)> {
 /// The version Flathub (or the app's own remote) currently publishes for an
 /// installed Flatpak, via `flatpak remote-info`. Read-only; installs nothing.
 #[must_use]
-pub fn flatpak_remote_version(app_id: &str) -> Option<String> {
-    let list = bounded_command(
+pub fn flatpak_remote_version(app_id: &str) -> Result<String, FlatpakRemoteError> {
+    let list = run_with_timeout(
         "flatpak",
         &["list", "--app", "--columns=application,origin,installation"],
+        std::time::Duration::from_secs(5),
     )
-    .ok()?;
-    let (remote, scope) = list.lines().find_map(|l| {
+    .map_err(FlatpakRemoteError::Unreachable)?;
+    let found = list.lines().find_map(|l| {
         let f: Vec<&str> = l.split('\t').map(str::trim).collect();
         if f.first() != Some(&app_id) {
             return None;
         }
         Some((f.get(1)?.to_string(), f.get(2)?.to_string()))
-    })?;
+    });
+    let (remote, scope) = found.ok_or(FlatpakRemoteError::NotInstalledHere)?;
     let scope_flag = if scope == "user" {
         "--user"
     } else {
         "--system"
     };
-    let out = bounded_command("flatpak", &["remote-info", scope_flag, &remote, app_id]).ok()?;
+    let out = run_with_timeout(
+        "flatpak",
+        &["remote-info", scope_flag, &remote, app_id],
+        std::time::Duration::from_secs(20),
+    )
+    .map_err(FlatpakRemoteError::Unreachable)?;
     out.lines()
         .find_map(|l| l.trim().strip_prefix("Version:"))
         .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
         .filter(|v| !v.is_empty())
+        .ok_or(FlatpakRemoteError::NoVersionField)
+}
+
+/// Why Flathub's version could not be read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FlatpakRemoteError {
+    NotInstalledHere,
+    /// `flatpak remote-info` failed or timed out: the remote is unreachable.
+    Unreachable(String),
+    /// The remote answered but publishes no `Version:` for the application.
+    NoVersionField,
+}
+
+/// Runs a read-only provider command with its own time limit (a network
+/// call needs far longer than a local package query).
+fn run_with_timeout(
+    command: &str,
+    args: &[&str],
+    limit: std::time::Duration,
+) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    loop {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{command} did not answer within {} s",
+                limit.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("{command} exited with {}", out.status));
+    }
+    String::from_utf8(out.stdout).map_err(|_| "provider output was not UTF-8".into())
 }
 
 #[cfg(test)]
@@ -608,7 +718,7 @@ mod tests {
         );
         let i = &inv.installations[0];
         assert_eq!(i.installation_type, InstallationType::SystemPackage);
-        assert_eq!(i.version.as_deref(), Some("2.4.1"));
+        assert_eq!(i.version.as_deref(), Some("2.4.1+dfsg-2build2"));
         assert_eq!(i.version_source, VersionSource::PackageMetadata);
     }
 
@@ -798,5 +908,41 @@ mod tests {
             Some("2.6")
         );
         assert_eq!(version_in_text("[Desktop Entry]\nName=X\n"), None);
+    }
+
+    #[test]
+    fn distribution_versions_order_by_the_package_managers_rules() {
+        use crate::emulator_update::debian_compare;
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        assert_eq!(
+            debian_compare("3.7.1+dfsg1-2build3", "3.7.1+dfsg1-2build4"),
+            Less
+        );
+        assert_eq!(
+            debian_compare("3.7.1+dfsg1-2build3", "3.7.1+dfsg1-2build3"),
+            Equal
+        );
+        assert_eq!(debian_compare("1.0~rc1", "1.0"), Less);
+        assert_eq!(debian_compare("1:1.0", "2.0"), Greater);
+        assert_eq!(
+            debian_compare("0.264+dfsg.1-1ubuntu0.1~esm1", "0.264+dfsg.1-1ubuntu0.1"),
+            Less
+        );
+        assert_eq!(debian_compare("0.10", "0.9"), Greater);
+    }
+
+    #[test]
+    fn a_script_named_appimage_is_never_run_to_read_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let fake = dir.path().join("Fake.AppImage");
+        fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(appimage_declared_version(&fake), None);
+        assert!(!marker.exists());
     }
 }

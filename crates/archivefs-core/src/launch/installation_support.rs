@@ -277,8 +277,10 @@ pub fn discover_known_programs(known: &KnownInstallRoots) -> Vec<KnownAppImage> 
 
 #[must_use]
 pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
-    let mut out = LaunchAssessment::default();
-    out.appimages = discover_known_programs(&roots.known);
+    let mut out = LaunchAssessment {
+        appimages: discover_known_programs(&roots.known),
+        ..LaunchAssessment::default()
+    };
     if let Ok(discovery) = discover_pcsx2_profiles(&roots.pcsx2) {
         out.assessed.push(PCSX2.id);
         for profile in discovery.profiles.iter().filter(|p| p.eligible) {
