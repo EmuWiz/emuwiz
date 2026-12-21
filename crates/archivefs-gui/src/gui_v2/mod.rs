@@ -185,9 +185,9 @@ mod card_picture;
 mod collections_page;
 mod computer_play;
 mod disc_play_settings;
-mod game_enhancements_card;
 #[cfg(test)]
 mod folder_check_scope_tests;
+mod game_enhancements_card;
 #[cfg(test)]
 mod installed_game_guard_tests;
 mod keep_progress_view;

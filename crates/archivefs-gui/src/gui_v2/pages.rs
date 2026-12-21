@@ -4711,7 +4711,10 @@ impl App {
             });
         });
         open(ui, "Identifying games automatically", &mut |ui| {
-            if self.auto_identify.show_remote_setting(ui, std::time::Instant::now()) {
+            if self
+                .auto_identify
+                .show_remote_setting(ui, std::time::Instant::now())
+            {
                 self.preferences_dirty = Some(std::time::Instant::now());
             }
         });

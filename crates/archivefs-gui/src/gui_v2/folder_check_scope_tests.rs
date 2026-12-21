@@ -9,12 +9,18 @@ use super::tests::archive;
 fn every_record_is_in_exactly_one_part_and_the_checked_part_is_what_is_read() {
     let mut chosen = archive(3, "Chosen", Some("NES"));
     chosen.platform_source = Some("manual".into());
-    let rows = vec![
+    // The shared fixture marks every system as chosen by hand; only one is.
+    let mut rows = vec![
         archive(1, "Cartridge", Some("NES")),
         archive(2, "No system", None),
         chosen,
         archive(4, "Hard disk", Some("ZX Spectrum")),
     ];
+    for row in &mut rows {
+        if row.id != 3 {
+            row.platform_source = None;
+        }
+    }
     let library = Library::new(rows);
     let scope = scope_of(&library.games, 5, 7);
     assert_eq!(scope.records, library.games.len() + 5 + 7);
