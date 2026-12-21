@@ -1651,6 +1651,52 @@ impl RecoveryTransactionView {
 /// journal reads as `Uncertain`, the conservative state that offers no cleanup.
 /// Actions that act on the answer (for example `stale_recovery_ids`) still
 /// classify afresh at the moment the user asks.
+/// A cheap fingerprint of the journal folder: every entry's name, size and
+/// modification time. It changes whenever a journal, the recovery sidecar or
+/// an enrolment record is added, removed or rewritten; reading it opens no
+/// journal.
+fn journal_dir_stamp(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // Size and times alone can repeat when a journal is rewritten within the
+    // timestamp granularity, so the inode and change time join them.
+    type Entry = (
+        std::ffi::OsString,
+        u64,
+        Option<std::time::SystemTime>,
+        u64,
+        i64,
+        i64,
+    );
+    let mut entries: Vec<Entry> = match std::fs::read_dir(dir) {
+        Ok(read) => read
+            .flatten()
+            .filter_map(|entry| {
+                let meta = entry.metadata().ok()?;
+                #[cfg(unix)]
+                let (ino, ctime, ctime_ns) = {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.ino(), meta.ctime(), meta.ctime_nsec())
+                };
+                #[cfg(not(unix))]
+                let (ino, ctime, ctime_ns) = (0, 0, 0);
+                Some((
+                    entry.file_name(),
+                    meta.len(),
+                    meta.modified().ok(),
+                    ino,
+                    ctime,
+                    ctime_ns,
+                ))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    entries.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Default)]
 struct RecoveryCleanupChecks {
     shared: Arc<std::sync::Mutex<RecoveryCleanupShared>>,
@@ -3608,6 +3654,10 @@ pub(crate) struct DatSourcesPageState {
     /// Cleanup classification of `recovery_transactions`, computed once per
     /// journal load and off the window thread (see `RecoveryCleanupChecks`).
     recovery_cleanup: RecoveryCleanupChecks,
+    /// What the journal folder looked like when the recovery list was last
+    /// read, and when it was last looked at (see `refresh_recovery_if_changed`).
+    recovery_stamp: Option<u64>,
+    recovery_stamp_checked: Option<std::time::Instant>,
     /// The error from the last failed attempt to persist a "Leave
     /// untouched" resolution to a journal (disk I/O, an unreadable
     /// journal, …). `None` on success or before any attempt.
@@ -3918,6 +3968,8 @@ impl DatSourcesPageState {
             apply_job: None,
             recovery_transactions,
             recovery_cleanup: RecoveryCleanupChecks::default(),
+            recovery_stamp: None,
+            recovery_stamp_checked: None,
             recovery_resolution_error: None,
             dismissed_recovery_ids: std::collections::BTreeSet::new(),
             recovery_archive_state,
@@ -4228,6 +4280,10 @@ impl DatSourcesPageState {
         }
         if finished {
             self.apply_job = None;
+            // Whatever the job was (apply, undo, resume, cancelled), it may
+            // have rewritten journals: show their real state at once, never
+            // a list the folder fingerprint has not caught up with yet.
+            refresh_recovery = true;
         }
         if refresh_recovery {
             self.refresh_recovery();
@@ -4239,10 +4295,33 @@ impl DatSourcesPageState {
     /// reconciling any that need it, so the counts and rollback eligibility
     /// reflect what actually happened. A settled `Applied` transaction is
     /// listed as-is, eligible for rollback.
+    fn refresh_recovery_if_changed(&mut self) {
+        const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(1000);
+        if self.journal_dir_unavailable.is_some() {
+            return;
+        }
+        if self.recovery_stamp.is_some()
+            && self
+                .recovery_stamp_checked
+                .is_some_and(|at| at.elapsed() < LOOK_EVERY)
+        {
+            return;
+        }
+        let now = journal_dir_stamp(&self.transaction_dir);
+        if self.recovery_stamp == Some(now) {
+            self.recovery_stamp_checked = Some(std::time::Instant::now());
+            return;
+        }
+        self.refresh_recovery();
+    }
+
     fn refresh_recovery(&mut self) {
         if self.journal_dir_unavailable.is_some() {
             return;
         }
+        // Taken before reading, so a change made while reading is seen again.
+        self.recovery_stamp = Some(journal_dir_stamp(&self.transaction_dir));
+        self.recovery_stamp_checked = Some(std::time::Instant::now());
         match load_recovery_history_state(&self.transaction_dir) {
             Ok(state) => {
                 self.recovery_archive_state = state;
@@ -4395,9 +4474,11 @@ impl DatSourcesPageState {
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
-        // Surface (and reconcile) interrupted transactions on every frame so the
-        // recovery banner appears as soon as the page is entered.
-        self.refresh_recovery();
+        // Surface (and reconcile) interrupted transactions so the recovery
+        // banner appears as soon as the page is entered, and again whenever
+        // the journal folder changes. Re-reading and re-parsing every journal
+        // on every frame made the window thread read tens of MB per second.
+        self.refresh_recovery_if_changed();
         let Some(job) = self.job.as_mut() else {
             return changed;
         };
