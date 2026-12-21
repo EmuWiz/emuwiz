@@ -915,6 +915,86 @@ pub enum PackAvailability {
     Missing,
 }
 
+/// A ticked catalogue whose file cannot be used as a DAT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusableDat {
+    pub relative_path: PathBuf,
+    pub reason: String,
+    pub in_use: InUse,
+}
+
+/// Whether EmuWiz uses an earlier version of a catalogue now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InUse {
+    No,
+    /// Yes, but it points at a file that cannot be used either.
+    Damaged,
+    /// Yes, and that version still works, so it is kept.
+    Working,
+}
+
+impl UnusableDat {
+    fn earlier_version(&self, entry: &DatSourceConfigEntry, pack_id: &str) -> InUse {
+        let plain = |path: &Path| {
+            strip_tosec_version_marker(&path.file_stem().unwrap_or_default().to_string_lossy())
+        };
+        match entry.ownership.imported_tosec_release_pack() {
+            Some((pack, path))
+                if pack == pack_id
+                    && (*path == self.relative_path
+                        || plain(path) == plain(&self.relative_path)) =>
+            {
+                match import_tosec_dat(Path::new(&entry.path)) {
+                    Ok(_) => InUse::Working,
+                    Err(_) => InUse::Damaged,
+                }
+            }
+            _ => InUse::No,
+        }
+    }
+
+    /// What happens to it, in plain words.
+    pub fn text(&self) -> String {
+        let name = self.relative_path.display();
+        let reason = &self.reason;
+        match self.in_use {
+            InUse::No => format!("{name}: left out, because the file can't be read ({reason})"),
+            InUse::Working => format!(
+                "{name}: kept the previous version, because the new file can't be read ({reason})"
+            ),
+            InUse::Damaged => format!(
+                "{name}: in use now, but its file is damaged and there is no working version to keep. It is removed when you start using this release ({reason})"
+            ),
+        }
+    }
+}
+
+impl TosecManagedCandidate {
+    /// Looks up, for each catalogue left out, whether an earlier version of it
+    /// is in use, so the person is told before starting to use the release.
+    pub fn look_up_catalogues_in_use(
+        &mut self,
+        registry_path: &Path,
+    ) -> Result<(), ArchiveFsError> {
+        if self.unusable.is_empty() {
+            return Ok(());
+        }
+        let (sources, _) =
+            crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
+        let pack_id = &self.snapshot.pack_id;
+        for dat in &mut self.unusable {
+            dat.in_use = sources
+                .sources
+                .iter()
+                .flatten()
+                .map(|entry| dat.earlier_version(entry, pack_id))
+                .max()
+                .unwrap_or(InUse::No);
+        }
+        Ok(())
+    }
+}
+
 impl PersistedTosecPack {
     pub fn availability(&self) -> PackAvailability {
         if self.root_path.is_dir() {
@@ -1169,9 +1249,8 @@ pub enum TosecRevisionComparison {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TosecManagedCandidate {
-    /// Selected catalogues left out because they cannot be read as a DAT, each
-    /// with the reason.
-    pub unusable: Vec<String>,
+    /// Selected catalogues left out because they cannot be read as a DAT.
+    pub unusable: Vec<UnusableDat>,
     pub validated: ValidatedCandidate,
     pub snapshot: TosecManagedSnapshot,
 }
@@ -1283,7 +1362,11 @@ impl TosecManagedSnapshotStore {
             let imported = match import_tosec_dat(&path) {
                 Ok(imported) => imported,
                 Err(error) => {
-                    unusable.push(format!("{} ({error})", dat.relative_path.display()));
+                    unusable.push(UnusableDat {
+                        relative_path: dat.relative_path.clone(),
+                        reason: error.to_string(),
+                        in_use: InUse::No,
+                    });
                     continue;
                 }
             };
@@ -1335,7 +1418,10 @@ impl TosecManagedSnapshotStore {
         if dats.is_empty() {
             return Err(ArchiveFsError::Config(format!(
                 "none of the selected TOSEC catalogues can be used: {}",
-                suggest::named(&unusable, 5)
+                suggest::named(
+                    &unusable.iter().map(UnusableDat::text).collect::<Vec<_>>(),
+                    5
+                )
             )));
         }
         dats.sort_by(|left, right| left.0.relative_path.cmp(&right.0.relative_path));
@@ -1526,6 +1612,17 @@ impl TosecManagedSnapshotStore {
         registry_path: &Path,
         now_unix_seconds: u64,
     ) -> Result<TosecRegistrationOutcome, ArchiveFsError> {
+        self.register_active_snapshot_keeping(registry_path, now_unix_seconds, &[])
+    }
+
+    /// As above, but an entry whose new file is one of `unusable` is kept while
+    /// the version it points at still works.
+    pub fn register_active_snapshot_keeping(
+        &self,
+        registry_path: &Path,
+        now_unix_seconds: u64,
+        unusable: &[UnusableDat],
+    ) -> Result<TosecRegistrationOutcome, ArchiveFsError> {
         let active = self.active_snapshot()?.ok_or_else(|| {
             ArchiveFsError::Config("cannot register without an active TOSEC snapshot".to_string())
         })?;
@@ -1560,7 +1657,7 @@ impl TosecManagedSnapshotStore {
                 })
                 .collect(),
         };
-        apply_selection_to_registry(&pack, registry_path, now_unix_seconds)
+        apply_selection_keeping(&pack, registry_path, now_unix_seconds, unusable)
     }
 
     /// Existing verification tied to another immutable snapshot must be
@@ -2053,6 +2150,15 @@ pub fn register_selected_tosec_dats(
     sources: &mut DatSourcesConfig,
     now_unix_seconds: u64,
 ) -> TosecRegistrationOutcome {
+    register_dats_keeping(pack, sources, now_unix_seconds, &[])
+}
+
+fn register_dats_keeping(
+    pack: &PersistedTosecPack,
+    sources: &mut DatSourcesConfig,
+    now_unix_seconds: u64,
+    unusable: &[UnusableDat],
+) -> TosecRegistrationOutcome {
     let mut outcome = TosecRegistrationOutcome::default();
     if pack.availability() == PackAvailability::Missing {
         // Honest failure: the folder disappeared. Nothing is registered and
@@ -2204,6 +2310,13 @@ pub fn register_selected_tosec_dats(
             if pack_id != pack.pack_id || selected_paths.contains(relative_path) {
                 return true;
             }
+            // The new file of this one is damaged: the working version stays.
+            if unusable
+                .iter()
+                .any(|dat| dat.earlier_version(entry, &pack.pack_id) == InUse::Working)
+            {
+                return true;
+            }
             outcome.removed.push(entry.clone());
             false
         });
@@ -2218,9 +2331,18 @@ pub fn apply_selection_to_registry(
     registry_path: &Path,
     now_unix_seconds: u64,
 ) -> Result<TosecRegistrationOutcome, ArchiveFsError> {
+    apply_selection_keeping(pack, registry_path, now_unix_seconds, &[])
+}
+
+fn apply_selection_keeping(
+    pack: &PersistedTosecPack,
+    registry_path: &Path,
+    now_unix_seconds: u64,
+    unusable: &[UnusableDat],
+) -> Result<TosecRegistrationOutcome, ArchiveFsError> {
     let (mut sources, revision) =
         crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
-    let outcome = register_selected_tosec_dats(pack, &mut sources, now_unix_seconds);
+    let outcome = register_dats_keeping(pack, &mut sources, now_unix_seconds, unusable);
     crate::dat::sources::save_dat_sources_config_if_unchanged(registry_path, &revision, &sources)
         .map_err(|error| match error {
         crate::dat::sources::DatSourcesSaveError::Failed(error) => error,

@@ -623,10 +623,12 @@ impl PackRefresh {
 /// that is not connected leaves an empty folder), rather than saving it. Never
 /// touches any DAT file.
 pub fn refresh_pack(pack: &super::PersistedTosecPack) -> Result<PackRefresh, TosecPackError> {
-    let mut inventory = super::inventory_release_pack(&pack.root_path)?;
+    const WHAT_TO_DO: &str = "Nothing was changed. Check that the drive is connected and that you may read those files, then press Refresh catalogues";
+    let mut inventory = super::inventory_release_pack(&pack.root_path)
+        .map_err(|error| TosecPackError::Unreadable(format!("{error}. {WHAT_TO_DO}")))?;
     if let Some(problem) = inventory.incomplete_reason() {
         return Err(TosecPackError::Unreadable(format!(
-            "The pack's folder is not fully available: {problem}. Nothing was changed. Check that the drive is connected and that you may read those files, then press Refresh catalogues"
+            "The pack's folder is not fully available: {problem}. {WHAT_TO_DO}"
         )));
     }
     // A file that is there but unreadable keeps its place and its choice.
@@ -1368,6 +1370,17 @@ mod tests {
                 assert!(unreadable_text(&done.unreadable).contains("Games - B"));
                 let whole = crate::dat::tosec_release_pack::verify_persisted_pack_is_complete;
                 assert_eq!(whole(&c.pack), Ok(()), "it does not block the pack");
+                // A folder in it that cannot be listed is different: what it
+                // holds is not known, so the whole re-read is refused.
+                let inner = c.temp.path().join("inner");
+                std::fs::create_dir(&inner).unwrap();
+                std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0)).unwrap();
+                let error = refresh_pack(&c.pack).unwrap_err().to_string();
+                std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(
+                    error.contains("inner") && error.contains("Nothing was changed"),
+                    "{error}"
+                );
             }
         }
     }

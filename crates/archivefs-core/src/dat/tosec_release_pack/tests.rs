@@ -2548,14 +2548,75 @@ fn a_malformed_catalogue_does_not_block_the_rest_of_the_pack() {
     let both = [group("Amiga - Games - Floppy"), group("Broken")].into();
     let candidate = store.stage_release_pack(&inventory, &both, 1).unwrap();
     assert_eq!(candidate.unusable.len(), 1);
-    assert!(
-        candidate.unusable[0].starts_with(bad),
-        "{:?}",
-        candidate.unusable
-    );
+    assert_eq!(candidate.unusable[0].relative_path, Path::new(bad));
+    assert!(candidate.unusable[0].text().contains("left out"));
     assert!(!candidate.snapshot.dats.is_empty());
     let named = |dat: &(TosecManagedDat, Vec<u8>)| dat.0.relative_path == Path::new(bad);
     assert!(!candidate.snapshot.dats.iter().any(named));
+}
+
+/// A catalogue in use whose new file is damaged: its working copy stays in
+/// use. One whose entry points at the damaged file itself is announced first.
+#[test]
+fn a_damaged_new_file_does_not_drop_the_working_version_in_use() {
+    let (fixture, inventory, selections) = managed_fixture();
+    let (_store_root, store) = managed_store();
+    let registry = fixture.pack_root.parent().unwrap().join("dat_sources.toml");
+    let first = store
+        .stage_release_pack(&inventory, &selections, 1)
+        .unwrap();
+    store.activate(&first, None).unwrap();
+    store
+        .register_active_snapshot_to_registry(&registry, 2)
+        .unwrap();
+    let entries = || {
+        crate::dat::sources::load_dat_sources_config_with_revision(&registry)
+            .unwrap()
+            .0
+            .sources
+            .unwrap_or_default()
+    };
+    let in_use = entries();
+    assert_eq!(in_use.len(), 1);
+
+    // Its file is damaged, and another catalogue is ticked as well.
+    let floppy = find_dat(&inventory, "Amiga - Games - Floppy")
+        .relative_path
+        .clone();
+    std::fs::write(fixture.pack_root.join(&floppy), "damaged").unwrap();
+    let mut both = selections.clone();
+    both.insert(find_dat(&inventory, "ZX Spectrum - Demos").selection_key());
+    let fresh = inventory_release_pack(&fixture.pack_root).unwrap();
+    let mut second = store.stage_release_pack(&fresh, &both, 3).unwrap();
+    second.look_up_catalogues_in_use(&registry).unwrap();
+    assert_eq!(second.unusable[0].in_use, InUse::Working);
+    let text = second.unusable[0].text();
+    assert!(text.contains("kept the previous version"), "{text}");
+    let active = store.active_record().unwrap().unwrap().sha256;
+    store.activate(&second, Some(&active)).unwrap();
+    let outcome = store
+        .register_active_snapshot_keeping(&registry, 4, &second.unusable)
+        .unwrap();
+    assert!(outcome.removed.is_empty());
+    let now = entries();
+    assert_eq!(now.len(), 2);
+    assert!(now.contains(&in_use[0]), "the working entry is unchanged");
+
+    // The copy in use is damaged too: nothing to keep, and it is said.
+    std::fs::write(&in_use[0].path, "damaged").unwrap();
+    second.look_up_catalogues_in_use(&registry).unwrap();
+    assert_eq!(second.unusable[0].in_use, InUse::Damaged);
+    assert!(
+        second.unusable[0]
+            .text()
+            .contains("no working version to keep")
+    );
+
+    // Unticked by the person: it goes, whatever its file is like.
+    let outcome = store
+        .register_active_snapshot_keeping(&registry, 5, &[])
+        .unwrap();
+    assert_eq!(outcome.removed.len(), 1);
 }
 
 /// Acceptance harness, never run by CI: runs the startup pack check on a COPY

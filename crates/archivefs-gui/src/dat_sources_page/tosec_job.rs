@@ -206,6 +206,7 @@ impl DatSourcesPageState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        let config_path = self.config_path.clone();
         let (sender, messages) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("tosec-pack-stage".to_string())
@@ -214,8 +215,11 @@ impl DatSourcesPageState {
                     if !skip_verify {
                         tosec::verify_persisted_pack_is_complete(&pack)?;
                     }
-                    let candidate = store
+                    let mut candidate = store
                         .stage_saved_pack(&pack, now)
+                        .map_err(|error| error.to_string())?;
+                    candidate
+                        .look_up_catalogues_in_use(&config_path)
                         .map_err(|error| error.to_string())?;
                     let preview = store
                         .preview_activation(&candidate)
@@ -325,7 +329,7 @@ impl DatSourcesPageState {
                         .map(|duration| duration.as_secs())
                         .unwrap_or(0);
                     let outcome = store
-                        .register_active_snapshot_to_registry(&config_path, now)
+                        .register_active_snapshot_keeping(&config_path, now, &candidate.unusable)
                         .map_err(|error| error.to_string())?;
                     let replaced = if older_packs.is_empty() {
                         None
@@ -523,7 +527,7 @@ impl DatSourcesPageState {
                             total_snapshot_bytes: preview.total_snapshot_bytes,
                             differs_from_active: preview.differs_from_active,
                             revision_comparison: preview.revision_comparison,
-                            unusable: candidate.unusable.clone(),
+                            unusable: candidate.unusable.iter().map(|dat| dat.text()).collect(),
                         });
                         // The person has now seen and used what the last re-read said.
                         let pack_id = &candidate.snapshot.pack_id;

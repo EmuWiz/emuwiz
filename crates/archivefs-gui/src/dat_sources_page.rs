@@ -6634,8 +6634,11 @@ impl DatSourcesPageState {
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
         let result = self.tosec_managed_store().and_then(|store| {
-            let candidate = store
+            let mut candidate = store
                 .stage_saved_pack(pack, now)
+                .map_err(|error| error.to_string())?;
+            candidate
+                .look_up_catalogues_in_use(&self.config_path)
                 .map_err(|error| error.to_string())?;
             let preview = store
                 .preview_activation(&candidate)
@@ -6652,7 +6655,7 @@ impl DatSourcesPageState {
                     total_snapshot_bytes: preview.total_snapshot_bytes,
                     differs_from_active: preview.differs_from_active,
                     revision_comparison: preview.revision_comparison,
-                    unusable: candidate.unusable.clone(),
+                    unusable: candidate.unusable.iter().map(|dat| dat.text()).collect(),
                 });
                 self.tosec_managed_staged = Some(candidate);
             }
@@ -12705,7 +12708,7 @@ fn show_tosec_release_packs_section(
             widgets::status_badge(ui, comparison, tone);
             if !preview.unusable.is_empty() {
                 ui.label(format!(
-                    "{} ticked catalogue(s) are left out because their files are not usable: {}.",
+                    "{} ticked catalogue(s) have files that can't be used. {}.",
                     preview.unusable.len(),
                     preview
                         .unusable
