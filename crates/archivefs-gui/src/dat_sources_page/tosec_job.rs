@@ -345,9 +345,28 @@ impl DatSourcesPageState {
         match result {
             Ok(done) => {
                 self.reload_registry_after_tosec_activation(done.outcome, &done.pack_id);
+                // The catalogue set changed: the library reloads and the
+                // automatic identification looks again at games no catalogue
+                // listed before (its not-listed notes are keyed to the set).
+                self.identity_enrichment_generation += 1;
                 self.tosec_managed_staged = None;
                 self.tosec_managed_preview = None;
                 if let Some(replaced) = done.replaced.filter(|r| r.replaced > 0) {
+                    if let Some(copy) = replaced.backup.clone() {
+                        let journal = tosec::PackUpdateJournal {
+                            new_pack_id: done.pack_id.clone(),
+                            older_packs: self
+                                .tosec_packs
+                                .iter()
+                                .filter(|pack| done.older_packs.contains(&pack.pack_id))
+                                .cloned()
+                                .collect(),
+                            registry_copy: copy,
+                            created_unix_seconds: unix_now(),
+                        };
+                        self.update_all.pack_undo_available =
+                            tosec::write_pack_update_journal(&journal).is_ok();
+                    }
                     // The older pack records only hold inventory choices; they
                     // go when every one of their registrations was replaced.
                     if replaced.kept == 0 {
@@ -377,6 +396,39 @@ impl DatSourcesPageState {
                 self.tosec_managed_error = Some(error.clone());
                 self.tosec_action_error = Some(error);
             }
+        }
+        self.refresh_tosec_managed_view();
+    }
+
+    /// Undoes the last replace-in-place update: the replaced catalogue entries
+    /// come back with their choices, the new release's entries go, the older
+    /// pack records are restored, and identification looks again.
+    pub(super) fn undo_tosec_pack_update(&mut self) {
+        let Some((journal_path, _)) = tosec::latest_pack_update_journal(&self.config_path) else {
+            self.update_all.pack_undo_available = false;
+            return;
+        };
+        match tosec::undo_pack_update(&self.config_path, &journal_path, unix_now()) {
+            Ok(undo) => {
+                let mut next = self.tosec_packs.clone();
+                for pack in &undo.restored_packs {
+                    if !next.iter().any(|existing| existing.pack_id == pack.pack_id) {
+                        next.push(pack.clone());
+                    }
+                }
+                if tosec::save_tosec_packs(&self.tosec_packs_path, &next).is_ok() {
+                    self.tosec_packs = next;
+                }
+                self.reload_setup();
+                self.identity_enrichment_generation += 1;
+                self.update_all.pack_undo_available =
+                    tosec::latest_pack_update_journal(&self.config_path).is_some();
+                self.update_all.pack_notice = Some(format!(
+                    "Update undone: {} catalogues were put back and {} from the new release were removed. A copy of the list before this undo was kept next to it.",
+                    undo.restored_entries, undo.removed_entries
+                ));
+            }
+            Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
         self.refresh_tosec_managed_view();
     }
@@ -467,4 +519,10 @@ impl DatSourcesPageState {
             }
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }

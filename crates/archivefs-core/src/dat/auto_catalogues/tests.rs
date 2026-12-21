@@ -187,3 +187,32 @@ fn an_unreadable_state_file_is_never_overwritten_by_a_run() {
     assert_eq!(std::fs::read_to_string(setup.state()).unwrap(), "not json");
     assert_eq!(*fake.fetches.borrow(), 0);
 }
+
+#[test]
+fn concurrent_writers_never_lose_each_others_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auto_catalogues.json");
+    let handles: Vec<_> = (0..8)
+        .map(|n| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                AutoState::update(&path, |state| {
+                    state.packs_seen.push(format!("pack-{n}"));
+                    state.inactive_pack_ids.push(format!("id-{n}"));
+                })
+                .unwrap();
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let state = AutoState::load(&path).unwrap();
+    assert_eq!(state.packs_seen.len(), 8, "{:?}", state.packs_seen);
+    assert_eq!(state.inactive_pack_ids.len(), 8);
+    // A later change to one field leaves the others alone.
+    AutoState::update(&path, |state| state.enabled = false).unwrap();
+    let state = AutoState::load(&path).unwrap();
+    assert!(!state.enabled);
+    assert_eq!(state.packs_seen.len(), 8);
+}

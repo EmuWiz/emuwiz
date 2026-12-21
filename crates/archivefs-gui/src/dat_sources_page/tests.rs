@@ -7108,10 +7108,15 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
         .unwrap()
         .release_identifier
         .clone();
+    let generation_before = page.identity_enrichment_generation();
     page.apply(DatSourcesPageAction::ActivateTosecSnapshot {
         pack_id: staged_pack_id,
     });
     page.wait_tosec_job();
+    assert!(
+        page.identity_enrichment_generation() > generation_before,
+        "activating catalogues makes identification look again at unmatched games"
+    );
 
     assert_eq!(page.view().rows.len(), 1);
     let applied = page.tosec_last_apply.as_ref().unwrap();

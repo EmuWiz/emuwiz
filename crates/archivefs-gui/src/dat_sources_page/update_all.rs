@@ -33,6 +33,7 @@ pub(crate) struct CoverageRow {
 pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
+    pub(super) pack_undo_available: bool,
     /// Set by a pack import that recognised an updated release; folded into the notice.
     pub(super) pack_update_note: Option<String>,
     pub(super) coverage: Vec<CoverageRow>,
@@ -852,6 +853,18 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         }
         if let Some(notice) = &view.pack_notice {
             ui.label(notice);
+        }
+        if view.pack_undo_available
+            && widgets::action_button(
+                ui,
+                "Undo the last catalogue update",
+                widgets::ActionStyle::Secondary,
+                !view.background_busy,
+            )
+            .on_hover_text("Puts back the catalogues the last update replaced, with their on/off, priority and system choices. Catalogues you added since are kept.")
+            .clicked()
+        {
+            action = Some(DatSourcesPageAction::UndoTosecPackUpdate);
         }
         show_validation_summary(ui, view);
         show_coverage(ui, view);

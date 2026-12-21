@@ -2370,3 +2370,74 @@ fn an_updated_pack_replaces_the_older_packs_registrations_and_keeps_the_rest() {
     );
     assert_eq!(new_a.priority, Some(77));
 }
+
+#[test]
+fn undoing_a_pack_update_restores_the_old_entries_and_their_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("dat_sources.toml");
+    let entry = |id: &str, name: &str, pack: &str, enabled: bool| {
+        format!(
+            "[[sources]]\nid = \"{id}\"\ndisplay_name = \"{name}\"\npath = \"/x/{id}.dat\"\nkind = \"file\"\nenabled = {enabled}\npriority = 77\n\n[sources.ownership.imported_tosec_release_pack]\npack_id = \"{pack}\"\nrelative_path = \"{id}.dat\"\n\n"
+        )
+    };
+    let user = "[[sources]]\nid = \"mine\"\ndisplay_name = \"Mine\"\npath = \"/y/mine.dat\"\nkind = \"file\"\nenabled = true\n\n";
+    std::fs::write(
+        &registry,
+        format!(
+            "{}{}{}",
+            entry(
+                "old-a",
+                "Apple II - Games (TOSEC-v2020-01-01_CM)",
+                "old",
+                false
+            ),
+            entry(
+                "new-a",
+                "Apple II - Games (TOSEC-v2025-03-13_CM)",
+                "new",
+                true
+            ),
+            user
+        ),
+    )
+    .unwrap();
+    let old: BTreeSet<String> = ["old".to_string()].into();
+    let outcome = supersede_in_registry(&registry, "new", &old, 42).unwrap();
+    let copy = outcome.backup.unwrap();
+    let journal = PackUpdateJournal {
+        new_pack_id: "new".into(),
+        older_packs: Vec::new(),
+        registry_copy: copy,
+        created_unix_seconds: 42,
+    };
+    write_pack_update_journal(&journal).unwrap();
+    // The user adds an unrelated source after the update; undo must keep it.
+    let mut text = std::fs::read_to_string(&registry).unwrap();
+    text.push_str("[[sources]]\nid = \"later\"\ndisplay_name = \"Later\"\npath = \"/z/later.dat\"\nkind = \"file\"\nenabled = true\n\n");
+    std::fs::write(&registry, text).unwrap();
+
+    let (path, found) = latest_pack_update_journal(&registry).expect("journal found");
+    assert_eq!(found.new_pack_id, "new");
+    let undo = undo_pack_update(&registry, &path, 99).unwrap();
+    assert_eq!((undo.restored_entries, undo.removed_entries), (1, 1));
+    let (after, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
+    let ids: Vec<&str> = after
+        .sources
+        .iter()
+        .flatten()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert!(ids.contains(&"old-a") && ids.contains(&"mine") && ids.contains(&"later"));
+    assert!(!ids.contains(&"new-a"));
+    let old_a = after
+        .sources
+        .iter()
+        .flatten()
+        .find(|e| e.id == "old-a")
+        .unwrap();
+    assert_eq!(old_a.enabled, Some(false), "the old choice comes back");
+    assert!(
+        latest_pack_update_journal(&registry).is_none(),
+        "a used journal is not offered again"
+    );
+}

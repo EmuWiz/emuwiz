@@ -49,18 +49,73 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Whenever the library changes (a scan finished, a system was assigned),
+    /// switches on the catalogues that were left off for a system the library
+    /// now holds. The work runs on its own thread; only the result is applied.
+    pub(super) fn poll_pack_reconcile(&mut self) -> bool {
+        if let Some(receiver) = self.pack_reconcile.as_ref() {
+            return match receiver.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pack_reconcile = None;
+                    false
+                }
+                Ok(switched_on) => {
+                    self.pack_reconcile = None;
+                    if switched_on > 0 && !self.is_dirty() && !self.is_busy() {
+                        self.reload_setup();
+                        self.identity_enrichment_generation += 1;
+                        self.pack_reconcile_seen = self.identity_enrichment_generation;
+                        self.update_all.pack_notice = Some(format!(
+                            "{switched_on} catalogue(s) were switched on because your library now holds their system."
+                        ));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+        }
+        if cfg!(test)
+            || self.identity_enrichment_generation == self.pack_reconcile_seen
+            || self.is_busy()
+            || self.is_dirty()
+        {
+            return false;
+        }
+        self.pack_reconcile_seen = self.identity_enrichment_generation;
+        let Ok(state_path) = auto_catalogues::default_state_path() else {
+            return false;
+        };
+        let database_path = self.database_path.clone();
+        let registry_path = self.config_path.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-pack-reconcile".to_string())
+            .spawn(move || {
+                let _ = sender.send(reactivate_for_library(
+                    &state_path,
+                    &registry_path,
+                    database_path.as_deref(),
+                ));
+            });
+        if spawned.is_ok() {
+            self.pack_reconcile = Some(receiver);
+        }
+        false
+    }
+
     /// Records catalogues left off for a system the library lacks, and says so.
     pub(super) fn remember_left_off_pack_catalogues(&mut self, ids: &[String]) {
         if ids.is_empty() {
             return;
         }
-        if let Ok(path) = auto_catalogues::default_state_path()
-            && let Ok(mut state) = AutoState::load(&path)
-        {
-            state.inactive_pack_ids.extend(ids.iter().cloned());
-            state.inactive_pack_ids.sort();
-            state.inactive_pack_ids.dedup();
-            let _ = state.save(&path);
+        if let Ok(path) = auto_catalogues::default_state_path() {
+            let _ = AutoState::update(&path, |state| {
+                state.inactive_pack_ids.extend(ids.iter().cloned());
+                state.inactive_pack_ids.sort();
+                state.inactive_pack_ids.dedup();
+            });
         }
         self.update_all.pack_notice = Some(format!(
             "{} catalogues are for systems your library does not have yet. They are registered but left off, and switch on by themselves when you add those systems. Each one can also be switched on by hand in the catalogue list.",
@@ -83,6 +138,7 @@ impl DatSourcesPageState {
         self.pack_detect = None;
         if switched_on > 0 && !self.is_dirty() && !self.is_busy() {
             self.reload_setup();
+            self.identity_enrichment_generation += 1;
             self.update_all.pack_notice = Some(format!(
                 "{switched_on} catalogue(s) were switched on because your library now holds their system."
             ));
@@ -101,9 +157,10 @@ impl DatSourcesPageState {
         let Ok(state_path) = auto_catalogues::default_state_path() else {
             return false;
         };
-        let Ok(mut state) = AutoState::load(&state_path) else {
+        let Ok(state) = AutoState::load(&state_path) else {
             return false;
         };
+        let mut seen_now = Vec::new();
         let mut acted = false;
         let (mut did_tosec, mut did_no_intro) = (false, false);
         for pack in found {
@@ -132,14 +189,18 @@ impl DatSourcesPageState {
                 }
                 _ => continue,
             }
-            state.packs_seen.push(key);
+            seen_now.push(key);
             acted = true;
         }
-        if acted {
-            state.packs_seen.truncate(200);
-            if let Err(error) = state.save(&state_path) {
-                self.tosec_action_error = Some(error.to_string());
-            }
+        if acted
+            && let Err(error) = AutoState::update(&state_path, |fresh| {
+                fresh.packs_seen.extend(seen_now);
+                fresh.packs_seen.dedup();
+                let excess = fresh.packs_seen.len().saturating_sub(200);
+                fresh.packs_seen.drain(..excess);
+            })
+        {
+            self.tosec_action_error = Some(error.to_string());
         }
         acted
     }
@@ -151,7 +212,7 @@ fn reactivate_for_library(
     registry_path: &Path,
     database_path: Option<&Path>,
 ) -> usize {
-    let Ok(mut state) = AutoState::load(state_path) else {
+    let Ok(state) = AutoState::load(state_path) else {
         return 0;
     };
     if state.inactive_pack_ids.is_empty() {
@@ -167,7 +228,12 @@ fn reactivate_for_library(
     ) else {
         return 0;
     };
-    state.inactive_pack_ids = inactive.into_iter().collect();
-    let _ = state.save(state_path);
+    let _ = AutoState::update(state_path, |fresh| {
+        // Keep ids another writer added meanwhile; drop only those switched on.
+        let mut merged: std::collections::BTreeSet<String> =
+            fresh.inactive_pack_ids.iter().cloned().collect();
+        merged.retain(|id| inactive.contains(id) || !state.inactive_pack_ids.contains(id));
+        fresh.inactive_pack_ids = merged.into_iter().collect();
+    });
     switched
 }

@@ -49,7 +49,7 @@ impl Controller {
                 .changed()
             {
                 state.enabled = enabled;
-                match state.save(&state_path) {
+                match AutoState::update(&state_path, |fresh| fresh.enabled = enabled) {
                     Ok(()) => self.message = None,
                     Err(error) => self.message = Some(error.to_string()),
                 }
