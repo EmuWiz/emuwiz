@@ -134,26 +134,75 @@ fn markers_for(executable: &Path, extra_names: &[String]) -> Vec<String> {
     markers
 }
 
+/// What to make of a process whose `exe` cannot be read.
+#[derive(Debug, Eq, PartialEq)]
+enum Unreadable {
+    /// Name, command line and cgroup were readable and none mentions the program.
+    Unrelated,
+    /// Something could not be read, or mentions the program.
+    Uncertain,
+    /// It ended while being read: there is nothing to rule out.
+    Gone,
+}
+
+enum Leaf {
+    Read(Vec<u8>),
+    Gone,
+    Unreadable,
+}
+
+fn read_leaf(base: &Path, leaf: &str) -> Leaf {
+    match bounded(&base.join(leaf), 64 * 1024) {
+        Ok(bytes) => Leaf::Read(bytes),
+        // A vanished process: its directory is gone, or the kernel says
+        // "no such process" (ESRCH) part way through the read.
+        Err(e) if gone(base) || e.raw_os_error() == Some(3) => Leaf::Gone,
+        Err(_) => Leaf::Unreadable,
+    }
+}
+
+/// Stopgap for the shared "is it running" check (three answers: running,
+/// stopped, can't tell), which CHRONOS owns; keep its inputs and answers here
+/// so that one can replace this in this one place.
+///
 /// A process whose `exe` cannot be read (another user's, root's) is excused
 /// only when its name, command line AND cgroup could all be read and none of
 /// them mentions the program. This is the same rule the save-card guard uses
-/// (`memory_card_inventory/restore_guard/proc_scan.rs`: a process we cannot
-/// inspect is waived only on readable name, command line and cgroup carrying
-/// no emulator marker). If any of the three cannot be read, it stays
-/// uncertain. It cannot catch another user's renamed copy whose exe we cannot
-/// read.
-fn unreadable_exe_is_unrelated(base: &Path, markers: &[String]) -> bool {
-    let read = |leaf: &str| bounded(&base.join(leaf), 64 * 1024).ok();
-    let (Some(comm), Some(cmdline), Some(cgroup)) = (read("comm"), read("cmdline"), read("cgroup"))
-    else {
-        return false;
-    };
-    let text = [comm, cmdline, cgroup]
-        .iter()
-        .map(|bytes| String::from_utf8_lossy(bytes).to_lowercase())
-        .collect::<Vec<_>>()
-        .join("\n");
-    !markers.iter().any(|marker| text.contains(marker.as_str()))
+/// (`memory_card_inventory/restore_guard/proc_scan.rs`). An empty but readable
+/// command line (a kernel thread) counts as readable. `comm` is cut to 15
+/// characters by Linux, so a long program name is compared by its first 15.
+/// A process that ends while being read is skipped. If any of the three
+/// cannot be read, it stays uncertain. It cannot catch another user's renamed
+/// copy whose exe we cannot read.
+fn unreadable_exe_is_unrelated(base: &Path, markers: &[String]) -> Unreadable {
+    let mut texts: Vec<String> = Vec::new();
+    let mut comm = String::new();
+    for leaf in ["comm", "cmdline", "cgroup"] {
+        match read_leaf(base, leaf) {
+            Leaf::Read(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).to_lowercase();
+                if leaf == "comm" {
+                    comm = text.clone();
+                }
+                texts.push(text);
+            }
+            Leaf::Gone => return Unreadable::Gone,
+            Leaf::Unreadable => return Unreadable::Uncertain,
+        }
+    }
+    let text = texts.join("\n");
+    let mentions = markers.iter().any(|marker| {
+        text.contains(marker.as_str())
+            // comm holds only the first 15 characters of the file name.
+            || (!marker.contains('/')
+                && marker.chars().count() > 15
+                && comm.contains(marker.chars().take(15).collect::<String>().as_str()))
+    });
+    if mentions {
+        Unreadable::Uncertain
+    } else {
+        Unreadable::Unrelated
+    }
 }
 
 fn describe_process(base: &Path) -> String {
@@ -234,12 +283,14 @@ fn probe_inner(
                 {
                     continue;
                 }
-                if unreadable_exe_is_unrelated(&base, &markers) {
-                    continue;
+                match unreadable_exe_is_unrelated(&base, &markers) {
+                    Unreadable::Unrelated | Unreadable::Gone => continue,
+                    Unreadable::Uncertain => {
+                        uncertain = true;
+                        cause.get_or_insert_with(|| describe_process(&base));
+                        continue;
+                    }
                 }
-                uncertain = true;
-                cause.get_or_insert_with(|| describe_process(&base));
-                continue;
             }
         };
         let mut link = exe.as_os_str().as_bytes();
@@ -363,5 +414,62 @@ pub(super) fn recorded(journal: &UpdateJournal, proc_root: &Path) -> QuiescenceE
         QuiescenceEvidence::Unknown
     } else {
         QuiescenceEvidence::Stopped
+    }
+}
+
+#[cfg(test)]
+mod unreadable_process_tests {
+    use super::*;
+
+    fn leaf(dir: &Path, name: &str, text: &str) {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+
+    fn markers(name: &str) -> Vec<String> {
+        markers_for(Path::new(name), &[])
+    }
+
+    #[test]
+    fn a_name_cut_to_fifteen_characters_by_the_kernel_still_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        // The real program is `duckstation-qt-x64-ReleaseLTCG`; comm keeps 15.
+        leaf(dir.path(), "comm", "duckstation-qt-\n");
+        leaf(dir.path(), "cmdline", "unrelated");
+        leaf(dir.path(), "cgroup", "0::/\n");
+        assert_eq!(
+            unreadable_exe_is_unrelated(dir.path(), &markers("duckstation-qt-x64-ReleaseLTCG")),
+            Unreadable::Uncertain
+        );
+    }
+
+    #[test]
+    fn an_empty_but_readable_command_line_is_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        leaf(dir.path(), "comm", "kthreadd\n");
+        leaf(dir.path(), "cmdline", "");
+        leaf(dir.path(), "cgroup", "0::/\n");
+        assert_eq!(
+            unreadable_exe_is_unrelated(dir.path(), &markers("/opt/vice-emu")),
+            Unreadable::Unrelated
+        );
+    }
+
+    #[test]
+    fn a_process_that_ends_while_it_is_read_is_skipped_not_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ended = dir.path().join("4242"); // never created: it has gone
+        assert_eq!(
+            unreadable_exe_is_unrelated(&ended, &markers("/opt/vice-emu")),
+            Unreadable::Gone
+        );
+        // A live process that is missing one leaf is NOT gone.
+        let live = dir.path().join("100");
+        std::fs::create_dir_all(&live).unwrap();
+        leaf(&live, "comm", "x\n");
+        leaf(&live, "cmdline", "x");
+        assert_eq!(
+            unreadable_exe_is_unrelated(&live, &markers("/opt/vice-emu")),
+            Unreadable::Uncertain
+        );
     }
 }
