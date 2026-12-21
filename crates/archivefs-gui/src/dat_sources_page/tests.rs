@@ -5992,6 +5992,103 @@ fn chd_recovery_undo_after_restart_keeps_output_and_partial_source_state() {
     );
 }
 
+/// dev.10.2 ran `classify_recovery_cleanup` - which reads and hashes every game
+/// file a journal names - inside `view()`, i.e. once per frame on the window
+/// thread. With a few hundred renamed disc images that is seconds per frame on
+/// every page. The answer is now computed once per journal load, on a worker
+/// when the app asks for that, and reused by every later frame.
+#[test]
+fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame() {
+    let (_fixture, _roms, page) = page_with_apply_plan(0);
+    let mut page = page.with_background_recovery_checks();
+    let tx = archivefs_core::dat::rename_apply::RenameTransaction {
+        transaction_id: "interrupted-cache-test".to_string(),
+        plan_generation: 1,
+        classifier_version: Some(
+            archivefs_core::dat::classification::CLASSIFIER_VERSION.to_string(),
+        ),
+        created_at_unix: 1,
+        source_scan_root: "/tmp/roms".to_string(),
+        state: archivefs_core::dat::rename_apply::TransactionState::Applying,
+        entries: vec![archivefs_core::dat::rename_apply::TransactionEntry {
+            operation: Default::default(),
+            source_path: PathBuf::from("/tmp/roms/a.bin"),
+            destination_path: PathBuf::from("/tmp/roms/b.bin"),
+            original_basename: "a.bin".to_string(),
+            proposed_basename: "b.bin".to_string(),
+            identity: archivefs_core::dat::rename_apply::ObjectIdentity {
+                size_bytes: 1,
+                modified_unix: 1,
+                kind: archivefs_core::dat::rename_apply::ObjectKind::RegularFile,
+                #[cfg(unix)]
+                ino: 1,
+                #[cfg(unix)]
+                dev: 1,
+                freshness: None,
+            },
+            preflight_passed: false,
+            preflight_failures: Vec::new(),
+            state: archivefs_core::dat::rename_apply::EntryState::Planned,
+            failure_reason: None,
+            applied_at_unix: None,
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        }],
+        created_directories: Vec::new(),
+        recovery_resolution: None,
+        recovery_resolved_at_unix: None,
+        unknown: Default::default(),
+    };
+    archivefs_core::dat::rename_apply::write_journal(
+        Path::new(&page.view().rename_apply.journal_dir),
+        &tx,
+    )
+    .unwrap();
+    page.refresh_recovery();
+
+    // Looking never waits for the check: the row is there at once, and until
+    // the worker answers it reads as the conservative "uncertain".
+    assert_eq!(page.view().rename_apply.recovery.len(), 1);
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    while page
+        .recovery_cleanup
+        .shared
+        .lock()
+        .unwrap()
+        .completed
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the background check never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        page.poll(),
+        "the page repaints once the worker has delivered its answer"
+    );
+    assert_eq!(
+        page.view().rename_apply.recovery[0].cleanup,
+        archivefs_core::dat::rename_apply::classify_recovery_cleanup(
+            &page.recovery_transactions[0]
+        ),
+        "the delivered answer is exactly the core classification"
+    );
+
+    // Every later frame reuses the one answer instead of classifying again.
+    let first = page.recovery_cleanup.results(&page.recovery_transactions);
+    let second = page.recovery_cleanup.results(&page.recovery_transactions);
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    // Re-reading the journals invalidates it, so the next look recomputes.
+    page.refresh_recovery();
+    {
+        let shared = page.recovery_cleanup.shared.lock().unwrap();
+        assert_ne!(shared.completed, Some(shared.epoch));
+    }
+}
+
 #[test]
 fn an_interrupted_transaction_is_offered_for_recovery_and_never_auto_resumes() {
     let (_fixture, _roms, mut page) = page_with_apply_plan(0);
