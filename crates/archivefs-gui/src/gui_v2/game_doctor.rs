@@ -67,6 +67,11 @@ pub(super) struct ReadinessView {
 
 pub(super) const NOT_PROOF_OF_PLAY: &str = "EmuWiz keeps no record of whether this game actually plays. Recognising it, and passing the launch checks, do not prove that it will run or play correctly.";
 pub(super) const READINESS_PENDING: &str = "Launch readiness for this game has not been answered yet. The readiness card above shows it once the check finishes.";
+/// Ask Mr Wizzy's wording: the page's own check has not answered yet.
+const ASK_CHECKING: &str = "Checking this game now. The answer appears here when its launch check finishes; nothing is read while this window is drawn.";
+/// Passing checks never claim the game plays (see NOT_PROOF_OF_PLAY), so say
+/// only what was found, and where to look if Play still fails.
+const ASK_NOTHING_FOUND: &str = "Nothing found that would stop it starting. Press Play on this page. If it still will not start, this page's launch details say why.";
 const LAST_RUN_NOT_EVIDENCE: &str = "This describes the last time Play was pressed in this session only. It is not a record of gameplay.";
 
 /// Classify the existing identity answer. `identity` is Game Details' answer
@@ -254,6 +259,10 @@ fn show_with(ui: &mut egui::Ui, game_id: i64, report: &GameDoctorReport, open: b
             }
             ui.add_space(theme::SPACE_SM);
             match &report.readiness {
+                None if open => {
+                    ui.strong("Launch readiness · Checking…");
+                    ui.label(ASK_CHECKING);
+                }
                 None => {
                     ui.strong("Launch readiness · Not answered yet");
                     ui.label(READINESS_PENDING);
@@ -270,6 +279,9 @@ fn show_with(ui: &mut egui::Ui, game_id: i64, report: &GameDoctorReport, open: b
                         let text = RichText::new(format!("{prefix}: {}", line.title));
                         ui.colored_label(theme::warning(ui), text);
                         ui.small(&line.detail);
+                    }
+                    if open && view.checks_passed && view.lines.is_empty() {
+                        ui.label(ASK_NOTHING_FOUND);
                     }
                 }
             }
