@@ -1030,7 +1030,6 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
         &app.library.games,
         &app.saves_states.state_names,
         &app.saves_states.name_matches,
-        psp_disc.as_deref(),
     );
     let label = |app: &super::App, id: i64| {
         app.library
@@ -1148,7 +1147,6 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
         &app.library.games,
         &app.saves_states.state_names,
         &app.saves_states.name_matches,
-        psp_disc.as_deref(),
     ) else {
         return;
     };

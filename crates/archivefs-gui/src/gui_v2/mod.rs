@@ -1349,7 +1349,9 @@ impl App {
         );
         let path = path.to_path_buf();
         if !self.send(id, Command::PspDiscId { game, path }) {
-            self.saves_states.psp_discs.insert(game, PspDisc::Unreadable);
+            self.saves_states
+                .psp_discs
+                .insert(game, PspDisc::Unreadable);
         }
     }
     fn start_save_tracking(&mut self, job: save_tracking::Job) {
