@@ -178,6 +178,330 @@ pub fn game_disc_id(game: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+// ---------------------------------------------------------------------------
+// Backup and restore of one PSP save folder
+// ---------------------------------------------------------------------------
+//
+// A backup is an ordinary save snapshot of the whole folder (the reviewed
+// copy, made only while the emulator is proved closed). A restore is the
+// reviewed whole-folder restore (`tree_restore::safety`): staged and verified
+// outside the live folder, published with the old folder kept for Undo, one
+// journal, rollback on any failure, and an interrupted restore reported as
+// unfinished until it is settled. Before anything is replaced the current
+// folder is backed up as a snapshot of its own.
+
+use crate::save_snapshots::SaveArtifactType;
+use crate::save_snapshots::SaveSnapshot;
+use crate::save_snapshots::history::closure_binding;
+use crate::save_snapshots::tree_restore::safety::{
+    DirectoryRestorePreview, DirectorySaveBinding, EmulatorQuiescence, FilesystemSpace,
+    QuiescenceProvider, ResolvedSaveGame, apply_directory_restore, preview_directory_restore,
+    recover_directory_restore, undo_directory_restore,
+};
+use crate::save_snapshots::tree_restore::{
+    TreeRestoreError, TreeRestoreJournal, TreeRestoreOptions, TreeRestoreRefusal,
+    TreeRestoreStatus, load_tree_restore_journal,
+};
+
+/// The game key a PSP save folder's snapshots are kept under: the disc id
+/// its own PARAM.SFO records. Never a folder name or title.
+pub fn snapshot_identity(disc_id: &str) -> String {
+    format!(
+        "PspDiscId:{}",
+        disc_id.replace('-', "").to_ascii_uppercase()
+    )
+}
+
+/// Where the journals of PSP save folder restores are kept (EmuWiz's data
+/// folder, apart from the snapshots so a journal never shows as a backup).
+pub fn restore_journal_root() -> crate::Result<PathBuf> {
+    Ok(crate::app_dirs::data_dir()?.join("save-folder-restores"))
+}
+
+/// The disc id recorded in a PARAM.SFO file (bounded read; `None` when it
+/// is missing, unreadable or names none).
+fn sfo_disc_id(sfo_path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(sfo_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SFO_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(sfo_path)
+        .ok()?
+        .take(MAX_SFO_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let sfo = crate::param_sfo::parse_param_sfo(&bytes)?;
+    product_code(sfo.get_text("SAVEDATA_DIRECTORY")?).map(str::to_string)
+}
+
+/// The emulator that keeps a PSP save folder, from what its snapshot
+/// recorded. Only PPSSPP and RetroArch (its PPSSPP core) are known.
+fn keeper(snapshot: &SaveSnapshot) -> Option<StateEmulator> {
+    match snapshot.manifest.emulator.as_deref()? {
+        name if name == StateEmulator::Ppsspp.as_str() => Some(StateEmulator::Ppsspp),
+        name if name == StateEmulator::RetroArch.as_str() => Some(StateEmulator::RetroArch),
+        _ => None,
+    }
+}
+
+/// The binding a PSP folder snapshot goes back under: exactly what the
+/// snapshot recorded, so a backup only ever returns to the folder, emulator
+/// and profile it was taken from.
+pub fn folder_binding(snapshot: &SaveSnapshot) -> Option<DirectorySaveBinding> {
+    let m = &snapshot.manifest;
+    if m.artifact_type != SaveArtifactType::PspSavedata {
+        return None;
+    }
+    Some(DirectorySaveBinding {
+        game: ResolvedSaveGame::Unique(m.game_identity.clone()?),
+        emulator: m.emulator.clone()?,
+        profile: m.emulator_profile.clone()?,
+        artifact_type: SaveArtifactType::PspSavedata,
+    })
+}
+
+/// Whether the emulator that keeps this folder is closed, observed by the
+/// reviewed process scan for that emulator (PPSSPP, or RetroArch for its
+/// core). Anything else is `Unknown`, which every write refuses.
+pub struct FolderUse<'a> {
+    pub observer: &'a dyn QuiescenceProvider,
+    pub emulator: StateEmulator,
+    pub folder: PathBuf,
+}
+
+impl QuiescenceProvider for FolderUse<'_> {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        if !matches!(
+            self.emulator,
+            StateEmulator::Ppsspp | StateEmulator::RetroArch
+        ) {
+            return EmulatorQuiescence::Unknown;
+        }
+        self.observer
+            .observe(&closure_binding(self.emulator, &self.folder))
+    }
+    fn observe_missing_target(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        if !matches!(
+            self.emulator,
+            StateEmulator::Ppsspp | StateEmulator::RetroArch
+        ) {
+            return EmulatorQuiescence::Unknown;
+        }
+        self.observer
+            .observe_missing_target(&closure_binding(self.emulator, &self.folder))
+    }
+}
+
+/// Why a PSP folder backup may not go back, beyond the reviewed restore's
+/// own refusals: the backup must be a PSP save whose own PARAM.SFO still
+/// names the game it was kept for, and the folder there now, if any, must
+/// name the same game.
+fn psp_refusal(snapshot: &SaveSnapshot) -> Option<TreeRestoreRefusal> {
+    let wanted = snapshot.manifest.game_identity.as_deref()?;
+    let kept = sfo_disc_id(&snapshot.storage_path.join("files").join("PARAM.SFO"))?;
+    if snapshot_identity(&kept) != wanted {
+        return Some(TreeRestoreRefusal::WrongGameIdentity);
+    }
+    let live = &snapshot.manifest.original_save_path;
+    match fs::symlink_metadata(live) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(TreeRestoreRefusal::DestinationUnsafe(
+            "the save folder could not be read".into(),
+        )),
+        Ok(_) => match sfo_disc_id(&live.join("PARAM.SFO")) {
+            Some(now) if snapshot_identity(&now) == wanted => None,
+            // A folder there now that belongs to another game, or whose
+            // PARAM.SFO cannot be read, is never replaced from here.
+            _ => Some(TreeRestoreRefusal::WrongGameIdentity),
+        },
+    }
+}
+
+/// What restoring this PSP save folder backup would do. Nothing is changed.
+pub fn preview_folder_restore(
+    snapshot: &SaveSnapshot,
+    observer: &dyn QuiescenceProvider,
+) -> Result<DirectoryRestorePreview, TreeRestoreError> {
+    let refused = |reason| TreeRestoreError::Refused(vec![reason]);
+    let binding =
+        folder_binding(snapshot).ok_or_else(|| refused(TreeRestoreRefusal::MissingBinding))?;
+    let emulator = keeper(snapshot).ok_or_else(|| refused(TreeRestoreRefusal::WrongEmulator))?;
+    if snapshot.manifest.game_identity.is_none() {
+        return Err(refused(TreeRestoreRefusal::MissingBinding));
+    }
+    if let Some(reason) = psp_refusal(snapshot) {
+        return Err(refused(reason));
+    }
+    let folder = snapshot.manifest.original_save_path.clone();
+    let provider = FolderUse {
+        observer,
+        emulator,
+        folder: folder.clone(),
+    };
+    preview_directory_restore(
+        snapshot,
+        Some(&binding),
+        &folder,
+        &provider,
+        &FilesystemSpace,
+    )
+}
+
+/// Restores exactly what was previewed. The folder there now is first kept
+/// as a backup of its own (`back_up_first`, a reviewed snapshot that is
+/// verified before anything changes); the reviewed restore then keeps it
+/// once more for Undo, and settles or rolls back as one transaction.
+pub fn restore_folder(
+    snapshot: &SaveSnapshot,
+    preview: &DirectoryRestorePreview,
+    observer: &dyn QuiescenceProvider,
+    journal_root: &Path,
+    back_up_first: &dyn Fn() -> Result<(), String>,
+    now_unix_seconds: u64,
+) -> Result<TreeRestoreJournal, String> {
+    let emulator = keeper(snapshot).ok_or("this backup does not say which emulator keeps it")?;
+    if let Some(reason) = psp_refusal(snapshot) {
+        return Err(plain_refusal(&TreeRestoreError::Refused(vec![reason])));
+    }
+    let folder = snapshot.manifest.original_save_path.clone();
+    if fs::symlink_metadata(&folder).is_ok() {
+        back_up_first().map_err(|why| {
+            format!(
+                "the save there now could not be backed up first, so nothing was changed: {why}"
+            )
+        })?;
+    }
+    fs::create_dir_all(journal_root).map_err(|e| e.to_string())?;
+    let provider = FolderUse {
+        observer,
+        emulator,
+        folder,
+    };
+    apply_directory_restore(
+        snapshot,
+        preview,
+        &provider,
+        &FilesystemSpace,
+        &TreeRestoreOptions {
+            journal_root: journal_root.to_path_buf(),
+            now_unix_seconds,
+        },
+    )
+    .map_err(|e| plain_refusal(&e))
+}
+
+/// A restore refusal or failure in plain words, for the person.
+pub fn plain_refusal(error: &TreeRestoreError) -> String {
+    use TreeRestoreRefusal as R;
+    let reasons = match error {
+        TreeRestoreError::Refused(reasons) => reasons,
+        TreeRestoreError::RolledBack { .. } => {
+            return "The restore could not finish, so your save was put back exactly as it was."
+                .into();
+        }
+        TreeRestoreError::RecoveryRequired { .. } => {
+            return "The restore was interrupted. Your previous save is kept; use \"Put back the previous save\" to finish.".into();
+        }
+        TreeRestoreError::UndoConflict { .. } => {
+            return "The save has changed since the restore, so Undo would lose that progress. Nothing was changed.".into();
+        }
+        other => return format!("The restore did not happen: {other}. Nothing was changed."),
+    };
+    match reasons.first() {
+        Some(R::EmulatorRunning) => {
+            "The emulator is running. Close it, then try again. Nothing was changed.".into()
+        }
+        Some(R::SaveInUse) => {
+            "Another program has this save open. Close it, then try again. Nothing was changed."
+                .into()
+        }
+        Some(R::EmulatorStateUnknown) => {
+            "EmuWiz could not confirm the emulator is closed, so nothing was changed.".into()
+        }
+        Some(R::WrongGameIdentity) => "This backup, or the save there now, belongs to a different game (their own PARAM.SFO disc IDs differ), so nothing was changed.".into(),
+        Some(R::DestinationChanged) => {
+            "The save changed after the preview. Preview the restore again. Nothing was changed."
+                .into()
+        }
+        Some(R::TransactionInProgress) => {
+            "Another restore of this save has not finished. Settle it first. Nothing was changed."
+                .into()
+        }
+        Some(R::InsufficientSpace { .. } | R::SpaceUnknown) => "There is not enough free space to keep your current save while restoring, so nothing was changed.".into(),
+        Some(
+            R::SnapshotIncomplete | R::SnapshotUnreadable | R::ManifestChanged | R::EmptySnapshot,
+        ) => "This backup is incomplete or damaged, so it was not restored. Nothing was changed."
+            .into(),
+        _ => format!("The restore was refused ({reasons:?}). Nothing was changed."),
+    }
+}
+
+/// Puts back the folder as it was before `journal`'s restore, if it has not
+/// changed since; refuses and changes nothing otherwise.
+pub fn undo_folder_restore(
+    journal: &TreeRestoreJournal,
+    emulator: StateEmulator,
+    observer: &dyn QuiescenceProvider,
+    now_unix_seconds: u64,
+) -> Result<TreeRestoreJournal, TreeRestoreError> {
+    let provider = FolderUse {
+        observer,
+        emulator,
+        folder: journal.destination_root.clone(),
+    };
+    undo_directory_restore(&journal.journal_path, &provider, now_unix_seconds)
+}
+
+/// Settles a restore that never finished: the reviewed recovery puts the
+/// folder back as it was before (or completes an Undo that had begun).
+pub fn recover_folder_restore(
+    journal: &TreeRestoreJournal,
+    emulator: StateEmulator,
+    observer: &dyn QuiescenceProvider,
+    now_unix_seconds: u64,
+) -> Result<TreeRestoreJournal, TreeRestoreError> {
+    let provider = FolderUse {
+        observer,
+        emulator,
+        folder: journal.destination_root.clone(),
+    };
+    recover_directory_restore(&journal.journal_path, &provider, now_unix_seconds)
+}
+
+/// The newest restore journal of each PSP save folder under `journal_root`,
+/// keyed by the folder. One that is not `Published`, `RolledBack` or `Undone`
+/// never finished: the folder must be shown as unfinished, with the way back.
+pub fn folder_restore_journals(
+    journal_root: &Path,
+) -> std::collections::BTreeMap<PathBuf, TreeRestoreJournal> {
+    let mut newest: std::collections::BTreeMap<PathBuf, TreeRestoreJournal> = Default::default();
+    for entry in fs::read_dir(journal_root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let Ok(journal) = load_tree_restore_journal(&path) else {
+            continue;
+        };
+        let keep = newest
+            .get(&journal.destination_root)
+            .is_none_or(|known| known.started_unix_seconds <= journal.started_unix_seconds);
+        if keep {
+            newest.insert(journal.destination_root.clone(), journal);
+        }
+    }
+    newest
+}
+
+/// Whether a restore journal is one that never finished.
+pub fn unfinished(journal: &TreeRestoreJournal) -> bool {
+    !matches!(
+        journal.status,
+        TreeRestoreStatus::Published | TreeRestoreStatus::RolledBack | TreeRestoreStatus::Undone
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -278,5 +602,181 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(inventory_persistent_state(&roots).records.len(), 2);
+    }
+
+    // --- Backup and restore of one save folder ---------------------------
+
+    use crate::save_snapshots::{
+        EmulatorUseStatus, SaveLocation, SaveProvenance, SaveSnapshotRequest, create_snapshot,
+    };
+    use std::cell::Cell;
+
+    struct Seen(Cell<EmulatorQuiescence>);
+    impl QuiescenceProvider for Seen {
+        fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+            // The scan is asked about PPSSPP and the folder itself.
+            assert_eq!(binding.emulator, "ppsspp");
+            self.0.get()
+        }
+        fn observe_missing_target(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+            self.observe(binding)
+        }
+    }
+
+    fn snapshot_of(folder: &Path, store: &Path, id: &str, disc: &str) -> SaveSnapshot {
+        create_snapshot(&SaveSnapshotRequest {
+            location: SaveLocation {
+                path: folder.to_path_buf(),
+                emulator: Some(StateEmulator::Ppsspp.as_str().into()),
+                profile: Some(folder.to_string_lossy().into_owned()),
+                artifact_type: SaveArtifactType::PspSavedata,
+                provenance: SaveProvenance::EmulatorProfile,
+            },
+            game_identity: Some(snapshot_identity(disc)),
+            platform: Some("PSP".into()),
+            storage_root: store.to_path_buf(),
+            available_space_bytes: None,
+            snapshot_id: Some(id.into()),
+            now_unix_seconds: Some(100),
+            emulator_use: EmulatorUseStatus::NotDetected,
+        })
+        .unwrap()
+    }
+
+    /// Normal workflow first: a backup of a PSP save folder goes back over
+    /// later progress, the progress there is backed up first, and Undo puts
+    /// that progress back exactly.
+    #[test]
+    fn a_psp_save_folder_goes_back_and_undo_returns_the_later_progress() {
+        let temp = tempdir().unwrap();
+        let savedata = temp.path().join("PSP/SAVEDATA");
+        let folder = save(&savedata, "UCUS98737DATA00", "UCUS98737DATA00");
+        let kept = snapshot_of(
+            &folder,
+            &temp.path().join("snapshots"),
+            "before",
+            "UCUS98737",
+        );
+        // Later progress, and a file the old save did not have.
+        fs::write(folder.join("DATA.BIN"), [9u8; 120]).unwrap();
+        fs::write(folder.join("EXTRA.BIN"), b"later").unwrap();
+        let seen = Seen(Cell::new(EmulatorQuiescence::Closed));
+        let preview = preview_folder_restore(&kept, &seen).unwrap();
+        assert!(preview.ready(), "{:?}", preview.refusals);
+        let backed_up = Cell::new(false);
+        let journals = temp.path().join("journals");
+        let journal = restore_folder(
+            &kept,
+            &preview,
+            &seen,
+            &journals,
+            &|| {
+                backed_up.set(true);
+                Ok(())
+            },
+            200,
+        )
+        .unwrap();
+        assert!(backed_up.get(), "the progress there was backed up first");
+        assert_eq!(fs::read(folder.join("DATA.BIN")).unwrap(), [7u8; 100]);
+        assert!(!folder.join("EXTRA.BIN").exists());
+        assert!(!unfinished(&journal));
+        assert_eq!(
+            folder_restore_journals(&journals)
+                .get(&folder)
+                .map(|j| &j.transaction_id),
+            Some(&journal.transaction_id)
+        );
+        undo_folder_restore(&journal, StateEmulator::Ppsspp, &seen, 300).unwrap();
+        assert_eq!(fs::read(folder.join("DATA.BIN")).unwrap(), [9u8; 120]);
+        assert_eq!(fs::read(folder.join("EXTRA.BIN")).unwrap(), b"later");
+    }
+
+    /// A running PPSSPP, or one EmuWiz cannot rule out, changes nothing.
+    #[test]
+    fn a_psp_restore_waits_for_ppsspp_to_be_closed() {
+        let temp = tempdir().unwrap();
+        let folder = save(
+            &temp.path().join("PSP/SAVEDATA"),
+            "ULES01234X",
+            "ULES01234X",
+        );
+        let kept = snapshot_of(&folder, &temp.path().join("snapshots"), "kept", "ULES01234");
+        fs::write(folder.join("DATA.BIN"), b"newer").unwrap();
+        for state in [EmulatorQuiescence::Running, EmulatorQuiescence::Unknown] {
+            let seen = Seen(Cell::new(state));
+            let result = preview_folder_restore(&kept, &seen)
+                .map_err(|e| plain_refusal(&e))
+                .and_then(|preview| {
+                    restore_folder(
+                        &kept,
+                        &preview,
+                        &seen,
+                        &temp.path().join("j"),
+                        &|| Ok(()),
+                        1,
+                    )
+                });
+            assert!(result.is_err(), "{state:?}");
+            assert_eq!(fs::read(folder.join("DATA.BIN")).unwrap(), b"newer");
+        }
+    }
+
+    /// A backup never replaces a folder that now holds another game's save,
+    /// whatever the folder is called.
+    #[test]
+    fn a_psp_backup_never_replaces_another_games_save() {
+        let temp = tempdir().unwrap();
+        let folder = save(&temp.path().join("PSP/SAVEDATA"), "SLOT", "UCUS98737DATA00");
+        let kept = snapshot_of(&folder, &temp.path().join("snapshots"), "kept", "UCUS98737");
+        // The folder now holds a different game's save.
+        fs::write(
+            folder.join("PARAM.SFO"),
+            sfo("SAVEDATA_DIRECTORY", "ULUS10336DATA"),
+        )
+        .unwrap();
+        let seen = Seen(Cell::new(EmulatorQuiescence::Closed));
+        let error = preview_folder_restore(&kept, &seen).unwrap_err();
+        assert!(
+            matches!(&error, TreeRestoreError::Refused(r) if r == &[TreeRestoreRefusal::WrongGameIdentity]),
+            "{error:?}"
+        );
+        assert!(plain_refusal(&error).contains("different game"));
+        // A backup kept under another game's key is refused the same way.
+        let mislabelled = snapshot_of(&folder, &temp.path().join("other"), "x", "UCUS98737");
+        assert!(preview_folder_restore(&mislabelled, &seen).is_err());
+    }
+
+    /// A deleted save folder comes back from its backup.
+    #[test]
+    fn a_deleted_psp_save_folder_comes_back() {
+        let temp = tempdir().unwrap();
+        let folder = save(
+            &temp.path().join("PSP/SAVEDATA"),
+            "NPUH10001A",
+            "NPUH10001A",
+        );
+        let kept = snapshot_of(&folder, &temp.path().join("snapshots"), "kept", "NPUH10001");
+        fs::remove_dir_all(&folder).unwrap();
+        let seen = Seen(Cell::new(EmulatorQuiescence::Closed));
+        let preview = preview_folder_restore(&kept, &seen).unwrap();
+        let backed_up = Cell::new(false);
+        restore_folder(
+            &kept,
+            &preview,
+            &seen,
+            &temp.path().join("journals"),
+            &|| {
+                backed_up.set(true);
+                Ok(())
+            },
+            5,
+        )
+        .unwrap();
+        assert!(!backed_up.get(), "nothing was there to back up");
+        assert_eq!(
+            save_folder_identity(&folder).unwrap().value.as_deref(),
+            Some("NPUH10001")
+        );
     }
 }

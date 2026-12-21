@@ -372,6 +372,7 @@ pub(super) enum Command {
         path: std::path::PathBuf,
     },
     SingleFileRestore(Box<super::single_file_restore::Job>),
+    PspFolderRestore(Box<super::psp_folder_restore::Job>),
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
     #[cfg(test)]
@@ -518,6 +519,7 @@ pub(super) enum Payload {
     },
     CardRestore(Box<super::card_restore::Outcome>),
     SingleFileRestore(Box<super::single_file_restore::Outcome>),
+    PspFolderRestore(Box<super::psp_folder_restore::Outcome>),
 }
 
 #[derive(Clone, Debug)]
@@ -1459,6 +1461,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
+        Command::PspFolderRestore(job) => Ok(Payload::PspFolderRestore(Box::new(
+            super::psp_folder_restore::run(*job),
+        ))),
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),

@@ -45,6 +45,8 @@ pub(super) struct SavesStatesState {
     pub(super) snapshots: super::save_snapshots::SnapshotPanelState,
     pub(super) card_restore: super::card_restore::CardRestoreState,
     pub(super) single_file: super::single_file_restore::State,
+    /// Restores of PSP save folders (whole folder, with Undo).
+    pub(super) psp_restore: super::psp_folder_restore::State,
     /// The save restores History lists (its page state is taken while it draws).
     pub(super) history_restores: super::history_save_restores::State,
     pub(super) kept: Box<super::kept_copies::State>,
@@ -86,6 +88,15 @@ pub(super) enum PspDisc {
     Reading,
     Known(String),
     Unreadable,
+}
+
+/// A PSP save folder (its own PARAM.SFO named a disc ID), not a card save.
+fn psp_folder_save(record: &PersistentStateRecord) -> bool {
+    record.container_path.is_none()
+        && record
+            .game_identity
+            .iter()
+            .any(|e| e.kind == archivefs_core::game_identity::IdentityKind::PspDiscId)
 }
 
 fn is_psp(game: &Game) -> bool {
@@ -761,8 +772,10 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     if let Some(game) = &selected_game {
         let targets = records
             .iter()
-            // Serial matches are display-only: never a snapshot target.
-            .filter(|record| record_belongs_to_game(record, game))
+            // Card serial matches are display-only: never a snapshot target.
+            // A PSP save folder listed here matched by its own disc ID; its
+            // backups go only back into the same folder (Core checks).
+            .filter(|record| record_belongs_to_game(record, game) || psp_folder_save(record))
             .filter_map(|record| super::save_snapshots::snapshot_target(record, game).ok())
             .collect();
         let key = super::save_snapshots::pre_cheat_key(game);
@@ -951,6 +964,17 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     });
                     if association == Some(GameAssociation::MatchedBySaveSerial) {
                         serial_match_note(ui, record);
+                        if let Some(game) = &selected_game
+                            && psp_folder_save(record)
+                        {
+                            let target = super::save_snapshots::snapshot_target(record, game);
+                            super::save_snapshots::show(
+                                ui,
+                                app,
+                                record,
+                                target.as_ref().map_err(|reason| *reason),
+                            );
+                        }
                     } else if let (Some(game), Some(GameAssociation::MatchedByFilename)) =
                         (&selected_game, association)
                     {
@@ -1397,7 +1421,7 @@ fn serial_match_note(ui: &mut egui::Ui, record: &PersistentStateRecord) {
     );
 }
 
-const PSP_SAVE_MATCH: &str = "The disc ID recorded inside this PSP save is this game's own. EmuWiz lists PSP saves but cannot back up or restore them from this page yet; your emulator keeps using them as usual.";
+const PSP_SAVE_MATCH: &str = "The disc ID recorded inside this PSP save is this game's own. That is the save's own claim, not a confirmed identity: its backups are kept under that disc ID and only ever go back into this same folder.";
 
 /// Game-page snapshot status: last result and unreadable snapshot entries.
 /// The three real counts, side by side where they fit.

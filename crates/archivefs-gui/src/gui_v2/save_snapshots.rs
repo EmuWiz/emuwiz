@@ -117,6 +117,9 @@ pub(super) fn snapshot_target(
     if let Some(target) = sram_target(record, game) {
         return target;
     }
+    if let Some(target) = psp_folder_target(record, game) {
+        return target;
+    }
     let artifact_type = match record.state_type {
         PersistentStateType::MemoryCard => match record.emulator {
             StateEmulator::Pcsx2 | StateEmulator::DuckStation => SaveArtifactType::PsMemoryCard,
@@ -185,6 +188,48 @@ pub(super) fn snapshot_target(
         platform: game.platform.clone(),
         owner_unproven: false,
     })
+}
+
+/// A PSP save folder (PPSSPP, or RetroArch's PPSSPP core). Its backups are
+/// kept under the disc ID its own PARAM.SFO records, never a folder name or
+/// title; a restore only ever goes back into the same folder, and Core
+/// refuses it when the backup or the folder there now names another game.
+fn psp_folder_target(
+    record: &PersistentStateRecord,
+    game: &Game,
+) -> Option<Result<SnapshotTarget, &'static str>> {
+    use archivefs_core::game_identity::IdentityKind;
+    if record.state_type != PersistentStateType::NativeSave
+        || !matches!(
+            record.emulator,
+            StateEmulator::Ppsspp | StateEmulator::RetroArch
+        )
+    {
+        return None;
+    }
+    let disc = record.game_identity.iter().find_map(|identity| {
+        (identity.kind == IdentityKind::PspDiscId)
+            .then(|| identity.value.clone())
+            .flatten()
+    })?;
+    if !record.warnings.is_empty() {
+        return Some(Err(
+            "This save location needs review first. Check the warnings in Advanced details.",
+        ));
+    }
+    let mut location = save_location(record, SaveArtifactType::PspSavedata);
+    // The folder itself keys a save with no recorded installation, so a
+    // backup only ever goes back where it came from.
+    if location.profile.is_none() {
+        location.profile = Some(record.path.to_string_lossy().into_owned());
+    }
+    Some(Ok(SnapshotTarget {
+        location,
+        emulator: record.emulator,
+        game_identity: archivefs_core::save_library::psp_saves::snapshot_identity(&disc),
+        platform: game.platform.clone(),
+        owner_unproven: false,
+    }))
 }
 
 /// A RetroArch SRAM file whose origin was captured with a verified cartridge
@@ -639,11 +684,14 @@ pub(super) fn show(
     if record_snapshots.entries.is_empty() {
         ui.weak("No snapshots of this save yet.");
     }
+    let psp_folder = super::psp_folder_restore::applies(target);
     let restorable = super::single_file_restore::restorable(target);
-    let restore_busy = busy || app.saves_states.single_file.job.is_some();
+    let restore_busy = busy
+        || app.saves_states.single_file.job.is_some()
+        || app.saves_states.psp_restore.job.is_some();
     let mut preview = None;
     for entry in &record_snapshots.entries {
-        let restore = restorable.then_some(!restore_busy);
+        let restore = (restorable || psp_folder).then_some(!restore_busy);
         if ui
             .push_id(&entry.snapshot.storage_path, |ui| {
                 history_row(ui, entry, restore)
@@ -664,7 +712,7 @@ pub(super) fn show(
             .on_hover_text("Copies this save into EmuWiz's local snapshot folder and verifies it. Your save is only read.")
             .on_disabled_hover_text(closure_message(target.emulator, emulator_use))
             .clicked();
-        if !restorable {
+        if !restorable && !psp_folder {
             ui.add_enabled(false, egui::Button::new("Restore"))
                 .on_disabled_hover_text(restore_unavailable(record.state_type));
         }
@@ -718,8 +766,15 @@ pub(super) fn show(
         }
         super::single_file_restore::show_flow(ui, app, &target.location.path);
     }
+    if psp_folder {
+        super::psp_folder_restore::show(ui, app, target);
+    }
     if let Some(snapshot) = preview {
-        super::single_file_restore::begin_preview(app, snapshot, target.clone());
+        if psp_folder {
+            super::psp_folder_restore::begin_preview(app, snapshot, target.clone());
+        } else {
+            super::single_file_restore::begin_preview(app, snapshot, target.clone());
+        }
     }
     if !create_allowed && !busy {
         tip(

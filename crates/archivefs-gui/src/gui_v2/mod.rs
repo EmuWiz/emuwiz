@@ -226,6 +226,7 @@ mod shared_scroll_tests;
 mod shortcuts;
 mod simple_shell;
 mod single_file_restore;
+mod psp_folder_restore;
 mod source_impact;
 mod sources_providers;
 #[cfg(test)]
@@ -1383,6 +1384,18 @@ impl App {
             self.saves_states.card_restore.job = None;
         }
     }
+    fn start_psp_folder_restore(&mut self, label: &'static str, job: psp_folder_restore::Job) {
+        if self.saves_states.psp_restore.job.is_some() {
+            return;
+        }
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.psp_restore.job = Some(id);
+        if !self.send(id, Command::PspFolderRestore(Box::new(job))) {
+            self.saves_states.psp_restore.job = None;
+        }
+    }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
         if self.saves_states.single_file.job.is_some() {
             return;
@@ -1422,6 +1435,8 @@ impl App {
         self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
         // A refresh or a changed library reads a PSP game's disc id again.
         self.saves_states.psp_discs.clear();
+        // Restores of PSP save folders are read again with the saves.
+        self.saves_states.psp_restore.journals = None;
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -2855,6 +2870,11 @@ impl App {
                                         None,
                                     );
                                 }
+                                Payload::PspFolderRestore(outcome) => {
+                                    let (message, ok) =
+                                        psp_folder_restore::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
@@ -3185,6 +3205,9 @@ impl App {
                             }
                             if self.saves_states.single_file.job == Some(id) {
                                 single_file_restore::job_failed(self, &error);
+                            }
+                            if self.saves_states.psp_restore.job == Some(id) {
+                                psp_folder_restore::job_failed(self, &error);
                             }
                             if self.saves_states.snapshots.create_job == Some(id) {
                                 self.saves_states.snapshots.create_job = None;

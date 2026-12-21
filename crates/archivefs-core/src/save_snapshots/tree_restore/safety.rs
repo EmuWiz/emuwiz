@@ -167,6 +167,15 @@ impl DirectoryRestorePreview {
     }
 }
 
+/// Folder saves this reviewed restore handles: a generic save folder, and a
+/// PSP save folder (one `PSP/SAVEDATA/<name>` folder, restored as a whole).
+pub fn is_directory_save(artifact_type: SaveArtifactType) -> bool {
+    matches!(
+        artifact_type,
+        SaveArtifactType::SaveDirectory | SaveArtifactType::PspSavedata
+    )
+}
+
 fn refused(reason: TreeRestoreRefusal) -> TreeRestoreError {
     TreeRestoreError::Refused(vec![reason])
 }
@@ -183,7 +192,7 @@ fn binding_check(
     if b.emulator.trim().is_empty() || b.profile.trim().is_empty() {
         return Err(refused(TreeRestoreRefusal::MissingBinding));
     }
-    if b.artifact_type != SaveArtifactType::SaveDirectory || m.artifact_type != b.artifact_type {
+    if !is_directory_save(b.artifact_type) || m.artifact_type != b.artifact_type {
         return Err(refused(TreeRestoreRefusal::WrongArtifactType));
     }
     if m.game_identity.as_ref() != Some(game) {
@@ -711,7 +720,7 @@ fn bound_journal(path: &Path) -> Result<TreeRestoreJournal, TreeRestoreError> {
     if !matches!(&record.binding.game,ResolvedSaveGame::Unique(id) if !id.trim().is_empty())
         || record.binding.emulator.trim().is_empty()
         || record.binding.profile.trim().is_empty()
-        || record.binding.artifact_type != SaveArtifactType::SaveDirectory
+        || !is_directory_save(record.binding.artifact_type)
     {
         return Err(refused(TreeRestoreRefusal::MissingBinding));
     }
