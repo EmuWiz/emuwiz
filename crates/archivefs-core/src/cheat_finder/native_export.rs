@@ -288,8 +288,21 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
     let discovery =
         discover_retroarch_cheat_setup_profiles(&HostReadOnlyFilesystem, &environment, None)
             .map_err(|e| format!("RetroArch could not be found: {}", e.detail))?;
-    let profile = resolve_retroarch_cheat_setup_profile(&discovery, None)
-        .map_err(|e| format!("no single RetroArch setup to use: {}", e.detail))?;
+    let profile = resolve_retroarch_cheat_setup_profile(&discovery, None).map_err(|e| {
+        match e.code.as_str() {
+            "no_eligible_profiles" => {
+                "EmuWiz found no RetroArch it can add cheats to. Install RetroArch, or start it \
+                 once if it is new, then try again."
+                    .to_string()
+            }
+            "profile_selection_required" => {
+                "You have more than one RetroArch, and EmuWiz cannot tell which one to add cheats \
+                 to, so nothing was changed."
+                    .to_string()
+            }
+            _ => format!("This RetroArch cannot be used: {}", e.detail),
+        }
+    })?;
     let root = profile
         .cheat_destination_root
         .as_ref()

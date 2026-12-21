@@ -327,8 +327,12 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                     ),
                     Now::Kept(n) => format!(
                         "Your game is the right version. EmuWiz will add \"{name}\", {state}, to \
-                         the cheat file already there. The {n} already in it stay as they are, \
-                         and the file is backed up first."
+                         the cheat file already there. {} and the file is backed up first.",
+                        if n == 1 {
+                            "The cheat already in it stays as it is,".to_string()
+                        } else {
+                            format!("The {n} cheats already in it stay as they are,")
+                        }
                     ),
                     Now::Already { on } => format!(
                         "This code is already in RetroArch's cheat file for your game, switched \
