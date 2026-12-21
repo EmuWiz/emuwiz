@@ -73,6 +73,8 @@ pub(super) struct NativeWorkflows {
     /// Set by the Launch page's "Confirm for this folder…" shortcut: the
     /// folder and system for the Folder systems page to tick.
     folder_confirm_requested: Option<(PathBuf, String)>,
+    /// The Launch page's "several folders at once" shortcut was pressed.
+    folder_review_requested: bool,
     /// "Rename also updates RomM's title", read when the RomM card is first
     /// drawn and after each change (and why saving it failed, if it did).
     romm_title_setting: Option<bool>,
@@ -697,6 +699,7 @@ impl NativeWorkflows {
             lookup_online_requested: false,
             library_reload_requested: false,
             folder_confirm_requested: None,
+            folder_review_requested: false,
             romm_title_setting: None,
             romm_title_setting_error: None,
             romm_title_token_draft: None,
@@ -1288,6 +1291,13 @@ impl NativeWorkflows {
                     .clicked()
                 {
                     self.folder_confirm_requested = Some((folder, system.to_string()));
+                }
+                if ui
+                    .button("Review several folders at once…")
+                    .on_hover_text("Opens Confirmed folders: every folder of games that is only guessed from its name, with how many games each holds and how many keep a different system. Tick the ones you want and confirm them together. Undo is there too.")
+                    .clicked()
+                {
+                    self.folder_review_requested = true;
                 }
                 ui.separator();
             }
@@ -2032,6 +2042,11 @@ impl NativeWorkflows {
     /// Once after the Launch page's "Confirm for this folder…" shortcut.
     pub(super) fn take_folder_confirm(&mut self) -> Option<(PathBuf, String)> {
         self.folder_confirm_requested.take()
+    }
+
+    /// Once after the Launch page's "Review several folders at once…" shortcut.
+    pub(super) fn take_folder_review(&mut self) -> bool {
+        std::mem::take(&mut self.folder_review_requested)
     }
 
     /// True once after an explicit "Check again" asked for the library to be

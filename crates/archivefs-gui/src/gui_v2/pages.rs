@@ -4030,11 +4030,14 @@ impl App {
             &mut self.activity,
         );
         let folder_confirm = workflows.take_folder_confirm();
+        let folder_review = workflows.take_folder_review();
         if let Some(route) = route {
             self.go(route);
         }
         if let Some(wanted) = folder_confirm {
             self.open_folder_systems(Some(wanted));
+        } else if folder_review {
+            self.open_folder_systems(None);
         }
     }
 
