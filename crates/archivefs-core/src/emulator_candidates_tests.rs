@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
-
-use super::candidates_for;
+use super::{
+    RetroArchCores, candidates_for, core_only_in_other_retroarch, cores_of_used_retroarch,
+};
 use crate::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
 use crate::emulator_lifecycle::{
     EmulatorLifecycleInstallation, EmulatorLifecycleProjection, ExactBinding, LifecycleChannel,
@@ -59,8 +59,19 @@ fn projection(
     }
 }
 
-fn cores(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(|n| (*n).to_string()).collect()
+/// Cores in the system RetroArch's folders only.
+fn cores(names: &[&str]) -> RetroArchCores {
+    RetroArchCores {
+        native: names.iter().map(|n| (*n).to_string()).collect(),
+        flatpak: Default::default(),
+    }
+}
+
+fn flatpak_cores(names: &[&str]) -> RetroArchCores {
+    RetroArchCores {
+        native: Default::default(),
+        flatpak: names.iter().map(|n| (*n).to_string()).collect(),
+    }
 }
 
 fn retroarch() -> EmulatorLifecycleProjection {
@@ -77,7 +88,7 @@ fn retroarch() -> EmulatorLifecycleProjection {
 
 #[test]
 fn an_empty_machine_lists_every_option_as_not_installed_and_recommends_installing_the_best() {
-    let found = candidates_for("PS2", &[], &BTreeSet::new());
+    let found = candidates_for("PS2", &[], &RetroArchCores::default());
     let names: Vec<_> = found
         .iter()
         .map(|c| (c.emulator.as_str(), c.core.as_deref(), c.installed))
@@ -110,7 +121,7 @@ fn an_installed_emulator_carries_its_update_centre_key_and_known_update() {
             LocalHealth::Healthy,
         )],
     )];
-    let found = candidates_for("ps2", &lifecycle, &BTreeSet::new());
+    let found = candidates_for("ps2", &lifecycle, &RetroArchCores::default());
     assert!(found[0].installed);
     assert!(found[0].needs_update);
     assert_eq!(found[0].install_id.as_deref(), Some("/opt/pcsx2/pcsx2-qt"));
@@ -127,7 +138,7 @@ fn an_unknown_version_is_never_reported_as_needing_an_update() {
             LocalHealth::UnknownVersion,
         )],
     )];
-    let found = candidates_for("PS2", &lifecycle, &BTreeSet::new());
+    let found = candidates_for("PS2", &lifecycle, &RetroArchCores::default());
     assert!(found[0].installed);
     assert!(!found[0].needs_update);
 }
@@ -143,7 +154,7 @@ fn a_missing_executable_does_not_count_as_installed() {
             LocalHealth::MissingExecutable,
         )],
     )];
-    let found = candidates_for("PSX", &lifecycle, &BTreeSet::new());
+    let found = candidates_for("PSX", &lifecycle, &RetroArchCores::default());
     assert!(!found[0].installed);
     assert_eq!(found[0].install_id, None);
 }
@@ -166,7 +177,7 @@ fn the_selected_installation_wins_and_a_flatpak_is_keyed_by_its_app_id() {
             chosen,
         ],
     )];
-    let found = candidates_for("PSP", &lifecycle, &BTreeSet::new());
+    let found = candidates_for("PSP", &lifecycle, &RetroArchCores::default());
     assert_eq!(found[0].install_id.as_deref(), Some("org.ppsspp.PPSSPP"));
 }
 
@@ -206,4 +217,112 @@ fn the_recommendation_uses_the_installed_core_that_accepts_the_game() {
 #[test]
 fn a_system_without_a_known_emulator_has_no_candidates() {
     assert!(candidates_for("Unknown Console", &[retroarch()], &cores(&["mgba"])).is_empty());
+}
+
+fn flatpak_retroarch(selected: bool) -> crate::emulator_lifecycle::EmulatorLifecycleInstallation {
+    let mut flatpak = install(
+        "RetroArch",
+        ExactBinding::FlatpakApp {
+            app_id: "org.libretro.RetroArch".into(),
+        },
+        LocalHealth::Healthy,
+    );
+    flatpak.selected = selected;
+    flatpak
+}
+
+#[test]
+fn a_core_only_in_the_flatpak_does_not_let_the_system_retroarch_play() {
+    // Only the system RetroArch is installed; the Flatpak folder is a leftover.
+    let found = candidates_for("Game Boy", &[retroarch()], &flatpak_cores(&["mgba"]));
+    let mgba = found
+        .iter()
+        .find(|c| c.core.as_deref() == Some("mgba"))
+        .unwrap();
+    assert!(!mgba.installed);
+    // A leftover folder of a RetroArch that is not installed is not mentioned.
+    assert_eq!(
+        core_only_in_other_retroarch(&[retroarch()], &flatpak_cores(&["mgba"]), "mgba"),
+        None
+    );
+}
+
+#[test]
+fn with_both_retroarchs_the_player_is_told_which_one_has_the_core() {
+    let mut system = install(
+        "RetroArch",
+        native("/usr/games/retroarch"),
+        LocalHealth::Healthy,
+    );
+    system.selected = true;
+    let both = [projection(
+        "RetroArch",
+        LifecycleState::MultipleInstallations,
+        vec![system, flatpak_retroarch(false)],
+    )];
+    let cores = flatpak_cores(&["mgba"]);
+    let found = candidates_for("Game Boy", &both, &cores);
+    assert!(
+        !found
+            .iter()
+            .find(|c| c.core.as_deref() == Some("mgba"))
+            .unwrap()
+            .installed
+    );
+    assert_eq!(
+        core_only_in_other_retroarch(&both, &cores, "mgba"),
+        Some("the Flatpak RetroArch")
+    );
+    assert_eq!(
+        core_only_in_other_retroarch(&both, &cores, "gambatte"),
+        None
+    );
+}
+
+#[test]
+fn the_selected_flatpak_retroarch_reads_only_its_own_cores() {
+    let both = [projection(
+        "RetroArch",
+        LifecycleState::MultipleInstallations,
+        vec![
+            install(
+                "RetroArch",
+                native("/usr/games/retroarch"),
+                LocalHealth::Healthy,
+            ),
+            flatpak_retroarch(true),
+        ],
+    )];
+    let cores = RetroArchCores {
+        native: ["gambatte".to_string()].into(),
+        flatpak: ["mgba".to_string()].into(),
+    };
+    let found = candidates_for("Game Boy", &both, &cores);
+    let installed = |core: &str| {
+        found
+            .iter()
+            .find(|c| c.core.as_deref() == Some(core))
+            .unwrap()
+            .installed
+    };
+    assert!(installed("mgba"));
+    assert!(!installed("gambatte"));
+    assert_eq!(
+        core_only_in_other_retroarch(&both, &cores, "gambatte"),
+        Some("the system RetroArch")
+    );
+    assert_eq!(cores.merged().len(), 2);
+}
+
+#[test]
+fn coverage_uses_only_the_cores_of_the_retroarch_emuwiz_starts() {
+    let cores = RetroArchCores {
+        native: ["gambatte".to_string()].into(),
+        flatpak: ["mgba".to_string()].into(),
+    };
+    assert_eq!(
+        cores_of_used_retroarch(&[retroarch()], &cores),
+        ["gambatte".to_string()].into()
+    );
+    assert!(cores_of_used_retroarch(&[], &cores).is_empty());
 }
