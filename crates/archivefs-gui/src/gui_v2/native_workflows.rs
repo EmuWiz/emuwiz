@@ -6362,6 +6362,17 @@ fn lifecycle_setup_panel(
                     egui::Color32::from_rgb(235, 120, 100),
                     "Your selected installation can no longer be found.",
                 );
+                // Without this the old choice stayed for ever: nothing else
+                // clears it, and every page kept reporting it as broken.
+                if ui
+                    .button("Forget this choice")
+                    .on_hover_text(
+                        "EmuWiz goes back to the installation it finds. Choose another one below at any time.",
+                    )
+                    .clicked()
+                {
+                    crate::emulator_install_choice::set(&projection.emulator_id, None);
+                }
             }
             if let Some(notice) =
                 lifecycle_selection_notice(projection.state, projection.selected.is_some())

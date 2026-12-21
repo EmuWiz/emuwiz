@@ -150,6 +150,7 @@ fn how_text(how: &How) -> String {
 /// for the system.
 pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) -> Option<Action> {
     let mut action = None;
+    reveal_once(ui, game.id, "emulators");
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.heading(format!("Setting up for {}", game.title));
         if rows.is_empty() {
@@ -198,6 +199,7 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
 /// The Firmware page panel: which game, and the way back.
 pub(super) fn firmware_panel(ui: &mut egui::Ui, game: &SetupGame) -> Option<Action> {
     let mut action = None;
+    reveal_once(ui, game.id, "firmware");
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.heading(format!("Firmware for {}", game.title));
         match firmware_key(&game.platform) {
@@ -220,6 +222,18 @@ pub(super) fn firmware_panel(ui: &mut egui::Ui, game: &SetupGame) -> Option<Acti
         });
     });
     action
+}
+
+/// Scrolls the page to this panel the first time it is shown for a game,
+/// so the player sees it even when the page was left scrolled down. A card
+/// focus later in the same frame (the native emulator cards) still wins.
+fn reveal_once(ui: &mut egui::Ui, game: i64, page: &'static str) {
+    let id = egui::Id::new(("setup-for-game-revealed", page));
+    let shown: Option<i64> = ui.ctx().data(|data| data.get_temp(id));
+    if shown != Some(game) {
+        ui.ctx().data_mut(|data| data.insert_temp(id, game));
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
 }
 
 /// The Firmware page's platform key for a library platform name.
