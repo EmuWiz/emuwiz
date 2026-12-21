@@ -16,7 +16,7 @@ pub use safety::FileIdentity;
 
 use crate::emulator_inventory::{
     BuildChannel, EmulatorInstallation, InstallationType, InventoryEmulator, SaveStateRisk,
-    UpdateCapability,
+    UpdateCapability, VersionSource,
 };
 
 pub const MAX_METADATA_BYTES: usize = 64 * 1024;
@@ -2020,14 +2020,16 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
             let Some(url) = upstream_release_url(installation.emulator) else {
                 return String::new();
             };
-            if !this.upstream_cache.contains_key(url) {
-                let found = this.fetch_release(url).ok().map(|a| a.version);
-                this.upstream_cache.insert(url, found);
-            }
-            this.upstream_cache[url]
-                .as_ref()
-                .map(|v| format!(" |upstream={v}"))
-                .unwrap_or_default()
+            let known = this.upstream_cache.get(url).cloned();
+            let found = match known {
+                Some(found) => found,
+                None => {
+                    let found = this.fetch_release(url).ok().map(|a| a.version);
+                    this.upstream_cache.insert(url, found.clone());
+                    found
+                }
+            };
+            found.map(|v| format!(" |upstream={v}")).unwrap_or_default()
         };
         match installation.installation_type {
             InstallationType::SystemPackage => {
@@ -2357,6 +2359,7 @@ pub fn compare_installation(
             } else if let Some(ordering) = if metadata.source
                 == UpdateMetadataSource::PackageMetadata
                 && installation.installation_type == InstallationType::SystemPackage
+                && installation.version_source == VersionSource::PackageMetadata
             {
                 // Distribution versions order by the package manager's own
                 // rules, revision included: `-2build4` is newer than `-2build3`.
@@ -2364,6 +2367,16 @@ pub fn compare_installation(
                     installation.version.as_deref().unwrap_or_default(),
                     &metadata.version,
                 ))
+            } else if metadata.source == UpdateMetadataSource::PackageMetadata
+                && installation.installation_type == InstallationType::SystemPackage
+            {
+                // The installed version came from the program itself (a bare
+                // `2.4.1`), not the package database: compare it with the
+                // candidate's upstream part, never with its revision suffix.
+                compare_versions(
+                    installation.version.as_deref().unwrap_or_default(),
+                    &crate::emulator_resolve::upstream_version(&metadata.version),
+                )
             } else {
                 compare_versions(
                     installation.version.as_deref().unwrap_or_default(),
@@ -2584,6 +2597,29 @@ mod tests {
         item.version_source = VersionSource::VersionCommand;
         item
     }
+    #[test]
+    fn a_bare_program_version_is_not_older_than_its_own_package_candidate() {
+        let mut item = install(
+            Some("2.4.1"),
+            BuildChannel::Stable,
+            InstallationType::SystemPackage,
+        );
+        item.version_source = VersionSource::VersionCommand;
+        let mut candidate = metadata("2.4.1+dfsg-2build2", BuildChannel::Stable);
+        candidate.source = UpdateMetadataSource::PackageMetadata;
+        let result = compare_installation(&item, Ok(candidate.clone()));
+        assert_eq!(result.status, UpdateStatus::UpToDate, "{result:?}");
+        // From the package database, the revision counts.
+        item.version = Some("2.4.1+dfsg-2build2".into());
+        item.version_source = VersionSource::PackageMetadata;
+        let mut newer = candidate;
+        newer.version = "2.4.1+dfsg-2build3".into();
+        assert_eq!(
+            compare_installation(&item, Ok(newer)).status,
+            UpdateStatus::UpdateAvailable
+        );
+    }
+
     fn metadata(version: &str, channel: BuildChannel) -> AvailableVersion {
         AvailableVersion {
             version: version.into(),

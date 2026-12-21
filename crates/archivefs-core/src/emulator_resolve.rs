@@ -186,6 +186,10 @@ fn appimage_squashfs_offset(path: &Path) -> Option<u64> {
 /// Unpacks just `pattern` from the AppImage's squashfs into `scratch` with
 /// `unsquashfs` (bounded to 10 s). The AppImage itself is never run.
 fn appimage_extract(path: &Path, offset: u64, pattern: &str, scratch: &Path) -> bool {
+    // An absolute path can never be read as an option.
+    if !path.is_absolute() {
+        return false;
+    }
     let Ok(mut child) = std::process::Command::new("unsquashfs")
         .args(["-no-progress", "-force", "-offset"])
         .arg(offset.to_string())
@@ -249,7 +253,7 @@ pub fn appimage_declared_version(path: &Path) -> Option<String> {
     let root = scratch.path().join("squashfs-root");
     for pattern in ["*.desktop", "usr/share/metainfo/*", "usr/share/appdata/*"] {
         if !appimage_extract(path, offset, pattern, scratch.path()) {
-            return None;
+            continue;
         }
         let mut dirs = vec![root.clone()];
         while let Some(dir) = dirs.pop() {
@@ -635,10 +639,18 @@ fn run_with_timeout(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
+    // Drain the output while waiting so a large answer cannot fill the pipe.
+    let mut stdout = child.stdout.take().ok_or("no output pipe")?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let _ = stdout.by_ref().take(1 << 20).read_to_end(&mut bytes);
+        bytes
+    });
     let started = std::time::Instant::now();
-    loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
         }
         if started.elapsed() >= limit {
             let _ = child.kill();
@@ -649,12 +661,12 @@ fn run_with_timeout(
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("{command} exited with {status}"));
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!("{command} exited with {}", out.status));
-    }
-    String::from_utf8(out.stdout).map_err(|_| "provider output was not UTF-8".into())
+    String::from_utf8(bytes).map_err(|_| "provider output was not UTF-8".into())
 }
 
 #[cfg(test)]
