@@ -371,6 +371,20 @@ pub fn create_snapshot_observed(
     }
     let path = request.location.path.clone();
     let binding = closure_binding(emulator, &path);
+    // A PSP save is a folder: no single file to lease, so every file in it
+    // is leased while the scan runs (see `psp_saves::FolderUse`), checked
+    // again just before the copy is published.
+    if request.location.artifact_type == SaveArtifactType::PspSavedata && path.is_dir() {
+        let folder = crate::save_library::psp_saves::FolderUse {
+            observer,
+            emulator,
+            folder: path.clone(),
+        };
+        request.emulator_use = emulator_use(folder.observe(&binding));
+        return create_snapshot_checked(&request, &|| {
+            folder.observe(&binding) == EmulatorQuiescence::Closed
+        });
+    }
     match CardWriteLease::acquire(&path, None) {
         CardLeaseAttempt::Held(lease) => {
             request.emulator_use =

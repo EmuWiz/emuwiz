@@ -229,6 +229,7 @@ pub fn game_disc_id(game: &Path) -> Option<String> {
 // unfinished until it is settled. Before anything is replaced the current
 // folder is backed up as a snapshot of its own.
 
+use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
 use crate::save_snapshots::SaveArtifactType;
 use crate::save_snapshots::SaveSnapshot;
 use crate::save_snapshots::history::closure_binding;
@@ -309,26 +310,116 @@ pub struct FolderUse<'a> {
     pub folder: PathBuf,
 }
 
+/// Most files of a PSP save folder this many at most; more is not a PSP
+/// save and is not leased.
+const MAX_LEASED_FILES: usize = 256;
+
+impl FolderUse<'_> {
+    fn known_emulator(&self) -> bool {
+        matches!(
+            self.emulator,
+            StateEmulator::Ppsspp | StateEmulator::RetroArch
+        )
+    }
+
+    /// Takes a kernel read lease on every file in `paths` and scans for the
+    /// emulator under the first. A lease is granted only while no process at
+    /// all has the file open and breaks on any open for writing, so the
+    /// open-file question for processes this account cannot inspect (root's,
+    /// other users', containers': most of them on a server) is answered by
+    /// the kernel, and only emulator identity is left to the scan. Without
+    /// leases the strict scan decides, and any uninspectable process makes
+    /// it `Unknown`.
+    fn observe_leased(&self, paths: &[PathBuf]) -> EmulatorQuiescence {
+        let mut leases = Vec::new();
+        for path in paths {
+            match CardWriteLease::acquire(path, None) {
+                CardLeaseAttempt::Held(lease) => leases.push(lease),
+                CardLeaseAttempt::Writers => return EmulatorQuiescence::CardInUse,
+                CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
+                    return self
+                        .observer
+                        .observe(&closure_binding(self.emulator, &self.folder));
+                }
+            }
+        }
+        let (Some(path), Some(lease)) = (paths.first(), leases.first()) else {
+            return EmulatorQuiescence::Unknown;
+        };
+        let state = self
+            .observer
+            .observe_under_card_lease(&closure_binding(self.emulator, path), lease);
+        if state != EmulatorQuiescence::Closed {
+            return state;
+        }
+        if leases.iter().all(CardWriteLease::intact) {
+            EmulatorQuiescence::Closed
+        } else {
+            EmulatorQuiescence::CardInUse
+        }
+    }
+}
+
 impl QuiescenceProvider for FolderUse<'_> {
     fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
-        if !matches!(
-            self.emulator,
-            StateEmulator::Ppsspp | StateEmulator::RetroArch
-        ) {
+        if !self.known_emulator() {
             return EmulatorQuiescence::Unknown;
         }
-        self.observer
-            .observe(&closure_binding(self.emulator, &self.folder))
+        // Only plain files, directly in the folder: anything else (a
+        // subfolder, a link) is not a PSP save as EmuWiz knows it.
+        let Ok(entries) = fs::read_dir(&self.folder) else {
+            return EmulatorQuiescence::Unknown;
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return EmulatorQuiescence::Unknown;
+            };
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => paths.push(entry.path()),
+                _ => return EmulatorQuiescence::Unknown,
+            }
+            if paths.len() > MAX_LEASED_FILES {
+                return EmulatorQuiescence::Unknown;
+            }
+        }
+        if paths.is_empty() {
+            return self.observe_missing_target(&closure_binding(self.emulator, &self.folder));
+        }
+        paths.sort();
+        self.observe_leased(&paths)
     }
     fn observe_missing_target(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
-        if !matches!(
-            self.emulator,
-            StateEmulator::Ppsspp | StateEmulator::RetroArch
-        ) {
+        if !self.known_emulator() {
             return EmulatorQuiescence::Unknown;
         }
-        self.observer
-            .observe_missing_target(&closure_binding(self.emulator, &self.folder))
+        // No file to lease: lease a fresh empty file of our own beside it
+        // (removed when this returns), so the scan can still run under a
+        // kernel lease; the emulator's identity is what it looks for.
+        let Some(parent) = self.folder.parent().filter(|p| p.is_dir()) else {
+            return EmulatorQuiescence::Unknown;
+        };
+        let Ok(file) = tempfile::Builder::new()
+            .prefix(".emuwiz-in-use-")
+            .tempfile_in(parent)
+        else {
+            return EmulatorQuiescence::Unknown;
+        };
+        let file = file.into_temp_path();
+        let mut leases = Vec::new();
+        match CardWriteLease::acquire(&file, None) {
+            CardLeaseAttempt::Held(lease) => leases.push(lease),
+            _ => {
+                return self
+                    .observer
+                    .observe_missing_target(&closure_binding(self.emulator, &self.folder));
+            }
+        }
+        let state = self
+            .observer
+            .observe_under_card_lease(&closure_binding(self.emulator, &file), &leases[0]);
+        drop(leases);
+        state
     }
 }
 
@@ -688,6 +779,62 @@ pub(crate) mod tests {
         fn observe_missing_target(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
             self.observe(binding)
         }
+    }
+
+    /// Like this server: the strict scan cannot tell (other users' processes
+    /// cannot be inspected), but under a kernel lease it can.
+    struct OnlyUnderLease;
+    impl QuiescenceProvider for OnlyUnderLease {
+        fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Unknown
+        }
+        fn observe_under_card_lease(
+            &self,
+            binding: &DirectorySaveBinding,
+            _: &CardWriteLease,
+        ) -> EmulatorQuiescence {
+            assert_eq!(binding.emulator, "ppsspp");
+            EmulatorQuiescence::Closed
+        }
+    }
+
+    /// On a machine where most processes cannot be inspected, a closed
+    /// PPSSPP is still proved closed by leasing every file of the folder;
+    /// a file held open by any program says it is in use.
+    #[test]
+    fn a_psp_folder_is_proved_closed_under_kernel_leases() {
+        let temp = tempdir().unwrap();
+        let folder = save(temp.path(), "ULUS10041DATA00", "ULUS10041");
+        let probe = temp.path().join("probe");
+        fs::write(&probe, b"x").unwrap();
+        let leases_work = matches!(
+            CardWriteLease::acquire(&probe, None),
+            CardLeaseAttempt::Held(_)
+        );
+        let check = FolderUse {
+            observer: &OnlyUnderLease,
+            emulator: StateEmulator::Ppsspp,
+            folder: folder.clone(),
+        };
+        let binding = closure_binding(StateEmulator::Ppsspp, &folder);
+        if !leases_work {
+            // No kernel evidence here: the strict scan decides.
+            assert_eq!(check.observe(&binding), EmulatorQuiescence::Unknown);
+            return;
+        }
+        assert_eq!(check.observe(&binding), EmulatorQuiescence::Closed);
+        let held = fs::File::open(folder.join("PARAM.SFO")).unwrap();
+        assert_eq!(check.observe(&binding), EmulatorQuiescence::CardInUse);
+        drop(held);
+        // A deleted save folder: the lease is taken on a file of EmuWiz's own.
+        let gone = FolderUse {
+            folder: temp.path().join("ULUS10041DATA01"),
+            ..check
+        };
+        assert_eq!(
+            gone.observe_missing_target(&binding),
+            EmulatorQuiescence::Closed
+        );
     }
 
     fn snapshot_of(folder: &Path, store: &Path, id: &str, disc: &str) -> SaveSnapshot {
