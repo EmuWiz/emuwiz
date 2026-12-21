@@ -92,6 +92,7 @@ pub mod emulator_install_choice;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
+pub mod emulator_maintenance;
 pub mod emulator_profile_resolver;
 pub mod emulator_recommendation;
 pub mod emulator_resolve;
