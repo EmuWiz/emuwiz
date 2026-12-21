@@ -8,9 +8,9 @@
 //! open the emulator's official page in the browser; the existing Download
 //! emulator section keeps its own confirmation.
 
-use std::collections::BTreeSet;
-
-use archivefs_core::emulator_candidates::candidates_for;
+use archivefs_core::emulator_candidates::{
+    RetroArchCores, candidates_for, core_only_in_other_retroarch,
+};
 use archivefs_core::emulator_download::{EmulatorDistribution, emulator_download_spec};
 use archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection;
 use archivefs_core::emulator_recommendation::Choice;
@@ -49,6 +49,10 @@ pub(super) enum How {
     },
     /// RetroArch is installed; the core comes from its Core Downloader.
     CoreDownloader,
+    /// The other installed RetroArch has this core, not the one EmuWiz uses.
+    InOtherRetroArch {
+        name: &'static str,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +69,7 @@ const DOWNLOAD_HERE: &[&str] = &["pcsx2", "ppsspp"];
 pub(super) fn rows(
     platform: &str,
     lifecycle: &[EmulatorLifecycleProjection],
-    retroarch_cores: &BTreeSet<String>,
+    retroarch_cores: &RetroArchCores,
 ) -> Vec<Row> {
     let candidates = candidates_for(platform, lifecycle, retroarch_cores);
     let retroarch_installed = lifecycle
@@ -73,17 +77,25 @@ pub(super) fn rows(
         .any(|p| p.emulator_id.eq_ignore_ascii_case("RetroArch") && !p.installations.is_empty());
     candidates
         .iter()
-        .map(|choice| row(choice, retroarch_installed))
+        .map(|choice| {
+            let elsewhere = choice
+                .core
+                .as_deref()
+                .and_then(|core| core_only_in_other_retroarch(lifecycle, retroarch_cores, core));
+            row(choice, retroarch_installed, elsewhere)
+        })
         .collect()
 }
 
-fn row(choice: &Choice, retroarch_installed: bool) -> Row {
+fn row(choice: &Choice, retroarch_installed: bool, elsewhere: Option<&'static str>) -> Row {
     let name = match &choice.core {
         Some(core) => format!("RetroArch with the {core} core"),
         None => choice.emulator.clone(),
     };
     let how = if choice.installed {
         How::Ready
+    } else if let Some(name) = elsewhere {
+        How::InOtherRetroArch { name }
     } else if choice.core.is_some() {
         if retroarch_installed {
             How::CoreDownloader
@@ -111,8 +123,8 @@ fn row(choice: &Choice, retroarch_installed: bool) -> Row {
     Row { name, how }
 }
 
-fn how_text(how: &How) -> &'static str {
-    match how {
+fn how_text(how: &How) -> String {
+    let text = match how {
         How::Ready => "Installed. Go back to the game to play.",
         How::DownloadBelow => {
             "EmuWiz can download it: use Download emulator further down this page."
@@ -125,7 +137,13 @@ fn how_text(how: &How) -> &'static str {
         How::CoreDownloader => {
             "In RetroArch open Main Menu, Online Updater, Core Downloader and download this core, then press Check again."
         }
-    }
+        How::InOtherRetroArch { name } => {
+            return format!(
+                "Only {name} has this core, and EmuWiz uses the other RetroArch. Choose {name} for this game in Emulator Setup, or download the core in the RetroArch EmuWiz uses."
+            );
+        }
+    };
+    text.to_string()
 }
 
 /// The Emulators page panel. `rows` empty means EmuWiz knows no emulator

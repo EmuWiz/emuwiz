@@ -4053,7 +4053,7 @@ impl App {
                     super::setup_for_game::rows(
                         &game.platform,
                         &environment.lifecycle,
-                        &environment.retroarch_cores,
+                        &environment.retroarch_cores_by_install,
                     )
                 },
             );

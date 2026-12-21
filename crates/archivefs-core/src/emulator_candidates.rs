@@ -3,7 +3,8 @@
 //!
 //! Pure: callers pass what the existing background work already found (the
 //! lifecycle projections the Emulators page shows and the core names in the
-//! RetroArch core folders). Nothing here discovers, opens or runs anything, so
+//! RetroArch core folders, kept apart per RetroArch: a core in the Flatpak's
+//! folder does not let the system RetroArch play, and the reverse). Nothing here discovers, opens or runs anything, so
 //! it is cheap enough to call while drawing a page. Versions are not read or
 //! guessed: `needs_update` is true only when the lifecycle already says an
 //! update is available.
@@ -19,6 +20,38 @@ use crate::emulator_recommendation::Choice;
 
 const RETROARCH: &str = "RetroArch";
 
+/// Core names (`mgba` for `mgba_libretro.so`) per RetroArch installation kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetroArchCores {
+    /// The system or user RetroArch: the distribution core folder and
+    /// `~/.config/retroarch/cores`.
+    pub native: BTreeSet<String>,
+    /// The Flatpak `org.libretro.RetroArch`, in its own sandbox folder.
+    pub flatpak: BTreeSet<String>,
+}
+
+impl RetroArchCores {
+    /// Every core name, whichever RetroArch has it (the older merged view).
+    #[must_use]
+    pub fn merged(&self) -> BTreeSet<String> {
+        self.native.union(&self.flatpak).cloned().collect()
+    }
+
+    /// The cores the RetroArch behind `binding` reads, and the other kind's
+    /// cores with its plain name.
+    fn split(
+        &self,
+        binding: &ExactBinding,
+    ) -> (&BTreeSet<String>, &BTreeSet<String>, &'static str) {
+        match binding {
+            ExactBinding::FlatpakApp { .. } => {
+                (&self.flatpak, &self.native, "the system RetroArch")
+            }
+            _ => (&self.native, &self.flatpak, "the Flatpak RetroArch"),
+        }
+    }
+}
+
 /// Every candidate for `platform` (the platform name the library stores),
 /// best first by the reviewed preference table: standalone emulators, then
 /// RetroArch cores. Candidates that are not installed are included with
@@ -28,7 +61,7 @@ const RETROARCH: &str = "RetroArch";
 pub fn candidates_for(
     platform: &str,
     lifecycle: &[EmulatorLifecycleProjection],
-    retroarch_cores: &BTreeSet<String>,
+    retroarch_cores: &RetroArchCores,
 ) -> Vec<Choice> {
     let Some(row) = SYSTEM_PREFERENCES
         .iter()
@@ -49,7 +82,9 @@ pub fn candidates_for(
     }
     let retroarch = usable(lifecycle, RETROARCH);
     for core in row.cores {
-        let installed = retroarch.is_some() && retroarch_cores.contains(*core);
+        // Only the RetroArch EmuWiz would start counts.
+        let installed = retroarch
+            .is_some_and(|(_, i)| retroarch_cores.split(&i.exact_binding).0.contains(*core));
         out.push(Choice {
             emulator: RETROARCH.to_string(),
             core: Some((*core).to_string()),
@@ -60,6 +95,43 @@ pub fn candidates_for(
         });
     }
     out
+}
+
+/// The cores the RetroArch EmuWiz would start can load; empty when no
+/// RetroArch is installed.
+#[must_use]
+pub fn cores_of_used_retroarch(
+    lifecycle: &[EmulatorLifecycleProjection],
+    retroarch_cores: &RetroArchCores,
+) -> BTreeSet<String> {
+    usable(lifecycle, RETROARCH)
+        .map(|(_, i)| retroarch_cores.split(&i.exact_binding).0.clone())
+        .unwrap_or_default()
+}
+
+/// When `core` is missing from the RetroArch EmuWiz would start but another
+/// installed RetroArch has it, that other RetroArch's plain name, so the
+/// player can be told instead of being sent to download it again.
+#[must_use]
+pub fn core_only_in_other_retroarch(
+    lifecycle: &[EmulatorLifecycleProjection],
+    retroarch_cores: &RetroArchCores,
+    core: &str,
+) -> Option<&'static str> {
+    let (_, used) = usable(lifecycle, RETROARCH)?;
+    let (own, other, name) = retroarch_cores.split(&used.exact_binding);
+    let other_installed = lifecycle
+        .iter()
+        .filter(|p| p.emulator_id.eq_ignore_ascii_case(RETROARCH))
+        .flat_map(|p| &p.installations)
+        .any(|i| {
+            !matches!(
+                i.local_health,
+                LocalHealth::MissingExecutable | LocalHealth::PermissionsProblem
+            ) && matches!(i.exact_binding, ExactBinding::FlatpakApp { .. })
+                != matches!(used.exact_binding, ExactBinding::FlatpakApp { .. })
+        });
+    (!own.contains(core) && other.contains(core) && other_installed).then_some(name)
 }
 
 /// The projection for `id` and the installation EmuWiz would use: the

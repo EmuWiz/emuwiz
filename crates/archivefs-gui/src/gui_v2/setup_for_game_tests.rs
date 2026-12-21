@@ -1,17 +1,19 @@
-use std::collections::BTreeSet;
-
 use super::{Action, How, SetupGame, emulator_panel, firmware_key, firmware_panel, rows};
 use crate::gui_v2::tests::lifecycle_fixture;
+use archivefs_core::emulator_candidates::RetroArchCores;
 use archivefs_core::emulator_lifecycle::LifecycleState::InstalledCurrent;
 use eframe::egui;
 
-fn cores(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(|n| (*n).to_string()).collect()
+fn cores(names: &[&str]) -> RetroArchCores {
+    RetroArchCores {
+        native: names.iter().map(|n| (*n).to_string()).collect(),
+        flatpak: Default::default(),
+    }
 }
 
 #[test]
 fn a_new_user_with_nothing_installed_is_told_how_to_get_each_game_boy_option() {
-    let found = rows("Game Boy", &[], &BTreeSet::new());
+    let found = rows("Game Boy", &[], &RetroArchCores::default());
     assert_eq!(found[0].name, "mGBA");
     assert!(matches!(found[0].how, How::Official { url } if url.contains("mgba")));
     let gambatte = found
@@ -24,7 +26,7 @@ fn a_new_user_with_nothing_installed_is_told_how_to_get_each_game_boy_option() {
 
 #[test]
 fn an_emulator_emuwiz_downloads_itself_points_to_the_download_section() {
-    let found = rows("PS2", &[], &BTreeSet::new());
+    let found = rows("PS2", &[], &RetroArchCores::default());
     assert_eq!(found[0].name, "PCSX2");
     assert_eq!(found[0].how, How::DownloadBelow);
 }
@@ -43,7 +45,7 @@ fn with_retroarch_installed_a_missing_core_comes_from_the_core_downloader() {
 
 #[test]
 fn an_emulator_without_a_known_download_is_a_plain_manual_install() {
-    let found = rows("Atari2600", &[], &BTreeSet::new());
+    let found = rows("Atari2600", &[], &RetroArchCores::default());
     assert_eq!(found[0].name, "Stella");
     assert_eq!(found[0].how, How::Manual);
 }
@@ -85,7 +87,7 @@ fn strings(output: &egui::FullOutput) -> String {
 #[test]
 fn the_panel_names_the_game_and_offers_the_way_back() {
     let context = egui::Context::default();
-    let found = rows("MegaDrive", &[], &BTreeSet::new());
+    let found = rows("MegaDrive", &[], &RetroArchCores::default());
     let output = context.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             let _ = emulator_panel(ui, &game(), &found);
@@ -134,4 +136,29 @@ fn set_up_emulator_and_check_firmware_remember_the_game_and_play_does_not() {
     let mut workflows = NativeWorkflows::new(context.clone());
     let _ = workflows.readiness_action_route(&context, ReadinessAction::OpenActivity, 9);
     assert_eq!(workflows.setup_for_game, None);
+}
+
+#[test]
+fn a_core_only_in_the_other_retroarch_is_named_instead_of_sent_to_download() {
+    use archivefs_core::emulator_lifecycle::{ExactBinding, LifecycleState::MultipleInstallations};
+    let mut retroarch = lifecycle_fixture("RetroArch", MultipleInstallations, 2);
+    retroarch.installations[0].selected = true;
+    retroarch.installations[1].exact_binding = ExactBinding::FlatpakApp {
+        app_id: "org.libretro.RetroArch".into(),
+    };
+    let cores = RetroArchCores {
+        native: Default::default(),
+        flatpak: ["mgba".to_string()].into(),
+    };
+    let found = rows("Game Boy", &[retroarch], &cores);
+    let mgba = found
+        .iter()
+        .find(|row| row.name == "RetroArch with the mgba core")
+        .unwrap();
+    assert_eq!(
+        mgba.how,
+        How::InOtherRetroArch {
+            name: "the Flatpak RetroArch"
+        }
+    );
 }
