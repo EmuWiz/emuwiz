@@ -57,8 +57,8 @@ pub struct CheatFileRecord {
     pub why: Vec<String>,
     /// The file changed since, so Undo takes out only what was added.
     pub only_added: bool,
-    /// It was undone before and the cheat is in the file again, written back by
-    /// RetroArch or added by the player.
+    /// An Undo was started before and the cheat is in the file: the Undo did not
+    /// finish, RetroArch wrote it back, or the player added it.
     pub back_again: bool,
     /// This record is itself such an Undo.
     pub took_out: bool,
@@ -401,9 +401,9 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
                 out[i].back_again = was_taken_out(&out[i]);
                 out[i].why = vec![
                     if out[i].back_again {
-                        "This was undone, but the same cheat is in the file again. RetroArch may \
-                         have written it back, or you may have added it yourself. Undo takes out \
-                         only that cheat."
+                        "An Undo was started for this before, but the same cheat is in the file. \
+                         The Undo may not have finished, RetroArch may have written the cheat \
+                         back, or you may have added it yourself. Undo takes out only that cheat."
                     } else {
                         "The file has changed since; RetroArch saves it whenever a game closes. \
                          Undo takes out only what EmuWiz added and keeps everything else."

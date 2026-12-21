@@ -292,7 +292,8 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
         match e.code.as_str() {
             "no_eligible_profiles" => {
                 "EmuWiz found no RetroArch it can add cheats to. Install RetroArch, or start it \
-                 once if it is new, then try again."
+                 once if it is new. If you already use it, check that its cheat folder is set \
+                 and exists (Settings, Directory). Then try again."
                     .to_string()
             }
             "profile_selection_required" => {

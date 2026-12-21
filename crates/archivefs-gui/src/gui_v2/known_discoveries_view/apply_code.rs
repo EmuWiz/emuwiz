@@ -62,6 +62,9 @@ pub(in crate::gui_v2) struct CodeApply {
     test_source: Option<Source>,
 }
 
+/// What the checksum proves: this file, not that a catalogue verified the game.
+const SAME_FILE: &str = "Your game file is exactly the one this code was made for.";
+
 fn stopped<T>() -> Result<T, String> {
     Err("It stopped unexpectedly. Check History before trying again.".into())
 }
@@ -322,11 +325,15 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                 ui,
                 match plan.now {
                     Now::NoFile => format!(
-                        "Your game is the right version. EmuWiz will make a cheat file with \
+                        "{SAME_FILE} EmuWiz will make a cheat file with \
                          \"{name}\" in it, {state}."
                     ),
+                    Now::Kept(0) => format!(
+                        "{SAME_FILE} EmuWiz will add \"{name}\", {state}, to the cheat file \
+                         already there, which has no cheats in it now. The file is backed up first."
+                    ),
                     Now::Kept(n) => format!(
-                        "Your game is the right version. EmuWiz will add \"{name}\", {state}, to \
+                        "{SAME_FILE} EmuWiz will add \"{name}\", {state}, to \
                          the cheat file already there. {} and the file is backed up first.",
                         if n == 1 {
                             "The cheat already in it stays as it is,".to_string()
