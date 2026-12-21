@@ -509,8 +509,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // the twin's path/name/date sub-selects for the copies (4, by twin id), the delete of the
     // old record (1) and Undo's collision checks (3, read only).
     ("database/combine_records.rs", 11),
-    // Read-only count of games per system for the Catalogues page; it plans nothing.
-    ("database/library_platforms.rs", 1),
+    // Read-only: the count of games per system for the Catalogues page, and the file names of
+    // one system's games (to learn which file formats the person owns); neither plans a change.
+    ("database/library_platforms.rs", 2),
     // Title-only changes: every statement reads BY ID; an installed game is refused before
     // any change (a library load takes its title from the install record).
     ("database/library_titles.rs", 3),

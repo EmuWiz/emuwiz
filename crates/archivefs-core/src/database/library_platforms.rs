@@ -28,4 +28,38 @@ impl Database {
         }
         Ok(counts)
     }
+
+    /// The file name and full path of every present game of `platform`
+    /// (current assignment), for working out which file formats the person
+    /// owns. Read-only; no file is opened.
+    pub fn library_files_of_platform(
+        &self,
+        platform: &str,
+    ) -> crate::Result<Vec<(String, std::path::PathBuf)>> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT a.file_name_cached, a.absolute_path_cached FROM archives a \
+                 JOIN source_folders s ON s.id=a.source_folder_id \
+                 JOIN platform_assignments p ON p.archive_id=a.id AND p.is_current=1 \
+                 WHERE a.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL \
+                 AND p.platform = ?1",
+            )
+            .map_err(|e| db_error("prepare library files of platform", e))?;
+        let rows = statement
+            .query_map([platform], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| db_error("read library files of platform", e))?;
+        let mut files = Vec::new();
+        for row in rows {
+            let (name, path) = row.map_err(|e| db_error("read library file row", e))?;
+            files.push((
+                String::from_utf8_lossy(&name).into_owned(),
+                std::path::PathBuf::from(std::ffi::OsString::from_vec(path)),
+            ));
+        }
+        Ok(files)
+    }
 }
