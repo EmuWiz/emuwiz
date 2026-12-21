@@ -3205,6 +3205,47 @@ mod tests {
         assert_eq!(target(&f), OLD);
     }
 
+    /// An update of a now link-only emulator that was left unfinished before
+    /// DuckStation became "official page only" is still found, recovered and
+    /// undone from the kept copy: only NEW downloads are refused.
+    #[test]
+    fn an_unfinished_link_only_update_is_still_recovered_and_undone() {
+        let f = fixture();
+        let err = with_fault(
+            Fault::FailPersist(UpdateTransactionState::Published),
+            || run(&f, stopped).unwrap_err(),
+        );
+        assert!(matches!(err, UpdateExecutionError::NeedsReconciliation(_)));
+        let records = discover_update_records(&f.installation.installation_root);
+        assert_eq!(records.len(), 1);
+        // The record says it was DuckStation's.
+        let bytes = fs::read(&records[0].path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["emulator"] = serde_json::to_value(InventoryEmulator::DuckStation).unwrap();
+        fs::write(&records[0].path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        let records = discover_update_records(&f.installation.installation_root);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].needs_attention());
+        let recovered = recover_update(&records[0].path, stopped).unwrap();
+        assert_eq!(recovered.emulator, InventoryEmulator::DuckStation);
+        let undone = rollback_staged_update(&recovered, stopped).unwrap();
+        assert_eq!(undone.state, UpdateTransactionState::RolledBack);
+        assert_eq!(target(&f), OLD);
+        // A NEW update for it is still refused.
+        let mut duck = f.installation.clone();
+        duck.emulator = InventoryEmulator::DuckStation;
+        assert_eq!(
+            plan_staged_update(
+                &duck,
+                &update_result(&duck),
+                artifact(b"new"),
+                QuiescenceEvidence::Stopped
+            )
+            .eligibility,
+            UpdateExecutionEligibility::UnsupportedInstallType
+        );
+    }
+
     #[test]
     fn crash_after_old_moved_is_found_and_recovered_conservatively() {
         let f = fixture();

@@ -153,9 +153,10 @@ pub(crate) struct EmulatorDownloadPageState {
 impl EmulatorDownloadPageState {
     /// The managed (automated AppImage lane) emulators, catalogue order.
     fn managed_specs() -> impl Iterator<Item = &'static EmulatorDownloadSpec> {
-        EMULATOR_DOWNLOAD_CATALOGUE
-            .iter()
-            .filter(|spec| spec.distribution == EmulatorDistribution::GithubAppImage)
+        EMULATOR_DOWNLOAD_CATALOGUE.iter().filter(|spec| {
+            spec.distribution == EmulatorDistribution::GithubAppImage
+                || archivefs_core::emulator_download::is_link_only(spec.id)
+        })
     }
 
     /// The approval-bound bootstrap view is deliberately limited to the two
@@ -206,7 +207,16 @@ impl EmulatorDownloadPageState {
                 continue;
             }
             let state = if spec.distribution != EmulatorDistribution::GithubAppImage {
-                EmulatorDownloadEntryState::ManualInstallRequired
+                // A link-only emulator (DuckStation) that EmuWiz already
+                // manages stays listed as installed, with no download button;
+                // otherwise it is the official-page note.
+                match root
+                    .filter(|_| archivefs_core::emulator_download::is_link_only(spec.id))
+                    .and_then(|root| managed_appimage_install(root, spec))
+                {
+                    Some(binary) => EmulatorDownloadEntryState::Installed(binary),
+                    None => EmulatorDownloadEntryState::ManualInstallRequired,
+                }
             } else if let Some(binary) = root.and_then(|root| managed_appimage_install(root, spec))
             {
                 if matches!(spec.id, "ppsspp" | "pcsx2") && !is_initialized(spec) {
@@ -1129,6 +1139,35 @@ mod tests {
         // Re-running discovery is still inert.
         state.test_refresh_from_root(temp.path());
         assert!(std::fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn an_existing_managed_link_only_emulator_stays_listed_without_a_download() {
+        let temp = tempfile::tempdir().unwrap();
+        let duck = emulator_download_spec("duckstation").unwrap();
+        let directory = temp.path().join("emulators/duckstation");
+        std::fs::create_dir_all(&directory).unwrap();
+        let binary = directory.join(duck.installed_binary);
+        std::fs::write(&binary, b"x").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(directory.join("install.json"), b"{}").unwrap();
+        let mut state = EmulatorDownloadPageState::default();
+        state.test_refresh_from_root(temp.path());
+        assert_eq!(
+            state.entry("duckstation"),
+            Some(&EmulatorDownloadEntryState::Installed(binary))
+        );
+        // Without a managed copy it is only the official-page note.
+        let empty = tempfile::tempdir().unwrap();
+        let mut none = EmulatorDownloadPageState::default();
+        none.test_refresh_from_root(empty.path());
+        assert_eq!(
+            none.entry("duckstation"),
+            Some(&EmulatorDownloadEntryState::ManualInstallRequired)
+        );
     }
 
     #[test]
