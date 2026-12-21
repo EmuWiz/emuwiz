@@ -346,6 +346,23 @@ const XBOX_AREAS: &[Area] = &[work_ram(0, 0x400_0000)];
 /// The profile of an xemu session ([`super::xemu_session`]). Like PCSX2's
 /// it has no core file: it is chosen only by starting an xemu session.
 pub const XEMU_PROFILE_ID: &str = "xbox-xemu";
+// CALIBURN 2026-12-21: the PlayStation 3 as RPCS3 shows it through its GDB
+// server (measured on 0.0.42): the program from 0x10000, the game's heap
+// from 0x30000000 and the stacks near 0xD0000000. What exists changes as
+// the game loads, so nothing is required here; the session maps it.
+const PS3_AREAS: &[Area] = &[
+    Area {
+        name: "program data",
+        ..work_ram(0x1_0000, 0x0FFF_0000)
+    },
+    Area {
+        name: "heap",
+        ..work_ram(0x3000_0000, 0x1000_0000)
+    },
+];
+/// The profile of an RPCS3 session ([`super::rpcs3_session`]). Like PCSX2's
+/// it has no core file: it is chosen only by starting an RPCS3 session.
+pub const RPCS3_PROFILE_ID: &str = "playstation-3-rpcs3";
 
 /// Every profile, in the owner's scope order.
 pub const PROFILES: &[Profile] = &[
@@ -803,6 +820,22 @@ pub const PROFILES: &[Profile] = &[
             ByteOrder::Little,
         )
     },
+    Profile {
+        notes: &[
+            "The console's program and heap, found while the game runs, through RPCS3's own debugger.",
+            "Values are big-endian. RPCS3 does not report frames and cannot step one frame: a search compares the game between one stop and the next.",
+            "8-, 16- and 32-bit values can be changed in the program's data and the heap; each change is checked against the running game and read back.",
+        ],
+        required_map: &[],
+        ..ram_profile(
+            RPCS3_PROFILE_ID,
+            "PlayStation 3 (RPCS3)",
+            "",
+            &[],
+            PS3_AREAS,
+            ByteOrder::Big,
+        )
+    },
 ];
 
 /// System files a machine's core reads from RetroArch's system folder, by
@@ -1159,6 +1192,7 @@ mod tests {
                 ("atari-8bit-atari800", "partly usable"),
                 ("playstation-2-pcsx2", "partly usable"),
                 ("xbox-xemu", "partly usable"),
+                ("playstation-3-rpcs3", "partly usable"),
             ]
         );
     }

@@ -53,6 +53,21 @@ pub struct Rpcs3Backend<S: Read + Write> {
     title_id: String,
     regions: Vec<Region>,
     capabilities: Capabilities,
+    /// The start of the game's program as first seen: proof, before every
+    /// change, that the machine still holds the game that was started.
+    program: Option<Vec<u8>>,
+}
+
+/// How much of the program's start identifies it (the ELF and program headers).
+const PROGRAM_PROOF: usize = 0x100;
+
+/// Why a change did not end cleanly.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChangeError {
+    /// The machine no longer holds the game that was started.
+    OtherGame(String),
+    /// RPCS3 did not take the change as expected.
+    Answer(String),
 }
 
 impl<S: Read + Write> Rpcs3Backend<S> {
@@ -63,7 +78,69 @@ impl<S: Read + Write> Rpcs3Backend<S> {
             title_id: title_id.to_string(),
             regions: Vec::new(),
             capabilities: Capabilities::untested(),
+            program: None,
         }
+    }
+
+    /// Swaps the connection (a test pretends another machine answers).
+    #[cfg(test)]
+    pub(crate) fn replace_connection(&mut self, stream: S) {
+        self.gdb = GdbRemote::connect(stream).expect("a pretend RPCS3 answers");
+    }
+
+    /// Remembers the program's start, once a game is loaded; later changes
+    /// are refused unless it is unchanged.
+    pub fn remember_program(&mut self) -> Result<(), BackendError> {
+        if self.program.is_some() {
+            return Ok(());
+        }
+        let proof = self.stopped(|this| {
+            this.check_loaded()?;
+            this.gdb.read_memory(PROGRAM_BASE, PROGRAM_PROOF)
+        })?;
+        self.program = Some(proof);
+        Ok(())
+    }
+
+    /// Whether a game is loaded and is the one first seen.
+    pub fn holds_game(&mut self) -> Result<(), ChangeError> {
+        let Some(expected) = self.program.clone() else {
+            return Err(ChangeError::OtherGame("no game was recorded".into()));
+        };
+        match self.gdb.read_memory(PROGRAM_BASE, PROGRAM_PROOF) {
+            Ok(now) if now == expected => Ok(()),
+            Ok(_) => Err(ChangeError::OtherGame("the game's program changed".into())),
+            Err(BackendError::Refused(_)) => {
+                Err(ChangeError::OtherGame("the game's program is gone".into()))
+            }
+            Err(other) => Err(ChangeError::Answer(other.to_string())),
+        }
+    }
+
+    /// Changes `bytes` at `address` in the stopped game, leaving it running
+    /// or stopped as it was found. Returns the bytes that were there. The
+    /// game is checked first, and the new bytes are read back.
+    pub fn change(&mut self, address: u64, bytes: &[u8]) -> Result<Vec<u8>, ChangeError> {
+        let ran = self.gdb.is_running();
+        self.gdb
+            .interrupt()
+            .map_err(|e| ChangeError::Answer(e.to_string()))?;
+        let done = self.change_stopped(address, bytes);
+        if ran && let Err(e) = self.gdb.resume() {
+            return Err(done.err().unwrap_or(ChangeError::Answer(format!(
+                "RPCS3 did not resume after the change ({e})"
+            ))));
+        }
+        done
+    }
+
+    fn change_stopped(&mut self, address: u64, bytes: &[u8]) -> Result<Vec<u8>, ChangeError> {
+        self.holds_game()?;
+        let answer = |e: BackendError| ChangeError::Answer(e.to_string());
+        let before = self.gdb.read_memory(address, bytes.len()).map_err(answer)?;
+        // Reads the bytes back and refuses anything else than what it wrote.
+        self.gdb.write_memory(address, bytes).map_err(answer)?;
+        Ok(before)
     }
 
     /// Runs `with` on the stopped game and leaves it as it was found.
@@ -155,6 +232,7 @@ impl<S: Read + Write> MemoryBackend for Rpcs3Backend<S> {
             this.check_loaded()?;
             this.map()
         })?;
+        self.remember_program()?;
         self.capabilities.scan = CapabilityStatus::Measured;
         self.capabilities.pause = CapabilityStatus::Measured;
         self.capabilities.frame_advance = CapabilityStatus::Unsupported;
@@ -221,5 +299,7 @@ impl<S: Read + Write> MemoryBackend for Rpcs3Backend<S> {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod fake;
 #[cfg(test)]
 mod tests;

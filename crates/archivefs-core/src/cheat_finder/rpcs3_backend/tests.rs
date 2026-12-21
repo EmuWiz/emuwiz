@@ -1,107 +1,8 @@
-use std::collections::VecDeque;
-use std::io::{Read, Write};
-
 use archivefs_memscan::{BackendError, MemoryBackend};
 
 use super::super::gdb_remote::GdbRemote;
-use super::Rpcs3Backend;
-
-/// An RPCS3 as measured: packets while stopped, `vCont;c` runs it, only
-/// `0x03` is heard while it runs.
-#[derive(Default)]
-struct Fake {
-    memory: Vec<(u64, Vec<u8>)>,
-    running: bool,
-    packet: Vec<u8>,
-    pending: VecDeque<u8>,
-    ignored_while_running: usize,
-}
-
-impl Fake {
-    fn answer(&mut self, body: &[u8]) {
-        let sum = body.iter().fold(0u8, |s, b| s.wrapping_add(*b));
-        self.pending.push_back(b'$');
-        self.pending.extend(body);
-        self.pending.extend(format!("#{sum:02x}").bytes());
-    }
-
-    fn command(&mut self, text: &str) {
-        self.pending.push_back(b'+');
-        if text == "vCont;c" {
-            self.running = true;
-        } else if text.starts_with("qSupported") {
-            self.answer(b"PacketSize=1200");
-        } else if let Some(rest) = text.strip_prefix('m') {
-            let (at, len) = rest.split_once(',').unwrap();
-            let at = u64::from_str_radix(at, 16).unwrap();
-            let len = usize::from_str_radix(len, 16).unwrap();
-            let found = self.memory.iter().find_map(|(start, bytes)| {
-                let from = usize::try_from(at.checked_sub(*start)?).ok()?;
-                bytes.get(from..from.checked_add(len)?)
-            });
-            match found.map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>()) {
-                Some(hex) => self.answer(hex.as_bytes()),
-                None => self.answer(b"E01"),
-            }
-        } else {
-            self.answer(b"");
-        }
-    }
-}
-
-impl Read for Fake {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self.pending.pop_front() {
-            Some(byte) => {
-                buf[0] = byte;
-                Ok(1)
-            }
-            None => Err(std::io::ErrorKind::WouldBlock.into()),
-        }
-    }
-}
-
-impl Write for Fake {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        for byte in buf {
-            if self.running {
-                if *byte == 0x03 {
-                    self.running = false;
-                    self.answer(b"S05");
-                } else if *byte == b'$' {
-                    self.ignored_while_running += 1;
-                }
-                continue;
-            }
-            if self.packet.is_empty() && *byte != b'$' {
-                continue;
-            }
-            self.packet.push(*byte);
-            let n = self.packet.len();
-            if n >= 4 && self.packet[n - 3] == b'#' {
-                let text = String::from_utf8_lossy(&self.packet[1..n - 3]).into_owned();
-                self.packet.clear();
-                self.command(&text);
-            }
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn game() -> Fake {
-    let mut program = vec![0u8; 0x2_0000];
-    program[..4].copy_from_slice(b"\x7fELF");
-    let mut heap = vec![0u8; 0x1_0000];
-    heap[16..20].copy_from_slice(&100u32.to_be_bytes());
-    Fake {
-        memory: vec![(0x1_0000, program), (0x3000_0000, heap)],
-        ..Fake::default()
-    }
-}
+use super::fake::{Fake, game};
+use super::{ChangeError, Rpcs3Backend};
 
 fn backend(fake: Fake) -> Rpcs3Backend<Fake> {
     Rpcs3Backend::new(GdbRemote::connect(fake).unwrap(), "TEST00001")
@@ -200,4 +101,50 @@ fn live_rpcs3_probe_search_and_stop() {
     println!("bytes changed after 5s of play: {changed}");
     assert!(changed > 0);
     ps3.resume().unwrap();
+}
+
+fn probed(fake: Fake) -> Rpcs3Backend<Fake> {
+    let mut b = backend(fake);
+    b.probe().unwrap();
+    b
+}
+
+#[test]
+fn a_change_is_checked_written_read_back_and_leaves_the_game_running() {
+    let mut b = probed(game());
+    b.resume().unwrap();
+    let before = b.change(0x3000_0010, &150u32.to_be_bytes()).unwrap();
+    assert_eq!(before, 100u32.to_be_bytes());
+    assert!(
+        !b.is_paused().unwrap(),
+        "it was running and is running again"
+    );
+    assert_eq!(b.read(0x3000_0010, 4).unwrap().bytes, 150u32.to_be_bytes());
+}
+
+#[test]
+fn a_change_to_a_stopped_game_leaves_it_stopped() {
+    let mut b = probed(game());
+    b.change(0x3000_0010, &[1]).unwrap();
+    assert!(b.is_paused().unwrap());
+}
+
+#[test]
+fn another_game_or_a_read_only_page_is_refused_and_nothing_is_written() {
+    let mut b = probed(game());
+    // Program code is not writable.
+    assert!(matches!(
+        b.change(0x1_0100, &[1]),
+        Err(ChangeError::Answer(_))
+    ));
+    // The machine now holds a different program.
+    let mut other = game();
+    other.memory[0].1[8] = 0x55;
+    let mut b2 = probed(game());
+    b2.replace_connection(other);
+    assert!(matches!(
+        b2.change(0x3000_0010, &[1]),
+        Err(ChangeError::OtherGame(_))
+    ));
+    assert_eq!(b2.read(0x3000_0010, 4).unwrap().bytes, 100u32.to_be_bytes());
 }
