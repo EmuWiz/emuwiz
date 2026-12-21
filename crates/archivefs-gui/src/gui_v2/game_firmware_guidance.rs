@@ -270,7 +270,6 @@ fn target_words(target: &LaunchTarget) -> String {
         LaunchTarget::RetroArchCore { core_stem, .. } => {
             format!("RetroArch with the {core_stem} core")
         }
-        LaunchTarget::Remembered => "the emulator remembered for this game".into(),
     }
 }
 
