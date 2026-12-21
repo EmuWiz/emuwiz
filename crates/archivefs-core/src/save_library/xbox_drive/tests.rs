@@ -424,3 +424,122 @@ fn a_whole_drive_restore_lists_every_save_it_would_change() {
         SaveChange::Lost
     );
 }
+
+fn first_save_bytes(image: &Path) -> Vec<u8> {
+    let out = tempdir().unwrap();
+    let folder = export_save(image, "4D530004", "0123456789AB", out.path()).unwrap();
+    std::fs::read(folder.join("save.dat")).unwrap()
+}
+
+/// The whole journey on a drive: back it up, play on, see exactly which
+/// save goes back in time, put the backup back, then Undo to the played
+/// drive. Nothing happens while xemu runs.
+#[test]
+fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
+    let temp = tempdir().unwrap();
+    let drive = temp.path().join("xemu").join("xbox_hdd.qcow2");
+    std::fs::create_dir(drive.parent().unwrap()).unwrap();
+    let (disk, data) = console_drive();
+    disk.qcow2(&drive, |_, _| {});
+    let snapshots = temp.path().join("snapshots");
+    let backups = temp.path().join("restore-backups");
+    let receipts = temp.path().join("restore-receipts");
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let running = Sees(EmulatorQuiescence::Running);
+    assert!(backup_drive(&drive, "xemu-kvm", &snapshots, &running).is_err());
+    let backup = backup_drive(&drive, "xemu-kvm", &snapshots, &closed).unwrap();
+
+    // Played since: the save's bytes change.
+    let (mut played_disk, _) = console_drive();
+    let mut played = data.clone();
+    played[0] ^= 0xFF;
+    played_disk.cluster(7, &played[..CLUSTER as usize]);
+    std::fs::remove_file(&drive).unwrap();
+    played_disk.qcow2(&drive, |_, _| {});
+    assert_eq!(first_save_bytes(&drive), played);
+
+    let preview = preview_drive_restore(&backup, &drive, &closed).unwrap();
+    assert_eq!(preview.lines.len(), 1);
+    assert_eq!(preview.lines[0].change, SaveChange::GoesBack);
+    assert!(
+        restore_drive(
+            &backup,
+            &preview,
+            &backups,
+            &receipts,
+            &running,
+            1_800_000_000
+        )
+        .is_err()
+    );
+    assert_eq!(
+        first_save_bytes(&drive),
+        played,
+        "nothing changed while xemu ran"
+    );
+    let swap = restore_drive(
+        &backup,
+        &preview,
+        &backups,
+        &receipts,
+        &closed,
+        1_800_000_000,
+    )
+    .unwrap();
+    assert_eq!(first_save_bytes(&drive), data);
+    // The stored backup is untouched and no staged copy is left beside the drive.
+    assert!(backup.storage_path.join("files/xbox_hdd.qcow2").is_file());
+    assert_eq!(
+        std::fs::read_dir(drive.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let listed = drive_restores(&drive, &backups, &receipts);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].transaction_id, swap.receipt.transaction_id);
+
+    undo_drive_restore(&swap.receipt, &closed).unwrap();
+    assert_eq!(first_save_bytes(&drive), played);
+}
+
+/// A backup of one drive is never put onto another, and a confirmation
+/// for one drive's state is refused once the drive has changed.
+#[test]
+fn a_drive_backup_only_goes_back_onto_the_same_unchanged_drive() {
+    let temp = tempdir().unwrap();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let (disk, _) = console_drive();
+    let drive = temp.path().join("xbox_hdd.qcow2");
+    disk.qcow2(&drive, |_, _| {});
+    let other = temp.path().join("other.qcow2");
+    disk.qcow2(&other, |_, _| {});
+    let backup = backup_drive(&drive, "flatpak", &temp.path().join("s"), &closed).unwrap();
+    assert!(preview_drive_restore(&backup, &other, &closed).is_err());
+    let mut preview = preview_drive_restore(&backup, &drive, &closed).unwrap();
+    // Pretend the drive was different when the person confirmed.
+    preview.decision.replace_sha256 = "0".repeat(64);
+    assert!(
+        restore_drive(
+            &backup,
+            &preview,
+            &temp.path().join("b"),
+            &temp.path().join("r"),
+            &closed,
+            1
+        )
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("emuwiz-restore")
+            })
+            .count(),
+        0,
+        "a refused restore leaves no staged copy"
+    );
+}
