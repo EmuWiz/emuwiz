@@ -579,7 +579,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
     let idle = state.job.is_none();
     let can_open = idle && !state.unsaved();
-    let mut open;
+    let mut open = None;
     use crate::ui::page_kit;
     page_kit::page_header(
         ui,
@@ -1051,7 +1051,7 @@ fn release_choice(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let current = identified.map(|known| known.release.id);
     let idle = idle && !opened.document.is_changed() && !by_save;
     let mut choice = None;
-    let rom;
+    let mut rom = None;
     ui.horizontal_wrapped(|ui| {
         let (label, tone) = if standing.can_edit && opened.document.release_untried() {
             ("Can be edited, not fully tested", StatusTone::Warning)

@@ -283,7 +283,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     let ctx = ui.ctx().clone();
     state.poll();
     let idle = state.job.is_none() && !state.large.as_ref().is_some_and(|large| large.busy());
-    let open;
+    let mut open = None;
     let mut compare = None;
     ui.horizontal_wrapped(|ui| {
         let can_open = idle && !state.unsaved();

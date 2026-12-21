@@ -893,15 +893,19 @@ fn hero_scan_hint(state: &OpticalConversionPageState, empty: &str) -> String {
     }
 }
 
+/// Whether a folder was chosen (on a later frame than the click).
+#[track_caller]
 fn choose_source_folder(
     state: &mut OpticalConversionPageState,
     context: &egui::Context,
     clicked: bool,
-) {
+) -> bool {
     if let Some(path) = crate::ui::picker::Dialog::new().pick_folder_if(context, clicked) {
         state.source_root_draft = path.display().to_string();
         state.scan();
+        return true;
     }
+    false
 }
 
 /// Section 4: FILES SCANNED / SUPPORTED DISC SETS / READY TO CONVERT /

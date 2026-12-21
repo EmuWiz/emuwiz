@@ -508,7 +508,7 @@ fn plan_from_rows(
             pool: Vec::new(),
         })
         .collect();
-    plan
+    Ok(plan)
 }
 
 /// Why games with no saved DAT result are not matched for the first time now.
