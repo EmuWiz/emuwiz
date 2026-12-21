@@ -756,10 +756,6 @@ pub(crate) mod tests {
         // Drawn only by the old `--legacy` shell.
         ("administration_pages.rs", 1),
         ("app_shell.rs", 1),
-        // Still on the window's thread.
-        ("dat_sources_page.rs", 11),
-        ("dat_sources_page/family_status_panel.rs", 2),
-        ("dat_sources_page/update_all.rs", 2),
     ];
 
     #[test]

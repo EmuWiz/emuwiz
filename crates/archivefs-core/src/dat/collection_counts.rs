@@ -153,7 +153,12 @@ pub fn collection_counts(
     database_path: &Path,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<CollectionCounts, String> {
-    collection_counts_unless_stopped(database_path, inputs, &Default::default())
+    counts_by_game(
+        database_path,
+        inputs,
+        &Default::default(),
+        &mut |_, _, _| {},
+    )
 }
 
 /// [`collection_counts`] that gives up (with
@@ -162,6 +167,26 @@ pub fn collection_counts_unless_stopped(
     database_path: &Path,
     inputs: CatalogueInventoryInputs<'_>,
     stop: &std::sync::atomic::AtomicBool,
+) -> Result<CollectionCounts, String> {
+    counts_by_game(database_path, inputs, stop, &mut |_, _, _| {})
+}
+
+/// [`collection_counts`], telling `each` where every record went: its record,
+/// its system, and the parts with only that game in them (`None` for a record
+/// that is history, not a current game).
+pub fn collection_counts_by_game(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
+) -> Result<CollectionCounts, String> {
+    counts_by_game(database_path, inputs, &Default::default(), each)
+}
+
+fn counts_by_game(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
 ) -> Result<CollectionCounts, String> {
     unless_stopped(Some(stop))?;
     let configured = configured_catalogues(inputs);
@@ -215,6 +240,8 @@ pub fn collection_counts_unless_stopped(
     for archive in &archives {
         if historical.contains(&archive.id) {
             counts.historical_records += 1;
+            let system = platforms.get(&archive.id).map(String::as_str);
+            each(archive, system.unwrap_or("(no system)"), None);
             continue;
         }
         let system = platforms
@@ -240,6 +267,9 @@ pub fn collection_counts_unless_stopped(
                 .unwrap_or_default(),
         };
         place(&mut counts.all, &facts);
+        let mut one = Buckets::default();
+        place(&mut one, &facts);
+        each(archive, &system, Some(&one));
         place(counts.by_system.entry(system).or_default(), &facts);
     }
     counts.extras =

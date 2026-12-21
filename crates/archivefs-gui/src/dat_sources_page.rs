@@ -90,7 +90,7 @@ use archivefs_core::dat::sources::{
 use archivefs_core::dat::tosec_release_pack::{
     PackAvailability, PersistedTosecPack, TOSEC_OFFICIAL_DOWNLOADS_PAGE, TosecManagedCandidate,
     TosecManagedSnapshotStore, TosecPackDat, TosecRevisionComparison, TosecSelectionKey,
-    default_tosec_packs_path, inventory_release_pack, load_tosec_packs, save_tosec_packs,
+    default_tosec_packs_path, load_tosec_packs, save_tosec_packs,
 };
 use archivefs_core::dat::updates::{
     HttpsManagedDatTransport, ManagedDatProvider, ManagedDatReadOnlySource,
@@ -986,7 +986,20 @@ pub(crate) struct TosecPackView {
     pub(crate) dat_count: usize,
     pub(crate) selected_dat_count: usize,
     pub(crate) groups: Vec<TosecSelectionGroupView>,
+    /// What the last re-read of the folder changed, in plain words.
+    pub(crate) news: Vec<String>,
+    /// Ticked catalogues the pack does not have now, by name.
+    pub(crate) gone: Vec<String>,
     pub(crate) deferred_count: usize,
+}
+
+/// A pack that an import has just saved.
+struct RegisteredPack {
+    pack_id: String,
+    /// Groups the user already chose about in the release it updates.
+    decided: BTreeSet<TosecSelectionKey>,
+    /// What the update changed, when it is one.
+    update_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -994,6 +1007,8 @@ pub(crate) struct TosecSelectionGroupView {
     pub(crate) key: TosecSelectionKey,
     pub(crate) dat_count: usize,
     pub(crate) selected: bool,
+    /// When only some of the group's catalogues are on: the ones that are off.
+    pub(crate) left_off: Vec<String>,
     pub(crate) deferred_count: usize,
     pub(crate) raw_categories: Vec<String>,
 }
@@ -1029,6 +1044,8 @@ pub(crate) struct TosecManagedPreviewView {
     pub(crate) total_snapshot_bytes: u64,
     pub(crate) differs_from_active: bool,
     pub(crate) revision_comparison: TosecRevisionComparison,
+    /// Ticked catalogues left out because they are not usable DATs, with why.
+    pub(crate) unusable: Vec<String>,
 }
 
 impl TosecManagedLifecycleView {
@@ -5014,7 +5031,9 @@ impl DatSourcesPageState {
             DatSourcesPageAction::RollbackManagedDat { source_id } => {
                 self.rollback_managed_dat(source_id);
             }
-            DatSourcesPageAction::ImportTosecReleasePack { root } => self.import_tosec_pack(root),
+            DatSourcesPageAction::ImportTosecReleasePack { root } => {
+                self.start_pack_folder_import(root);
+            }
             DatSourcesPageAction::OpenTosecDownloads => {
                 if let Some(error) = open_tosec_downloads_page() {
                     self.tosec_action_error = Some(error);
@@ -6269,46 +6288,22 @@ impl DatSourcesPageState {
         }
     }
 
-    /// Imports a user-selected, already-extracted release-pack directory.
-    /// Inventory is strictly read-only; registration remains a separate,
-    /// explicit action after the user has enabled groups.
-    fn import_tosec_pack(&mut self, root: PathBuf) {
-        self.tosec_action_error = None;
-        if self.tosec_load_error.is_some() {
-            self.tosec_action_error = Some(
-                "Not changing TOSEC release packs: existing pack configuration could not be read."
-                    .to_string(),
-            );
-            return;
-        }
-        let inventory = match inventory_release_pack(&root) {
-            Ok(inventory) => inventory,
-            Err(error) => {
-                self.tosec_action_error = Some(error.to_string());
-                return;
-            }
-        };
-        self.register_inventory(inventory);
-    }
-
-    /// Checks a finished inventory and, when it is new, saves the pack. Shared
-    /// by the synchronous folder import and the background ZIP import.
+    /// Checks a finished inventory and, when it is new, saves the pack. `None`
+    /// when nothing was saved; the page then says why.
     fn register_inventory(
         &mut self,
         inventory: archivefs_core::dat::tosec_release_pack::TosecPackInventory,
-    ) {
+    ) -> Option<RegisteredPack> {
         self.tosec_action_error = None;
         // A partial inventory must never be saved: staging later treats the
         // saved list as the whole pack, so the DATs the walk stopped before
         // would silently vanish from every selection.
-        if !inventory.scan_complete {
+        if let Some(problem) = inventory.incomplete_reason() {
             self.tosec_action_error = Some(format!(
-                "Nothing imported: EmuWiz could not list every DAT in this folder \
-                 (it stopped after {} DATs, or the folder is nested too deeply). \
-                 Choose a smaller folder, such as the TOSEC folder inside the release.",
-                inventory.dats.len()
+                "Nothing imported: {problem}. Check that the folder can be read, or choose a \
+                 smaller one, such as the TOSEC folder inside the release."
             ));
-            return;
+            return None;
         }
         if self
             .tosec_packs
@@ -6319,15 +6314,20 @@ impl DatSourcesPageState {
                 "This TOSEC release pack is already configured. Remove it first before importing a new inventory."
                     .to_string(),
             );
-            return;
+            return None;
         }
         // The same release imported again (or an updated one) is recognised by
         // the exact content of its catalogues, so a re-import never registers
-        // the same data twice and an update keeps what the user had ticked.
-        use archivefs_core::dat::tosec_release_pack::suggest::{PackRelation, compare_pack_dats};
-        let mut inherited = BTreeSet::new();
+        // the same data twice and an update keeps what the user had chosen.
+        // With several older releases, the newest that knows a catalogue decides.
+        use archivefs_core::dat::tosec_release_pack::suggest::{
+            PackRelation, carry_ticks_from, compare_pack_dats,
+        };
         let mut update_note = None;
-        for pack in &self.tosec_packs {
+        let mut older: Vec<&PersistedTosecPack> = Vec::new();
+        let mut newest_first: Vec<&PersistedTosecPack> = self.tosec_packs.iter().collect();
+        newest_first.sort_by_key(|pack| std::cmp::Reverse(pack.imported_unix_seconds));
+        for pack in newest_first {
             match compare_pack_dats(&inventory.dats, &pack.dats) {
                 PackRelation::Identical => {
                     // Not a failure: the pack is already installed.
@@ -6335,7 +6335,7 @@ impl DatSourcesPageState {
                         "Nothing to update: this is the same release as the pack you already have ({} catalogues, identical content). Your catalogues are unchanged.",
                         pack.dats.len()
                     ));
-                    return;
+                    return None;
                 }
                 PackRelation::Update {
                     unchanged,
@@ -6343,44 +6343,76 @@ impl DatSourcesPageState {
                     added,
                     removed,
                 } => {
-                    let groups: BTreeSet<_> = inventory
-                        .dats
-                        .iter()
-                        .map(archivefs_core::dat::tosec_release_pack::TosecPackDat::selection_key)
-                        .collect();
-                    inherited.extend(
-                        pack.selections
-                            .iter()
-                            .filter(|k| groups.contains(*k))
-                            .cloned(),
-                    );
-                    update_note = Some(format!(
-                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. Your previous choices were kept and the older pack stays until you remove it."
+                    older.push(pack);
+                    update_note.get_or_insert_with(|| format!(
+                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. Your previous choices were kept. The older pack stays until you remove it."
                     ));
                 }
                 PackRelation::Unrelated => {}
             }
         }
-        if update_note.is_some() {
-            self.update_all.pack_update_note = update_note;
+        let ticks = carry_ticks_from(&older, &inventory.dats);
+        let news = ticks.notes();
+        if let Some(note) = &mut update_note {
+            note.extend(news.iter().map(|line| format!(" {line}.")));
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        if !inventory.unreadable_dats.is_empty() {
+            let files: Vec<String> = inventory
+                .unreadable_dats
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            let left_out = format!(
+                "{} catalogue file(s) could not be read and were left out; the rest was imported: {}.",
+                files.len(),
+                files
+                    .iter()
+                    .take(10)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            update_note = Some(match update_note {
+                Some(note) => format!("{note} {left_out}"),
+                None => left_out,
+            });
+        }
+        let pack_id = inventory.pack_id.clone();
         let mut next = self.tosec_packs.clone();
         next.push(PersistedTosecPack {
             pack_id: inventory.pack_id,
             root_path: inventory.pack_root,
             imported_unix_seconds: now,
-            selections: inherited,
+            selections: ticks.selections,
+            ticked_dats: ticks.ticked_dats,
+            away_dats: ticks.away_dats,
+            news,
             dats: inventory.dats,
         });
         next.sort_by(|left, right| left.pack_id.cmp(&right.pack_id));
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next,
-            Err(error) => self.tosec_action_error = Some(error.to_string()),
+            Ok(()) => {
+                self.tosec_packs = next;
+                Some(RegisteredPack {
+                    pack_id,
+                    decided: ticks.decided,
+                    update_note,
+                })
+            }
+            Err(error) => {
+                self.tosec_action_error = Some(error.to_string());
+                None
+            }
         }
+    }
+
+    /// Lines for Activity since the last call.
+    pub(crate) fn take_activity_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.update_all.activity_notes)
     }
 
     /// Removing a pack changes its saved selection/inventory configuration
@@ -6440,9 +6472,9 @@ impl DatSourcesPageState {
                 );
                 return;
             }
-            pack.selections.insert(key);
+            pack.set_group(&key, true);
         } else {
-            pack.selections.remove(&key);
+            pack.set_group(&key, false);
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
             Ok(()) => self.tosec_packs = next,
@@ -6478,10 +6510,25 @@ impl DatSourcesPageState {
             }
             if enabled {
                 if !deferred {
-                    pack.selections.insert(key);
+                    pack.set_group(&key, true);
                 }
             } else {
-                pack.selections.remove(&key);
+                pack.set_group(&key, false);
+            }
+        }
+        if !enabled {
+            // So do ticks waiting for catalogues that are not there now.
+            for key in pack.groups_with_ticks() {
+                if tosec_group_label_matches(&key.label(), &normalized) {
+                    pack.set_group(&key, false);
+                }
+            }
+            // The page names those by catalogue, so the filter does too.
+            for away in &mut pack.away_dats {
+                away.on &= !tosec_group_label_matches(&away.dat.raw_catalogue_name, &normalized);
+            }
+            if normalized.is_empty() {
+                pack.ticked_dats.clear();
             }
         }
         if next == self.tosec_packs {
@@ -6567,7 +6614,7 @@ impl DatSourcesPageState {
         let Some(pack) = self.tosec_packs.iter().find(|pack| pack.pack_id == pack_id) else {
             return;
         };
-        if pack.selections.is_empty() {
+        if pack.selected_dats().next().is_none() {
             // Expected state, not a failure: the screen disables the button and
             // says "Tick at least one group of catalogues first."
             return;
@@ -6586,16 +6633,12 @@ impl DatSourcesPageState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
-        let inventory = archivefs_core::dat::tosec_release_pack::TosecPackInventory {
-            pack_root: pack.root_path.clone(),
-            pack_id: pack.pack_id.clone(),
-            dats: pack.dats.clone(),
-            skipped: Vec::new(),
-            scan_complete: true,
-        };
         let result = self.tosec_managed_store().and_then(|store| {
-            let candidate = store
-                .stage_release_pack(&inventory, &pack.selections, now)
+            let mut candidate = store
+                .stage_saved_pack(pack, now)
+                .map_err(|error| error.to_string())?;
+            candidate
+                .look_up_catalogues_in_use(&self.config_path)
                 .map_err(|error| error.to_string())?;
             let preview = store
                 .preview_activation(&candidate)
@@ -6612,6 +6655,7 @@ impl DatSourcesPageState {
                     total_snapshot_bytes: preview.total_snapshot_bytes,
                     differs_from_active: preview.differs_from_active,
                     revision_comparison: preview.revision_comparison,
+                    unusable: candidate.unusable.iter().map(|dat| dat.text()).collect(),
                 });
                 self.tosec_managed_staged = Some(candidate);
             }
@@ -10623,14 +10667,16 @@ fn show_single_catalogue_verify_section(
                 }
             }
         }
-        if widgets::action_button(
+        let clicked = widgets::action_button(
             ui,
             "Choose another folder…",
             widgets::ActionStyle::Quiet,
             true,
         )
-        .clicked()
-            && let Some(path) = rfd::FileDialog::new().pick_folder()
+        .clicked();
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .of(format!("{reference:?}"))
+            .pick_folder_if(ui.ctx(), clicked)
         {
             if let Some(source_id) = aggregate_source_id(ui_state, reference) {
                 action = Some(DatSourcesPageAction::Audit {
@@ -10759,15 +10805,14 @@ fn show_evidence_acquisition_section(
             {
                 action = Some(DatSourcesPageAction::OpenNoIntroDownloadPage);
             }
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 NO_INTRO_CHOOSER,
                 widgets::ActionStyle::Primary,
                 !view.background_busy,
             )
-            .clicked()
-                && action.is_none()
-                && let Some(path) = choose_no_intro_pack()
+            .clicked();
+            if action.is_none() && let Some(path) = choose_no_intro_pack(ui.ctx(), clicked)
             {
                 action = Some(DatSourcesPageAction::ChooseNoIntroPack { path });
             }
@@ -10810,15 +10855,14 @@ fn show_evidence_acquisition_section(
             {
                 action = Some(DatSourcesPageAction::OpenTosecDownloads);
             }
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Import downloaded TOSEC pack…",
                 widgets::ActionStyle::Primary,
                 !view.background_busy && view.tosec_load_error.is_none(),
             )
-            .clicked()
-                && action.is_none()
-                && let Some(root) = choose_tosec_release_pack()
+            .clicked();
+            if action.is_none() && let Some(root) = choose_tosec_release_pack(ui.ctx(), clicked)
             {
                 action = Some(DatSourcesPageAction::ImportTosecReleasePack { root });
             }
@@ -10835,15 +10879,14 @@ fn show_evidence_acquisition_section(
                 .color(theme::muted(ui))
                 .small(),
             );
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Choose WHDLoad DAT…",
                 widgets::ActionStyle::Primary,
                 !view.background_busy,
             )
-            .clicked()
-                && action.is_none()
-                && let Some(path) = choose_whdload_dat_file()
+            .clicked();
+            if action.is_none() && let Some(path) = choose_whdload_dat_file(ui.ctx(), clicked)
             {
                 action = Some(DatSourcesPageAction::AddWHDLoadDat { path });
             }
@@ -10867,15 +10910,14 @@ fn show_evidence_acquisition_section(
                 .color(theme::muted(ui))
                 .small(),
             );
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Choose local DAT…",
                 widgets::ActionStyle::Secondary,
                 !view.background_busy,
             )
-            .clicked()
-                && action.is_none()
-                && let Some(path) = choose_local_dat_file("Choose a local DAT")
+            .clicked();
+            if action.is_none() && let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose a local DAT")
             {
                 action = Some(DatSourcesPageAction::ImportCatalogueFile { path });
             }
@@ -11138,11 +11180,11 @@ fn show_no_intro_lifecycle_status(
     action
 }
 
-fn choose_no_intro_pack() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+fn choose_no_intro_pack(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
+    crate::ui::picker::Dialog::new()
         .set_title("Choose downloaded No-Intro pack ZIP")
         .add_filter("No-Intro pack ZIP", &["zip"])
-        .pick_file()
+        .pick_file_if(context, clicked)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -11214,24 +11256,25 @@ fn open_tosec_downloads_page() -> Option<String> {
     }
 }
 
-fn choose_local_dat_file(title: &str) -> Option<PathBuf> {
-    rfd::FileDialog::new()
+fn choose_local_dat_file(context: &egui::Context, clicked: bool, title: &str) -> Option<PathBuf> {
+    crate::ui::picker::Dialog::new()
+        .of(title)
         .set_title(title)
         .add_filter("DAT catalogues", &["dat", "xml"])
-        .pick_file()
+        .pick_file_if(context, clicked)
 }
 
-fn choose_whdload_dat_file() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+fn choose_whdload_dat_file(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
+    crate::ui::picker::Dialog::new()
         .set_title("Choose Commodore - Amiga - WHDLoad DAT")
         .add_filter("WHDLoad DAT", &["dat"])
-        .pick_file()
+        .pick_file_if(context, clicked)
 }
 
-fn choose_tosec_release_pack() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+fn choose_tosec_release_pack(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
+    crate::ui::picker::Dialog::new()
         .set_title("Choose an extracted TOSEC release pack")
-        .pick_folder()
+        .pick_folder_if(context, clicked)
 }
 
 /// One line of the compact evidence-readiness list: a Ready/Missing badge
@@ -12212,16 +12255,16 @@ fn show_managed_dat_source_row(
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if row.provider == ManagedDatProvider::Fbneo
+            let clicked = row.provider == ManagedDatProvider::Fbneo
                 && widgets::action_button(
                     ui,
                     "Import FBNeo DAT…",
                     widgets::ActionStyle::Primary,
                     !busy,
                 )
-                .clicked()
-                && action.is_none()
-                && let Some(path) = choose_local_dat_file("Choose an FBNeo DAT")
+                .clicked();
+            if action.is_none()
+                && let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose an FBNeo DAT")
             {
                 action = Some(DatSourcesPageAction::ImportManagedFbneo { path });
             }
@@ -12502,6 +12545,21 @@ fn tosec_pack_view(pack: &PersistedTosecPack) -> TosecPackView {
         entry.1 += usize::from(deferred);
         entry.2.insert(dat.raw_category_label.clone());
     }
+    // Groups with something on, and in those the catalogues that are off.
+    let on: BTreeSet<TosecSelectionKey> = pack
+        .selected_dats()
+        .map(TosecPackDat::selection_key)
+        .collect();
+    let mut left_off: BTreeMap<TosecSelectionKey, Vec<String>> = BTreeMap::new();
+    for dat in pack.dats.iter().filter(|dat| !pack.is_ticked(dat)) {
+        let key = dat.selection_key();
+        if on.contains(&key) {
+            left_off
+                .entry(key)
+                .or_default()
+                .push(dat.raw_catalogue_name.clone());
+        }
+    }
     TosecPackView {
         pack_id: pack.pack_id.clone(),
         root_path: pack.root_path.clone(),
@@ -12509,11 +12567,14 @@ fn tosec_pack_view(pack: &PersistedTosecPack) -> TosecPackView {
         imported_at: format_unix_timestamp(pack.imported_unix_seconds),
         dat_count: pack.dats.len(),
         selected_dat_count: pack.selected_dats().count(),
+        news: pack.news.clone(),
+        gone: pack.waiting_ticks(),
         groups: groups
             .into_iter()
             .map(
                 |(key, (dat_count, deferred_count, raw_categories))| TosecSelectionGroupView {
-                    selected: pack.selections.contains(&key),
+                    selected: on.contains(&key) && !left_off.contains_key(&key),
+                    left_off: left_off.remove(&key).unwrap_or_default(),
                     key,
                     dat_count,
                     deferred_count,
@@ -12533,6 +12594,8 @@ fn tosec_dat_is_deferred(dat: &TosecPackDat) -> bool {
 /// Rows drawn per page. This bounds rendering only; paging and bulk actions
 /// reach every matching group.
 const MAX_TOSEC_GROUPS_RENDERED: usize = 200;
+/// Partly-on groups explained above the list; each also keeps its own row.
+const MAX_MIXED_GROUPS_SHOWN: usize = 10;
 
 /// The one group filter: shared by the list and by bulk selection so "matching"
 /// means the same thing in both.
@@ -12642,6 +12705,19 @@ fn show_tosec_release_packs_section(
                 ),
             };
             widgets::status_badge(ui, comparison, tone);
+            if !preview.unusable.is_empty() {
+                ui.label(format!(
+                    "{} ticked catalogue(s) have files that can't be used. {}.",
+                    preview.unusable.len(),
+                    preview
+                        .unusable
+                        .iter()
+                        .take(10)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
             ui.label(format!(
                 "Ready to use: {} · {} catalogue(s) · {} selected group(s) · {} bytes",
                 preview
@@ -12721,15 +12797,14 @@ fn show_tosec_release_packs_section(
     widgets::card(ui, |ui| {
         ui.label(egui::RichText::new("Add extracted release pack").strong());
         ui.label(egui::RichText::new("After downloading the official ZIP, extract it and choose the release folder. EmuWiz inventories it read-only and starts with no DAT groups enabled.").color(theme::muted(ui)).small());
-        if widgets::action_button(
+        let clicked = widgets::action_button(
             ui,
             "Choose extracted release folder",
             widgets::ActionStyle::Primary,
             !view.background_busy && view.tosec_load_error.is_none(),
         )
-        .clicked()
-            && let Some(path) = choose_tosec_release_pack()
-        {
+        .clicked();
+        if let Some(path) = choose_tosec_release_pack(ui.ctx(), clicked) {
             action = Some(DatSourcesPageAction::ImportTosecReleasePack { root: path });
         }
     });
@@ -12754,6 +12829,12 @@ fn show_tosec_release_packs_section(
                     .color(theme::muted(ui))
                     .small(),
             );
+            if !pack.news.is_empty() {
+                ui.strong("Since your last choices");
+                for line in &pack.news {
+                    ui.label(format!("{line}."));
+                }
+            }
             if pack.deferred_count > 0 {
                 ui.label(egui::RichText::new(format!("{} TOSEC-ISO / TOSEC-PIX catalogue(s) are visible but deferred and will not be registered.", pack.deferred_count)).color(widgets::StatusTone::Warning.color(ui)).small());
             }
@@ -12789,7 +12870,49 @@ fn show_tosec_release_packs_section(
                 .iter()
                 .filter(|group| !group.selected && group.deferred_count == 0)
                 .count();
-            let disable_count = matching.iter().filter(|group| group.selected).count();
+            let disable_count = matching
+                .iter()
+                .filter(|group| group.selected || !group.left_off.is_empty())
+                .count()
+                + pack
+                    .gone
+                    .iter()
+                    .filter(|name| tosec_group_label_matches(name, &normalized_filter))
+                    .count();
+            let gone = archivefs_core::dat::tosec_release_pack::suggest::gone_text(&pack.gone);
+            if !gone.is_empty() {
+                ui.label(format!("{gone}."));
+            }
+            for group in matching
+                .iter()
+                .filter(|group| !group.left_off.is_empty())
+                .take(MAX_MIXED_GROUPS_SHOWN)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{}: {}.",
+                        group.key.label(),
+                        archivefs_core::dat::tosec_release_pack::suggest::mixed_text(
+                            &group.left_off
+                        )
+                    ));
+                    if widgets::action_button(
+                        ui,
+                        "Turn on the whole group",
+                        widgets::ActionStyle::Secondary,
+                        can_edit && group.deferred_count == 0,
+                    )
+                    .clicked()
+                        && action.is_none()
+                    {
+                        action = Some(DatSourcesPageAction::SetTosecSelection {
+                            pack_id: pack.pack_id.clone(),
+                            key: group.key.clone(),
+                            enabled: true,
+                        });
+                    }
+                });
+            }
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(if pack.selected_dat_count == 0 {
@@ -13093,25 +13216,22 @@ fn show_toolbar(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     let busy = view.background_busy;
     widgets::full_width_card(ui, |ui| {
         ui.horizontal(|ui| {
-            // rfd's pickers are synchronous and return `None` on cancel or
-            // failure; they never panic. Held here rather than in the state so
-            // the state stays testable without a window.
-            if widgets::action_button(ui, "Import DAT…", widgets::ActionStyle::Secondary, !busy)
-                .clicked()
-                && let Some(path) = choose_local_dat_file("Choose a DAT file")
-            {
+            let clicked =
+                widgets::action_button(ui, "Import DAT…", widgets::ActionStyle::Secondary, !busy)
+                    .clicked();
+            if let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose a DAT file") {
                 action = Some(DatSourcesPageAction::ImportCatalogueFile { path });
             }
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Add DAT folder…",
                 widgets::ActionStyle::Secondary,
                 !busy,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose a folder of DAT files")
-                    .pick_folder()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .set_title("Choose a folder of DAT files")
+                .pick_folder_if(ui.ctx(), clicked)
             {
                 action = Some(DatSourcesPageAction::AddFolder { path });
             }
@@ -13305,19 +13425,19 @@ fn show_source_row(
                     widgets::StatusTone::Warning,
                 );
             }
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Choose replacement DAT…",
                 widgets::ActionStyle::Secondary,
                 !busy_elsewhere,
             )
-            .clicked()
-                && action.is_none()
-            {
-                let picked = rfd::FileDialog::new()
+            .clicked();
+            if action.is_none() {
+                let picked = crate::ui::picker::Dialog::new()
+                    .of(&row.id)
                     .set_title("Choose replacement MAME DAT")
                     .add_filter("MAME DAT", &["dat", "xml"])
-                    .pick_file();
+                    .pick_file_if(ui.ctx(), clicked);
                 action = stage_mame_replacement_pick(&row.id, picked);
             }
             if row.mame_replacement_checking {
@@ -14023,23 +14143,24 @@ fn show_combined_audit_target_picker(
             );
         }
     }
-    if widgets::action_button(
+    let clicked = widgets::action_button(
         ui,
         "Choose another folder…",
         widgets::ActionStyle::Quiet,
         true,
     )
-    .clicked()
-        && action.is_none()
-        && let Some(path) = rfd::FileDialog::new().pick_folder()
+    .clicked();
+    if action.is_none()
+        && let Some(path) = crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), clicked)
     {
         action = Some(DatSourcesPageAction::AuditAllEnabled { scan_root: path });
     }
-    if widgets::action_button(ui, "Choose one file…", widgets::ActionStyle::Quiet, true).clicked()
-        && action.is_none()
-        && let Some(path) = rfd::FileDialog::new()
+    let clicked =
+        widgets::action_button(ui, "Choose one file…", widgets::ActionStyle::Quiet, true).clicked();
+    if action.is_none()
+        && let Some(path) = crate::ui::picker::Dialog::new()
             .set_title("Choose one file to identify")
-            .pick_file()
+            .pick_file_if(ui.ctx(), clicked)
     {
         action = Some(DatSourcesPageAction::AuditAllEnabled { scan_root: path });
     }
@@ -14098,29 +14219,32 @@ fn show_audit_target_picker(
                 });
             }
         }
-        if widgets::action_button(
+        let clicked = widgets::action_button(
             ui,
             "Choose another folder…",
             widgets::ActionStyle::Quiet,
             true,
         )
-        .clicked()
-            && action.is_none()
-            && let Some(path) = rfd::FileDialog::new()
+        .clicked();
+        if action.is_none()
+            && let Some(path) = crate::ui::picker::Dialog::new()
+                .of(&row.id)
                 .set_title("Choose a folder to check")
-                .pick_folder()
+                .pick_folder_if(ui.ctx(), clicked)
         {
             action = Some(DatSourcesPageAction::Audit {
                 id: row.id.clone(),
                 scan_root: path,
             });
         }
-        if widgets::action_button(ui, "Choose one file…", widgets::ActionStyle::Quiet, true)
-            .clicked()
-            && action.is_none()
-            && let Some(path) = rfd::FileDialog::new()
+        let clicked =
+            widgets::action_button(ui, "Choose one file…", widgets::ActionStyle::Quiet, true)
+                .clicked();
+        if action.is_none()
+            && let Some(path) = crate::ui::picker::Dialog::new()
+                .of(&row.id)
                 .set_title("Choose one file to check")
-                .pick_file()
+                .pick_file_if(ui.ctx(), clicked)
         {
             action = Some(DatSourcesPageAction::Audit {
                 id: row.id.clone(),

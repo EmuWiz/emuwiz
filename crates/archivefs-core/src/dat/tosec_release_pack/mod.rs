@@ -163,6 +163,11 @@ pub struct TosecPackDat {
 }
 
 impl TosecPackDat {
+    /// The catalogue's name without the release marker.
+    pub fn plain_name(&self) -> String {
+        strip_tosec_version_marker(&self.raw_catalogue_name)
+    }
+
     /// The selection group this DAT belongs to.
     pub fn selection_key(&self) -> TosecSelectionKey {
         TosecSelectionKey {
@@ -209,6 +214,13 @@ pub struct TosecPackInventory {
     /// Whether discovery reached the end of every directory. When false the
     /// inventory is partial and must be presented as such.
     pub scan_complete: bool,
+    /// The first few folder entries that could not be read, when that is why.
+    #[serde(default)]
+    pub unreadable: Vec<String>,
+    /// DAT files that are there but whose content could not be read. They are
+    /// not in `dats`; one bad file never blocks the rest of the pack.
+    #[serde(default)]
+    pub unreadable_dats: Vec<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -627,6 +639,9 @@ struct WalkState {
     skipped: Vec<SkippedPackEntry>,
     examined: usize,
     complete: bool,
+    /// The first few folder entries that could not be read.
+    unreadable: Vec<String>,
+    unreadable_dats: Vec<PathBuf>,
 }
 
 impl WalkState {
@@ -637,6 +652,17 @@ impl WalkState {
                 reason: reason.to_string(),
             });
         }
+    }
+}
+
+impl WalkState {
+    fn push_unreadable(&mut self, path: String, error: &std::io::Error) {
+        if self.unreadable.len() < 5 {
+            self.unreadable
+                .push(format!("{path} could not be read ({error})"));
+        }
+        self.complete = false;
+        self.push_skipped(path, &format!("could not be read: {error}"));
     }
 }
 
@@ -658,13 +684,23 @@ fn walk_pack_directory(
             state.complete = false;
             return Ok(());
         }
-        let Ok(entry) = entry else {
-            continue;
+        // What cannot be read makes the listing partial, never shorter.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let folder = directory.to_string_lossy().into_owned();
+                state.push_unreadable(folder, &error);
+                continue;
+            }
         };
         // DirEntry::file_type does not follow symlinks: a link is recorded and
         // never traversed, so nothing outside the chosen root can be reached.
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                state.push_unreadable(entry.path().to_string_lossy().into_owned(), &error);
+                continue;
+            }
         };
         let relative = entry
             .path()
@@ -704,6 +740,7 @@ fn walk_pack_directory(
             Ok(digest) => digest,
             Err(error) => {
                 state.push_skipped(relative_display, &format!("could not be read: {error}"));
+                state.unreadable_dats.push(relative);
                 continue;
             }
         };
@@ -734,6 +771,8 @@ pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPa
         skipped: Vec::new(),
         examined: 0,
         complete: true,
+        unreadable: Vec::new(),
+        unreadable_dats: Vec::new(),
     };
     walk_pack_directory(&canonical_root, &canonical_root, 0, &mut state)
         .map_err(TosecPackError::Unreadable)?;
@@ -746,7 +785,25 @@ pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPa
         dats: state.dats,
         skipped: state.skipped,
         scan_complete: state.complete,
+        unreadable: state.unreadable,
+        unreadable_dats: state.unreadable_dats,
     })
+}
+
+impl TosecPackInventory {
+    /// Why this is not the whole pack, or `None` when it is.
+    pub fn incomplete_reason(&self) -> Option<String> {
+        if self.scan_complete {
+            return None;
+        }
+        if !self.unreadable.is_empty() {
+            return Some(self.unreadable.join("; "));
+        }
+        Some(format!(
+            "EmuWiz could not list every catalogue (it stopped after {}; the limit is {MAX_PACK_DATS}, or the folder is nested too deeply)",
+            self.dats.len()
+        ))
+    }
 }
 
 /// Re-lists a saved pack's folder and confirms the saved DAT list is the whole
@@ -755,10 +812,9 @@ pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPa
 /// from a list that may silently miss DATs.
 pub fn verify_persisted_pack_is_complete(pack: &PersistedTosecPack) -> Result<(), String> {
     let fresh = inventory_release_pack(&pack.root_path).map_err(|error| error.to_string())?;
-    if !fresh.scan_complete {
+    if let Some(problem) = fresh.incomplete_reason() {
         return Err(format!(
-            "Not staged: EmuWiz cannot list every DAT in {} (more than {MAX_PACK_DATS} DATs, \
-             more than {MAX_PACK_ENTRIES_EXAMINED} entries, or nested too deeply).",
+            "Not staged: {} is not fully available: {problem}.",
             pack.root_path.display()
         ));
     }
@@ -771,6 +827,14 @@ pub fn verify_persisted_pack_is_complete(pack: &PersistedTosecPack) -> Result<()
         .dats
         .iter()
         .map(|dat| dat.relative_path.as_path())
+        // Still there; staging leaves it out by name if it is selected.
+        .chain(
+            fresh
+                .unreadable_dats
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|path| saved.contains(path)),
+        )
         .collect();
     if saved != found {
         return Err(format!(
@@ -804,9 +868,43 @@ pub struct PersistedTosecPack {
     pub imported_unix_seconds: u64,
     /// The user's enabled SYSTEM+CATEGORY+MEDIA groups. Empty by default.
     pub selections: BTreeSet<TosecSelectionKey>,
+    /// Single catalogues (relative paths) that are on although their group is
+    /// not: ticked under an earlier grouping that has since been merged with
+    /// catalogues the user left off. A version that does not know this field
+    /// or the next ignores it and reads the rest of the file as before.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ticked_dats: BTreeSet<PathBuf>,
+    /// Catalogues an earlier listing had and this one does not, with the
+    /// user's choice for each, so that it applies again when they come back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub away_dats: Vec<AwayDat>,
+    /// What the last re-read of the folder changed, in plain words, until the
+    /// selected catalogues are added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<String>,
     /// The inventory projection needed to reopen the selection view without a
     /// rescan (raw names and relative paths are preserved verbatim).
     pub dats: Vec<TosecPackDat>,
+}
+
+/// A catalogue that is not in the pack's folder now, and whether it was on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwayDat {
+    pub dat: TosecPackDat,
+    pub on: bool,
+}
+
+impl AwayDat {
+    /// The group it was filed under and the one it would be filed under today.
+    pub fn groups(&self) -> [TosecSelectionKey; 2] {
+        let now = classify_tosec_catalogue_name(&self.dat.raw_catalogue_name);
+        let today = TosecSelectionKey {
+            system: now.system,
+            category: now.category,
+            media: now.media,
+        };
+        [self.dat.selection_key(), today]
+    }
 }
 
 /// Whether the underlying pack folder still exists. A missing pack is
@@ -815,6 +913,86 @@ pub struct PersistedTosecPack {
 pub enum PackAvailability {
     Available,
     Missing,
+}
+
+/// A ticked catalogue whose file cannot be used as a DAT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusableDat {
+    pub relative_path: PathBuf,
+    pub reason: String,
+    pub in_use: InUse,
+}
+
+/// Whether EmuWiz uses an earlier version of a catalogue now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InUse {
+    No,
+    /// Yes, but it points at a file that cannot be used either.
+    Damaged,
+    /// Yes, and that version still works, so it is kept.
+    Working,
+}
+
+impl UnusableDat {
+    fn earlier_version(&self, entry: &DatSourceConfigEntry, pack_id: &str) -> InUse {
+        let plain = |path: &Path| {
+            strip_tosec_version_marker(&path.file_stem().unwrap_or_default().to_string_lossy())
+        };
+        match entry.ownership.imported_tosec_release_pack() {
+            Some((pack, path))
+                if pack == pack_id
+                    && (*path == self.relative_path
+                        || plain(path) == plain(&self.relative_path)) =>
+            {
+                match import_tosec_dat(Path::new(&entry.path)) {
+                    Ok(_) => InUse::Working,
+                    Err(_) => InUse::Damaged,
+                }
+            }
+            _ => InUse::No,
+        }
+    }
+
+    /// What happens to it, in plain words.
+    pub fn text(&self) -> String {
+        let name = self.relative_path.display();
+        let reason = &self.reason;
+        match self.in_use {
+            InUse::No => format!("{name}: left out, because the file can't be read ({reason})"),
+            InUse::Working => format!(
+                "{name}: kept the previous version, because the new file can't be read ({reason})"
+            ),
+            InUse::Damaged => format!(
+                "{name}: in use now, but its file is damaged and there is no working version to keep. It is removed when you start using this release ({reason})"
+            ),
+        }
+    }
+}
+
+impl TosecManagedCandidate {
+    /// Looks up, for each catalogue left out, whether an earlier version of it
+    /// is in use, so the person is told before starting to use the release.
+    pub fn look_up_catalogues_in_use(
+        &mut self,
+        registry_path: &Path,
+    ) -> Result<(), ArchiveFsError> {
+        if self.unusable.is_empty() {
+            return Ok(());
+        }
+        let (sources, _) =
+            crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
+        let pack_id = &self.snapshot.pack_id;
+        for dat in &mut self.unusable {
+            dat.in_use = sources
+                .sources
+                .iter()
+                .flatten()
+                .map(|entry| dat.earlier_version(entry, pack_id))
+                .max()
+                .unwrap_or(InUse::No);
+        }
+        Ok(())
+    }
 }
 
 impl PersistedTosecPack {
@@ -828,9 +1006,61 @@ impl PersistedTosecPack {
 
     /// The DATs whose selection group the user has enabled.
     pub fn selected_dats(&self) -> impl Iterator<Item = &TosecPackDat> {
-        self.dats
+        self.dats.iter().filter(|dat| self.is_ticked(dat))
+    }
+
+    /// Whether one catalogue is on, by its group or by itself.
+    pub fn is_ticked(&self, dat: &TosecPackDat) -> bool {
+        self.selections.contains(&dat.selection_key())
+            || self.ticked_dats.contains(&dat.relative_path)
+    }
+
+    /// The names of ticked catalogues the list does not have now.
+    pub fn waiting_ticks(&self) -> Vec<String> {
+        self.away_dats
             .iter()
-            .filter(|dat| self.selections.contains(&dat.selection_key()))
+            .filter(|away| away.on)
+            .map(|away| away.dat.raw_catalogue_name.clone())
+            .collect()
+    }
+
+    /// Every group that is on, wholly or partly, or has a tick waiting.
+    pub fn groups_with_ticks(&self) -> BTreeSet<TosecSelectionKey> {
+        let away = self.away_dats.iter().filter(|away| away.on);
+        self.selections
+            .iter()
+            .cloned()
+            .chain(self.selected_dats().map(TosecPackDat::selection_key))
+            .chain(away.flat_map(AwayDat::groups))
+            .collect()
+    }
+
+    /// Turns a whole group on or off. Off also covers its catalogues that are
+    /// not there now. On covers only what is there: a catalogue that was left
+    /// off and comes back later is still off.
+    pub fn set_group(&mut self, key: &TosecSelectionKey, on: bool) {
+        for dat in self.dats.iter().filter(|dat| dat.selection_key() == *key) {
+            self.ticked_dats.remove(&dat.relative_path);
+        }
+        if on {
+            self.selections.insert(key.clone());
+        } else {
+            self.selections.remove(key);
+            for away in &mut self.away_dats {
+                away.on &= !away.groups().contains(key);
+            }
+        }
+    }
+
+    fn adopt(&mut self, dats: Vec<TosecPackDat>, ticks: suggest::CarriedTicks) {
+        let news = ticks.notes();
+        if !news.is_empty() {
+            self.news = news;
+        }
+        self.dats = dats;
+        self.selections = ticks.selections;
+        self.ticked_dats = ticks.ticked_dats;
+        self.away_dats = ticks.away_dats;
     }
 }
 
@@ -1019,6 +1249,8 @@ pub enum TosecRevisionComparison {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TosecManagedCandidate {
+    /// Selected catalogues left out because they cannot be read as a DAT.
+    pub unusable: Vec<UnusableDat>,
     pub validated: ValidatedCandidate,
     pub snapshot: TosecManagedSnapshot,
 }
@@ -1073,11 +1305,42 @@ impl TosecManagedSnapshotStore {
                 "cannot stage a TOSEC snapshot without selected groups".to_string(),
             ));
         }
+        self.stage_dats(inventory, imported_unix_seconds, |dat| {
+            selections.contains(&dat.selection_key())
+        })
+    }
+
+    /// Stages what is ticked in a saved pack whose list the caller has just
+    /// checked against its folder.
+    pub fn stage_saved_pack(
+        &self,
+        pack: &PersistedTosecPack,
+        now_unix_seconds: u64,
+    ) -> Result<TosecManagedCandidate, ArchiveFsError> {
+        let inventory = TosecPackInventory {
+            pack_root: pack.root_path.clone(),
+            pack_id: pack.pack_id.clone(),
+            dats: pack.dats.clone(),
+            skipped: Vec::new(),
+            scan_complete: true,
+            unreadable: Vec::new(),
+            unreadable_dats: Vec::new(),
+        };
+        self.stage_dats(&inventory, now_unix_seconds, |dat| pack.is_ticked(dat))
+    }
+
+    fn stage_dats(
+        &self,
+        inventory: &TosecPackInventory,
+        imported_unix_seconds: u64,
+        is_selected: impl Fn(&TosecPackDat) -> bool,
+    ) -> Result<TosecManagedCandidate, ArchiveFsError> {
         let selected: Vec<_> = inventory
             .dats
             .iter()
-            .filter(|dat| selections.contains(&dat.selection_key()))
+            .filter(|dat| is_selected(dat))
             .collect();
+        let selected_groups = selected.iter().map(|dat| dat.selection_key()).collect();
         if selected.is_empty() {
             return Err(ArchiveFsError::Config(
                 "TOSEC selections do not match any inventoried DAT".to_string(),
@@ -1091,15 +1354,22 @@ impl TosecManagedSnapshotStore {
 
         let mut seen_names = BTreeMap::<String, String>::new();
         let mut total_bytes = 0_u64;
+        // Catalogues that cannot be used are left out and named.
+        let mut unusable = Vec::new();
         let mut dats = Vec::with_capacity(selected.len());
         for dat in selected {
             let path = resolve_inventory_dat_path(&inventory.pack_root, &dat.relative_path)?;
-            let imported = import_tosec_dat(&path).map_err(|error| {
-                ArchiveFsError::Config(format!(
-                    "selected TOSEC DAT {} failed validation: {error}",
-                    dat.relative_path.display()
-                ))
-            })?;
+            let imported = match import_tosec_dat(&path) {
+                Ok(imported) => imported,
+                Err(error) => {
+                    unusable.push(UnusableDat {
+                        relative_path: dat.relative_path.clone(),
+                        reason: error.to_string(),
+                        in_use: InUse::No,
+                    });
+                    continue;
+                }
+            };
             if dat.content_sha256.as_deref() != Some(imported.artifact_sha256.as_str()) {
                 return Err(ArchiveFsError::Config(format!(
                     "selected TOSEC DAT {} changed since inventory; rescan before staging",
@@ -1145,13 +1415,22 @@ impl TosecManagedSnapshotStore {
                 bytes,
             ));
         }
+        if dats.is_empty() {
+            return Err(ArchiveFsError::Config(format!(
+                "none of the selected TOSEC catalogues can be used: {}",
+                suggest::named(
+                    &unusable.iter().map(UnusableDat::text).collect::<Vec<_>>(),
+                    5
+                )
+            )));
+        }
         dats.sort_by(|left, right| left.0.relative_path.cmp(&right.0.relative_path));
         let release_version = common_release_version(&dats);
         let manifest = TosecSnapshotManifest {
             schema_version: TOSEC_SNAPSHOT_SCHEMA_VERSION,
             pack_id: inventory.pack_id.clone(),
             release_version: release_version.clone(),
-            selected_groups: selections.clone(),
+            selected_groups,
             imported_unix_seconds,
             source_path: inventory.pack_root.clone(),
             dats: dats.iter().map(|(metadata, _)| metadata.clone()).collect(),
@@ -1179,6 +1458,7 @@ impl TosecManagedSnapshotStore {
             },
         )?;
         Ok(TosecManagedCandidate {
+            unusable,
             validated,
             snapshot: TosecManagedSnapshot {
                 pack_id: manifest.pack_id,
@@ -1332,6 +1612,17 @@ impl TosecManagedSnapshotStore {
         registry_path: &Path,
         now_unix_seconds: u64,
     ) -> Result<TosecRegistrationOutcome, ArchiveFsError> {
+        self.register_active_snapshot_keeping(registry_path, now_unix_seconds, &[])
+    }
+
+    /// As above, but an entry whose new file is one of `unusable` is kept while
+    /// the version it points at still works.
+    pub fn register_active_snapshot_keeping(
+        &self,
+        registry_path: &Path,
+        now_unix_seconds: u64,
+        unusable: &[UnusableDat],
+    ) -> Result<TosecRegistrationOutcome, ArchiveFsError> {
         let active = self.active_snapshot()?.ok_or_else(|| {
             ArchiveFsError::Config("cannot register without an active TOSEC snapshot".to_string())
         })?;
@@ -1349,6 +1640,9 @@ impl TosecManagedSnapshotStore {
             root_path,
             imported_unix_seconds: active.imported_unix_seconds,
             selections: active.selected_groups,
+            ticked_dats: Default::default(),
+            away_dats: Default::default(),
+            news: Vec::new(),
             dats: paths
                 .into_iter()
                 .map(|(dat, _)| TosecPackDat {
@@ -1363,7 +1657,7 @@ impl TosecManagedSnapshotStore {
                 })
                 .collect(),
         };
-        apply_selection_to_registry(&pack, registry_path, now_unix_seconds)
+        apply_selection_keeping(&pack, registry_path, now_unix_seconds, unusable)
     }
 
     /// Existing verification tied to another immutable snapshot must be
@@ -1856,6 +2150,15 @@ pub fn register_selected_tosec_dats(
     sources: &mut DatSourcesConfig,
     now_unix_seconds: u64,
 ) -> TosecRegistrationOutcome {
+    register_dats_keeping(pack, sources, now_unix_seconds, &[])
+}
+
+fn register_dats_keeping(
+    pack: &PersistedTosecPack,
+    sources: &mut DatSourcesConfig,
+    now_unix_seconds: u64,
+    unusable: &[UnusableDat],
+) -> TosecRegistrationOutcome {
     let mut outcome = TosecRegistrationOutcome::default();
     if pack.availability() == PackAvailability::Missing {
         // Honest failure: the folder disappeared. Nothing is registered and
@@ -2007,6 +2310,13 @@ pub fn register_selected_tosec_dats(
             if pack_id != pack.pack_id || selected_paths.contains(relative_path) {
                 return true;
             }
+            // The new file of this one is damaged: the working version stays.
+            if unusable
+                .iter()
+                .any(|dat| dat.earlier_version(entry, &pack.pack_id) == InUse::Working)
+            {
+                return true;
+            }
             outcome.removed.push(entry.clone());
             false
         });
@@ -2021,9 +2331,18 @@ pub fn apply_selection_to_registry(
     registry_path: &Path,
     now_unix_seconds: u64,
 ) -> Result<TosecRegistrationOutcome, ArchiveFsError> {
+    apply_selection_keeping(pack, registry_path, now_unix_seconds, &[])
+}
+
+fn apply_selection_keeping(
+    pack: &PersistedTosecPack,
+    registry_path: &Path,
+    now_unix_seconds: u64,
+    unusable: &[UnusableDat],
+) -> Result<TosecRegistrationOutcome, ArchiveFsError> {
     let (mut sources, revision) =
         crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
-    let outcome = register_selected_tosec_dats(pack, &mut sources, now_unix_seconds);
+    let outcome = register_dats_keeping(pack, &mut sources, now_unix_seconds, unusable);
     crate::dat::sources::save_dat_sources_config_if_unchanged(registry_path, &revision, &sources)
         .map_err(|error| match error {
         crate::dat::sources::DatSourcesSaveError::Failed(error) => error,

@@ -129,32 +129,32 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
 fn choose_pack(ui: &mut egui::Ui, family: Family, idle: bool) -> Option<DatSourcesPageAction> {
     match family {
         Family::Tosec => {
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Choose the downloaded pack…",
                 widgets::ActionStyle::Primary,
                 idle,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose the TOSEC release pack ZIP")
-                    .add_filter("ZIP", &["zip"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .set_title("Choose the TOSEC release pack ZIP")
+                .add_filter("ZIP", &["zip"])
+                .pick_file_if(ui.ctx(), clicked)
             {
                 return Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
             }
         }
         Family::Fbneo => {
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Choose the FBNeo DAT…",
                 widgets::ActionStyle::Primary,
                 idle,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose an FBNeo DAT")
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .set_title("Choose an FBNeo DAT")
+                .pick_file_if(ui.ctx(), clicked)
             {
                 return Some(DatSourcesPageAction::ImportManagedFbneo { path });
             }

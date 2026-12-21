@@ -132,3 +132,42 @@ fn the_real_marking_step_runs_only_for_an_installed_update() {
     crate::dat_sources_page::mark_stale_after_managed_update(&database, &id(), &updated()).unwrap();
     assert!(database.exists());
 }
+
+#[test]
+fn a_pack_check_says_what_it_ticked_or_why_it_could_not() {
+    use archivefs_core::dat::tosec_release_pack::background::check_registered_packs;
+    use archivefs_core::dat::tosec_release_pack::{PersistedTosecPack, inventory_release_pack};
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("pack");
+    std::fs::create_dir(&folder).unwrap();
+    let put = |name: &str| {
+        let file = format!("Commodore C64 - Games - {name} (TOSEC-v2021-01-01_CM).dat");
+        std::fs::write(folder.join(file), name).unwrap();
+    };
+    put("A");
+    let inventory = inventory_release_pack(&folder).unwrap();
+    let pack = PersistedTosecPack {
+        pack_id: inventory.pack_id,
+        root_path: inventory.pack_root,
+        imported_unix_seconds: 1,
+        selections: [inventory.dats[0].selection_key()].into(),
+        ticked_dats: Default::default(),
+        away_dats: Default::default(),
+        news: Vec::new(),
+        dats: inventory.dats,
+    };
+    put("B");
+    let owned = ["Commodore 64".to_string()].into();
+    let report = check_registered_packs(&[pack], &temp.path().join("stamps"), &owned);
+    let text = pack_check_summary(&report, &Ok(1));
+    assert!(text.contains("1 new catalogue(s) are ticked"), "{text}");
+    assert!(!text.contains("to see what each can verify"), "{text}");
+    let text = pack_check_summary(&report, &Err("the disk is full".into()));
+    assert!(
+        text.contains("could not be updated (the disk is full)"),
+        "{text}"
+    );
+    assert!(!text.contains("are ticked"), "{text}");
+    let nothing = pack_check_summary(&Default::default(), &Ok(0));
+    assert!(nothing.len() > 20, "never a bare full stop: {nothing}");
+}
