@@ -6982,6 +6982,7 @@ fn deferred_tosec_groups_cannot_be_enabled_even_through_a_direct_page_action() {
         root_path: pack_root,
         imported_unix_seconds: 0,
         selections: Default::default(),
+        ticked_dats: Default::default(),
         dats: vec![TosecPackDat {
             relative_path: PathBuf::from("TOSEC-ISO - PC.dat"),
             raw_catalogue_name: "TOSEC-ISO - PC".to_string(),
@@ -7030,6 +7031,7 @@ fn tosec_group_rendering_never_draws_more_than_two_hundred_rows() {
         root_path: pack_root,
         imported_unix_seconds: 0,
         selections: Default::default(),
+        ticked_dats: Default::default(),
         dats,
     }];
 
@@ -10085,4 +10087,59 @@ fn a_journalled_pack_update_can_still_be_undone_after_a_restart() {
         reopened.view().pack_undo_available,
         "the recovery record on disk offers Undo after a restart"
     );
+}
+
+/// The owner's 888 ticked groups became 801 at startup: the list was saved
+/// when the same files were grouped under other names.
+#[test]
+fn ticked_tosec_groups_survive_the_startup_check_and_a_restart() {
+    use archivefs_core::dat::tosec_release_pack::{
+        PersistedTosecPack, TosecMediaType, background::check_registered_packs,
+        inventory_release_pack, load_tosec_packs, save_tosec_packs,
+    };
+    let fixture = Fixture::new();
+    let dat = b"<?xml version=\"1.0\"?><datafile><header><name>x</name></header></datafile>";
+    let folder = fixture.dir("pack/TOSEC/Acorn Archimedes");
+    for name in ["Games - [ADF]", "Compilations - Games - [ADF]"] {
+        let file = format!("Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat");
+        std::fs::write(folder.join(file), dat).unwrap();
+    }
+    let inventory = inventory_release_pack(&fixture.root.join("pack")).unwrap();
+    let mut dats = inventory.dats.clone();
+    for dat in &mut dats {
+        dat.media = TosecMediaType::Other;
+        if dat.raw_catalogue_name.contains("Compilations") {
+            dat.system = "Acorn Archimedes - Compilations".into();
+        }
+    }
+    let packs_path = fixture.page().tosec_packs_path.clone();
+    let saved = PersistedTosecPack {
+        pack_id: inventory.pack_id.clone(),
+        root_path: inventory.pack_root.clone(),
+        imported_unix_seconds: 1,
+        selections: dats.iter().map(|dat| dat.selection_key()).collect(),
+        ticked_dats: Default::default(),
+        dats,
+    };
+    assert_eq!(saved.selections.len(), 2);
+    save_tosec_packs(&packs_path, std::slice::from_ref(&saved)).unwrap();
+
+    // EmuWiz starts and its background check re-reads the pack's folder.
+    let mut page = fixture.page();
+    let stamps = fixture.root.join("stamps.json");
+    let report = check_registered_packs(&page.tosec_packs, &stamps, &BTreeSet::new());
+    assert_eq!(page.apply_background_pack_refreshes(&report.refreshes), 1);
+
+    // The next start: both catalogues are still ticked, none is waiting.
+    let view = fixture.page().view();
+    assert_eq!(view.tosec_packs[0].selected_dat_count, 2);
+    assert!(view.tosec_packs[0].gone.is_empty());
+    assert!(
+        view.tosec_packs[0]
+            .groups
+            .iter()
+            .all(|g| g.left_off.is_empty())
+    );
+    let on_disk = load_tosec_packs(&packs_path).unwrap();
+    assert_eq!(on_disk[0].selected_dats().count(), 2);
 }

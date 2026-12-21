@@ -176,7 +176,7 @@ impl DatSourcesPageState {
         else {
             return;
         };
-        if pack.selections.is_empty() {
+        if pack.selected_dats().next().is_none() {
             return;
         }
         let store = match self.tosec_managed_store() {
@@ -199,15 +199,8 @@ impl DatSourcesPageState {
                     if !skip_verify {
                         tosec::verify_persisted_pack_is_complete(&pack)?;
                     }
-                    let inventory = tosec::TosecPackInventory {
-                        pack_root: pack.root_path.clone(),
-                        pack_id: pack.pack_id.clone(),
-                        dats: pack.dats.clone(),
-                        skipped: Vec::new(),
-                        scan_complete: true,
-                    };
                     let candidate = store
-                        .stage_release_pack(&inventory, &pack.selections, now)
+                        .stage_saved_pack(&pack, now)
                         .map_err(|error| error.to_string())?;
                     let preview = store
                         .preview_activation(&candidate)

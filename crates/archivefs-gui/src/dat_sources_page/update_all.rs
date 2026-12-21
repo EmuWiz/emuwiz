@@ -456,14 +456,10 @@ impl DatSourcesPageState {
                         pack.pack_id,
                         done.after,
                         done.before,
-                        if done.dropped_groups > 0 {
-                            format!(
-                                " {} ticked group(s) no longer exist and were unticked.",
-                                done.dropped_groups
-                            )
-                        } else {
-                            String::new()
-                        }
+                        done.tick_notes()
+                            .iter()
+                            .map(|note| format!(" {note}."))
+                            .collect::<String>()
                     ));
                     // What the re-read folder holds for the systems in the
                     // library that the saved list did not: shown with what

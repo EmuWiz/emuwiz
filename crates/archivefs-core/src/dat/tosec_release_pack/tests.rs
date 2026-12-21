@@ -630,6 +630,7 @@ fn persisted_from_inventory(inventory: &TosecPackInventory) -> PersistedTosecPac
         imported_unix_seconds: 1_700_000_000,
         // Conservative default: importing enables nothing.
         selections: BTreeSet::new(),
+        ticked_dats: Default::default(),
         dats: inventory.dats.clone(),
     }
 }
@@ -2091,6 +2092,7 @@ mod pack_offers {
             root_path: PathBuf::from("/nowhere"),
             imported_unix_seconds: 0,
             selections,
+            ticked_dats: Default::default(),
             dats,
         }
     }
@@ -2224,6 +2226,7 @@ mod background_check {
             root_path: inventory.pack_root,
             imported_unix_seconds: 0,
             selections: BTreeSet::new(),
+            ticked_dats: Default::default(),
             dats: inventory.dats,
         }
     }
@@ -2440,4 +2443,107 @@ fn undoing_a_pack_update_restores_the_old_entries_and_their_choices() {
         latest_pack_update_journal(&registry).is_none(),
         "a used journal is not offered again"
     );
+}
+
+/// Exactly the fields dev.10.3 (c37d91c2) reads, with its derive: it must read
+/// a file written now, and a file it wrote must be read now.
+#[test]
+fn the_saved_pack_file_is_read_by_the_version_before_and_after_single_ticks() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Dev103Pack {
+        pack_id: String,
+        root_path: PathBuf,
+        imported_unix_seconds: u64,
+        selections: BTreeSet<TosecSelectionKey>,
+        dats: Vec<TosecPackDat>,
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("tosec_release_packs.json");
+    let mut pack = PersistedTosecPack {
+        pack_id: "TOSEC-1".into(),
+        root_path: temp.path().to_path_buf(),
+        imported_unix_seconds: 1,
+        selections: BTreeSet::new(),
+        ticked_dats: BTreeSet::new(),
+        dats: Vec::new(),
+    };
+    save_tosec_packs(&path, std::slice::from_ref(&pack)).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("ticked_dats"), "written only when needed");
+    let older: Vec<Dev103Pack> = serde_json::from_str(&text).unwrap();
+    std::fs::write(&path, serde_json::to_string(&older).unwrap()).unwrap();
+    assert_eq!(load_tosec_packs(&path).unwrap(), vec![pack.clone()]);
+
+    // A tick for a catalogue that is not in the list loads with the rest.
+    pack.ticked_dats = [PathBuf::from("TOSEC/one.dat")].into();
+    save_tosec_packs(&path, std::slice::from_ref(&pack)).unwrap();
+    assert_eq!(load_tosec_packs(&path).unwrap(), vec![pack]);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let older: Vec<Dev103Pack> = serde_json::from_str(&text).unwrap();
+    assert_eq!(older[0].pack_id, "TOSEC-1");
+}
+
+/// Acceptance harness, never run by CI: runs the startup pack check on a COPY
+/// of a saved pack file (`EMUWIZ_ACCEPTANCE_PACKS`) against the real folders
+/// and compares, catalogue by catalogue, what was on with what is on after.
+/// Reads only; its one write is a temporary stamp file.
+#[test]
+#[ignore = "acceptance harness: run by hand against a copy"]
+fn acceptance_ticks_after_the_startup_check() {
+    let Ok(path) = std::env::var("EMUWIZ_ACCEPTANCE_PACKS") else {
+        return;
+    };
+    let packs = load_tosec_packs(Path::new(&path)).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let report = background::check_registered_packs(
+        &packs,
+        &temp.path().join("stamps.json"),
+        &BTreeSet::new(),
+    );
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    for done in &report.refreshes {
+        let before = packs
+            .iter()
+            .find(|p| p.pack_id == done.pack.pack_id)
+            .unwrap();
+        let mut after = before.clone();
+        assert!(done.apply_to(&mut after));
+        let on = |pack: &PersistedTosecPack| -> BTreeSet<PathBuf> {
+            pack.selected_dats()
+                .map(|d| d.relative_path.clone())
+                .collect()
+        };
+        let present: BTreeSet<PathBuf> =
+            after.dats.iter().map(|d| d.relative_path.clone()).collect();
+        let was: BTreeSet<PathBuf> = on(before).intersection(&present).cloned().collect();
+        // The rule up to dev.10.3 and main 57084872: a tick lived by its name.
+        let by_name = after
+            .dats
+            .iter()
+            .filter(|d| before.selections.contains(&d.selection_key()))
+            .map(|d| d.relative_path.clone())
+            .collect::<BTreeSet<_>>();
+        let now = on(&after);
+        println!(
+            "PACK\t{}\tticked groups {} -> {}\tticked DATs still in the folder {}\ton by the old rule {}\ton now {}\tlost {}\tgone {}\tmixed {}",
+            before.pack_id,
+            before.selections.len(),
+            after.selections.len(),
+            was.len(),
+            was.intersection(&by_name).count(),
+            was.intersection(&now).count(),
+            was.difference(&now).count(),
+            done.gone.len(),
+            done.mixed.len()
+        );
+        assert!(was.is_subset(&now), "every ticked catalogue stays on");
+        // The next start changes nothing.
+        let again = background::check_registered_packs(
+            std::slice::from_ref(&after),
+            &temp.path().join("second.json"),
+            &BTreeSet::new(),
+        );
+        assert!(again.refreshes.is_empty() && again.problems.is_empty());
+        println!("SECOND START\t{}\tno change", after.pack_id);
+    }
 }

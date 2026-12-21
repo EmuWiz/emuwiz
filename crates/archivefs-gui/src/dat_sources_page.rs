@@ -986,6 +986,8 @@ pub(crate) struct TosecPackView {
     pub(crate) dat_count: usize,
     pub(crate) selected_dat_count: usize,
     pub(crate) groups: Vec<TosecSelectionGroupView>,
+    /// Ticked groups no catalogue of the pack belongs to now.
+    pub(crate) gone: Vec<TosecSelectionKey>,
     pub(crate) deferred_count: usize,
 }
 
@@ -994,6 +996,8 @@ pub(crate) struct TosecSelectionGroupView {
     pub(crate) key: TosecSelectionKey,
     pub(crate) dat_count: usize,
     pub(crate) selected: bool,
+    /// When only some of the group's catalogues are on: the ones that are off.
+    pub(crate) left_off: Vec<String>,
     pub(crate) deferred_count: usize,
     pub(crate) raw_categories: Vec<String>,
 }
@@ -6324,8 +6328,11 @@ impl DatSourcesPageState {
         // The same release imported again (or an updated one) is recognised by
         // the exact content of its catalogues, so a re-import never registers
         // the same data twice and an update keeps what the user had ticked.
-        use archivefs_core::dat::tosec_release_pack::suggest::{PackRelation, compare_pack_dats};
+        use archivefs_core::dat::tosec_release_pack::suggest::{
+            PackRelation, carry_ticks, compare_pack_dats, gone_text, mixed_text,
+        };
         let mut inherited = BTreeSet::new();
+        let mut inherited_dats = BTreeSet::new();
         let mut update_note = None;
         for pack in &self.tosec_packs {
             match compare_pack_dats(&inventory.dats, &pack.dats) {
@@ -6343,19 +6350,18 @@ impl DatSourcesPageState {
                     added,
                     removed,
                 } => {
-                    let groups: BTreeSet<_> = inventory
-                        .dats
-                        .iter()
-                        .map(archivefs_core::dat::tosec_release_pack::TosecPackDat::selection_key)
-                        .collect();
-                    inherited.extend(
-                        pack.selections
-                            .iter()
-                            .filter(|k| groups.contains(*k))
-                            .cloned(),
-                    );
+                    let carried = carry_ticks(pack, &inventory.dats);
+                    inherited.extend(carried.selections);
+                    inherited_dats.extend(carried.ticked_dats);
+                    let mut choices = "Your previous choices were kept.".to_string();
+                    for (key, left_off) in &carried.mixed {
+                        choices.push_str(&format!(" {}: {}.", key.label(), mixed_text(left_off)));
+                    }
+                    if !carried.gone.is_empty() {
+                        choices.push_str(&format!(" {}.", gone_text(&carried.gone)));
+                    }
                     update_note = Some(format!(
-                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. Your previous choices were kept and the older pack stays until you remove it."
+                        "Updated release of the pack you already have: {changed} changed, {added} new, {removed} no longer included, {unchanged} unchanged. {choices} The older pack stays until you remove it."
                     ));
                 }
                 PackRelation::Unrelated => {}
@@ -6374,6 +6380,7 @@ impl DatSourcesPageState {
             root_path: inventory.pack_root,
             imported_unix_seconds: now,
             selections: inherited,
+            ticked_dats: inherited_dats,
             dats: inventory.dats,
         });
         next.sort_by(|left, right| left.pack_id.cmp(&right.pack_id));
@@ -6440,9 +6447,9 @@ impl DatSourcesPageState {
                 );
                 return;
             }
-            pack.selections.insert(key);
+            pack.set_group(&key, true);
         } else {
-            pack.selections.remove(&key);
+            pack.set_group(&key, false);
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
             Ok(()) => self.tosec_packs = next,
@@ -6478,11 +6485,18 @@ impl DatSourcesPageState {
             }
             if enabled {
                 if !deferred {
-                    pack.selections.insert(key);
+                    pack.set_group(&key, true);
                 }
             } else {
-                pack.selections.remove(&key);
+                pack.set_group(&key, false);
             }
+        }
+        if !enabled {
+            // Ticks waiting for a catalogue that is not there now go too.
+            let present: BTreeSet<_> = pack.dats.iter().map(TosecPackDat::selection_key).collect();
+            pack.selections.retain(|key| {
+                present.contains(key) || !tosec_group_label_matches(&key.label(), &normalized)
+            });
         }
         if next == self.tosec_packs {
             return;
@@ -6567,7 +6581,7 @@ impl DatSourcesPageState {
         let Some(pack) = self.tosec_packs.iter().find(|pack| pack.pack_id == pack_id) else {
             return;
         };
-        if pack.selections.is_empty() {
+        if pack.selected_dats().next().is_none() {
             // Expected state, not a failure: the screen disables the button and
             // says "Tick at least one group of catalogues first."
             return;
@@ -6586,16 +6600,9 @@ impl DatSourcesPageState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
-        let inventory = archivefs_core::dat::tosec_release_pack::TosecPackInventory {
-            pack_root: pack.root_path.clone(),
-            pack_id: pack.pack_id.clone(),
-            dats: pack.dats.clone(),
-            skipped: Vec::new(),
-            scan_complete: true,
-        };
         let result = self.tosec_managed_store().and_then(|store| {
             let candidate = store
-                .stage_release_pack(&inventory, &pack.selections, now)
+                .stage_saved_pack(pack, now)
                 .map_err(|error| error.to_string())?;
             let preview = store
                 .preview_activation(&candidate)
@@ -12502,6 +12509,23 @@ fn tosec_pack_view(pack: &PersistedTosecPack) -> TosecPackView {
         entry.1 += usize::from(deferred);
         entry.2.insert(dat.raw_category_label.clone());
     }
+    // Groups that are only partly on, with the catalogues that are off.
+    let partly: BTreeSet<TosecSelectionKey> = pack
+        .dats
+        .iter()
+        .filter(|dat| pack.ticked_dats.contains(&dat.relative_path))
+        .map(TosecPackDat::selection_key)
+        .collect();
+    let mut left_off: BTreeMap<TosecSelectionKey, Vec<String>> = BTreeMap::new();
+    for dat in pack.dats.iter().filter(|dat| !pack.is_ticked(dat)) {
+        let key = dat.selection_key();
+        if partly.contains(&key) {
+            left_off
+                .entry(key)
+                .or_default()
+                .push(dat.raw_catalogue_name.clone());
+        }
+    }
     TosecPackView {
         pack_id: pack.pack_id.clone(),
         root_path: pack.root_path.clone(),
@@ -12509,11 +12533,18 @@ fn tosec_pack_view(pack: &PersistedTosecPack) -> TosecPackView {
         imported_at: format_unix_timestamp(pack.imported_unix_seconds),
         dat_count: pack.dats.len(),
         selected_dat_count: pack.selected_dats().count(),
+        gone: pack
+            .selections
+            .iter()
+            .filter(|key| !groups.contains_key(*key))
+            .cloned()
+            .collect(),
         groups: groups
             .into_iter()
             .map(
                 |(key, (dat_count, deferred_count, raw_categories))| TosecSelectionGroupView {
                     selected: pack.selections.contains(&key),
+                    left_off: left_off.remove(&key).unwrap_or_default(),
                     key,
                     dat_count,
                     deferred_count,
@@ -12533,6 +12564,8 @@ fn tosec_dat_is_deferred(dat: &TosecPackDat) -> bool {
 /// Rows drawn per page. This bounds rendering only; paging and bulk actions
 /// reach every matching group.
 const MAX_TOSEC_GROUPS_RENDERED: usize = 200;
+/// Partly-on groups explained above the list; each also keeps its own row.
+const MAX_MIXED_GROUPS_SHOWN: usize = 10;
 
 /// The one group filter: shared by the list and by bulk selection so "matching"
 /// means the same thing in both.
@@ -12789,7 +12822,49 @@ fn show_tosec_release_packs_section(
                 .iter()
                 .filter(|group| !group.selected && group.deferred_count == 0)
                 .count();
-            let disable_count = matching.iter().filter(|group| group.selected).count();
+            let disable_count = matching
+                .iter()
+                .filter(|group| group.selected || !group.left_off.is_empty())
+                .count()
+                + pack
+                    .gone
+                    .iter()
+                    .filter(|key| tosec_group_label_matches(&key.label(), &normalized_filter))
+                    .count();
+            let gone = archivefs_core::dat::tosec_release_pack::suggest::gone_text(&pack.gone);
+            if !gone.is_empty() {
+                ui.label(format!("{gone}."));
+            }
+            for group in matching
+                .iter()
+                .filter(|group| !group.left_off.is_empty())
+                .take(MAX_MIXED_GROUPS_SHOWN)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{}: {}.",
+                        group.key.label(),
+                        archivefs_core::dat::tosec_release_pack::suggest::mixed_text(
+                            &group.left_off
+                        )
+                    ));
+                    if widgets::action_button(
+                        ui,
+                        "Turn on the whole group",
+                        widgets::ActionStyle::Secondary,
+                        can_edit && group.deferred_count == 0,
+                    )
+                    .clicked()
+                        && action.is_none()
+                    {
+                        action = Some(DatSourcesPageAction::SetTosecSelection {
+                            pack_id: pack.pack_id.clone(),
+                            key: group.key.clone(),
+                            enabled: true,
+                        });
+                    }
+                });
+            }
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(if pack.selected_dat_count == 0 {

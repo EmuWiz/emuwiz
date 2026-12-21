@@ -160,12 +160,7 @@ pub fn apply_refreshes_to_file(
     let mut packs = super::load_tosec_packs(packs_path)?;
     let mut updated = 0;
     for done in refreshes {
-        if let Some(pack) = packs.iter_mut().find(|p| p.pack_id == done.pack.pack_id)
-            && pack.dats.len() == done.before
-        {
-            *pack = done.pack.clone();
-            updated += 1;
-        }
+        updated += usize::from(packs.iter_mut().any(|pack| done.apply_to(pack)));
     }
     if updated > 0 {
         super::save_tosec_packs(packs_path, &packs)?;

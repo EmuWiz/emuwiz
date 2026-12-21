@@ -130,6 +130,11 @@ pub(super) fn pack_check_summary(
             "{applied} TOSEC pack list(s) brought up to date with the folder"
         ));
     }
+    if applied > 0 {
+        for done in &report.refreshes {
+            parts.extend(done.tick_notes());
+        }
+    }
     if offered > 0 {
         parts.push(format!(
             "{offered} new catalogue(s) for your library are in your TOSEC pack: open DATs & Verification and use Refresh catalogues to see what each can verify"

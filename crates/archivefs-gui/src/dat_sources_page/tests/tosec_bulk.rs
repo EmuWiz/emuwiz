@@ -27,6 +27,7 @@ fn pack_with(fixture: &Fixture, systems: Vec<String>) -> (DatSourcesPageState, S
         root_path: root.clone(),
         imported_unix_seconds: 0,
         selections: Default::default(),
+        ticked_dats: Default::default(),
         dats,
     }];
     (page, "bulk-pack".to_string(), root)

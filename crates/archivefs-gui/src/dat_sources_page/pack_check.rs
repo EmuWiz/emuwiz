@@ -19,12 +19,7 @@ impl DatSourcesPageState {
         let mut next = self.tosec_packs.clone();
         let mut updated = 0;
         for done in refreshes {
-            if let Some(pack) = next.iter_mut().find(|p| p.pack_id == done.pack.pack_id)
-                && pack.dats.len() == done.before
-            {
-                *pack = done.pack.clone();
-                updated += 1;
-            }
+            updated += usize::from(next.iter_mut().any(|pack| done.apply_to(pack)));
         }
         if updated == 0 {
             return 0;

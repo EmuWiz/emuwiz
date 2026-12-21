@@ -151,6 +151,17 @@ pub fn collection_counts(
     database_path: &Path,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<CollectionCounts, String> {
+    collection_counts_by_game(database_path, inputs, &mut |_, _, _| {})
+}
+
+/// [`collection_counts`], telling `each` where every record went: its record,
+/// its system, and the parts with only that game in them (`None` for a record
+/// that is history, not a current game).
+pub fn collection_counts_by_game(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
+) -> Result<CollectionCounts, String> {
     let configured = configured_catalogues(inputs);
     let for_platform = |platform: &str| {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
@@ -201,6 +212,8 @@ pub fn collection_counts(
     for archive in &archives {
         if historical.contains(&archive.id) {
             counts.historical_records += 1;
+            let system = platforms.get(&archive.id).map(String::as_str);
+            each(archive, system.unwrap_or("(no system)"), None);
             continue;
         }
         let system = platforms
@@ -226,6 +239,9 @@ pub fn collection_counts(
                 .unwrap_or_default(),
         };
         place(&mut counts.all, &facts);
+        let mut one = Buckets::default();
+        place(&mut one, &facts);
+        each(archive, &system, Some(&one));
         place(counts.by_system.entry(system).or_default(), &facts);
     }
     counts.extras =

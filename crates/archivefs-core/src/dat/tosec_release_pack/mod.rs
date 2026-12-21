@@ -804,6 +804,12 @@ pub struct PersistedTosecPack {
     pub imported_unix_seconds: u64,
     /// The user's enabled SYSTEM+CATEGORY+MEDIA groups. Empty by default.
     pub selections: BTreeSet<TosecSelectionKey>,
+    /// Single catalogues (relative paths) that are on although their group is
+    /// not: ticked under an earlier grouping that has since been merged with
+    /// catalogues the user left off. A version that does not know this field
+    /// ignores it and reads the rest of the file as before.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ticked_dats: BTreeSet<PathBuf>,
     /// The inventory projection needed to reopen the selection view without a
     /// rescan (raw names and relative paths are preserved verbatim).
     pub dats: Vec<TosecPackDat>,
@@ -828,9 +834,25 @@ impl PersistedTosecPack {
 
     /// The DATs whose selection group the user has enabled.
     pub fn selected_dats(&self) -> impl Iterator<Item = &TosecPackDat> {
-        self.dats
-            .iter()
-            .filter(|dat| self.selections.contains(&dat.selection_key()))
+        self.dats.iter().filter(|dat| self.is_ticked(dat))
+    }
+
+    /// Whether one catalogue is on, by its group or by itself.
+    pub fn is_ticked(&self, dat: &TosecPackDat) -> bool {
+        self.selections.contains(&dat.selection_key())
+            || self.ticked_dats.contains(&dat.relative_path)
+    }
+
+    /// Turns a whole group on or off.
+    pub fn set_group(&mut self, key: &TosecSelectionKey, on: bool) {
+        for dat in self.dats.iter().filter(|dat| dat.selection_key() == *key) {
+            self.ticked_dats.remove(&dat.relative_path);
+        }
+        if on {
+            self.selections.insert(key.clone());
+        } else {
+            self.selections.remove(key);
+        }
     }
 }
 
@@ -1073,11 +1095,40 @@ impl TosecManagedSnapshotStore {
                 "cannot stage a TOSEC snapshot without selected groups".to_string(),
             ));
         }
+        self.stage_dats(inventory, imported_unix_seconds, |dat| {
+            selections.contains(&dat.selection_key())
+        })
+    }
+
+    /// Stages what is ticked in a saved pack whose list the caller has just
+    /// checked against its folder.
+    pub fn stage_saved_pack(
+        &self,
+        pack: &PersistedTosecPack,
+        now_unix_seconds: u64,
+    ) -> Result<TosecManagedCandidate, ArchiveFsError> {
+        let inventory = TosecPackInventory {
+            pack_root: pack.root_path.clone(),
+            pack_id: pack.pack_id.clone(),
+            dats: pack.dats.clone(),
+            skipped: Vec::new(),
+            scan_complete: true,
+        };
+        self.stage_dats(&inventory, now_unix_seconds, |dat| pack.is_ticked(dat))
+    }
+
+    fn stage_dats(
+        &self,
+        inventory: &TosecPackInventory,
+        imported_unix_seconds: u64,
+        is_selected: impl Fn(&TosecPackDat) -> bool,
+    ) -> Result<TosecManagedCandidate, ArchiveFsError> {
         let selected: Vec<_> = inventory
             .dats
             .iter()
-            .filter(|dat| selections.contains(&dat.selection_key()))
+            .filter(|dat| is_selected(dat))
             .collect();
+        let selected_groups = selected.iter().map(|dat| dat.selection_key()).collect();
         if selected.is_empty() {
             return Err(ArchiveFsError::Config(
                 "TOSEC selections do not match any inventoried DAT".to_string(),
@@ -1151,7 +1202,7 @@ impl TosecManagedSnapshotStore {
             schema_version: TOSEC_SNAPSHOT_SCHEMA_VERSION,
             pack_id: inventory.pack_id.clone(),
             release_version: release_version.clone(),
-            selected_groups: selections.clone(),
+            selected_groups,
             imported_unix_seconds,
             source_path: inventory.pack_root.clone(),
             dats: dats.iter().map(|(metadata, _)| metadata.clone()).collect(),
@@ -1349,6 +1400,7 @@ impl TosecManagedSnapshotStore {
             root_path,
             imported_unix_seconds: active.imported_unix_seconds,
             selections: active.selected_groups,
+            ticked_dats: Default::default(),
             dats: paths
                 .into_iter()
                 .map(|(dat, _)| TosecPackDat {
