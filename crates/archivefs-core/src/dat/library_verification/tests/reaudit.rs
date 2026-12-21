@@ -2733,6 +2733,57 @@ mod first_matching {
         }
 
         #[test]
+        fn a_not_listed_game_is_identified_after_a_catalogue_is_activated_or_replaced() {
+            let verified_5 = |c: &C64Library| {
+                c.identity_rows()
+                    .into_iter()
+                    .filter(|row| row.0 == 5 && row.2 == "verified_single_match")
+                    .map(|row| row.1)
+                    .collect::<Vec<_>>()
+            };
+            let run_all = |c: &C64Library| {
+                let plan = c.plan();
+                c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            };
+
+            // Activation: a new catalogue that lists the game joins the set.
+            let mut c = c64();
+            run_all(&c);
+            assert_eq!(c.plan().not_listed, 1, "game 5 is in no catalogue");
+            assert!(verified_5(&c).is_empty());
+            c.dats.push((
+                "c64-new-pack".into(),
+                "Commodore C64 - Games - Puzzle - [TAP]".into(),
+                vec![("Nobody Lists Me".into(), tape("Nobody lists me"))],
+            ));
+            c.write();
+            let plan = c.plan();
+            assert_eq!(
+                plan.not_listed, 0,
+                "the new set is not the one it was missing from"
+            );
+            assert!(ids(group(&plan, "catalogue-set:Commodore 64")).contains(&5));
+            run_all(&c);
+            assert_eq!(verified_5(&c), vec!["c64-new-pack".to_string()]);
+            assert!(
+                !c.not_listed_rows().iter().any(|row| row.0 == 5),
+                "the not-listed note goes once a catalogue lists it"
+            );
+
+            // Replacement: an existing catalogue is replaced by a release
+            // that now lists the game.
+            let mut c = c64();
+            run_all(&c);
+            assert!(verified_5(&c).is_empty());
+            c.dats[3]
+                .2
+                .push(("Nobody Lists Me".into(), tape("Nobody lists me")));
+            c.write();
+            run_all(&c);
+            assert_eq!(verified_5(&c), vec!["c64-sports".to_string()]);
+        }
+
+        #[test]
         fn a_stopped_or_failed_run_never_records_not_listed() {
             // Stopped while reading the second list.
             let c = c64();

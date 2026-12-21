@@ -3888,6 +3888,11 @@ impl DatSourcesPageState {
                 .archived_transaction_ids
                 .contains(&transaction.transaction_id)
         });
+        // A replace-in-place update journalled in an earlier session can still
+        // be undone after a restart.
+        let pack_undo_available =
+            archivefs_core::dat::tosec_release_pack::latest_pack_update_journal(&config_path)
+                .is_some();
         let mut state = Self {
             custom: custom::Controller::default(),
             libretro: libretro_card::Controller::default(),
@@ -3900,7 +3905,10 @@ impl DatSourcesPageState {
             managed_action_error: None,
             managed_statuses: BTreeMap::new(),
             managed_job: None,
-            update_all: update_all::Coordinator::default(),
+            update_all: update_all::Coordinator {
+                pack_undo_available,
+                ..Default::default()
+            },
             update_health: update_health::Coordinator::default(),
             tosec_packs_path,
             tosec_packs,
