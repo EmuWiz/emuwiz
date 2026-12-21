@@ -988,6 +988,63 @@ mod tests {
         }
     }
 
+    /// The program Launch assesses (`discover_known_programs`, the same call
+    /// Cheats' profile discovery builds on) is the one Setup shows and the
+    /// one that stays selected: xemu-kvm in `~/Applications` keeps its path
+    /// and its own config root (its folder), beside any other xemu.
+    #[test]
+    fn launch_and_setup_resolve_the_same_program_and_root() {
+        use crate::launch::installation_known::KnownInstallRoots;
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let apps = home.path().join("Applications");
+        fs::create_dir_all(&apps).unwrap();
+        let kvm = apps.join("xemu-kvm");
+        fs::write(&kvm, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&kvm, fs::Permissions::from_mode(0o755)).unwrap();
+        let roots = KnownInstallRoots {
+            home: home.path().to_path_buf(),
+            user_data: home.path().join(".local/share"),
+            system_data: home.path().join("var-lib"),
+            path_dirs: Vec::new(),
+        };
+        let launch = crate::launch::installation_support::discover_known_programs(&roots);
+        assert!(
+            launch.iter().any(|p| p.path == kvm),
+            "Launch's resolver finds xemu-kvm"
+        );
+        let images: Vec<(String, PathBuf, bool)> = launch
+            .iter()
+            .map(|a| {
+                (
+                    a.emulator_id.to_string(),
+                    a.path.clone(),
+                    a.portable_marker.is_some(),
+                )
+            })
+            .collect();
+        let mut inv = EmulatorInventory::default();
+        enrich_with(
+            &mut inv,
+            Some(home.path()),
+            &[],
+            &|_| None,
+            &images,
+            &|_| None,
+        );
+        let shown = inv
+            .installations
+            .iter()
+            .find(|i| i.executable_path == kvm)
+            .expect("Setup shows the program Launch resolves");
+        assert_eq!(shown.emulator, InventoryEmulator::Xemu);
+        assert_eq!(shown.installation_type, InstallationType::Manual);
+        assert_eq!(
+            shown.installation_root, apps,
+            "config root is the program's own folder"
+        );
+    }
+
     #[test]
     fn flatpak_wrapper_takes_the_flatpak_version_and_lane() {
         let dir = tempfile::tempdir().unwrap();

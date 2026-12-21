@@ -1280,6 +1280,14 @@ fn adopt_interrupted_install(directory: &Path, spec: &EmulatorDownloadSpec) -> b
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        // A leftover whose process (any EmuWiz, including this one) is still
+        // running belongs to an install in progress: not ours to touch.
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            !name[prefix.len()..]
+                .parse::<u32>()
+                .is_ok_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+        })
         .map(|e| e.path())
         .collect();
     if leftovers.is_empty() {
@@ -1901,7 +1909,7 @@ mod tests {
         // Simulate the crash: provenance back under its temporary name.
         std::fs::rename(
             directory.join("install.json"),
-            directory.join(format!(".install-{}.json-4242", spec().id)),
+            directory.join(format!(".install-{}.json-4294960", spec().id)),
         )
         .unwrap();
         assert!(!is_emuwiz_managed(&directory));

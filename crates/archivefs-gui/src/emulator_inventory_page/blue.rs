@@ -630,7 +630,7 @@ impl EmulatorInventoryPageState {
                         );
                     });
                     ui.label(format!(
-                        "You have {}  \u{2192}  newest is {}",
+                        "You have {}; newest is {}",
                         result.installed_version.as_deref().unwrap_or("a version EmuWiz cannot read"),
                         result.available_version.as_deref().unwrap_or("not known yet")
                     ));

@@ -592,7 +592,7 @@ impl EmulatorInventoryPageState {
         let mut accept = self.blue.apt_accept_no_rollback;
         ui.group(|ui| {
             ui.strong(format!(
-                "{}: {} → {}",
+                "{}: {} to {}",
                 p.emulator, v.installed_version, v.candidate_version
             ));
             ui.label(format!("Would upgrade: {}", v.upgraded.join(", ")));
