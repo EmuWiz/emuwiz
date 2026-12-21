@@ -43,9 +43,18 @@ impl World {
     /// One whole RetroArch session over one save, ended with `exit`, with
     /// `marks` noted just before the end (as Blue does), saves compared.
     fn session(&self, exit: ExitObservation, marks: Option<EmuWizMarks>) -> SessionRecord {
+        self.session_of("RetroArch", exit, marks)
+    }
+
+    fn session_of(
+        &self,
+        emulator: &str,
+        exit: ExitObservation,
+        marks: Option<EmuWizMarks>,
+    ) -> SessionRecord {
         let table = Alive(Cell::new(true));
         let launch = SessionLaunch {
-            emulator: "RetroArch".to_string(),
+            emulator: emulator.to_string(),
             profile: "native".to_string(),
             ..Default::default()
         };
@@ -70,10 +79,14 @@ impl World {
     }
 
     fn preceding(&self) -> PrecedingSession {
+        self.preceding_of("RetroArch")
+    }
+
+    fn preceding_of(&self, emulator: &str) -> PrecedingSession {
         preceding_session(
             &self.journal.all(),
             DEVICE,
-            "RetroArch",
+            emulator,
             "native",
             &[mark("srm-1", "v1")],
         )
@@ -286,4 +299,92 @@ fn the_installed_version_still_reads_records_and_snapshots_with_the_marks() {
             save_write_failed: None,
         }
     );
+}
+
+fn failed_write() -> Option<EmuWizMarks> {
+    Some(EmuWizMarks {
+        forced_close: false,
+        save_write_failed: Some("Save state could not be written".into()),
+    })
+}
+
+#[test]
+fn a_failed_write_after_a_normal_close_is_a_warning_not_a_clean_exit() {
+    let world = World::new();
+    // An emulator whose status 0 is believed (the test list), closed
+    // normally, saves compared: a clean exit, except for the failed write.
+    let session = world.session_of("ProbeEmu", ExitObservation::Code(0), failed_write());
+    let preceding = world.preceding_of("ProbeEmu");
+    assert_eq!(
+        preceding,
+        PrecedingSession::CleanExit {
+            session_id: session.session_id,
+            save_write_failed: Some("Save state could not be written".into()),
+        }
+    );
+    assert_eq!(preceding.advisory(), Advisory::Warning);
+    assert!(!preceding.clean(), "never a clean recovery point");
+    let warning = preceding.warning().unwrap();
+    assert!(
+        warning.contains(
+            "reported that a save could not be written (Save state could not be written)"
+        ),
+        "{warning}"
+    );
+    assert!(warning.contains("This copy may not include your most recent progress"));
+    assert_eq!(describe_preceding(Some(&preceding)), warning);
+
+    // The same session without the mark is the ordinary clean exit.
+    let plain = World::new();
+    plain.session_of("ProbeEmu", ExitObservation::Code(0), None);
+    let clean = plain.preceding_of("ProbeEmu");
+    assert!(clean.clean());
+    assert_eq!(clean.advisory(), Advisory::None);
+    assert_eq!(clean.warning(), None);
+}
+
+#[test]
+fn a_failed_write_after_an_error_exit_is_named_in_the_warning() {
+    let world = World::new();
+    world.session_of("ProbeEmu", ExitObservation::Code(3), failed_write());
+    let preceding = world.preceding_of("ProbeEmu");
+    assert!(matches!(
+        &preceding,
+        PrecedingSession::ErrorExit {
+            code: 3,
+            save_write_failed: Some(_),
+            ..
+        }
+    ));
+    let warning = preceding.warning().unwrap();
+    assert!(warning.contains("ended with status 3"));
+    assert!(warning.contains("a save could not be written (Save state could not be written)"));
+}
+
+#[test]
+fn older_snapshots_of_a_clean_or_error_exit_read_back_unchanged() {
+    let clean = r#"{"outcome":"clean_exit","session_id":"s"}"#;
+    assert_eq!(
+        serde_json::from_str::<PrecedingSession>(clean).unwrap(),
+        PrecedingSession::CleanExit {
+            session_id: "s".into(),
+            save_write_failed: None,
+        }
+    );
+    let error = r#"{"outcome":"error_exit","session_id":"s","code":1}"#;
+    assert_eq!(
+        serde_json::from_str::<PrecedingSession>(error).unwrap(),
+        PrecedingSession::ErrorExit {
+            session_id: "s".into(),
+            code: 1,
+            save_write_failed: None,
+        }
+    );
+    // And without a failure nothing new is written for older readers.
+    let written = serde_json::to_string(&PrecedingSession::CleanExit {
+        session_id: "s".into(),
+        save_write_failed: None,
+    })
+    .unwrap();
+    assert_eq!(written, clean);
 }

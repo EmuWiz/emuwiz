@@ -2263,9 +2263,26 @@ pub fn preceding_session(
     }
     let preceding = preceding_from_end(latest, id);
     // A failed write the output proved, in a session that was not forced
-    // closed, is added to the words of an uncertain end. No other answer
-    // changes: older readers of the snapshot know every variant used here.
+    // closed, goes with whatever end was recorded: a normal close or an
+    // error exit carries it (and warns), an uncertain end adds it to its
+    // words. Older readers of the snapshot know every variant used here.
     match (preceding, latest.save_write_failed()) {
+        (PrecedingSession::CleanExit { session_id, .. }, Some(failed)) => {
+            PrecedingSession::CleanExit {
+                session_id,
+                save_write_failed: Some(failed.to_string()),
+            }
+        }
+        (
+            PrecedingSession::ErrorExit {
+                session_id, code, ..
+            },
+            Some(failed),
+        ) => PrecedingSession::ErrorExit {
+            session_id,
+            code,
+            save_write_failed: Some(failed.to_string()),
+        },
         (PrecedingSession::ExitNotSeen { session_id, detail }, Some(failed)) => {
             PrecedingSession::ExitNotSeen {
                 session_id,
@@ -2286,7 +2303,10 @@ fn preceding_from_end(latest: &SessionRecord, id: String) -> PrecedingSession {
             detail: "EmuWiz was not watching when the emulator stopped".to_string(),
         },
         (_, Some(SessionEnd::Clean)) if latest.saves_after.is_some() => {
-            PrecedingSession::CleanExit { session_id: id }
+            PrecedingSession::CleanExit {
+                session_id: id,
+                save_write_failed: None,
+            }
         }
         (_, Some(SessionEnd::Clean)) => PrecedingSession::unknown(
             "the last session ended normally, but the saves were not compared afterwards",
@@ -2306,6 +2326,7 @@ fn preceding_from_end(latest: &SessionRecord, id: String) -> PrecedingSession {
         (_, Some(SessionEnd::ExitCode { code })) => PrecedingSession::ErrorExit {
             session_id: id,
             code: *code,
+            save_write_failed: None,
         },
         (
             _,

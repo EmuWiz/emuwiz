@@ -778,6 +778,7 @@ mod tests {
         // A normal close, or no session information at all: nothing.
         let clean = PrecedingSession::CleanExit {
             session_id: "x".into(),
+            save_write_failed: None,
         };
         assert_eq!(session_notice(&entry(Some(clean))), SessionNotice::None);
         assert_eq!(session_notice(&entry(None)), SessionNotice::None);
