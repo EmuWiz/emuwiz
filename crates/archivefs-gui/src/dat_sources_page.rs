@@ -854,6 +854,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) update_all_running: bool,
     pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
     pub(crate) pack_notice: Option<String>,
+    /// A replace-in-place update can be undone in one step.
+    pub(crate) pack_undo_available: bool,
     pub(crate) recommended_preview: bool,
     /// Separately configured, app-managed DATs. These are never inferred from
     /// a local source's name, origin, or path.
@@ -2560,6 +2562,7 @@ pub(crate) enum DatSourcesPageAction {
     ActivateTosecSnapshot {
         pack_id: String,
     },
+    UndoTosecPackUpdate,
     RollbackTosecSnapshot {
         hash: String,
     },
@@ -3600,6 +3603,9 @@ pub(crate) struct DatSourcesPageState {
     /// The once-per-session look at Downloads for a freshly downloaded pack.
     pack_detect: Option<Receiver<(Vec<archivefs_core::dat::pack_detect::DetectedPack>, usize)>>,
     pack_detect_started: bool,
+    /// The library change the left-off catalogues were last reconciled for.
+    pack_reconcile_seen: u64,
+    pack_reconcile: Option<Receiver<usize>>,
     pack_detect_pending: Vec<archivefs_core::dat::pack_detect::DetectedPack>,
     mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Decides whether a symlinked ROM may be followed while hashing, exactly
@@ -3947,6 +3953,8 @@ impl DatSourcesPageState {
             tosec_job: None,
             pack_detect: None,
             pack_detect_started: false,
+            pack_reconcile_seen: 0,
+            pack_reconcile: None,
             pack_detect_pending: Vec::new(),
             mame_replacement_candidate: None,
             trusted,
@@ -4496,6 +4504,7 @@ impl DatSourcesPageState {
         changed |= self.poll_tosec_job();
         self.start_pack_detect_once();
         changed |= self.poll_pack_detect();
+        changed |= self.poll_pack_reconcile();
         if !self.pack_detect_pending.is_empty() && !self.is_busy() {
             let pending = std::mem::take(&mut self.pack_detect_pending);
             changed |= self.act_on_detected_packs(pending);
@@ -5022,6 +5031,7 @@ impl DatSourcesPageState {
             DatSourcesPageAction::ActivateTosecSnapshot { pack_id } => {
                 self.activate_tosec_snapshot(&pack_id);
             }
+            DatSourcesPageAction::UndoTosecPackUpdate => self.undo_tosec_pack_update(),
             DatSourcesPageAction::RollbackTosecSnapshot { hash } => {
                 self.rollback_tosec_snapshot(&hash);
             }
@@ -5893,6 +5903,9 @@ impl DatSourcesPageState {
                 }
                 self.save();
                 self.remember_left_off_pack_catalogues(&left_off);
+                // A new catalogue set: let identification look again at games
+                // that were in no catalogue (see finish_tosec_activation).
+                self.identity_enrichment_generation += 1;
                 // New catalogues are checked straight away so their systems
                 // are offered without a separate step. Reads DAT files only;
                 // Apply still waits for the person.
@@ -7975,6 +7988,7 @@ impl DatSourcesPageState {
             update_all_running: self.update_all.job.is_some(),
             catalogue_coverage: self.update_all.coverage.clone(),
             pack_notice: self.update_all.pack_notice.clone(),
+            pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,
             update_health: self.health_rows(
                 &managed_rows,
