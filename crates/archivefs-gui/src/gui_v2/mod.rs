@@ -1334,6 +1334,24 @@ impl App {
             self.saves_states.snapshots.create_job = None;
         }
     }
+    /// Reads this PSP game's disc id once, in the background; the answer is
+    /// kept until the saves are refreshed or the library changes.
+    fn ensure_psp_disc_id(&mut self, game: i64, path: &std::path::Path) {
+        use saves_states::PspDisc;
+        if self.saves_states.psp_discs.contains_key(&game) {
+            return;
+        }
+        self.saves_states.psp_discs.insert(game, PspDisc::Reading);
+        let id = self.activity.queue(
+            "Reading a PSP game's disc ID",
+            Route::Section(Section::Saves),
+            false,
+        );
+        let path = path.to_path_buf();
+        if !self.send(id, Command::PspDiscId { game, path }) {
+            self.saves_states.psp_discs.insert(game, PspDisc::Unreadable);
+        }
+    }
     fn start_save_tracking(&mut self, job: save_tracking::Job) {
         if self.saves_states.tracking.job.is_some() {
             return;
@@ -1400,6 +1418,8 @@ impl App {
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
+        // A refresh or a changed library reads a PSP game's disc id again.
+        self.saves_states.psp_discs.clear();
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -2837,6 +2857,17 @@ impl App {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
+                                }
+                                Payload::PspDiscId { game, disc_id } => {
+                                    use saves_states::PspDisc;
+                                    let message = if disc_id.is_some() {
+                                        "Disc ID read. No files were changed."
+                                    } else {
+                                        "This game's disc ID could not be read. No files were changed."
+                                    };
+                                    let disc = disc_id.map_or(PspDisc::Unreadable, PspDisc::Known);
+                                    self.saves_states.psp_discs.insert(game, disc);
+                                    self.activity.finish(id, message.into(), None);
                                 }
                                 Payload::SaveTracking(result) => {
                                     let tracking = &mut self.saves_states.tracking;

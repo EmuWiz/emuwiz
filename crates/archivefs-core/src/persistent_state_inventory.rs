@@ -336,13 +336,50 @@ fn walk_directory(
                 .warnings
                 .push(format!("symlink skipped: {}", path.display()));
         } else if metadata.is_dir() {
-            if should_record_directory(root, &path) {
+            // A PSP save is a folder: one save, named by its own PARAM.SFO,
+            // not one record per file inside it.
+            if let Some(identity) = crate::save_library::psp_saves::save_folder_identity(&path) {
+                add_psp_save(root, &path, identity, inventory)?;
+                continue;
+            }
+            if should_record_directory(root, &path) && !is_psp_savedata(&path) {
                 inspect_path(root, &path, root.container_path.clone(), inventory)?;
             }
             walk_directory(root, &path, depth + 1, inventory)?;
         } else if metadata.is_file() {
             inspect_path(root, &path, root.container_path.clone(), inventory)?;
         }
+    }
+    Ok(())
+}
+
+/// The folder that holds PSP saves is not itself a save.
+fn is_psp_savedata(path: &Path) -> bool {
+    path.ends_with("PSP/SAVEDATA")
+}
+
+fn add_psp_save(
+    root: &PersistentStateRoot,
+    folder: &Path,
+    identity: IdentityEvidence,
+    inventory: &mut PersistentStateInventory,
+) -> Result<(), PersistentStateInventoryError> {
+    // A remembered RetroArch root and the PSP root can both reach it.
+    if inventory.records.iter().any(|record| record.path == folder) {
+        return Ok(());
+    }
+    let before = inventory.records.len();
+    add_record_with_identity(
+        root,
+        folder,
+        None,
+        PersistentStateType::NativeSave,
+        Vec::new(),
+        vec![identity],
+        inventory,
+    )?;
+    if let Some(record) = inventory.records.get_mut(before) {
+        record.size_bytes = crate::save_library::psp_saves::save_folder_bytes(folder);
     }
     Ok(())
 }
