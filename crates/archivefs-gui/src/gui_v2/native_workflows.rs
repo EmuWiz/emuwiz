@@ -1271,13 +1271,25 @@ impl NativeWorkflows {
                     || folder.display().to_string(),
                     |n| n.to_string_lossy().into_owned(),
                 );
+                // The quickest way to plain Play for the whole folder, so it is
+                // asked first, in plain words, before the one-game options.
+                ui.separator();
+                ui.strong(format!(
+                    "Are all the games in \"{folder_name}\" for the {name}?"
+                ));
+                ui.label(
+                    "Say yes once and every game in this folder, and any added to it later, plays with one click and no more questions. It is your choice, not identification, and you can change it any time under Confirmed folders.",
+                );
                 if ui
-                    .button(format!("Use {name} for every game in \"{folder_name}\"…"))
+                    .add(egui::Button::new(format!(
+                        "Yes, they are all {name} games…"
+                    )).fill(ui.visuals().selection.bg_fill))
                     .on_hover_text("Shows what confirming this folder would do before anything changes. Its games, and games added to it later, then play without asking. Your choice, not identification; you can undo it.")
                     .clicked()
                 {
                     self.folder_confirm_requested = Some((folder, system.to_string()));
                 }
+                ui.separator();
             }
             if folder_only && !trial_systems.is_empty() {
                 ui.label(format!(
