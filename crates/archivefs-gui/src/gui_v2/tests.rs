@@ -874,7 +874,7 @@ pub(super) fn text_bounds(output: &egui::FullOutput, wanted: &str) -> Vec<egui::
 }
 
 #[test]
-fn gui_v2_guidance_precedes_large_problem_body_and_stays_visible_when_scrolling() {
+fn gui_v2_general_guidance_moves_to_the_helper_and_leaves_the_page_top_free() {
     for height in [600.0, 1080.0] {
         let context = egui::Context::default();
         let mut app = fixture(&context);
@@ -896,44 +896,23 @@ fn gui_v2_guidance_precedes_large_problem_body_and_stays_visible_when_scrolling(
         app.problem_summary = Some(Arc::new(summary));
         frame(&context, &mut app, [1280.0, height]);
         let output = frame(&context, &mut app, [1280.0, height]);
-        let guidance = text_bounds(&output, "Mr Wizzy · Explain");
-        assert_eq!(guidance.len(), 1);
+        // The general explanation no longer takes a row above the page...
+        assert!(text_bounds(&output, "Mr Wizzy · Explain").is_empty());
+        // ...it is kept for the "?" helper instead.
+        let about = super::guidance::about_this_page(&context)
+            .expect("the Problems explanation goes to the helper");
+        assert_eq!(about.category, super::guidance::GuidanceCategory::Explain);
+        // The page title is still the first thing on the page.
         let controls = text_bounds(&output, "Inbox view")[0];
         let header = text_bounds(&output, "Problems & Repair")
             .into_iter()
             .find(|rect| rect.left() >= controls.left())
             .unwrap();
-        assert!(header.bottom() < guidance[0].top());
-        assert!(guidance[0].bottom() < controls.top());
-        assert!(guidance[0].bottom() < height - 80.0);
-        let scrolled = context.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, height),
-                )),
-                events: vec![
-                    egui::Event::PointerMoved(egui::pos2(900.0, height - 100.0)),
-                    egui::Event::MouseWheel {
-                        phase: egui::TouchPhase::Move,
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: egui::vec2(0.0, -1800.0),
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-            |context| app.show(context),
-        );
-        assert_eq!(text_bounds(&scrolled, "Mr Wizzy · Explain"), guidance);
+        assert!(header.bottom() < controls.top());
+        // Turning the hints off leaves the helper's copy alone.
         app.beginner_hints_enabled = false;
-        assert!(
-            text_bounds(
-                &frame(&context, &mut app, [1280.0, height]),
-                "Mr Wizzy · Explain"
-            )
-            .is_empty()
-        );
+        let output = frame(&context, &mut app, [1280.0, height]);
+        assert!(text_bounds(&output, "Mr Wizzy · Explain").is_empty());
     }
 }
 

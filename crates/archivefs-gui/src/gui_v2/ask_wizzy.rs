@@ -1095,6 +1095,11 @@ impl App {
                             ))
                             .color(blue::DIM_TEXT),
                         );
+                        if let Some(tip) = super::guidance::about_this_page(ctx) {
+                            ui.label(RichText::new("About this page").strong());
+                            ui.label(&tip.message);
+                            ui.add_space(4.0);
+                        }
                         if let Some(route) = suggestions_section(ui, &suggestions, &current) {
                             go = Some(route);
                         }

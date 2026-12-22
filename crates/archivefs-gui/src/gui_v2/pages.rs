@@ -627,6 +627,9 @@ impl App {
             let guidance = (!health_page && !blue_home && !blue_game)
                 .then(|| self.guidance_context(&route))
                 .flatten();
+            // Blockers and warnings stay here; a general tip or explanation
+            // goes to the "?" helper and no longer takes space at the top.
+            let guidance = super::guidance::page_tip(ui.ctx(), &mut self.guidance, guidance);
             // Keep contextual guidance in the bounded upper interaction area.
             // A virtualised/nested page body can occupy thousands of rows;
             // appending the strip after that body makes it effectively invisible.
@@ -643,7 +646,7 @@ impl App {
                 if compact {
                     pinned_guidance = Some(guidance);
                 } else {
-                    super::guidance::show(ui, &mut self.guidance, guidance);
+                    super::guidance::show_tip(ui, &guidance);
                     ui.add_space(theme::SPACE_SM);
                 }
             }
@@ -711,7 +714,7 @@ impl App {
                             || (matches!(route, Route::Game(_) | Route::Section(Section::Museum))
                                 && short_window(ui.ctx()));
                     if !guidance_last && let Some(guidance) = pinned_guidance.clone() {
-                        super::guidance::show(ui, &mut self.guidance, guidance);
+                        super::guidance::show_tip(ui, &guidance);
                         ui.add_space(theme::SPACE_SM);
                     }
                     match route {
@@ -868,7 +871,7 @@ impl App {
                     }
                     if guidance_last && let Some(guidance) = pinned_guidance {
                         ui.add_space(theme::SPACE_SM);
-                        super::guidance::show(ui, &mut self.guidance, guidance);
+                        super::guidance::show_tip(ui, &guidance);
                     }
                     // Contextual guidance stays above this potentially unbounded body.
                 },

@@ -149,11 +149,40 @@ impl GuidanceState {
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, state: &mut GuidanceState, context: GuidanceContext) {
-    let Some(selected) = state.select(&context) else {
-        return;
+impl GuidanceCategory {
+    /// Whether this kind of message stays at the top of the page. A blocker, a
+    /// warning or an empty page must be seen where the problem is; a general
+    /// tip or explanation lives in the "?" helper instead.
+    fn stays_on_page(self) -> bool {
+        matches!(self, Self::WhyBlocked | Self::Warning | Self::EmptyState)
+    }
+}
+
+fn about_id() -> egui::Id {
+    egui::Id::new("guidance_about_this_page")
+}
+
+/// The message to draw at the top of the page, if any. A general tip or
+/// explanation is kept for the "?" helper ([`about_this_page`]) instead, and
+/// the helper's copy is cleared whenever the page has none.
+pub(super) fn page_tip(
+    ctx: &egui::Context,
+    state: &mut GuidanceState,
+    context: Option<GuidanceContext>,
+) -> Option<GuidanceTip> {
+    let tip = context.and_then(|context| state.select(&context));
+    let (page, helper) = match tip {
+        Some(tip) if !tip.category.stays_on_page() => (None, Some(tip)),
+        other => (other, None),
     };
-    show_tip(ui, &selected);
+    ctx.data_mut(|data| data.insert_temp(about_id(), helper));
+    page
+}
+
+/// The current page's tip or explanation, shown in the "?" helper.
+pub(super) fn about_this_page(ctx: &egui::Context) -> Option<GuidanceTip> {
+    ctx.data(|data| data.get_temp::<Option<GuidanceTip>>(about_id()))
+        .flatten()
 }
 
 /// Page-authored explanation using the same approved Blue Mr Wiz presentation.
