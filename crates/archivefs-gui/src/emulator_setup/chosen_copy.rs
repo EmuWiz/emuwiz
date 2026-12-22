@@ -2040,9 +2040,9 @@ mod tests {
         // The same with the other DS emulator and no core at all.
         ("melonds", "/g/a.nds", StandIn::Standalone("desmume")),
         ("desmume", "/g/a.nds", StandIn::Standalone("melonds")),
-        // Dolphin and RetroArch's dolphin core are both automatic candidates
-        // for GameCube, so a usable Dolphin would make Play ask, and without
-        // it the reviewed core still asks nothing new: not held.
+        // RetroArch's reviewed dolphin core already leads for GameCube, so
+        // Dolphin is not the automatic route: a gone Dolphin holds nothing,
+        // because the reviewed core is the route Play takes anyway.
         ("dolphin", "/g/game.rvz", StandIn::ReviewedCore),
     ];
 
