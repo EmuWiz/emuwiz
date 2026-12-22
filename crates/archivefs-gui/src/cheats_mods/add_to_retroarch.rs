@@ -18,6 +18,8 @@ use crate::ui::components as widgets;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) request: CheatDestinationRequest,
+    /// The game's file, whose contents the written cheats are tied to.
+    pub(crate) game_file: Option<PathBuf>,
     /// The core's file, which is asked for the name of its cheat folder.
     pub(crate) core_file: Option<PathBuf>,
     /// RetroArch's settings file, only read.
@@ -160,6 +162,15 @@ fn still_there(
     )
 }
 
+/// After every EmuWiz write or Undo of a game's cheat file: ties the file as it
+/// is now to the game's contents, so a plain Play can use it (and only it). A
+/// failure only means Play will ask once; it never undoes the change.
+fn tie_after_write(target: Option<&Target>, data_dir: &Path, file: &Path) {
+    if let Some(game) = target.and_then(|t| t.game_file.as_deref()) {
+        let _ = archivefs_core::patch_manager::record_tie(data_dir, game, file);
+    }
+}
+
 /// The cheats RetroArch has for a game now, each with a switch.
 #[derive(Default)]
 pub(crate) struct GameCheats {
@@ -210,6 +221,10 @@ impl GameCheats {
             let said = still_there(target.as_ref(), &place, here, on)
                 .and_then(|()| {
                     cht_add::switch(&place, &cheats, index, on, &here.data_dir, &here.idle)
+                })
+                .map(|run| {
+                    tie_after_write(target.as_ref(), &here.data_dir, &place.path());
+                    run
                 })
                 .map(|_| {
                     let word = if on { "on" } else { "off" };
@@ -427,7 +442,11 @@ impl AddToRetroArch {
                 let (plan, target) = (checked.plan.clone(), self.target.clone());
                 let answer = self.spawn(ctx, move |place| {
                     still_there(target.as_ref(), &plan.place, place, true)?;
-                    match cht_add::apply(&plan, "cheat page", &place.data_dir, &place.idle) {
+                    let done = cht_add::apply(&plan, "cheat page", &place.data_dir, &place.idle);
+                    if done.is_ok() {
+                        tie_after_write(target.as_ref(), &place.data_dir, &plan.place.path());
+                    }
+                    match done {
                         Err(why) if plan.is_written() => Ok(Err(why)),
                         done => done.map(Ok),
                     }
@@ -440,9 +459,14 @@ impl AddToRetroArch {
 
     fn undo(&mut self, ctx: &egui::Context, checked: Box<Checked>, run: String) {
         let (id, file) = (run.clone(), checked.plan.place.path());
+        let target = self.target.clone();
         let answer = self.spawn(ctx, move |place| {
             let before = std::fs::read(&file).ok();
-            match native_undo::undo(&place.data_dir, &id, &place.idle) {
+            let undone = native_undo::undo(&place.data_dir, &id, &place.idle);
+            if std::fs::read(&file).ok() != before {
+                tie_after_write(target.as_ref(), &place.data_dir, &file);
+            }
+            match undone {
                 Err(why) if std::fs::read(&file).ok() != before => Ok(Err(why)),
                 done => done.map(Ok),
             }
@@ -659,7 +683,10 @@ mod tests {
         let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"AA\"\n\
                     cheat0_enable = true\n";
         std::fs::write(&file, mine).unwrap();
+        let game = root.join("Game.gb");
+        std::fs::write(&game, b"game one").unwrap();
         let target = Target {
+            game_file: Some(game.clone()),
             request: CheatDestinationRequest {
                 profile_cheat_root: root.join("cheats"),
                 retroarch_core: None,
@@ -712,6 +739,32 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             mine.replace("true", "false")
         );
+
+        // The button's own write is tied to the game's contents, so that Play
+        // uses exactly what is on in the file: nothing now, then the cheat.
+        let data = root.join("data");
+        let state = crate::launch_readiness_page::installed_cheats::state(&game, &data);
+        assert_eq!(
+            state.written,
+            archivefs_core::patch_manager::WrittenCht::Ours(file.clone())
+        );
+        assert!(state.on.is_empty());
+        let Some(Ok(listed)) = list.shown.take() else {
+            unreachable!()
+        };
+        list.switch(&ctx, listed, index, true);
+        settle(&mut list);
+        let state = crate::launch_readiness_page::installed_cheats::state(&game, &data);
+        assert_eq!(state.on, ["Mine"]);
+        assert!(matches!(
+            state.written,
+            archivefs_core::patch_manager::WrittenCht::Ours(_)
+        ));
+        let Some(Ok(listed)) = list.shown.take() else {
+            unreachable!()
+        };
+        list.switch(&ctx, listed, index, false);
+        settle(&mut list);
 
         // The core was replaced while the list was shown.
         list.test_place.as_mut().unwrap().own_name = |_| Ok("Another Core".into());
@@ -832,6 +885,7 @@ mod tests {
                     cheat0_enable = true\n";
         std::fs::write(&file, mine).unwrap();
         let target = Target {
+            game_file: None,
             request: CheatDestinationRequest {
                 profile_cheat_root: root.join("cheats"),
                 retroarch_core: Some("core".into()),

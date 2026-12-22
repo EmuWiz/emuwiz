@@ -3366,10 +3366,11 @@ impl App {
         let path = &game.archive.absolute_path;
         // The cheats switched on in the file Cheats & Mods wrote: how many,
         // before Play starts, with the way to play without them once.
-        let installed = self
-            .native_workflows
-            .as_mut()
-            .and_then(|workflows| workflows.installed_for(ui.ctx(), path).cloned());
+        let installed = self.native_workflows.as_mut().and_then(|workflows| {
+            workflows
+                .installed_for(ui.ctx(), path, std::time::Duration::from_secs(20), true)
+                .cloned()
+        });
         if let Some((words, button)) = installed
             .as_ref()
             .and_then(crate::launch_readiness_page::installed_cheats::card_words)

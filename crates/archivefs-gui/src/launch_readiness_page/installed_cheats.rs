@@ -32,8 +32,10 @@ pub(crate) enum Offer {
 #[derive(Debug, Clone)]
 pub(crate) struct InstalledState {
     pub(crate) written: WrittenCht,
-    /// The cheats switched on in that file.
+    /// The cheats switched on in that file, the player's own included.
     pub(crate) on: Vec<String>,
+    /// Why EmuWiz could not tell (a drive that did not answer in time).
+    pub(crate) note: Option<String>,
 }
 
 /// An archive is played through its own staged route, never this one.
@@ -46,14 +48,14 @@ fn is_archive(game: &Path) -> bool {
 }
 
 /// Never on the window's thread.
-pub(crate) fn state(game: &Path, history_root: &Path) -> InstalledState {
+pub(crate) fn state(game: &Path, data_dir: &Path) -> InstalledState {
     let written = if is_archive(game) {
         WrittenCht::None
     } else {
-        written_cht_for_game(game, history_root)
+        written_cht_for_game(game, data_dir)
     };
     let file = match &written {
-        WrittenCht::Ours(file) | WrittenCht::Earlier(file) | WrittenCht::Unusable { file, .. } => {
+        WrittenCht::Ours(file) | WrittenCht::Ask(file) | WrittenCht::Unusable { file, .. } => {
             Some(file)
         }
         WrittenCht::None => None,
@@ -68,7 +70,11 @@ pub(crate) fn state(game: &Path, history_root: &Path) -> InstalledState {
                 .collect()
         })
         .unwrap_or_default();
-    InstalledState { written, on }
+    InstalledState {
+        written,
+        on,
+        note: None,
+    }
 }
 
 /// The names of the cheats switched on in a cheat file, read as the file says.
@@ -99,9 +105,9 @@ pub(crate) fn card_words(state: &InstalledState) -> Option<(String, CardButton)>
             ),
             CardButton::PlayWithoutCheats,
         )),
-        WrittenCht::Earlier(_) => Some((
+        WrittenCht::Ask(_) => Some((
             format!(
-                "{n} {many} ({names}) were saved with an earlier version. Use them for this game?"
+                "{n} {many} ({names}) are in this game's cheat file, which EmuWiz did not leave as it is now (an earlier version wrote it, or something changed it since). Use them for this game?"
             ),
             CardButton::UseForThisGame,
         )),
@@ -128,10 +134,10 @@ pub(crate) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) 
         WrittenCht::Ours(file) => file,
         WrittenCht::None => return Offer::Nothing,
         // The game's page asks once; this Play stays ordinary.
-        WrittenCht::Earlier(file) => {
+        WrittenCht::Ask(file) => {
             return decide_unusable(
                 &file,
-                "they were saved with an earlier version of EmuWiz; confirm on the game's page that they are for this game",
+                "its cheat file is not as EmuWiz left it; confirm on the game's page that the cheats are for this game",
             );
         }
         WrittenCht::Unusable { file, why } => return decide_unusable(&file, &why),
@@ -160,6 +166,11 @@ pub(crate) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) 
     if archivefs_core::launch::linked_media::is_linked_descriptor(content) {
         return Offer::Ordinary(not_used(
             "this game's disc sheet is a link, and Play with cheats cannot lay out its tracks yet",
+        ));
+    }
+    if on.len() != switched_on.len() {
+        return Offer::Ordinary(not_used(
+            "some of the cheats that are on cannot be used with this core",
         ));
     }
     let mut names = Vec::new();

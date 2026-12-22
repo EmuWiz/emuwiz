@@ -197,72 +197,119 @@ fn a_running_retroarch_refuses_both_install_and_undo() {
     assert!(!bench.file.exists());
 }
 
+/// The data folder of the bench: the history is below it, as in the program.
+fn data(bench: &Bench) -> PathBuf {
+    bench.root.clone()
+}
+
+/// What `execute_guarded_cheat_apply` does for the older route, and what the
+/// page's own write does through `record_tie`.
+fn tie(bench: &Bench, game: &Path) {
+    record_tie(&data(bench), game, &bench.file).unwrap();
+}
+
 #[test]
 fn only_a_cheat_file_tied_to_this_games_contents_and_left_unchanged_is_offered() {
     let bench = bench(None);
     let game = bench.root.join("Game.zip");
     fs::write(&game, b"game one").unwrap();
-    let history = bench.root.join("history");
-    assert_eq!(written_cht_for_game(&game, &history), WrittenCht::None);
+    let data = data(&bench);
+    assert_eq!(written_cht_for_game(&game, &data), WrittenCht::None);
     bench.apply("first", &closed).unwrap();
+    // The older route records the tie by itself.
     assert_eq!(
-        written_cht_for_game(&game, &history),
+        written_cht_for_game(&game, &data),
         WrittenCht::Ours(bench.file.clone())
     );
-    // Another game is not this one.
     assert_eq!(
-        written_cht_for_game(&bench.root.join("Other.zip"), &history),
+        written_cht_for_game(&bench.root.join("Other.zip"), &data),
         WrittenCht::None
     );
-    // Another file moved to the same path, with an older date, is not this game.
+    // Another file moved to the same path is not this game.
     fs::write(&game, b"game two").unwrap();
     assert!(matches!(
-        written_cht_for_game(&game, &history),
+        written_cht_for_game(&game, &data),
         WrittenCht::Unusable { why, .. } if why.contains("not the game file")
     ));
     fs::write(&game, b"game one").unwrap();
     assert!(matches!(
-        written_cht_for_game(&game, &history),
+        written_cht_for_game(&game, &data),
         WrittenCht::Ours(_)
     ));
-    // The player (or RetroArch) changed the cheat file since.
+    // Changed outside EmuWiz: the player is asked once, with the names.
     let kept = fs::read_to_string(&bench.file).unwrap();
     fs::write(&bench.file, kept.clone() + "\n").unwrap();
     assert!(matches!(
-        written_cht_for_game(&game, &history),
-        WrittenCht::Unusable { why, .. } if why.contains("changed since EmuWiz wrote it")
+        written_cht_for_game(&game, &data),
+        WrittenCht::Ask(_)
     ));
     fs::write(&bench.file, kept).unwrap();
     assert!(matches!(
-        written_cht_for_game(&game, &history),
+        written_cht_for_game(&game, &data),
         WrittenCht::Ours(_)
     ));
 }
 
 #[test]
-fn a_file_of_an_earlier_version_is_tied_to_the_game_only_after_the_player_agreed() {
+fn every_emuwiz_write_records_the_new_state_and_the_file_with_the_players_own_cheats_is_judged_as_left()
+ {
+    // The Cheats & Mods button writes through cht_add, not the shared engine:
+    // it records through record_tie after each write (add, switch, Undo).
+    let bench = bench(Some(OWN));
+    let game = bench.root.join("Game.gb");
+    fs::write(&game, b"game one").unwrap();
+    let data = data(&bench);
+    // The player's own cheat is in the file and nothing of EmuWiz's yet.
+    assert!(matches!(
+        written_cht_for_game(&game, &data),
+        WrittenCht::None
+    ));
+    // EmuWiz adds a cheat (simulated by rewriting) and records it.
+    let added =
+        format!("{OWN}\ncheat1_desc = \"Added\"\ncheat1_code = \"CCCC\"\ncheat1_enable = true\n");
+    fs::write(&bench.file, &added).unwrap();
+    tie(&bench, &game);
+    assert_eq!(
+        written_cht_for_game(&game, &data),
+        WrittenCht::Ours(bench.file.clone())
+    );
+    // A later switch by EmuWiz records again; the old state is no longer the answer.
+    let switched = added.replace("cheat1_enable = true", "cheat1_enable = false");
+    fs::write(&bench.file, &switched).unwrap();
+    assert!(matches!(
+        written_cht_for_game(&game, &data),
+        WrittenCht::Ask(_)
+    ));
+    tie(&bench, &game);
+    assert_eq!(
+        written_cht_for_game(&game, &data),
+        WrittenCht::Ours(bench.file.clone())
+    );
+}
+
+#[test]
+fn a_file_without_a_record_asks_once_and_is_tied_only_after_the_player_agreed() {
     let bench = bench(None);
     let game = bench.root.join("Game.zip");
     fs::write(&game, b"game one").unwrap();
-    let history = bench.root.join("history");
+    let data = data(&bench);
     bench.apply("first", &closed).unwrap();
-    // A journal written before the fingerprint existed has no record beside it.
     fs::remove_dir_all(bench.root.join("retroarch-cheat-bindings")).unwrap();
     assert_eq!(
-        written_cht_for_game(&game, &history),
-        WrittenCht::Earlier(bench.file.clone())
+        written_cht_for_game(&game, &data),
+        WrittenCht::Ask(bench.file.clone())
     );
-    // The same journal still reads as before: the history holds nothing new.
-    assert!(!discover_shared_apply_history(&history).journals.is_empty());
-    tie_to_current_contents(&game, &history).unwrap();
+    // The history is untouched by the record: older versions read it as before.
+    assert!(
+        !discover_shared_apply_history(&bench.root.join("history"))
+            .journals
+            .is_empty()
+    );
+    tie_to_current_contents(&game, &data).unwrap();
     assert_eq!(
-        written_cht_for_game(&game, &history),
+        written_cht_for_game(&game, &data),
         WrittenCht::Ours(bench.file.clone())
     );
-    // Refused once the file changed.
-    fs::remove_dir_all(bench.root.join("retroarch-cheat-bindings")).unwrap();
-    fs::write(&bench.file, fs::read_to_string(&bench.file).unwrap() + "\n").unwrap();
-    assert!(tie_to_current_contents(&game, &history).is_err());
 }
 
 #[test]
@@ -270,7 +317,7 @@ fn a_different_file_moved_to_the_same_path_never_gets_the_cheats() {
     let bench = bench(None);
     let game = bench.root.join("Game.zip");
     fs::write(&game, b"game one").unwrap();
-    let history = bench.root.join("history");
+    let data = data(&bench);
     bench.apply("first", &closed).unwrap();
     let before = fs::metadata(&game).unwrap().modified().unwrap();
     // Same size, same name, the old modification date: only the contents differ.
@@ -283,13 +330,31 @@ fn a_different_file_moved_to_the_same_path_never_gets_the_cheats() {
         .set_modified(before)
         .unwrap();
     assert!(matches!(
-        written_cht_for_game(&game, &history),
+        written_cht_for_game(&game, &data),
         WrittenCht::Unusable { why, .. } if why.contains("not the game file")
     ));
-    // A game that cannot be read is never fingerprinted.
-    assert!(game_fingerprint(&bench.root.join("missing.gb")).is_none());
-    // A game file that is a link to another file is never fingerprinted.
-    let link = bench.root.join("Link.gb");
-    std::os::unix::fs::symlink(&game, &link).unwrap();
-    assert!(game_fingerprint(&link).is_none());
+}
+
+#[test]
+fn fingerprints_follow_a_link_to_a_file_and_refuse_sheets_and_what_is_not_one_file() {
+    let bench = bench(None);
+    let real = bench.root.join("real.gb");
+    fs::write(&real, b"rom").unwrap();
+    let link = bench.root.join("link.gb");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(game_fingerprint(&link), game_fingerprint(&real));
+    assert!(game_fingerprint(&real).is_ok());
+    let sheet = bench.root.join("Disc.cue");
+    fs::write(&sheet, b"FILE \"a.bin\" BINARY\n").unwrap();
+    assert!(game_fingerprint(&sheet).unwrap_err().contains("disc sheet"));
+    assert!(
+        game_fingerprint(&bench.root)
+            .unwrap_err()
+            .contains("not a single file")
+    );
+    assert!(
+        game_fingerprint(&bench.root.join("missing.gb"))
+            .unwrap_err()
+            .contains("cannot be read")
+    );
 }

@@ -60,6 +60,7 @@ fn plays(copy: &str, core: &str) -> PlayInstallation {
 /// Cheats chosen for the copy in `/{copy}`, with `core`.
 fn cheats_for(copy: &str, core: &str) -> Target {
     Target {
+        game_file: None,
         request: CheatDestinationRequest {
             profile_cheat_root: format!("/{copy}/cheats").into(),
             retroarch_core: Some(core.into()),

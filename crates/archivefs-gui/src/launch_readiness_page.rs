@@ -3195,6 +3195,9 @@ pub(crate) fn cheat_tracking_warning(
     })
 }
 
+/// A check a cheat launch repeats in its worker just before RetroArch starts.
+type StartCheck = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 /// What the worker said about turned-on cheats it left out.
 enum CheatsLeftOut {
     Waiting(mpsc::Receiver<String>),
@@ -3737,7 +3740,7 @@ impl RetroArchLaunchState {
             self.start(request, None);
             return;
         };
-        self.start_chosen(request, choice);
+        self.start_chosen(request, choice, None);
     }
 
     /// Plain Play of a game whose cheat file EmuWiz wrote and left unchanged:
@@ -3754,7 +3757,19 @@ impl RetroArchLaunchState {
             return;
         }
         let key = RetroArchLaunchKey::from_request(&request);
-        self.start_chosen(request, choice);
+        // Checked again in the worker, just before RetroArch starts: the game
+        // and its cheat file must still be what the answer on the page was.
+        let game = request.selected_content_path.clone();
+        let file = choice.file.clone();
+        let check: StartCheck = Box::new(move || {
+            let data_dir = archivefs_core::app_dirs::data_dir()
+                .map_err(|e| format!("RetroArch was not started: {e}"))?;
+            match archivefs_core::patch_manager::written_cht_for_game(&game, &data_dir) {
+                archivefs_core::patch_manager::WrittenCht::Ours(now) if now == file => Ok(()),
+                _ => Err("RetroArch was not started: the game or its cheat file changed a moment ago, so no cheat was applied. Press Play again, or choose Play without cheats.".into()),
+            }
+        });
+        self.start_chosen(request, choice, Some(check));
         self.cheats_left_out = Some((key, CheatsLeftOut::Known(note)));
     }
 
@@ -3764,7 +3779,12 @@ impl RetroArchLaunchState {
         self.cheats_left_out = Some((key, CheatsLeftOut::Known(note)));
     }
 
-    fn start_chosen(&mut self, request: RetroArchLaunchRequest, choice: retroarch_cheats::Choice) {
+    fn start_chosen(
+        &mut self,
+        request: RetroArchLaunchRequest,
+        choice: retroarch_cheats::Choice,
+        check: Option<StartCheck>,
+    ) {
         let key = RetroArchLaunchKey::from_request(&request);
         self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
@@ -3777,6 +3797,7 @@ impl RetroArchLaunchState {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
             let result = crate::storage_gate::before_launch(&request.selected_content_path)
+                .and_then(|()| check.map_or(Ok(()), |check| check()))
                 .and_then(|()| {
                     retroarch_cheats::launch(&request, &choice, probe.as_ref(), &environment)
                 });

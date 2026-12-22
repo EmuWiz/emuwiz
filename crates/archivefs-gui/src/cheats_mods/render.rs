@@ -164,7 +164,7 @@ pub(crate) fn show_cheat_play_target_warning(
 /// What the page says about a cheat saved in RetroArch's own cheat file. RetroArch
 /// does not switch such a cheat on by itself; Play in EmuWiz does, for the cheats
 /// switched on in the file EmuWiz wrote and left unchanged.
-pub(crate) const RETROARCH_SAVED_NOTE: &str = "This cheat is saved, but RetroArch won't use it on its own. Play in EmuWiz starts RetroArch with the cheats you switched on (Game Details, Play). Starting RetroArch yourself does not use it.";
+pub(crate) const RETROARCH_SAVED_NOTE: &str = "This cheat is saved, but RetroArch won't use it on its own. Play in EmuWiz starts RetroArch with the cheats you switched on (Game Details, Play). Starting RetroArch yourself does not use it, and a game inside a ZIP is not covered yet.";
 
 pub(crate) fn show_cheat_activation_status(
     ui: &mut egui::Ui,
@@ -7893,6 +7893,7 @@ pub(crate) fn retroarch_target(
         .applicable_target()
         .and_then(|target| target.retroarch_core().map(str::to_owned));
     Some(crate::cheats_mods::add_to_retroarch::Target {
+        game_file: Some(workflow.archive_path.clone()),
         core_file: core
             .as_deref()
             .and_then(|core| discovery.core_file(selected, core)),
