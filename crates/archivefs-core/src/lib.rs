@@ -257,9 +257,10 @@ pub use database::{
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
     journal_recoveries, latest_schema_version, library_absence, library_database_open_by,
     pending_index_only_upgrade, pending_schema_migration_versions,
-    persisted_archive_has_unknown_platform, platform_source_words, prepare_database_restore,
-    prepare_journal_recovery, read_journal_recovery_receipt, restore_database,
-    rollback_database_restore, scan_and_persist, undo_journal_recovery, upgrade_library_database,
+    persisted_archive_has_unknown_platform, platform_source_vouches_for_disc_identity,
+    platform_source_words, prepare_database_restore, prepare_journal_recovery,
+    read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
+    undo_journal_recovery, upgrade_library_database,
 };
 pub use database::{
     ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
@@ -5294,6 +5295,16 @@ impl Archive {
                         identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
                     }
                 }
+                if kind == ArchiveKind::DirectGameImage
+                    && metadata.is_some()
+                    && may_be_xbox_disc(path, &identity)
+                    && let Ok(safe) = scan_links::open_scanned_row(path)
+                    && xbox_boot_evidence::xbox_title_id_in_disc_image(&mut safe.into_file())
+                        .is_some()
+                {
+                    identity.platform = Some(XBOX_PLATFORM.into());
+                    identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+                }
                 // Folder and registry evidence outrank the header; the header
                 // only fills in a platform nothing else could name.
                 if kind == ArchiveKind::DirectGameImage
@@ -5638,6 +5649,24 @@ fn detect_direct_image_header_platform(path: &Path) -> (Option<&'static str>, Ve
         })
         .map(|item| item.platform);
     (platform, report.inspection_problems)
+}
+
+pub(crate) const XBOX_PLATFORM: &str = "Xbox";
+
+/// Whether an `.iso`/`.xiso` is worth one look for an Original Xbox
+/// `default.xbe`: its system is unknown, or "Xbox" only from its folder or
+/// name. A disc in another system's folder is never opened for this.
+pub(crate) fn may_be_xbox_disc(path: &Path, identity: &ArchiveIdentity) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("xiso"))
+        && match identity.platform.as_deref() {
+            None => true,
+            Some(platform) => {
+                platform == XBOX_PLATFORM
+                    && identity.platform_provenance != Some(PlatformProvenance::HeaderIdentity)
+            }
+        }
 }
 
 /// Platform for a loose `.gb`/`.gbc` ROM from its own cartridge header: a

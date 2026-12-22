@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use archivefs_core::catalogue_health::{FORGET_PLAN_STALE, MissingClassification};
+use archivefs_core::cheat_finder::{cht_add, running_guard};
 use archivefs_core::diagnostics::environment::{
     FreeSpacePolicy, assess_storage, mount_table, storage_resources,
 };
@@ -1181,8 +1182,9 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("could not determine the EmuWiz data directory")?
                 .to_path_buf();
             let options = CheatInstallOptions {
-                destination_root,
-                allow_replace_different,
+                destination_root: destination_root.clone(),
+                // A cheat file that is there is never replaced: see below.
+                allow_replace_different: false,
                 dry_run,
                 confirmed,
                 journal_directory: data_directory.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME),
@@ -1195,11 +1197,32 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
             let outcome: CheatInstallRunOutcome =
                 execute_cheat_install_run(&report.entries, &options);
+            let added = if allow_replace_different && confirmed && !dry_run {
+                cht_add::add_to_existing(
+                    &report.entries,
+                    &destination_root,
+                    &data_directory,
+                    &running_guard::retroarch_idle,
+                )
+            } else {
+                Vec::new()
+            };
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&outcome.run)?);
+                let mut run = serde_json::to_value(&outcome.run)?;
+                run["added_to_existing"] = serde_json::to_value(&added)?;
+                run["note"] = retroarch_cheat_setup::SYSTEM_FOLDER_NOTE.into();
+                println!("{}", serde_json::to_string_pretty(&run)?);
             } else {
                 print!("{}", format_cheat_install_run(&outcome));
+                print!("{}", retroarch_cheat_setup::format_additions(&added));
+                println!("\nNote: {}", retroarch_cheat_setup::SYSTEM_FOLDER_NOTE);
+                if allow_replace_different && outcome.run.dry_run {
+                    println!(
+                        "\nFiles listed as skipped_replace_not_allowed would get these cheats added; \
+                         the cheats already in them are kept."
+                    );
+                }
             }
             if let Some(path) = &outcome.journal_path {
                 log::info!("retroarch-cheat-install: wrote journal {}", path.display());
@@ -1213,7 +1236,11 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                     outcome.run.status,
                     CheatInstallRunStatus::Failed | CheatInstallRunStatus::PartialFailure
                 );
-            if real_run_failed || (outcome.journal_error.is_some() && !outcome.run.dry_run) {
+            let addition_refused = added.iter().any(|file| file.refused.is_some());
+            if real_run_failed
+                || addition_refused
+                || (outcome.journal_error.is_some() && !outcome.run.dry_run)
+            {
                 return Err("retroarch-cheat-install: one or more eligible entries did not complete successfully"
                     .into());
             }
@@ -1294,6 +1321,9 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                     return Err(error.into());
                 }
             }
+        }
+        "retroarch-cheat-recover" => {
+            retroarch_cheat_setup::recover(args.collect())?;
         }
         "retroarch-cheat-rollback" => {
             let mut input_args = args.collect::<Vec<_>>();
@@ -6700,7 +6730,7 @@ fn print_help() {
         "  retroarch-cheat-install <local-path>  Install eligible RetroArch cheats with revalidation, atomic writes, backups, and a journal (requires --cheat-destination-root and --yes to write anything; --dry-run/--replace-different/--json also accepted)"
     );
     println!(
-        "  retroarch-cheat-setup <local-path>|--source <source-id>  Guided profile discovery, trusted retrieval when selected, preview, confirmation, and safe installation"
+        "  retroarch-cheat-setup <local-path>|--source <source-id> --core <core>  Guided profile discovery, trusted retrieval when selected, preview, confirmation, and safe installation"
     );
     println!(
         "  retroarch-cheat-source-list  List trusted sources and local cache state without networking (--cache-root/--json accepted)"
@@ -6728,6 +6758,9 @@ fn print_help() {
     );
     println!(
         "  retroarch-cheat-inspect <journal-path>  Inspect one cheat-install journal and rollback safety (read-only; --json accepted)"
+    );
+    println!(
+        "  retroarch-cheat-recover  List cheats an earlier EmuWiz replaced or put where RetroArch does not look, and add them back beside the ones there now (--yes to add; --json accepted)"
     );
     println!(
         "  retroarch-cheat-rollback <journal-path>  Safely roll back one cheat-install journal (requires --cheat-destination-root; defaults to dry-run; --yes/--dry-run/--json accepted)"
@@ -6834,8 +6867,12 @@ fn print_help() {
     println!(
         "  emuwiz-cli retroarch-cheat-install /path/to/cheat-catalogue --cheat-destination-root ~/.config/retroarch/cheats --yes --replace-different --json"
     );
-    println!("  emuwiz-cli retroarch-cheat-setup /path/to/cheat-catalogue --dry-run");
-    println!("  emuwiz-cli retroarch-cheat-setup --source libretro-buildbot-cheats --dry-run");
+    println!(
+        "  emuwiz-cli retroarch-cheat-setup /path/to/cheat-catalogue --core genesis_plus_gx --dry-run"
+    );
+    println!(
+        "  emuwiz-cli retroarch-cheat-setup --source libretro-buildbot-cheats --core genesis_plus_gx --dry-run"
+    );
     println!("  emuwiz-cli retroarch-cheat-source-list --json");
     println!("  emuwiz-cli retroarch-cheat-source-fetch libretro-buildbot-cheats");
     println!("  emuwiz-cli retroarch-cheat-source-inspect libretro-buildbot-cheats");
@@ -6844,7 +6881,7 @@ fn print_help() {
     println!("  emuwiz-cli retroarch-cheat-snapshot-pin <snapshot-id>");
     println!("  emuwiz-cli retroarch-cheat-cache-prune --keep 3 --dry-run");
     println!(
-        "  emuwiz-cli retroarch-cheat-setup /path/to/cheat-catalogue --profile <profile-id> --yes"
+        "  emuwiz-cli retroarch-cheat-setup /path/to/cheat-catalogue --core genesis_plus_gx --profile <profile-id> --yes"
     );
     println!("  emuwiz-cli retroarch-cheat-history");
     println!("  emuwiz-cli retroarch-cheat-history --json");

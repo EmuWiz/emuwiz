@@ -9025,6 +9025,27 @@ fn gui_v2_cancel_on_the_page_shows_cancelling_until_the_worker_reports_it_stoppe
     assert_ne!(app.duplicate_job, Some(id));
 }
 
+/// egui's spinner in the bottom bar redrew the whole window at the screen's
+/// full rate for as long as any background job ran.
+#[test]
+fn a_long_background_job_does_not_keep_the_window_redrawing_at_full_speed() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.router.current = Route::Section(Section::Activity);
+    let id = app
+        .activity
+        .queue("Identifying games", Route::BrowsePlay, true);
+    app.activity.start(id);
+    app.activity.jobs.get_mut(&id).unwrap().started =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10));
+    let mut wait = std::time::Duration::ZERO;
+    for _ in 0..30 {
+        let output = frame(&context, &mut app, [1280.0, 900.0]);
+        wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    }
+    assert!(wait >= std::time::Duration::from_millis(250), "{wait:?}");
+}
+
 #[test]
 fn gui_v2_completed_scan_replaces_the_spinner_with_a_result_and_failures_are_actionable() {
     let context = egui::Context::default();
@@ -11732,6 +11753,7 @@ fn the_history_page_lists_retroarch_cheat_files_with_undo() {
         applies_on_load: None,
         cores: Vec::new(),
         reads_folder: |_, _| Ok(()),
+        own_name: |_| Err("not asked".into()),
         data_dir: dir.path().join("data"),
         target_root: Ok(dir.path().join("cheats")),
         idle: |_| Ok(()),

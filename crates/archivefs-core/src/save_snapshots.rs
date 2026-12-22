@@ -1474,6 +1474,7 @@ fn undo_single_file_restore_inner(
             return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
         }
     }
+    mark_undo_not_finished(receipt)?;
     mark_undone(receipt)?;
     if receipt.target_was_missing {
         if !live_is_what_was_kept() {
@@ -1494,6 +1495,7 @@ fn undo_single_file_restore_inner(
             path: target.clone(),
             detail: error,
         })?;
+        mark_undo_finished(receipt);
         return Ok(newer_kept);
     }
     let backup_root = receipt
@@ -1526,6 +1528,31 @@ fn undo_single_file_restore_inner(
     remove_owned_stale_stages(parent, &prefix);
     let stage = parent.join(unique_stage_name(&prefix));
     copy_and_verify(&backup, &stage, &backup_hash)?;
+    // The file put back keeps the permissions of the one it replaces, as
+    // far as the system allows: never a reason for an Undo to fail (the
+    // copy has the usual permissions of a new file if it cannot).
+    if let Ok(live) = fs::symlink_metadata(target)
+        && live.is_file()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::Permissions::from_mode(live.permissions().mode() & 0o7777);
+        let _ = fs::set_permissions(&stage, mode);
+        // The same group as the file it replaces, where the system allows
+        // it. An exchanged image (an Xbox drive) must end up with the same
+        // owner and group, exactly as its restore requires: refused before
+        // anything changes when that is impossible.
+        use std::os::unix::fs::MetadataExt;
+        let _ = std::os::unix::fs::chown(&stage, None, Some(live.gid()));
+        let owner = |m: &fs::Metadata| (m.uid(), m.gid());
+        let same = fs::symlink_metadata(&stage).is_ok_and(|staged| owner(&staged) == owner(&live));
+        if !same && large_file_swap::is_swap_receipt(receipt) {
+            let _ = fs::remove_file(&stage);
+            return Err(SaveRestoreError::Io {
+                path: target.clone(),
+                detail: "the drive belongs to another user account or group, so EmuWiz cannot put the earlier one back with the same owner".into(),
+            });
+        }
+    }
     if !still_safe() {
         let _ = fs::remove_file(&stage);
         return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
@@ -1543,6 +1570,13 @@ fn undo_single_file_restore_inner(
             detail: format!("atomic undo publication failed: {error}"),
         });
     }
+    #[cfg(test)]
+    if UNDO_FAILS_AFTER_RENAME.with(|fail| fail.replace(false)) {
+        return Err(SaveRestoreError::Io {
+            path: parent.to_path_buf(),
+            detail: "test: stopped after the rename".into(),
+        });
+    }
     sync_parent(parent).map_err(|error| SaveRestoreError::Io {
         path: parent.to_path_buf(),
         detail: error,
@@ -1555,11 +1589,81 @@ fn undo_single_file_restore_inner(
             SaveRestoreRefusal::PostWriteVerificationFailed,
         ));
     }
+    mark_undo_finished(receipt);
     Ok(newer_kept)
 }
 
 fn undone_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
     receipt.receipt_path.with_extension("undone")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: the next single-file Undo fails right after its rename.
+    pub(crate) static UNDO_FAILS_AFTER_RENAME: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Test only: the next verified copy fails part way, as a full disk does.
+    pub(crate) static COPY_FAILS_MIDWAY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Written before an Undo starts (before `.undone`) and removed only once it
+/// has put the earlier save back and checked it; also written when a restore
+/// writes a receipt that an earlier Undo marked `.undone`. So `.undone`
+/// without it is a finished Undo, which is also how every record an older
+/// EmuWiz left (`.undone` alone, after its Undo) is read; `.undone` with it
+/// is an Undo that did not finish, or a restore made again since.
+fn undo_not_finished_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
+    receipt.receipt_path.with_extension("undo-not-finished")
+}
+
+fn mark_undo_not_finished(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
+    let marker = undo_not_finished_marker(receipt);
+    fs::File::create(&marker)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| SaveRestoreError::Io {
+            path: marker.clone(),
+            detail: format!("could not record the Undo: {error}"),
+        })?;
+    if let Some(parent) = marker.parent() {
+        sync_parent(parent).map_err(|error| SaveRestoreError::Io {
+            path: parent.to_path_buf(),
+            detail: error,
+        })?;
+    }
+    Ok(())
+}
+
+/// After an Undo put the earlier save back and it was checked. Best effort:
+/// the Undo has already happened, so failing to record it is not reported
+/// as a failure (the restore is then offered again only through the
+/// explained played-since step, which keeps a verified copy first).
+fn mark_undo_finished(receipt: &SaveRestoreReceipt) {
+    let marker = undo_not_finished_marker(receipt);
+    if fs::remove_file(&marker).is_ok()
+        && let Some(parent) = marker.parent()
+    {
+        let _ = sync_parent(parent);
+    }
+}
+
+/// Settles an Undo that put the earlier save back but could not record it
+/// (a crash between the rename and the record, a record that could not be
+/// written): when the save is seen holding exactly the bytes from before the
+/// restore, that Undo is recorded as finished. Changes nothing otherwise.
+pub fn settle_undo_from_save(receipt: &SaveRestoreReceipt, live_sha256: &str) {
+    if single_file_restore_undone(receipt)
+        && receipt.pre_restore_target_sha256.as_deref() == Some(live_sha256)
+    {
+        mark_undo_finished(receipt);
+    }
+}
+
+/// Whether an Undo of this restore really finished (the earlier save was put
+/// back and verified), including an Undo an older EmuWiz finished.
+pub fn single_file_restore_undo_finished(receipt: &SaveRestoreReceipt) -> bool {
+    single_file_restore_undone(receipt)
+        && fs::symlink_metadata(undo_not_finished_marker(receipt)).is_err()
 }
 
 fn mark_undone(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
@@ -1736,13 +1840,27 @@ fn copy_and_verify(
             path: destination.to_path_buf(),
             detail: error.to_string(),
         })?;
-    let result = copy_into(
-        &mut input,
-        &mut output,
-        source,
-        destination,
-        expected_sha256,
-    );
+    // Test only: a disk filling part way, through the same clean-up below.
+    #[cfg(test)]
+    let fails_midway = COPY_FAILS_MIDWAY.with(|fail| fail.replace(false));
+    #[cfg(not(test))]
+    let fails_midway = false;
+    let result = if fails_midway {
+        use std::io::Write;
+        let _ = output.write_all(b"partial");
+        Err(SaveRestoreError::Io {
+            path: destination.to_path_buf(),
+            detail: std::io::Error::from_raw_os_error(28).to_string(),
+        })
+    } else {
+        copy_into(
+            &mut input,
+            &mut output,
+            source,
+            destination,
+            expected_sha256,
+        )
+    };
     if result.is_err() {
         drop(output);
         let _ = fs::remove_file(destination);
@@ -1900,6 +2018,11 @@ fn rollback_after_failed_restore(
 }
 
 fn persist_receipt(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
+    // A restore writing this receipt again is not undone, whatever an
+    // earlier Undo of the same record finished.
+    if single_file_restore_undone(receipt) {
+        mark_undo_not_finished(receipt)?;
+    }
     let bytes = serde_json::to_vec_pretty(receipt).map_err(|error| SaveRestoreError::Io {
         path: receipt.receipt_path.clone(),
         detail: error.to_string(),

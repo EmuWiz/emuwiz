@@ -79,6 +79,27 @@ fn a_possible_match_becomes_verified_once_the_game_is_identified() {
     assert!(list.for_game(&game)[0].verified());
 }
 
+/// Half of the NES entries name the game without its file header, so a saved
+/// checksum that differs does not say it is another version. Its name still can.
+#[test]
+fn a_nes_checksum_that_differs_is_left_to_the_check_of_the_file() {
+    let system = "Nintendo - Nintendo Entertainment System";
+    let list = list(&[("e", system, "Zed (USA)", SHA, "")]);
+    let gap = |name: &str, sha1: &str| {
+        let game = KnownGame {
+            sha1s: vec![sha1.into()],
+            content_hashed: true,
+            ..file("NES", name)
+        };
+        list.for_game(&game)[0].gap.clone()
+    };
+    let other = gap("Zed (USA)", OTHER).unwrap();
+    assert_eq!(other, MatchGap::NesHeader);
+    assert!(!other.other_version() && other.explain().contains("checks your exact file"));
+    assert_eq!(gap("Zed (USA)", SHA), None);
+    assert!(gap("Zed (Europe)", OTHER).unwrap().other_version());
+}
+
 #[test]
 fn another_region_or_revision_is_shown_and_said_to_be_one() {
     let region = only(GBA, "Zed (Europe)", "Zed (USA)").unwrap();

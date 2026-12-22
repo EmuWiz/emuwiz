@@ -1947,7 +1947,8 @@ pub(crate) fn show_compact(
         };
         crate::ui::components::status_badge(ui, view.badge, tone);
         if view.spinner {
-            ui.spinner();
+            // A whole-file check can keep this up for minutes.
+            super::busy_symbol::show(ui);
         }
     });
     let mut reason = egui::text::LayoutJob::single_section(

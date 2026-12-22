@@ -20,6 +20,7 @@ mod bezel_history;
 mod bg_readiness;
 mod big_picture;
 mod browse_play;
+pub(crate) mod busy_symbol;
 mod card_restore;
 mod cheat_assistant_kit;
 mod cheat_extras_page;
@@ -262,6 +263,7 @@ mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod wizzy_line;
+mod xbox_saves;
 mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
@@ -269,6 +271,8 @@ use crate::playing_library_page::{PlayingLibraryPageAction, PlayingLibraryPageSt
 use activity::Activity;
 
 pub(super) const DUPLICATE_SCAN_TITLE: &str = "Finding exact duplicate files";
+/// Most worker messages taken in one frame.
+const EVENTS_A_FRAME: usize = 32;
 /// Shown once the artwork index worker has stopped; it cannot restart.
 pub(super) const ARTWORK_STOPPED: &str =
     "Artwork discovery has stopped. Restart EmuWiz to show pictures again.";
@@ -1461,6 +1465,38 @@ impl App {
             self.saves_states.card_restore.job = None;
         }
     }
+    fn start_xbox_saves(&mut self, label: &'static str, job: xbox_saves::Job) {
+        if self.saves_states.xbox.job.is_some() {
+            return;
+        }
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.xbox.job = Some(id);
+        if !self.send(id, Command::XboxSaves(Box::new(job))) {
+            self.saves_states.xbox.job = None;
+        }
+    }
+    /// Looks again at Xbox drives that were open, keeping the list shown.
+    /// Every such re-check reuses one Activity entry.
+    fn start_xbox_recheck(&mut self) {
+        const LABEL: &str = "Checking an Xbox drive that was open";
+        let xbox = &self.saves_states.xbox;
+        if xbox.job.is_some() {
+            return;
+        }
+        let id = match xbox.recheck_entry {
+            Some(id) if self.activity.reopen(id, LABEL) => id,
+            _ => self
+                .activity
+                .queue(LABEL, Route::Section(Section::Saves), false),
+        };
+        self.saves_states.xbox.recheck_entry = Some(id);
+        self.saves_states.xbox.job = Some(id);
+        if !self.send(id, Command::XboxSaves(Box::new(xbox_saves::Job::Read))) {
+            self.saves_states.xbox.job = None;
+        }
+    }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
         if self.saves_states.single_file.job.is_some() {
             return;
@@ -1498,6 +1534,10 @@ impl App {
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
+        // Xbox drives are read again with the saves.
+        self.saves_states.xbox.drives = None;
+        // A failed title-ID read is tried again (its drive may be back).
+        self.saves_states.xbox.forget_failed_title_reads();
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -2816,10 +2856,14 @@ impl App {
         let library = self.library.clone();
         self.collections.poll(&library);
         self.one_per_game.poll(&library);
-        for _ in 0..32 {
+        for taken in 1..=EVENTS_A_FRAME {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;
             };
+            if taken == EVENTS_A_FRAME {
+                // More may be waiting; the next look must not be a slow one.
+                context.request_repaint();
+            }
             match event {
                 Event::Started(id) => self.activity.start(id),
                 Event::Progress { id, progress } => self.activity.update_progress(id, progress),
@@ -2935,6 +2979,10 @@ impl App {
                                         "Save snapshots checked. No files were changed.".into(),
                                         None,
                                     );
+                                }
+                                Payload::XboxSaves(outcome) => {
+                                    let (message, ok) = xbox_saves::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
                                 }
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
@@ -3265,6 +3313,9 @@ impl App {
                             if self.saves_states.single_file.job == Some(id) {
                                 single_file_restore::job_failed(self, &error);
                             }
+                            if self.saves_states.xbox.job == Some(id) {
+                                xbox_saves::job_failed(self, &error);
+                            }
                             if self.saves_states.snapshots.create_job == Some(id) {
                                 self.saves_states.snapshots.create_job = None;
                                 self.saves_states.snapshots.loaded_for = None;
@@ -3437,12 +3488,14 @@ impl App {
             self.preferences_dirty = None;
             self.send(0, Command::Save(self.saved_preferences()));
         }
-        if self.activity.active() > 0
-            || self.artwork.active() > 0
+        if self.artwork.active() > 0
             || self.filter_dirty.is_some()
             || self.preferences_dirty.is_some()
         {
             context.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(wait) = self.activity.look_again_after() {
+            context.request_repaint_after(wait);
         }
     }
     fn finish_frame(&mut self) {
