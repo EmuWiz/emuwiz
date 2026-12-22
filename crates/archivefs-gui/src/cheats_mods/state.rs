@@ -64,7 +64,6 @@ pub(crate) struct CheatWorkflowState {
     /// .path` identity the rest of the app uses, never a filename.
     pub(crate) archive_path: PathBuf,
     pub(crate) display_name: String,
-    pub(crate) normalized_name: String,
     pub(crate) platform: Option<String>,
     pub(crate) region: Option<String>,
     pub(crate) source_root: PathBuf,

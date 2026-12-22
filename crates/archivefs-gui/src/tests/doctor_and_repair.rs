@@ -383,7 +383,6 @@ fn cheat_workflow_step1_shows_blockers_and_requires_explicit_profile_choice() {
         ppsspp: Default::default(),
         archive_path: PathBuf::from("/roms/a.zip"),
         display_name: "a".to_string(),
-        normalized_name: "a".to_string(),
         platform: None,
         region: None,
         source_root: PathBuf::from("/roms"),

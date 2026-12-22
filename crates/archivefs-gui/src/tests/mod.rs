@@ -580,7 +580,6 @@ pub(crate) fn app_with_cheats_mods_context() -> ArchiveFsApp {
         ppsspp: Default::default(),
         archive_path: PathBuf::from("/roms/a.zip"),
         display_name: "a".to_string(),
-        normalized_name: "a".to_string(),
         platform: None,
         region: None,
         source_root: PathBuf::from("/roms"),

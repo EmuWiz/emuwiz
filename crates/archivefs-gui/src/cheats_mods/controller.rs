@@ -536,7 +536,6 @@ impl ArchiveFsApp {
                         .map(|record| {
                             (
                                 record.identity.display_name.clone(),
-                                record.identity.normalized_name.clone(),
                                 record.identity.platform.clone(),
                                 record.identity.region.clone(),
                                 record.identity.source_root.clone(),
@@ -545,9 +544,7 @@ impl ArchiveFsApp {
                         })
                 })
             });
-        let Some((display_name, normalized_name, platform, region, source_root, size_bytes)) =
-            record_details
-        else {
+        let Some((display_name, platform, region, source_root, size_bytes)) = record_details else {
             self.cheat_workflow = None;
             return false;
         };
@@ -648,7 +645,6 @@ impl ArchiveFsApp {
             ppsspp: Default::default(),
             archive_path,
             display_name,
-            normalized_name,
             platform,
             region,
             source_root,

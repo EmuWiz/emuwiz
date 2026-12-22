@@ -111,14 +111,7 @@ impl ArchiveFsApp {
     pub(crate) fn catalogued_cheat_game_details(
         &self,
         path: &Path,
-    ) -> Option<(
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        PathBuf,
-        Option<u64>,
-    )> {
+    ) -> Option<(String, Option<String>, Option<String>, PathBuf, Option<u64>)> {
         let row = self
             .catalogued_cheat_game
             .as_ref()
@@ -133,7 +126,6 @@ impl ArchiveFsApp {
             .to_path_buf();
         Some((
             row.display_name.clone(),
-            row.normalized_name.clone(),
             row.platform.clone(),
             None,
             source_root,
