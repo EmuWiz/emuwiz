@@ -68,6 +68,10 @@ pub struct Unsystemed {
     pub total_games: usize,
 }
 
+/// One game in a folder: where it is, whether it is played from its own
+/// file, whether its system was only a guess, and that guess.
+type Entry = (PathBuf, bool, bool, Option<String>);
+
 fn systems_using(extension: &str) -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = crate::platform::PLATFORMS
         .iter()
@@ -87,8 +91,7 @@ pub fn unsystemed_folders(
     prober: &crate::source_availability::SourceProber,
 ) -> crate::Result<Unsystemed> {
     let rules = folders::load(store)?.rules;
-    let mut by_folder: BTreeMap<PathBuf, Vec<(PathBuf, bool, bool, Option<String>)>> =
-        BTreeMap::new();
+    let mut by_folder: BTreeMap<PathBuf, Vec<Entry>> = BTreeMap::new();
     let mut total = 0usize;
     for game in database.all_folder_games()? {
         let (guessed, guess) = match &game.current {
@@ -110,8 +113,7 @@ pub fn unsystemed_folders(
             guess,
         ));
     }
-    let mut listed: Vec<(PathBuf, Vec<(PathBuf, bool, bool, Option<String>)>)> =
-        by_folder.into_iter().collect();
+    let mut listed: Vec<(PathBuf, Vec<Entry>)> = by_folder.into_iter().collect();
     listed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     let more_folders = listed.len().saturating_sub(MAX_FOLDERS);
     listed.truncate(MAX_FOLDERS);

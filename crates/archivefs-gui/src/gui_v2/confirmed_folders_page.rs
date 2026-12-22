@@ -989,6 +989,195 @@ fn review_samples_ui(ui: &mut egui::Ui, samples: &folders::ReviewSamples) {
     }
 }
 
+/// Games that have no system yet: each folder asks "Which system is this?".
+/// Nothing is applied until the person presses the button for it; "Not now"
+/// only hides the folder until the page is opened again.
+fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<FolderAction> {
+    let mut action = None;
+    let folders_found: Vec<UnsystemedFolder> = state
+        .unsystemed
+        .folders
+        .iter()
+        .filter(|folder| !state.postponed.contains(&folder.folder))
+        .cloned()
+        .collect();
+    let postponed = state.unsystemed.folders.len() - folders_found.len();
+    if folders_found.is_empty() && postponed == 0 {
+        return None;
+    }
+    page_kit::section_title(ui, "Games with no system yet");
+    ui.label(UNSYSTEMED_INTRO);
+    if let Some((paths, _)) = state.last_kind.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("You set a system for some games.");
+            if ui
+                .add_enabled(!busy, egui::Button::new("Undo"))
+                .on_hover_text("Takes the choice back. Your game files were not changed.")
+                .clicked()
+            {
+                action = Some(FolderAction::ClearKind(paths));
+            }
+        });
+    }
+    if postponed > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!(
+                "{postponed} folder{} postponed.",
+                plural(postponed)
+            ));
+            if ui.small_button("Show again").clicked() {
+                state.postponed.clear();
+            }
+        });
+    }
+    let mut postpone: Option<PathBuf> = None;
+    page_kit::card_grid(
+        ui,
+        "detect-unsystemed",
+        420.0,
+        folders_found.len(),
+        |ui, index| {
+            let folder = &folders_found[index];
+            ui.label(
+                egui::RichText::new(folder_name(&folder.folder))
+                    .size(page_kit::H3)
+                    .strong(),
+            )
+            .on_hover_text(folder.folder.display().to_string());
+            ui.label(unsystemed_summary(folder));
+            if folder.reach != folders::Reach::Reachable {
+                page_kit::status_chip(ui, "Not reachable now", Chip::Attention);
+            }
+            if folder.mixed() {
+                ui.label(MIXED_TEXT);
+                for kind in &folder.kinds {
+                    let key = (folder.folder.clone(), kind.extension.clone());
+                    let label = kind_label(kind.extension.as_deref(), kind.games);
+                    ui.horizontal_wrapped(|ui| {
+                    ui.label(&label);
+                    system_list(ui, &key, &kind.systems, None, &mut state.picked);
+                    let chosen = state.picked.get(&key).cloned();
+                    if ui
+                        .add_enabled(
+                            !busy && chosen.is_some() && folder.reach == folders::Reach::Reachable,
+                            egui::Button::new("Set for these games"),
+                        )
+                        .on_hover_text("Your choice for these games only. Nothing else in the folder changes.")
+                        .clicked()
+                        && let Some(system) = chosen
+                    {
+                        action = Some(FolderAction::ChooseKind(kind.paths.clone(), system));
+                    }
+                });
+                }
+            } else {
+                let key = (folder.folder.clone(), None);
+                ui.horizontal_wrapped(|ui| {
+                    system_list(
+                        ui,
+                        &key,
+                        &folder.together,
+                        folder.suggested.as_deref(),
+                        &mut state.picked,
+                    );
+                    let chosen = state.picked.get(&key).cloned();
+                    if ui
+                        .add_enabled(
+                            !busy && chosen.is_some() && folder.reach == folders::Reach::Reachable,
+                            egui::Button::new("Confirm this folder"),
+                        )
+                        .on_hover_text(CONFIRM_HELP)
+                        .clicked()
+                        && let Some(system) = chosen
+                    {
+                        action = Some(FolderAction::Confirm(vec![(folder.folder.clone(), system)]));
+                    }
+                });
+            }
+            if ui.button("Not now").clicked() {
+                postpone = Some(folder.folder.clone());
+            }
+        },
+    );
+    if let Some(folder) = postpone {
+        state.postponed.insert(folder);
+    }
+    if state.unsystemed.more_folders > 0 {
+        ui.weak(format!(
+            "{} more folder{} are not listed here. Sort these first; the list refreshes.",
+            state.unsystemed.more_folders,
+            plural(state.unsystemed.more_folders)
+        ));
+    }
+    ui.add_space(8.0);
+    action
+}
+
+const UNSYSTEMED_INTRO: &str = "EmuWiz could not tell which system these games are for from where they are kept. Tell it once, and they play on that system. Nothing changes until you press the button, and Undo is on the folder afterwards.";
+
+const MIXED_TEXT: &str = "This folder holds several kinds of games that no single system shares, so choose for each kind.";
+
+/// What is in the folder, in a sentence.
+fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
+    let kinds: Vec<String> = folder
+        .kinds
+        .iter()
+        .map(|kind| kind_label(kind.extension.as_deref(), kind.games))
+        .collect();
+    let guessed = if folder.guessed > 0 {
+        format!(" {} only have a guess from their path.", folder.guessed)
+    } else {
+        String::new()
+    };
+    format!(
+        "{} game{} with no system yet ({}).{guessed}",
+        folder.games,
+        plural(folder.games),
+        kinds.join(", ")
+    )
+}
+
+fn kind_label(extension: Option<&str>, games: usize) -> String {
+    match extension {
+        Some(extension) => format!("{games} {extension}"),
+        None => format!("{games} inside archives"),
+    }
+}
+
+/// The "Which system is this?" list: systems that use the files, the
+/// suggested one first.
+fn system_list(
+    ui: &mut egui::Ui,
+    key: &(PathBuf, Option<String>),
+    systems: &[&'static str],
+    suggested: Option<&str>,
+    picked: &mut std::collections::HashMap<(PathBuf, Option<String>), String>,
+) {
+    let current = picked.get(key).cloned();
+    let shown = match &current {
+        Some(id) => archivefs_core::platform::display_name_for(id).to_string(),
+        None => "Which system is this?".to_string(),
+    };
+    egui::ComboBox::from_id_salt(("unsystemed", &key.0, &key.1))
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            let mut ordered: Vec<&str> = systems.to_vec();
+            if let Some(first) = suggested.filter(|first| ordered.contains(first)) {
+                ordered.retain(|id| *id != first);
+                ordered.insert(0, first);
+            }
+            for id in ordered {
+                let name = archivefs_core::platform::display_name_for(id).to_string();
+                if ui
+                    .selectable_label(current.as_deref() == Some(id), name)
+                    .clicked()
+                {
+                    picked.insert(key.clone(), id.to_string());
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,193 +1377,4 @@ mod tests {
         assert!(!note.to_lowercase().contains("verified"), "{note}");
         assert!(state_text(RuleState::OtherStorage).contains("different drive"));
     }
-}
-
-/// Games that have no system yet: each folder asks "Which system is this?".
-/// Nothing is applied until the person presses the button for it; "Not now"
-/// only hides the folder until the page is opened again.
-fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<FolderAction> {
-    let mut action = None;
-    let folders_found: Vec<UnsystemedFolder> = state
-        .unsystemed
-        .folders
-        .iter()
-        .filter(|folder| !state.postponed.contains(&folder.folder))
-        .cloned()
-        .collect();
-    let postponed = state.unsystemed.folders.len() - folders_found.len();
-    if folders_found.is_empty() && postponed == 0 {
-        return None;
-    }
-    page_kit::section_title(ui, "Games with no system yet");
-    ui.label(UNSYSTEMED_INTRO);
-    if let Some((paths, _)) = state.last_kind.clone() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("You set a system for some games.");
-            if ui
-                .add_enabled(!busy, egui::Button::new("Undo"))
-                .on_hover_text("Takes the choice back. Your game files were not changed.")
-                .clicked()
-            {
-                action = Some(FolderAction::ClearKind(paths));
-            }
-        });
-    }
-    if postponed > 0 {
-        ui.horizontal_wrapped(|ui| {
-            ui.weak(format!(
-                "{postponed} folder{} postponed.",
-                plural(postponed)
-            ));
-            if ui.small_button("Show again").clicked() {
-                state.postponed.clear();
-            }
-        });
-    }
-    let mut postpone: Option<PathBuf> = None;
-    page_kit::card_grid(
-        ui,
-        "detect-unsystemed",
-        420.0,
-        folders_found.len(),
-        |ui, index| {
-            let folder = &folders_found[index];
-            ui.label(
-                egui::RichText::new(folder_name(&folder.folder))
-                    .size(page_kit::H3)
-                    .strong(),
-            )
-            .on_hover_text(folder.folder.display().to_string());
-            ui.label(unsystemed_summary(folder));
-            if folder.reach != folders::Reach::Reachable {
-                page_kit::status_chip(ui, "Not reachable now", Chip::Attention);
-            }
-            if folder.mixed() {
-                ui.label(MIXED_TEXT);
-                for kind in &folder.kinds {
-                    let key = (folder.folder.clone(), kind.extension.clone());
-                    let label = kind_label(kind.extension.as_deref(), kind.games);
-                    ui.horizontal_wrapped(|ui| {
-                    ui.label(&label);
-                    system_list(ui, &key, &kind.systems, None, &mut state.picked);
-                    let chosen = state.picked.get(&key).cloned();
-                    if ui
-                        .add_enabled(
-                            !busy && chosen.is_some() && folder.reach == folders::Reach::Reachable,
-                            egui::Button::new("Set for these games"),
-                        )
-                        .on_hover_text("Your choice for these games only. Nothing else in the folder changes.")
-                        .clicked()
-                        && let Some(system) = chosen
-                    {
-                        action = Some(FolderAction::ChooseKind(kind.paths.clone(), system));
-                    }
-                });
-                }
-            } else {
-                let key = (folder.folder.clone(), None);
-                ui.horizontal_wrapped(|ui| {
-                    system_list(
-                        ui,
-                        &key,
-                        &folder.together,
-                        folder.suggested.as_deref(),
-                        &mut state.picked,
-                    );
-                    let chosen = state.picked.get(&key).cloned();
-                    if ui
-                        .add_enabled(
-                            !busy && chosen.is_some() && folder.reach == folders::Reach::Reachable,
-                            egui::Button::new("Confirm this folder"),
-                        )
-                        .on_hover_text(CONFIRM_HELP)
-                        .clicked()
-                        && let Some(system) = chosen
-                    {
-                        action = Some(FolderAction::Confirm(vec![(folder.folder.clone(), system)]));
-                    }
-                });
-            }
-            if ui.button("Not now").clicked() {
-                postpone = Some(folder.folder.clone());
-            }
-        },
-    );
-    if let Some(folder) = postpone {
-        state.postponed.insert(folder);
-    }
-    if state.unsystemed.more_folders > 0 {
-        ui.weak(format!(
-            "{} more folder{} are not listed here. Sort these first; the list refreshes.",
-            state.unsystemed.more_folders,
-            plural(state.unsystemed.more_folders)
-        ));
-    }
-    ui.add_space(8.0);
-    action
-}
-
-const UNSYSTEMED_INTRO: &str = "EmuWiz could not tell which system these games are for from where they are kept. Tell it once, and they play on that system. Nothing changes until you press the button, and Undo is on the folder afterwards.";
-
-const MIXED_TEXT: &str = "This folder holds several kinds of games that no single system shares, so choose for each kind.";
-
-/// What is in the folder, in a sentence.
-fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
-    let kinds: Vec<String> = folder
-        .kinds
-        .iter()
-        .map(|kind| kind_label(kind.extension.as_deref(), kind.games))
-        .collect();
-    let guessed = if folder.guessed > 0 {
-        format!(" {} only have a guess from their path.", folder.guessed)
-    } else {
-        String::new()
-    };
-    format!(
-        "{} game{} with no system yet ({}).{guessed}",
-        folder.games,
-        plural(folder.games),
-        kinds.join(", ")
-    )
-}
-
-fn kind_label(extension: Option<&str>, games: usize) -> String {
-    match extension {
-        Some(extension) => format!("{games} {extension}"),
-        None => format!("{games} inside archives"),
-    }
-}
-
-/// The "Which system is this?" list: systems that use the files, the
-/// suggested one first.
-fn system_list(
-    ui: &mut egui::Ui,
-    key: &(PathBuf, Option<String>),
-    systems: &[&'static str],
-    suggested: Option<&str>,
-    picked: &mut std::collections::HashMap<(PathBuf, Option<String>), String>,
-) {
-    let current = picked.get(key).cloned();
-    let shown = match &current {
-        Some(id) => archivefs_core::platform::display_name_for(id).to_string(),
-        None => "Which system is this?".to_string(),
-    };
-    egui::ComboBox::from_id_salt(("unsystemed", &key.0, &key.1))
-        .selected_text(shown)
-        .show_ui(ui, |ui| {
-            let mut ordered: Vec<&str> = systems.to_vec();
-            if let Some(first) = suggested.filter(|first| ordered.contains(first)) {
-                ordered.retain(|id| *id != first);
-                ordered.insert(0, first);
-            }
-            for id in ordered {
-                let name = archivefs_core::platform::display_name_for(id).to_string();
-                if ui
-                    .selectable_label(current.as_deref() == Some(id), name)
-                    .clicked()
-                {
-                    picked.insert(key.clone(), id.to_string());
-                }
-            }
-        });
 }
