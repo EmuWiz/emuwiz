@@ -707,7 +707,7 @@ fn undo_after_the_player_logged_out_keeps_their_logout_and_takes_back_the_button
 fn a_damaged_journal_leaves_no_backup_behind() {
     let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
     let f = fx(&original);
-    fs::write(journal_path(&f.stores), "not json").unwrap();
+    fs::write(journal_path(&PCSX2, &f.stores), "not json").unwrap();
     let changes = plan(&original, 0, Mode::FillMissing).unwrap();
     assert!(apply(&f.stores, &f.ini, &changes, CLOSED).is_err());
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
@@ -753,7 +753,7 @@ fn the_journal_never_holds_the_settings_file_and_backups_are_private() {
     let f = fx(&original);
     let changes = plan(&original, 0, Mode::FillMissing).unwrap();
     apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
-    let journal = fs::read_to_string(journal_path(&f.stores)).unwrap();
+    let journal = fs::read_to_string(journal_path(&PCSX2, &f.stores)).unwrap();
     assert!(!journal.contains("not-a-real-value-for-this-test"));
     assert!(!journal.contains("[Achievements]"));
     use std::os::unix::fs::PermissionsExt;
@@ -904,8 +904,8 @@ fn a_failed_write_with_a_full_journal_keeps_the_oldest_record_and_its_backup() {
     apply(&stores, &ini, &first, CLOSED).unwrap();
     // Fill the journal to its limit with records of the same file; the first
     // one keeps the real backup.
-    let jpath = journal_path(&stores);
-    let mut journal = load_journal(&jpath).unwrap();
+    let jpath = journal_path(&PCSX2, &stores);
+    let mut journal = load_journal(&PCSX2, &jpath).unwrap();
     let oldest = journal.entries[0].clone();
     let oldest_backup = oldest.backup.clone();
     journal.entries = vec![oldest; MAX_JOURNAL_ENTRIES];
@@ -923,7 +923,7 @@ fn a_failed_write_with_a_full_journal_keeps_the_oldest_record_and_its_backup() {
     let result = apply(&stores, &ini, &more, CLOSED);
     fs::set_permissions(&ini_dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.is_err());
-    let after = load_journal(&jpath).unwrap();
+    let after = load_journal(&PCSX2, &jpath).unwrap();
     assert_eq!(after.entries.len(), MAX_JOURNAL_ENTRIES);
     assert_eq!(after.entries[0].backup, oldest_backup);
     assert!(oldest_backup.exists(), "the oldest backup must still exist");
