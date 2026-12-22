@@ -15,9 +15,9 @@ use archivefs_core::dat::catalogue_selection::{
 use archivefs_core::dat::library_verification::{
     VerificationPreview, VerificationTotals, preview_game_verification,
 };
+use archivefs_core::dat::sources::DatSourceEntry;
 use archivefs_core::dat::sources::audit_run::DatAuditProgress;
 use archivefs_core::dat::sources::recognition::{RecognitionState, recognition_state};
-use archivefs_core::dat::sources::{DatSourceEntry, DatSourceRegistry};
 use archivefs_core::safe_read::TrustedRoots;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -217,18 +217,27 @@ pub(super) fn suggested_catalogues(
 }
 
 /// A game list of the wanted system that is installed, but not used for it.
-/// Getting such a list again would change nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Unused {
-    SwitchedOff { name: String },
-    OtherSystem { name: String, system: String },
+pub(super) struct Unused {
+    pub name: String,
+    pub why: NotUsed,
+    /// EmuWiz downloaded it: getting that list again would change nothing.
+    pub downloaded: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NotUsed {
+    SwitchedOff,
+    OtherSystem(String),
 }
 
 /// Looks for one by the header of every catalogue, also of those that are
 /// switched off. Only a list whose file is there, unchanged since its header
 /// was read, counts. Looks at the files' size and time: for a worker.
-fn unused_catalogue(registry: &DatSourceRegistry, platform: &str) -> Option<Unused> {
+fn unused_catalogue(inventory: &CatalogueInventorySnapshot, platform: &str) -> Option<Unused> {
     let platform = archivefs_core::canonical_platform_for_alias(platform)?;
+    // Where the downloaded libretro lists are kept.
+    let downloads = inventory.managed_root.join("custom");
     let unused = |entry: &DatSourceEntry| {
         let RecognitionState::Recognised(list) = recognition_state(entry) else {
             return None;
@@ -236,29 +245,31 @@ fn unused_catalogue(registry: &DatSourceRegistry, platform: &str) -> Option<Unus
         let named = list
             .safe_platform()
             .is_some_and(|own| same_platform(own, platform));
-        let name = entry.display_name.clone();
-        match entry.platform.as_deref() {
+        let why = match entry.platform.as_deref() {
             Some(system)
                 if !archivefs_core::canonical_platform_for_alias(system)
                     .is_some_and(|set| same_platform(set, platform)) =>
             {
-                named.then(|| Unused::OtherSystem {
-                    name,
-                    system: system.to_string(),
-                })
+                named.then(|| NotUsed::OtherSystem(system.to_string()))
             }
             _ if entry.enabled => None,
             set => {
                 let chosen = set.is_some()
                     && list.allows_choice(platform)
                     && !matches!(list, CatalogueRecognition::Extras { .. });
-                (named || chosen).then_some(Unused::SwitchedOff { name })
+                (named || chosen).then_some(NotUsed::SwitchedOff)
             }
-        }
+        }?;
+        Some(Unused {
+            name: entry.display_name.clone(),
+            why,
+            downloaded: entry.path.starts_with(&downloads),
+        })
     };
-    let mut found: Vec<Unused> = registry.entries().iter().filter_map(unused).collect();
-    // Switching one on is the smaller step.
-    found.sort_by_key(|unused| matches!(unused, Unused::OtherSystem { .. }));
+    let entries = inventory.local_registry.entries();
+    let mut found: Vec<Unused> = entries.iter().filter_map(unused).collect();
+    // The list EmuWiz chose for this system first; then the smaller step.
+    found.sort_by_key(|unused| (!unused.downloaded, unused.why != NotUsed::SwitchedOff));
     found.into_iter().next()
 }
 
@@ -381,7 +392,7 @@ impl State {
             let result = load().map(|inputs| {
                 let rows = list_installed_catalogues(inputs.inventory.inputs());
                 let matches = header_matches(&inputs);
-                let unused = unused_catalogue(&inputs.inventory.local_registry, &platform);
+                let unused = unused_catalogue(&inputs.inventory, &platform);
                 (inputs, rows, matches, unused)
             });
             let _ = sender.send(Message::Catalogues(result));

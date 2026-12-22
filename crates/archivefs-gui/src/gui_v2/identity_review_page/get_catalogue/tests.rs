@@ -133,6 +133,7 @@ fn check(context: &egui::Context, app: &mut App, lists: &[Listed]) {
     let mut registry = DatSourceRegistry::new();
     for (file, header, system, enabled) in lists {
         let path = folder.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let tosec = if header.contains(" - Games - [") {
             "<category>TOSEC</category><homepage>TOSEC</homepage>"
         } else {
@@ -153,7 +154,7 @@ fn check(context: &egui::Context, app: &mut App, lists: &[Listed]) {
         .unwrap();
         let mut entry = DatSourceEntry::new(
             registry.suggest_id(&path),
-            file.to_string(),
+            path.file_name().unwrap().to_string_lossy().into_owned(),
             path,
             DatSourceKind::File,
         );
@@ -224,7 +225,10 @@ fn a_check_that_finds_no_catalogue_for_the_system_offers_to_get_one() {
 /// The header of the list EmuWiz downloads.
 const X68000_GAMES: &str = "Sharp - X68000";
 
-/// This system's own list is installed but not used: getting it again would
+/// Where EmuWiz keeps a list it downloaded.
+const OWN: &str = "managed/custom/libretro-x68000/objects/own.dat";
+
+/// The list EmuWiz downloaded is installed but not used: getting it again would
 /// change nothing, so the page says why and opens the list instead.
 #[test]
 fn a_check_whose_only_catalogue_is_not_used_says_why() {
@@ -234,12 +238,31 @@ fn a_check_whose_only_catalogue_is_not_used_says_why() {
         (Some("Commodore 64"), true, "it is set to Commodore 64"),
         (Some("Commodore 64"), false, "it is set to Commodore 64"),
     ] {
-        let own = ("own.dat", X68000_GAMES, system, enabled);
+        let own = (OWN, X68000_GAMES, system, enabled);
         let strings = checked_with(DOWNLOADED, &[C64, own]);
         assert!(strings.contains("“own.dat” covers this"), "{strings}");
         assert!(strings.contains(why), "{system:?} {enabled}: {strings}");
         assert!(strings.contains(OPEN_CATALOGUES), "{strings}");
         assert!(strings.contains(CHECK_NOW), "{strings}");
+        assert!(!strings.contains(&get_label(DOWNLOADED)), "{strings}");
+    }
+}
+
+/// A switched-off list from the person's own TOSEC pack, for another disk
+/// format than the game: that one is named, and the download stays possible.
+#[test]
+fn a_switched_off_list_of_the_persons_own_leaves_the_download_beside_it() {
+    let hdm = "Sharp X68000 - Games - [HDM]";
+    for system in [Some(DOWNLOADED), None] {
+        let pack = ("hdm.dat", hdm, system, false);
+        let strings = checked_with(DOWNLOADED, &[C64, pack]);
+        assert!(strings.contains("“hdm.dat” covers this"), "{strings}");
+        assert!(strings.contains(OPEN_CATALOGUES), "{strings}");
+        assert!(strings.contains(&get_label(DOWNLOADED)), "{strings}");
+        // With EmuWiz's own list there as well, that one is named instead.
+        let own = (OWN, X68000_GAMES, None, false);
+        let strings = checked_with(DOWNLOADED, &[pack, own]);
+        assert!(strings.contains("“own.dat” covers this"), "{strings}");
         assert!(!strings.contains(&get_label(DOWNLOADED)), "{strings}");
     }
 }
@@ -293,6 +316,7 @@ fn a_downloaded_file_that_is_gone_is_said_with_the_import_beside_it() {
     let strings = shown(&context, &mut app);
     assert!(strings.contains("no longer on this computer"), "{strings}");
     assert!(strings.contains(&import_label(DOWNLOADED)), "{strings}");
+    assert!(!strings.contains(&get_label(DOWNLOADED)), "{strings}");
 }
 
 /// The answer was about the system the game had then.

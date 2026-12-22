@@ -6,7 +6,7 @@
 use super::super::{
     App,
     dat_auto_update::{CatalogueRun, WAITS_FOR_PAGE, production_catalogues},
-    game_dat_check::{self, Finding, Stage, Target, Unused},
+    game_dat_check::{self, Finding, NotUsed, Stage, Target, Unused},
     identity_review::{Review, ReviewState},
     library::Game,
 };
@@ -28,6 +28,8 @@ pub(in crate::gui_v2) struct State {
     uncovered: Option<Said<Uncovered>>,
     /// The game whose list turned out to be in the catalogue list already.
     in_list_before: Option<i64>,
+    /// The game whose list was downloaded before, but whose file is gone.
+    file_gone: Option<Said<()>>,
 }
 
 /// Something said about a game as the system it had then: once it is moved to
@@ -49,7 +51,8 @@ enum Uncovered {
     /// There is no list of this system: one can be got.
     NoList,
     /// There is one that is not used; that is changed in DAT Catalogues.
-    ListNotUsed,
+    /// Another one can be got where that would be a different list.
+    ListNotUsed { get_another: bool },
 }
 
 /// Whether a list that was asked for is new in the catalogue list.
@@ -76,11 +79,12 @@ const NOT_COVERED: &str = "No catalogue that is ready covers this system, so not
 const CANNOT_BE_USED: &str = "The catalogue for this system is already in your list, but it cannot be used as it is, so nothing was checked. Look at it in DAT Catalogues.";
 
 fn unused_note(unused: &Unused) -> String {
-    match unused {
-        Unused::SwitchedOff { name } => format!(
+    let name = &unused.name;
+    match &unused.why {
+        NotUsed::SwitchedOff => format!(
             "“{name}” covers this system but is switched off, so nothing was checked. Switch it on in DAT Catalogues to use it."
         ),
-        Unused::OtherSystem { name, system } => format!(
+        NotUsed::OtherSystem(system) => format!(
             "“{name}” covers this system and is already installed, but it is set to {system}, so nothing was checked. Change its system in DAT Catalogues to use it."
         ),
     }
@@ -221,9 +225,23 @@ impl App {
             )
             .clicked()
         };
-        if uncovered == Some(Uncovered::ListNotUsed) {
+        let file_gone =
+            matches!(&self.review.get_catalogue.file_gone, Some(gone) if gone.holds_for(&target));
+        let provider = downloadable(platform);
+        let terms = |ui: &mut egui::Ui, provider: &str| {
+            ui.small(format!(
+                "Downloads the {provider} list from libretro-database (CC-BY-SA-4.0). Then only this game's file is read; it is never changed. If the list verifies it, EmuWiz uses it for {platform} from now on."
+            ));
+        };
+        let mut get = false;
+        if let Some(Uncovered::ListNotUsed { get_another }) = uncovered {
             if bright(ui, OPEN_CATALOGUES.into()) {
                 self.open_identification_data(id, &game.platform);
+            }
+            if let Some(provider) = provider.filter(|_| get_another && !file_gone) {
+                let button = egui::Button::new(get_label(platform));
+                get = ui.add_enabled(free, button).clicked();
+                terms(ui, provider);
             }
         } else if !missing && uncovered.is_none() {
             if bright(ui, CHECK_NOW.into()) {
@@ -232,14 +250,11 @@ impl App {
             ui.small(format!(
                 "Only this game's file is read; it is never changed. If a catalogue verifies it and names {platform} itself, EmuWiz uses it for {platform} from now on, unless you took it off that system before."
             ));
-        } else if let Some(provider) = downloadable(platform) {
-            if bright(ui, get_label(platform)) && !cfg!(test) {
-                let platform = platform.to_string();
-                self.start_get_catalogue(id, move || production_catalogues(Some(&platform)));
+        } else if let Some(provider) = provider {
+            if !file_gone {
+                get = bright(ui, get_label(platform));
+                terms(ui, provider);
             }
-            ui.small(format!(
-                "Downloads the {provider} list from libretro-database (CC-BY-SA-4.0). Then only this game's file is read; it is never changed. If the list verifies it, EmuWiz uses it for {platform} from now on."
-            ));
             if ui.button(import_label(platform)).clicked() {
                 self.open_identification_data(id, &game.platform);
             }
@@ -253,6 +268,10 @@ impl App {
             if let Some(link) = support.source_link {
                 ui.hyperlink_to("Open the provider's download page", link);
             }
+        }
+        if get && !cfg!(test) {
+            let platform = platform.to_string();
+            self.start_get_catalogue(id, move || production_catalogues(Some(&platform)));
         }
         // A catalogue may have been added or changed since.
         if uncovered.is_some() && ui.add_enabled(free, egui::Button::new(CHECK_NOW)).clicked() {
@@ -288,16 +307,21 @@ impl App {
     }
 
     fn say_about(&mut self, id: i64, what: String) {
+        self.review.get_catalogue.note = Some(self.said_now(id, what));
+    }
+
+    /// `what`, about game `id` as the system it has now.
+    fn said_now<T>(&self, id: i64, what: T) -> Said<T> {
         let platform = self
             .library
             .game(id)
             .map(|game| Target::of(game).platform)
             .unwrap_or_default();
-        self.review.get_catalogue.note = Some(Said {
+        Said {
             game: id,
             platform,
             what,
-        });
+        }
     }
 
     /// The list this game's page asked for is in the catalogue list, or not:
@@ -337,7 +361,12 @@ impl App {
                     self.enter_catalogues_for_game(id, report.added);
                     context.request_repaint();
                 }
-                run => self.say_about(id, failure(&run)),
+                run => {
+                    if matches!(&run, Ok(report) if !report.gone.is_empty()) {
+                        self.review.get_catalogue.file_gone = Some(self.said_now(id, ()));
+                    }
+                    self.say_about(id, failure(&run));
+                }
             }
         }
         let Some(id) = self.game_dat_check.take_ended_by_itself() else {
@@ -363,8 +392,16 @@ impl App {
             Stage::Failed(error) => Some(about(error.clone())),
             Stage::Choose => {
                 let (what, text) = match &self.game_dat_check.unused {
-                    Some(unused) => (Uncovered::ListNotUsed, unused_note(unused)),
-                    None if was_in_list => (Uncovered::ListNotUsed, CANNOT_BE_USED.into()),
+                    Some(unused) => (
+                        Uncovered::ListNotUsed {
+                            get_another: !unused.downloaded && !was_in_list,
+                        },
+                        unused_note(unused),
+                    ),
+                    None if was_in_list => (
+                        Uncovered::ListNotUsed { get_another: false },
+                        CANNOT_BE_USED.into(),
+                    ),
                     None => (Uncovered::NoList, NOT_COVERED.into()),
                 };
                 state.uncovered = Some(Said {
