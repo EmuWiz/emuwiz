@@ -1518,7 +1518,14 @@ impl App {
         }
     }
     /// "Copy this save to this computer": one copy at a time.
-    fn start_save_local_copy(&mut self, original: std::path::PathBuf, folder: std::path::PathBuf) {
+    /// `remember`: keep the copy as this save's working copy. Off for a save
+    /// listed only by its file name, whose copy claims no owner.
+    fn start_save_local_copy(
+        &mut self,
+        original: std::path::PathBuf,
+        folder: std::path::PathBuf,
+        remember: bool,
+    ) {
         let copy = &mut self.saves_states.snapshots.local_copy;
         if copy.job.is_some() {
             return;
@@ -1531,11 +1538,13 @@ impl App {
         copy.job = Some(id);
         copy.original = Some(original.clone());
         copy.result = None;
+        copy.untied = !remember;
         let records = self
             .saves_states
             .snapshots
             .root
             .as_deref()
+            .filter(|_| remember)
             .map(archivefs_core::save_storage_guard::working_copy_root_beside);
         if !self.send(
             id,
@@ -1583,6 +1592,24 @@ impl App {
     /// Records how a save, card or snapshot step ended. A refused or failed
     /// step is "Needs attention" in Activity and Home, never a green
     /// "Finished": the message is what the person was shown inline.
+    fn start_untied_check(
+        &mut self,
+        saves: Vec<(
+            archivefs_core::persistent_state_inventory::StateEmulator,
+            std::path::PathBuf,
+        )>,
+        key: (i64, u64),
+    ) {
+        let id = self.activity.queue(
+            "Checking saves EmuWiz has not tied to this game",
+            Route::Section(Section::Saves),
+            false,
+        );
+        self.saves_states.snapshots.untied.job = Some(id);
+        if !self.send(id, Command::UntiedSaveCheck { saves, key }) {
+            self.saves_states.snapshots.untied.job = None;
+        }
+    }
     fn settle_save_step(&mut self, id: u64, message: String, ok: bool) {
         if ok {
             self.activity.finish(id, message, None);
@@ -3059,6 +3086,10 @@ impl App {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
+                                }
+                                Payload::UntiedSaveCheck { checked, key } => {
+                                    save_snapshots::untied_received(self, id, key, checked);
+                                    self.activity.finish(id, "Checked".into(), None);
                                 }
                                 Payload::SaveLocalCopy { original, result } => {
                                     let (message, ok) = save_snapshots::local_copy_received(
