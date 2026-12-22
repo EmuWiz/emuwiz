@@ -571,6 +571,13 @@ pub fn second_pad_availability(version: Option<Version>) -> Result<(), String> {
 struct Record {
     ini_path: PathBuf,
     backup: PathBuf,
+    /// SHA-256 of the backup, so a changed backup is never restored unchecked.
+    #[serde(default)]
+    backup_sha256: String,
+    /// The program of the PCSX2 copy this file belongs to, for the running
+    /// check when Undo is asked for after another copy was chosen.
+    #[serde(default)]
+    program: Option<PathBuf>,
     changes: Vec<Change>,
     section_created: bool,
     /// SHA-256 of the file exactly as Apply left it. The file itself is never
@@ -629,17 +636,28 @@ fn save_journal(path: &Path, j: &Journal) -> Result<(), String> {
 /// Settings files EmuWiz has changed and not yet undone, newest first. After
 /// the player picks another PCSX2 in Emulator Setup, the earlier copy's change
 /// is still listed here so Undo can reach it.
-pub fn undoable_files(stores: &Pcsx2Stores) -> Vec<PathBuf> {
+pub fn undoable_files(stores: &Pcsx2Stores) -> Vec<Undoable> {
     let Ok(j) = load_journal(&journal_path(stores)) else {
         return Vec::new();
     };
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<Undoable> = Vec::new();
     for e in j.entries.iter().rev() {
-        if !out.contains(&e.ini_path) {
-            out.push(e.ini_path.clone());
+        if !out.iter().any(|u| u.ini == e.ini_path) {
+            out.push(Undoable {
+                ini: e.ini_path.clone(),
+                program: e.program.clone(),
+            });
         }
     }
     out
+}
+
+/// A settings file with a change that can still be undone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undoable {
+    pub ini: PathBuf,
+    /// The program of the PCSX2 copy it belongs to, if it was recorded.
+    pub program: Option<PathBuf>,
 }
 
 pub fn can_undo(stores: &Pcsx2Stores, ini_path: &Path) -> bool {
@@ -663,6 +681,18 @@ pub struct ApplyReport {
 pub fn apply(
     stores: &Pcsx2Stores,
     ini_path: &Path,
+    changes: &[Change],
+    run_state: &dyn Fn() -> RunState,
+) -> Result<ApplyReport, String> {
+    apply_with_program(stores, ini_path, None, changes, run_state)
+}
+
+/// [`apply`], recording the program of the PCSX2 copy so a later Undo can run
+/// the right running check even after another copy was chosen.
+pub fn apply_with_program(
+    stores: &Pcsx2Stores,
+    ini_path: &Path,
+    program: Option<&Path>,
     changes: &[Change],
     run_state: &dyn Fn() -> RunState,
 ) -> Result<ApplyReport, String> {
@@ -723,25 +753,25 @@ pub fn apply(
     let jpath = journal_path(stores);
     let mut journal = load_journal(&jpath)?;
     let journal_before = journal.entries.clone();
-    // Undo only ever takes back the latest Apply on a file, so only that
-    // Apply's backup is kept (each backup is a whole settings file).
-    let older: Vec<PathBuf> = journal
-        .entries
-        .iter()
-        .filter(|e| e.ini_path == ini_path)
-        .map(|e| e.backup.clone())
-        .collect();
-    journal.entries.retain(|e| e.ini_path != ini_path);
+    // Every Apply keeps its own record and backup until it has been undone:
+    // Undo takes them back newest first. Backups are whole settings files, so
+    // they live in a private folder (see `private_dir`).
     journal.entries.push(Record {
         ini_path: ini_path.to_path_buf(),
         backup: backup.clone(),
+        backup_sha256: sha256_hex(&original),
+        program: program.map(Path::to_path_buf),
         changes: changes.to_vec(),
         section_created: !section_existed,
         written_sha256: sha256_hex(&text),
         at_unix: now(),
     });
     let excess = journal.entries.len().saturating_sub(MAX_JOURNAL_ENTRIES);
-    journal.entries.drain(..excess);
+    for dropped in journal.entries.drain(..excess) {
+        if dropped.backup.starts_with(&stores.backups) {
+            let _ = fs::remove_file(&dropped.backup);
+        }
+    }
     save_journal(&jpath, &journal)?;
     // Ask again just before the write, then read the file again: PCSX2 may
     // have started and saved in between.
@@ -763,11 +793,6 @@ pub fn apply(
         return Err(format!(
             "EmuWiz couldn't write PCSX2's settings file, so nothing was changed ({e})."
         ));
-    }
-    for old in older {
-        if old != backup && old.starts_with(&stores.backups) {
-            let _ = fs::remove_file(old);
-        }
     }
     Ok(ApplyReport {
         written: changes.len(),
@@ -801,6 +826,8 @@ pub struct UndoReport {
     pub left: Vec<String>,
     /// The file went back byte for byte (nothing else had changed).
     pub restored_exactly: bool,
+    /// Something the person should know about how Undo was done.
+    pub note: Option<String>,
 }
 
 /// Takes back the latest Apply. While the file is exactly as Apply left it,
@@ -820,19 +847,40 @@ pub fn undo(
         return Ok(None);
     };
     let record = journal.entries[index].clone();
+    // Ask again, then read the file: PCSX2 may have started in between.
+    require_closed(run_state())?;
     let current =
         current_text(ini_path)?.ok_or("PCSX2's settings file is gone; nothing to undo.")?;
     let mut report = UndoReport {
         restored: Vec::new(),
         left: Vec::new(),
         restored_exactly: false,
+        note: None,
     };
-    require_closed(run_state())?;
+    let mut put_back = false;
     if sha256_hex(&current) == record.written_sha256 {
-        write_atomic(ini_path, &read_text(&record.backup)?)?;
-        report.restored = record.changes.iter().map(|c| c.label.clone()).collect();
-        report.restored_exactly = true;
-    } else {
+        match read_text(&record.backup) {
+            Ok(backup) if sha256_hex(&backup) == record.backup_sha256 => {
+                write_atomic(ini_path, &backup)?;
+                report.restored = record.changes.iter().map(|c| c.label.clone()).collect();
+                report.restored_exactly = true;
+                put_back = true;
+            }
+            Ok(_) => {
+                report.note = Some(
+                    "EmuWiz's backup copy of your settings was changed, so it was not used. Only the buttons EmuWiz set were taken back."
+                        .into(),
+                );
+            }
+            Err(_) => {
+                report.note = Some(
+                    "EmuWiz's backup copy of your settings is missing. Only the buttons EmuWiz set were taken back."
+                        .into(),
+                );
+            }
+        }
+    }
+    if !put_back {
         let mut ini = IniText::parse(&current);
         for c in record.changes.iter().rev() {
             if c.kind == ChangeKind::AddLine {

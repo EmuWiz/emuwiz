@@ -481,11 +481,11 @@ fn the_version_comes_from_the_installation_play_starts_not_a_stale_log() {
     assert_eq!(installation_version(&unnamed, &[]), Some((1, 7, 5000)));
 }
 
-fn pad_lines_only(text: &str) -> String {
-    text.lines()
+/// The text with every line holding an SDL binding removed, line endings kept.
+fn without_sdl_lines(text: &str) -> String {
+    text.split_inclusive('\n')
         .filter(|l| !l.contains("SDL-"))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 #[test]
@@ -569,7 +569,7 @@ fn the_rest_of_the_file_is_untouched_byte_for_byte_comments_included() {
     let changes = plan(&original, 0, Mode::FillMissing).unwrap();
     apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
     let after = fs::read_to_string(&f.ini).unwrap();
-    assert_eq!(pad_lines_only(&after), pad_lines_only(&original));
+    assert_eq!(without_sdl_lines(&after), original);
     assert!(after.starts_with("; EmuWiz test file\n# a comment\n"));
     assert!(after.ends_with("; trailing comment\n"));
 }
@@ -586,7 +586,7 @@ fn a_file_with_mixed_line_endings_stays_as_it_was() {
 }
 
 #[test]
-fn the_journal_never_holds_the_settings_file_and_only_the_latest_backup_is_kept() {
+fn the_journal_never_holds_the_settings_file_and_backups_are_private() {
     let secret_line = "[Achievements]\nToken = not-a-real-value-for-this-test\n";
     let original = format!(
         "{}{secret_line}",
@@ -598,13 +598,9 @@ fn the_journal_never_holds_the_settings_file_and_only_the_latest_backup_is_kept(
     let journal = fs::read_to_string(journal_path(&f.stores)).unwrap();
     assert!(!journal.contains("not-a-real-value-for-this-test"));
     assert!(!journal.contains("[Achievements]"));
-    // A second Apply on the same file keeps one backup, readable only by the player.
-    let now = fs::read_to_string(&f.ini).unwrap();
-    let more = plan_second_pad(&now, 1).unwrap();
-    apply(&f.stores, &f.ini, &more, CLOSED).unwrap();
+    use std::os::unix::fs::PermissionsExt;
     let backups: Vec<_> = fs::read_dir(&f.stores.backups).unwrap().collect();
     assert_eq!(backups.len(), 1);
-    use std::os::unix::fs::PermissionsExt;
     let mode = backups[0]
         .as_ref()
         .unwrap()
@@ -622,15 +618,107 @@ fn the_journal_never_holds_the_settings_file_and_only_the_latest_backup_is_kept(
     assert_eq!(fs::read_dir(&f.stores.backups).unwrap().count(), 0);
 }
 
+/// Replace the keyboard buttons, then add the streaming pad: two Undos give
+/// the original file back, byte for byte.
 #[test]
-fn undo_still_reaches_a_change_made_to_an_earlier_copy() {
+fn two_applies_then_two_undos_give_the_original_back_byte_for_byte() {
+    let original = keyboard_pad();
+    let f = fx(&original);
+    let first = plan(&original, 0, Mode::ReplaceKeyboard).unwrap();
+    apply(&f.stores, &f.ini, &first, CLOSED).unwrap();
+    let mid = fs::read_to_string(&f.ini).unwrap();
+    let second = plan_second_pad(&mid, 1).unwrap();
+    apply(&f.stores, &f.ini, &second, CLOSED).unwrap();
+    assert_eq!(fs::read_dir(&f.stores.backups).unwrap().count(), 2);
+    assert!(
+        undo(&f.stores, &f.ini, CLOSED)
+            .unwrap()
+            .unwrap()
+            .restored_exactly
+    );
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), mid);
+    assert!(
+        undo(&f.stores, &f.ini, CLOSED)
+            .unwrap()
+            .unwrap()
+            .restored_exactly
+    );
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+    assert_eq!(fs::read_dir(&f.stores.backups).unwrap().count(), 0);
+}
+
+#[test]
+fn a_missing_backup_is_said_and_the_buttons_are_still_taken_back() {
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    let r = apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    fs::remove_file(&r.backup).unwrap();
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(!u.restored_exactly);
+    assert!(u.note.unwrap().contains("missing"));
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+#[test]
+fn a_changed_backup_is_never_restored_unchecked() {
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    let r = apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    fs::write(&r.backup, "[Pad1]\nType = None\n").unwrap();
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(!u.restored_exactly);
+    assert!(u.note.unwrap().contains("changed"));
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+#[test]
+fn undo_reads_the_file_again_after_its_second_check() {
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let ini = f.ini.clone();
+    let u = undo(&f.stores, &f.ini, &|| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            // PCSX2 started, saved a new setting and closed again.
+            let t = fs::read_to_string(&ini).unwrap();
+            fs::write(&ini, t.replace("Deadzone = 0.25", "Deadzone = 0.5")).unwrap();
+        }
+        RunState::Stopped
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!u.restored_exactly);
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(after.contains("Deadzone = 0.5"));
+    assert!(!after.contains("Cross = SDL-0/FaceSouth"));
+}
+
+#[test]
+fn undo_still_reaches_a_change_made_to_an_earlier_copy_and_knows_its_program() {
     let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
     let earlier = fx(&original);
     let changes = plan(&original, 0, Mode::FillMissing).unwrap();
-    apply(&earlier.stores, &earlier.ini, &changes, CLOSED).unwrap();
-    let other_ini = earlier.dir.path().join("other/PCSX2.ini");
-    assert_eq!(undoable_files(&earlier.stores), vec![earlier.ini.clone()]);
-    assert_ne!(other_ini, earlier.ini);
+    let program = PathBuf::from("/apps/pcsx2/pcsx2.AppImage");
+    apply_with_program(
+        &earlier.stores,
+        &earlier.ini,
+        Some(&program),
+        &changes,
+        CLOSED,
+    )
+    .unwrap();
+    assert_eq!(
+        undoable_files(&earlier.stores),
+        vec![Undoable {
+            ini: earlier.ini.clone(),
+            program: Some(program)
+        }]
+    );
     assert!(
         undo(&earlier.stores, &earlier.ini, CLOSED)
             .unwrap()

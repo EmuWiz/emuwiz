@@ -114,7 +114,8 @@ pub fn play_installation() -> Result<PlayInstallation, String> {
         launchable(&roots)?,
         crate::emulator_install_choice::get("pcsx2").as_ref(),
     )?;
-    shared(mine, installation_by_profile("pcsx2", &mine.profile_id))
+    let answer = installation_by_profile("pcsx2", &mine.profile_id);
+    shared(mine, answer)
 }
 
 /// Combine the copy chosen above with the shared answer about it. `Exact`

@@ -29,9 +29,8 @@ struct View {
     ini: PathBuf,
     /// The chosen copy's settings folder when this was read.
     dir: PathBuf,
-    loaded: std::time::Instant,
     /// Files EmuWiz changed on a PCSX2 copy that is no longer the chosen one.
-    other_undo: Vec<PathBuf>,
+    other_undo: Vec<controller::Undoable>,
     /// The chosen copy's program when it is a plain program (not a Flatpak).
     program: Option<PathBuf>,
     text: Option<String>,
@@ -62,6 +61,28 @@ pub(super) struct ControllerState {
     rx: Option<Receiver<Message>>,
     /// Set by the "Open Emulator Setup" button; the page drains it next frame.
     pub(super) open_setup: bool,
+    loaded_at: Option<std::time::Instant>,
+}
+
+impl ControllerState {
+    /// A read or a change is under way: nothing else may start.
+    fn busy(&self) -> bool {
+        self.working || self.loading
+    }
+}
+
+const REREAD: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether to read the settings now: only while the section is open, once
+/// at a time, the first time and then every few seconds (the player may have
+/// chosen another PCSX2 in Emulator Setup and come back to this same game).
+fn load_due(state: &ControllerState, open: bool, now: std::time::Instant) -> bool {
+    open && state.rx.is_none()
+        && !state.busy()
+        && (state.view.is_none()
+            || state
+                .loaded_at
+                .is_none_or(|t| now.duration_since(t) >= REREAD))
 }
 
 pub(super) fn applies_to_platform(platform: &str) -> bool {
@@ -116,10 +137,9 @@ fn load() -> Result<View, String> {
         can_undo: controller::can_undo(&stores()?, &ini),
         label: found.label(),
         dir: found.config_dir.clone(),
-        loaded: std::time::Instant::now(),
         other_undo: controller::undoable_files(&stores()?)
             .into_iter()
-            .filter(|p| *p != ini)
+            .filter(|u| u.ini != ini)
             .collect(),
         program: (found.installation_type != Pcsx2InstallationType::FlatpakUser
             && found.installation_type != Pcsx2InstallationType::FlatpakSystem)
@@ -154,9 +174,15 @@ fn poll(state: &mut ControllerState) {
             state.loading = false;
             state.view = Some(view);
             state.rx = None;
+            state.loaded_at = Some(std::time::Instant::now());
+            // The copy, or the file, may have changed: never keep a preview
+            // made from the old one.
+            state.plan = None;
+            state.second_plan = None;
         }
         Ok(Message::Done(result)) => {
             state.working = false;
+            state.loading = false;
             state.rx = None;
             state.plan = None;
             state.second_plan = None;
@@ -217,23 +243,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64)
         };
     }
     poll(state);
-    if state.view.is_none() && !state.loading && state.rx.is_none() {
-        state.loading = true;
-        spawn(state, ui.ctx(), || Message::Loaded(load()));
-    }
-    // Read again now and then: the player may have chosen another PCSX2 in
-    // Emulator Setup and come back to this same game.
-    if let Some(Ok(view)) = &state.view {
-        const REREAD: std::time::Duration = std::time::Duration::from_secs(5);
-        if state.rx.is_none() && !state.working && view.loaded.elapsed() >= REREAD {
-            state.loading = true;
-            spawn(state, ui.ctx(), || Message::Loaded(load()));
-        } else {
-            ui.ctx().request_repaint_after(REREAD);
-        }
-    }
     ui.add_space(crate::ui::theme::SPACE_SM);
-    egui::CollapsingHeader::new("Controller")
+    let header = egui::CollapsingHeader::new("Controller")
         .id_salt(("v2_pcsx2_controller", game_id))
         .default_open(false)
         .show(ui, |ui| match state.view.clone() {
@@ -251,6 +262,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64)
             }
             Some(Ok(view)) => body(ui, state, &view),
         });
+    let open = header.body_returned.is_some();
+    if load_due(state, open, std::time::Instant::now()) {
+        state.loading = true;
+        spawn(state, ui.ctx(), || Message::Loaded(load()));
+    } else if open {
+        ui.ctx().request_repaint_after(REREAD);
+    }
 }
 
 fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
@@ -328,7 +346,7 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     if view.can_undo {
         ui.add_space(4.0);
         if ui
-            .add_enabled(!state.working, egui::Button::new("Undo controller setup"))
+            .add_enabled(!state.busy(), egui::Button::new("Undo controller setup"))
             .clicked()
         {
             state.working = true;
@@ -344,15 +362,18 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         ui.add_space(4.0);
         if ui
             .add_enabled(
-                !state.working,
+                !state.busy(),
                 egui::Button::new("Undo on the PCSX2 you used before"),
             )
-            .on_hover_text(earlier.display().to_string())
+            .on_hover_text(earlier.ini.display().to_string())
             .clicked()
         {
             state.working = true;
-            let ini = earlier.clone();
-            spawn(state, ui.ctx(), move || Message::Done(run_undo(&ini, None)));
+            let ini = earlier.ini.clone();
+            let program = earlier.program.clone();
+            spawn(state, ui.ctx(), move || {
+                Message::Done(run_undo(&ini, program.as_deref()))
+            });
         }
     }
     ui.add(
@@ -461,7 +482,7 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                 .wrap(),
             );
             if ui
-                .add_enabled(!state.working, egui::Button::new("Apply to all PS2 games"))
+                .add_enabled(!state.busy(), egui::Button::new("Apply to all PS2 games"))
                 .clicked()
             {
                 state.working = true;
@@ -480,7 +501,14 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
 /// may have chosen another one in Emulator Setup since. Looked up again on the
 /// worker, right before anything is written.
 fn same_copy(shown: &std::path::Path) -> Result<(), String> {
-    let now = ps2_style::installation()?;
+    same_copy_as(shown, ps2_style::installation())
+}
+
+fn same_copy_as(
+    shown: &std::path::Path,
+    now: Result<archivefs_core::apollo::pcsx2::installation::PlayInstallation, String>,
+) -> Result<(), String> {
+    let now = now?;
     if now.config_dir == shown {
         Ok(())
     } else {
@@ -495,7 +523,9 @@ fn run_apply(
     changes: &[Change],
 ) -> Result<String, String> {
     same_copy(dir)?;
-    let report = controller::apply(&stores()?, ini, changes, &|| pcsx2_run_state(program))?;
+    let report = controller::apply_with_program(&stores()?, ini, program, changes, &|| {
+        pcsx2_run_state(program)
+    })?;
     Ok(format!(
         "Done: {} setting(s) added. A backup is kept, and you can Undo.",
         report.written
@@ -503,7 +533,17 @@ fn run_apply(
 }
 
 fn run_undo(ini: &std::path::Path, program: Option<&std::path::Path>) -> Result<String, String> {
-    match controller::undo(&stores()?, ini, &|| pcsx2_run_state(program))? {
+    let undone = controller::undo(&stores()?, ini, &|| pcsx2_run_state(program))?;
+    let note = undone
+        .as_ref()
+        .and_then(|r| r.note.clone())
+        .map(|n| format!(" {n}"))
+        .unwrap_or_default();
+    undone_text(undone).map(|text| format!("{text}{note}"))
+}
+
+fn undone_text(undone: Option<controller::UndoReport>) -> Result<String, String> {
+    match undone {
         None => Ok("Nothing to undo.".into()),
         Some(r) if r.restored_exactly => {
             Ok("Undone: PCSX2's settings are exactly as they were.".into())
@@ -640,7 +680,7 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                         .wrap(),
                     );
                     if ui
-                        .add_enabled(!state.working, egui::Button::new("Also work while streaming"))
+                        .add_enabled(!state.busy(), egui::Button::new("Also work while streaming"))
                         .clicked()
                     {
                         state.working = true;
@@ -663,4 +703,90 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                 .wrap(),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archivefs_core::apollo::pcsx2::installation::PlayInstallation;
+    use archivefs_core::launch::installation::LaunchInstallation;
+    use std::time::{Duration, Instant};
+
+    fn installation(dir: &str) -> PlayInstallation {
+        PlayInstallation {
+            profile_id: "p".into(),
+            installation_type: Pcsx2InstallationType::Native,
+            config_dir: PathBuf::from(dir),
+            executable: PathBuf::from("/apps/pcsx2"),
+            installation: LaunchInstallation::Native,
+        }
+    }
+
+    #[test]
+    fn a_write_is_refused_when_the_chosen_copy_changed() {
+        let shown = std::path::Path::new("/cfg/old");
+        assert!(same_copy_as(shown, Ok(installation("/cfg/old"))).is_ok());
+        let e = same_copy_as(shown, Ok(installation("/cfg/new"))).unwrap_err();
+        assert!(e.contains("different PCSX2"), "{e}");
+        let e = same_copy_as(
+            shown,
+            Err("Choose which PCSX2 to use in Emulator Setup.".into()),
+        )
+        .unwrap_err();
+        assert!(e.contains("Choose which PCSX2"), "{e}");
+    }
+
+    #[test]
+    fn an_error_view_is_read_again_but_only_while_the_section_is_open() {
+        let now = Instant::now();
+        let mut state = ControllerState {
+            view: Some(Err("Choose which PCSX2 to use in Emulator Setup.".into())),
+            loaded_at: Some(now),
+            ..ControllerState::default()
+        };
+        let later = now + REREAD + Duration::from_secs(1);
+        assert!(load_due(&state, true, later));
+        assert!(!load_due(&state, false, later), "closed section: no read");
+        assert!(!load_due(&state, true, now), "not before the interval");
+        state.loading = true;
+        assert!(!load_due(&state, true, later), "one read at a time");
+        state.loading = false;
+        state.working = true;
+        assert!(!load_due(&state, true, later), "not while a change runs");
+    }
+
+    #[test]
+    fn a_finished_read_clears_the_old_previews_and_never_leaves_loading_set() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = ControllerState {
+            loading: true,
+            plan: Some((0, Mode::FillMissing, Ok(Vec::new()))),
+            second_plan: Some((1, Ok(Vec::new()))),
+            rx: Some(rx),
+            ..ControllerState::default()
+        };
+        tx.send(Message::Loaded(Err("x".into()))).unwrap();
+        poll(&mut state);
+        assert!(!state.loading && state.plan.is_none() && state.second_plan.is_none());
+        assert!(state.loaded_at.is_some());
+        // A change that finishes while a read was started also ends loading.
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.loading = true;
+        state.working = true;
+        state.rx = Some(rx);
+        tx.send(Message::Done(Ok("done".into()))).unwrap();
+        poll(&mut state);
+        assert!(!state.loading && !state.working && state.view.is_none());
+    }
+
+    #[test]
+    fn nothing_starts_while_a_read_or_a_change_is_under_way() {
+        let mut state = ControllerState::default();
+        assert!(!state.busy());
+        state.loading = true;
+        assert!(state.busy());
+        state.loading = false;
+        state.working = true;
+        assert!(state.busy());
+    }
 }
