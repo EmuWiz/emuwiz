@@ -661,16 +661,32 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
         // very layout. The same layout is simply used again; a changed one
         // (the library link or the disc sheet changed since) would replace
         // links a running program still reads, so it is refused instead.
-        if !previous.is_empty()
-            && planned.iter().any(|new| !previous.contains(new))
-            && layout_in_use(&dir)
-        {
-            return Err(
-                "This game's disc is still in use by a program that is running, and the game's \
-                 files have changed since it started. Close the emulator, then try again; \
-                 nothing was changed."
-                    .into(),
-            );
+        // Any difference counts: an entry that is new or made differently, and
+        // also an entry that is no longer planned (a disc sheet edited to name
+        // fewer files drops links a running program may still read).
+        let changed = planned.iter().any(|new| !previous.contains(new))
+            || previous.iter().any(|old| !planned.contains(old));
+        if !previous.is_empty() && changed {
+            match layout_use(&dir) {
+                Use::No => {}
+                Use::Provably => {
+                    return Err(
+                        "This game's disc is still in use by a program that is running, and the \
+                         game's files have changed since it started. Close the emulator, then \
+                         try again; nothing was changed."
+                            .into(),
+                    );
+                }
+                Use::CannotTell => {
+                    return Err(
+                        "EmuWiz can't be sure that no program still uses this game's disc, and \
+                         the game's files have changed since it started. Close the emulator if \
+                         it is open, and any Flatpak apps started since, then try again. \
+                         Nothing was changed."
+                            .into(),
+                    );
+                }
+            }
         }
         // What was recorded before stays unless this layout names it again
         // the same way. A name that is now made differently (another link
@@ -924,15 +940,42 @@ fn retire_dir(dir: &Path, entries: &[ManagedEntry], report: &mut RetireReport) {
 /// the layout was first made: it cannot have been launched with it. When
 /// that is doubtful, it counts.
 fn layout_in_use(dir: &Path) -> bool {
-    layouts_in_use(&[dir]).first().copied().unwrap_or(true)
+    layout_use(dir) != Use::No
+}
+
+/// What the look at the processes found for one layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    /// No program uses it.
+    No,
+    /// A program provably uses it: it has a file open in it, its working
+    /// folder in it, or its command line names it.
+    Provably,
+    /// Nothing proves it, but it cannot be ruled out (a program or sandbox
+    /// that could not be looked into, or a scan that did not finish).
+    CannotTell,
+}
+
+fn layout_use(dir: &Path) -> Use {
+    layouts_use(&[dir])
+        .first()
+        .copied()
+        .unwrap_or(Use::CannotTell)
 }
 
 /// One scan over the processes for all the given layouts together.
 fn layouts_in_use(dirs: &[&Path]) -> Vec<bool> {
+    layouts_use(dirs)
+        .into_iter()
+        .map(|u| u != Use::No)
+        .collect()
+}
+
+fn layouts_use(dirs: &[&Path]) -> Vec<Use> {
     // SAFETY: a plain system call without arguments.
     let euid = unsafe { libc::geteuid() };
     let probes: Vec<LayoutProbe> = dirs.iter().map(|dir| LayoutProbe::of(dir)).collect();
-    layouts_in_use_within(proc_root(), probes, std::process::id(), euid, SCAN_LIMIT)
+    layouts_use_within(proc_root(), probes, std::process::id(), euid, SCAN_LIMIT)
 }
 
 /// How long the look at the processes may take. One stuck entry (a program
@@ -954,6 +997,20 @@ fn layouts_in_use_within(
     euid: u32,
     limit: std::time::Duration,
 ) -> Vec<bool> {
+    layouts_use_within(proc_root, probes, own_pid, euid, limit)
+        .into_iter()
+        .map(|u| u != Use::No)
+        .collect()
+}
+
+/// [`layouts_in_use_within`], saying also whether each use is proven.
+fn layouts_use_within(
+    proc_root: PathBuf,
+    probes: Vec<LayoutProbe>,
+    own_pid: u32,
+    euid: u32,
+    limit: std::time::Duration,
+) -> Vec<Use> {
     use std::sync::atomic::{AtomicBool, Ordering};
     /// Scans given up on, by process folder, with whether each has ended.
     static GIVEN_UP: std::sync::Mutex<Vec<(PathBuf, std::sync::Arc<AtomicBool>)>> =
@@ -963,7 +1020,7 @@ fn layouts_in_use_within(
         let mut given_up = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
         given_up.retain(|(_, ended)| !ended.load(Ordering::Acquire));
         if given_up.iter().any(|(root, _)| *root == proc_root) {
-            return vec![true; count];
+            return vec![Use::CannotTell; count];
         }
     }
     let ended = std::sync::Arc::new(AtomicBool::new(false));
@@ -974,13 +1031,13 @@ fn layouts_in_use_within(
             let ended = std::sync::Arc::clone(&ended);
             let root = proc_root.clone();
             move || {
-                let answer = layouts_in_use_in(&root, &probes, own_pid, euid);
+                let answer = layouts_use_in(&root, &probes, own_pid, euid);
                 ended.store(true, Ordering::Release);
                 let _ = sender.send(answer);
             }
         });
     if spawned.is_err() {
-        return vec![true; count];
+        return vec![Use::CannotTell; count];
     }
     receiver.recv_timeout(limit).unwrap_or_else(|_| {
         if !ended.load(Ordering::Acquire) {
@@ -989,7 +1046,7 @@ fn layouts_in_use_within(
                 .unwrap_or_else(|e| e.into_inner())
                 .push((proc_root, ended));
         }
-        vec![true; count]
+        vec![Use::CannotTell; count]
     })
 }
 
@@ -1118,16 +1175,38 @@ fn layouts_in_use_in(
     own_pid: u32,
     euid: u32,
 ) -> Vec<bool> {
-    let mut in_use = vec![false; layouts.len()];
+    layouts_use_in(proc_root, layouts, own_pid, euid)
+        .into_iter()
+        .map(|u| u != Use::No)
+        .collect()
+}
+
+/// What cannot be told is [`Use::CannotTell`] for every layout not already
+/// found to be used for certain.
+fn unsure(found: Vec<Use>) -> Vec<Use> {
+    found
+        .into_iter()
+        .map(|u| {
+            if u == Use::Provably {
+                u
+            } else {
+                Use::CannotTell
+            }
+        })
+        .collect()
+}
+
+fn layouts_use_in(proc_root: &Path, layouts: &[LayoutProbe], own_pid: u32, euid: u32) -> Vec<Use> {
+    let mut in_use = vec![Use::No; layouts.len()];
     let Ok(processes) = fs::read_dir(proc_root) else {
-        return vec![true; layouts.len()];
+        return unsure(in_use);
     };
     for process in processes {
-        if in_use.iter().all(|used| *used) {
+        if in_use.iter().all(|used| *used == Use::Provably) {
             break;
         }
         let Ok(process) = process else {
-            return vec![true; layouts.len()];
+            return unsure(in_use);
         };
         let name = process.file_name();
         let Some(pid) = name
@@ -1140,9 +1219,9 @@ fn layouts_in_use_in(
         match process_user(&base) {
             Ok(Some(user)) if user != euid => continue,
             Ok(Some(_)) => {}
-            Ok(None) => return vec![true; layouts.len()],
+            Ok(None) => return unsure(in_use),
             Err(error) if gone(&error) => continue,
-            Err(_) => return vec![true; layouts.len()],
+            Err(_) => return unsure(in_use),
         }
         // What this program shows about itself.
         let mut doubtful = false;
@@ -1185,7 +1264,7 @@ fn layouts_in_use_in(
         }
         let own = pid.parse::<u32>() == Ok(own_pid);
         for (index, layout) in layouts.iter().enumerate() {
-            if in_use[index] {
+            if in_use[index] == Use::Provably {
                 continue;
             }
             // An open file, working folder or command line inside the layout
@@ -1199,9 +1278,10 @@ fn layouts_in_use_in(
             // counts unless it started before the layout was first made (it
             // cannot then have been launched with it); when that is unknown,
             // it counts.
-            if uses || (doubtful && started_before(proc_root, &base, layout.created) != Some(true))
-            {
-                in_use[index] = true;
+            if uses {
+                in_use[index] = Use::Provably;
+            } else if doubtful && started_before(proc_root, &base, layout.created) != Some(true) {
+                in_use[index] = Use::CannotTell;
             }
         }
     }
