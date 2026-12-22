@@ -2216,12 +2216,25 @@ impl ReadinessSources<'_> {
         }
         // The emulators whose unusable chosen copy holds this game's other
         // routes: only one that would have been its automatic route with a
-        // working copy.
+        // working copy, or the one the player's saved or one-time emulator
+        // choice for this game or system names.
+        let chosen_option: Option<String> = plan.platform_id.as_deref().and_then(|platform| {
+            archivefs_core::launch::launch_choice::effective_choice(
+                platform,
+                plan.game_key.as_deref(),
+                self.readiness.launch_choices.inputs(),
+            )
+            .ok()
+            .flatten()
+            .map(|(_, option_id)| option_id.to_owned())
+        });
         let chosen_leads: Vec<&'static str> = chosen_unusable
             .iter()
             .map(|entry| entry.adapter_id)
             .filter(|&adapter_id| {
-                crate::emulator_setup::chosen_copy::would_lead(
+                chosen_option.as_deref().is_some_and(|option_id| {
+                    option_id.starts_with(&format!("standalone/{adapter_id}/"))
+                }) || crate::emulator_setup::chosen_copy::would_lead(
                     &identity_status,
                     &content,
                     &standalone_profiles,

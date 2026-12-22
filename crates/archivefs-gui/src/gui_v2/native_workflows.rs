@@ -164,6 +164,11 @@ pub(super) struct NativeWorkflows {
     /// Stage B: the next Play is plain, without the cheats ("Play without
     /// cheats"). Consumed by that Play.
     plain_next: bool,
+    /// The game whose "Play once using …" set the in-memory one-time
+    /// emulator choice. It is dropped as soon as that Play has started, was
+    /// refused or stopped waiting, so the next Play asks again; nothing of
+    /// it is ever saved.
+    play_once_for: Option<i64>,
     /// A Play that waited on its card was refused: its game, and the pass.
     card_play_refused: Option<(i64, u64)>,
     /// Scan history read straight from the library database on a background
@@ -753,6 +758,7 @@ impl NativeWorkflows {
             play_check_failed: None,
             copies_changed: None,
             plain_next: false,
+            play_once_for: None,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
@@ -1854,12 +1860,16 @@ impl NativeWorkflows {
             self.app.emulator_readiness.emulator_setup_focus =
                 Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
         }
+        // "Play once using …" on a held game: the other route for this one
+        // launch, as the Launch page's "Use once" does (kept in memory,
+        // never saved), then the ordinary Play with all its checks.
+        let play_once = action == ReadinessAction::PlayOnceInstead && self.start_play_once(game_id);
         if action == ReadinessAction::Play && !self.play_offered(game_id) {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
             self.pending_play = None;
             self.play_asked = None;
-        } else if action == ReadinessAction::Play {
+        } else if action == ReadinessAction::Play || play_once {
             // Play launches. The Launch page is only the fallback for a plan
             // that needs an emulator choice, is blocked, or changed since.
             self.pending_play = Some((game_id, context.cumulative_pass_nr()));
@@ -1867,7 +1877,11 @@ impl NativeWorkflows {
             self.play_asked = Some((game_id, std::time::Instant::now()));
             self.play_check_failed = None;
             self.source_refused = false;
-            match self.try_play(game_id) {
+            let outcome = self.try_play(game_id);
+            if outcome != PlayOutcome::Waiting {
+                self.end_play_once();
+            }
+            match outcome {
                 PlayOutcome::Started => {
                     self.pending_play = None;
                     return None;
@@ -1892,6 +1906,9 @@ impl NativeWorkflows {
                 }
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
+            if self.pending_play.is_none() {
+                self.end_play_once();
+            }
         }
         if action == ReadinessAction::SetUpArcadeVerification {
             self.app.sources_ui.arcade_setup_requested = true;
@@ -1900,6 +1917,37 @@ impl NativeWorkflows {
             crate::mame_folders::request_focus(context);
         }
         route_for_action(action, game_id)
+    }
+
+    /// Sets the in-memory one-time choice of the route "Play once using …"
+    /// names, worked out from the plan on screen (`play_once_choice`).
+    /// Writes nothing: no default, no installation choice, no remembered
+    /// profile. `false` (nothing set) when no other route can start it.
+    fn start_play_once(&mut self, game_id: i64) -> bool {
+        if self.selected_game != Some(game_id) {
+            return false;
+        }
+        let shown = self.shown_launch_input();
+        let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &*shown.input else {
+            return false;
+        };
+        let Some(once) = launch_readiness_summary::play_once_choice(plan) else {
+            return false;
+        };
+        self.app
+            .emulator_readiness
+            .launch_choices
+            .handle(launch_readiness_page::launch_choice::LaunchChoiceAction::UseOnce(once));
+        self.play_once_for = Some(game_id);
+        true
+    }
+
+    /// Drops the one-time choice "Play once using …" set, once its Play has
+    /// started, was refused or stopped waiting: the next Play asks again.
+    fn end_play_once(&mut self) {
+        if self.play_once_for.take().is_some() {
+            self.app.emulator_readiness.launch_choices.once = None;
+        }
     }
 
     /// Mounts or unpacks the disc in the selected game's ZIP and starts it.
@@ -2070,9 +2118,13 @@ impl NativeWorkflows {
         let pass = context.cumulative_pass_nr();
         if !pending_play_is_live(self.pending_play, game_id, pass) {
             self.pending_play = None;
+            self.end_play_once();
             return None;
         }
         let outcome = self.try_play(game_id);
+        if outcome != PlayOutcome::Waiting {
+            self.end_play_once();
+        }
         match outcome {
             PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
             PlayOutcome::Waiting => {
@@ -6471,7 +6523,7 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_setup_journey_tests {
     use super::{
-        LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction, lifecycle_after_forget,
+        LIFECYCLE_AFTER_FORGET, LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction,
         lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
         lifecycle_forget_clears_program, lifecycle_forget_offered, lifecycle_program_after_choice,
         lifecycle_setup_installations, lifecycle_setup_view, lifecycle_use_button,
@@ -6860,10 +6912,13 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
-    /// Before Forget, the card says what Play will then do, worked out with
-    /// the choice removed in memory: one copy left, two copies, none.
+    /// Before Forget, the card says only what is certain: EmuWiz goes back to
+    /// picking automatically. It never counts copies (which copy Play then
+    /// starts is the finders' answer: mGBA or Azahar off `PATH`, opt-in
+    /// Mesen, two copies of one kind), so whatever is installed, chosen or
+    /// gone, the line is the same.
     #[test]
-    fn forget_says_what_play_will_do_afterwards() {
+    fn forget_says_emuwiz_goes_back_to_picking_automatically() {
         let (emulator_id, app_id) = ASSESSED[0];
         let native = choices(
             emulator_id,
@@ -6877,50 +6932,18 @@ mod lifecycle_setup_journey_tests {
                 path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
             },
         );
-        // Two copies: Play will ask.
         let both = native_and_flatpak(emulator_id, app_id);
-        assert_eq!(
-            lifecycle_after_forget(&both, &native),
-            "If you forget this choice, Play will ask you, because there are 2 copies."
-        );
-        // One copy left (the chosen one gone): Play uses it.
         let mut one = native_and_flatpak(emulator_id, app_id);
         one.installations.truncate(1);
-        assert_eq!(
-            lifecycle_after_forget(&one, &gone),
-            format!(
-                "If you forget this choice, Play will then use {}.",
-                native_path(emulator_id).display()
-            )
-        );
-        // A gone choice and nothing installed: nothing to start.
         let mut none = native_and_flatpak(emulator_id, app_id);
         none.installations.clear();
-        assert_eq!(
-            lifecycle_after_forget(&none, &gone),
-            "If you forget this choice, no copy Play can start will be left."
-        );
-        // A Flatpak Play can't start yet is not counted.
-        let mgba = native_and_flatpak("mGBA", "io.mgba.mGBA");
-        let chosen = choices(
-            "mGBA",
-            Choice::Flatpak {
-                app_id: "io.mgba.mGBA".into(),
-            },
-        );
-        assert_eq!(
-            lifecycle_after_forget(&mgba, &chosen),
-            format!(
-                "If you forget this choice, Play will then use {}.",
-                native_path("mGBA").display()
-            )
-        );
-        // The card shows the same line.
-        let text = render(&[both], &native);
-        assert!(
-            text.contains("Play will ask you, because there are 2 copies."),
-            "{text}"
-        );
+        for (projection, chosen) in [(&both, &native), (&one, &gone), (&none, &gone)] {
+            let text = render(std::slice::from_ref(projection), chosen);
+            assert!(text.contains(LIFECYCLE_AFTER_FORGET), "{text}");
+            assert!(!text.contains("If you forget this choice"), "{text}");
+            assert!(!text.contains("Play will then use"), "{text}");
+            assert!(!text.contains("Play will ask you"), "{text}");
+        }
     }
 
     /// Before Forget the card says it also clears the program set in EmuWiz,
@@ -7163,55 +7186,11 @@ fn lifecycle_forget_action(
         .then_some(LifecycleChoiceAction::Forget)
 }
 
-/// What Play will do once the choice is forgotten: the same view Emulator
-/// Setup shows, worked out with that one choice removed from an in-memory
-/// copy of the choices (nothing is written).
-fn lifecycle_after_forget(
-    projection: &archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection,
-    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
-) -> String {
-    let mut without = choices.clone();
-    without.remove(&projection.emulator_id.to_ascii_lowercase());
-    let view = lifecycle_setup_view(std::slice::from_ref(projection), &without);
-    let usable: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation> = view
-        .iter()
-        .flat_map(|projection| &projection.installations)
-        .filter(|installation| lifecycle_choice_is_launchable(&installation.launch_support))
-        .filter(|installation| {
-            !matches!(
-                &installation.exact_binding,
-                archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id }
-                    if archivefs_core::emulator_install_choice::flatpak_start(
-                        &projection.emulator_id,
-                        app_id,
-                    ) == Some(archivefs_core::emulator_install_choice::FlatpakStart::NotYet)
-            )
-        })
-        .collect();
-    match usable.as_slice() {
-        [] => "If you forget this choice, no copy Play can start will be left.".to_owned(),
-        [one] => format!(
-            "If you forget this choice, Play will then use {}.",
-            lifecycle_copy_name(&one.exact_binding)
-        ),
-        many => format!(
-            "If you forget this choice, Play will ask you, because there are {} copies.",
-            many.len()
-        ),
-    }
-}
-
-/// One copy as the player recognises it: its program, or its Flatpak.
-fn lifecycle_copy_name(binding: &archivefs_core::emulator_lifecycle::ExactBinding) -> String {
-    match binding {
-        archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } => {
-            format!("the Flatpak {app_id}")
-        }
-        _ => lifecycle_executable_path(binding)
-            .map(|path| path.display().to_string())
-            .unwrap_or_default(),
-    }
-}
+/// What Play will do once the choice is forgotten. Which copy Play then
+/// starts is the finders' answer (what is on `PATH`, opt-in emulators,
+/// several copies of one kind), which is not known here, so the card says
+/// only what is certain: EmuWiz picks automatically again.
+const LIFECYCLE_AFTER_FORGET: &str = "EmuWiz goes back to picking automatically.";
 
 /// "Forget this choice": the saved choice goes (only the choices file is
 /// written), and for an emulator that keeps its own program setting that
@@ -7330,12 +7309,7 @@ fn lifecycle_setup_installations(
             // copies; this resets to automatic. Shown whenever a choice is
             // saved, including one whose copy has gone.
             if lifecycle_forget_offered(choices, &projection.emulator_id) {
-                if let Some(original) = projections
-                    .iter()
-                    .find(|original| original.emulator_id == projection.emulator_id)
-                {
-                    ui.label(lifecycle_after_forget(original, choices));
-                }
+                ui.label(LIFECYCLE_AFTER_FORGET);
                 if let Some(line) = lifecycle_forget_clears_program(
                     &projection.emulator_id,
                     &app.emulator_readiness.emulator_setup_overrides,
@@ -7956,6 +7930,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
         ReadinessAction::Play
         | ReadinessAction::PlayWithoutCheats
+        | ReadinessAction::PlayOnceInstead
         | ReadinessAction::ChooseEmulator
         | ReadinessAction::TryAnyway
         | ReadinessAction::SetUpEmulatorOnLaunchPage => Some(Route::Task {
