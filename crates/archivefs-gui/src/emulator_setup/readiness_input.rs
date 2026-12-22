@@ -3634,6 +3634,33 @@ mod xemu_choice_tests {
         set_in_memory_for_test("xemu", None);
     }
 
+    /// A player who set an xemu program in the older program setting and
+    /// never chose a copy in Emulator Setup keeps that xemu: the same
+    /// program and settings folder Play used before choices were followed
+    /// (every folder offered as before, the program's folder the default).
+    /// Nothing is saved as a choice by itself.
+    #[test]
+    fn an_older_program_setting_without_a_choice_keeps_today_s_xemu() {
+        let (_temp, roots, kvm) = machine();
+        set_in_memory_for_test("xemu", None);
+        let choices_before = archivefs_core::emulator_install_choice::all();
+        assert!(choices_before.is_empty());
+        let program = xemu_play_program(Some(kvm.as_path()));
+        assert_eq!(program.as_deref(), Some(kvm.as_path()));
+        // As xemu_launch_roots builds them for that program.
+        let mut setting_roots = roots.clone();
+        setting_roots.explicit_executables = vec![kvm.clone()];
+        let (inputs, default) = xemu_profile_inputs(&setting_roots, program.as_deref());
+        assert!(inputs.iter().all(|input| input.eligible), "{inputs:?}");
+        assert_eq!(inputs.len(), 2);
+        let default = default.expect("the program's settings folder");
+        assert!(default.ends_with(".local/share/xemu/xemu"), "{default}");
+        assert_eq!(
+            archivefs_core::emulator_install_choice::all(),
+            choices_before
+        );
+    }
+
     /// With a copy chosen, a settings folder no chosen copy starts is not
     /// offered to Play: a gone choice leaves nothing eligible (the card then
     /// holds the game with the reason), and the chosen program's folder is

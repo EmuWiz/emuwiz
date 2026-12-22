@@ -702,3 +702,40 @@ fn a_chosen_xemu_that_cannot_start_starts_nothing_and_every_drive_stays_listed()
     assert!(kvm.eeprom.is_some());
     assert!(!kvm.flatpak);
 }
+
+/// A chosen xemu-kvm gives Play exactly the settings file, drive and EEPROM
+/// it used for that program before choices were followed (the program
+/// passed as the one explicit program, nothing chosen): never another
+/// folder, which would show an empty drive.
+#[test]
+fn a_chosen_xemu_kvm_keeps_the_settings_drive_and_eeprom_it_had_before() {
+    let _guard = test_guard();
+    let xbox = xbox();
+    let mut roots = xbox.roots.clone();
+    roots.explicit_executables = vec![xbox.kvm.clone()];
+    set_in_memory_for_test("xemu", None);
+    let before = exact(super::xemu_play_uses(&roots, None));
+    set_in_memory_for_test(
+        "xemu",
+        Some(Choice::Path {
+            path: xbox.kvm.clone(),
+        }),
+    );
+    let after = exact(super::xemu_play_uses(&roots, None));
+    set_in_memory_for_test("xemu", None);
+    assert_eq!(after.program, xbox.kvm);
+    assert_eq!(after.profile_id, before.profile_id);
+    assert_eq!(after.settings_folder, before.settings_folder);
+    assert_eq!(after.config_file, before.config_file);
+    assert_eq!(after.save_folders, before.save_folders);
+    assert!(after.save_folders.contains(&SaveFolder {
+        kind: SaveFolderKind::DriveImage,
+        path: xbox.kvm_drive.clone(),
+    }));
+    assert!(
+        after
+            .save_folders
+            .iter()
+            .any(|folder| folder.kind == SaveFolderKind::Eeprom)
+    );
+}
