@@ -34,8 +34,7 @@ pub fn flatpak_app_id_of(config_path: &Path) -> Option<String> {
 pub fn flatpak_own_folder(config_path: &Path) -> Option<PathBuf> {
     let mut own = PathBuf::new();
     let mut seen = 0u8;
-    let mut components = config_path.components().peekable();
-    while let Some(component) = components.next() {
+    for component in config_path.components() {
         own.push(component.as_os_str());
         match (seen, component.as_os_str().to_str()) {
             (0, Some(".var")) => seen = 1,
