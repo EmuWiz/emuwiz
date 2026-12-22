@@ -182,7 +182,7 @@ fn failure_message(error: &ureq::Error) -> String {
             NO_REPLY.into()
         }
         ureq::Error::Timeout(_) => BUSY.into(),
-        ureq::Error::ConnectionFailed(_) => SWITCHED_OFF.into(),
+        ureq::Error::ConnectionFailed => SWITCHED_OFF.into(),
         ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
             SWITCHED_OFF.into()
         }
