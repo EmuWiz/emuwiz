@@ -516,3 +516,283 @@ fn only_a_state_emuwiz_saw_written_for_a_game_is_tied_to_it() {
         "a file name is never evidence"
     );
 }
+
+fn sha256_hex_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(bytes))
+}
+
+fn sha1_hex_of(bytes: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    hex(&Sha1::digest(bytes))
+}
+
+fn retroarch_inventory(
+    folder: &Path,
+) -> crate::persistent_state_inventory::PersistentStateInventory {
+    use crate::persistent_state_inventory::{
+        PersistentStateRoot, PersistentStateType, inventory_persistent_state,
+    };
+    inventory_persistent_state(&[PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        folder,
+        Some(PersistentStateType::SaveState),
+    )])
+}
+
+/// ORACLE decision B (2026-12-22): Play reads the game once at the end of
+/// the run for both hashes. When that SHA-256 is the run's key, the SHA-1 of
+/// the same bytes is kept beside it, and it reaches the game's older states
+/// too, so a game known only by its SHA-1 lists them after one Play.
+#[test]
+fn a_run_keeps_the_sha1_of_the_bytes_it_read_with_the_key_for_old_and_new_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let exe = dir.path().join("retroarch");
+    let core = dir.path().join("gambatte_libretro.so");
+    let rom = dir.path().join("Zelda.gb");
+    let bytes = b"zelda rom bytes";
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    fs::write(&core, b"core build 1").unwrap();
+    fs::write(&rom, bytes).unwrap();
+    let key = sha256_hex_of(bytes);
+    let sha1 = sha1_hex_of(bytes);
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    // A state an earlier version recorded: the key only.
+    let older = folder.join("Zelda.state1");
+    fs::write(&older, b"older state").unwrap();
+    record_after_run(
+        &records,
+        std::slice::from_ref(&older),
+        &installed(dir.path()),
+        Some(&key),
+        false,
+        seconds(SystemTime::now()) - 60,
+        now_s(),
+    )
+    .unwrap();
+    assert_eq!(
+        record_for_sha(&records, &state_sha256(&older).unwrap())
+            .unwrap()
+            .game_sha1,
+        None
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    let launched = seconds(SystemTime::now());
+    let newer = folder.join("Zelda.state2");
+    fs::write(&newer, b"newer state").unwrap();
+    let run = RetroArchRun {
+        executable: exe.clone(),
+        arguments: vec!["-L".into(), core.clone().into(), rom.clone().into()],
+        content: rom.clone(),
+        game_key: Some(key.to_uppercase()),
+        made_with_cheats: false,
+        launched_unix_seconds: launched,
+    };
+    assert_eq!(
+        record_retroarch_run(&records, &run, &folder, now_s()).unwrap(),
+        1
+    );
+    let kept = record_for_sha(&records, &state_sha256(&newer).unwrap()).unwrap();
+    assert_eq!(kept.game_sha1.as_deref(), Some(sha1.as_str()));
+    assert_eq!(
+        last_launch(&records, &key).unwrap().game_sha1.as_deref(),
+        Some(sha1.as_str())
+    );
+    let mut inventory = retroarch_inventory(&folder);
+    attach_recorded_games(&records, &mut inventory);
+    for state in [&older, &newer] {
+        let listed = inventory.records.iter().find(|r| &r.path == state).unwrap();
+        assert_eq!(run_candidate_key(listed), Some(key.as_str()));
+        assert_eq!(
+            run_candidate_sha1(listed).as_deref(),
+            Some(sha1.as_str()),
+            "{}",
+            state.display()
+        );
+    }
+
+    // A key the bytes do not have: no SHA-1 is kept with it.
+    let other_records = dir.path().join("other-records");
+    let mut wrong = run.clone();
+    wrong.game_key = Some(h('e'));
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(&newer, b"newer state again").unwrap();
+    assert_eq!(
+        record_retroarch_run(&other_records, &wrong, &folder, now_s()).unwrap(),
+        1
+    );
+    let kept = record_for_sha(&other_records, &state_sha256(&newer).unwrap()).unwrap();
+    assert_eq!(kept.game_sha1, None);
+    assert_eq!(
+        last_launch(&other_records, &h('e')).unwrap().game_sha1,
+        None
+    );
+}
+
+/// A file that changed during the run, or one larger than a loose ROM can be,
+/// is never read for a SHA-1.
+#[test]
+fn a_changed_game_file_gives_no_sha1() {
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("Zelda.gb");
+    fs::write(&rom, b"zelda").unwrap();
+    let key = sha256_hex_of(b"zelda");
+    std::thread::sleep(Duration::from_millis(1100));
+    let launched = seconds(SystemTime::now());
+    assert_eq!(
+        game_sha1_of(&rom, &key, launched),
+        Some(sha1_hex_of(b"zelda"))
+    );
+    assert_eq!(game_sha1_of(&rom, "not a key", launched), None);
+    fs::write(&rom, b"zelda").unwrap();
+    assert_eq!(
+        game_sha1_of(&rom, &key, launched),
+        None,
+        "rewritten during the run"
+    );
+    assert_eq!(
+        game_sha1_of(&dir.path().join("missing.gb"), &key, launched),
+        None
+    );
+}
+
+/// Two records that tie one key to different SHA-1s tie it to none, and a
+/// last launch that disagrees with the records does the same.
+#[test]
+fn a_key_with_two_different_sha1s_is_tied_to_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    let key = h('e');
+    let (first, second) = (folder.join("Zelda.state1"), folder.join("Zelda.state2"));
+    fs::write(&first, b"one").unwrap();
+    fs::write(&second, b"two").unwrap();
+    let since = seconds(SystemTime::now()) - 60;
+    for (state, sha1) in [(&first, "1".repeat(40)), (&second, "2".repeat(40))] {
+        record_states(
+            &records,
+            std::slice::from_ref(state),
+            &origin,
+            &GameHashes {
+                key: Some(&key),
+                sha1: Some(&sha1),
+            },
+            false,
+            since,
+            now_s(),
+        )
+        .unwrap();
+    }
+    let mut inventory = retroarch_inventory(&folder);
+    attach_recorded_games(&records, &mut inventory);
+    for record in &inventory.records {
+        assert_eq!(run_candidate_key(record), Some(key.as_str()));
+        assert_eq!(run_candidate_sha1(record), None);
+    }
+
+    // The records agree, but the last launch names another SHA-1.
+    let agreeing = dir.path().join("agreeing");
+    for state in [&first, &second] {
+        record_states(
+            &agreeing,
+            std::slice::from_ref(state),
+            &origin,
+            &GameHashes {
+                key: Some(&key),
+                sha1: Some(&"1".repeat(40)),
+            },
+            false,
+            since,
+            now_s(),
+        )
+        .unwrap();
+    }
+    let mut inventory = retroarch_inventory(&folder);
+    attach_recorded_games(&agreeing, &mut inventory);
+    assert!(
+        inventory
+            .records
+            .iter()
+            .all(|r| run_candidate_sha1(r).as_deref() == Some("1".repeat(40).as_str()))
+    );
+    record_last_launch_with_sha1(&agreeing, &key, Some(&"3".repeat(40)), &origin, now_s()).unwrap();
+    let mut inventory = retroarch_inventory(&folder);
+    attach_recorded_games(&agreeing, &mut inventory);
+    assert!(
+        inventory
+            .records
+            .iter()
+            .all(|r| run_candidate_sha1(r).is_none())
+    );
+}
+
+/// dev.10.4 and dev.10.5 must still read what this version writes, and this
+/// version reads theirs. Both kept the same fields with no
+/// `deny_unknown_fields`; these are their definitions (8874c8e7).
+#[test]
+fn records_with_a_sha1_stay_readable_by_dev_10_4_and_theirs_by_this_version() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Dev104Record {
+        format_version: u32,
+        state_sha256: String,
+        recorded_unix_seconds: u64,
+        origin: StateOrigin,
+        #[serde(default)]
+        made_with_cheats: bool,
+        #[serde(default)]
+        game_key: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Dev104Launch {
+        format_version: u32,
+        game_key: String,
+        ended_unix_seconds: u64,
+        origin: StateOrigin,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let state = dir.path().join("Zelda.state1");
+    fs::write(&state, b"state").unwrap();
+    let key = h('e');
+    record_states(
+        &records,
+        std::slice::from_ref(&state),
+        &origin,
+        &GameHashes {
+            key: Some(&key),
+            sha1: Some(&"a".repeat(40)),
+        },
+        false,
+        seconds(SystemTime::now()) - 60,
+        now_s(),
+    )
+    .unwrap();
+    record_last_launch_with_sha1(&records, &key, Some(&"a".repeat(40)), &origin, now_s()).unwrap();
+    let state_sha = state_sha256(&state).unwrap();
+    let written = fs::read(record_path(&records, &state_sha).unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&written).contains("game_sha1"));
+    let old: Dev104Record = serde_json::from_slice(&written).unwrap();
+    assert_eq!(old.game_key.as_deref(), Some(key.as_str()));
+    let launch = fs::read(launch_path(&records, &key).unwrap()).unwrap();
+    let old: Dev104Launch = serde_json::from_slice(&launch).unwrap();
+    assert_eq!(old.format_version, 1);
+
+    // A dev.10.4 record (no SHA-1) loads here unchanged.
+    let mut theirs: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    theirs.as_object_mut().unwrap().remove("game_sha1");
+    fs::write(
+        record_path(&records, &state_sha).unwrap(),
+        serde_json::to_vec(&theirs).unwrap(),
+    )
+    .unwrap();
+    let loaded = record_for_sha(&records, &state_sha).unwrap();
+    assert_eq!(loaded.game_key.as_deref(), Some(key.as_str()));
+    assert_eq!(loaded.game_sha1, None);
+}

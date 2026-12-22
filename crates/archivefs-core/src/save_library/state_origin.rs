@@ -84,6 +84,12 @@ pub struct StateOriginRecord {
     /// evidence that ties this state to its game on the Saves page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_key: Option<String>,
+    /// SHA-1 of the same game bytes whose SHA-256 is `game_key`, computed in
+    /// the same read at the end of the run. It lets a game known only by its
+    /// SHA-1 (a loose file its catalogue matched on SHA-1) find its states.
+    /// Older EmuWiz versions ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_sha1: Option<String>,
 }
 
 /// The build and core EmuWiz last started a game with: what Play loads a
@@ -94,6 +100,10 @@ pub struct LastLaunch {
     pub game_key: String,
     pub ended_unix_seconds: u64,
     pub origin: StateOrigin,
+    /// As [`StateOriginRecord::game_sha1`]: kept even when the run wrote no
+    /// state, so the game's older states find it after one Play.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_sha1: Option<String>,
 }
 
 fn launch_path(root: &Path, game_key: &str) -> Option<PathBuf> {
@@ -109,6 +119,16 @@ pub fn record_last_launch(
     origin: &StateOrigin,
     now_unix_seconds: u64,
 ) -> Result<(), String> {
+    record_last_launch_with_sha1(root, game_key, None, origin, now_unix_seconds)
+}
+
+fn record_last_launch_with_sha1(
+    root: &Path,
+    game_key: &str,
+    game_sha1: Option<&str>,
+    origin: &StateOrigin,
+    now_unix_seconds: u64,
+) -> Result<(), String> {
     if !origin.fingerprinted() {
         return Err("the emulator build (and core) was not fingerprinted".into());
     }
@@ -121,6 +141,7 @@ pub fn record_last_launch(
             game_key: game_key.to_ascii_lowercase(),
             ended_unix_seconds: now_unix_seconds,
             origin: origin.clone(),
+            game_sha1: game_sha1.and_then(sha1_hex),
         },
     )
 }
@@ -145,6 +166,12 @@ pub fn last_launch(root: &Path, game_key: &str) -> Option<LastLaunch> {
         && sha(&Some(launch.game_key.clone())) == sha(&Some(game_key.to_string()))
         && launch.origin.fingerprinted())
     .then_some(launch)
+}
+
+/// A well-formed SHA-1, lower-cased; anything else counts as not recorded.
+fn sha1_hex(value: &str) -> Option<String> {
+    (value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
 }
 
 /// A well-formed SHA-256, lower-cased; anything else counts as not recorded.
@@ -372,6 +399,37 @@ pub fn record_after_run(
     launched_unix_seconds: u64,
     now_unix_seconds: u64,
 ) -> Result<usize, String> {
+    let game = GameHashes {
+        key: game_key,
+        sha1: None,
+    };
+    record_states(
+        root,
+        states,
+        origin,
+        &game,
+        made_with_cheats,
+        launched_unix_seconds,
+        now_unix_seconds,
+    )
+}
+
+/// The run's game: its verified key and, when one read of the launched
+/// file gave exactly that SHA-256, the SHA-1 of the same bytes.
+struct GameHashes<'a> {
+    key: Option<&'a str>,
+    sha1: Option<&'a str>,
+}
+
+fn record_states(
+    root: &Path,
+    states: &[PathBuf],
+    origin: &StateOrigin,
+    game: &GameHashes<'_>,
+    made_with_cheats: bool,
+    launched_unix_seconds: u64,
+    now_unix_seconds: u64,
+) -> Result<usize, String> {
     if !origin.fingerprinted() {
         return Err("the emulator build (and core) was not fingerprinted".into());
     }
@@ -391,7 +449,8 @@ pub fn record_after_run(
                 recorded_unix_seconds: now_unix_seconds,
                 origin: origin.clone(),
                 made_with_cheats,
-                game_key: game_key.map(str::to_string),
+                game_key: game.key.map(str::to_string),
+                game_sha1: game.key.and(game.sha1).and_then(sha1_hex),
             },
         )?;
         recorded += 1;
@@ -590,18 +649,62 @@ pub fn record_retroarch_run(
             "states of this game were written in more than one folder during the run".into(),
         );
     }
+    let game_sha1 = run
+        .game_key
+        .as_deref()
+        .and_then(|key| game_sha1_of(&run.content, key, run.launched_unix_seconds));
     if let Some(key) = run.game_key.as_deref() {
-        record_last_launch(root, key, &origin, now_unix_seconds)?;
+        record_last_launch_with_sha1(root, key, game_sha1.as_deref(), &origin, now_unix_seconds)?;
     }
-    record_after_run(
+    record_states(
         root,
         &written,
         &origin,
-        run.game_key.as_deref(),
+        &GameHashes {
+            key: run.game_key.as_deref(),
+            sha1: game_sha1.as_deref(),
+        },
         run.made_with_cheats,
         run.launched_unix_seconds,
         now_unix_seconds,
     )
+}
+
+/// The SHA-1 of the launched file, read once with its SHA-256, when that
+/// SHA-256 is exactly `game_key` and the file did not change during the run
+/// or the read. Anything else (a zip, whose key is its ROM's; a file larger
+/// than a loose ROM can be; a changed or unreadable file) gives `None`: the
+/// key is then never tied to a SHA-1.
+fn game_sha1_of(content: &Path, game_key: &str, launched_unix_seconds: u64) -> Option<String> {
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256};
+    let key = sha(&Some(game_key.to_string()))?;
+    if !unchanged_since(content, launched_unix_seconds) {
+        return None;
+    }
+    let file = fs::File::open(content).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > crate::game_identity::MAX_LOOSE_ROM_BYTES {
+        return None;
+    }
+    let mut sha256 = Sha256::new();
+    let mut sha1 = Sha1::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut reader = file.take(crate::game_identity::MAX_LOOSE_ROM_BYTES + 1);
+    let mut total = 0u64;
+    loop {
+        let count = reader.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        sha256.update(&buffer[..count]);
+        sha1.update(&buffer[..count]);
+    }
+    if total != metadata.len() || !unchanged_since(content, launched_unix_seconds) {
+        return None;
+    }
+    (hex(&sha256.finalize()) == key).then(|| hex(&sha1.finalize()))
 }
 
 /// The save-state folder RetroArch uses for `profile`, as its own settings
@@ -650,23 +753,38 @@ pub fn attach_recorded_games(
         IdentityConfidence, IdentityEvidence, IdentityKind, IdentityProvenance, IdentityStatus,
     };
     use crate::persistent_state_inventory::PersistentStateType;
-    for record in &mut inventory.records {
-        if record.emulator != StateEmulator::RetroArch
-            || record.state_type != PersistentStateType::SaveState
-            || !record.game_identity.is_empty()
-        {
-            continue;
+    // First every record, so a key's SHA-1 (written by a later Play) reaches
+    // its older states too.
+    let kept: Vec<Option<StateOriginRecord>> = inventory
+        .records
+        .iter()
+        .map(|record| {
+            (record.emulator == StateEmulator::RetroArch
+                && record.state_type == PersistentStateType::SaveState
+                && record.game_identity.is_empty())
+            .then(|| {
+                record
+                    .sha256
+                    .as_deref()
+                    .and_then(|sha| record_for_sha(root, sha))
+            })
+            .flatten()
+        })
+        .collect();
+    let mut links = Sha1Links::default();
+    for kept in kept.iter().flatten() {
+        if let Some(key) = sha(&kept.game_key) {
+            links.add(&key, kept.game_sha1.as_deref());
         }
-        let Some(kept) = record
-            .sha256
-            .as_deref()
-            .and_then(|sha| record_for_sha(root, sha))
-        else {
+    }
+    for (record, kept) in inventory.records.iter_mut().zip(kept) {
+        let Some(kept) = kept else {
             continue;
         };
         let Some(key) = sha(&kept.game_key) else {
             continue;
         };
+        let game_sha1 = links.sha1_for(root, &key);
         record.game_identity.push(IdentityEvidence {
             kind: IdentityKind::LooseRomSha256,
             // A file-name-and-time match is a candidate, never a verified
@@ -684,8 +802,47 @@ pub fn attach_recorded_games(
                     "{RECORDED_BY_RUN}a state with this game's file name was written in the state folder while EmuWiz ran the game with this verified key. EmuWiz did not see which program wrote it; this is not the state's own bytes"
                 ),
             },
-            diagnostic: String::new(),
+            diagnostic: game_sha1
+                .map(|sha1| format!("{RUN_GAME_SHA1}{sha1}"))
+                .unwrap_or_default(),
         });
+    }
+}
+
+/// How the candidate's diagnostic names the SHA-1 Play read with the key
+/// (see [`run_candidate_sha1`]).
+pub const RUN_GAME_SHA1: &str = "game SHA-1 Play read with this key: ";
+
+/// Every SHA-1 the records and last launches give each game key. A key given
+/// two different SHA-1s is tied to none.
+#[derive(Default)]
+struct Sha1Links {
+    by_key: std::collections::BTreeMap<String, Option<String>>,
+    launches_read: std::collections::BTreeSet<String>,
+}
+
+impl Sha1Links {
+    fn add(&mut self, key: &str, sha1: Option<&str>) {
+        let Some(sha1) = sha1.and_then(sha1_hex) else {
+            return;
+        };
+        self.by_key
+            .entry(key.to_string())
+            .and_modify(|kept| {
+                if kept.as_deref() != Some(sha1.as_str()) {
+                    *kept = None;
+                }
+            })
+            .or_insert(Some(sha1));
+    }
+
+    /// The key's single SHA-1, also checked against its last launch.
+    fn sha1_for(&mut self, root: &Path, key: &str) -> Option<String> {
+        if self.launches_read.insert(key.to_string()) {
+            let launched = last_launch(root, key).and_then(|launch| launch.game_sha1);
+            self.add(key, launched.as_deref());
+        }
+        self.by_key.get(key).cloned().flatten()
     }
 }
 
@@ -704,6 +861,22 @@ pub fn run_candidate_key(
         {
             only.value.as_deref()
         }
+        _ => None,
+    }
+}
+
+/// The SHA-1 of the game bytes Play read with the candidate's key (see
+/// [`attach_recorded_games`]), when it recorded one: `None` for every other
+/// record and for a key tied to more than one SHA-1.
+pub fn run_candidate_sha1(
+    record: &crate::persistent_state_inventory::PersistentStateRecord,
+) -> Option<String> {
+    run_candidate_key(record)?;
+    match record.game_identity.as_slice() {
+        [only] => only
+            .diagnostic
+            .strip_prefix(RUN_GAME_SHA1)
+            .and_then(sha1_hex),
         _ => None,
     }
 }
