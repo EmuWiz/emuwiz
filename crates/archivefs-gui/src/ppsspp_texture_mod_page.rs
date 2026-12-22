@@ -3,10 +3,11 @@
 use crate::ui::components as widgets;
 use archivefs_core::game_identity::GameIdentityReport;
 use archivefs_core::patch_manager::{
-    PpssppProfile, PpssppTexturePackApplyResult, PpssppTexturePackBuildRequest,
-    PpssppTexturePackPlan, SharedApplyConfirmation, SharedApplyOptions, SharedApplyResult,
-    SharedApplyStatus, SharedRollbackConfirmation, SharedRollbackOptions, SharedRollbackPreview,
-    SharedRollbackResult, build_ppsspp_texture_pack_manifest, build_ppsspp_texture_pack_preview,
+    PpssppProfile, PpssppTextureIdentity, PpssppTexturePackApplyResult,
+    PpssppTexturePackBuildRequest, PpssppTexturePackPlan, SharedApplyConfirmation,
+    SharedApplyOptions, SharedApplyResult, SharedApplyStatus, SharedRollbackConfirmation,
+    SharedRollbackOptions, SharedRollbackPreview, SharedRollbackResult,
+    build_ppsspp_texture_pack_manifest, build_ppsspp_texture_pack_preview,
     build_ppsspp_texture_pack_transaction_plan, default_shared_backup_root,
     default_shared_history_root, execute_ppsspp_texture_pack_apply, execute_shared_rollback,
     generate_shared_operation_id, ppsspp_texture_destination_root, preview_shared_rollback,
@@ -50,6 +51,8 @@ pub(crate) struct PpssppTextureModPageState {
 /// Result of the single in-flight background job.
 enum Work {
     Picked(Option<PathBuf>),
+    /// The pack was read and its plan built off the window thread.
+    Inspected(Result<Box<PpssppTexturePackPlan>, String>),
     Installed(Result<Box<PpssppTexturePackApplyResult>, String>),
     RolledBack(Result<SharedRollbackResult, String>),
 }
@@ -155,6 +158,14 @@ impl PpssppTextureModPageState {
                     self.transaction = None;
                     self.error = None;
                 }
+                true
+            }
+            Ok(Work::Inspected(Ok(plan))) => {
+                self.plan = Some(*plan);
+                true
+            }
+            Ok(Work::Inspected(Err(detail))) => {
+                self.error = Some(detail);
                 true
             }
             Ok(Work::Installed(Err(detail))) => {
@@ -265,40 +276,18 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
                 .clicked()
         {
             let source = state.source_root.clone().expect("checked");
-            match build_ppsspp_texture_pack_manifest(&PpssppTexturePackBuildRequest {
-                source_root: source.clone(),
-                identity: identity.clone(),
-                name: source
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("PPSSPP texture pack")
-                    .to_string(),
-            }) {
-                Ok(build) if build.complete => match build_ppsspp_texture_pack_preview(
-                    &archivefs_core::patch_manager::PpssppTexturePackPreviewRequest {
-                        selected_archive: archive_path.to_path_buf(),
-                        identity: identity.clone(),
-                        destination_root: destination.clone(),
-                        source_root: source,
-                        manifest: build.manifest,
-                    },
-                ) {
-                    Ok(plan) => state.plan = Some(plan),
-                    Err(e) => state.error = Some(e.to_string()),
-                },
-                Ok(build) => {
-                    state.error = Some(format!(
-                        "Pack inspection rejected entries: {}",
-                        build
-                            .rejected
-                            .iter()
-                            .map(|v| v.reason.as_str())
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ))
-                }
-                Err(e) => state.error = Some(e.to_string()),
-            }
+            let identity = identity.clone();
+            let archive = archive_path.to_path_buf();
+            let destination = destination.clone();
+            let (sender, receiver) = mpsc::channel();
+            // Reading the pack walks the filesystem: never on the window
+            // thread.
+            std::thread::spawn(move || {
+                let _ = sender.send(Work::Inspected(
+                    inspect_pack(source, identity, archive, destination).map(Box::new),
+                ));
+            });
+            state.worker = Some(receiver);
         }
         if let Some(plan) = &state.plan {
             ui.label(format!(
@@ -449,6 +438,47 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
             );
         }
     });
+}
+
+/// Reads the pack and builds its plan (the Inspect button's work, run on a
+/// worker).
+fn inspect_pack(
+    source: PathBuf,
+    identity: PpssppTextureIdentity,
+    archive: PathBuf,
+    destination: PathBuf,
+) -> Result<PpssppTexturePackPlan, String> {
+    let build = build_ppsspp_texture_pack_manifest(&PpssppTexturePackBuildRequest {
+        source_root: source.clone(),
+        identity: identity.clone(),
+        name: source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("PPSSPP texture pack")
+            .to_string(),
+    })
+    .map_err(|e| e.to_string())?;
+    if !build.complete {
+        return Err(format!(
+            "Pack inspection rejected entries: {}",
+            build
+                .rejected
+                .iter()
+                .map(|v| v.reason.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    build_ppsspp_texture_pack_preview(
+        &archivefs_core::patch_manager::PpssppTexturePackPreviewRequest {
+            selected_archive: archive,
+            identity,
+            destination_root: destination,
+            source_root: source,
+            manifest: build.manifest,
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// `Ok` only when the PPSSPP Play uses now has the settings folder the
