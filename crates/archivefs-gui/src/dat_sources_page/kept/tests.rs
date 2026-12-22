@@ -145,6 +145,7 @@ fn every_single_input_is_shown_when_it_changes() {
 
     changes(page, "import", |page| {
         let path = folder.path().join("new.dat");
+        std::fs::write(&path, "<datafile/>").unwrap();
         let new = DatSourceEntry::new("new".into(), "New".into(), path, DatSourceKind::File);
         page.draft.add(new).unwrap();
     });

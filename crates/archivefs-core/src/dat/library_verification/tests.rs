@@ -357,6 +357,20 @@ fn corrupt_archive_preserves_prior_verified_member_evidence() {
     assert_eq!(before, after);
 }
 #[test]
+fn an_archive_with_too_many_files_says_so_with_the_number() {
+    let f = Fixture::new();
+    f.add(1, "a.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    let names: Vec<String> = (0..4_097).map(|n| format!("{n}.tap")).collect();
+    let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+    f.zip_members("a.zip", &members);
+    let t = f.run();
+    assert_eq!((t.verified, t.no_match, t.not_checked), (0, 0, 1));
+    assert_eq!(
+        t.unchecked[0].reason,
+        "The archive holds more files than EmuWiz can check. The most it can check is 4,096."
+    );
+}
+#[test]
 fn incomplete_nested_archive_is_not_a_definitive_negative() {
     let f = Fixture::new();
     f.add(1, "a.zip", Some(b"placeholder"), Some("ZX Spectrum"));

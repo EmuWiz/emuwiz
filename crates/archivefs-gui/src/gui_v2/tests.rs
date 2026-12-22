@@ -12413,6 +12413,7 @@ mod duckstation_profile_resolution {
         DuckStationResolutionView {
             mode: EmulatorSelectionMode::Auto,
             selection_note: None,
+            choice_unreadable: false,
             outcome,
         }
     }
@@ -12561,6 +12562,7 @@ mod ppsspp_profile_resolution {
         ResolutionView {
             mode: EmulatorSelectionMode::Auto,
             selection_note: None,
+            choice_unreadable: false,
             outcome: ResolutionOutcome::NoInstallation {
                 assessments: Vec::new(),
             },

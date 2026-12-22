@@ -112,10 +112,10 @@ pub fn preflight_zip<R: Read + Seek>(
         )
     };
 
-    let entry_count =
-        usize::try_from(entry_count_u64).map_err(|_| ZipPreflightError::Refused("member count"))?;
+    let entry_count = usize::try_from(entry_count_u64)
+        .map_err(|_| ZipPreflightError::Refused(super::limits::MEMBER_COUNT))?;
     if entry_count > limits.max_members {
-        return Err(ZipPreflightError::Refused("member count"));
+        return Err(ZipPreflightError::Refused(super::limits::MEMBER_COUNT));
     }
     if central_size > limits.max_zip_central_directory_bytes as u64 {
         return Err(ZipPreflightError::Refused("central directory size"));

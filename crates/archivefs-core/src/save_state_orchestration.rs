@@ -166,14 +166,13 @@ pub fn inventory_discovered_profiles(profiles: &DiscoveredProfiles) -> Configure
                 None,
                 profile.provenance,
             );
-            let root = &profile.configuration_path;
             root_or_unavailable(
                 &mut roots,
                 &mut unavailable,
                 configured_dir(
                     StateEmulator::Pcsx2,
                     installation.clone(),
-                    root.join("memcards"),
+                    crate::patch_manager::pcsx2_profile_folder(profile, "MemoryCards", "memcards"),
                     PersistentStateType::MemoryCard,
                     profile.provenance,
                 ),
@@ -185,7 +184,7 @@ pub fn inventory_discovered_profiles(profiles: &DiscoveredProfiles) -> Configure
                 configured_dir(
                     StateEmulator::Pcsx2,
                     installation,
-                    root.join("sstates"),
+                    crate::patch_manager::pcsx2_profile_folder(profile, "Savestates", "sstates"),
                     PersistentStateType::SaveState,
                     profile.provenance,
                 ),

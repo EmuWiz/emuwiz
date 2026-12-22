@@ -26,6 +26,7 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         held: None,
         backup_taken: None,
         plan_kept: false,
+        catalogues_changed: false,
     }
 }
 
@@ -783,6 +784,35 @@ fn nothing_scanned_goes_away_once_a_count_or_a_pass_succeeds() {
     pass.finish(now, Ok(AutoPassReport::default()));
     assert!(!pass.nothing_scanned);
     assert!(!pass.status_line().starts_with("Nothing is scanned yet"));
+}
+
+#[test]
+fn an_update_of_the_catalogues_is_followed_up_without_being_asked() {
+    let changed = CollectionCounts {
+        catalogues_changed: true,
+        ..Default::default()
+    };
+    let mut state = State::default();
+    state.start_counts(|_| Ok(changed));
+    assert!(!state.counts_stale);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts.is_none() {
+        assert!(Instant::now() < deadline, "the count never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(state.counts_stale, "counted again by itself");
+    assert!(state.counts_error.is_none());
+
+    let now = Instant::now();
+    let mut pass = State::default();
+    let report = AutoPassReport {
+        catalogues_changed: true,
+        ..Default::default()
+    };
+    pass.finish(now, Ok(report));
+    assert!(pass.due.is_some(), "another pass follows by itself");
+    assert!(pass.counts_stale && pass.problem.is_none());
 }
 
 #[test]

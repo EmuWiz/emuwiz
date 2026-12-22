@@ -43,7 +43,9 @@ use sha2::{Digest, Sha256};
 
 use crate::dat::rename_apply::{NoClobberError, rename_noreplace};
 use crate::launch::process_spawn::PreparedProcessCommand;
-use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+use crate::memory_card_inventory::restore_guard::{
+    CardLeaseAttempt, CardWriteLease, LeasePatience,
+};
 use crate::save_snapshots::tree_restore::safety::{
     DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider, ResolvedSaveGame,
 };
@@ -774,9 +776,13 @@ impl GameOverlay {
                 }
             }
         }
+        // The DOS panel asks this on the window's own thread. Up to
+        // MAX_LEASED_FILES files, but the first one that stays open ends it,
+        // so that costs about 100 ms, not 100 ms for each file.
+        let patience = LeasePatience::brief();
         let mut leases = Vec::with_capacity(files.len());
         for file in &files {
-            match CardWriteLease::acquire(file, None) {
+            match CardWriteLease::acquire_within(file, None, &patience) {
                 CardLeaseAttempt::Held(lease) => leases.push(lease),
                 CardLeaseAttempt::Writers => return Some(IN_USE.into()),
                 CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
