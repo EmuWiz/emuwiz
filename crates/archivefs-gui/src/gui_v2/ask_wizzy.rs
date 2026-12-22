@@ -677,7 +677,6 @@ impl App {
         }
         let mut go = None;
         let mut set_up_ai = false;
-        let mut set_up_emulator: Option<i64> = None;
         let mut now_open = open;
         // Closed, it is a small round "?" in the corner so it never covers page
         // content; open, the same spot reads "Close".
@@ -814,29 +813,6 @@ impl App {
                             ui.strong("Why won't this game start?");
                             ui.small("This is what EmuWiz already knows about this game.");
                             self.show_game_doctor_open(ui, game);
-                            if let Some(found) = self.library.game(game) {
-                                ui.separator();
-                                ui.strong("Which emulator should I use?");
-                                let rows = self.environment.as_ref().map_or_else(
-                                    || {
-                                        super::setup_for_game::rows(
-                                            &found.platform,
-                                            &[],
-                                            &Default::default(),
-                                        )
-                                    },
-                                    |environment| {
-                                        super::setup_for_game::rows(
-                                            &found.platform,
-                                            &environment.lifecycle,
-                                            &environment.retroarch_cores_by_install,
-                                        )
-                                    },
-                                );
-                                if super::setup_for_game::answer(ui, &found.platform, &rows) {
-                                    set_up_emulator = Some(game);
-                                }
-                            }
                         }
                         if let Some(provider) = &provider {
                             if ai_section(ui, provider, page_label, page.unwrap_or(""), &ai_box) {
@@ -863,18 +839,6 @@ impl App {
             self.rosetta.setup_from_research = true;
             ctx.data_mut(|data| data.insert_temp(open_id(), false));
             self.go(Route::Section(Section::Settings));
-        }
-        if let Some(game) = set_up_emulator {
-            let route = self.native_workflows.as_mut().and_then(|workflows| {
-                workflows.readiness_action_route(
-                    ctx,
-                    super::launch_readiness_summary::ReadinessAction::SetUpEmulator,
-                    game,
-                )
-            });
-            if let Some(route) = route {
-                self.go(route);
-            }
         }
         if let Some(route) = go {
             self.go(route);
