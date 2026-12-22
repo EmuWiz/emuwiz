@@ -582,7 +582,15 @@ fn move_aside(
     tests::before_second_look(folder);
     // Waiting for the leases takes time, and a lease covers only a file that
     // was listed: one added or removed since would move without its record.
-    if files_of(folder).map_err(&give_up)? != listing {
+    // One replaced by another of the same size is not the file that is held.
+    let still_held = |(file, lease): (&ListedFile, &CardWriteLease)| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(folder.join(&file.path))
+            .is_ok_and(|now| lease.inode() == Some((now.dev(), now.ino())))
+    };
+    if files_of(folder).map_err(&give_up)? != listing
+        || !listing.files.iter().zip(&leases).all(still_held)
+    {
         return Err(give_up(CHANGED_MEANWHILE.into()));
     }
     if !leases.iter().all(CardWriteLease::intact) {

@@ -145,10 +145,11 @@ pub(crate) fn finish_removal_question(game: &str, left: &Path, bytes: u64) -> (S
     (
         format!("Finish removing what is left for {game}?"),
         format!(
-            "You asked EmuWiz to remove this before, and it did not finish. What is left ({}) \
+            "You asked EmuWiz to remove this before, and it did not finish. What is left{} \
              is in {}. It may be incomplete, and removing it cannot be undone. The original \
              game, your current saved disk and the other earlier ones are not affected.",
-            size_words(bytes),
+            dosbox_overlay::least_left(bytes)
+                .map_or_else(String::new, |least| format!(" ({least})")),
             left.display()
         ),
     )
@@ -165,7 +166,7 @@ pub(crate) fn show_removals(
         ui.horizontal(|ui| {
             ui.label(format!(
                 "A removal you confirmed for this game did not finish. What is left still uses {}.",
-                size_words(*bytes)
+                dosbox_overlay::least_left(*bytes).unwrap_or_else(|| "some space".into())
             ));
             if ui
                 .add_enabled(enabled, egui::Button::new("Finish removing…"))

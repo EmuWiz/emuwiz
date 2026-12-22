@@ -725,7 +725,8 @@ impl GameOverlay {
     }
 }
 
-/// The bytes in the files under `folder` (names and sizes only).
+/// The bytes in the files under `folder` (names and sizes only). A folder that
+/// cannot be read counts for nothing, so there may be more.
 #[must_use]
 pub fn bytes_in(folder: &Path) -> u64 {
     let mut total = 0u64;
@@ -740,6 +741,14 @@ pub fn bytes_in(folder: &Path) -> u64 {
         }
     }
     total
+}
+
+/// How much is left of a removal that did not end, for a sentence: a folder
+/// that could not be removed often cannot be read either, so this is the
+/// least it can be. `None` when nothing could be counted.
+#[must_use]
+pub fn least_left(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| format!("at least {}", super::dosbox_folder_copy::size_words(bytes)))
 }
 
 /// See [`GameOverlay::interrupted_use_again`].
@@ -816,8 +825,8 @@ pub(super) fn finish_removal_in(
 
 fn partly_removed(removing: &Path, error: &std::io::Error) -> String {
     format!(
-        "{PARTLY_REMOVED} ({error}). What is left ({}) is in {}",
-        super::dosbox_folder_copy::size_words(bytes_in(removing)),
+        "{PARTLY_REMOVED} ({error}). What is left{} is in {}",
+        least_left(bytes_in(removing)).map_or_else(String::new, |least| format!(" ({least})")),
         removing.display()
     )
 }
