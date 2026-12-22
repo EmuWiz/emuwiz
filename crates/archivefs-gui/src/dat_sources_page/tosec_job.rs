@@ -108,6 +108,18 @@ pub(super) fn prepare_pack(
     one_step: bool,
     cancel: &Arc<AtomicBool>,
 ) -> TosecJobResult {
+    // Before unpacking: the new copy gets the folder name of a deleted one, and
+    // would make that one look as if it were still there.
+    let gone: BTreeSet<String> = installed
+        .iter()
+        .filter(|pack| {
+            matches!(
+                StorageWatch::shared().stat_waiting(&pack.root_path, true),
+                Bounded::Absent
+            )
+        })
+        .map(|pack| pack.pack_id.clone())
+        .collect();
     let (root, extracted) = match unpack_into {
         Some(parent) => match tosec::suggest::unpack_pack_zip(&source, &parent) {
             Ok(copy) => (copy.folder().to_path_buf(), Some(copy)),
@@ -132,16 +144,6 @@ pub(super) fn prepare_pack(
     };
     // Before anything about the library is read: the same pack again needs none
     // of it, and is answered from the contents just listed.
-    let gone: BTreeSet<String> = installed
-        .iter()
-        .filter(|pack| {
-            matches!(
-                StorageWatch::shared().stat_waiting(&pack.root_path, true),
-                Bounded::Absent
-            )
-        })
-        .map(|pack| pack.pack_id.clone())
-        .collect();
     if inventory.incomplete_reason().is_none()
         && inventory.unreadable_dats.is_empty()
         && let Some(have) = installed.iter().find(|pack| {

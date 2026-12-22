@@ -210,6 +210,8 @@ impl DatSourcesPageState {
             );
             self.update_all.importing = Some(again.source.clone());
             if self.prepare_registered() {
+                // The download is in the list already: never read it again.
+                self.remember_downloads(again.file_key.into_iter().collect());
                 return true;
             }
             self.update_all.importing = None;
