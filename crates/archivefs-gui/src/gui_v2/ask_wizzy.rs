@@ -327,7 +327,7 @@ struct EmuState {
     busy: bool,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct EmuKey {
     game: i64,
     candidate: archivefs_core::launch::LaunchCandidate,
