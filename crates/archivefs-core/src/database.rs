@@ -17583,21 +17583,24 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A disc already in the library from before (folder guess, no report)
-    /// is recognised by the next scan even when nothing changed, and is not
-    /// looked at again after that.
+    /// A disc already in the library from before, whose system nothing
+    /// named, is recognised by the next scan even when nothing changed, and
+    /// is not looked at again after that. (A disc an `xbox` folder already
+    /// names is read for its title ID instead: see
+    /// `a_scan_records_an_xbox_title_id_from_the_disc_or_once_confirmed`.)
     #[test]
     fn a_disc_scanned_before_is_recognised_on_an_unchanged_rescan() {
         let root = temp_dir("xbe-existing-disc");
         let (source, mount) = (root.join("source"), root.join("mount"));
-        let name = "xbox/Some Game (USA).iso";
+        let name = "misc/Some Game (USA).iso";
         let path = write_archive_file(&source, name, &synthetic_xbox_disc_titled(0));
         let config = config_for(&source, &mount);
         let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
         scan_and_persist(&mut database, &config, "initial-scan").unwrap();
         assert_eq!(
-            platform_of(&database, name).1.as_deref(),
-            Some("folder_alias")
+            platform_of(&database, name).0,
+            None,
+            "no system yet: the disc's default.xbe has no title ID"
         );
         // The library as an earlier EmuWiz left it: the same size and time,
         // never looked at in this session.
