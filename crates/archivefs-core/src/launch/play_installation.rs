@@ -114,6 +114,9 @@ pub struct PlayInstallationFacts {
     /// Play must ask the player before starting this copy: the copy they
     /// chose has gone, and this one may keep different saves.
     pub confirm_before_start: bool,
+    /// Profile ids of other copies that use the same settings folder or
+    /// drive (the same real path). Filled by [`installations_of`].
+    pub shared_with: Vec<String>,
 }
 
 /// The installation Play starts for `candidate`, discovered from this
@@ -125,20 +128,17 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
             adapter_id: "pcsx2",
             profile_id,
             ..
-        } => match Pcsx2ProfileDiscoveryRoots::from_environment() {
+        } => match pcsx2_roots() {
             Ok(roots) => pcsx2(profile_id, &roots),
-            Err(error) => gone("pcsx2", error.to_string()),
+            Err(error) => gone("pcsx2", error),
         },
         LaunchTarget::Standalone {
             adapter_id: "xemu",
             profile_id,
             ..
-        } => match XemuProfileDiscoveryRoots::from_environment() {
-            Ok(mut roots) => {
-                roots.explicit_executables = emulator_install_choice::chosen_programs("xemu");
-                xemu(profile_id, &roots)
-            }
-            Err(error) => gone("xemu", format!("{error:?}")),
+        } => match xemu_roots() {
+            Ok(roots) => xemu(profile_id, &roots),
+            Err(error) => gone("xemu", error),
         },
         LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
             emulator: (*adapter_id).to_string(),
@@ -146,6 +146,105 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
         LaunchTarget::RetroArchCore { .. } => PlayInstallation::NotYetShared {
             emulator: "retroarch".into(),
         },
+    }
+}
+
+/// The discovery roots exactly as Play builds them for `emulator`.
+fn pcsx2_roots() -> Result<Pcsx2ProfileDiscoveryRoots, String> {
+    Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())
+}
+
+fn xemu_roots() -> Result<XemuProfileDiscoveryRoots, String> {
+    let mut roots =
+        XemuProfileDiscoveryRoots::from_environment().map_err(|error| format!("{error:?}"))?;
+    roots.explicit_executables = emulator_install_choice::chosen_programs("xemu");
+    Ok(roots)
+}
+
+/// One copy of `emulator` by its profile id, with the same discovery and
+/// binding Play uses. For moving saves between copies and for showing a
+/// copy that is not the one Play starts.
+#[must_use]
+pub fn installation_by_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
+    match emulator.to_ascii_lowercase().as_str() {
+        "pcsx2" => match pcsx2_roots() {
+            Ok(roots) => pcsx2(profile_id, &roots),
+            Err(error) => gone("pcsx2", error),
+        },
+        "xemu" => match xemu_roots() {
+            Ok(roots) => xemu(profile_id, &roots),
+            Err(error) => gone("xemu", error),
+        },
+        other => PlayInstallation::NotYetShared {
+            emulator: other.to_string(),
+        },
+    }
+}
+
+/// Every copy of `emulator` EmuWiz finds, each answered exactly as
+/// [`installation_by_profile`] would. Copies Play cannot start are included
+/// (as [`PlayInstallation::Gone`] or `Ambiguous`), so their saves can still
+/// be found. Empty for an emulator not wired yet.
+#[must_use]
+pub fn installations_of(emulator: &str) -> Vec<(String, PlayInstallation)> {
+    let profile_ids: Vec<String> = match emulator.to_ascii_lowercase().as_str() {
+        "pcsx2" => pcsx2_roots()
+            .ok()
+            .and_then(|roots| discover_pcsx2_profiles(&roots).ok())
+            .map(|discovery| discovery.profiles.into_iter().map(|p| p.profile_id).collect())
+            .unwrap_or_default(),
+        "xemu" => xemu_roots()
+            .map(|roots| {
+                discover_xemu_profiles(&roots)
+                    .profiles
+                    .into_iter()
+                    .map(|p| p.profile_id)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut answers: Vec<(String, PlayInstallation)> = profile_ids
+        .into_iter()
+        .map(|id| {
+            let answer = installation_by_profile(emulator, &id);
+            (id, answer)
+        })
+        .collect();
+    mark_shared(&mut answers);
+    answers
+}
+
+/// Fills `shared_with`: copies whose settings folder or drive is the same
+/// real file or folder.
+fn mark_shared(answers: &mut [(String, PlayInstallation)]) {
+    let places: Vec<(String, Vec<PathBuf>)> = answers
+        .iter()
+        .filter_map(|(id, answer)| match answer {
+            PlayInstallation::Exact(facts) => Some((
+                id.clone(),
+                std::iter::once(&facts.settings_folder)
+                    .chain(facts.save_folders.iter().map(|folder| &folder.path))
+                    .filter_map(|path| std::fs::canonicalize(path).ok())
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    for (id, answer) in answers.iter_mut() {
+        let PlayInstallation::Exact(facts) = answer else {
+            continue;
+        };
+        let mine = places
+            .iter()
+            .find(|(other, _)| other == id)
+            .map(|(_, paths)| paths.clone())
+            .unwrap_or_default();
+        facts.shared_with = places
+            .iter()
+            .filter(|(other, paths)| other != id && paths.iter().any(|path| mine.contains(path)))
+            .map(|(other, _)| other.clone())
+            .collect();
     }
 }
 
@@ -310,6 +409,7 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
         save_folders: Vec::new(),
         core: None,
         confirm_before_start: false,
+        shared_with: Vec::new(),
     })
 }
 
@@ -400,6 +500,7 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
         save_folders,
         core: None,
         confirm_before_start: false,
+        shared_with: Vec::new(),
     })
 }
 
