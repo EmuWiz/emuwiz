@@ -1067,6 +1067,28 @@ impl VerificationPreview {
             }
         }
         totals.saved = saved.inserted + saved.updated;
+        // A check of one game that settled nothing is remembered with its
+        // reason, as the background check does for its games: the game was
+        // checked, and its page has to say so. (A re-check of rows records
+        // its own reasons.)
+        if self.single_game && !self.rows_population {
+            let notes: Vec<_> = totals
+                .unchecked
+                .iter()
+                .filter_map(|one| {
+                    let row = self.scope.eligible.get(&one.path)?;
+                    Some((*row, one.path.clone(), one.reason.clone()))
+                })
+                .collect();
+            let answered = super::dim_contents::answer_digest(&self.platform, &self.sha256);
+            if let Err(error) =
+                db.record_dat_recheck_attempts(&self.scope.source_id, Some(&answered), &notes)
+            {
+                totals.save_withheld.get_or_insert(format!(
+                    "That this game was checked could not be saved: {error}"
+                ));
+            }
+        }
         totals.protected_prior = saved.skipped_protected_prior_result;
         // The disc-order rebuild reads and rewrites every release in the
         // library, so a one-game check leaves it to the next platform check.

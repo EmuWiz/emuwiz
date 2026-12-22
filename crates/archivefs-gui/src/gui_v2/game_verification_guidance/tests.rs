@@ -360,7 +360,7 @@ fn guidance_rendering_names_the_reason_and_navigation_action() {
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, &guidance, Action::Audit);
+                show(ui, &guidance, Action::Audit, None);
             });
         },
     );
@@ -448,7 +448,7 @@ fn the_card_points_at_the_one_game_check_and_offers_no_second_button() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     // The same show function the Game Details dispatch uses.
-                    clicked = show(ui, &guidance, Action::Audit);
+                    clicked = show(ui, &guidance, Action::Audit, None);
                 });
             },
         )
@@ -1034,4 +1034,52 @@ fn another_version_in_the_catalogue_is_shown_as_likely_and_never_for_a_verified_
             "{text}"
         );
     }
+}
+
+/// After a check the page says what was checked and what came out, with the
+/// version directly below, and never "Not checked yet".
+#[test]
+fn a_checked_game_says_what_was_checked_and_not_that_it_was_not() {
+    let game = fixture("Amiga", "lha").game;
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    app.review.verification_guidance = State {
+        game: Some(game.archive.id),
+        result: Some(Guidance {
+            checked: Some("Checked on 2026-12-22 with \u{201c}Commodore - Amiga\u{201d}.".into()),
+            ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", Action::Recheck)
+        }),
+        other_version: archivefs_core::dat::other_version::other_version(
+            "EvilDawn_v1.0.lha",
+            ["EvilDawn_v1.1.lha"],
+        ),
+        ..State::default()
+    };
+    let output = context.run(eframe::egui::RawInput::default(), |context| {
+        eframe::egui::CentralPanel::default().show(context, |ui| {
+            app.detail_verification_guidance(ui, &game);
+        });
+    });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+    let at = |start: &str| {
+        texts
+            .iter()
+            .position(|text| text.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start}: {texts:#?}"))
+    };
+    let order = [
+        at("Verification: Checked, no certain match"),
+        at("Checked on 2026-12-22 with"),
+        at("Going by the file name, you likely have version 1.0"),
+        at("You can keep the game as it is."),
+        at("To check it again, use"),
+        at("Technical details"),
+    ];
+    assert!(order.is_sorted(), "{texts:#?}");
+    let all = texts.join(" ");
+    assert!(!all.contains("Not checked yet"), "{all}");
+    assert!(!all.contains("the saved words"), "{all}");
 }

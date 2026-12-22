@@ -159,10 +159,8 @@ fn stage2_dat_workflow_has_distinct_verify_and_import_without_writes() {
     for label in [
         "Verify Games…",
         "Import DAT…",
-        "Exact",
-        "Probable",
-        "Ambiguous",
-        "No match",
+        "The last folder you checked",
+        "You have not checked a folder since EmuWiz was started. To compare one with a catalogue, choose Verify Games above.",
     ] {
         assert!(text.contains(label), "missing {label}");
     }

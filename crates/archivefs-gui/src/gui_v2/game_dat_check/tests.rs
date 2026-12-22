@@ -1,7 +1,8 @@
 //! One-game DAT check and the Game Details verification panel, on the real
 //! verified-game fixture (production scan, audit and save; disposable profile).
 use super::super::game_verification_guidance::{
-    Action, Guidance, dat_verified_now, explain, file_state, freshness, saved_evidence,
+    Action, Guidance, Outcome, checked_already, dat_verified_now, explain, file_state, freshness,
+    saved_evidence,
 };
 use super::super::library::Game;
 use super::super::routes::Route;
@@ -1367,6 +1368,17 @@ fn a_check_by_itself_that_no_catalogue_answers_says_why() {
                 assert!(in_zip);
                 assert!(
                     matches!(&finished.finding, Finding::NotChecked(why) if !why.is_empty()),
+                    "{:?}",
+                    finished.finding
+                );
+                // The game's own page knows about this check afterwards.
+                let database = Database::open_read_only(&f.database).unwrap();
+                let said = checked_already(&game, &database, &[]).expect("it was checked");
+                let checked = said.checked.as_deref().unwrap_or_default();
+                assert!(checked.starts_with("Checked on 2"), "{checked}");
+                assert_eq!(
+                    Outcome::of(said.reason) == Outcome::CheckedWithoutMatch,
+                    finished.finding.not_in_this_catalogue(),
                     "{:?}",
                     finished.finding
                 );

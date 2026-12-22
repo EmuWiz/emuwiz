@@ -272,35 +272,35 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
     assert!(top_of(&focused_paged, DAT_PAGE_BELOW_FOLD).is_some());
 }
 
-/// Everything technical on the catalogue page is behind one entry, and each
-/// part of it has a name of its own.
+/// The technical parts of the catalogue page are behind the entry at its end,
+/// each under a name of its own.
 #[test]
-fn the_catalogue_page_has_one_technical_entry_that_names_its_parts() {
-    let context = egui::Context::default();
-    let mut app = blue_app(&context, Vec::new());
-    app.router.current = Route::Section(Section::Dat);
-    let size = [1280.0, 9000.0];
-    frame(&context, &mut app, size);
-    let closed = frame(&context, &mut app, size);
-    let entries = text_bounds(&closed, "Technical details");
-    assert_eq!(entries.len(), 1, "one entry");
-    for part in [
+fn the_technical_parts_of_the_catalogue_page_are_behind_one_entry_with_names() {
+    const PARTS: [&str; 3] = [
         "Which catalogue each system should have",
         "Game lists from your MAME and ScummVM programs",
         "What you have and what is missing, by system",
-    ] {
+    ];
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, Vec::new());
+    app.router.current = Route::Section(Section::Dat);
+    let size = [1280.0, 16000.0];
+    frame(&context, &mut app, size);
+    let closed = frame(&context, &mut app, size);
+    for part in PARTS {
         assert!(text_bounds(&closed, part).is_empty(), "{part}");
     }
-    click(&context, &mut app, size, entries[0].center());
+    // Single catalogues further up have their own.
+    let entry = text_bounds(&closed, "Technical details")
+        .into_iter()
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("the entry");
+    click(&context, &mut app, size, entry.center());
     for _ in 0..30 {
         frame(&context, &mut app, size);
     }
     let open = frame(&context, &mut app, size);
-    for part in [
-        "Which catalogue each system should have",
-        "Game lists from your MAME and ScummVM programs",
-        "What you have and what is missing, by system",
-    ] {
+    for part in PARTS {
         assert_eq!(text_bounds(&open, part).len(), 1, "{part}");
     }
 }

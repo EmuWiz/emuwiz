@@ -7,6 +7,7 @@
 //! separately labelled action.
 use super::library::Game;
 use crate::dat_catalogue_picker::CatalogueInventorySnapshot;
+use archivefs_core::Database;
 use archivefs_core::dat::catalogue_recognition::{CatalogueRecognition, same_platform};
 use archivefs_core::dat::catalogue_selection::{
     CatalogueAvailability, CatalogueRef, EvidenceValue, InstalledCatalogueSummary,
@@ -15,6 +16,7 @@ use archivefs_core::dat::catalogue_selection::{
 use archivefs_core::dat::library_verification::{
     VerificationPreview, VerificationTotals, preview_game_verification,
 };
+use archivefs_core::dat::other_version::{OtherVersion, other_version_of_game};
 use archivefs_core::dat::sources::DatSourceEntry;
 use archivefs_core::dat::sources::audit_run::DatAuditProgress;
 use archivefs_core::dat::sources::recognition::{RecognitionState, recognition_state};
@@ -83,6 +85,8 @@ pub(super) struct Finished {
     /// What a match is called for a game on storage that cannot show every
     /// later change. `None` on ordinary storage.
     pub weak_storage: Option<&'static str>,
+    /// Another version of the game in the catalogue, going by the names.
+    pub other_version: Option<OtherVersion>,
     /// Catalogues skipped because they could not be used, for the details
     /// line. Empty almost always.
     pub skipped: Vec<String>,
@@ -100,11 +104,17 @@ pub(super) enum Stage {
     Failed(String),
 }
 
+type Done = (
+    VerificationTotals,
+    Option<&'static str>,
+    Option<OtherVersion>,
+);
+
 enum Message {
     Catalogues(Result<Box<Loaded>, String>),
     Preview(Result<Box<VerificationPreview>, String>),
     Progress(String),
-    Done(Result<Box<(VerificationTotals, Option<&'static str>)>, String>),
+    Done(Result<Box<Done>, String>),
 }
 
 #[derive(Default)]
@@ -520,6 +530,7 @@ impl State {
             return;
         };
         let path = self.target.as_ref().map(|target| target.path.clone());
+        let looked_for = self.target.clone().zip(self.inputs.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         let (sender, receiver) = mpsc::channel();
@@ -542,7 +553,21 @@ impl State {
                         "Matched when read"
                     }
                 });
-                (totals, weak)
+                // Catalogues are read for it, so here on the worker.
+                let other = looked_for
+                    .filter(|_| finding(&totals).not_in_this_catalogue())
+                    .and_then(|(target, inputs)| {
+                        let database = Database::open_read_only(&inputs.database).ok()?;
+                        other_version_of_game(
+                            &database,
+                            target.archive_id,
+                            target.path.file_name()?.to_str()?,
+                            &target.platform,
+                            inputs.inventory.inputs(),
+                        )
+                        .ok()?
+                    });
+                (totals, weak, other)
             });
             let _ = sender.send(Message::Done(result.map(Box::new)));
         });
@@ -683,7 +708,7 @@ impl State {
                         .take()
                         .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
                     match result.map(|done| *done) {
-                        Ok((totals, weak_storage)) => {
+                        Ok((totals, weak_storage, other_version)) => {
                             self.saved |= totals.saved > 0;
                             let finding = finding(&totals);
                             self.assignable = assignable_after(&finding, self.executing.take());
@@ -699,6 +724,7 @@ impl State {
                                         finding,
                                         totals,
                                         weak_storage,
+                                        other_version,
                                         skipped: Vec::new(),
                                     }));
                                 }
@@ -711,6 +737,7 @@ impl State {
                                     finding,
                                     totals,
                                     weak_storage,
+                                    other_version,
                                     skipped: std::mem::take(&mut self.skipped),
                                 }));
                             }
@@ -1028,6 +1055,17 @@ pub(super) fn show(
                     "Needs review".to_string(),
                     "The file matches several catalogue entries, so no single identity was recorded. Review identity to choose the right one.".to_string(),
                 ),
+                (Finding::NotChecked(_), _) if finished.other_version.is_some() => (
+                    "Not in the catalogue".to_string(),
+                    format!("This file is not in {}.", finished.totals.catalogue),
+                ),
+                (Finding::NotChecked(_), _) if finished.finding.not_in_this_catalogue() => (
+                    "Checked, no certain match".to_string(),
+                    format!(
+                        "{} has no entry that is certainly this file. It may list another version, or other kinds of files. That does not mean the file is damaged.",
+                        finished.totals.catalogue
+                    ),
+                ),
                 (Finding::NotChecked(reason), _) => (
                     "Not checked".to_string(),
                     format!("{reason}. Nothing new was confirmed for this game."),
@@ -1035,13 +1073,22 @@ pub(super) fn show(
             };
             ui.strong(theme::card_title(headline));
             ui.label(detail);
+            if let Some(found) = &finished.other_version {
+                ui.label(found.sentence());
+                ui.label(found.next_step());
+            }
             if finished.totals.errors > 0 {
                 ui.colored_label(theme::WARNING, "The file could not be read completely.");
             }
-            ui.small(format!(
-                "Catalogue SHA-256: {}",
-                finished.totals.catalogue_sha256
-            ));
+            crate::ui::components::technical_details(ui, "game-check-result", |ui| {
+                if let Finding::NotChecked(reason) = &finished.finding {
+                    ui.label(reason);
+                }
+                ui.label(format!(
+                    "Catalogue SHA-256: {}",
+                    finished.totals.catalogue_sha256
+                ));
+            });
             if !finished.skipped.is_empty() {
                 ui.small(format!(
                     "Not used: could not be read, or lists other kinds of files: {}.",

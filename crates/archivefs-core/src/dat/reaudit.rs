@@ -1828,6 +1828,40 @@ pub fn prior_attempt(
     })
 }
 
+/// The last check of a game that saved no result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedWithoutResult {
+    pub source_id: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// Whether that was an answer; otherwise the check could not finish.
+    pub settled: bool,
+    /// The saved words, for the technical details.
+    pub reason: String,
+}
+
+/// The last check of the game at `path` that saved no result, while the file
+/// is still the one it read. Its catalogue may have been replaced since: what
+/// was found then stays true, and carries its date.
+pub fn checked_without_result(
+    database: &Database,
+    archive_id: i64,
+    path: &Path,
+) -> crate::Result<Option<CheckedWithoutResult>> {
+    Ok(database
+        .dat_recheck_attempts()?
+        .into_iter()
+        .filter(|note| note.archive_id == archive_id && note.path == path)
+        .max_by(|a, b| a.attempted_at.cmp(&b.attempted_at))
+        .filter(|note| !changed_since(path, &note.attempted_at))
+        .map(|note| CheckedWithoutResult {
+            date: note.attempted_at.chars().take(10).collect(),
+            settled: reason_is_definitive(&note.reason),
+            source_id: note.dat_source_id,
+            reason: note.reason,
+        }))
+}
+
 /// How one game of a set is settled from what every catalogue of its
 /// system's set said (`seen`, in set order, one per catalogue).
 #[derive(Clone, Debug, PartialEq, Eq)]
