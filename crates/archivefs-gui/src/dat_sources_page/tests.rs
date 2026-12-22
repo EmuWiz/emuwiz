@@ -2657,6 +2657,32 @@ fn show_matches_opens_the_list_and_scrolls_to_an_unassigned_catalogue() {
         find(&texts, twin_title).is_some(),
         "both same-name catalogues are in view and told apart: {texts:#?}"
     );
+
+    // Opened for one catalogue by its id, from the top of the page.
+    state = DatSourcesPageUi::default();
+    for _ in 0..40 {
+        texts = frame(
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(inside_page),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 5000.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    let other = "No-Intro: Nintendo - Nintendo DSi (Digital) · File · id 201";
+    assert!(find(&texts, other).is_none(), "not at the top: {texts:#?}");
+    state.show_entry("201");
+    for _ in 0..40 {
+        texts = frame(&mut state, vec![]);
+    }
+    assert!(find(&texts, other).is_some(), "in view: {texts:#?}");
+    assert!(find(&texts, twin_title).is_none(), "only the one asked for");
+    assert!(!state.go_to_local_source, "scrolls once");
 }
 
 /// Draws the task-oriented rename entry point without creating an audit job.

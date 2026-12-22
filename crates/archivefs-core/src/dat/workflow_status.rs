@@ -7,7 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use super::catalogue_change::ChangeTally;
-use super::catalogue_overview::{CatalogueOverview, OldEntry, ProblemKind, SystemChoice};
+use super::catalogue_overview::{
+    CatalogueOverview, OldEntry, ProblemKind, SwitchedOff, SystemChoice,
+};
 use super::collection_counts::{CollectionCounts, WaitingFor};
 use super::tosec_release_pack::attempts::{AttemptState, ImportAttempt};
 use super::tosec_release_pack::change::PackChange;
@@ -314,10 +316,7 @@ impl Need {
         !self.needed
             && matches!(
                 self.step,
-                Step::CheckForUpdates
-                    | Step::GetCatalogues
-                    | Step::ShowUnused
-                    | Step::RemoveOldEntries { .. }
+                Step::CheckForUpdates | Step::ShowUnused | Step::RemoveOldEntries { .. }
             )
     }
 }
@@ -348,6 +347,10 @@ pub enum Step {
     },
     ChooseSystems,
     ChooseMatches,
+    /// Switch these catalogues of the list on again.
+    SwitchOn {
+        ids: Vec<String>,
+    },
     GetCatalogues,
     /// The catalogues the library does not need.
     ShowUnused,
@@ -380,6 +383,8 @@ impl Step {
             Self::FindFile { .. } => "Find the file".into(),
             Self::ChooseSystems => "Choose the system".into(),
             Self::ChooseMatches => "Choose the right match".into(),
+            Self::SwitchOn { ids } if ids.len() == 1 => "Switch it on".into(),
+            Self::SwitchOn { .. } => "Switch them on".into(),
             Self::GetCatalogues => "Find catalogues for them".into(),
             Self::ShowUnused => "Show them".into(),
             Self::RemoveOldEntries { count: 1, .. } => "Remove this old entry".into(),
@@ -450,14 +455,14 @@ impl WorkflowStatus {
             )
         } else {
             let could = facts.systems_without_catalogue.len();
-            let more = match could {
-                0 => String::new(),
+            let headline = match could {
+                0 => "Everything is ready.".to_string(),
                 n => format!(
-                    " {} could still get a catalogue.",
+                    "Ready, but games on {} have no catalogue in use.",
                     counted(n, "system", "systems")
                 ),
             };
-            (Overall::Ready, format!("Everything is ready.{more}"))
+            (Overall::Ready, headline)
         };
         Self {
             overall,
@@ -571,17 +576,33 @@ impl WorkflowStatus {
             true => String::new(),
             false => format!(", such as {}", named.join(" and ")),
         };
+        let of = |games| if games == 1 { "its" } else { "their" };
         let mut parts = [
             (
                 why.no_catalogue,
-                format!("no catalogue in use lists their system or kind of file{named}"),
+                format!(
+                    "no catalogue in use lists {} system or kind of file{named}",
+                    of(why.no_catalogue)
+                ),
             ),
-            (why.system_unknown, "their system is not known yet".into()),
-            (why.file_away, "their file can\u{2019}t be reached now".into()),
+            (
+                why.system_unknown,
+                format!("{} system is not known yet", of(why.system_unknown)),
+            ),
+            (
+                why.file_away,
+                format!("{} file can\u{2019}t be reached now", of(why.file_away)),
+            ),
             (
                 why.on_network,
-                "they are on network storage or in an archive mount, which is read only if you allow it"
-                    .into(),
+                format!(
+                    "{} on network storage or in an archive mount, which is read only if you allow it",
+                    if why.on_network == 1 {
+                        "it is"
+                    } else {
+                        "they are"
+                    }
+                ),
             ),
         ];
         parts.sort_by_key(|(games, _)| std::cmp::Reverse(*games));
@@ -621,8 +642,9 @@ impl WorkflowStatus {
         let away = match change.not_reachable {
             0 => String::new(),
             n => format!(
-                " {} could not be checked again: the files can\u{2019}t be reached now.",
-                number(n)
+                " {} could not be checked again: {} can\u{2019}t be reached now.",
+                number(n),
+                if n == 1 { "the file" } else { "the files" }
             ),
         };
         let since_unknown = match change.since_unknown {
@@ -657,13 +679,6 @@ fn worth_a_choice<'a>(
     catalogues: &'a CatalogueOverview,
     waiting: &[SystemWithoutCatalogue],
 ) -> Vec<&'a SystemChoice> {
-    let same = |a: &str, b: &str| {
-        a.eq_ignore_ascii_case(b) || {
-            let known = IdentityPlatform::from_catalogue(Some(a));
-            known == IdentityPlatform::from_catalogue(Some(b))
-                && known != IdentityPlatform::from_catalogue(None)
-        }
-    };
     catalogues
         .choices
         .iter()
@@ -671,9 +686,34 @@ fn worth_a_choice<'a>(
             choice
                 .systems
                 .iter()
-                .any(|system| waiting.iter().any(|one| same(&one.system, system)))
+                .any(|system| waiting.iter().any(|one| same_system(&one.system, system)))
         })
         .collect()
+}
+
+/// The catalogues that are switched off while games of their system wait for
+/// one. Any other that is off is the person's own business.
+fn switched_off_but_wanted<'a>(
+    catalogues: &'a CatalogueOverview,
+    waiting: &[SystemWithoutCatalogue],
+) -> Vec<&'a SwitchedOff> {
+    catalogues
+        .switched_off
+        .iter()
+        .filter(|off| {
+            waiting
+                .iter()
+                .any(|one| same_system(&one.system, &off.system))
+        })
+        .collect()
+}
+
+fn same_system(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || {
+        let known = IdentityPlatform::from_catalogue(Some(a));
+        known == IdentityPlatform::from_catalogue(Some(b))
+            && known != IdentityPlatform::from_catalogue(None)
+    }
 }
 
 fn needs(facts: &StatusFacts) -> Vec<Need> {
@@ -889,6 +929,24 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             add(false, sentence.join(" "), Step::CheckForUpdates);
         }
     }
+    if let Some(catalogues) = &facts.catalogues {
+        let off = switched_off_but_wanted(catalogues, &facts.systems_without_catalogue);
+        let sentence = match off.as_slice() {
+            [] => None,
+            [one] => Some(format!(
+                "\u{201c}{}\u{201d} is for {} games you have, but it is switched off.",
+                one.name, one.system
+            )),
+            many => Some(format!(
+                "{} are for games you have, but they are switched off.",
+                counted(many.len(), "catalogue", "catalogues")
+            )),
+        };
+        if let Some(sentence) = sentence {
+            let ids = off.iter().map(|one| one.id.clone()).collect();
+            add(false, sentence, Step::SwitchOn { ids });
+        }
+    }
     if !facts.systems_without_catalogue.is_empty() {
         let games: usize = facts
             .systems_without_catalogue
@@ -898,9 +956,14 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         add(
             false,
             format!(
-                "{} in {} have no catalogue that lists them.",
+                "{} in {} {}.",
                 counted(games, "game", "games"),
-                counted(facts.systems_without_catalogue.len(), "system", "systems")
+                counted(facts.systems_without_catalogue.len(), "system", "systems"),
+                if games == 1 {
+                    "has no catalogue in use that lists it"
+                } else {
+                    "have no catalogue in use that lists them"
+                }
             ),
             Step::GetCatalogues,
         );
@@ -912,8 +975,9 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             add(
                 false,
                 format!(
-                    "{} not needed for your library: none of your games waits for one of them.",
-                    counted(unused, "catalogue is", "catalogues are")
+                    "{} not needed for your library: none of your games waits for {}.",
+                    counted(unused, "catalogue is", "catalogues are"),
+                    if unused == 1 { "it" } else { "one of them" }
                 ),
                 Step::ShowUnused,
             );
@@ -1108,7 +1172,7 @@ mod tests {
         }];
         assert_eq!(
             WorkflowStatus::new(facts.clone()).headline,
-            "Everything is ready. 1 system could still get a catalogue."
+            "Ready, but games on 1 system have no catalogue in use."
         );
 
         facts.downloads.updates = 4;
@@ -1180,6 +1244,53 @@ mod tests {
     }
 
     #[test]
+    fn a_switched_off_catalogue_is_offered_only_when_its_games_wait_for_one() {
+        let off = |id: &str, system: &str| SwitchedOff {
+            id: id.into(),
+            name: format!("Nintendo - {system}"),
+            system: system.into(),
+        };
+        let mut facts = counted_facts();
+        facts.catalogues.as_mut().unwrap().switched_off =
+            vec![off("gb", "Game Boy"), off("snes", "SNES")];
+        // Nothing waits for them: that they are off is a choice.
+        let status = WorkflowStatus::new(facts.clone());
+        assert_eq!(status.headline, "Everything is ready.");
+        assert!(status.needs.is_empty(), "{:?}", status.needs);
+
+        facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
+            system: "Game Boy".into(),
+            games: 1,
+        }];
+        let status = WorkflowStatus::new(facts);
+        assert_eq!(
+            status.headline,
+            "Ready, but games on 1 system have no catalogue in use."
+        );
+        let shown: Vec<_> = status
+            .needs
+            .iter()
+            .filter(|need| !need.in_details())
+            .collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert_eq!(
+            shown[0].sentence,
+            "\u{201c}Nintendo - Game Boy\u{201d} is for Game Boy games you have, but it is switched off."
+        );
+        assert_eq!(
+            shown[0].step,
+            Step::SwitchOn {
+                ids: vec!["gb".into()]
+            }
+        );
+        assert_eq!(shown[0].step.label(), "Switch it on");
+        assert_eq!(
+            shown[1].sentence,
+            "1 game in 1 system has no catalogue in use that lists it."
+        );
+    }
+
+    #[test]
     fn the_page_says_why_games_wait() {
         let mut counts = CollectionCounts::default();
         counts.all.waiting = [(WaitingFor::Catalogue, 5_073), (WaitingFor::FileAccess, 3)].into();
@@ -1196,6 +1307,24 @@ mod tests {
             WorkflowStatus::new(facts).waiting_line().unwrap(),
             "Waiting: 5,073 because no catalogue in use lists their system or kind of file, \
              such as Sharp X68000 and Amiga; 3 because their file can\u{2019}t be reached now."
+        );
+        let one = GameCounts {
+            why_waiting: WhyWaiting {
+                system_unknown: 1,
+                on_network: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            WorkflowStatus::new(StatusFacts {
+                games: Some(one),
+                ..counted_facts()
+            })
+            .waiting_line()
+            .unwrap(),
+            "Waiting: 1 because its system is not known yet; 1 because it is on network storage \
+             or in an archive mount, which is read only if you allow it."
         );
         // A count kept by an earlier version has no reasons.
         let kept: GameCounts = serde_json::from_str(r#"{"games":9,"waiting":4}"#).unwrap();

@@ -10371,6 +10371,8 @@ pub(crate) struct DatSourcesPageUi {
     pub(crate) show_unassigned_local_dat_sources: bool,
     /// Session-only practical navigation for long local DAT registries.
     pub(crate) local_source_query: String,
+    /// Scroll to the list once, as if its matches were asked for.
+    pub(crate) go_to_local_source: bool,
     pub(crate) local_source_status: LocalDatStatusFilter,
     /// Which source's detail disclosure is open.
     pub(crate) open_inspect: Option<String>,
@@ -10431,6 +10433,14 @@ pub(crate) struct DatSourcesPageUi {
 }
 
 impl DatSourcesPageUi {
+    /// Shows this one catalogue of the list, open and marked, and scrolls to
+    /// it. Details must be open for it to be seen.
+    pub(crate) fn show_entry(&mut self, id: &str) {
+        self.local_source_query = id.to_string();
+        self.local_source_status = LocalDatStatusFilter::All;
+        self.go_to_local_source = true;
+    }
+
     /// Forgets every unsubmitted choice.
     pub(crate) fn clear(&mut self) {
         self.simple = simple::SimpleCheckUi::default();
@@ -10442,6 +10452,7 @@ impl DatSourcesPageUi {
         self.open_platform_picker = None;
         self.platform_query.clear();
         self.local_source_query.clear();
+        self.go_to_local_source = false;
         self.local_source_status = LocalDatStatusFilter::All;
         self.open_audit_picker = None;
         self.open_combined_audit_picker = false;
@@ -10713,7 +10724,7 @@ pub(crate) fn show_dat_sources_page(
         ui.label("Searches name, path, platform and catalogue id.");
     });
     let searching = !ui_state.local_source_query.trim().is_empty();
-    let mut show_matches = false;
+    let mut show_matches = std::mem::take(&mut ui_state.go_to_local_source);
     if searching {
         let matches = view
             .rows
@@ -10734,7 +10745,7 @@ pub(crate) fn show_dat_sources_page(
             } else {
                 format!("{matches} matching catalogue(s), including unassigned ones.")
             });
-            show_matches = matches > 0 && ui.button("Show matches").clicked();
+            show_matches |= matches > 0 && ui.button("Show matches").clicked();
         });
     }
     ui.add_space(6.0);
@@ -10881,16 +10892,27 @@ pub(crate) fn show_dat_sources_page(
             } else {
                 format!("{} · {}", row.display_name, row.kind_label)
             };
-            egui::CollapsingHeader::new(title)
-                .id_salt(("local-dat-source", row.id.as_str()))
-                .default_open(open)
-                .show(ui, |ui| {
-                    if action.is_none()
-                        && let Some(row_action) = show_source_row(ui, row, view, ui_state)
-                    {
-                        action = Some(row_action);
-                    }
-                });
+            // The one the page was opened for stands out and is open.
+            let asked_for = row.id == ui_state.local_source_query;
+            let mut frame = egui::Frame::NONE;
+            if asked_for {
+                frame = frame
+                    .stroke(ui.visuals().selection.stroke)
+                    .inner_margin(6.0);
+            }
+            frame.show(ui, |ui| {
+                egui::CollapsingHeader::new(title)
+                    .id_salt(("local-dat-source", row.id.as_str()))
+                    .default_open(open)
+                    .open((asked_for && show_matches).then_some(true))
+                    .show(ui, |ui| {
+                        if action.is_none()
+                            && let Some(row_action) = show_source_row(ui, row, view, ui_state)
+                        {
+                            action = Some(row_action);
+                        }
+                    });
+            });
             ui.add_space(8.0);
         }
     }

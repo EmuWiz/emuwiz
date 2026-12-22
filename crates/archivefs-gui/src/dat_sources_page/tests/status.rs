@@ -943,3 +943,40 @@ fn an_edit_made_while_a_pack_is_prepared_or_taken_into_use_is_never_lost() {
     );
     assert!(!is_on(&page) && !page.is_dirty());
 }
+
+#[test]
+fn a_switched_off_catalogue_is_switched_on_and_an_unsaved_edit_stays() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let mut registry = DatSourceRegistry::default();
+    for name in ["Atom", "BBC"] {
+        let path = root.join(format!("{name}.dat"));
+        std::fs::write(&path, "<datafile/>").unwrap();
+        let mut entry = DatSourceEntry::new(name.into(), name.into(), path, DatSourceKind::File);
+        entry.enabled = false;
+        registry.add(entry).unwrap();
+    }
+    archivefs_core::dat::sources::config::save_dat_sources_config_to(
+        &root.join("dat_sources.toml"),
+        &registry.to_config(),
+    )
+    .unwrap();
+    let mut page = open(&root);
+    page.draft.get_mut("BBC").unwrap().display_name = "Being edited".into();
+
+    assert!(page.take_status_step(&Step::SwitchOn {
+        ids: vec!["Atom".into()],
+    }));
+    assert_eq!(page.status_said(), Some("1 catalogue is switched on."));
+    settle(&mut page);
+    assert!(page.saved.get("Atom").unwrap().enabled);
+    assert!(!page.saved.get("BBC").unwrap().enabled);
+    assert_eq!(page.saved.get("BBC").unwrap().display_name, "BBC");
+    assert_eq!(page.draft.get("BBC").unwrap().display_name, "Being edited");
+    assert!(open(&root).saved.get("Atom").unwrap().enabled, "saved");
+
+    assert!(page.take_status_step(&Step::SwitchOn {
+        ids: vec!["gone".into()],
+    }));
+    assert_eq!(page.status_said(), Some("It is not in your list any more."));
+}
