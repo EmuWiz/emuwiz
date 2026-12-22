@@ -346,6 +346,14 @@ const XBOX_AREAS: &[Area] = &[work_ram(0, 0x400_0000)];
 /// The profile of an xemu session ([`super::xemu_session`]). Like PCSX2's
 /// it has no core file: it is chosen only by starting an xemu session.
 pub const XEMU_PROFILE_ID: &str = "xbox-xemu";
+// CALIBURN 2026-12-21: the PlayStation 3 as RPCS3 shows it. The profile's row
+// is NOT in [`PROFILES`] yet: a real game's memory (measured: 6 MiB program
+// and 101 MiB heap, found while it runs) does not fit the whole-area map and
+// the 64 MiB snapshot limit the other rows use. The row comes with the
+// session launcher, once searching a whole PS3 game is settled.
+/// The id RPCS3 sessions write under (see [`super::rpcs3_work`]); no row in
+/// [`PROFILES`] yet. Like PCSX2's it has no core file.
+pub const RPCS3_PROFILE_ID: &str = "playstation-3-rpcs3";
 
 /// Every profile, in the owner's scope order.
 pub const PROFILES: &[Profile] = &[
