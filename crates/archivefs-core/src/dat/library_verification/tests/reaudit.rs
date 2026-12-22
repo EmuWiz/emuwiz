@@ -1782,6 +1782,14 @@ mod first_matching {
         )
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
     #[test]
     fn an_older_undecided_x68000_answer_is_read_once_more() {
         let disk = raw_disk(3);
@@ -1797,7 +1805,8 @@ mod first_matching {
             assert_eq!(report.not_checked.len(), 1, "{report:#?}");
             assert_eq!(automatic_games(&f, inputs), 0, "answered, {lists} list(s)");
 
-            // The digest the version before this one kept with its answer.
+            // The digests earlier versions kept with their answer: from
+            // before the DIM comparison, and from its first version.
             let shas: Vec<(String, String)> = (0..lists)
                 .map(|n| {
                     let id = format!("x68k-{n}");
@@ -1805,32 +1814,34 @@ mod first_matching {
                     (id, digest(&path).unwrap())
                 })
                 .collect();
-            let old = if lists == 1 {
-                shas[0].1.clone()
+            let first = &shas[0].1;
+            let mut set = serde_json::json!({"platform": "Sharp X68000", "catalogues": shas});
+            let olds = if lists == 1 {
+                let dim = sha256_hex(format!("raw disks as DIM\n{first}").as_bytes());
+                [first.clone(), dim]
             } else {
-                use sha2::Digest;
-                let set = serde_json::json!({"platform": "Sharp X68000", "catalogues": shas});
-                sha2::Sha256::digest(serde_json::to_vec(&set).unwrap())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect()
+                let before = sha256_hex(&serde_json::to_vec(&set).unwrap());
+                set["raw_disks_as_dim"] = true.into();
+                [before, sha256_hex(&serde_json::to_vec(&set).unwrap())]
             };
-            let conn = rusqlite::Connection::open(&f.db).unwrap();
-            let changed = conn
-                .execute(
-                    "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
-                    [old],
-                )
-                .unwrap();
-            assert_eq!(changed, 1);
-            drop(conn);
-            assert_eq!(automatic_games(&f, inputs), 1, "{lists} list(s)");
-            read_all(&f, inputs);
-            assert_eq!(
-                automatic_games(&f, inputs),
-                0,
-                "second start, {lists} list(s)"
-            );
+            for old in olds {
+                let conn = rusqlite::Connection::open(&f.db).unwrap();
+                let changed = conn
+                    .execute(
+                        "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
+                        [old],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+                drop(conn);
+                assert_eq!(automatic_games(&f, inputs), 1, "{lists} list(s)");
+                read_all(&f, inputs);
+                assert_eq!(
+                    automatic_games(&f, inputs),
+                    0,
+                    "second start, {lists} list(s)"
+                );
+            }
         }
     }
 
