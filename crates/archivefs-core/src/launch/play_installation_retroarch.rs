@@ -280,29 +280,34 @@ pub(super) fn answer(
     }))
 }
 
-/// Settings EmuWiz does not read can put saves somewhere other than the
-/// configured folder: saves beside the game, sorting into per-core or
-/// per-game-folder subfolders, `#include`d settings, repeated keys, and
-/// per-game or per-folder override files. `Some(reason)` when any applies, or
-/// when the settings cannot be read at all.
-pub(super) fn save_folders_uncertainty(profile: &RetroArchProfile) -> Option<String> {
+/// Reads one RetroArch settings file for what can move saves: includes,
+/// repeated save keys with different values, saves beside the game and
+/// sorting. Returns the reason (if any) and every key seen.
+fn scan_settings_file(
+    file: &Path,
+    what: &str,
+) -> (Option<String>, std::collections::HashMap<String, String>) {
     use std::io::Read as _;
-    if profile.config_file.path.lossy {
-        return Some("RetroArch's settings path can't be written exactly".into());
-    }
-    let config = Path::new(&profile.config_file.path.display);
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut text = String::new();
-    if let Err(error) = std::fs::File::open(config)
-        .and_then(|file| file.take(1024 * 1024).read_to_string(&mut text))
+    if let Err(error) =
+        std::fs::File::open(file).and_then(|file| file.take(1024 * 1024).read_to_string(&mut text))
     {
-        return Some(format!("RetroArch's settings can't be read ({error})"));
+        return (
+            Some(format!("RetroArch's {what} can't be read ({error})")),
+            seen,
+        );
     }
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with("#include") || line.starts_with("#reference") {
-            return Some("RetroArch's settings include other files that are not read".into());
+            return (
+                Some(format!(
+                    "RetroArch's {what} include other files that are not read"
+                )),
+                seen,
+            );
         }
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -312,7 +317,10 @@ pub(super) fn save_folders_uncertainty(profile: &RetroArchProfile) -> Option<Str
             && previous != value
             && key.contains("save")
         {
-            return Some(format!("RetroArch's settings set `{key}` more than once"));
+            return (
+                Some(format!("RetroArch's {what} set `{key}` more than once")),
+                seen,
+            );
         }
     }
     for key in [
@@ -327,10 +335,30 @@ pub(super) fn save_folders_uncertainty(profile: &RetroArchProfile) -> Option<Str
             .get(key)
             .is_some_and(|value| !matches!(value.to_ascii_lowercase().as_str(), "false" | "0"))
         {
-            return Some(format!(
-                "RetroArch's `{key}` is on, so saves may go to a folder EmuWiz does not read"
-            ));
+            return (
+                Some(format!(
+                    "RetroArch's {what} turn `{key}` on, so saves may go to a folder EmuWiz does not read"
+                )),
+                seen,
+            );
         }
+    }
+    (None, seen)
+}
+
+/// Settings EmuWiz does not read can put saves somewhere other than the
+/// configured folder: saves beside the game, sorting into per-core or
+/// per-game-folder subfolders, `#include`d settings, repeated keys, and
+/// per-game or per-folder override files. `Some(reason)` when any applies, or
+/// when the settings cannot be read at all.
+pub(super) fn save_folders_uncertainty(profile: &RetroArchProfile) -> Option<String> {
+    if profile.config_file.path.lossy {
+        return Some("RetroArch's settings path can't be written exactly".into());
+    }
+    let (reason, seen) =
+        scan_settings_file(Path::new(&profile.config_file.path.display), "settings");
+    if reason.is_some() {
+        return reason;
     }
     // Override files other than a core's own (`config/<Core>/<Core>.cfg`) are
     // per-game or per-folder and can change any of the above.
@@ -358,7 +386,12 @@ pub(super) fn save_folders_uncertainty(profile: &RetroArchProfile) -> Option<Str
             };
             for file in files.flatten() {
                 let file_name = file.file_name().to_string_lossy().into_owned();
-                if file_name.ends_with(".cfg") && file_name != format!("{name}.cfg") {
+                if file_name == format!("{name}.cfg") {
+                    // A core's own override: read like the main settings.
+                    if let (Some(reason), _) = scan_settings_file(&file.path(), "core settings") {
+                        return Some(reason);
+                    }
+                } else if file_name.ends_with(".cfg") {
                     return Some(
                         "RetroArch has per-game or per-folder override settings EmuWiz does not read"
                             .into(),

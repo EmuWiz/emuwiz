@@ -509,3 +509,35 @@ fn settings_that_move_saves_are_noticed_in_the_real_settings_files() {
     missing.config_file.path = path("/nonexistent/retroarch.cfg");
     assert!(save_folders_uncertainty(&missing).is_some());
 }
+
+#[test]
+fn a_cores_own_settings_are_read_for_what_moves_saves() {
+    let with_core_file = |text: &str| {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join("retroarch.cfg"), "").unwrap();
+        std::fs::create_dir_all(temp.path().join("config/SwanStation")).unwrap();
+        std::fs::write(temp.path().join("config/SwanStation/SwanStation.cfg"), text).unwrap();
+        let mut copy = native(&["/usr/bin/retroarch"]);
+        copy.config_directory.path = path(temp.path().to_str().unwrap());
+        copy.config_file.path = path(temp.path().join("retroarch.cfg").to_str().unwrap());
+        save_folders_uncertainty(&copy)
+    };
+    assert_eq!(
+        with_core_file("savefile_directory = \"/own/saves\"\n"),
+        None
+    );
+    assert_eq!(with_core_file("sort_savefiles_enable = \"false\"\n"), None);
+    for on in [
+        "savefiles_in_content_dir = \"true\"",
+        "savestates_in_content_dir = \"true\"",
+        "sort_savefiles_enable = \"true\"",
+        "sort_savestates_enable = \"true\"",
+        "sort_savefiles_by_content_enable = \"true\"",
+        "sort_savestates_by_content_enable = \"true\"",
+        "#include \"/other.cfg\"",
+    ] {
+        let reason =
+            with_core_file(on).unwrap_or_else(|| panic!("{on} in a core file must be noticed"));
+        assert!(reason.contains("core settings"), "{reason}");
+    }
+}
