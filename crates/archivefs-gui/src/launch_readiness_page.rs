@@ -7340,6 +7340,19 @@ pub(crate) fn saved_pcsx2_choice() -> Option<archivefs_core::emulator_install_ch
     }
 }
 
+/// Why the saved PCSX2 choice leaves nothing to start, from core (the same
+/// answer Play's installation lookup uses). Tests never read it.
+fn saved_pcsx2_problem() -> Option<archivefs_core::emulator_install_choice::ChosenCopyProblem> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        archivefs_core::emulator_install_choice::chosen_copy_problem("pcsx2")
+    }
+}
+
 /// The blocked candidate to show. With a saved PCSX2 choice it is that
 /// copy's, never another copy's; otherwise the one that gives a real reason:
 /// one with a blocker other than the planner's generic "not eligible" (an
@@ -7399,6 +7412,7 @@ fn gamer_blocker_for_plan(
         retroarch_scanned,
         standalone_scans_complete,
         saved_pcsx2_choice().as_ref(),
+        &saved_pcsx2_problem,
     )
 }
 
@@ -7407,6 +7421,7 @@ fn gamer_blocker_for_plan_with(
     retroarch_scanned: bool,
     standalone_scans_complete: bool,
     saved_pcsx2: Option<&archivefs_core::emulator_install_choice::Choice>,
+    saved_problem: &dyn Fn() -> Option<archivefs_core::emulator_install_choice::ChosenCopyProblem>,
 ) -> GamerBlocker {
     let platform_has_standalone = plan
         .platform_id
@@ -7577,14 +7592,38 @@ fn gamer_blocker_for_plan_with(
         SavedCopy::Found { candidates, .. } => candidates.clone(),
         _ => chosen_candidates(plan),
     };
-    if let SavedCopy::Gone { name } = &saved_copy {
-        return GamerBlocker::for_emulator(
-            GamerBlockerKind::EmulatorSetupIncomplete,
-            "PCSX2",
-            format!(
-                "Your chosen {name} can't be found any more. Open Emulator Setup to choose another copy."
-            ),
-        );
+    if let Some(name) = match &saved_copy {
+        SavedCopy::Found { name, .. } | SavedCopy::Gone { name } => Some(name),
+        SavedCopy::NoChoice => None,
+    } {
+        // The search is still running: it decides nothing about the copy.
+        if !standalone_scans_complete {
+            return GamerBlocker::new(
+                GamerBlockerKind::EmulatorNotChecked,
+                "Emulator readiness has not been checked yet.",
+            );
+        }
+        // The truth about the copy comes from core, not from which profiles
+        // the plan happens to list.
+        if matches!(
+            saved_problem(),
+            Some(archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone)
+        ) {
+            return GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "PCSX2",
+                format!(
+                    "Your chosen {name} can't be found any more. Open Emulator Setup to choose another copy."
+                ),
+            );
+        }
+        if matches!(saved_copy, SavedCopy::Gone { .. }) {
+            return GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "PCSX2",
+                format!("EmuWiz can't use {name} yet. Open Emulator Setup to see why."),
+            );
+        }
     }
     // A chosen PCSX2 copy with nothing blocking it that still has no launch
     // request: its BIOS is there but EmuWiz cannot confirm it.
@@ -7619,18 +7658,13 @@ fn gamer_blocker_for_plan_with(
             .unwrap_or_else(|| candidate.blockers.first().expect("non-empty blockers"));
         // The chosen copy, with only the general reason: say that EmuWiz
         // can't use it yet, by its name; never borrow another copy's reason.
-        if let SavedCopy::Found { name, .. } = &saved_copy {
-            let detail = if blocker.detail == PLANNER_GENERIC_NOT_ELIGIBLE {
+        let detail = match &saved_copy {
+            SavedCopy::Found { name, .. } if blocker.detail == PLANNER_GENERIC_NOT_ELIGIBLE => {
                 format!("EmuWiz can't use {name} yet. Open Emulator Setup to see why.")
-            } else {
-                format!("{name}: {}", blocker.detail)
-            };
-            return GamerBlocker::for_emulator(
-                GamerBlockerKind::EmulatorSetupIncomplete,
-                "PCSX2",
-                detail,
-            );
-        }
+            }
+            SavedCopy::Found { name, .. } => format!("{name}: {}", blocker.detail),
+            _ => blocker.detail.clone(),
+        };
         let emulator = candidate_emulator_name(candidate);
         if matches!(
             blocker.kind,
@@ -7655,12 +7689,12 @@ fn gamer_blocker_for_plan_with(
                 Some(emulator) => GamerBlocker::for_emulator(
                     GamerBlockerKind::EmulatorSetupIncomplete,
                     emulator,
-                    blocker.detail.clone(),
+                    detail.clone(),
                 ),
-                None => GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, blocker.detail.clone()),
+                None => GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, detail.clone()),
             };
         }
-        return GamerBlocker::new(GamerBlockerKind::LaunchPlanInvalid, blocker.detail.clone());
+        return GamerBlocker::new(GamerBlockerKind::LaunchPlanInvalid, detail.clone());
     }
 
     if !standalone_scans_complete || (!retroarch_scanned && !platform_has_standalone) {

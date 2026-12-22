@@ -66,7 +66,7 @@ fn not_eligible() -> Vec<LaunchBlocker> {
 }
 
 fn blocker_of(plan: &LaunchPlan) -> GamerBlocker {
-    gamer_blocker_for_plan_with(plan, true, true, None)
+    gamer_blocker_for_plan_with(plan, true, true, None, &|| None)
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn with_choice(
     plan: &LaunchPlan,
     choice: &archivefs_core::emulator_install_choice::Choice,
 ) -> GamerBlocker {
-    gamer_blocker_for_plan_with(plan, true, true, Some(choice))
+    gamer_blocker_for_plan_with(plan, true, true, Some(choice), &|| None)
 }
 
 fn flatpak_choice() -> archivefs_core::emulator_install_choice::Choice {
@@ -327,4 +327,99 @@ fn a_saved_choice_that_no_longer_exists_says_so_and_borrows_no_reason() {
         "{}",
         blocker.detail
     );
+}
+
+use archivefs_core::emulator_install_choice::ChosenCopyProblem;
+
+fn with_problem(
+    plan: &LaunchPlan,
+    choice: &archivefs_core::emulator_install_choice::Choice,
+    scans_complete: bool,
+    problem: Option<ChosenCopyProblem>,
+) -> GamerBlocker {
+    let problem = std::cell::RefCell::new(problem);
+    gamer_blocker_for_plan_with(plan, true, scans_complete, Some(choice), &move || {
+        problem.borrow_mut().take()
+    })
+}
+
+#[test]
+fn while_the_search_is_running_a_missing_chosen_copy_is_not_decided() {
+    let plan = plan(vec![copy(
+        "pcsx2-native-1",
+        CandidatePreference::Undetermined,
+        FirmwareReadiness::Verified,
+        not_eligible(),
+    )]);
+    let blocker = with_problem(
+        &plan,
+        &flatpak_choice(),
+        false,
+        Some(ChosenCopyProblem::Gone),
+    );
+    assert_eq!(blocker.kind, GamerBlockerKind::EmulatorNotChecked);
+}
+
+#[test]
+fn a_deleted_chosen_program_is_gone_even_while_another_program_profile_exists() {
+    let plan = plan(vec![copy(
+        "pcsx2-native-1",
+        CandidatePreference::Undetermined,
+        FirmwareReadiness::Verified,
+        not_eligible(),
+    )]);
+    let blocker = with_problem(
+        &plan,
+        &program_choice(),
+        true,
+        Some(ChosenCopyProblem::Gone),
+    );
+    assert!(
+        blocker.detail.contains("can't be found any more"),
+        "{}",
+        blocker.detail
+    );
+}
+
+#[test]
+fn an_installed_flatpak_with_no_candidate_is_not_called_gone() {
+    // Installed, but no settings folder yet: no Flatpak candidate in the plan.
+    let plan = plan(vec![copy(
+        "pcsx2-native-1",
+        CandidatePreference::Undetermined,
+        FirmwareReadiness::Verified,
+        not_eligible(),
+    )]);
+    let blocker = with_problem(
+        &plan,
+        &flatpak_choice(),
+        true,
+        Some(ChosenCopyProblem::NotReady),
+    );
+    assert!(
+        blocker.detail.contains("can't use PCSX2 (Flatpak) yet"),
+        "{}",
+        blocker.detail
+    );
+    assert!(
+        !blocker.detail.contains("can't be found"),
+        "{}",
+        blocker.detail
+    );
+}
+
+#[test]
+fn a_chosen_copys_reason_that_is_not_a_setup_problem_keeps_its_kind() {
+    let plan = plan(vec![copy(
+        "pcsx2-flatpak-user-1",
+        CandidatePreference::Undetermined,
+        FirmwareReadiness::Verified,
+        vec![LaunchBlocker::new(
+            LaunchBlockerKind::FsUaeIpfBackendUnavailable,
+            "the IPF reader is not installed",
+        )],
+    )]);
+    let blocker = with_choice(&plan, &flatpak_choice());
+    assert_eq!(blocker.kind, GamerBlockerKind::LaunchPlanInvalid);
+    assert!(blocker.detail.contains("the IPF reader is not installed"));
 }
