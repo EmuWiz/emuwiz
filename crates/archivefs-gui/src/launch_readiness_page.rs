@@ -6887,12 +6887,28 @@ fn launchable_if_chosen(
 
 /// The launch request `candidate` gives once chosen, judged on the plan as
 /// it would be then (`plan_if_chosen`), so a hold warning on the held plan
-/// never refuses the stand-in.
+/// never refuses the stand-in. A RetroArch route needs the RetroArch that
+/// discovery found.
 fn request_if_chosen(
     input: &LaunchReadinessInput,
     plan: &LaunchPlan,
     candidate: &LaunchCandidate,
 ) -> Option<TypedLaunchRequest> {
+    // A RetroArch request can be built with no discovered RetroArch (Play's
+    // preflight looks for it again), but with none found there is no
+    // RetroArch to start: such a route is never offered to choose or to
+    // play once.
+    if matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+        && !matches!(
+            input,
+            LaunchReadinessInput::Plan {
+                retroarch: Some(_),
+                ..
+            }
+        )
+    {
+        return None;
+    }
     let chosen_plan = launch_choice::plan_if_chosen(plan, candidate)?;
     let chosen = chosen_plan
         .candidates
