@@ -435,6 +435,13 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const WHDLOAD_HELPER_MISSING: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "An Amiga helper program is missing",
+    why: "WHDLoad games are started by a small Amiga program that the emulator has to have. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
 const CHOSEN_COPY_GONE: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The emulator copy you chose can't be found",
@@ -536,6 +543,7 @@ const AMIBERRY_REFUSES_FILE: Wording = Wording {
 fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wording, String)> {
     let wording = match blocker.kind {
         LaunchBlockerKind::MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
+        LaunchBlockerKind::WhdloadHelperMissing => WHDLOAD_HELPER_MISSING,
         LaunchBlockerKind::AmiberryContentFormatUnsupported if adapter == Some("amiberry") => {
             AMIBERRY_REFUSES_FILE
         }

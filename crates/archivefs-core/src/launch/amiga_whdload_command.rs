@@ -100,6 +100,7 @@ pub struct AmigaWHDLoadCommand {
     pub target: PathBuf,
     pub target_format: WhdloadPackageFormat,
     pub selected_slave: String,
+    pub slave: ParsedWHDLoadSlave,
     pub requirements: WHDLoadRequirements,
     /// Saved trainer options this command carries. The canonical preflight
     /// re-proves them (slave and option-file hashes, exact argv) whenever
@@ -333,6 +334,7 @@ pub fn build_amiberry_whdload_command_plan(input: &WHDLoadLaunchInput) -> AmigaW
         target: target.package_path.clone(),
         target_format: target.format,
         selected_slave: slave.name.clone(),
+        slave: slave.parsed.clone(),
         requirements: requirements(slave),
         trainer: None,
     };
@@ -483,10 +485,12 @@ pub fn build_fsuae_whdload_command_plan_with_trainer(
 
     #[cfg(target_os = "linux")]
     if let Err(detail) = &input.boot {
-        blockers.push(blocker(
-            LaunchBlockerKind::WhdloadProfileMissing,
-            detail.clone(),
-        ));
+        let kind = if super::fsuae_whdload_boot::is_helper_missing(detail) {
+            LaunchBlockerKind::WhdloadHelperMissing
+        } else {
+            LaunchBlockerKind::WhdloadProfileMissing
+        };
+        blockers.push(blocker(kind, detail.clone()));
     }
     #[cfg(not(target_os = "linux"))]
     blockers.push(blocker(
@@ -534,6 +538,7 @@ pub fn build_fsuae_whdload_command_plan_with_trainer(
         target: target.package_path.clone(),
         target_format: target.format,
         selected_slave: slave.name.clone(),
+        slave: slave.parsed.clone(),
         requirements: requirements(slave),
         trainer: trainer.cloned(),
     };

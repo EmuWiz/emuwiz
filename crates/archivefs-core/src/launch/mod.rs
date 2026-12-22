@@ -70,6 +70,7 @@ pub mod amiberry_cd_execution;
 pub mod amiberry_cd_profile;
 pub mod amiberry_command;
 pub mod amiberry_execution;
+pub mod amiberry_whdload_helpers;
 pub mod amiga_caps_plugin;
 pub mod amiga_display;
 pub mod amiga_hdf_working_copy;
