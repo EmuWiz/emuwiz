@@ -45,9 +45,8 @@ fn machine() -> Machine {
         let user = image.parent().unwrap().join("User");
         fs::create_dir_all(user.join("Config")).unwrap();
         fs::create_dir_all(user.join("GameSettings")).unwrap();
+        // As Dolphin keeps it: only `Config/Dolphin.ini` under `User/`.
         fs::write(user.join("Config/Dolphin.ini"), b"[Core]\n").unwrap();
-        // A User folder entered by hand is also a credible cheat folder.
-        fs::write(user.join("Dolphin.ini"), b"[Core]\n").unwrap();
     }
     let old_folder = root.join("config/dolphin-emu");
     fs::create_dir_all(old_folder.join("GameSettings")).unwrap();

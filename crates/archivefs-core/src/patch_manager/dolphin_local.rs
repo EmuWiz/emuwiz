@@ -515,7 +515,11 @@ pub fn discover_dolphin_profiles(
             executable: Some(play.executable.clone()),
             explicit_profile: true,
             confidence: EmulatorProfileConfidence::SelectedLaunch,
-            priority: 450,
+            // Above every other entry, so on the same path (a remembered or
+            // typed folder, a running `-u` folder, the Flatpak's) Play's
+            // entry is the one kept, with `Dolphin.ini` where that copy
+            // keeps it (`User/Config` for an AppImage).
+            priority: 600,
         });
     }
     candidates.extend(
@@ -4517,6 +4521,61 @@ mod tests {
         );
         assert!(resolve_dolphin_native_launch_binding(&b, &roots).is_err());
         set_in_memory_for_test("Dolphin", None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A remembered or typed folder with the same path as the folder of the
+    /// Dolphin Play starts never displaces Play's entry: `Dolphin.ini` is
+    /// looked for where that copy keeps it (`User/Config` for an AppImage,
+    /// with no `User/Dolphin.ini`), so cheats for the right copy are not
+    /// refused. Before, the typed entry (higher priority) was kept and the
+    /// folder was refused for a missing `User/Dolphin.ini`.
+    #[test]
+    fn play_s_entry_is_kept_over_a_typed_folder_with_the_same_path() {
+        let root = fixture("play-copy-over-typed");
+        let user = root.join("home/Applications/Dolphin/User");
+        fs::create_dir_all(user.join("Config")).unwrap();
+        fs::create_dir_all(user.join("GameSettings")).unwrap();
+        fs::write(user.join("Config/Dolphin.ini"), b"[Core]\n").unwrap();
+        let image = root.join("home/Applications/Dolphin/Dolphin.AppImage");
+        let mut discovery_roots = roots(&root);
+        discovery_roots.explicit_configuration_roots = vec![user.clone()];
+        discovery_roots.running_commands = vec![DolphinCommandLine {
+            executable: image.clone(),
+            arguments: vec!["-u".into(), user.clone().into_os_string()],
+            flatpak_app_id: None,
+        }];
+        discovery_roots.play_copy = Some(DolphinPlayCopyFolders {
+            settings: user.join("Config"),
+            data: user.clone(),
+            executable: image.clone(),
+            installation_type: DolphinInstallationType::AppImage,
+        });
+        let discovery = discover_dolphin_profiles(&discovery_roots).unwrap();
+        let same_path: Vec<&DolphinProfile> = discovery
+            .profiles
+            .iter()
+            .filter(|profile| profile.configuration_path == user)
+            .collect();
+        assert_eq!(same_path.len(), 1, "{discovery:?}");
+        let kept = same_path[0];
+        assert!(kept.eligible, "{kept:?}");
+        assert_eq!(kept.installation_type, DolphinInstallationType::AppImage);
+        assert_eq!(kept.resolved.configuration_root, user.join("Config"));
+        assert_eq!(kept.game_settings_path, user.join("GameSettings"));
+        assert_eq!(kept.resolved.emulator_executable.as_ref(), Some(&image));
+        // Without Play's entry the typed folder alone is still refused, as
+        // before: the fix is that Play's entry wins, not a looser check.
+        discovery_roots.play_copy = None;
+        discovery_roots.running_commands.clear();
+        let typed_only = discover_dolphin_profiles(&discovery_roots).unwrap();
+        assert!(
+            typed_only
+                .profiles
+                .iter()
+                .any(|profile| profile.configuration_path == user && !profile.eligible),
+            "{typed_only:?}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
