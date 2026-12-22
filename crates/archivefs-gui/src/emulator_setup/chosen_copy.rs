@@ -1,7 +1,9 @@
-//! When the installation the player chose for an emulator can no longer be
-//! found, Play refuses instead of starting a different copy (which may keep
-//! other saves and settings), and says so in one plain sentence.
+//! When the installation the player chose for an emulator cannot be used,
+//! Play refuses instead of starting a different copy (which may keep other
+//! saves and settings), says why in one plain sentence, and starts nothing
+//! else by itself until the player chooses.
 
+use archivefs_core::emulator_install_choice::ChosenCopyProblem;
 use archivefs_core::launch::{
     FirmwareReadiness, LaunchBlockerKind, LaunchCandidate, LaunchPlan, LaunchTarget,
     StandaloneProfileInput,
@@ -17,35 +19,67 @@ const CHOOSABLE: [(&str, &str); 5] = [
     ("melonds", "melonDS"),
 ];
 
+/// One emulator whose chosen copy explains why Play has nothing to start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unusable {
+    pub(crate) adapter_id: &'static str,
+    pub(crate) sentence: String,
+}
+
 /// The sentence shown wherever Play's refusal is shown.
 #[must_use]
-pub(crate) fn sentence(display_name: &str) -> String {
-    format!(
-        "The copy of {display_name} you chose can't be found. Open Emulator Setup to choose again."
-    )
+pub(crate) fn sentence(display_name: &str, problem: &ChosenCopyProblem) -> String {
+    match problem {
+        ChosenCopyProblem::Gone => format!(
+            "The copy of {display_name} you chose can't be found. Open Emulator Setup to choose again."
+        ),
+        ChosenCopyProblem::PlaceUnavailable { folder } => format!(
+            "The copy of {display_name} you chose is in {}, which isn't available. Connect that drive, or open Emulator Setup to choose another copy.",
+            folder.display()
+        ),
+    }
 }
 
-/// Whether a blocker's text is this refusal.
+/// Whether a blocker's text is one of these refusals.
 #[must_use]
 pub(crate) fn is_refusal(detail: &str) -> bool {
-    CHOOSABLE
-        .iter()
-        .any(|(_, display_name)| detail == sentence(display_name))
+    detail.starts_with("The copy of ") && detail.contains(" you chose ")
 }
 
-/// Adds one ineligible entry for an emulator whose chosen copy has gone and
-/// which has no settings folder offered at all, so the card names the reason
-/// instead of "no emulator found". `missing` is
-/// `emulator_install_choice::chosen_installation_missing`.
-pub(crate) fn add_missing_entries(
-    profiles: &mut Vec<StandaloneProfileInput>,
-    missing: impl Fn(&str) -> bool,
-) {
-    for (adapter_id, _) in CHOOSABLE {
-        if missing(adapter_id) && !profiles.iter().any(|p| p.adapter_id == adapter_id) {
-            profiles.push(StandaloneProfileInput {
+/// The emulators, among those offered in `profiles`, for which Play has no
+/// usable settings folder because of the chosen copy. Worked out from this
+/// search's own answer, never from an earlier one. `problem` is
+/// `emulator_install_choice::chosen_copy_problem`.
+#[must_use]
+pub(crate) fn unusable(
+    profiles: &[StandaloneProfileInput],
+    problem: impl Fn(&str) -> Option<ChosenCopyProblem>,
+) -> Vec<Unusable> {
+    CHOOSABLE
+        .iter()
+        .filter(|(adapter_id, _)| {
+            !profiles
+                .iter()
+                .any(|profile| profile.adapter_id == *adapter_id && profile.eligible)
+        })
+        .filter_map(|(adapter_id, display_name)| {
+            problem(adapter_id).map(|problem| Unusable {
                 adapter_id,
-                profile_id: format!("{adapter_id}:chosen-copy-missing"),
+                sentence: sentence(display_name, &problem),
+            })
+        })
+        .collect()
+}
+
+/// Adds one ineligible entry for such an emulator when no settings folder
+/// of it is offered at all, so the card names the reason instead of "no
+/// emulator found".
+pub(crate) fn add_missing_entries(profiles: &mut Vec<StandaloneProfileInput>, found: &[Unusable]) {
+    for entry in found {
+        if !profiles.iter().any(|p| p.adapter_id == entry.adapter_id) {
+            profiles.push(StandaloneProfileInput {
+                adapter_id: entry.adapter_id,
+                profile_id: format!("{}:chosen-copy-unusable", entry.adapter_id),
                 profile_path: None,
                 eligible: false,
                 firmware: FirmwareReadiness::NotRequired,
@@ -54,54 +88,88 @@ pub(crate) fn add_missing_entries(
     }
 }
 
-/// Gives each of that emulator's "not eligible" refusals the reason.
-pub(crate) fn explain(plan: &mut LaunchPlan, missing: impl Fn(&str) -> bool) {
-    explain_candidates(&mut plan.candidates, missing);
+/// Gives that emulator's "not eligible" refusals the reason and, when it is
+/// a route for this game, holds every other option until the player
+/// chooses (a RetroArch core never becomes automatic in its place).
+pub(crate) fn explain(plan: &mut LaunchPlan, found: &[Unusable]) {
+    if let Some(sentence) = explain_candidates(&mut plan.candidates, found) {
+        archivefs_core::launch::launch_choice::hold_for_new_choice(plan, &sentence);
+    }
 }
 
+/// [`explain`] for the candidates alone; returns the sentence used when one
+/// of them was explained.
 pub(crate) fn explain_candidates(
     candidates: &mut [LaunchCandidate],
-    missing: impl Fn(&str) -> bool,
-) {
+    found: &[Unusable],
+) -> Option<String> {
+    let mut used = None;
     for candidate in candidates {
         let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
             continue;
         };
-        let Some((_, display_name)) = CHOOSABLE.iter().find(|(id, _)| id == adapter_id) else {
+        let Some(entry) = found.iter().find(|entry| entry.adapter_id == *adapter_id) else {
             continue;
         };
-        if !missing(adapter_id) {
-            continue;
-        }
         for blocker in &mut candidate.blockers {
             if blocker.kind == LaunchBlockerKind::ProfileIneligible {
-                blocker.detail = sentence(display_name);
+                blocker.detail.clone_from(&entry.sentence);
+                used = Some(entry.sentence.clone());
             }
         }
     }
+    used
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_gone_choice_gets_an_entry_only_when_nothing_else_is_offered() {
-        let mut profiles = vec![StandaloneProfileInput {
-            adapter_id: "ppsspp",
-            profile_id: "ppsspp:native".into(),
+    fn input(adapter_id: &'static str, eligible: bool) -> StandaloneProfileInput {
+        StandaloneProfileInput {
+            adapter_id,
+            profile_id: format!("{adapter_id}:x"),
             profile_path: None,
-            eligible: false,
+            eligible,
             firmware: FirmwareReadiness::NotRequired,
-        }];
-        add_missing_entries(&mut profiles, |id| id == "ppsspp" || id == "pcsx2");
-        let ids: Vec<&str> = profiles.iter().map(|p| p.profile_id.as_str()).collect();
-        assert_eq!(ids, ["ppsspp:native", "pcsx2:chosen-copy-missing"]);
-        assert!(profiles.iter().all(|p| !p.eligible));
-        assert!(is_refusal(&sentence("PCSX2")));
+        }
+    }
+
+    #[test]
+    fn only_an_emulator_with_nothing_usable_is_explained_and_an_entry_added_once() {
+        let mut profiles = vec![input("ppsspp", false), input("rpcs3", true)];
+        let gone = |_: &str| Some(ChosenCopyProblem::Gone);
+        let found = unusable(&profiles, gone);
+        // RPCS3 has a usable folder, so its choice explains nothing.
+        assert!(found.iter().all(|entry| entry.adapter_id != "rpcs3"));
+        add_missing_entries(&mut profiles, &found);
         assert_eq!(
-            sentence("PCSX2"),
+            profiles.iter().filter(|p| p.adapter_id == "ppsspp").count(),
+            1
+        );
+        assert!(
+            profiles
+                .iter()
+                .any(|p| p.adapter_id == "pcsx2" && !p.eligible)
+        );
+        assert!(unusable(&profiles, |_| None).is_empty());
+    }
+
+    #[test]
+    fn an_unplugged_drive_is_not_called_gone() {
+        let gone = sentence("PCSX2", &ChosenCopyProblem::Gone);
+        assert_eq!(
+            gone,
             "The copy of PCSX2 you chose can't be found. Open Emulator Setup to choose again."
         );
+        let away = sentence(
+            "PCSX2",
+            &ChosenCopyProblem::PlaceUnavailable {
+                folder: "/media/usb/emulators".into(),
+            },
+        );
+        assert!(away.contains("/media/usb/emulators, which isn't available"));
+        assert!(!away.contains("can't be found"));
+        assert!(is_refusal(&gone) && is_refusal(&away));
     }
 }

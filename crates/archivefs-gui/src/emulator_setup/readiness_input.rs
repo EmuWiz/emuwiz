@@ -2181,9 +2181,13 @@ impl ReadinessSources<'_> {
             }
             _ => None,
         };
+        let chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
+            &standalone_profiles,
+            archivefs_core::emulator_install_choice::chosen_copy_problem,
+        );
         crate::emulator_setup::chosen_copy::add_missing_entries(
             &mut standalone_profiles,
-            archivefs_core::emulator_install_choice::chosen_installation_missing,
+            &chosen_unusable,
         );
         let mut plan = archivefs_core::launch::build_launch_plan(
             &identity_status,
@@ -2345,10 +2349,7 @@ impl ReadinessSources<'_> {
             );
         }
         // A chosen installation that has gone: say so, never "not eligible".
-        crate::emulator_setup::chosen_copy::explain(
-            &mut plan,
-            archivefs_core::emulator_install_choice::chosen_installation_missing,
-        );
+        crate::emulator_setup::chosen_copy::explain(&mut plan, &chosen_unusable);
         // After the unverified lane's own warning step: an Amiberry try on
         // the library-platform local route gets its "game not identified"
         // warning here, and a refused Amiberry shows its own reason.

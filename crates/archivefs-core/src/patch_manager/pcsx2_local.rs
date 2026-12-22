@@ -2779,6 +2779,150 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Both copies installed: the saved choice decides which settings
+    /// folder binds and which one Play starts without asking; with no
+    /// choice Play asks. Also proves the Flatpak binding itself.
+    #[test]
+    fn a_saved_choice_binds_and_plays_only_that_copy_of_two() {
+        use crate::emulator_environment::retroarch::RetroArchEnvironmentReport;
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use crate::launch::planning::{
+            CandidatePreference, CanonicalIdentityStatus, LaunchContainerKind, LaunchContentKind,
+            LaunchContentRef, LaunchTarget, ResolvedIdentity, StandaloneProfileInput,
+            build_launch_plan,
+        };
+        use crate::launch::readiness::FirmwareReadiness;
+
+        let _guard = test_guard();
+        let root = fixture_root("chosen-copy-plan");
+        make_profile(&root.join("config/PCSX2"));
+        make_profile(&root.join("home/.var/app/net.pcsx2.PCSX2/config/PCSX2"));
+        let metadata = root.join("data/flatpak/app/net.pcsx2.PCSX2/current/active/metadata");
+        fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        fs::write(&metadata, b"[Application]\nname=net.pcsx2.PCSX2\n").unwrap();
+        let native_program = root.join("bin/pcsx2-qt");
+        make_executable(&native_program);
+        make_executable(&root.join("bin/flatpak"));
+        let mut discovery_roots = roots(&root);
+        discovery_roots.path_override = Some(vec![root.join("bin")]);
+
+        // (installation type, binds?, launch) per profile, then Play's pick.
+        let play = |choice: Option<Choice>| {
+            set_in_memory_for_test("PCSX2", choice);
+            let profiles = discover_pcsx2_profiles(&discovery_roots).unwrap().profiles;
+            let bound: Vec<_> = profiles
+                .iter()
+                .map(|profile| {
+                    let binding = resolve_pcsx2_native_launch_binding(profile, &discovery_roots);
+                    (profile.clone(), binding)
+                })
+                .collect();
+            let inputs: Vec<StandaloneProfileInput> = bound
+                .iter()
+                .map(|(profile, binding)| StandaloneProfileInput {
+                    adapter_id: "pcsx2",
+                    profile_id: profile.profile_id.clone(),
+                    profile_path: Some(profile.configuration_path.clone()),
+                    eligible: binding.is_ok(),
+                    firmware: FirmwareReadiness::NotRequired,
+                })
+                .collect();
+            let plan = build_launch_plan(
+                &CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+                    platform_id: "PS2".into(),
+                    game_key: "fixture".into(),
+                }),
+                &LaunchContentRef {
+                    kind: Some(LaunchContentKind::OpticalDisc),
+                    container: Some(LaunchContainerKind::PlainFile),
+                    resolved_path: Some("/games/fixture.iso".into()),
+                    requires_mount: false,
+                    provenance: "synthetic fixture".into(),
+                },
+                &inputs,
+                &RetroArchEnvironmentReport {
+                    format_version: 1,
+                    profiles: Vec::new(),
+                    diagnostics: Vec::new(),
+                },
+                &[],
+            );
+            set_in_memory_for_test("PCSX2", None);
+            let automatic: Vec<String> = plan
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    matches!(
+                        candidate.preference,
+                        CandidatePreference::SoleEligible | CandidatePreference::Remembered
+                    )
+                })
+                .filter_map(|candidate| match &candidate.target {
+                    LaunchTarget::Standalone { profile_id, .. } => Some(profile_id.clone()),
+                    LaunchTarget::RetroArchCore { .. } => None,
+                })
+                .collect();
+            (bound, automatic)
+        };
+        let id_of = |bound: &[(
+            Pcsx2Profile,
+            Result<Pcsx2NativeLaunchBinding, Pcsx2LaunchBlocker>,
+        )],
+                     kind: Pcsx2InstallationType| {
+            bound
+                .iter()
+                .find(|(profile, _)| profile.installation_type == kind)
+                .map(|(profile, _)| profile.profile_id.clone())
+                .expect("both settings folders are found")
+        };
+
+        let (flatpak, flatpak_plays) = play(Some(Choice::Flatpak {
+            app_id: "net.pcsx2.PCSX2".into(),
+        }));
+        let (native, native_plays) = play(Some(Choice::Path {
+            path: native_program.clone(),
+        }));
+        let (unchosen, unchosen_plays) = play(None);
+        fs::remove_dir_all(&root).unwrap();
+
+        for (profile, binding) in &flatpak {
+            match profile.installation_type {
+                Pcsx2InstallationType::FlatpakUser => {
+                    let binding = binding.as_ref().expect("the chosen Flatpak binds");
+                    assert_eq!(binding.executable, root.join("bin/flatpak"));
+                    assert_eq!(
+                        binding.user_directory_mode,
+                        Pcsx2UserDirectoryMode::FlatpakSandbox
+                    );
+                    assert!(matches!(
+                        binding.installation,
+                        LaunchInstallation::Flatpak { .. }
+                    ));
+                }
+                _ => assert!(binding.is_err(), "native must not bind: {binding:?}"),
+            }
+        }
+        assert_eq!(
+            flatpak_plays,
+            vec![id_of(&flatpak, Pcsx2InstallationType::FlatpakUser)]
+        );
+        for (profile, binding) in &native {
+            match profile.installation_type {
+                Pcsx2InstallationType::Native => {
+                    assert_eq!(binding.as_ref().unwrap().executable, native_program);
+                }
+                _ => assert!(binding.is_err(), "Flatpak must not bind: {binding:?}"),
+            }
+        }
+        assert_eq!(
+            native_plays,
+            vec![id_of(&native, Pcsx2InstallationType::Native)]
+        );
+        // No choice: both bind, and Play asks rather than picks.
+        assert!(unchosen.iter().all(|(_, binding)| binding.is_ok()));
+        assert!(unchosen_plays.is_empty());
+    }
+
     #[test]
     fn discovers_appimage_adjacent_portable_profile() {
         let root = fixture_root("appimage-portable");
