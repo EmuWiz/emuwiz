@@ -521,8 +521,11 @@ pub fn run(args: Vec<String>) -> Outcome {
             let observer = ProcessObserver::new();
             let guard = observer.guard(&emulator, &file);
             let (state, kernel) = (guard.state(), guard.kernel_watched());
+            // Verified only with the kernel's lease on the file; closure
+            // seen by the process scan alone is said as such.
             let verdict = match state {
-                InUse::NotDetected => "verified_safe",
+                InUse::NotDetected if kernel => "verified_safe",
+                InUse::NotDetected => "closed_not_watched",
                 InUse::EmulatorRunning | InUse::OpenByAProgram => "active",
                 InUse::Unknown => "unknown",
             };
@@ -559,7 +562,10 @@ pub fn run(args: Vec<String>) -> Outcome {
                     json!({
                         "emulator": emulator,
                         "saves_found": saves.len(),
-                        "verified_safe": count(InUse::NotDetected),
+                        // Closed right now, as discovery saw it; whether a
+                        // copy would be kernel-watched is `safe-point`'s
+                        // answer for one file.
+                        "closed_now": count(InUse::NotDetected),
                         "active": count(InUse::EmulatorRunning) + count(InUse::OpenByAProgram),
                         "unknown": count(InUse::Unknown),
                     })
@@ -592,14 +598,14 @@ pub fn run(args: Vec<String>) -> Outcome {
                             row["reason"].as_str().unwrap_or("")
                         );
                     }
-                    println!("emulator      saves  verified-safe  active  unknown   (right now)");
+                    println!("emulator      saves     closed-now  active  unknown   (right now)");
                     for row in &rows {
                         let n = |key: &str| row[key].as_u64().unwrap_or(0);
                         println!(
                             "{:<12} {:>6} {:>14} {:>7} {:>8}",
                             row["emulator"].as_str().unwrap_or(""),
                             n("saves_found"),
-                            n("verified_safe"),
+                            n("closed_now"),
                             n("active"),
                             n("unknown")
                         );
@@ -692,7 +698,7 @@ pub fn run(args: Vec<String>) -> Outcome {
                                 "  {}  {}  {}{}",
                                 &entry.snapshot_id[..12],
                                 when(entry.captured_unix),
-                                entry.boundary.label(),
+                                entry.safety.label(),
                                 // Which session is in the JSON form; the
                                 // text only says that there was one.
                                 if entry.session_id.is_some() {
