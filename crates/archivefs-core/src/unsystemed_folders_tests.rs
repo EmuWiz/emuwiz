@@ -50,6 +50,11 @@ impl Lib {
         }
     }
 
+    /// Where choices are saved by content, beside the library.
+    fn store_for_choices(&self) -> PathBuf {
+        crate::manual_platform_choices::store_path(&self.store.with_file_name("lib.sqlite3"))
+    }
+
     fn read(&self) -> Unsystemed {
         unsystemed_folders(
             &self.db,
@@ -72,7 +77,7 @@ fn a_folder_of_disks_with_no_system_gets_a_row_and_is_called_mixed() {
     assert_eq!(folder.games, 3);
     assert_eq!(folder.kinds.len(), 3);
     assert!(folder.mixed(), "d64, adf and dsk share no single system");
-    assert!(folder.reach == Reach::Reachable);
+    assert!(folder.reach == Some(Reach::Reachable));
     assert_eq!(found.total_games, 3);
 }
 
@@ -208,7 +213,7 @@ fn two_choices_are_listed_apart_and_each_is_undone_alone_after_a_reload() {
         .unwrap();
     assert_eq!(amiga.archive_ids.len(), 2);
     assert_eq!(
-        undo_choice(&mut db, &amiga.archive_ids, &amiga.assigned_at).unwrap(),
+        undo_choice(&mut db, &lib.store, &amiga.archive_ids, &amiga.assigned_at).unwrap(),
         2
     );
 
@@ -221,8 +226,30 @@ fn two_choices_are_listed_apart_and_each_is_undone_alone_after_a_reload() {
         .iter()
         .find(|batch| batch.archive_ids.len() == 2)
         .unwrap();
-    undo_choice(&mut db, &c64.archive_ids, &c64.assigned_at).unwrap();
+    undo_choice(&mut db, &lib.store, &c64.archive_ids, &c64.assigned_at).unwrap();
     let rows = db.manual_choice_rows().unwrap();
     assert_eq!(rows.len(), 1, "the game set by hand is never taken back");
     assert!(rows[0].path.ends_with("own.d64"));
+}
+
+#[test]
+fn a_choice_saved_by_content_does_not_come_back_at_the_next_scan_after_undo() {
+    let mut lib = Lib::new();
+    lib.game("Disks/a.d64", None);
+    let path = lib.root.join("Disks/a.d64");
+    let id = id_of(&lib, "Disks/a.d64");
+    // Chosen in the game's own panel: the library and the saved record.
+    lib.db
+        .set_manual_platform_for_archives(&[id], d64())
+        .unwrap();
+    crate::manual_platform_choices::remember(&lib.store_for_choices(), &path, d64()).unwrap();
+    let batch = choice_batches(&lib.db).unwrap().remove(0);
+    let store = lib.store_for_choices();
+    undo_choice(&mut lib.db, &store, &batch.archive_ids, &batch.assigned_at).unwrap();
+    // The scan that follows restores saved choices: nothing comes back.
+    assert_eq!(
+        crate::manual_platform_choices::restore(&mut lib.db, &store).unwrap(),
+        0
+    );
+    assert!(lib.db.manual_choice_rows().unwrap().is_empty());
 }

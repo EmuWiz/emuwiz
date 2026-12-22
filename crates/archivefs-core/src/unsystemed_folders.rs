@@ -55,8 +55,14 @@ pub struct UnsystemedFolder {
     pub together: Vec<&'static str>,
     /// The one system every guess agrees on, to offer first.
     pub suggested: Option<String>,
-    pub reach: Reach,
+    /// Whether the folder can be reached now. Asked only for the folders a
+    /// page can show first (a network drive can be slow to answer); `None`
+    /// for the rest, which the worker checks again when asked to act.
+    pub reach: Option<Reach>,
 }
+
+/// Folders whose reach is asked; the rest are left unasked.
+pub const REACH_ASKED: usize = 60;
 
 impl UnsystemedFolder {
     /// A folder that holds kinds of files no single system shares: each kind
@@ -122,7 +128,7 @@ pub fn unsystemed_folders(
     let mut listed: Vec<(PathBuf, Vec<Entry>)> = by_folder.into_iter().collect();
     listed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     let mut out = Vec::new();
-    for (folder, games) in listed {
+    for (position, (folder, games)) in listed.into_iter().enumerate() {
         let mut kinds: BTreeMap<Option<String>, Kind> = BTreeMap::new();
         let mut guesses: Vec<String> = Vec::new();
         let mut guessed = 0usize;
@@ -165,7 +171,7 @@ pub fn unsystemed_folders(
             _ => None,
         };
         out.push(UnsystemedFolder {
-            reach: folders::reach(prober, &folder),
+            reach: (position < REACH_ASKED).then(|| folders::reach(prober, &folder)),
             folder,
             games: games.len(),
             guessed,
@@ -323,13 +329,29 @@ pub fn choice_batches(database: &Database) -> crate::Result<Vec<ChoiceBatch>> {
 
 /// Takes back one batch. A game whose choice was changed since (by hand, or
 /// by a later batch) is not touched. Returns how many were taken back.
+///
+/// A choice made in a game's own panel (or by the older bulk action) is also
+/// saved by content beside the library, and a scan restores such a choice.
+/// So the saved record of each game taken back is removed too, reading only
+/// files whose size matches a saved record.
 pub fn undo_choice(
     database: &mut Database,
+    store: &Path,
     archive_ids: &[i64],
     assigned_at: &str,
 ) -> crate::Result<usize> {
     let still = database.archive_ids_still_chosen_at(archive_ids, assigned_at)?;
-    Ok(database.clear_manual_platform_for_archives(&still)?.changed)
+    let paths: Vec<PathBuf> = database
+        .manual_choice_rows()?
+        .into_iter()
+        .filter(|row| still.contains(&row.archive_id))
+        .map(|row| row.path)
+        .collect();
+    let changed = database.clear_manual_platform_for_archives(&still)?.changed;
+    if let Err(error) = crate::manual_platform_choices::forget_saved_for(store, &paths) {
+        log::warn!("saved system choices were not cleared: {error}");
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
