@@ -68,7 +68,7 @@ impl<'a, T: Copy> ByName<'a, T> {
 }
 
 /// `2025-03-13` of `Name (TOSEC-v2025-03-13_CM)`.
-fn release_date(name: &str) -> Option<&str> {
+pub(super) fn release_date(name: &str) -> Option<&str> {
     let marker = &name[name.rfind("(TOSEC-v")? + "(TOSEC-v".len()..];
     let date = marker.get(..10)?;
     date.bytes()

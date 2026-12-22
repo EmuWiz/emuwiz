@@ -2960,6 +2960,16 @@ fn new_files_over_the_same_pack_folder_replace_the_ones_in_use() {
     assert!(chosen(&third), "{third:?}");
     undo_pack_update(&registry, &undo, 4).unwrap();
     assert_eq!(amiga(), second);
+
+    // Copied beside the old file, which stays in the folder.
+    use_the_folder(5);
+    let newest = AMIGA_LEAF.replace("2021-01-09", "2026-01-01");
+    std::fs::write(folder.join(&newest), AMIGA_GAMES_FLOPPY_DAT).unwrap();
+    use_the_folder(6);
+    let mut list = load();
+    list.retain(|entry| entry.display_name.starts_with("Amiga"));
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(chosen), "{list:?}");
 }
 
 fn pack_of(entry: &DatSourceConfigEntry) -> String {

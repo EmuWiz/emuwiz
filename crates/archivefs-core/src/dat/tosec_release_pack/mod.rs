@@ -2213,6 +2213,7 @@ fn register_dats_keeping(
         }
         return outcome;
     }
+    let mut first_time = BTreeSet::new();
     let selected_paths: BTreeSet<PathBuf> = pack
         .selected_dats()
         .map(|dat| dat.relative_path.clone())
@@ -2339,8 +2340,11 @@ fn register_dats_keeping(
                     health_comparable_checksums: None,
                     unknown_fields: toml::Table::new(),
                 };
-                if let Some(earlier) = &earlier {
-                    carry_choices(&mut entry, earlier);
+                match &earlier {
+                    Some(earlier) => carry_choices(&mut entry, earlier),
+                    None => {
+                        first_time.insert(id.clone());
+                    }
                 }
                 let sources_list = sources.sources.get_or_insert_with(Vec::new);
                 sources_list.retain(|existing| existing.id != id);
@@ -2382,24 +2386,27 @@ fn register_dats_keeping(
             outcome.removed.push(entry.clone());
             false
         });
-        // A newer version under another file name keeps the choices as well.
-        let carry: Vec<(String, usize)> = {
-            let newer = newer_entries(sources_list, &pack.pack_id);
-            let of = |entry: &DatSourceConfigEntry| {
-                let (_, path) = entry.ownership.imported_tosec_release_pack()?;
-                let new = newer.newer_version_of(&entry.display_name, path)?;
-                Some(new.id.clone())
-            };
-            let removed = outcome.removed.iter().enumerate();
-            removed
-                .filter_map(|(at, entry)| Some((of(entry)?, at)))
-                .collect()
+        // A newer version under another file name takes over the choices, also
+        // when the older file is still in the folder. The latest one counts.
+        let mut earlier: Vec<DatSourceConfigEntry> = outcome.removed.clone();
+        let own = |entry: &&DatSourceConfigEntry| {
+            let owner = entry.ownership.imported_tosec_release_pack();
+            owner.is_some_and(|(id, _)| id == pack.pack_id) && !first_time.contains(&entry.id)
         };
-        for (id, at) in carry {
-            if outcome.registered.iter().any(|new| new.entry.id == id)
+        earlier.extend(sources_list.iter().filter(own).cloned());
+        earlier.sort_by_key(|entry| change::release_date(&entry.display_name).map(str::to_owned));
+        let new: Vec<_> = outcome.registered.iter().map(|new| &new.entry).collect();
+        let new = change::ByName::new(new.iter().filter_map(|entry| {
+            let (_, path) = entry.ownership.imported_tosec_release_pack()?;
+            let of = (entry.display_name.as_str(), path, entry.id.as_str());
+            first_time.contains(&entry.id).then_some(of)
+        }));
+        for from in &earlier {
+            if let Some((_, path)) = from.ownership.imported_tosec_release_pack()
+                && let Some(id) = new.newer_version_of(&from.display_name, path)
                 && let Some(entry) = sources_list.iter_mut().find(|entry| entry.id == id)
             {
-                carry_choices(entry, &outcome.removed[at]);
+                carry_choices(entry, from);
             }
         }
     }
