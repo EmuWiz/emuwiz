@@ -603,7 +603,7 @@ mod tests {
             answer
                 .spots
                 .iter()
-                .find(|spot| spot.path == PathBuf::from(path))
+                .find(|spot| spot.path == std::path::Path::new(path))
                 .unwrap()
         };
         assert_eq!(of("/s/game.p2s").certainty, Certainty::Confirmed);
@@ -634,7 +634,7 @@ mod tests {
         let card = answer
             .spots
             .iter()
-            .find(|spot| spot.path == PathBuf::from("/c/Mcd001.ps2"))
+            .find(|spot| spot.path == std::path::Path::new("/c/Mcd001.ps2"))
             .unwrap();
         assert_eq!(card.certainty, Certainty::Unknown);
         assert_eq!(answer.certainty, Certainty::Confirmed);
@@ -770,7 +770,7 @@ mod tests {
         let card = answer
             .spots
             .iter()
-            .find(|spot| spot.path == PathBuf::from("/c/Mcd001.ps2"))
+            .find(|spot| spot.path == std::path::Path::new("/c/Mcd001.ps2"))
             .unwrap();
         assert_eq!(card.certainty, Certainty::Likely);
         assert_eq!(answer.spots[0].certainty, Certainty::Confirmed);
