@@ -382,20 +382,68 @@ fn still_running(error: &str) -> bool {
 }
 
 /// How many apt steps (an install or a put-back run as root) are in progress
-/// in this process. EmuWiz must not exit during one: closing would break
-/// apt's output pipe in the middle of dpkg.
+/// in this process, and whether the newest one is really working yet.
 static APT_STEPS: AtomicUsize = AtomicUsize::new(0);
+static APT_WORKING: AtomicBool = AtomicBool::new(false);
+static APT_CANCEL: AtomicBool = AtomicBool::new(false);
 
-/// True while an apt step started by EmuWiz is running.
+/// Where an apt step is. While it only waits for the system password prompt
+/// nothing has been changed and the player can cancel; once apt is working
+/// EmuWiz holds its own exit so a closing window cannot break apt's output
+/// pipe in the middle of dpkg. A logout or shutdown is never blocked by this
+/// (only the window's close button is held).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AptStepState {
+    Idle,
+    WaitingForPassword,
+    Working,
+}
+
+#[must_use]
+pub fn apt_step_state() -> AptStepState {
+    if APT_STEPS.load(Ordering::SeqCst) == 0 {
+        AptStepState::Idle
+    } else if APT_WORKING.load(Ordering::SeqCst) {
+        AptStepState::Working
+    } else {
+        AptStepState::WaitingForPassword
+    }
+}
+
+/// True only once apt is really working: the one moment closing is held.
 #[must_use]
 pub fn apt_step_running() -> bool {
-    APT_STEPS.load(Ordering::SeqCst) > 0
+    apt_step_state() == AptStepState::Working
+}
+
+/// Asks a step that is still waiting for the password to stop, changing
+/// nothing. Ignored once apt is working (a started change is never cut off).
+pub fn cancel_apt_password_wait() {
+    APT_CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// The privilege prompt (polkit's `pkexec`) keeps its own process name until
+/// the password is accepted, then becomes the command it runs. True while the
+/// process is still the prompt.
+fn still_asking(pid: u32, program: &str) -> bool {
+    let wanted = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|name| {
+            let name = name.trim();
+            !name.is_empty() && wanted.starts_with(name)
+        })
+        .unwrap_or(false)
 }
 
 struct AptStep;
 
 impl AptStep {
     fn enter() -> Self {
+        APT_WORKING.store(false, Ordering::SeqCst);
+        APT_CANCEL.store(false, Ordering::SeqCst);
         APT_STEPS.fetch_add(1, Ordering::SeqCst);
         Self
     }
@@ -403,7 +451,10 @@ impl AptStep {
 
 impl Drop for AptStep {
     fn drop(&mut self) {
-        APT_STEPS.fetch_sub(1, Ordering::SeqCst);
+        if APT_STEPS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            APT_WORKING.store(false, Ordering::SeqCst);
+            APT_CANCEL.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -495,9 +546,25 @@ fn run_command_opts(
         b
     });
     let started = std::time::Instant::now();
+    let mut asked_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut answered = false;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
+        }
+        if !kill_on_timeout && asked_at.elapsed() >= std::time::Duration::from_millis(200) {
+            asked_at = std::time::Instant::now();
+            if !still_asking(child.id(), program) {
+                // The password was accepted: apt is working. From here a
+                // started change is never cut off.
+                answered = true;
+                APT_WORKING.store(true, Ordering::SeqCst);
+                APT_CANCEL.store(false, Ordering::SeqCst);
+            } else if !answered && APT_CANCEL.swap(false, Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the password prompt was cancelled; nothing was changed".into());
+            }
         }
         if started.elapsed() > limit {
             if kill_on_timeout {
@@ -1050,6 +1117,26 @@ impl Closed {
     }
 }
 
+/// Whether the program is closed: the shared running check
+/// (`emulator_running_now`, the one rule every writer uses) and this module's
+/// exact-program probe both look, and the worse answer stands, so the two can
+/// never disagree in favour of "closed". Unknown is never closed. Runs on a
+/// worker, never on the window's thread.
+fn closed_now(emulator: &str, executable: &Path, extra_names: &[String]) -> Closed {
+    use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence as Seen;
+    let shared = crate::memory_card_inventory::restore_guard::emulator_running_now(
+        emulator,
+        Some(executable),
+        &|_| false,
+    );
+    let shared = match shared.state {
+        Seen::Closed => Closed::Yes,
+        Seen::Running | Seen::CardInUse => Closed::Running,
+        Seen::Unknown => Closed::Cannot(shared.message),
+    };
+    Closed::of_program(executable, extra_names).combine(shared)
+}
+
 /// The file names of a package's programs (`dpkg-query -L`), so a process
 /// running one of them under another path is still recognised. That includes
 /// the real program behind a launcher script (a differently named file under
@@ -1123,7 +1210,11 @@ pub fn distribution_update(
     approved: &AptPreview,
     accept_no_rollback: bool,
 ) -> Result<DistributionUpdateRecord, String> {
-    let closed = Closed::of_program(executable, &package_binaries(&SystemRunner, package));
+    let closed = closed_now(
+        emulator,
+        executable,
+        &package_binaries(&SystemRunner, package),
+    );
     distribution_update_with(
         &SystemRunner,
         privilege_route(),
@@ -1299,7 +1390,8 @@ pub fn distribution_rollback(
     prefs_file: Option<&Path>,
     record_dir: &Path,
 ) -> Result<(), String> {
-    let closed = Closed::of_program(
+    let closed = closed_now(
+        &record.emulator,
         executable,
         &package_binaries(&SystemRunner, &record.package),
     );
@@ -2536,7 +2628,7 @@ mod tests {
             args: &[&str],
             _l: std::time::Duration,
         ) -> Result<String, String> {
-            if apt_step_running() {
+            if apt_step_state() != AptStepState::Idle {
                 self.step_seen
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -3363,7 +3455,7 @@ mod tests {
         assert!(simulated < ran, "simulation first: {calls:?}");
         assert!(
             fake.step_seen.load(std::sync::atomic::Ordering::SeqCst),
-            "exit is held while apt runs"
+            "the apt step is registered while the root command runs"
         );
     }
 
@@ -3635,6 +3727,45 @@ mod tests {
         let listing = "/usr/bin/x64sc\n/usr/lib/vice/x64sc-real\n/usr/lib/vice/libvice.so.3\n/usr/share/doc/vice/copyright\n/etc/vice.conf\n";
         let names = program_names(listing, root.path());
         assert_eq!(names, vec!["x64sc".to_string(), "x64sc-real".to_string()]);
+    }
+
+    /// Real child processes (never apt): the prompt stand-in is `sleep`, which
+    /// keeps its name like pkexec does while it asks; `sh -c 'exec sleep'`
+    /// changes name like pkexec does once the password is accepted.
+    static PRIVILEGED_RUNS: StdMutex<()> = StdMutex::new(());
+
+    #[test]
+    fn cancelling_while_the_password_is_still_being_asked_stops_it_and_changes_nothing() {
+        let _one_at_a_time = PRIVILEGED_RUNS.lock().unwrap();
+        APT_CANCEL.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let outcome = run_command_opts("sleep", &["5"], std::time::Duration::from_secs(60), false);
+        let error = outcome.unwrap_err();
+        assert!(error.contains("cancelled; nothing was changed"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "stopped at once, not after the command"
+        );
+    }
+
+    #[test]
+    fn a_cancel_after_the_password_was_accepted_never_cuts_the_work_off() {
+        let _one_at_a_time = PRIVILEGED_RUNS.lock().unwrap();
+        let outcome = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_command_opts(
+                    "sh",
+                    &["-c", "exec sleep 2"],
+                    std::time::Duration::from_secs(60),
+                    false,
+                )
+            });
+            // The command has changed name (the password was accepted).
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            cancel_apt_password_wait();
+            run.join().unwrap()
+        });
+        assert_eq!(outcome, Ok(String::new()), "the started work finished");
     }
 
     #[test]

@@ -1282,29 +1282,51 @@ impl App {
     }
     /// Every frame, whatever page is showing: runs the saved maintenance
     /// schedule on a worker, waiting while a game or library work is running.
-    /// Closing EmuWiz in the middle of an apt step would break apt's output
-    /// pipe while dpkg is working. The close is refused until apt is done,
-    /// and a notice says why.
+    /// While a package change waits for the system password prompt, nothing
+    /// has changed: say what it waits for and let the player cancel. Once apt
+    /// is really working, closing the window is held (closing would break
+    /// apt's output pipe in the middle of dpkg) and a notice says why.
+    /// Logging out or shutting down is never blocked by this.
     fn hold_exit_during_apt(&mut self, context: &egui::Context) {
-        let notice = egui::Id::new("apt_exit_held_notice");
-        if !archivefs_core::emulator_maintenance::apt_step_running() {
-            context.data_mut(|d| d.remove::<bool>(notice));
-            return;
-        }
-        if context.input(|i| i.viewport().close_requested()) {
-            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            context.data_mut(|d| d.insert_temp(notice, true));
-        }
-        if context.data(|d| d.get_temp::<bool>(notice)).unwrap_or(false) {
-            egui::Window::new("EmuWiz is finishing a package change")
-                .collapsible(false)
-                .resizable(false)
-                .show(context, |ui| {
-                    ui.label(
-                        "Closing now could leave the package half changed. EmuWiz will be ready to close in a moment; try again when this message goes.",
-                    );
-                });
-            context.request_repaint_after(std::time::Duration::from_millis(500));
+        use archivefs_core::emulator_maintenance::{
+            AptStepState, apt_step_state, cancel_apt_password_wait,
+        };
+        let held = egui::Id::new("apt_exit_held_notice");
+        match apt_step_state() {
+            AptStepState::Idle => {
+                context.data_mut(|d| d.remove::<bool>(held));
+            }
+            AptStepState::WaitingForPassword => {
+                egui::Window::new("Waiting for your password")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(context, |ui| {
+                        ui.label(
+                            "EmuWiz is waiting for you to enter your password in the system prompt before it changes the package. Nothing has been changed yet.",
+                        );
+                        if ui.button("Cancel (change nothing)").clicked() {
+                            cancel_apt_password_wait();
+                        }
+                    });
+                context.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            AptStepState::Working => {
+                if context.input(|i| i.viewport().close_requested()) {
+                    context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    context.data_mut(|d| d.insert_temp(held, true));
+                }
+                if context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) {
+                    egui::Window::new("EmuWiz is finishing a package change")
+                        .collapsible(false)
+                        .resizable(false)
+                        .show(context, |ui| {
+                            ui.label(
+                                "The package manager is working. Closing now could leave the package half changed, so the window stays open until it is done; try closing again then.",
+                            );
+                        });
+                }
+                context.request_repaint_after(std::time::Duration::from_millis(500));
+            }
         }
     }
 
