@@ -26,6 +26,8 @@ use serde_json::Value as Json;
 
 #[path = "cheat_finder_page/launch.rs"]
 pub(super) mod launch;
+#[path = "cheat_finder_page/ps3.rs"]
+pub(super) mod ps3;
 #[path = "cheat_finder_page/screens.rs"]
 pub(super) mod screens;
 #[cfg(test)]
@@ -706,6 +708,8 @@ pub(super) struct FinderPage {
     pub standalone: Option<Standalone>,
     /// Set when the session runs on the player's own xemu (original Xbox).
     pub xemu: Option<xemu::XemuStandalone>,
+    /// Set when the session runs on the player's own RPCS3 (PlayStation 3).
+    pub ps3: Option<ps3::Ps3Standalone>,
     /// The profile the next start uses (48K or 128K for Fuse).
     pub profile: Option<&'static Profile>,
     pub screen: Screen,
@@ -838,6 +842,7 @@ impl FinderPage {
             availability,
             standalone: None,
             xemu: None,
+            ps3: None,
             profile,
             screen: Screen::Before,
             session: None,
@@ -989,6 +994,11 @@ impl FinderPage {
             {
                 None
             }
+            (Action::Start | Action::PlayWithCheats, Screen::Before)
+                if self.ps3.as_ref().is_some_and(|p| !p.may_start()) =>
+            {
+                None
+            }
             (Action::PlayWithCheats, Screen::Before) => {
                 let profile = self.profile?;
                 self.play = true;
@@ -1038,6 +1048,9 @@ impl FinderPage {
                 if let Some(xemu) = &mut self.xemu {
                     xemu.fresh = fresh;
                 }
+                if let Some(ps3) = &mut self.ps3 {
+                    ps3.fresh = fresh || !ps3.has_saves;
+                }
                 None
             }
             (Action::SetKeepProgress(keep), Screen::Before) => {
@@ -1067,6 +1080,10 @@ impl FinderPage {
                     again.keep_progress = keep_progress;
                     again
                 });
+                None
+            }
+            (Action::StartAgain, Screen::Before) if self.ps3.is_some() => {
+                self.ps3 = self.ps3.take().map(ps3::Ps3Standalone::look_again);
                 None
             }
             // "Check again" before an xemu session: look at xemu again.

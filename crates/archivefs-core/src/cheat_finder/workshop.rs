@@ -1167,7 +1167,8 @@ impl Workshop {
             Err(e) => format!("There is no folder for evidence ({e})."),
         };
         format!(
-            "STOPPED: {reason}. Changing values is now off for the rest of this session. {kept}"
+            "STOPPED: {reason}. Changing values is now off for the rest of this session; to change \
+values again, close this session and start a new one. {kept}"
         )
     }
 
@@ -2259,6 +2260,18 @@ impl Workshop {
                 &format!("{address:#06x}: the game never tried to change the frozen value"),
             );
         }
+        // PlayStation 3: the values found in a game are only changed in the
+        // running session. Its places are different each time the game
+        // starts, so nothing found is saved or played again.
+        if self.profile_id == super::profiles::RPCS3_PROFILE_ID {
+            return refused(
+                "save",
+                &format!(
+                    "{address:#010x} is not saved. Values found in PS3 games only last for this \
+                     session. It stays available here with set and freeze."
+                ),
+            );
+        }
         let core_sha256 = session.running_identity().unwrap_or_default();
         let (store, key) = match self.store() {
             Ok(s) => s,
@@ -2637,6 +2650,11 @@ impl Workshop {
     fn playable(&self, c: &SavedCheat) -> Result<(), String> {
         if c.profile != self.profile_id {
             return Err("that cheat was saved for another machine".into());
+        }
+        if self.profile_id == super::profiles::RPCS3_PROFILE_ID {
+            return Err(
+                "values found in PS3 games only last for the session they were found in".into(),
+            );
         }
         if c.stage != Stage::BehaviourVerified {
             return Err(if c.stage == Stage::Imported {

@@ -253,6 +253,12 @@ where
             None => self.session.close(),
         };
         let mut reply = closing(&closed);
+        if !closed.notes.is_empty() {
+            reply.text = format!("{} {}", closed.notes.join(" "), reply.text);
+            if let Some(map) = reply.json.as_object_mut() {
+                map.insert("notes".into(), json!(closed.notes));
+            }
+        }
         if !kept.is_empty() {
             reply.text = format!("{} {}", kept.join(" "), reply.text);
             if let Some(map) = reply.json.as_object_mut() {

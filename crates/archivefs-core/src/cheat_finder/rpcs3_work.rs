@@ -54,6 +54,11 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Said when the game's memory does not change between two looks.
+pub const NOT_MOVING: &str = "The game does not seem to be running: it may be paused in RPCS3's \
+     own window. Press Resume there and try again, or ask for the same change again to go ahead \
+     anyway. Nothing was changed.";
+
 /// The one profile an RPCS3 session writes under.
 pub const PROFILE_ID: &str = super::profiles::RPCS3_PROFILE_ID;
 
@@ -72,6 +77,9 @@ pub struct Rpcs3Work<S: Read + Write> {
     held: Vec<Held>,
     /// A checked change has been seen to arrive in this session.
     proved: bool,
+    /// The player was told the game does not seem to be moving; asking again
+    /// goes ahead.
+    warned_still: bool,
 }
 
 impl<S: Read + Write> Rpcs3Work<S> {
@@ -89,6 +97,7 @@ impl<S: Read + Write> Rpcs3Work<S> {
             lock: WriteLock::Open,
             held: Vec::new(),
             proved: false,
+            warned_still: false,
         }
     }
 
@@ -200,6 +209,21 @@ impl<S: Read + Write> Rpcs3Work<S> {
             return Self::refuse(why);
         }
         let bytes = request.value.bytes();
+        // A one-off change first asks whether the game is moving: a game
+        // paused in RPCS3's own window must not be started by the look that
+        // follows, and the player is told instead.
+        if request.kind == WriteKind::SetOnce && self.backend.is_paused() == Ok(false) {
+            match self.backend.moves() {
+                // A warning the player can go past: the same change asked
+                // for again goes ahead (a quiet menu may change nothing).
+                Ok(false) if !self.warned_still => {
+                    self.warned_still = true;
+                    return Self::refuse(NOT_MOVING);
+                }
+                Ok(true) => self.warned_still = false,
+                _ => {}
+            }
+        }
         let deadline = Instant::now() + timeout;
         match self
             .backend
