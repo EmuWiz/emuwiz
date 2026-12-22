@@ -318,6 +318,66 @@ pub fn default_database_path() -> Result<PathBuf> {
     Ok(crate::app_dirs::data_dir()?.join("library.sqlite3"))
 }
 
+/// Why there is no library database file at `path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryAbsence {
+    /// The file is there.
+    Present,
+    /// Nothing suggests a library was ever made here: a profile that has not
+    /// scanned yet. A normal starting state, not a fault.
+    NeverCreated,
+    /// A library may have been here (a dangling link, a leftover or backup
+    /// beside it, or the folder cannot be read). Also the answer whenever
+    /// EmuWiz cannot tell: the person is warned, never invited to start over.
+    MayHaveExisted,
+}
+
+/// Tells a never-scanned profile from a library that has gone missing.
+/// Reads only the file's own folder; creates and changes nothing.
+#[must_use]
+pub fn library_absence(path: &Path) -> LibraryAbsence {
+    use std::io::ErrorKind;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // A link counts as present only if it leads to a file.
+            return if path.is_file() {
+                LibraryAbsence::Present
+            } else {
+                LibraryAbsence::MayHaveExisted
+            };
+        }
+        Ok(meta) if meta.is_file() => return LibraryAbsence::Present,
+        Ok(_) => return LibraryAbsence::MayHaveExisted,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => return LibraryAbsence::MayHaveExisted,
+    }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return LibraryAbsence::MayHaveExisted;
+    };
+    let name = name.to_string_lossy();
+    match std::fs::read_dir(folder) {
+        // No data folder at all: nothing has ever been written.
+        Err(error) if error.kind() == ErrorKind::NotFound => LibraryAbsence::NeverCreated,
+        Err(_) => LibraryAbsence::MayHaveExisted,
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return LibraryAbsence::MayHaveExisted;
+                };
+                let entry_name = entry.file_name().to_string_lossy().into_owned();
+                // `library.sqlite3-wal`, `library.sqlite3.bak`, a backup
+                // folder named after it, and the like.
+                if entry_name.starts_with(name.as_ref())
+                    || (entry_name.contains("library") && entry_name.contains("backup"))
+                {
+                    return LibraryAbsence::MayHaveExisted;
+                }
+            }
+            LibraryAbsence::NeverCreated
+        }
+    }
+}
+
 /// The logic behind [`default_database_path`], taking the already-resolved
 /// `HOME`/`USERPROFILE` value as a parameter instead of reading the
 /// environment itself. This lets tests exercise the "home directory is
@@ -26373,5 +26433,51 @@ mod busy_message_tests {
         let text = message(db_error("failed to read the applied migrations", error));
         assert!(text.contains("busy right now"), "{text}");
         writer.execute_batch("COMMIT").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod library_absence_tests {
+    use super::{LibraryAbsence, library_absence};
+
+    #[test]
+    fn a_profile_that_never_scanned_is_not_a_lost_library() {
+        let dir = tempfile::tempdir().unwrap();
+        // The data folder holds other files EmuWiz keeps, but no library.
+        std::fs::write(dir.path().join("undo-seals.sqlite3"), b"x").unwrap();
+        assert_eq!(
+            library_absence(&dir.path().join("library.sqlite3")),
+            LibraryAbsence::NeverCreated
+        );
+        // Not even the data folder yet.
+        assert_eq!(
+            library_absence(&dir.path().join("nowhere/library.sqlite3")),
+            LibraryAbsence::NeverCreated
+        );
+    }
+
+    #[test]
+    fn a_library_that_went_missing_is_still_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        // Leftovers beside it.
+        std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+        assert_eq!(library_absence(&path), LibraryAbsence::MayHaveExisted);
+        std::fs::remove_file(dir.path().join("library.sqlite3-wal")).unwrap();
+        // A backup folder named for the library.
+        std::fs::create_dir(dir.path().join("library-backups")).unwrap();
+        assert_eq!(library_absence(&path), LibraryAbsence::MayHaveExisted);
+        std::fs::remove_dir(dir.path().join("library-backups")).unwrap();
+        // A link to a drive that is not connected.
+        std::os::unix::fs::symlink(dir.path().join("unplugged/library.sqlite3"), &path).unwrap();
+        assert_eq!(library_absence(&path), LibraryAbsence::MayHaveExisted);
+    }
+
+    #[test]
+    fn a_library_that_is_there_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(library_absence(&path), LibraryAbsence::Present);
     }
 }
