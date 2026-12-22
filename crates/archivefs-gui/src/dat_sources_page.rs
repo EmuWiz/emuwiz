@@ -3669,6 +3669,8 @@ pub(crate) struct DatSourcesPageState {
     put_back: Vec<put_back::PutBack>,
     /// The last background-check count this page has taken up.
     seen_check_generation: u64,
+    /// Changes workers made to the saved list, not taken up yet.
+    list_changes: Vec<archivefs_core::dat::sources::ListChange>,
     /// The exact file `saved` was read from or written as. Every save is
     /// refused unless the file still holds it, so an edit made elsewhere is
     /// never silently overwritten. `None` when the file could not be read.
@@ -4075,6 +4077,7 @@ impl DatSourcesPageState {
             last_import: None,
             put_back: Vec::new(),
             seen_check_generation: 0,
+            list_changes: Vec::new(),
             audit: None,
             audit_error: None,
             remote_offer: None,
@@ -4625,12 +4628,13 @@ impl DatSourcesPageState {
     /// read the list, takes up what it saved, unless the page has unsaved
     /// edits of its own. Cheap: a counter compare unless something changed.
     pub(crate) fn take_up_background_check(&mut self) -> bool {
+        let changed = self.take_up_list_changes();
         let now = crate::dat_catalogue_picker::checks_finished_for(&self.config_path);
         if now == self.seen_check_generation {
-            return false;
+            return changed;
         }
         if self.is_dirty() || self.is_busy() {
-            return false;
+            return changed;
         }
         self.seen_check_generation = now;
         self.reload_setup();
@@ -4649,6 +4653,10 @@ impl DatSourcesPageState {
     fn poll_work(&mut self) -> bool {
         let mut changed = self.poll_apply();
         changed |= self.recovery_cleanup.take_finished();
+        if let Some(change) = self.auto_card.poll() {
+            self.hand_over_change(change);
+            changed = true;
+        }
         changed |= self.take_up_background_check();
         let (corrections_changed, library_changed) = self
             .platform_corrections
@@ -4986,6 +4994,25 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Drops what the page holds about a catalogue that left the list.
+    fn forget_source(&mut self, id: &str) {
+        self.validations.remove(id);
+        self.diagnostic_groups.remove(id);
+        if self
+            .audit
+            .as_ref()
+            .is_some_and(|outcome| outcome.source_id == id)
+        {
+            // A result attributed to a source that is no longer
+            // registered would have nothing to point at.
+            self.audit = None;
+            self.rename_plan = None;
+            self.rename_plan_error = None;
+            self.review_decisions.clear();
+            self.abandon_apply_work();
+        }
+    }
+
     /// Applies one action.
     pub(crate) fn apply(&mut self, action: DatSourcesPageAction) {
         let revision = self.saved_revision.clone();
@@ -5091,21 +5118,7 @@ impl DatSourcesPageState {
                 // Registry only. The DAT file, the folder, and everything in it
                 // are untouched - see `DatSourceRegistry::remove`.
                 if self.remove_by_hand(&id) {
-                    self.validations.remove(&id);
-                    self.diagnostic_groups.remove(&id);
-                    if self
-                        .audit
-                        .as_ref()
-                        .is_some_and(|outcome| outcome.source_id == id)
-                    {
-                        // A result attributed to a source that is no longer
-                        // registered would have nothing to point at.
-                        self.audit = None;
-                        self.rename_plan = None;
-                        self.rename_plan_error = None;
-                        self.review_decisions.clear();
-                        self.abandon_apply_work();
-                    }
+                    self.forget_source(&id);
                 }
             }
             DatSourcesPageAction::Validate { id } => self.start_validate(id),
@@ -7498,6 +7511,7 @@ impl DatSourcesPageState {
                 let (registry, problems) = DatSourceRegistry::from_config(&config);
                 self.take_saved(registry.clone());
                 self.saved_revision = Some(revision);
+                self.list_changes.clear();
                 self.draft = registry;
                 self.load_problems = problems;
                 self.load_error = None;
@@ -17356,16 +17370,13 @@ impl ArchiveFsApp {
         }
         if !simple_check && !identify_rename {
             let registry = page.config_path.with_file_name("custom_dat_sources.json");
-            let auto_registry = registry.clone();
             for path in page
                 .libretro
                 .show(ui, registry, page.managed_root.join("custom"))
             {
                 page.apply(DatSourcesPageAction::AddFile { path });
             }
-            for path in page.auto_card.show(ui, auto_registry) {
-                page.drop_auto_added(&path);
-            }
+            page.auto_card.show(ui, &page.config_path);
         }
         let view = page.view_with_romm_summary(self.romm_ui.verify_summary);
         let assignment_action = if simple_check {

@@ -3,9 +3,11 @@
 //! automatic additions themselves are made by the AUTODAT worker (see
 //! `gui_v2::dat_auto_update`); this card only shows them and switches the
 //! setting. Undo unregisters a list; it never deletes a result or a file.
-use archivefs_core::dat::auto_catalogues::{self, AutoState};
+use archivefs_core::dat::auto_catalogues::{self, AutoState, Undone};
+use archivefs_core::dat::sources::ListChange;
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -13,15 +15,66 @@ pub(super) struct Controller {
     state: Option<AutoState>,
     loaded: Option<Instant>,
     message: Option<String>,
+    /// An Undo under way.
+    undo: Option<Receiver<Undone>>,
 }
 
 impl Controller {
-    /// Returns the catalogue files whose Undo was pressed, once, so the page
-    /// can take them out of its catalogue list.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, registry: PathBuf) -> Vec<PathBuf> {
-        let mut undone = Vec::new();
+    /// Takes the additions `key` names out of the catalogue list at `list`.
+    /// It waits for locks (the automatic run may be adding a list), so a
+    /// worker does it; [`Self::poll`] has the answer.
+    pub(super) fn start_undo(
+        &mut self,
+        state_path: &Path,
+        list: &Path,
+        key: String,
+        context: &egui::Context,
+    ) {
+        if self.undo.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.undo = Some(receiver);
+        self.message = Some("Removing it from your catalogues\u{2026}".into());
+        let (state_path, list) = (state_path.to_path_buf(), list.to_path_buf());
+        let context = context.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let registry = list.with_file_name("custom_dat_sources.json");
+            let _ = sender.send(auto_catalogues::undo(&state_path, &registry, &list, &key));
+            context.request_repaint();
+        });
+    }
+
+    /// Says how an Undo ended, and returns what it changed in the list.
+    pub(super) fn poll(&mut self) -> Option<ListChange> {
+        let undone = match self.undo.as_ref()?.try_recv() {
+            Ok(undone) => Some(undone),
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.undo = None;
+        self.loaded = None;
+        let result = undone.as_ref().map(|undone| &undone.result);
+        self.message = Some(match result {
+            Some(Ok(added)) => format!(
+                "{} was removed from your catalogues. Your saved results are kept.",
+                added.label
+            ),
+            Some(Err(error)) => format!("The Undo did not finish: {error}"),
+            None => "The Undo did not finish. Try it again.".into(),
+        });
+        undone?.change
+    }
+
+    #[cfg(test)]
+    pub(super) fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// `list` is the saved catalogue list.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, list: &Path) {
         let Ok(state_path) = auto_catalogues::default_state_path() else {
-            return undone;
+            return;
         };
         if self
             .loaded
@@ -37,8 +90,9 @@ impl Controller {
             if let Some(message) = &self.message {
                 ui.label(message);
             }
-            return undone;
+            return;
         };
+        let mut undo_key = None;
         ui.group(|ui| {
             let mut enabled = state.enabled;
             if ui
@@ -54,7 +108,6 @@ impl Controller {
                     Err(error) => self.message = Some(error.to_string()),
                 }
             }
-            let mut undo_key = None;
             for added in state.added.iter().filter(|added| !added.undone) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!(
@@ -69,28 +122,18 @@ impl Controller {
                             .collect::<Vec<_>>()
                             .join(" ")
                     ));
-                    if ui.button("Undo").clicked() {
+                    let undo = egui::Button::new("Undo");
+                    if ui.add_enabled(self.undo.is_none(), undo).clicked() {
                         undo_key = Some(added.list_key.clone());
                     }
                 });
-            }
-            if let Some(key) = undo_key {
-                match auto_catalogues::undo(&state_path, &registry, &key) {
-                    Ok(added) => {
-                        undone.push(added.dat_path);
-                        self.loaded = None;
-                        self.message = Some(format!(
-                            "{} was removed from your catalogues. Your saved results are kept.",
-                            added.label
-                        ));
-                    }
-                    Err(error) => self.message = Some(error.to_string()),
-                }
             }
             if let Some(message) = &self.message {
                 ui.label(message);
             }
         });
-        undone
+        if let Some(key) = undo_key {
+            self.start_undo(&state_path, list, key, ui.ctx());
+        }
     }
 }

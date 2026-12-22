@@ -7,6 +7,7 @@
 //! identification checks again against it (and takes its verified library
 //! backup first, as always).
 use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState, Entered};
+use archivefs_core::dat::sources::ListChange;
 use archivefs_core::dat::updates::{ManagedDatSourceId, ManagedDatUpdateOutcome};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -33,7 +34,8 @@ pub(super) struct State {
     unsure: Vec<AutoAdded>,
     /// What is still to be done with downloaded lists, one at a time.
     steps: Vec<Step>,
-    step: Option<Receiver<StepDone>>,
+    /// News of the step under way; it is over when its worker lets go.
+    step: Option<Receiver<StepNews>>,
     /// A test's own files; otherwise the person's.
     files: Option<Files>,
 }
@@ -55,17 +57,16 @@ enum Why {
     Asked,
 }
 
-#[derive(Default)]
-struct StepDone {
+/// What became of one list, told as soon as it is done: a page that is being
+/// edited must know of every change to the saved list.
+struct StepNews {
     /// (title, text) for Activity.
-    notes: Vec<(&'static str, String)>,
-    /// The catalogue list has another list now.
-    entered: bool,
+    note: Option<(&'static str, String)>,
+    change: Option<ListChange>,
 }
 
 impl Step {
-    fn run(self, files: &Files) -> StepDone {
-        let mut done = StepDone::default();
+    fn run(self, files: &Files, tell: impl Fn(StepNews)) {
         match self {
             Self::Enter(lists, why) => {
                 for added in lists {
@@ -75,28 +76,38 @@ impl Step {
                         &added,
                         why == Why::Asked,
                     );
-                    done.entered |= outcome == Entered::Added;
-                    done.notes.extend(entered_note(&added, why, outcome));
-                }
-                if done.entered {
-                    // An open page takes up the changed list.
-                    crate::dat_catalogue_picker::note_check_finished(&files.list);
+                    if matches!(outcome, Entered::Failed(_)) {
+                        // It may have been put in and taken out again.
+                        crate::dat_catalogue_picker::note_check_finished(&files.list);
+                    }
+                    let change = match &outcome {
+                        Entered::Added(change) => Some(change.clone()),
+                        _ => None,
+                    };
+                    let note = entered_note(&added, why, outcome);
+                    tell(StepNews { note, change });
                 }
             }
             Self::LeaveOut(added) => {
-                let left_out =
-                    auto_catalogues::undo(&files.journal, &files.registry(), &added.list_key);
-                let text = match left_out {
+                let undone = auto_catalogues::undo(
+                    &files.journal,
+                    &files.registry(),
+                    &files.list,
+                    &added.list_key,
+                );
+                let text = match undone.result {
                     Ok(_) => format!("The {} catalogue stays out of your list.", added.label),
                     Err(error) => format!(
                         "Your answer about the {} catalogue could not be saved: {error}",
                         added.label
                     ),
                 };
-                done.notes.push(("Catalogue left out", text));
+                tell(StepNews {
+                    note: Some(("Catalogue left out", text)),
+                    change: undone.change,
+                });
             }
         }
-        done
     }
 }
 
@@ -111,10 +122,10 @@ fn entered_note(added: &AutoAdded, why: Why, outcome: Entered) -> Option<(&'stat
         Some((NOT_ADDED, text))
     };
     match outcome {
-        Entered::Added if why == Why::Downloaded => {
+        Entered::Added(_) if why == Why::Downloaded => {
             Some(("Catalogue added automatically", added_text(added)))
         }
-        Entered::Added => Some((
+        Entered::Added(_) => Some((
             "Catalogue added",
             format!(
                 "EmuWiz downloaded the {label} catalogue earlier, but it had not reached your list. It is there now. Undo it under Add compatible catalogues automatically on the DATs page."
@@ -567,21 +578,30 @@ impl super::App {
                 }
             }
         }
-        let mut entered = false;
-        if let Some(receiver) = &state.step {
-            let done = match receiver.try_recv() {
-                Ok(done) => done,
-                Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) => StepDone::default(),
-            };
-            state.step = None;
-            entered = done.entered;
-            for (title, text) in done.notes {
-                self.note_catalogue(title, text);
+        let mut changed = false;
+        while let Some(news) = self.dat_auto_update.step.as_ref().map(|r| r.try_recv()) {
+            match news {
+                Ok(news) => {
+                    changed |= news.change.is_some();
+                    if let (Some(change), Some(page)) = (news.change, self.catalogue_page()) {
+                        page.hand_over_change(change);
+                    }
+                    if let Some((title, text)) = news.note {
+                        self.note_catalogue(title, text);
+                    }
+                }
+                Err(TryRecvError::Empty) => return changed,
+                Err(TryRecvError::Disconnected) => self.dat_auto_update.step = None,
             }
         }
         self.start_catalogue_step(context);
-        entered
+        changed
+    }
+
+    fn catalogue_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
+        self.native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_mut())
     }
 
     /// The list is not changed under a page that is working with it or has
@@ -613,7 +633,11 @@ impl super::App {
         self.dat_auto_update.step = Some(receiver);
         let context = context.clone();
         super::backend::spawn_worker(move || {
-            let _ = sender.send(step.run(&files));
+            step.run(&files, |news| {
+                let _ = sender.send(news);
+                context.request_repaint();
+            });
+            drop(sender);
             context.request_repaint();
         });
     }

@@ -1,25 +1,83 @@
-//! The page's side of the automatic catalogue additions: an Undo takes the
-//! list out again. A worker adds it (`auto_catalogues::enter_in_list`).
-//! Registry only: no DAT file, game or saved result is touched.
-use super::{DatSourcesPageAction, DatSourcesPageState};
-use std::path::Path;
+//! The page's side of what a worker changes in the saved catalogue list while
+//! the page has it open (see [`ListChange`]).
+use super::DatSourcesPageState;
+use super::status::undo_dropped;
+use archivefs_core::dat::sources::ListChange;
 
 impl DatSourcesPageState {
-    /// Takes the catalogue at `path` out of the list and saves.
-    pub(crate) fn drop_auto_added(&mut self, path: &Path) -> bool {
-        // A worker may have added it since the page read the list.
-        self.take_up_background_check();
-        let Some(id) = self
-            .draft
-            .entries()
-            .iter()
-            .find(|entry| entry.path == path)
-            .map(|entry| entry.id.clone())
-        else {
+    /// A worker saved this change to the catalogue list. Taken up now, or once
+    /// the page's own work is done; when it does not follow from the list this
+    /// page knows, the file is read again as after any background check.
+    pub(crate) fn hand_over_change(&mut self, change: ListChange) {
+        self.list_changes.push(change);
+        self.take_up_list_changes();
+        if !self.list_changes.is_empty() {
+            crate::dat_catalogue_picker::note_check_finished(&self.config_path);
+        }
+    }
+
+    /// Takes up the changes in the order they were saved, which is not always
+    /// the order they arrive in. Edits that are not saved stay, and stay
+    /// unsaved.
+    pub(super) fn take_up_list_changes(&mut self) -> bool {
+        if self.list_changes.is_empty() || self.is_busy() {
             return false;
-        };
-        self.apply(DatSourcesPageAction::Remove { id });
-        self.save();
-        true
+        }
+        let mut changed = false;
+        while let Some(next) = self
+            .list_changes
+            .iter()
+            .position(|change| self.saved_revision.as_ref() == Some(&change.before))
+        {
+            let change = self.list_changes.remove(next);
+            if change.taken_out.is_some()
+                && let Some(dropped) = self.saved.removal_that_must_go()
+            {
+                self.status_counts.said = Some(undo_dropped(&dropped));
+            }
+            let before = self.saved.clone();
+            let mut saved = before.clone();
+            saved.take_up(&change);
+            self.draft.take_up(&change);
+            self.take_saved(saved);
+            self.saved_revision = Some(change.after);
+            self.remember_way_back(&before);
+            for id in change.taken_out.iter().flat_map(|out| &out.ids) {
+                self.forget_source(id);
+            }
+            // A save refused because of this change works now.
+            if matches!(self.save_state, super::DatSaveState::Failed(_)) {
+                self.save_state = super::DatSaveState::Idle;
+            }
+            changed = true;
+        }
+        let known = self.saved_revision.clone();
+        self.list_changes
+            .retain(|change| known.as_ref() != Some(&change.after));
+        changed
+    }
+}
+
+#[cfg(test)]
+impl DatSourcesPageState {
+    /// Presses Undo on the card and waits for its answer. The page itself is
+    /// told by its next poll.
+    pub(crate) fn undo_auto_added(&mut self, journal: &std::path::Path, key: &str) -> String {
+        let context = eframe::egui::Context::default();
+        let list = self.config_path.clone();
+        self.auto_card
+            .start_undo(journal, &list, key.to_string(), &context);
+        let said = self.auto_card.message().map(str::to_string);
+        let start = std::time::Instant::now();
+        while self.auto_card.message() == said.as_deref() {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.poll();
+        }
+        self.auto_card.message().unwrap_or_default().to_string()
+    }
+
+    pub(crate) fn knows(&self, path: &std::path::Path) -> bool {
+        self.draft.entries().iter().any(|entry| entry.path == path)
     }
 }

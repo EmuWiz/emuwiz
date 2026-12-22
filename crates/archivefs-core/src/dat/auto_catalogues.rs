@@ -21,7 +21,7 @@ use crate::dat::custom_sources::{CustomDatLifecycle, CustomDatSourceRegistry};
 use crate::dat::libretro_source::{self as libretro, LibretroFolder, LibretroSystem};
 use crate::dat::sources::{
     DatSourceConfigEntry, DatSourceEntry, DatSourceKind, DatSourceRegistry, DatSourcesConfig,
-    DatSourcesRevision, DatSourcesSaveError, load_dat_sources_config_with_revision,
+    DatSourcesSaveError, ListChange, TakenOut, load_dat_sources_config_with_revision,
     save_dat_sources_config_if_unchanged,
 };
 use crate::dat::tosec_release_pack::suggest::catalogue_coverage;
@@ -322,13 +322,18 @@ fn list_knows(config: &DatSourcesConfig, path: &Path) -> bool {
         .flatten()
         .chain(removed.map(|removed| &removed.entry))
         .map(|entry| Path::new(&entry.path))
-        .any(|known| known == path || known.parent() == path.parent())
+        .any(|known| same_list(known, path))
+}
+
+fn same_list(one: &Path, other: &Path) -> bool {
+    one == other || one.parent() == other.parent()
 }
 
 /// What became of a list that was to join the catalogue list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Entered {
-    Added,
+    /// In the list; an open page is to be told.
+    Added(ListChange),
     /// The person's own doing meanwhile, or another window's: nothing to add.
     Settled(&'static str),
     /// It will not work the next time either.
@@ -388,10 +393,9 @@ pub fn enter_in_list(
         match add_to_list(list_path, added) {
             Ok(before) => {
                 record.listed = Some(true);
-                let entered = if before.is_some() {
-                    Entered::Added
-                } else {
-                    Entered::Settled("it is in your list, or you took it out")
+                let entered = match &before {
+                    Some((_, change)) => Entered::Added(change.clone()),
+                    None => Entered::Settled("it is in your list, or you took it out"),
                 };
                 way_back = before;
                 entered
@@ -402,20 +406,20 @@ pub fn enter_in_list(
     outcome.unwrap_or_else(|error| {
         // In the list without a record, it would return after the person
         // takes it out.
-        if let Some((before, now)) = way_back {
-            let _ = save_dat_sources_config_if_unchanged(list_path, &now, &before);
+        if let Some((before, change)) = way_back {
+            let _ = save_dat_sources_config_if_unchanged(list_path, &change.after, &before);
         }
         Entered::Failed(error.to_string())
     })
 }
 
 /// Adds the list to the saved catalogue list and returns that list as it was,
-/// with the revision written; `None` when the list knows it already. A save by
+/// with the change made; `None` when the list knows it already. A save by
 /// someone else in between is read again, never overwritten.
 fn add_to_list(
     list_path: &Path,
     added: &AutoAdded,
-) -> std::result::Result<Option<(DatSourcesConfig, DatSourcesRevision)>, String> {
+) -> std::result::Result<Option<(DatSourcesConfig, ListChange)>, String> {
     let mut tries = 5;
     loop {
         let (before, revision) =
@@ -440,7 +444,65 @@ fn add_to_list(
             .get_or_insert_default()
             .push(DatSourceConfigEntry::from_entry(&entry));
         match save_dat_sources_config_if_unchanged(list_path, &revision, &next) {
-            Ok(now) => return Ok(Some((before, now))),
+            Ok(after) => {
+                let change = ListChange {
+                    before: revision,
+                    after,
+                    added: vec![entry],
+                    taken_out: None,
+                };
+                return Ok(Some((before, change)));
+            }
+            Err(DatSourcesSaveError::ChangedElsewhere) if tries > 1 => tries -= 1,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// Takes the list off the saved catalogue list, with its way back, and returns
+/// the change; `None` when it is not in it.
+fn take_out_of_list(
+    list_path: &Path,
+    added: &AutoAdded,
+) -> std::result::Result<Option<ListChange>, String> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut tries = 5;
+    loop {
+        let (mut next, before) =
+            load_dat_sources_config_with_revision(list_path).map_err(|e| e.to_string())?;
+        let (mut registry, _) = DatSourceRegistry::from_config(&next);
+        let ids: Vec<String> = registry
+            .entries()
+            .iter()
+            .filter(|entry| same_list(&entry.path, &added.dat_path))
+            .map(|entry| entry.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let out = TakenOut {
+            ids,
+            batch: since.as_nanos().to_string(),
+            unix_seconds: since.as_secs(),
+            folder: added.dat_path.parent().unwrap_or(list_path).to_path_buf(),
+        };
+        registry.remove_recorded(&out.ids, &out.batch, out.unix_seconds, &out.folder);
+        // Taken off the file's own entries, so one this build cannot read stays.
+        if let Some(sources) = &mut next.sources {
+            sources.retain(|entry| !same_list(Path::new(&entry.path), &added.dat_path));
+        }
+        next.removed_sources = registry.to_config().removed_sources;
+        match save_dat_sources_config_if_unchanged(list_path, &before, &next) {
+            Ok(after) => {
+                return Ok(Some(ListChange {
+                    before,
+                    after,
+                    added: Vec::new(),
+                    taken_out: Some(out),
+                }));
+            }
             Err(DatSourcesSaveError::ChangedElsewhere) if tries > 1 => tries -= 1,
             Err(error) => return Err(error.to_string()),
         }
@@ -588,19 +650,22 @@ pub fn run(
             undone: false,
             listed: Some(false),
         };
-        state.added.push(added.clone());
+        // Recorded at once: a crash during the next download must not lose it.
+        if let Err(error) = AutoState::update(state_path, |fresh| {
+            if !fresh.added.iter().any(|a| a.list_key == added.list_key) {
+                fresh.added.push(added.clone());
+            }
+        }) {
+            report
+                .problems
+                .push(format!("the journal was not saved: {error}"));
+        }
         report.added.push(added);
     }
-    if (!report.added.is_empty() || !report.declined.is_empty())
+    if !report.declined.is_empty()
         && let Err(error) = AutoState::update(state_path, |fresh| {
             // Only the fields this run owns; the opt-out and the pack notes
             // another writer saved meanwhile stay as they are.
-            // An answer given during the run (an Undo) stays too.
-            for added in &report.added {
-                if !fresh.added.iter().any(|a| a.list_key == added.list_key) {
-                    fresh.added.push(added.clone());
-                }
-            }
             fresh.declined = state.declined.clone();
         })
     {
@@ -619,25 +684,43 @@ fn format_list(formats: &BTreeSet<String>) -> String {
         .join(", ")
 }
 
-/// Unregisters one automatically added list: removed from the saved source
-/// registry and recorded as undone. The downloaded file and every saved
-/// verification result stay. The caller also removes its entry from the
-/// catalogue list.
-pub fn undo(state_path: &Path, registry_path: &Path, list_key: &str) -> Result<AutoAdded> {
-    let state = AutoState::load(state_path)?;
-    let added = state
-        .added
-        .iter()
-        .find(|a| a.list_key == list_key && !a.undone)
-        .cloned()
-        .ok_or_else(|| ArchiveFsError::Config("that list was not added automatically".into()))?;
-    let mut registry = CustomDatSourceRegistry::load(registry_path)?;
-    let before = registry.clone();
-    if registry.remove(&added.source_id) {
-        registry.save_if_current(registry_path, &before)?;
-    }
-    AutoState::update(state_path, |fresh| fresh.mark_undone(list_key))?;
-    Ok(added)
+/// What an [`undo`] did. The change to the catalogue list counts also when the
+/// answer could not be recorded after it.
+pub struct Undone {
+    pub result: Result<AutoAdded>,
+    /// For an open page; `None` when the list was not in the catalogue list.
+    pub change: Option<ListChange>,
+}
+
+/// Undoes one automatic addition: takes it off the saved catalogue list at
+/// `list_path`, unregisters it and records that it is never to be added again
+/// by itself. The downloaded file and every saved verification result stay.
+/// `Ok` only when all of it is done; after an error it can be tried again.
+///
+/// The journal stays locked meanwhile, as in [`enter_in_list`]. Waits for
+/// locks: for a worker, not the window's thread.
+pub fn undo(state_path: &Path, registry_path: &Path, list_path: &Path, list_key: &str) -> Undone {
+    let mut change = None;
+    let result = AutoState::update(state_path, |fresh| {
+        let added = fresh
+            .added
+            .iter()
+            .find(|a| a.list_key == list_key && !a.undone)
+            .cloned()
+            .ok_or_else(|| {
+                ArchiveFsError::Config("that list was not added automatically".into())
+            })?;
+        let mut registry = CustomDatSourceRegistry::load(registry_path)?;
+        let before = registry.clone();
+        if registry.remove(&added.source_id) {
+            registry.save_if_current(registry_path, &before)?;
+        }
+        change = take_out_of_list(list_path, &added).map_err(ArchiveFsError::Config)?;
+        fresh.mark_undone(list_key);
+        Ok(added)
+    })
+    .and_then(|added| added);
+    Undone { result, change }
 }
 
 #[cfg(test)]

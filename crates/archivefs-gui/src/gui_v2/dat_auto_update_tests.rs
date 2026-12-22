@@ -291,8 +291,101 @@ fn a_list_waits_for_unsaved_changes_on_the_page_and_does_not_save_them() {
     // The page, which read the list before, has it too and can undo it.
     let workflows = app.native_workflows.as_mut().unwrap();
     let page = workflows.app.sources_ui.dat_sources_page.as_mut().unwrap();
-    assert!(page.drop_auto_added(&added.dat_path));
+    assert!(page.knows(&added.dat_path));
+    let said = page.undo_auto_added(&files.journal, &added.list_key);
+    assert!(said.contains("was removed"), "{said}");
+    assert!(!page.knows(&added.dat_path));
     assert!(!in_the_saved_list(&files, &added));
+    assert!(in_the_saved_list(&files, &mine));
+}
+
+type Page = crate::dat_sources_page::DatSourcesPageState;
+
+/// An app with the DATs page open on an empty list, and a downloaded list
+/// that is not in it yet.
+fn with_open_page(
+    context: &eframe::egui::Context,
+    directory: &std::path::Path,
+) -> (super::super::App, Files, AutoAdded, AutoAdded) {
+    let mut app = super::super::tests::fixture(context);
+    let (files, added) = downloaded_list(directory, Some(false));
+    app.dat_auto_update.files = Some(files.clone());
+    let mut mine = added.clone();
+    mine.dat_path = directory.join("own.dat");
+    std::fs::copy(&added.dat_path, &mine.dat_path).unwrap();
+    let mut workflows = Box::new(super::super::native_workflows::NativeWorkflows::new(
+        context.clone(),
+    ));
+    workflows.app.load_dat_sources_page(files.list.clone());
+    app.native_workflows = Some(workflows);
+    (app, files, added, mine)
+}
+
+fn page(app: &mut super::super::App) -> &mut Page {
+    app.catalogue_page().unwrap()
+}
+
+/// The list is in the file, and the run, busy with the next one, has not said
+/// so. Undo takes it out of the file, and says so only then. The page's own
+/// edit is neither saved with it nor lost.
+#[test]
+fn undo_works_for_a_list_the_open_page_has_not_heard_of() {
+    use crate::dat_sources_page::DatSourcesPageAction;
+    let context = eframe::egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, files, added, mine) = with_open_page(&context, directory.path());
+    let path = mine.dat_path.clone();
+    page(&mut app).apply(DatSourcesPageAction::AddFile { path });
+    let entered = auto_catalogues::enter_in_list(&files.journal, &files.list, &added, false);
+    let Entered::Added(entered) = entered else {
+        panic!("{entered:?}");
+    };
+    assert!(!page(&mut app).knows(&added.dat_path));
+
+    // While the saved list cannot be read, nothing is called removed.
+    let good = std::fs::read(&files.list).unwrap();
+    std::fs::write(&files.list, "not = [toml").unwrap();
+    let said = page(&mut app).undo_auto_added(&files.journal, &added.list_key);
+    assert!(said.contains("did not finish"), "{said}");
+    std::fs::write(&files.list, good).unwrap();
+
+    let said = page(&mut app).undo_auto_added(&files.journal, &added.list_key);
+    assert!(said.contains("was removed"), "{said}");
+    assert!(!in_the_saved_list(&files, &added));
+    assert!(!in_the_saved_list(&files, &mine), "that edit is not saved");
+
+    // The run's news comes after that of the Undo, though it was first.
+    page(&mut app).hand_over_change(entered);
+    assert!(!page(&mut app).knows(&added.dat_path));
+    page(&mut app).apply(DatSourcesPageAction::Save);
+    assert!(in_the_saved_list(&files, &mine));
+    assert!(!in_the_saved_list(&files, &added));
+}
+
+/// An edit made on the page while the worker adds a list: both are kept.
+#[test]
+fn an_edit_made_while_a_list_is_added_can_still_be_saved() {
+    use crate::dat_sources_page::DatSourcesPageAction;
+    let context = eframe::egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, files, added, mine) = with_open_page(&context, directory.path());
+    let (sender, receiver) = mpsc::channel();
+    let report = auto_catalogues::RunReport {
+        added: vec![added.clone()],
+        ..Default::default()
+    };
+    sender.send(Ok(report)).unwrap();
+    app.dat_auto_update.catalogues = Some(receiver);
+    app.poll_dat_auto_update(&context);
+    assert!(app.dat_auto_update.step.is_some(), "the worker has begun");
+    let path = mine.dat_path.clone();
+    page(&mut app).apply(DatSourcesPageAction::AddFile { path });
+    settle(&mut app, &context);
+    assert!(in_the_saved_list(&files, &added));
+    assert!(!in_the_saved_list(&files, &mine), "nobody saved it yet");
+    page(&mut app).apply(DatSourcesPageAction::Save);
+    assert!(in_the_saved_list(&files, &added));
+    assert!(in_the_saved_list(&files, &mine));
 }
 
 /// Activity promises another try only where there is one.
