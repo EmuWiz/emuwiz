@@ -191,6 +191,7 @@ fn the_validation_summary_counts_unknown_as_unchecked_and_lists_failures() {
     let base = DatSourceRowView::default();
     let row = |state: DatHealthState, stale: bool| {
         let mut row = base.clone();
+        row.catalogue_use = CatalogueUse::InUse;
         row.health_state = state;
         row.health_stale = stale;
         row.health_detail = Some("detail".into());
@@ -206,8 +207,8 @@ fn the_validation_summary_counts_unknown_as_unchecked_and_lists_failures() {
     let summary = validation_summary(&rows);
     assert_eq!(
         (
-            summary.working,
-            summary.with_notes,
+            summary.in_use,
+            summary.in_use_with_notes,
             summary.need_attention,
             summary.not_checked
         ),
@@ -215,6 +216,46 @@ fn the_validation_summary_counts_unknown_as_unchecked_and_lists_failures() {
     );
     assert_eq!(summary.attention.len(), 1);
     assert!(summary.attention[0].technical.contains("detail"));
+}
+
+#[test]
+fn a_catalogue_no_system_uses_is_never_counted_as_in_use() {
+    let row = |name: &str, catalogue_use: CatalogueUse| DatSourceRowView {
+        display_name: name.into(),
+        health_state: DatHealthState::Valid,
+        platform_display: Some("Game Boy".into()),
+        catalogue_use,
+        ..Default::default()
+    };
+    let rows = vec![
+        row("used", CatalogueUse::InUse),
+        row("no system", CatalogueUse::NoSystem),
+        row(
+            "refused",
+            CatalogueUse::Refused {
+                says: "Sega Game Gear games".into(),
+            },
+        ),
+        row("off", CatalogueUse::SwitchedOff),
+        row("no checksums", CatalogueUse::NoChecksums),
+        DatSourceRowView {
+            use_unsaved: true,
+            ..row("not saved yet", CatalogueUse::InUse)
+        },
+    ];
+    let summary = validation_summary(&rows);
+    assert_eq!(
+        summary.line(),
+        "1 in use \u{b7} 0 in use, with notes \u{b7} 0 need attention \u{b7} 0 not checked yet \
+         \u{b7} 3 imported, not used by any system yet \u{b7} 1 switched off \u{b7} 1 after you save"
+    );
+    assert_eq!(summary.unused[0].name, "no system");
+    assert!(summary.unused[0].reason.contains("Choose its system"));
+    assert!(
+        summary.unused[1].reason.contains("Sega Game Gear games"),
+        "{:?}",
+        summary.unused[1]
+    );
 }
 
 fn coverage_text(page: &DatSourcesPageState) -> String {
@@ -301,4 +342,248 @@ fn a_library_that_cannot_be_counted_is_said_and_keeps_the_earlier_figures() {
     wait_for_coverage(&mut page);
     assert_eq!(page.update_all.coverage, vec![earlier]);
     assert!(coverage_text(&page).contains("figures from before"));
+}
+
+/// A pack ZIP of three catalogues; `mark` makes their contents differ.
+fn pack_zip(path: &std::path::Path, folder: &str, mark: &str) {
+    use std::io::Write;
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for name in ["Games - [ADF]", "Demos - [ADF]", "Applications - [ADF]"] {
+        writer
+            .start_file(
+                format!(
+                    "{folder}Acorn Archimedes/Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat"
+                ),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        write!(
+            writer,
+            "<?xml version=\"1.0\"?><datafile><header><name>{name}</name></header><!-- {mark} --></datafile>"
+        )
+        .unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn cancelling_an_import_keeps_nothing_of_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let zip_path = temp.path().join("pack.zip");
+    pack_zip(&zip_path, "TOSEC/", "1");
+    let parent = temp.path().join("unpacked");
+    std::fs::create_dir_all(&parent).unwrap();
+    let cancel = Arc::new(AtomicBool::new(true));
+    let result = tosec_job::prepare_pack(
+        zip_path.clone(),
+        Some(parent.clone()),
+        &[],
+        None,
+        true,
+        &cancel,
+    );
+    assert!(matches!(result, tosec_job::TosecJobResult::Cancelled));
+    assert!(std::fs::read_dir(&parent).unwrap().next().is_none());
+    assert!(zip_path.is_file(), "the download stays");
+
+    // Through the page: the card offers Cancel and says when it is stopping.
+    let folder = temp.path().join("TOSEC");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("A - Games - [ADF] (TOSEC-v2025-01-01_CM).dat"),
+        "x",
+    )
+    .unwrap();
+    let mut page = page(temp.path());
+    page.start_pack_folder_import(folder);
+    let work = page.view().catalogue_work.expect("shown while it runs");
+    assert!(work.cancellable && !work.cancellation_requested);
+    page.apply(DatSourcesPageAction::CancelJob);
+    let work = page.view().catalogue_work.expect("until it has stopped");
+    assert!(work.cancellation_requested);
+}
+
+/// The pack imported from a folder, and the same release downloaded again as
+/// a ZIP that puts everything under one more folder.
+#[test]
+fn the_same_pack_again_is_said_at_once_and_its_copy_is_removed() {
+    use archivefs_core::dat::tosec_release_pack::suggest::extract_pack_zip;
+    let temp = tempfile::tempdir().unwrap();
+    let first_zip = temp.path().join("first.zip");
+    pack_zip(&first_zip, "", "1");
+    let folder = extract_pack_zip(&first_zip, temp.path()).unwrap();
+    let mut page = page(temp.path());
+    page.start_pack_folder_import(folder.clone());
+    page.wait_tosec_job();
+    assert_eq!(page.tosec_packs.len(), 1, "{:?}", page.tosec_action_error);
+    let before = std::fs::read(&page.tosec_packs_path).unwrap();
+
+    let again = temp.path().join("again.zip");
+    pack_zip(&again, "TOSEC/", "1");
+    let parent = temp.path().join("unpacked");
+    std::fs::create_dir_all(&parent).unwrap();
+    let import = |zip: &Path, installed: &[PersistedTosecPack]| {
+        tosec_job::prepare_pack(
+            zip.to_path_buf(),
+            Some(parent.clone()),
+            installed,
+            Some(temp.path().join("no-such-library.sqlite")),
+            true,
+            &Arc::default(),
+        )
+    };
+    let result = import(&again, &page.tosec_packs);
+    assert!(
+        matches!(
+            result,
+            tosec_job::TosecJobResult::AlreadyHave { catalogues: 3, .. }
+        ),
+        "recognised by its contents"
+    );
+    assert!(
+        std::fs::read_dir(&parent).unwrap().next().is_none(),
+        "the copy this import unpacked is gone"
+    );
+    assert!(folder.is_dir() && again.is_file(), "nothing else is");
+    page.apply_tosec_job_result(result);
+    let notice = page.view().pack_notice.unwrap();
+    assert!(
+        notice.starts_with("You already have this pack. Nothing to import."),
+        "{notice}"
+    );
+    assert_eq!(page.take_activity_notes(), [notice]);
+    assert_eq!(page.tosec_action_error, None);
+    assert_eq!(std::fs::read(&page.tosec_packs_path).unwrap(), before);
+    // The folder itself, chosen once more, is the same answer.
+    page.start_pack_folder_import(folder.clone());
+    page.wait_tosec_job();
+    assert_eq!(page.tosec_action_error, None);
+    assert!(folder.is_dir());
+
+    // One changed catalogue makes it an update, not the same pack.
+    let changed = temp.path().join("changed.zip");
+    pack_zip(&changed, "", "2");
+    assert!(matches!(
+        import(&changed, &page.tosec_packs),
+        tosec_job::TosecJobResult::Prepared(prepared) if prepared.is_ok()
+    ));
+
+    // The pack's own folder is gone: the same release is needed again, and
+    // the choices made for it are kept.
+    let mut ticked = page.tosec_packs.to_vec();
+    let games = ticked[0].dats[0].selection_key();
+    ticked[0].selections.insert(games);
+    let chosen = ticked[0].selected_dats().count();
+    assert!(chosen > 0);
+    page.tosec_packs = ticked.into();
+    std::fs::rename(&folder, temp.path().join("elsewhere")).unwrap();
+    let result = import(&again, &page.tosec_packs);
+    let tosec_job::TosecJobResult::Prepared(prepared) = result else {
+        panic!("not prepared")
+    };
+    let prepared = prepared.unwrap_or_else(|error| panic!("{error}"));
+    let registered = page
+        .register_inventory(prepared.inventory, &prepared.gone)
+        .expect("imported again");
+    let new = page
+        .tosec_packs
+        .iter()
+        .find(|pack| pack.pack_id == registered.pack_id)
+        .unwrap();
+    assert_eq!(new.selected_dats().count(), chosen);
+    let note = registered.update_note.unwrap();
+    assert!(note.contains("folder is no longer there"), "{note}");
+}
+
+/// The worker looks for the file, never the window: its drive may hang.
+#[test]
+fn a_pack_whose_drive_is_away_is_looked_for_by_the_worker_and_keeps_its_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    let source = temp.path().join("away/TOSEC-pack.zip");
+    page.start_pack_import(source.clone());
+    assert!(page.tosec_job.is_some(), "the worker finds that out");
+    page.wait_tosec_job();
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("it is not there now"), "{error}");
+    let unfinished = page.view().unfinished_imports;
+    assert_eq!(unfinished.len(), 1);
+    assert_eq!(unfinished[0].source, source);
+}
+
+/// A drive that never answers: only the worker waits for it, the window goes
+/// on and Cancel is taken at once.
+#[cfg(unix)]
+#[test]
+fn a_drive_that_never_answers_holds_up_the_worker_and_not_the_window() {
+    use archivefs_core::dat::tosec_release_pack::attempts;
+    use archivefs_core::save_library::storage::{Place, Storage};
+    use archivefs_core::source_availability::{SourceProber, StorageWatch};
+    use std::time::{Duration, Instant};
+    let hanging = |deadline: Duration| {
+        let mut reader =
+            SourceProber::new("/bin/sh".into(), vec!["-c".into(), "exec sleep 600".into()])
+                .with_own_ledger();
+        reader.deadline = deadline;
+        StorageWatch::new(
+            reader,
+            Arc::new(|_: &Path| Place {
+                storage: Storage::Remote,
+                mount_id: Some(7),
+                absent: false,
+                through_link: false,
+            }),
+        )
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    // There, so that anything asking the file directly would find it.
+    let source = temp.path().join("TOSEC-pack.zip");
+    std::fs::write(&source, b"not a ZIP").unwrap();
+
+    let wait = Duration::from_secs(8);
+    page.storage = hanging(wait);
+    let pressed = Instant::now();
+    page.start_pack_import(source.clone());
+    while page.storage.readers() == 0 {
+        assert!(pressed.elapsed() < wait, "the drive was never asked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The worker is waiting now. Everything the window does goes on.
+    page.poll_tosec_job();
+    let _ = page.view();
+    page.apply(DatSourcesPageAction::CancelJob);
+    assert!(page.tosec_job.is_some(), "still waiting for the drive");
+    assert!(pressed.elapsed() < wait, "the window waited for the drive");
+    page.wait_tosec_job();
+
+    // Once the wait is over, the reason is given and the import stays.
+    let mut page = self::page(temp.path());
+    page.storage = hanging(Duration::from_millis(200));
+    page.start_pack_import(source.clone());
+    page.wait_tosec_job();
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("does not answer"), "{error}");
+    assert_eq!(page.view().unfinished_imports[0].source, source);
+    assert!(attempts::attempts_path(&page.tosec_packs_path).is_file());
+}
+
+#[test]
+fn an_import_that_cannot_be_noted_starts_only_when_asked() {
+    use archivefs_core::dat::tosec_release_pack::attempts;
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    let folder = temp.path().join("pack");
+    std::fs::create_dir(&folder).unwrap();
+    // A folder in its place: the note cannot be written.
+    std::fs::create_dir(attempts::attempts_path(&page.tosec_packs_path)).unwrap();
+    page.start_pack_read(folder.clone(), true, true);
+    page.wait_tosec_job();
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("could not save a note"), "{error}");
+
+    page.start_pack_read(folder, true, false);
+    page.wait_tosec_job();
+    let error = page.tosec_action_error.clone().unwrap_or_default();
+    assert!(!error.contains("could not save a note"), "{error}");
 }

@@ -85,6 +85,27 @@ impl CatalogueRecognition {
             .is_some_and(|own| same_platform(own, platform))
     }
 
+    /// Whether a catalogue recognised like this may be used for `platform`
+    /// when the person chose that system for it themselves.
+    ///
+    /// Their choice counts wherever the header leaves the system open: it
+    /// names a part of the system's games, one of several systems, a system
+    /// EmuWiz does not know, or nothing. It never turns a list whose header
+    /// names a different system, several systems at once, or no games at all
+    /// into one for `platform`: no result from it could be saved.
+    pub fn allows_choice(&self, platform: &str) -> bool {
+        match self {
+            Self::Games { .. } | Self::Extras { .. } | Self::NeedsReview { .. } => {
+                self.is_for(platform)
+            }
+            Self::Ambiguous { platforms } => platforms
+                .iter()
+                .any(|candidate| same_platform(candidate, platform)),
+            Self::NotRecognised { .. } | Self::NoName => true,
+            Self::SeveralSystems | Self::NotGames { .. } => false,
+        }
+    }
+
     /// One plain-English sentence for a person.
     pub fn describe(&self) -> String {
         match self {
@@ -317,7 +338,13 @@ fn recognise_tosec(name: &str) -> Option<CatalogueRecognition> {
     {
         return None;
     }
-    let platform = match tosec_system_platform(&classification.system) {
+    // "Nintendo Game Boy - Homebrew - Games": the system is named, and the
+    // list holds only a part of its games.
+    let (system, homebrew) = match classification.system.strip_suffix(" - Homebrew") {
+        Some(system) => (system, true),
+        None => (classification.system.as_str(), false),
+    };
+    let platform = match tosec_system_platform(system) {
         Ok(platform) => platform,
         Err(other) => return Some(other),
     };
@@ -342,6 +369,7 @@ fn recognise_tosec(name: &str) -> Option<CatalogueRecognition> {
             match (classification.qualifier.as_deref(), extra) {
                 (Some(_), _) => Some("compilations".to_string()),
                 (None, Some(extra)) => Some(format!("\u{201c}{extra}\u{201d}")),
+                (None, None) if homebrew => Some("homebrew games".to_string()),
                 (None, None) => None,
             }
         }

@@ -1,3 +1,4 @@
+use crate::emulator_setup::play_copy::{PlayCopy, SameCopy};
 use crate::*;
 
 pub(crate) fn dolphin_gamehacking_request_key(
@@ -2637,6 +2638,28 @@ pub(crate) fn show_pcsx2_workflow(
     clipboard: &mut dyn ClipboardBackend,
 ) -> Option<CheatWorkflowAction> {
     let mut action = None;
+    // Which PCSX2 Play uses: the picker's default, or (when Play has no
+    // one copy) no picker at all. Writes stay refused unless the picked
+    // profile is Play's copy.
+    let play = match profiles {
+        Pcsx2ProfilesState::Ready(discovery) => {
+            let play = pcsx2_play_copy_for_picker(ui, workflow);
+            if let Some(copy) = play.as_ref().and_then(PlayCopy::same_copy) {
+                default_pcsx2_profile_to_play_copy(workflow, discovery, copy);
+            }
+            play
+        }
+        _ => None,
+    };
+    let unanswered = play.filter(|play| play.same_copy().is_none());
+    if unanswered.is_some() && workflow.selected_pcsx2_profile_id.is_some() {
+        // No one copy Play uses: no profile stays picked for cheats.
+        workflow.selected_pcsx2_profile_id = None;
+        workflow.pcsx2_inventory_profile_id = None;
+        workflow.pcsx2_inventory = CheatStepResource::NotLoaded;
+        workflow.pcsx2_activation = CheatActivationReadiness::Unknown;
+        workflow.pcsx2_activation_receiver = None;
+    }
     let cheats_directory = workflow
         .selected_pcsx2_profile_id
         .as_deref()
@@ -2704,56 +2727,62 @@ pub(crate) fn show_pcsx2_workflow(
                 workflow.pcsx2_activation = CheatActivationReadiness::Unknown;
                 workflow.pcsx2_activation_receiver = None;
             }
-            if discovery.profiles.is_empty() {
-                widgets::banner(
-                    ui,
-                    "No PCSX2 profile found",
-                    "No documented PCSX2 configuration directory was discovered. Missing cheat directories are not created.",
-                    widgets::StatusTone::Pending,
-                );
-            } else if eligible.len() > 1 && workflow.selected_pcsx2_profile_id.is_none() {
-                ui.label(format!(
-                    "{} eligible profiles were found. Choose one explicitly.",
-                    eligible.len()
-                ));
-            }
-            for profile in &discovery.profiles {
-                ui.push_id(("pcsx2-profile", &profile.profile_id), |ui| {
-                    show_pcsx2_profile_card(ui, workflow, profile, clipboard);
-                    ui.add_space(6.0);
-                });
-            }
-            for warning in &discovery.warnings {
-                widgets::banner(
-                    ui,
-                    "Discovery limit",
-                    &warning.detail,
-                    widgets::StatusTone::Warning,
-                );
-            }
-            if workflow.selected_pcsx2_profile_id.is_some() {
-                match &cheats_directory {
-                    Some(cheats_directory) => {
-                        widgets::banner(
-                            ui,
-                            "PCSX2 setup selected",
-                            "EmuWiz found the folder PCSX2 uses for cheats.",
-                            widgets::StatusTone::Success,
-                        );
-                        widgets::technical_details(ui, "pcsx2_cheats_directory", |ui| {
-                            ui.label(format!(
-                                "Cheats will be installed to: {}",
-                                cheats_directory.display()
-                            ));
-                        });
-                    }
-                    None => {
-                        widgets::banner(
-                            ui,
-                            "PCSX2 cheats directory could not be confidently identified",
-                            "EmuWiz will not guess a cheats directory for this profile. Choose a different profile, or resolve the profile's blockers above, before installing.",
-                            widgets::StatusTone::Blocked,
-                        );
+            if let Some(answer) = &unanswered {
+                if crate::emulator_setup::play_copy::show_unanswered(ui, "PCSX2", answer) {
+                    action = Some(CheatWorkflowAction::OpenEmulatorSetup);
+                }
+            } else {
+                if discovery.profiles.is_empty() {
+                    widgets::banner(
+                        ui,
+                        "No PCSX2 profile found",
+                        "No documented PCSX2 configuration directory was discovered. Missing cheat directories are not created.",
+                        widgets::StatusTone::Pending,
+                    );
+                } else if eligible.len() > 1 && workflow.selected_pcsx2_profile_id.is_none() {
+                    ui.label(format!(
+                        "{} eligible profiles were found. Choose one explicitly.",
+                        eligible.len()
+                    ));
+                }
+                for profile in &discovery.profiles {
+                    ui.push_id(("pcsx2-profile", &profile.profile_id), |ui| {
+                        show_pcsx2_profile_card(ui, workflow, profile, clipboard);
+                        ui.add_space(6.0);
+                    });
+                }
+                for warning in &discovery.warnings {
+                    widgets::banner(
+                        ui,
+                        "Discovery limit",
+                        &warning.detail,
+                        widgets::StatusTone::Warning,
+                    );
+                }
+                if workflow.selected_pcsx2_profile_id.is_some() {
+                    match &cheats_directory {
+                        Some(cheats_directory) => {
+                            widgets::banner(
+                                ui,
+                                "PCSX2 setup selected",
+                                "EmuWiz found the folder PCSX2 uses for cheats.",
+                                widgets::StatusTone::Success,
+                            );
+                            widgets::technical_details(ui, "pcsx2_cheats_directory", |ui| {
+                                ui.label(format!(
+                                    "Cheats will be installed to: {}",
+                                    cheats_directory.display()
+                                ));
+                            });
+                        }
+                        None => {
+                            widgets::banner(
+                                ui,
+                                "PCSX2 cheats directory could not be confidently identified",
+                                "EmuWiz will not guess a cheats directory for this profile. Choose a different profile, or resolve the profile's blockers above, before installing.",
+                                widgets::StatusTone::Blocked,
+                            );
+                        }
                     }
                 }
             }
@@ -7828,6 +7857,44 @@ pub(crate) fn selected_retroarch_cheat_root(
     (!root.lossy).then(|| PathBuf::from(&root.display))
 }
 
+/// The RetroArch, core and game that cheats added on these pages are for.
+pub(crate) fn retroarch_target(
+    workflow: &CheatWorkflowState,
+    profiles: &RetroArchProfilesState,
+    catalogue_name: &str,
+) -> Option<crate::cheats_mods::add_to_retroarch::Target> {
+    let root = selected_retroarch_cheat_root(workflow, profiles)?;
+    let RetroArchProfilesState::Ready(discovery) = profiles else {
+        return None;
+    };
+    let selected = workflow.selected_profile_id.as_deref()?;
+    let core = workflow
+        .routing
+        .decision
+        .applicable_target()
+        .and_then(|target| target.retroarch_core().map(str::to_owned));
+    Some(crate::cheats_mods::add_to_retroarch::Target {
+        core_file: core
+            .as_deref()
+            .and_then(|core| discovery.core_file(selected, core)),
+        configuration: discovery
+            .profiles
+            .iter()
+            .find(|profile| profile.profile_id == selected)
+            .filter(|profile| !profile.configuration_path.lossy)
+            .map(|profile| PathBuf::from(&profile.configuration_path.display)),
+        request: CheatDestinationRequest {
+            profile_cheat_root: root,
+            retroarch_core: core,
+            retroarch_core_required: true,
+            platform: workflow.platform.clone(),
+            content_basename: cheat_content_basename(workflow),
+            playlist_name: None,
+            catalogue_name: catalogue_name.to_string(),
+        },
+    })
+}
+
 /// The content file's basename without extension - the strongest filename
 /// identity available, and the name RetroArch itself shows for the content.
 pub(crate) fn cheat_content_basename(workflow: &CheatWorkflowState) -> Option<String> {
@@ -7943,20 +8010,7 @@ pub(crate) fn local_cheat_install_context(
         },
         evidence,
     };
-    let destination =
-        selected_retroarch_cheat_root(workflow, profiles).map(|root| CheatDestinationRequest {
-            profile_cheat_root: root,
-            retroarch_core: workflow
-                .routing
-                .decision
-                .applicable_target()
-                .and_then(|target| target.retroarch_core().map(str::to_owned)),
-            retroarch_core_required: true,
-            platform: workflow.platform.clone(),
-            content_basename: cheat_content_basename(workflow),
-            playlist_name: None,
-            catalogue_name: workflow.display_name.clone(),
-        });
+    let destination = retroarch_target(workflow, profiles, &workflow.display_name);
     user_cheat_import_page::LocalCheatInstallContext { game, destination }
 }
 
@@ -8076,22 +8130,6 @@ pub(crate) fn generated_staging_job_root(backup_root: &Path, name: &str) -> Path
     archivefs_core::patch_manager::new_staging_job_root(&base)
 }
 
-/// The private directory generated cheat files are staged into before they
-/// enter the transaction pipeline. Kept beside the other managed roots so
-/// it is never a directory the user browses or an emulator reads.
-/// Every `default_generated_*_staging_root` returns a fresh, job-private
-/// subdirectory of its adapter's staging directory (see
-/// `archivefs_core::patch_manager::new_staging_job_root`), so concurrent or
-/// repeated installs never share a staged path.
-pub(crate) fn default_generated_cheat_staging_root() -> Result<PathBuf, String> {
-    default_shared_backup_root()
-        .map(|root| generated_staging_job_root(&root, "generated-cheats"))
-        .map_err(|error| format!("Staging root unavailable: {}", error.detail))
-}
-
-/// The private directory staged Dolphin GameSettings files are written
-/// into before they enter the transaction pipeline - the Dolphin
-/// equivalent of `default_generated_cheat_staging_root`.
 /// The private directory a local PCSX2 `.pnach` install stages its merged
 /// output into before it enters the transaction pipeline - kept separate
 /// from every other adapter's staging root for the same reason as
@@ -8113,6 +8151,13 @@ pub(crate) fn default_generated_dolphin_local_staging_root() -> Result<PathBuf, 
         .map_err(|error| format!("Staging root unavailable: {}", error.detail))
 }
 
+/// The private directory staged Dolphin GameSettings files are written into
+/// before they enter the transaction pipeline. Kept beside the other managed roots so
+/// it is never a directory the user browses or an emulator reads.
+/// Every `default_generated_*_staging_root` returns a fresh, job-private
+/// subdirectory of its adapter's staging directory (see
+/// `archivefs_core::patch_manager::new_staging_job_root`), so concurrent or
+/// repeated installs never share a staged path.
 pub(crate) fn default_generated_dolphin_staging_root() -> Result<PathBuf, String> {
     default_shared_backup_root()
         .map(|root| generated_staging_job_root(&root, "generated-dolphin"))
@@ -8148,10 +8193,9 @@ pub(crate) fn default_generated_xenia_staging_root() -> Result<PathBuf, String> 
 
 pub(crate) fn build_cheat_preview_request(
     workflow: &CheatWorkflowState,
-    retroarch_profiles: &RetroArchProfilesState,
     pcsx2_profiles: &Pcsx2ProfilesState,
     dolphin_profiles: &DolphinProfilesState,
-) -> Option<(CheatPreviewRequestKey, CheatPreviewWork)> {
+) -> Option<(CheatPreviewRequestKey, SharedPreviewRequest)> {
     let key = cheat_preview_key(workflow);
     let identity = ready_game_identity(workflow);
     match workflow.adapter {
@@ -8195,7 +8239,7 @@ pub(crate) fn build_cheat_preview_request(
                 .collect();
             Some((
                 key,
-                CheatPreviewWork::Shared(SharedPreviewRequest {
+                SharedPreviewRequest {
                     adapter: PreviewAdapter::Pcsx2,
                     selected_archive: workflow.archive_path.clone(),
                     platform: workflow.platform.clone(),
@@ -8207,7 +8251,7 @@ pub(crate) fn build_cheat_preview_request(
                     ),
                     destination_root: profile.configuration_path.clone(),
                     source_items,
-                }),
+                },
             ))
         }
         CheatEmulatorAdapter::Dolphin => {
@@ -8249,7 +8293,7 @@ pub(crate) fn build_cheat_preview_request(
                 .collect();
             Some((
                 key,
-                CheatPreviewWork::Shared(SharedPreviewRequest {
+                SharedPreviewRequest {
                     adapter: PreviewAdapter::Dolphin,
                     selected_archive: workflow.archive_path.clone(),
                     platform: workflow.platform.clone(),
@@ -8261,60 +8305,18 @@ pub(crate) fn build_cheat_preview_request(
                     ),
                     destination_root: profile.configuration_path.clone(),
                     source_items,
-                }),
+                },
             ))
         }
-        CheatEmulatorAdapter::RetroArch => {
-            // The trusted-catalogue path no longer auto-materializes a whole
-            // catalogue file. It goes through candidate selection and
-            // individual cheat selection first, and its preview is produced
-            // by `start_generated_cheat_preview` on an explicit request -
-            // auto-previewing would re-run on every checkbox toggle and
-            // would preview a file the user had not chosen the contents of.
-            if workflow.source_mode == CheatSourceMode::ArchiveFsTrustedCatalogue {
-                return None;
-            }
-            let selected = workflow.selected_profile_id.as_deref()?;
-            let RetroArchProfilesState::Ready(discovery) = retroarch_profiles else {
-                return None;
-            };
-            let profile = discovery
-                .profiles
-                .iter()
-                .find(|profile| profile.eligible && profile.profile_id == selected)?;
-            let root = profile.cheat_destination_root.as_ref()?;
-            let destination_root = (!root.lossy).then(|| PathBuf::from(&root.display))?;
-            let CheatStepResource::Ready(fetch) = &workflow.source_fetch else {
-                return None;
-            };
-            if fetch.local_catalogue_path.lossy || fetch.immutable_snapshot_path.lossy {
-                return None;
-            }
-            let platform = workflow.platform.clone()?;
-            Some((
-                key,
-                CheatPreviewWork::RetroArch(RetroArchMaterializationRequest {
-                    snapshot_root: PathBuf::from(&fetch.immutable_snapshot_path.display),
-                    expected_snapshot_id: fetch.manifest.archive_sha256.clone(),
-                    source_id: fetch.source.source_id.clone(),
-                    selected_archive: workflow.archive_path.clone(),
-                    archive_display_name: workflow.display_name.clone(),
-                    archive_normalized_name: workflow.normalized_name.clone(),
-                    platform,
-                    region: workflow.region.clone(),
-                    verified_loose_rom_sha256: identity
-                        .and_then(GameIdentityReport::verified_loose_rom_sha256)
-                        .map(str::to_owned),
-                    destination_root,
-                }),
-            ))
-        }
+        // RetroArch cheats are chosen one by one and go in beside the player's
+        // own (`add_to_retroarch`); a whole catalogue file is never installed.
         // Xenia has no local bulk file inventory to match against - its
         // preview is built directly from the chosen provider candidate by
         // `start_xenia_install_preview`, never through this dispatcher.
         // Xenia has no local bulk file inventory to match against; DuckStation
         // previews through its own two-file planner (`start_duckstation_preview`).
-        CheatEmulatorAdapter::Xenia
+        CheatEmulatorAdapter::RetroArch
+        | CheatEmulatorAdapter::Xenia
         | CheatEmulatorAdapter::DuckStation
         | CheatEmulatorAdapter::Unsupported => None,
     }
@@ -9056,6 +9058,48 @@ pub(crate) fn eligible_profile_ids(discovery: &RetroArchCheatSetupDiscovery) -> 
         .filter(|profile| profile.eligible)
         .map(|profile| profile.profile_id.as_str())
         .collect()
+}
+
+/// Which PCSX2 Play uses, asked on a worker (never on the window thread).
+/// `None` until the first answer, and in tests unless one sets the hook.
+fn pcsx2_play_copy_for_picker(
+    ui: &egui::Ui,
+    workflow: &mut CheatWorkflowState,
+) -> Option<PlayCopy<()>> {
+    let find = pcsx2_cheat_play_copy_finder()?;
+    let answer = workflow
+        .pcsx2_play_copy
+        .answer(std::time::Instant::now(), move || find().without_profile());
+    if workflow.pcsx2_play_copy.is_running() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    answer
+}
+
+/// The PCSX2 Play uses is the cheat picker's default: picked when no
+/// profile is picked yet. A profile the player picked is kept (writes into
+/// it are still refused unless it is Play's copy).
+pub(crate) fn default_pcsx2_profile_to_play_copy(
+    workflow: &mut CheatWorkflowState,
+    discovery: &Pcsx2ProfileDiscovery,
+    copy: &SameCopy,
+) {
+    if workflow.selected_pcsx2_profile_id.is_some() {
+        return;
+    }
+    let Some(profile) = discovery
+        .profiles
+        .iter()
+        .find(|profile| profile.eligible && profile.configuration_path == copy.folder)
+    else {
+        return;
+    };
+    workflow.selected_pcsx2_profile_id = Some(profile.profile_id.clone());
+    workflow.pcsx2_inventory_profile_id = None;
+    workflow.pcsx2_inventory = CheatStepResource::NotLoaded;
+    workflow.pcsx2_activation = CheatActivationReadiness::Unknown;
+    workflow.pcsx2_activation_receiver = None;
 }
 
 pub(crate) fn eligible_pcsx2_profile_ids(discovery: &Pcsx2ProfileDiscovery) -> Vec<&str> {

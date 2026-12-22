@@ -371,6 +371,21 @@ impl App {
         });
     }
 
+    /// Starts the game whose Play was pressed on a discovery, the same way its
+    /// own card does.
+    pub(super) fn play_pressed(&mut self, context: &egui::Context) {
+        let Some(file) = self.cheats_centre.known.code.take_play() else {
+            return;
+        };
+        let game = (self.library.games.iter())
+            .find(|game| game.archive.absolute_path == file)
+            .map(|game| game.archive.id);
+        match game {
+            Some(id) => self.card_play(context, id),
+            None => self.cheats_centre.known.code.game_gone(file),
+        }
+    }
+
     pub(super) fn museum_library(&mut self, ui: &mut egui::Ui) {
         if !self.follow_discoveries(ui.ctx()) {
             return;

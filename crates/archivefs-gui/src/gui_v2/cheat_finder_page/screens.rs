@@ -808,7 +808,7 @@ fn xemu_before(
                 "{} cannot be used: {}.",
                 install.label, install.why_not
             ));
-        } else if usable == 1 {
+        } else if usable == 1 && xemu.install == Some(index) {
             ui.label(format!("Settings and hard disk: {}", install.label));
         } else if ui
             .radio(xemu.install == Some(index), install.label.clone())
@@ -817,9 +817,16 @@ fn xemu_before(
             click(Action::ChooseInstall(index));
         }
     }
+    if xemu.gone.is_some() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "The xemu you chose before cannot be used now. EmuWiz did not switch to another \
+             one, because its hard disk and saves are different.",
+        );
+    }
     if xemu.install.is_none() {
         ui.weak(
-            "Choose one. The session uses that installation's settings and hard disk image. \
+            "Choose one, the same one you play with. The session uses that installation's settings and hard disk image. \
              Saves are never moved between installations.",
         );
     }

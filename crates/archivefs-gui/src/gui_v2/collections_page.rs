@@ -24,7 +24,11 @@ impl App {
         }
         ui.add_space(4.0);
         if summaries.is_empty() {
-            ui.label("Your collections are still loading, or none exist yet. Open the Library to create one.");
+            ui.label(if self.loaded {
+                "You have no collections yet. Make one from a game's page with the Collections button, or star a game for Favourites."
+            } else {
+                "Your collections appear here once the Library has loaded. Add a game folder first if you have not yet."
+            });
         }
         for (id, name, favourites, count) in &summaries {
             ui.horizontal(|ui| {

@@ -216,3 +216,33 @@ fn concurrent_writers_never_lose_each_others_fields() {
     assert!(!state.enabled);
     assert_eq!(state.packs_seen.len(), 8);
 }
+
+#[test]
+fn formats_come_from_the_zips_that_answer_and_are_unknown_when_none_does() {
+    let files = |names: &[&str]| -> Vec<(String, PathBuf)> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), PathBuf::from(name)))
+            .collect()
+    };
+    let set = |formats: &[&str]| -> BTreeSet<String> {
+        formats.iter().map(|format| format.to_string()).collect()
+    };
+    let owned = files(&["a.ADF", "b.zip", "slow.zip"]);
+    let one_answers = |path: &Path| match path.to_str() {
+        Some("b.zip") => ZipNames::Listed(vec!["disk/Game.IPF".into()]),
+        _ => ZipNames::NotAnswered,
+    };
+    assert_eq!(formats_of(&owned, one_answers), set(&["adf", "ipf"]));
+    // "Your files are .adf" would be a guess when no ZIP could be asked.
+    assert_eq!(
+        formats_of(&owned, |_| ZipNames::NotAnswered),
+        BTreeSet::new()
+    );
+    // A damaged ZIP answered: it holds nothing.
+    assert_eq!(formats_of(&owned, |_| ZipNames::NoDirectory), set(&["adf"]));
+    assert_eq!(
+        formats_of(&files(&["a.adf"]), |_| unreachable!()),
+        set(&["adf"])
+    );
+}

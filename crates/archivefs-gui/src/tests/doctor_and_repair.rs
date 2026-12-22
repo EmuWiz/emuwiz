@@ -101,7 +101,7 @@ fn cheats_mods_page_routes_retroarch_to_shared_preview_without_stale_wording() {
         "Available cheats",
         source_name.as_str(),
         "Ready",
-        "Shared preview",
+        "Add to your RetroArch cheats",
         // "Controlled apply available after eligible preview" now lives
         // behind the collapsed "Workflow diagnostics" section - covered
         // separately by `cheats_mods_page_renders_the_new_hierarchy_headings`.
@@ -383,7 +383,6 @@ fn cheat_workflow_step1_shows_blockers_and_requires_explicit_profile_choice() {
         ppsspp: Default::default(),
         archive_path: PathBuf::from("/roms/a.zip"),
         display_name: "a".to_string(),
-        normalized_name: "a".to_string(),
         platform: None,
         region: None,
         source_root: PathBuf::from("/roms"),
@@ -397,9 +396,12 @@ fn cheat_workflow_step1_shows_blockers_and_requires_explicit_profile_choice() {
         transaction: CheatTransactionState::Idle,
         transaction_notice: None,
         whdload_editor: WhdloadTrainerEditorState::default(),
+        add_to_retroarch: Default::default(),
+        retroarch_cheats: Default::default(),
         adf_trainer: Default::default(),
         selected_profile_id: None,
         selected_pcsx2_profile_id: None,
+        pcsx2_play_copy: Default::default(),
         pcsx2_inventory_profile_id: None,
         pcsx2_inventory: CheatStepResource::NotLoaded,
         pcsx2_activation: CheatActivationReadiness::Unknown,

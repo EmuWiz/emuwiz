@@ -293,14 +293,283 @@ enum Phase {
     Failed(String),
 }
 
+/// Whether the saved address was looked at since the drawer opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Look {
+    #[default]
+    NotYet,
+    Looking,
+    Done(ask_ai::Reach),
+}
+
 #[derive(Default)]
 struct AiState {
     input: String,
     phase: Phase,
+    look: Look,
 }
 
 #[derive(Clone, Default)]
 struct AiBox(Arc<Mutex<AiState>>);
+
+/// The shared installation answer for one game, worked out on a worker from
+/// the exact candidate Play picks and held for drawing. The key holds the
+/// game, the candidate and a stamp of the emulator environment and its
+/// choices, so a different game, candidate, emulator or choice starts a new
+/// look; closing the drawer forgets the answer, so reopening looks again.
+#[derive(Default)]
+struct EmuState {
+    key: Option<EmuKey>,
+    result: Option<archivefs_core::launch::play_installation::PlayInstallation>,
+    /// The save folders of the exact copy, each as named and as resolved on
+    /// the worker (a symlinked folder is found under either), for the saves
+    /// answer. Never read while drawing.
+    play_folders: Vec<std::path::PathBuf>,
+    /// When the current look began, for the "taking longer" note.
+    since: Option<std::time::Instant>,
+    /// A look is running; only one at a time, so hung looks never pile up.
+    busy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct EmuKey {
+    game: i64,
+    candidate: archivefs_core::launch::LaunchCandidate,
+    stamp: Option<u64>,
+}
+
+#[derive(Clone, Default)]
+struct EmuBox(Arc<Mutex<EmuState>>);
+
+impl EmuBox {
+    /// What is held about the copy Play starts for `game`, and its save
+    /// folders as a label for the saves answer. Only the copy's own save
+    /// folders are used, never its settings folder, and only while Play's
+    /// current route is still a candidate (`current`). No folders named
+    /// means no label: every place then says it cannot tell.
+    fn play_copy(
+        &self,
+        game: i64,
+        current: bool,
+    ) -> (
+        archivefs_core::wizzy_saves::PlayCopy,
+        Vec<archivefs_core::save_library::by_game::InstallationLabel>,
+    ) {
+        use archivefs_core::launch::play_installation::PlayInstallation;
+        use archivefs_core::wizzy_saves::PlayCopy;
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !current || state.key.as_ref().map(|key| key.game) != Some(game) {
+            return (PlayCopy::Unknown, Vec::new());
+        }
+        match &state.result {
+            Some(PlayInstallation::Exact(facts)) => copy_from(
+                &facts.emulator,
+                archivefs_core::wizzy_emulator::short_name(facts),
+                &facts.save_folders_state,
+                &state.play_folders,
+            ),
+            _ => (PlayCopy::Unknown, Vec::new()),
+        }
+    }
+
+    /// Forget the held answer (the drawer closed). A running look finishes
+    /// and is dropped because its key no longer matches.
+    fn forget(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.key = None;
+        state.result = None;
+        state.play_folders.clear();
+        state.since = None;
+    }
+}
+
+/// Clears `busy` when the look ends, even if it panics.
+struct LookGuard(EmuBox);
+
+impl Drop for LookGuard {
+    fn drop(&mut self) {
+        let mut state = (self.0).0.lock().unwrap_or_else(|e| e.into_inner());
+        state.busy = false;
+    }
+}
+
+/// What the saves answer may say about the copy Play starts, from its exact
+/// answer: a label (so places can be called "the copy Play starts") only when
+/// the copy names its save folders AND is sure they are the whole truth.
+/// No folders named, or folders it cannot be sure of, means the copy is not
+/// known well enough to say "none found" with certainty.
+fn copy_from(
+    emulator: &str,
+    display_name: String,
+    state: &archivefs_core::launch::play_installation::SaveFoldersState,
+    folders: &[std::path::PathBuf],
+) -> (
+    archivefs_core::wizzy_saves::PlayCopy,
+    Vec<archivefs_core::save_library::by_game::InstallationLabel>,
+) {
+    use archivefs_core::launch::play_installation::SaveFoldersState;
+    use archivefs_core::wizzy_saves::PlayCopy;
+    match state {
+        SaveFoldersState::CannotTell(reason) => {
+            (PlayCopy::FoldersUnsure(reason.clone()), Vec::new())
+        }
+        SaveFoldersState::Known if folders.is_empty() => (
+            PlayCopy::FoldersUnsure(
+                "this emulator's save folder is not one EmuWiz can name yet".into(),
+            ),
+            Vec::new(),
+        ),
+        SaveFoldersState::Known => (
+            PlayCopy::Known,
+            vec![archivefs_core::save_library::by_game::InstallationLabel {
+                emulator: emulator.to_string(),
+                display_name,
+                folders: folders.to_vec(),
+                play_uses: true,
+            }],
+        ),
+    }
+}
+
+/// Each save folder as named and, when it differs, as resolved (a symlinked
+/// folder is found under either). Blocking: worker threads only.
+fn resolved_save_folders(
+    folders: &[archivefs_core::launch::play_installation::SaveFolder],
+) -> Vec<std::path::PathBuf> {
+    let mut all = Vec::new();
+    for folder in folders {
+        all.push(folder.path.clone());
+        if let Ok(real) = std::fs::canonicalize(&folder.path)
+            && real != folder.path
+        {
+            all.push(real);
+        }
+    }
+    all
+}
+
+fn emu_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_emulator")
+}
+
+/// How long a look may take before the page says it is slow.
+const EMULATOR_SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The words for "Which emulator should I use?" for `game`, and the launch
+/// card action its button follows. Reads only held data; the filesystem work
+/// of the shared answer runs on its own thread, one at a time, and a late
+/// answer still replaces the "taking longer" note.
+fn emulator_for(
+    ctx: &egui::Context,
+    held: &EmuBox,
+    game: i64,
+    source: &super::native_workflows::PlaySource,
+) -> (
+    archivefs_core::wizzy_emulator::EmulatorText,
+    Option<super::launch_readiness_summary::ReadinessAction>,
+) {
+    use super::launch_readiness_summary::ReadinessAction;
+    use super::native_workflows::PlaySource;
+    use archivefs_core::launch::play_installation::{PlayInstallation, installation_for_play};
+    use archivefs_core::wizzy_emulator::{Button, Held, emulator_text, route_of};
+    let action_of = |button: Option<Button>| match button {
+        Some(Button::Choose) => Some(ReadinessAction::ChooseEmulator),
+        Some(Button::SetUp) => Some(ReadinessAction::SetUpEmulator),
+        None => None,
+    };
+    let plain = |held: Held<'_>| {
+        let text = emulator_text(&held, super::launch_readiness_summary::human_emulator_name);
+        let action = action_of(text.button);
+        (text, action)
+    };
+    match source {
+        PlaySource::Waiting => plain(Held::NotChecked),
+        PlaySource::WillAsk => plain(Held::PlayWillAsk),
+        PlaySource::NotCovered => plain(Held::NotCovered),
+        PlaySource::Card {
+            headline,
+            explanation,
+            action,
+        } => {
+            let button = match action {
+                Some(ReadinessAction::ChooseEmulator) => Some(Button::Choose),
+                Some(
+                    ReadinessAction::SetUpEmulator | ReadinessAction::SetUpEmulatorOnLaunchPage,
+                ) => Some(Button::SetUp),
+                _ => None,
+            };
+            let text = emulator_text(
+                &Held::Card {
+                    headline,
+                    explanation,
+                    button,
+                },
+                super::launch_readiness_summary::human_emulator_name,
+            );
+            (text, *action)
+        }
+        PlaySource::Candidate { candidate, stamp } => {
+            let mut state = held.0.lock().unwrap_or_else(|e| e.into_inner());
+            let want = EmuKey {
+                game,
+                candidate: (**candidate).clone(),
+                stamp: *stamp,
+            };
+            if state.key.as_ref() != Some(&want) {
+                state.key = Some(want);
+                state.result = None;
+                state.play_folders.clear();
+                state.since = Some(std::time::Instant::now());
+            }
+            if state.result.is_none() && !state.busy {
+                state.busy = true;
+                let (shared, ctx) = (held.clone(), ctx.clone());
+                let asked = state.key.clone();
+                std::thread::spawn(move || {
+                    let _guard = LookGuard(shared.clone());
+                    let answer = asked
+                        .as_ref()
+                        .map(|key| installation_for_play(&key.candidate));
+                    // Resolve the save folders here, on the worker, never while drawing.
+                    let folders = match &answer {
+                        Some(PlayInstallation::Exact(facts)) => {
+                            resolved_save_folders(&facts.save_folders)
+                        }
+                        _ => Vec::new(),
+                    };
+                    let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.key == asked {
+                        state.result = answer;
+                        state.play_folders = folders;
+                    }
+                    drop(state);
+                    ctx.request_repaint();
+                });
+            }
+            match &state.result {
+                Some(PlayInstallation::NotYetShared { .. }) => {
+                    let route = route_of(&candidate.target, |id| {
+                        super::launch_readiness_summary::human_emulator_name(id)
+                    });
+                    plain(Held::Route(&route))
+                }
+                Some(answer) => plain(Held::Answer(answer)),
+                None => {
+                    let slow = state
+                        .since
+                        .is_some_and(|since| since.elapsed() >= EMULATOR_SLOW_AFTER);
+                    if slow {
+                        plain(Held::Slow)
+                    } else {
+                        // Look again when the note is due, even if nothing else repaints.
+                        ctx.request_repaint_after(EMULATOR_SLOW_AFTER);
+                        plain(Held::NotChecked)
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn ai_id() -> egui::Id {
     egui::Id::new("ask_wizzy_ai")
@@ -334,16 +603,81 @@ fn grounded_prompt(redactor: &AiRedactor, page: &str, page_id: &str, question: &
     ask_ai::redacted_prompt_with_facts(redactor, page, question, &known)
 }
 
+/// The most the quiet look at the saved address waits.
+const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The local AI could not be reached: say why in plain words, say that the
+/// ordinary help works without it, and offer the two buttons. Returns what was
+/// pressed.
+fn unreachable_block(ui: &mut egui::Ui, message: &str, address: &str) -> (bool, bool) {
+    let (mut again, mut settings) = (false, false);
+    ui.label(message);
+    ui.label(
+        RichText::new("The answers above are Mr Wizzy's ordinary help: they work without AI.")
+            .small()
+            .color(blue::DIM_TEXT),
+    );
+    ui.horizontal(|ui| {
+        again = ui.button("Try again").clicked();
+        settings = ui.button("AI settings").clicked();
+    });
+    if !address.is_empty() {
+        ui.collapsing("Details", |ui| {
+            ui.label(format!("Saved address: {address}"));
+        });
+    }
+    (again, settings)
+}
+
 /// The optional AI part of the window. Nothing is sent until the person has
 /// seen the redacted text and pressed Send; it is advice only and can be
-/// cancelled.
-fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, page_id: &str, shared: &AiBox) {
+/// cancelled. Returns true when the person asked for the AI settings.
+fn ai_section(
+    ui: &mut egui::Ui,
+    provider: &Provider,
+    page: &str,
+    page_id: &str,
+    shared: &AiBox,
+) -> bool {
     let ctx = ui.ctx().clone();
     let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
     let state = &mut *guard;
     let mut next: Option<Phase> = None;
+    let mut open_settings = false;
+    let address = ask_ai::display_address(&provider.base_url);
     ui.separator();
     ui.label(RichText::new("Or ask in your own words (local AI)").strong());
+    // One quiet look when the drawer opens, off the window thread, with a short
+    // limit; never repeated until the drawer is closed and opened again, or
+    // Try again is pressed.
+    if state.look == Look::NotYet {
+        state.look = Look::Looking;
+        let (url, shared, ctx) = (provider.base_url.clone(), shared.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let reach = ask_ai::probe(&url, LOOK_WAIT);
+            shared.0.lock().unwrap_or_else(|e| e.into_inner()).look = Look::Done(reach);
+            ctx.request_repaint();
+        });
+    }
+    let down = match state.look {
+        Look::Done(ask_ai::Reach::Off) => Some(ask_ai::SWITCHED_OFF),
+        Look::Done(ask_ai::Reach::NoAnswer) => Some(ask_ai::NO_REPLY),
+        _ => None,
+    };
+    // The look never hides anything: it adds a note while the person is
+    // writing or reviewing a question, and the question box stays usable
+    // whatever the look says (the real request tries every address itself). A
+    // running or finished answer, or its failure, is shown as it is.
+    if let Some(message) = down
+        && matches!(state.phase, Phase::Idle | Phase::Review(_))
+    {
+        let (again, settings) = unreachable_block(ui, message, &address);
+        if again {
+            // Looks again only; nothing the person wrote or received is dropped.
+            state.look = Look::NotYet;
+        }
+        open_settings = settings;
+    }
     match &state.phase {
         Phase::Idle => {
             let mut text = std::mem::take(&mut state.input);
@@ -368,7 +702,9 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, page_id: &str,
             }
         }
         Phase::Review(text) => {
-            ui.label("This is exactly what will be sent to your AI:");
+            ui.label(
+                "This is what will be sent to your AI (the fixed instruction is under Details):",
+            );
             // Buttons first, so Send and Edit never need a scroll to reach.
             ui.horizontal(|ui| {
                 if ui.button("Send").clicked() {
@@ -402,6 +738,9 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, page_id: &str,
                 }
             });
             ui.group(|ui| ui.label(text));
+            ui.collapsing("Details: the fixed instruction sent with it", |ui| {
+                ui.label(ask_ai::SYSTEM_INSTRUCTION);
+            });
         }
         Phase::Waiting(cancel) => {
             ui.horizontal(|ui| {
@@ -427,15 +766,18 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, page_id: &str,
             }
         }
         Phase::Failed(message) => {
-            ui.label(message);
-            if ui.button("Try again").clicked() {
+            let (again, settings) = unreachable_block(ui, message, &address);
+            if again {
                 next = Some(Phase::Idle);
+                state.look = Look::NotYet;
             }
+            open_settings = settings;
         }
     }
     if let Some(phase) = next {
         state.phase = phase;
     }
+    open_settings
 }
 
 /// Ways to try again, shown one per line: each is a separate thing to do.
@@ -591,8 +933,22 @@ impl App {
             provider.is_none() && (self.rosetta.profiles_loaded || self.rosetta.bridge.is_err());
         let ai_box: AiBox =
             ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
+        let emu_box: EmuBox =
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<EmuBox>(emu_id()).clone());
+        if !open {
+            // Closed: the next opening looks again at the emulator answer too.
+            emu_box.forget();
+            // The next opening looks at the saved address once more.
+            let mut state = ai_box.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.look != Look::Looking {
+                state.look = Look::NotYet;
+            }
+        }
         let mut go = None;
         let mut set_up_ai = false;
+        let mut emulator_button: Option<(i64, super::launch_readiness_summary::ReadinessAction)> =
+            None;
+        let mut open_saves = false;
         let mut now_open = open;
         // Closed, it is a small round "?" in the corner so it never covers page
         // content; open, the same spot reads "Close".
@@ -729,9 +1085,80 @@ impl App {
                             ui.strong("Why won't this game start?");
                             ui.small("This is what EmuWiz already knows about this game.");
                             self.show_game_doctor_open(ui, game);
+                            if let Some(found) = self.library.game(game) {
+                                ui.separator();
+                                ui.strong("Which emulator should I use?");
+                                let source = self.native_workflows.as_ref().map_or(
+                                    super::native_workflows::PlaySource::Waiting,
+                                    |workflows| {
+                                        workflows.play_source(game, &found.archive.absolute_path)
+                                    },
+                                );
+                                let (text, action) = emulator_for(ctx, &emu_box, game, &source);
+                                ui.label(&text.headline);
+                                for line in &text.lines {
+                                    ui.small(line);
+                                }
+                                if !text.details.is_empty() {
+                                    egui::CollapsingHeader::new("Details")
+                                        .id_salt(("ask_wizzy_emulator_details", game))
+                                        .show(ui, |ui| {
+                                            for line in &text.details {
+                                                ui.small(line);
+                                            }
+                                        });
+                                }
+                                if let (Some(button), Some(action)) = (text.button, action) {
+                                    let label = match button {
+                                        archivefs_core::wizzy_emulator::Button::Choose => {
+                                            "Choose emulator"
+                                        }
+                                        archivefs_core::wizzy_emulator::Button::SetUp => {
+                                            "Set up emulator"
+                                        }
+                                    };
+                                    if ui.button(label).clicked() {
+                                        emulator_button = Some((game, action));
+                                    }
+                                }
+                                ui.separator();
+                                ui.strong("Where are my saves?");
+                                // Held data only: nothing is read from the Ask page.
+                                let (copy, labels) = emu_box.play_copy(
+                                    game,
+                                    matches!(
+                                        source,
+                                        super::native_workflows::PlaySource::Candidate { .. }
+                                    ),
+                                );
+                                let held_saves =
+                                    self.tools.save_manager.where_are_saves(game, &labels);
+                                let saves = archivefs_core::wizzy_saves::saves_text(
+                                    held_saves.as_ref(),
+                                    &copy,
+                                );
+                                ui.label(&saves.headline);
+                                for line in &saves.lines {
+                                    ui.small(line);
+                                }
+                                if !saves.details.is_empty() {
+                                    egui::CollapsingHeader::new("Details")
+                                        .id_salt(("ask_wizzy_saves_details", game))
+                                        .show(ui, |ui| {
+                                            for line in &saves.details {
+                                                ui.small(line);
+                                            }
+                                        });
+                                }
+                                if saves.offer_saves_page && ui.button("Open Saves").clicked() {
+                                    open_saves = true;
+                                }
+                            }
                         }
                         if let Some(provider) = &provider {
-                            ai_section(ui, provider, page_label, page.unwrap_or(""), &ai_box);
+                            if ai_section(ui, provider, page_label, page.unwrap_or(""), &ai_box) {
+                                set_up_ai = true;
+                            }
                         } else if ai_known_missing {
                             ui.separator();
                             ui.label(if not_local {
@@ -754,6 +1181,19 @@ impl App {
             ctx.data_mut(|data| data.insert_temp(open_id(), false));
             self.go(Route::Section(Section::Settings));
         }
+        if open_saves {
+            ctx.data_mut(|data| data.insert_temp(open_id(), false));
+            self.go(Route::Section(Section::Saves));
+        }
+        if let Some((game, action)) = emulator_button {
+            let route = self
+                .native_workflows
+                .as_mut()
+                .and_then(|workflows| workflows.readiness_action_route(ctx, action, game));
+            if let Some(route) = route {
+                self.go(route);
+            }
+        }
         if let Some(route) = go {
             self.go(route);
         }
@@ -763,6 +1203,203 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui_v2::launch_readiness_summary::{
+        ReadinessAction, ReadinessFreshness, project, tests as fixtures,
+    };
+    use crate::gui_v2::native_workflows::{PlaySource, play_source_from};
+    use archivefs_core::launch::{
+        CandidatePreference, FirmwareReadiness, LaunchBlocker, LaunchReadiness, LaunchWarning,
+        LaunchWarningKind,
+    };
+
+    fn source_of(candidates: Vec<archivefs_core::launch::LaunchCandidate>) -> PlaySource {
+        let input = fixtures::plan(candidates);
+        let summary = project(&input, ReadinessFreshness::Current);
+        play_source_from(&summary, &input, Some(1))
+    }
+
+    fn gone() -> archivefs_core::launch::LaunchCandidate {
+        fixtures::candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![LaunchWarning::new(
+                LaunchWarningKind::PreferredLaunchChoiceUnavailable,
+                "The emulator you saved is no longer available.",
+            )],
+            CandidatePreference::Undetermined,
+            Some("/game.chd"),
+        )
+    }
+
+    #[test]
+    fn a_ready_single_choice_names_its_candidate() {
+        let source = source_of(vec![fixtures::candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![],
+            CandidatePreference::SoleEligible,
+            Some("/game.chd"),
+        )]);
+        assert!(matches!(source, PlaySource::Candidate { .. }));
+    }
+
+    #[test]
+    fn nothing_installed_never_says_play_will_ask() {
+        let source = source_of(vec![]);
+        assert!(!matches!(
+            source,
+            PlaySource::WillAsk | PlaySource::Candidate { .. }
+        ));
+    }
+
+    #[test]
+    fn a_choice_that_is_gone_with_two_left_repeats_the_card_and_points_to_choosing() {
+        let source = source_of(vec![gone(), gone()]);
+        let PlaySource::Card { action, .. } = source else {
+            panic!("expected the card's own words");
+        };
+        assert_eq!(action, Some(ReadinessAction::ChooseEmulator));
+    }
+
+    #[test]
+    fn a_refused_route_never_says_play_uses_an_emulator() {
+        let blocked = fixtures::candidate(
+            LaunchReadiness::Blocked,
+            FirmwareReadiness::NotRequired,
+            vec![LaunchBlocker::new(
+                archivefs_core::launch::LaunchBlockerKind::RetroArchArcadeSetNeedsArchive,
+                "fixture",
+            )],
+            vec![],
+            CandidatePreference::SoleEligible,
+            Some("/game.chd"),
+        );
+        let source = source_of(vec![blocked]);
+        assert!(
+            matches!(source, PlaySource::Card { .. }),
+            "a refused route must repeat the card, not name an emulator"
+        );
+    }
+
+    #[test]
+    fn a_source_gone_offline_stops_naming_an_emulator() {
+        let input = fixtures::plan(vec![fixtures::candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![],
+            CandidatePreference::SoleEligible,
+            Some("/game.chd"),
+        )]);
+        let mut summary = project(&input, ReadinessFreshness::Current);
+        assert!(matches!(
+            play_source_from(&summary, &input, None),
+            PlaySource::Candidate { .. }
+        ));
+        // The drive went away: the current answer is the card's refusal.
+        summary.status =
+            crate::gui_v2::launch_readiness_summary::ReadinessPresentationState::SourceUnavailable;
+        summary.primary_action = Some(ReadinessAction::CheckGamesFolder);
+        assert!(matches!(
+            play_source_from(&summary, &input, None),
+            PlaySource::Card { .. }
+        ));
+    }
+
+    #[test]
+    fn a_copy_that_names_no_save_folder_is_never_certain_there_are_none() {
+        use archivefs_core::launch::play_installation::SaveFoldersState;
+        use archivefs_core::wizzy_saves::PlayCopy;
+        // PCSX2 today: Known, but an empty list.
+        let (copy, labels) = copy_from("pcsx2", "PCSX2".into(), &SaveFoldersState::Known, &[]);
+        assert!(matches!(copy, PlayCopy::FoldersUnsure(_)));
+        assert!(labels.is_empty());
+    }
+
+    #[test]
+    fn a_copy_unsure_of_its_folders_gets_no_label_even_when_it_lists_some() {
+        use archivefs_core::launch::play_installation::SaveFoldersState;
+        use archivefs_core::wizzy_saves::PlayCopy;
+        let folders = [std::path::PathBuf::from("/saves")];
+        let (copy, labels) = copy_from(
+            "retroarch",
+            "RetroArch".into(),
+            &SaveFoldersState::CannotTell("sorting is on".into()),
+            &folders,
+        );
+        assert_eq!(copy, PlayCopy::FoldersUnsure("sorting is on".into()));
+        assert!(
+            labels.is_empty(),
+            "no 'the copy Play starts' next to 'can't tell'"
+        );
+        // A sure copy with folders is labelled.
+        let (copy, labels) = copy_from(
+            "retroarch",
+            "RetroArch".into(),
+            &SaveFoldersState::Known,
+            &folders,
+        );
+        assert_eq!(copy, PlayCopy::Known);
+        assert_eq!(labels.len(), 1);
+    }
+
+    #[test]
+    fn a_symlinked_save_folder_is_found_under_its_name_and_its_target() {
+        use archivefs_core::launch::play_installation::{SaveFolder, SaveFolderKind};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let all = resolved_save_folders(&[SaveFolder {
+            kind: SaveFolderKind::MemoryCards,
+            path: link.clone(),
+        }]);
+        assert!(all.contains(&link));
+        assert!(all.contains(&std::fs::canonicalize(&real).unwrap()));
+        // No folders named (PCSX2 today): nothing to label with.
+        assert!(resolved_save_folders(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_same_candidate_with_a_changed_environment_is_a_new_question() {
+        let candidate = fixtures::candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![],
+            CandidatePreference::SoleEligible,
+            Some("/game.chd"),
+        );
+        let key = |stamp| EmuKey {
+            game: 7,
+            candidate: candidate.clone(),
+            stamp,
+        };
+        assert_eq!(key(Some(1)), key(Some(1)));
+        assert_ne!(
+            key(Some(1)),
+            key(Some(2)),
+            "a new choice must not keep the old answer"
+        );
+    }
+
+    #[test]
+    fn closing_the_drawer_forgets_the_answer_and_a_dropped_look_frees_the_slot() {
+        let held = EmuBox::default();
+        {
+            let mut state = held.0.lock().unwrap();
+            state.busy = true;
+            state.since = Some(std::time::Instant::now());
+        }
+        drop(LookGuard(held.clone()));
+        assert!(!held.0.lock().unwrap().busy);
+        held.forget();
+        let state = held.0.lock().unwrap();
+        assert!(state.key.is_none() && state.result.is_none() && state.since.is_none());
+    }
 
     #[test]
     fn a_question_with_no_matching_fact_is_told_to_say_it_does_not_know() {

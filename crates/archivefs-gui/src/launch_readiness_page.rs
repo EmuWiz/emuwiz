@@ -37,6 +37,33 @@
 //!   launcher only. No forced kill, process-tree stop or automatic relaunch exists.
 
 mod amiberry_cd;
+/// Test programs written without this process holding them open.
+#[cfg(test)]
+pub(crate) mod script_for_tests {
+    use std::io::Write;
+    use std::path::Path;
+
+    /// Writes an executable script through a short-lived `sh`, so this process
+    /// never holds the file open for writing. A child that another test forks
+    /// while a descriptor is open keeps a copy until it execs, and starting
+    /// the script meanwhile fails with "Text file busy", which a test of
+    /// emulator discovery reads as "this emulator cannot be used".
+    pub(crate) fn write_executable(path: &Path, body: impl AsRef<[u8]>) {
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_ref())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
+}
 pub(crate) mod disc_zip;
 mod dolphin_profile_guidance;
 mod dolphin_stop;
@@ -8852,7 +8879,7 @@ fn linked_or_plain_content_identity(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Game Details uses the exact same candidates and discovery as Launch. No
 /// additional resolver or readiness mutation is involved.

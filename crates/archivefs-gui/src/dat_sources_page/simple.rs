@@ -475,7 +475,8 @@ pub(super) fn show_with_inputs(
         {
             action = Some(DatSourcesPageAction::CancelJob);
         }
-        ui.ctx().request_repaint();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
     }
     const SETUP: &str = "EmuWiz could not finish reading or saving the setup. Your game files have not changed. Open Change setup, check the selected data and folder, then try again.";
     // The check itself stopped: say so, not "the setup", and point at the

@@ -580,7 +580,6 @@ pub(crate) fn app_with_cheats_mods_context() -> ArchiveFsApp {
         ppsspp: Default::default(),
         archive_path: PathBuf::from("/roms/a.zip"),
         display_name: "a".to_string(),
-        normalized_name: "a".to_string(),
         platform: None,
         region: None,
         source_root: PathBuf::from("/roms"),
@@ -594,9 +593,12 @@ pub(crate) fn app_with_cheats_mods_context() -> ArchiveFsApp {
         transaction: CheatTransactionState::Idle,
         transaction_notice: None,
         whdload_editor: WhdloadTrainerEditorState::default(),
+        add_to_retroarch: Default::default(),
+        retroarch_cheats: Default::default(),
         adf_trainer: Default::default(),
         selected_profile_id: Some("native-user".to_string()),
         selected_pcsx2_profile_id: None,
+        pcsx2_play_copy: Default::default(),
         pcsx2_inventory_profile_id: None,
         pcsx2_inventory: CheatStepResource::NotLoaded,
         pcsx2_activation: CheatActivationReadiness::Unknown,
@@ -1055,6 +1057,7 @@ fn gamer_shelf_geometry(ctx: &egui::Context) -> ShelfGeometry {
 
 pub(crate) fn app_for_operation_tests() -> ArchiveFsApp {
     ArchiveFsApp {
+        emulator_scheduler: Default::default(),
         state: LoadState::Ready(Box::new(empty_loaded_data("/mount"))),
         database_state: DatabaseState::NotCreated {
             database_path: PathBuf::from("/config/library.sqlite3"),

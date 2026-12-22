@@ -872,7 +872,6 @@ fn toggling_a_dolphin_code_invalidates_a_stale_preview() {
                 archivefs_core::patch_manager::PreviewBlockerKind::SourceMissing,
             ),
         )),
-        materialized: None,
         generated: None,
         dolphin_generated: None,
         xenia_generated: None,
@@ -1220,7 +1219,6 @@ fn preview_result_is_rejected_after_profile_source_or_page_changes() {
                     archivefs_core::patch_manager::PreviewBlockerKind::SourceMissing,
                 ),
             )),
-            materialized: None,
             generated: None,
             dolphin_generated: None,
             xenia_generated: None,
@@ -2617,94 +2615,6 @@ fn sources_shows_streaming_bytes_percentage_retry_and_retained_snapshot_wording(
     assert!(rendered_text_contains(&output, "Retrying after 5 seconds"));
 }
 
-#[test]
-fn excluded_retroarch_match_has_precise_gui_state() {
-    let mut app = app_with_cheats_mods_context();
-    let workflow = app.cheat_workflow.as_mut().unwrap();
-    let key = cheat_preview_key(workflow);
-    workflow.preview = CheatStepResource::Ready(CheatPreviewResponse {
-        key,
-        outcome: CheatPreviewOutcome::Failed(CheatPreviewFailure::Materialization(
-            RetroArchMaterializationError {
-                kind: RetroArchMaterializationErrorKind::MatchingEntryExcluded,
-                path: Some(PathBuf::from("/snapshot/Alien 3.cht")),
-                detail: "matching catalogue file was excluded because it could not be parsed"
-                    .into(),
-            },
-        )),
-        materialized: None,
-        generated: None,
-        dolphin_generated: None,
-        xenia_generated: None,
-        pcsx2_generated: None,
-        gamecube_gamehacking_generated: None,
-        bsfree_gamecube_generated: None,
-
-        bsfree_wii_generated: None,
-
-        duckstation_generated: None,
-    });
-    let ctx = egui::Context::default();
-    let mut clipboard = InMemoryClipboard::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let _ = show_shared_cheat_preview(ui, workflow, &mut clipboard);
-        });
-    });
-    assert!(rendered_text_contains(
-        &output,
-        "Matching catalogue entry excluded"
-    ));
-    assert!(rendered_text_contains(&output, "could not be parsed"));
-    assert!(!rendered_text_contains(&output, "No matching cheat found"));
-}
-
-#[test]
-fn no_eligible_match_is_reported_honestly_with_no_installation_ready_wording() {
-    let mut app = app_with_cheats_mods_context();
-    let workflow = app.cheat_workflow.as_mut().unwrap();
-    let key = cheat_preview_key(workflow);
-    workflow.preview = CheatStepResource::Ready(CheatPreviewResponse {
-        key,
-        outcome: CheatPreviewOutcome::Failed(CheatPreviewFailure::Materialization(
-            RetroArchMaterializationError {
-                kind: RetroArchMaterializationErrorKind::NoEligibleMatch,
-                path: None,
-                detail: "no exact or approved strong match".into(),
-            },
-        )),
-        materialized: None,
-        generated: None,
-        dolphin_generated: None,
-        xenia_generated: None,
-        pcsx2_generated: None,
-        gamecube_gamehacking_generated: None,
-        bsfree_gamecube_generated: None,
-
-        bsfree_wii_generated: None,
-
-        duckstation_generated: None,
-    });
-    let ctx = egui::Context::default();
-    let mut clipboard = InMemoryClipboard::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let _ = show_shared_cheat_preview(ui, workflow, &mut clipboard);
-        });
-    });
-    assert!(rendered_text_contains(
-        &output,
-        "No cheats found for this game"
-    ));
-    assert!(rendered_text_contains(&output, "Try another cheat source"));
-    for forbidden in ["Install now", "Ready to install", "Apply now"] {
-        assert!(
-            !rendered_text_contains(&output, forbidden),
-            "an unmatched archive must never show an installation-ready action or badge"
-        );
-    }
-}
-
 /// Phase 6: builds one real `SharedPreviewEntry` with a given match
 /// strength/proposed action, for testing `show_shared_cheat_preview`'s
 /// actual rendered output rather than source-scanning it - this function
@@ -2756,7 +2666,6 @@ fn render_shared_cheat_preview_for(entry: SharedPreviewEntry) -> egui::FullOutpu
     workflow.preview = CheatStepResource::Ready(CheatPreviewResponse {
         key,
         outcome: CheatPreviewOutcome::Ready(preview_report_with_one_entry(entry)),
-        materialized: None,
         generated: None,
         dolphin_generated: None,
         xenia_generated: None,
@@ -3802,4 +3711,101 @@ fn consumed_staging_job_is_detected_for_every_adapter_base_and_nothing_else() {
     assert!(!staging_job_consumed(
         &managed.path().join("other/job-1-0-0")
     ));
+}
+
+/// Two PCSX2 copies, both usable: the cheat picker defaults to the one Play
+/// uses (here the Flatpak, listed second), where before it waited for an
+/// explicit pick from the separate scan. When Play has no one copy the
+/// picker is replaced by "Choose which PCSX2 Play uses", and nothing stays
+/// picked. Play's answer comes from the test hook, never the real lookup.
+#[test]
+fn pcsx2_cheat_picker_defaults_to_the_copy_play_uses() {
+    use crate::cheats_mods::{Pcsx2CheatPlayCopy, set_pcsx2_cheat_play_copy_for_test};
+    use crate::emulator_setup::play_copy::{PlayCopy, SameCopy};
+    use archivefs_core::launch::installation::LaunchInstallation;
+    let native = pcsx2_profile_fixture();
+    let mut flatpak = pcsx2_profile_fixture();
+    flatpak.profile_id = "pcsx2-flatpak-test".to_string();
+    flatpak.installation_type = Pcsx2InstallationType::FlatpakUser;
+    flatpak.configuration_path = PathBuf::from("/isolated/flatpak/PCSX2");
+    for directory in &mut flatpak.patch_directories {
+        let name = directory.path.file_name().unwrap().to_owned();
+        directory.path = flatpak.configuration_path.join(name);
+    }
+    let profiles = Pcsx2ProfilesState::Ready(Pcsx2ProfileDiscovery {
+        profiles: vec![native.clone(), flatpak.clone()],
+        warnings: Vec::new(),
+        complete: true,
+    });
+    let mut app = app_with_cheats_mods_context();
+    let workflow = app.cheat_workflow.as_mut().unwrap();
+    workflow.platform = Some("PS2".to_string());
+    workflow.adapter = CheatEmulatorAdapter::Pcsx2;
+    workflow.selected_pcsx2_profile_id = None;
+    let mut clipboard = InMemoryClipboard::default();
+    let ctx = egui::Context::default();
+    let mut render = |workflow: &mut CheatWorkflowState| {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_pcsx2_workflow(ui, workflow, &profiles, &mut clipboard);
+            });
+        })
+    };
+    // Render until Play's answer (found on a worker) has been used.
+    let mut render_until =
+        |workflow: &mut CheatWorkflowState,
+         done: &dyn Fn(&CheatWorkflowState, &egui::FullOutput) -> bool| {
+            for _ in 0..1000 {
+                let output = render(workflow);
+                if done(workflow, &output) {
+                    return output;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("Play's answer was never shown");
+        };
+
+    // Without Play's answer (the old picker): two usable copies, none picked.
+    set_pcsx2_cheat_play_copy_for_test(None);
+    let _ = render_until(workflow, &|workflow, _| {
+        workflow.selected_pcsx2_profile_id.is_none()
+    });
+
+    let play_uses = SameCopy {
+        folder: flatpak.configuration_path.clone(),
+        program: PathBuf::from("/usr/bin/flatpak"),
+        launch: LaunchInstallation::Flatpak {
+            app_id: "net.pcsx2.PCSX2".into(),
+        },
+        data: None,
+    };
+    let exact: Pcsx2CheatPlayCopy = {
+        let flatpak = flatpak.clone();
+        std::sync::Arc::new(move || PlayCopy::Exact(flatpak.clone(), play_uses.clone()))
+    };
+    set_pcsx2_cheat_play_copy_for_test(Some(exact));
+    let output = render_until(workflow, &|workflow, _| {
+        workflow.selected_pcsx2_profile_id.is_some()
+    });
+    assert_eq!(
+        workflow.selected_pcsx2_profile_id.as_deref(),
+        Some("pcsx2-flatpak-test")
+    );
+    assert!(!rendered_text_contains(
+        &output,
+        "Choose which PCSX2 Play uses"
+    ));
+
+    // Play has no one copy: no picker, nothing picked, Emulator Setup offered.
+    let none_chosen: Pcsx2CheatPlayCopy = std::sync::Arc::new(|| PlayCopy::ChooseOne { copies: 2 });
+    set_pcsx2_cheat_play_copy_for_test(Some(none_chosen));
+    workflow.pcsx2_play_copy = Default::default();
+    workflow.selected_pcsx2_profile_id = Some(native.profile_id.clone());
+    let output = render_until(workflow, &|_, output| {
+        rendered_text_contains(output, "Choose which PCSX2 Play uses")
+    });
+    set_pcsx2_cheat_play_copy_for_test(None);
+    assert!(workflow.selected_pcsx2_profile_id.is_none());
+    assert!(rendered_text_contains(&output, "Open Emulator Setup"));
+    assert!(!rendered_text_contains(&output, "Ready for cheat setup"));
 }

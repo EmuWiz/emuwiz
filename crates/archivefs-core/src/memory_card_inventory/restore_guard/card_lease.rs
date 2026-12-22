@@ -118,7 +118,7 @@ pub(super) fn lease_trusted_filesystem(magic: i64) -> bool {
 #[cfg(test)]
 thread_local! {
     /// Tests: behave as on a system without lease support.
-    pub(super) static LEASES_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static LEASES_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl CardWriteLease {

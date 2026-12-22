@@ -314,8 +314,7 @@ fn missing_or_replaced_executable_is_refused_before_anything_starts() {
     assert!(refused(request.clone()).contains("BindingUnavailable"));
     // Swapped for a symlink to a real executable.
     let real = lab.dir.path().join("real-scummvm");
-    std::fs::write(&real, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(&real, "#!/bin/sh\nexit 0\n");
     std::os::unix::fs::symlink(&real, &lab.exe).unwrap();
     assert!(refused(request.clone()).contains("BindingUnavailable"));
     // Replaced by a non-executable file.

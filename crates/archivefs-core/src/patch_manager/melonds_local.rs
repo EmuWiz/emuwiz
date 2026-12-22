@@ -94,11 +94,15 @@ pub struct MelonDsProfileDiscovery {
 pub struct MelonDsProfileDiscoveryRoots {
     pub home: PathBuf,
     pub xdg_config_home: PathBuf,
+    /// Where user Flatpaks are deployed from (`$XDG_DATA_HOME`).
+    pub xdg_data_home: PathBuf,
     pub explicit_configuration_roots: Vec<PathBuf>,
     pub portable_configuration_roots: Vec<PathBuf>,
     pub explicit_executables: Vec<PathBuf>,
     pub known_version_outputs: BTreeMap<PathBuf, String>,
     pub appimage_directory: Option<PathBuf>,
+    /// The folders searched instead of `PATH` (tests); `None` reads `PATH`.
+    pub path_override: Option<Vec<PathBuf>>,
 }
 
 impl MelonDsProfileDiscoveryRoots {
@@ -109,16 +113,22 @@ impl MelonDsProfileDiscoveryRoots {
         let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
+        let xdg_data_home = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
         let appimage_directory =
             env::var_os("APPIMAGE").and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf));
         Ok(Self {
             home,
             xdg_config_home,
+            xdg_data_home,
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: crate::emulator_install_choice::chosen_programs("melonDS"),
             known_version_outputs: BTreeMap::new(),
             appimage_directory,
+            path_override: None,
         })
     }
 }
@@ -163,9 +173,11 @@ fn executable_candidates_all(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonD
             paths.push((dir.join(name), MelonDsInstallationType::Portable));
         }
     }
-    let path_dirs: Vec<PathBuf> = env::var_os("PATH")
-        .map(|path_env| env::split_paths(&path_env).take(128).collect())
-        .unwrap_or_default();
+    let path_dirs: Vec<PathBuf> = roots.path_override.clone().unwrap_or_else(|| {
+        env::var_os("PATH")
+            .map(|path_env| env::split_paths(&path_env).take(128).collect())
+            .unwrap_or_default()
+    });
     for dir in &path_dirs {
         for name in ["melonDS", "melonds"] {
             paths.push((dir.join(name), MelonDsInstallationType::Native));
@@ -173,10 +185,7 @@ fn executable_candidates_all(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonD
     }
     let known = KnownInstallRoots {
         home: roots.home.clone(),
-        user_data: env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| roots.home.join(".local/share")),
+        user_data: roots.xdg_data_home.clone(),
         system_data: PathBuf::from("/var/lib"),
         path_dirs,
     };
@@ -612,11 +621,13 @@ mod tests {
         let roots = MelonDsProfileDiscoveryRoots {
             home: home.clone(),
             xdg_config_home: dir.path().join("config"),
+            xdg_data_home: home.join(".local/share"),
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
             known_version_outputs: BTreeMap::new(),
             appimage_directory: None,
+            path_override: None,
         };
         // Native copy (a known AppImage location) and its settings folder.
         let appimage = home.join("Applications/melonDS.AppImage");
