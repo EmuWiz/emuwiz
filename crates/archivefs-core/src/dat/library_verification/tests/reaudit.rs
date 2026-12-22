@@ -1840,21 +1840,28 @@ mod first_matching {
     }
 
     /// Nobody has to ask again: an update that arrives while the games are
-    /// counted is planned for in the same count.
+    /// counted is used by the same count. Here only the updated list names the
+    /// kind of file the game is.
     #[test]
-    fn a_catalogue_updated_during_a_count_is_planned_for_by_itself() {
+    fn a_catalogue_updated_during_a_count_is_used_by_the_same_count() {
         use crate::dat::collection_counts::{collection_counts, collection_counts_while};
         let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
         f.add(1, "game.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
         f.add(2, "x.nes", Some(b"nes game"), Some("NES"));
         f.sized();
-        let registry = x68000_lists(&f, 2);
+        // Validated as updated, then put back to the list before that.
+        let registry = x68000_lists(&f, 1);
         let inputs = inputs_for(&registry, &f);
+        let path = f.dir.path().join("x68k-0.dat");
+        let updated = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, updated.replace(".dim\"", ".adf\"")).unwrap();
+        let before = collection_counts(&f.db, inputs).unwrap();
+        assert_eq!((before.ready_to_check, before.waiting_total()), (0, 2));
         let mut listed = 0;
         let counted = collection_counts_while(&f.db, inputs, &mut || {
             listed += 1;
             if listed == 1 {
-                update_list(&f, "x68k-0", 1);
+                std::fs::write(&path, &updated).unwrap();
             }
         })
         .unwrap();
