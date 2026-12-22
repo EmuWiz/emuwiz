@@ -2822,8 +2822,8 @@ mod first_matching {
             c.write();
         }
 
-        /// (ready to check, checked and not listed)
-        fn ready_and_not_listed(c: &C64Library) -> (usize, usize) {
+        /// (ready to check, checked and not listed, checked and not settled)
+        fn ready_not_listed_unsettled(c: &C64Library) -> (usize, usize, usize) {
             c.f.sized();
             let registry = c.registry();
             let counts = crate::dat::collection_counts::collection_counts(
@@ -2832,25 +2832,35 @@ mod first_matching {
             )
             .unwrap();
             assert!(counts.is_consistent(), "{counts:?}");
-            (counts.ready_to_check, counts.checked_no_match)
+            (
+                counts.ready_to_check,
+                counts.checked_no_match,
+                counts.checked_unsettled,
+            )
         }
 
         /// A "not found" game shows as ready while a list added since has
-        /// not been asked, and as not found again once it has answered.
+        /// not been asked, and as not found again once it has answered. So does
+        /// the disk image that the first list could not settle.
         #[test]
         fn a_not_found_game_counts_as_ready_while_another_list_waits() {
             let mut c = c64_checked_against_one_list();
-            let (ready, not_listed) = ready_and_not_listed(&c);
-            assert!(not_listed >= 1);
+            let before = ready_not_listed_unsettled(&c);
+            let (ready, not_listed, unsettled) = before;
+            assert!(not_listed >= 1, "{before:?}");
             add_list(
                 &mut c,
                 "c64-arcade",
                 "Arcade",
                 ("Arcade Only", tape("Arcade Only")),
             );
-            assert_eq!(ready_and_not_listed(&c), (ready + not_listed, 0));
+            assert_eq!(
+                ready_not_listed_unsettled(&c),
+                (ready + not_listed + unsettled, 0, 0),
+                "before: {before:?}"
+            );
             c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
-            assert_eq!(ready_and_not_listed(&c), (ready, not_listed));
+            assert_eq!(ready_not_listed_unsettled(&c), before);
         }
 
         /// The common set-up: one catalogue first, a second added later. The
