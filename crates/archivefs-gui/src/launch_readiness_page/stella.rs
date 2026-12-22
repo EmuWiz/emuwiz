@@ -484,8 +484,15 @@ mod tests {
     }
 
     fn blue_request(plan: &LaunchPlan) -> Request {
-        let GamerPlayAction::Launch(request) = blue_play(plan) else {
-            panic!("Blue Play must offer the Stella launch")
+        let action = blue_play(plan);
+        let GamerPlayAction::Launch(request) = action else {
+            let why = match &action {
+                GamerPlayAction::BlockedTyped(blocker) => {
+                    format!("{:?}: {}", blocker.kind, blocker.detail)
+                }
+                _ => "not blocked, and not a launch".into(),
+            };
+            panic!("Blue Play must offer the Stella launch: {why}")
         };
         let TypedLaunchRequest::Standalone(StandaloneLaunchRequest::Stella(request)) = *request
         else {
