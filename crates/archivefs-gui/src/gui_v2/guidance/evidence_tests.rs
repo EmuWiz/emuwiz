@@ -35,6 +35,7 @@ fn summary(status: State, freshness: ReadinessFreshness) -> GameReadinessSummary
         findings: Vec::new(),
         attempt: None,
         cheat_notes: Vec::new(),
+        cheats_line: None,
         other_emulator_choosable: false,
         chosen_copy_aside: None,
         held_choice: None,
