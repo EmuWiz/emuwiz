@@ -39,6 +39,8 @@ type NoIntroStagedParts = Result<
 
 pub(super) enum TosecJobResult {
     Prepared(Result<Prepared, String>),
+    /// The person cancelled an import; nothing of it was kept.
+    Cancelled,
     Refreshed(super::update_all::RefreshedPacks),
     Activated(Box<Result<Activated, String>>),
     NoIntroInspected(Box<Result<NoIntroPackInspection, String>>),
@@ -52,44 +54,54 @@ pub(super) enum TosecJobResult {
 
 pub(super) struct RunningTosecJob {
     pub(super) detail: String,
+    /// Where stopping is safe at any moment: raised by Cancel.
+    pub(super) cancel: Option<Arc<AtomicBool>>,
     messages: Receiver<TosecJobResult>,
 }
 
 /// Unpacks (for a ZIP), lists and checks a pack. Removes what it unpacked
 /// when it fails, so a retry is not refused as "already imported".
-fn prepare_pack(
+pub(super) fn prepare_pack(
     source: PathBuf,
     unpack_into: Option<PathBuf>,
     database_path: Option<PathBuf>,
     one_step: bool,
-) -> Result<Prepared, String> {
+    cancel: &Arc<AtomicBool>,
+) -> TosecJobResult {
     let (root, extracted) = match unpack_into {
-        Some(parent) => {
-            let root = tosec::suggest::extract_pack_zip(&source, &parent)
-                .map_err(|error| error.to_string())?;
-            (root.clone(), Some(root))
-        }
+        Some(parent) => match tosec::suggest::extract_pack_zip(&source, &parent) {
+            Ok(root) => (root.clone(), Some(root)),
+            Err(error) => return TosecJobResult::Prepared(Err(error.to_string())),
+        },
         None => (source, None),
     };
-    let fail = |message: String, extracted: &Option<PathBuf>| {
-        if let Some(folder) = extracted {
+    // Ends without importing: only the folder this import unpacked goes.
+    let end = |result: TosecJobResult| {
+        if let Some(folder) = &extracted {
             let _ = std::fs::remove_dir_all(folder);
         }
-        Err(message)
+        result
     };
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    if cancelled() {
+        return end(TosecJobResult::Cancelled);
+    }
     let inventory = match tosec::inventory_release_pack(&root) {
         Ok(inventory) => inventory,
-        Err(error) => return fail(error.to_string(), &extracted),
+        Err(error) => return end(TosecJobResult::Prepared(Err(error.to_string()))),
     };
     let owned = super::update_all::owned_platforms(database_path.as_deref());
-    let owned_formats = super::update_all::owned_formats(database_path.as_deref(), &owned);
-    Ok(Prepared {
+    let owned_formats = super::update_all::owned_formats(database_path.as_deref(), &owned, cancel);
+    if cancelled() {
+        return end(TosecJobResult::Cancelled);
+    }
+    TosecJobResult::Prepared(Ok(Prepared {
         extracted,
         inventory,
         owned,
         owned_formats,
         one_step,
-    })
+    }))
 }
 
 impl DatSourcesPageState {
@@ -135,15 +147,18 @@ impl DatSourcesPageState {
         };
         let database_path = self.database_path.clone();
         let (sender, messages) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&cancel);
         let spawned = std::thread::Builder::new()
             .name("tosec-pack-import".to_string())
             .spawn(move || {
-                let _ = sender.send(TosecJobResult::Prepared(prepare_pack(
+                let _ = sender.send(prepare_pack(
                     source,
                     parent,
                     database_path,
                     one_step,
-                )));
+                    &asked,
+                ));
             });
         if spawned.is_err() {
             self.tosec_action_error = Some("Could not start the import.".to_string());
@@ -152,6 +167,7 @@ impl DatSourcesPageState {
         self.tosec_job = Some(RunningTosecJob {
             detail: "Unpacking and reading the catalogue pack. The window stays usable."
                 .to_string(),
+            cancel: Some(cancel),
             messages,
         });
     }
@@ -237,6 +253,7 @@ impl DatSourcesPageState {
         }
         self.tosec_job = Some(RunningTosecJob {
             detail: "Preparing the selected catalogues. The window stays usable.".to_string(),
+            cancel: None,
             messages,
         });
     }
@@ -265,6 +282,7 @@ impl DatSourcesPageState {
         }
         self.tosec_job = Some(RunningTosecJob {
             detail: detail.to_string(),
+            cancel: None,
             messages,
         });
     }
@@ -492,6 +510,10 @@ impl DatSourcesPageState {
             TosecJobResult::NoIntroStaged(result) => self.finish_no_intro_stage(*result),
             TosecJobResult::NoIntroActivated(result) => self.finish_no_intro_activation(*result),
             TosecJobResult::Refreshed(done) => self.finish_tosec_refresh(done),
+            TosecJobResult::Cancelled => {
+                self.update_all.pack_notice =
+                    Some("Import cancelled. Your catalogues are unchanged.".to_string());
+            }
             TosecJobResult::Prepared(Err(error)) => self.tosec_action_error = Some(error),
             TosecJobResult::Prepared(Ok(prepared)) => {
                 match self.register_inventory(prepared.inventory) {

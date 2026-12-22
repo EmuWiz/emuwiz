@@ -343,3 +343,56 @@ fn a_library_that_cannot_be_counted_is_said_and_keeps_the_earlier_figures() {
     assert_eq!(page.update_all.coverage, vec![earlier]);
     assert!(coverage_text(&page).contains("figures from before"));
 }
+
+/// A pack ZIP of three catalogues; `mark` makes their contents differ.
+fn pack_zip(path: &std::path::Path, folder: &str, mark: &str) {
+    use std::io::Write;
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for name in ["Games - [ADF]", "Demos - [ADF]", "Applications - [ADF]"] {
+        writer
+            .start_file(
+                format!(
+                    "{folder}Acorn Archimedes/Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat"
+                ),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        write!(
+            writer,
+            "<?xml version=\"1.0\"?><datafile><header><name>{name}</name></header><!-- {mark} --></datafile>"
+        )
+        .unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn cancelling_an_import_keeps_nothing_of_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let zip_path = temp.path().join("pack.zip");
+    pack_zip(&zip_path, "TOSEC/", "1");
+    let parent = temp.path().join("unpacked");
+    std::fs::create_dir_all(&parent).unwrap();
+    let cancel = Arc::new(AtomicBool::new(true));
+    let result =
+        tosec_job::prepare_pack(zip_path.clone(), Some(parent.clone()), None, true, &cancel);
+    assert!(matches!(result, tosec_job::TosecJobResult::Cancelled));
+    assert!(std::fs::read_dir(&parent).unwrap().next().is_none());
+    assert!(zip_path.is_file(), "the download stays");
+
+    // Through the page: the card offers Cancel and says when it is stopping.
+    let folder = temp.path().join("TOSEC");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("A - Games - [ADF] (TOSEC-v2025-01-01_CM).dat"),
+        "x",
+    )
+    .unwrap();
+    let mut page = page(temp.path());
+    page.start_pack_folder_import(folder);
+    let work = page.view().catalogue_work.expect("shown while it runs");
+    assert!(work.cancellable && !work.cancellation_requested);
+    page.apply(DatSourcesPageAction::CancelJob);
+    let work = page.view().catalogue_work.expect("until it has stopped");
+    assert!(work.cancellation_requested);
+}

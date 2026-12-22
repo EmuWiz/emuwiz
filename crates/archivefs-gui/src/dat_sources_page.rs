@@ -937,6 +937,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) action_error: Option<String>,
     pub(crate) pending_consequences: Vec<String>,
     pub(crate) running: Option<RunningJobView>,
+    /// A pack import, staging or activation on the catalogue worker.
+    pub(crate) catalogue_work: Option<RunningJobView>,
     /// Any page-owned worker is running, including an explicit managed-DAT
     /// check/update which intentionally has no generic cancellation button.
     pub(crate) background_busy: bool,
@@ -5134,6 +5136,10 @@ impl DatSourcesPageState {
                     // The visible card flips to "Stopping…" this frame; the job
                     // stays busy until the worker confirms termination.
                     job.cancel_requested = true;
+                } else if let Some(cancel) =
+                    self.tosec_job.as_ref().and_then(|job| job.cancel.as_ref())
+                {
+                    cancel.store(true, Ordering::Relaxed);
                 }
             }
             DatSourcesPageAction::Revert => {
@@ -8271,6 +8277,18 @@ impl DatSourcesPageState {
                     .map(|tracker| tracker.view(job.started_at.elapsed().as_secs())),
                 platform_display: job.platform_display.clone(),
             }),
+            catalogue_work: self.tosec_job.as_ref().map(|job| {
+                let asked = job.cancel.as_ref();
+                RunningJobView {
+                    source_id: String::new(),
+                    what: "Working on your catalogues",
+                    detail: job.detail.clone(),
+                    cancellable: asked.is_some(),
+                    cancellation_requested: asked.is_some_and(|c| c.load(Ordering::Relaxed)),
+                    progress: None,
+                    platform_display: None,
+                }
+            }),
             library_folders: self.library_folders.clone(),
             audit: self
                 .audit
@@ -10368,7 +10386,7 @@ pub(crate) fn show_dat_sources_page(
 
     save_result::show(ui, &view.save_results);
 
-    if let Some(running) = &view.running
+    if let Some(running) = view.running.as_ref().or(view.catalogue_work.as_ref())
         && let Some(job_action) = show_running_job(ui, running)
     {
         action = Some(job_action);

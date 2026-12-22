@@ -637,7 +637,7 @@ impl DatSourcesPageState {
             return;
         };
         let owned = owned_platforms(self.database_path.as_deref());
-        let formats = owned_formats(self.database_path.as_deref(), &owned);
+        let formats = owned_formats(self.database_path.as_deref(), &owned, &Arc::default());
         self.finish_pack_import(registered, owned, &formats, false);
     }
 
@@ -1163,11 +1163,17 @@ pub(super) type OwnedFormats = std::collections::BTreeMap<String, BTreeSet<Strin
 /// The formats of the person's files for each owned platform, keyed by its
 /// canonical id (the existing format-aware acquisition rule,
 /// [`archivefs_core::dat::auto_catalogues::owned_formats`]). Reads the
-/// library index only, never a game file's content. Empty without a library.
+/// library index and, of a sample of ZIPs, the names in them, for a limited
+/// time; never a game file's content. A system whose ZIPs did not answer has
+/// no formats, which means "not known". Empty without a library.
 pub(super) fn owned_formats(
     database_path: Option<&Path>,
     owned: &BTreeSet<String>,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
 ) -> OwnedFormats {
+    use archivefs_core::dat::auto_catalogues;
+    let zips =
+        archivefs_core::zip_open::NameReader::new(auto_catalogues::FORMATS_TIME, cancel.clone());
     let mut formats = OwnedFormats::new();
     let Some(db) =
         database_path.and_then(|path| archivefs_core::Database::open_read_only(path).ok())
@@ -1178,9 +1184,10 @@ pub(super) fn owned_formats(
         let canonical = archivefs_core::canonical_platform_for_alias(platform)
             .unwrap_or(platform)
             .to_string();
-        formats.entry(canonical).or_default().extend(
-            archivefs_core::dat::auto_catalogues::owned_formats(&db, platform),
-        );
+        formats
+            .entry(canonical)
+            .or_default()
+            .extend(auto_catalogues::owned_formats(&db, platform, &zips));
     }
     formats
 }
