@@ -166,17 +166,12 @@ fn a_saved_flatpak_beside_a_native_copy_is_the_flatpak_and_its_own_settings() {
 }
 
 #[test]
-fn a_saved_copy_that_has_gone_answers_with_the_copy_play_starts_and_says_so() {
+fn a_saved_copy_that_has_gone_is_refused_kept_or_not_and_no_other_copy_starts() {
     let _guard = test_guard();
     let machine = machine(false);
     let gone_program = PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt");
     let native = profile_id(&machine, Pcsx2InstallationType::Native);
-    set_in_memory_for_test(
-        "PCSX2",
-        Some(Choice::Path {
-            path: gone_program.clone(),
-        }),
-    );
+    set_in_memory_for_test("PCSX2", Some(Choice::Path { path: gone_program }));
     crate::installation_keep::set_for_test(Some(Ok(Default::default())));
     let fallback = pcsx2(&native, &machine.roots);
     crate::installation_keep::set_for_test(Some(Ok(["pcsx2".to_string()].into())));
@@ -188,17 +183,13 @@ fn a_saved_copy_that_has_gone_answers_with_the_copy_play_starts_and_says_so() {
     crate::installation_keep::set_for_test(None);
     set_in_memory_for_test("PCSX2", None);
 
-    // Not kept: Play may use the other copy, but asks first.
-    let facts = exact(fallback);
-    assert_eq!(facts.program, machine.native);
-    assert!(facts.confirm_before_start);
-    assert_eq!(
-        facts.notes,
-        vec![PlayNote::SavedChoiceMissing {
-            saved: gone_program.display().to_string()
-        }]
+    // The finders keep only the chosen copy (#1189), so a gone choice
+    // leaves nothing to start: Play refuses and the player chooses again,
+    // whether or not the choice was kept, and with the keep list unreadable.
+    assert!(
+        matches!(fallback, PlayInstallation::Gone { .. }),
+        "{fallback:?}"
     );
-    // Kept, or the keep list unreadable: never another copy by itself.
     assert!(matches!(kept, PlayInstallation::Gone { .. }), "{kept:?}");
     assert!(
         matches!(unreadable, PlayInstallation::Gone { .. }),
@@ -467,7 +458,7 @@ fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
     );
     crate::installation_keep::set_for_test(Some(Ok(["pcsx2".to_string()].into())));
     let for_play = pcsx2(&native, &machine.roots);
-    let listed = super::as_listing(|| pcsx2(&native, &machine.roots));
+    let listed = super::listed(|| pcsx2(&native, &machine.roots));
     crate::installation_keep::set_for_test(None);
     set_in_memory_for_test("PCSX2", None);
     // Play: the kept choice is missing, so nothing else starts by itself.

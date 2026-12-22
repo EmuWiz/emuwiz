@@ -166,7 +166,13 @@ fn xemu_roots() -> Result<XemuProfileDiscoveryRoots, String> {
 /// copy that is not the one Play starts.
 #[must_use]
 pub fn installation_by_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
-    as_listing(|| answer_for_profile(emulator, profile_id))
+    listed(|| answer_for_profile(emulator, profile_id))
+}
+
+/// Each copy as it is: the saved choice neither hides it (finders) nor
+/// annotates it (Play's rules).
+fn listed<R>(work: impl FnOnce() -> R) -> R {
+    as_listing(|| emulator_install_choice::without_choice(work))
 }
 
 thread_local! {

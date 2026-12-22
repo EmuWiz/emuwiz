@@ -2155,7 +2155,14 @@ mod tests {
             version: None,
         });
         let error = resolve_rpcs3_native_launch_binding(&profile).unwrap_err();
-        assert_eq!(error.kind, Rpcs3LaunchBlockerKind::AmbiguousExecutable);
+        assert_eq!(error.kind, Rpcs3LaunchBlockerKind::AmbiguousExecutable); // Play refuses to guess, but Emulator Setup offers each copy.
+        let each = resolve_rpcs3_each_copy(&profile);
+        let programs: Vec<_> = each
+            .iter()
+            .map(|binding| binding.executable.clone())
+            .collect();
+        assert_eq!(programs.len(), 2, "{programs:?}");
+        assert_ne!(programs[0], programs[1]);
     }
 
     #[test]
@@ -3008,14 +3015,6 @@ mod tests {
         profile.executable_candidates.push(second);
         let error = resolve_rpcs3_native_launch_binding(&profile).unwrap_err();
         assert_eq!(error.kind, Rpcs3LaunchBlockerKind::AmbiguousExecutable);
-        // Play refuses to guess, but Emulator Setup offers each copy.
-        let each = resolve_rpcs3_each_copy(&profile);
-        let programs: Vec<_> = each
-            .iter()
-            .map(|binding| binding.executable.clone())
-            .collect();
-        assert_eq!(programs.len(), 2, "{programs:?}");
-        assert_ne!(programs[0], programs[1]);
     }
 
     #[test]
