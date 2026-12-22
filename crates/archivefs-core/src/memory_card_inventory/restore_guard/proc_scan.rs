@@ -999,6 +999,10 @@ impl EmulatorIdentity {
                     "org.ppsspp.PPSSPP",
                     &["ppsspp"],
                 ),
+                // xemu keeps its virtual hard drive open and writes it while
+                // it runs: the drive is never read for saves meanwhile.
+                // `xemu-kvm` is the owner's preferred build.
+                "xemu" => (&["xemu", "xemu-kvm"], "app.xemu.xemu", &["xemu"]),
                 // Computer emulators that write a kept disk in place. Names
                 // as measured on a running instance of each (2026-12-05,
                 // owner instruction on process identity): native packages of
@@ -1057,6 +1061,31 @@ impl EmulatorIdentity {
                 "scummvm" => (&["scummvm"], "org.scummvm.ScummVM", &["scummvm"]),
                 "shadps4" => (&["shadps4"], "net.shadps4.shadPS4", &["shadps4"]),
                 "vita3k" => (&["vita3k"], "app.vita3k.Vita3K", &["vita3k"]),
+                // Added so a distribution package of each can be updated or
+                // put back: every program the project ships. The markers are
+                // matched inside any text, so "eden" alone (hidden, Sweden)
+                // is not one.
+                "mgba" => (&["mgba", "mgba-qt", "mgba-sdl"], "io.mgba.mGBA", &["mgba"]),
+                "mesen" => (
+                    &["mesen", "mesen2"],
+                    "io.github.SourMesen.Mesen2",
+                    &["mesen"],
+                ),
+                "xenia" => (
+                    &["xenia", "xenia_canary", "xenia-canary"],
+                    NO_FLATPAK,
+                    &["xenia"],
+                ),
+                "eden" => (
+                    &["eden", "eden-cli"],
+                    "dev.eden_emu.eden",
+                    &["eden-emu", "eden_emu"],
+                ),
+                "rmg" => (
+                    &["rmg"],
+                    "com.github.Rosalie241.RMG",
+                    &["rosalie241.rmg", "rmg-"],
+                ),
                 _ => return None,
             };
         Some(Self {
@@ -1264,5 +1293,72 @@ impl EmulatorIdentity {
                                 .is_some_and(|c| c == '_' || c == '.' || c.is_ascii_digit()))
                 })
         })
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::emulator_inventory::InventoryEmulator;
+
+    /// Emulators the running check has no identity for. Each one can never
+    /// be called closed, so an update or put-back of its package is refused
+    /// with "can't tell whether". The list is empty today; a new
+    /// `InventoryEmulator` must be known to the check or be named here.
+    const CANNOT_BE_KNOWN: &[&str] = &[];
+
+    #[test]
+    fn every_inventory_emulator_is_known_to_the_running_check_or_named_as_unknowable() {
+        use InventoryEmulator::*;
+        for e in [
+            Mame,
+            Dolphin,
+            Rpcs3,
+            Pcsx2,
+            Ppsspp,
+            DuckStation,
+            Xemu,
+            ShadPs4,
+            Flycast,
+            Stella,
+            Hatari,
+            FsUae,
+            Azahar,
+            Vice,
+            Atari800,
+            ScummVm,
+            DosBox,
+            Caprice32,
+            Beebjit,
+            Cemu,
+            Amiberry,
+            Mesen,
+            Mgba,
+            Vita3k,
+            Xenia,
+            Eden,
+            Rmg,
+            MelonDs,
+        ] {
+            // Exhaustive: a new variant fails to compile until listed above.
+            match e {
+                Mame | Dolphin | Rpcs3 | Pcsx2 | Ppsspp | DuckStation | Xemu | ShadPs4
+                | Flycast | Stella | Hatari | FsUae | Azahar | Vice | Atari800 | ScummVm
+                | DosBox | Caprice32 | Beebjit | Cemu | Amiberry | Mesen | Mgba | Vita3k
+                | Xenia | Eden | Rmg | MelonDs => {}
+            }
+            let label = e.label();
+            let known = EmulatorIdentity::other_emulator(label).is_some()
+                || EmulatorIdentity::running_check_only(label).is_some()
+                || label.eq_ignore_ascii_case("pcsx2");
+            assert!(
+                known || CANNOT_BE_KNOWN.contains(&label),
+                "{label} is neither known to the running check nor on the named list"
+            );
+            assert!(
+                !(known && CANNOT_BE_KNOWN.contains(&label)),
+                "{label} is known; take it off the list"
+            );
+        }
     }
 }

@@ -1,7 +1,6 @@
 use super::*;
 use archivefs_core::launch::planning::ResolvedIdentity;
 use archivefs_core::launch::{DosBoxLaunchPreflightError, DosBoxVariant};
-use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -11,9 +10,25 @@ struct Fixture {
     bwrap_ok: PathBuf,
 }
 
+/// Written through a short-lived `sh`, so this process never holds the file
+/// open for writing: a child another test forks while a descriptor is open
+/// keeps a copy until it execs, and starting the script meanwhile fails with
+/// "Text file busy".
 fn executable(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 fn fixture(autoexec: &str) -> Fixture {

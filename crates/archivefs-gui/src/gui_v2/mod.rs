@@ -45,6 +45,7 @@ mod duplicate_undo;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
+mod emulator_bulk_setup;
 mod emulator_centre;
 mod emulator_coverage_panel;
 mod environment;
@@ -52,6 +53,7 @@ mod equivalent_duplicates;
 mod error_summary;
 mod folder_check;
 mod frame_watch;
+mod free_later;
 mod game_cheats;
 mod game_dat_check;
 mod game_detail_blue;
@@ -259,6 +261,7 @@ mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod wizzy_line;
+mod xbox_saves;
 mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
@@ -529,6 +532,10 @@ pub(super) struct App {
     indices: Vec<usize>,
     filter: Filter,
     collections: collections::State,
+    bulk_setup: emulator_bulk_setup::BulkSetup,
+    /// Scheduled emulator maintenance: owned here, not by a page, so it runs
+    /// whichever page is showing (and before any native page was opened).
+    emulator_scheduler: crate::emulator_scheduler::EmulatorScheduler,
     one_per_game: one_per_game::State,
     game_rename: game_rename::State,
     rename_rule: rename_by_rule::RuleState,
@@ -737,6 +744,8 @@ impl App {
             library: Arc::new(Library::default()),
             indices: Vec::new(),
             filter: Filter::default(),
+            bulk_setup: emulator_bulk_setup::BulkSetup::default(),
+            emulator_scheduler: Default::default(),
             collections: collections::State::with_database(
                 archivefs_core::default_database_path().ok(),
                 context.clone(),
@@ -1087,7 +1096,9 @@ impl App {
             }
             None => self.activity.finish(id, loaded, None),
         }
-        self.library = library;
+        // The old list is freed elsewhere: this frame still holds a copy, and
+        // freeing it here could hold the window for seconds.
+        free_later::free_shared(std::mem::replace(&mut self.library, library));
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
         self.library.publish_launch_media();
@@ -1126,7 +1137,9 @@ impl App {
         // opened, but it is not needed to make Home or Games usable.
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
-        self.artwork.index = None;
+        if let Some(index) = self.artwork.index.take() {
+            free_later::free_shared(index);
+        }
         self.artwork.index_loading = false;
         self.index_job = None;
     }
@@ -1274,6 +1287,73 @@ impl App {
             .as_ref()
             .is_some_and(|workflows| !workflows.app.native_writers_idle())
     }
+    /// Every frame, whatever page is showing: runs the saved maintenance
+    /// schedule on a worker, waiting while a game or library work is running.
+    /// While a package change waits for the system password prompt, nothing
+    /// has changed: say what it waits for and let the player cancel. Once apt
+    /// is really working, closing the window is held (closing would break
+    /// apt's output pipe in the middle of dpkg) and a notice says why.
+    /// Logging out or shutting down is never blocked by this.
+    fn hold_exit_during_apt(&mut self, context: &egui::Context) {
+        use archivefs_core::emulator_maintenance::{
+            AptStepState, apt_step_state, cancel_apt_password_wait,
+        };
+        let held = egui::Id::new("apt_exit_held_notice");
+        match apt_step_state() {
+            AptStepState::Idle => {
+                context.data_mut(|d| d.remove::<bool>(held));
+            }
+            AptStepState::WaitingForPassword => {
+                egui::Window::new("Waiting for your password")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(context, |ui| {
+                        ui.label(
+                            "EmuWiz is waiting for you to enter your password in the system prompt before it changes the package. Nothing has been changed yet.",
+                        );
+                        if ui.button("Cancel (change nothing)").clicked() {
+                            cancel_apt_password_wait();
+                        }
+                    });
+                context.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            AptStepState::Working => {
+                if context.input(|i| i.viewport().close_requested()) {
+                    context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    context.data_mut(|d| d.insert_temp(held, true));
+                }
+                if context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) {
+                    egui::Window::new("EmuWiz is finishing a package change")
+                        .collapsible(false)
+                        .resizable(false)
+                        .show(context, |ui| {
+                            ui.label(
+                                "The package manager is working. Closing now could leave the package half changed, so the window stays open until it is done; try closing again then.",
+                            );
+                        });
+                }
+                context.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+
+    fn tick_emulator_maintenance(&mut self, context: &egui::Context) {
+        let hold_off = self
+            .native_workflows
+            .as_ref()
+            .is_some_and(|w| w.maintenance_hold_off());
+        if let Some(summary) = self.emulator_scheduler.tick(context, hold_off) {
+            let job = self.activity.queue(
+                "Emulator maintenance",
+                routes::Route::Section(routes::Section::Emulators),
+                false,
+            );
+            self.activity.not_library_work(job);
+            self.activity.start(job);
+            self.activity.finish(job, summary, None);
+        }
+    }
+
     fn refresh_environment(&mut self, context: &egui::Context) {
         if self.environment_job.is_some() {
             return;
@@ -1363,6 +1443,18 @@ impl App {
             self.saves_states.card_restore.job = None;
         }
     }
+    fn start_xbox_saves(&mut self, label: &'static str, job: xbox_saves::Job) {
+        if self.saves_states.xbox.job.is_some() {
+            return;
+        }
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.xbox.job = Some(id);
+        if !self.send(id, Command::XboxSaves(Box::new(job))) {
+            self.saves_states.xbox.job = None;
+        }
+    }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
         if self.saves_states.single_file.job.is_some() {
             return;
@@ -1400,6 +1492,10 @@ impl App {
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
+        // Xbox drives are read again with the saves.
+        self.saves_states.xbox.drives = None;
+        // A failed title-ID read is tried again (its drive may be back).
+        self.saves_states.xbox.forget_failed_title_reads();
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -2833,6 +2929,10 @@ impl App {
                                         None,
                                     );
                                 }
+                                Payload::XboxSaves(outcome) => {
+                                    let (message, ok) = xbox_saves::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
@@ -2933,8 +3033,13 @@ impl App {
                                 }
                                 Payload::ProblemSummary(summary) => {
                                     // One built from results dropped since is not shown.
-                                    if wanted_summary {
-                                        self.problem_summary = Some(summary);
+                                    let unused = if wanted_summary {
+                                        self.problem_summary.replace(summary)
+                                    } else {
+                                        Some(summary)
+                                    };
+                                    if let Some(unused) = unused {
+                                        free_later::free_shared(unused);
                                     }
                                 }
                                 Payload::DuplicatePreview(preview) => {
@@ -3156,6 +3261,9 @@ impl App {
                             }
                             if self.saves_states.single_file.job == Some(id) {
                                 single_file_restore::job_failed(self, &error);
+                            }
+                            if self.saves_states.xbox.job == Some(id) {
+                                xbox_saves::job_failed(self, &error);
                             }
                             if self.saves_states.snapshots.create_job == Some(id) {
                                 self.saves_states.snapshots.create_job = None;
@@ -3440,6 +3548,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         archivefs_core::identity_source::hashing::mark_interface_thread();
+        self.hold_exit_during_apt(ui.ctx());
         // A frame that stalls says where it was (never in tests).
         if !cfg!(test) {
             let action = ui.input(|input| {

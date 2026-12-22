@@ -396,7 +396,7 @@ pub fn stage_zipped_game(
     use crate::zip_cartridge_stage::{StageZipError, stage_zip_cartridge_for_launch};
     let Some(platform) = zip_platform(system) else {
         return Err(format!(
-            "Explore cannot open archived games for {system} yet. Extract the game next to the \
+            "EmuWiz cannot open archived games for {system} here yet. Extract the game next to the \
              archive, then try again."
         ));
     };
@@ -407,16 +407,16 @@ pub fn stage_zipped_game(
         return crate::archive_mount_stage::stage_archive_mount_for_launch(zip, platform, |_| true)
             .map_err(|error| match error {
                 StageZipError::Refused(why) => {
-                    format!("This 7z cannot be opened for Explore: {why}")
+                    format!("This 7z cannot be opened: {why}")
                 }
-                _ => "This 7z does not hold one game file Explore can open. Extract the game \
+                _ => "This 7z does not hold one game file EmuWiz can open. Extract the game \
                       next to it, then try again."
                     .to_string(),
             });
     }
     stage_zip_cartridge_for_launch(zip, platform).map_err(|error| match error {
-        StageZipError::Refused(why) => format!("This ZIP cannot be opened for Explore: {why}"),
-        _ => "This ZIP does not hold one game file Explore can open. Extract the game next to it, \
+        StageZipError::Refused(why) => format!("This ZIP cannot be opened: {why}"),
+        _ => "This ZIP does not hold one game file EmuWiz can open. Extract the game next to it, \
               then try again."
             .to_string(),
     })
@@ -505,8 +505,8 @@ impl Refusal {
             Self::RomUnreadable(why) => format!("Your game file could not be read: {why}"),
             Self::RomMismatch { found } => format!(
                 "Your game file is a different version from the one this was verified on \
-                 (its SHA-1 is {found}), so Explore will not start it. Use the exact version named \
-                 on the entry."
+                 (its SHA-1 is {found}), so it was not used. Use the exact version named on \
+                 the entry."
             ),
             Self::CoreUnreadable(why) => format!(
                 "The emulator core could not be read ({why}). Install the tested core, then try again."
@@ -521,11 +521,9 @@ impl Refusal {
                 "Explore cannot start {core} games yet. Read the steps and try it yourself."
             ),
             Self::WrongFileType { expected } => format!(
-                "Explore needs the plain game file ({expected}). Unpack your copy, then try again."
+                "This needs the plain game file ({expected}). Unpack your copy, then try again."
             ),
-            Self::Setting(why) => format!(
-                "This entry asks for a setting Explore does not allow, so it was not started: {why}"
-            ),
+            Self::Setting(why) => format!("This cannot be used as it is: {why}"),
             Self::Scratch(why) => format!("The disposable session folder could not be made: {why}"),
             Self::Plain(text) => text.clone(),
         }
@@ -686,6 +684,97 @@ fn config_text(scratch: &Path, autoconfig: Option<&Path>) -> String {
         .collect()
 }
 
+/// The discovery's exact game: its bytes in the order the core wants (`None`
+/// for a disc, which is read where it is) and its file type. Refused unless
+/// its complete SHA-1 is the one the discovery was made on.
+fn read_exact_game(
+    system: &System,
+    launch: &KnownLaunch,
+    rom_path: &Path,
+) -> Result<(Option<Vec<u8>>, String), Refusal> {
+    let n64 = system.core == N64_CORE;
+    // The exact ROM, by its complete SHA-1 (N64 in z64 order).
+    let extension = rom_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    // An N64 file is recognised by its first bytes; the others by their name,
+    // which the core also goes by (a Game Gear game must stay `.gg`).
+    if !n64 && !system.extensions.contains(&extension.as_str()) {
+        return Err(Refusal::WrongFileType {
+            expected: format!(".{}", system.extensions.join(", .")),
+        });
+    }
+    let (rom, extension, found) = if system.disc {
+        let found = disc_sha1(rom_path).map_err(Refusal::RomUnreadable)?;
+        (None, extension, found)
+    } else {
+        let raw = read_capped(rom_path, MAX_ROM_BYTES).map_err(Refusal::RomUnreadable)?;
+        let (rom, extension) = if n64 {
+            let rom =
+                to_z64(raw).ok_or_else(|| Refusal::RomUnreadable("not an N64 game file".into()))?;
+            (rom, "z64".to_string())
+        } else if is_nes(system.core) {
+            // FCEUmm cannot read a file without its iNES header and says
+            // nothing useful; refuse here in plain words. Mesen takes either.
+            if system.core == NES_CORE && !raw.starts_with(b"NES\x1a") {
+                return Err(Refusal::Setting(
+                    "This copy of the game has no iNES header, which the FCEUmm core needs. \
+                     Use a headered copy, or an exhibit made for the Mesen core."
+                        .into(),
+                ));
+            }
+            // The session's copy is always `.nes`, whatever the library calls it.
+            (raw, "nes".to_string())
+        } else {
+            (raw, extension)
+        };
+        let found = game_sha1(system.core, &rom);
+        (Some(rom), extension, found)
+    };
+    let named = launch.rom_sha1.trim().to_ascii_lowercase();
+    // About half of the NES recipes name the whole file, header included.
+    let whole =
+        is_nes(system.core) && (rom.as_ref()).is_some_and(|rom| hex(&Sha1::digest(rom)) == named);
+    if found != named && !whole {
+        return Err(Refusal::RomMismatch { found });
+    }
+    Ok((rom, extension))
+}
+
+/// RetroArch's cheat folder for the core `launch` names, once `game` has been
+/// checked to be the exact file its code was verified on. The game is only read.
+pub(crate) fn cheat_folder_for_exact_game(
+    launch: &KnownLaunch,
+    game: &Path,
+) -> Result<&'static str, Refusal> {
+    launch.validate().map_err(Refusal::Launch)?;
+    let system = system_of(launch)?;
+    read_exact_game(system, launch, game)?;
+    Ok(system.cheat_folder)
+}
+
+/// EmuWiz's own name for a catalogue system Explore can run, for records.
+pub(crate) fn platform_id(system: &str) -> Option<&'static str> {
+    let hint = zip_platform(system).or_else(|| {
+        // Discs are never staged from an archive, so they are not in that list.
+        system
+            .eq_ignore_ascii_case("Sony - PlayStation")
+            .then_some("psx")
+    })?;
+    crate::canonical_platform_for_alias(hint)
+}
+
+/// RetroArch's name for a core on Explore's fixed list, which is also the
+/// name of its cheat folder.
+pub(crate) fn cheat_folder(core: &str) -> Option<&'static str> {
+    SYSTEMS
+        .iter()
+        .find(|s| s.core == core)
+        .map(|s| s.cheat_folder)
+}
+
 /// Checks the exact ROM and core, then builds the disposable session and the
 /// command that starts it. Starts nothing.
 pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
@@ -729,50 +818,7 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
     let options = core_options_text(&options).map_err(Refusal::Setting)?;
     let bindings = bindings_text(&request.launch.input_bindings)?;
 
-    // The exact ROM, by its complete SHA-1 (N64 in z64 order).
-    let extension = request
-        .rom
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    // An N64 file is recognised by its first bytes; the others by their name,
-    // which the core also goes by (a Game Gear game must stay `.gg`).
-    if !n64 && !system.extensions.contains(&extension.as_str()) {
-        return Err(Refusal::WrongFileType {
-            expected: format!(".{}", system.extensions.join(", .")),
-        });
-    }
-    let (rom, extension, found) = if system.disc {
-        let found = disc_sha1(request.rom).map_err(Refusal::RomUnreadable)?;
-        (None, extension, found)
-    } else {
-        let raw = read_capped(request.rom, MAX_ROM_BYTES).map_err(Refusal::RomUnreadable)?;
-        let (rom, extension) = if n64 {
-            let rom =
-                to_z64(raw).ok_or_else(|| Refusal::RomUnreadable("not an N64 game file".into()))?;
-            (rom, "z64".to_string())
-        } else if is_nes(system.core) {
-            // FCEUmm cannot read a file without its iNES header and says
-            // nothing useful; refuse here in plain words. Mesen takes either.
-            if system.core == NES_CORE && !raw.starts_with(b"NES\x1a") {
-                return Err(Refusal::Setting(
-                    "This copy of the game has no iNES header, which the FCEUmm core needs. \
-                     Use a headered copy, or an exhibit made for the Mesen core."
-                        .into(),
-                ));
-            }
-            // The session's copy is always `.nes`, whatever the library calls it.
-            (raw, "nes".to_string())
-        } else {
-            (raw, extension)
-        };
-        let found = game_sha1(system.core, &rom);
-        (Some(rom), extension, found)
-    };
-    if found != request.launch.rom_sha1.trim().to_ascii_lowercase() {
-        return Err(Refusal::RomMismatch { found });
-    }
+    let (rom, extension) = read_exact_game(system, request.launch, request.rom)?;
     // Another build of the core may be tried: the session is disposable and
     // the player is told. Only a saved starting point needs the very build.
     let core = read_capped(request.core, MAX_CORE_BYTES).map_err(Refusal::CoreUnreadable)?;
@@ -1014,6 +1060,32 @@ mod tests {
         assert_ne!(game_sha1("snes9x_libretro", &headered), bare);
         headered[20] ^= 1;
         assert_ne!(game_sha1(NES_CORE, &headered), bare);
+    }
+
+    /// The discoveries list names some NES games by the whole file and others by
+    /// the file without its header; both are the exact game, another is not.
+    #[test]
+    fn a_nes_recipe_may_name_the_file_with_or_without_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Game.nes");
+        let mut file = b"NES\x1a".to_vec();
+        file.extend_from_slice(&[7u8; 76]);
+        std::fs::write(&game, &file).unwrap();
+        for (core, folder) in [(NES_CORE, "FCEUmm"), (MESEN_CORE, "Mesen")] {
+            for named in [&file[..], &file[16..]] {
+                let recipe = serde_json::json!({
+                    "core": core,
+                    "rom_sha1": hex(&Sha1::digest(named)),
+                });
+                let launch: KnownLaunch = serde_json::from_value(recipe).unwrap();
+                let found = cheat_folder_for_exact_game(&launch, &game);
+                assert_eq!(found, Ok(folder));
+                std::fs::write(&game, [&file[..], b"!"].concat()).unwrap();
+                let other = cheat_folder_for_exact_game(&launch, &game);
+                assert!(matches!(other, Err(Refusal::RomMismatch { .. })));
+                std::fs::write(&game, &file).unwrap();
+            }
+        }
     }
 
     #[test]

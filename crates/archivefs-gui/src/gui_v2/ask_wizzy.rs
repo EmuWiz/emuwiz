@@ -322,10 +322,22 @@ fn usable(
         })
 }
 
+/// The prompt the person reviews: the question plus Mr Wizzy's verified facts
+/// that fit it, so the model answers from them or says it does not know. Pure
+/// and offline; the person still sees exactly this text before anything is sent.
+fn grounded_prompt(redactor: &AiRedactor, page: &str, page_id: &str, question: &str) -> String {
+    let ctx = facts::PageContext {
+        page_id,
+        ..Default::default()
+    };
+    let known = facts::grounding(&ctx, question, 4);
+    ask_ai::redacted_prompt_with_facts(redactor, page, question, &known)
+}
+
 /// The optional AI part of the window. Nothing is sent until the person has
 /// seen the redacted text and pressed Send; it is advice only and can be
 /// cancelled.
-fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox) {
+fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, page_id: &str, shared: &AiBox) {
     let ctx = ui.ctx().clone();
     let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
     let state = &mut *guard;
@@ -347,9 +359,10 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
                 .clicked()
             {
                 let redactor = AiRedactor::for_current_user();
-                next = Some(Phase::Review(ask_ai::redacted_prompt(
+                next = Some(Phase::Review(grounded_prompt(
                     &redactor,
                     page,
+                    page_id,
                     &state.input,
                 )));
             }
@@ -718,7 +731,7 @@ impl App {
                             self.show_game_doctor_open(ui, game);
                         }
                         if let Some(provider) = &provider {
-                            ai_section(ui, provider, page_label, &ai_box);
+                            ai_section(ui, provider, page_label, page.unwrap_or(""), &ai_box);
                         } else if ai_known_missing {
                             ui.separator();
                             ui.label(if not_local {
@@ -750,6 +763,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_with_no_matching_fact_is_told_to_say_it_does_not_know() {
+        let redactor = AiRedactor::for_current_user();
+        let prompt = grounded_prompt(&redactor, "Cheats", "cheats", "zxqv plorf wibble");
+        assert!(prompt.contains("I don't know that yet"), "{prompt}");
+        assert!(prompt.contains("zxqv plorf wibble"));
+        // A question the facts cover carries a fact and the same rule.
+        let known = grounded_prompt(&redactor, "Cheats", "cheats", "Are cheats safe to use?");
+        assert!(known.contains("I don't know that yet"));
+        assert!(known.contains("- "), "{known}");
+    }
 
     #[test]
     fn the_start_question_is_offered_only_on_a_game_page() {
