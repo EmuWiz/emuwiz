@@ -23,7 +23,31 @@ use std::path::{Path, PathBuf};
 /// An observer that always gives the same answer.
 pub(super) struct Fixed(pub InUse);
 
+/// `Fixed` stands for a save on storage with a kernel lease (ext4 and the
+/// like): its copies are watched, so a closed answer gives a verified copy.
 impl InUseObserver for Fixed {
+    fn observe(&self, _: &str, _: &Path) -> InUse {
+        self.0
+    }
+    fn guard<'a>(&'a self, _: &'a str, _: &'a Path) -> Box<dyn super::store::CopyGuard + 'a> {
+        Box::new(Watched(self.0))
+    }
+}
+
+struct Watched(InUse);
+impl super::store::CopyGuard for Watched {
+    fn state(&self) -> InUse {
+        self.0
+    }
+    fn kernel_watched(&self) -> bool {
+        true
+    }
+}
+
+/// The same answer on storage without a kernel lease (network, FUSE,
+/// overlay, ZFS): closure rests on looking alone.
+pub(super) struct Unwatched(pub InUse);
+impl InUseObserver for Unwatched {
     fn observe(&self, _: &str, _: &Path) -> InUse {
         self.0
     }
@@ -85,6 +109,34 @@ pub(super) struct Bench {
 impl Bench {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::open(&dir.path().join("store")).unwrap();
+        fs::create_dir(dir.path().join("saves")).unwrap();
+        Self { dir, store }
+    }
+
+    /// A bench in a folder where the kernel grants leases: the usual
+    /// temporary folder, else /dev/shm. Fails (never skips) when neither
+    /// does, so a lease test cannot pass without a lease.
+    pub fn leasable() -> Self {
+        use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+        let grants = |dir: &Path| {
+            let probe = dir.join("lease-probe");
+            fs::write(&probe, b"x").unwrap();
+            let held = matches!(
+                CardWriteLease::acquire(&probe, None),
+                CardLeaseAttempt::Held(_)
+            );
+            fs::remove_file(&probe).unwrap();
+            held
+        };
+        let dir = [
+            tempfile::tempdir().ok(),
+            tempfile::tempdir_in("/dev/shm").ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|dir| grants(dir.path()))
+        .expect("this test needs a folder where the kernel grants file leases");
         let store = SnapshotStore::open(&dir.path().join("store")).unwrap();
         fs::create_dir(dir.path().join("saves")).unwrap();
         Self { dir, store }

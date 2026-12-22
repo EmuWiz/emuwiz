@@ -88,6 +88,10 @@ fn load_saved() -> BTreeMap<String, Choice> {
 /// Every saved choice, keyed by lower-case emulator id.
 #[must_use]
 pub fn all() -> BTreeMap<String, Choice> {
+    #[cfg(test)]
+    if let Some(choices) = TEST_CHOICES.with(|choices| choices.borrow().clone()) {
+        return choices;
+    }
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -116,18 +120,176 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
 /// usable ones (it was uninstalled or moved), every item is returned and the
 /// adapter's own selection rules apply, exactly as before; the player's
 /// choice is never silently replaced by a guess while it still exists.
+///
+/// Only for finders that never report a Flatpak; a finder that does uses
+/// [`prefer_chosen_installation`], or a saved Flatpak choice is ignored.
 #[must_use]
 pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -> &Path) -> Vec<T> {
+    if ignoring_choices() {
+        return items;
+    }
     let Some(chosen) = chosen_program(emulator_id) else {
         return items;
     };
-    if !items.iter().any(|item| path_of(item) == chosen) {
+    if !items
+        .iter()
+        .any(|item| same_program(&chosen, path_of(item)))
+    {
         return items;
     }
     items
         .into_iter()
-        .filter(|item| path_of(item) == chosen)
+        .filter(|item| same_program(&chosen, path_of(item)))
         .collect()
+}
+
+/// How a finder identifies one installation it found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found<'a> {
+    /// A program file: native, AppImage or portable.
+    Program(&'a Path),
+    /// A Flatpak, by its application id.
+    Flatpak(&'a str),
+}
+
+impl Choice {
+    fn is(&self, found: Found<'_>) -> bool {
+        match (self, found) {
+            (Self::Path { path }, Found::Program(program)) => same_program(path, program),
+            (Self::Flatpak { app_id }, Found::Flatpak(found)) => app_id == found,
+            _ => false,
+        }
+    }
+}
+
+/// [`prefer_chosen`] for finders that report Flatpaks too: a saved Flatpak
+/// choice keeps only that Flatpak, a saved program keeps only that program.
+/// With no choice every item is returned and the adapter's own rules apply.
+///
+/// A saved choice that is not among `items` (the program was removed, or the
+/// `flatpak` program is missing) returns nothing: Play refuses instead of
+/// silently starting a different copy, which may keep different saves and
+/// settings. Emulator Setup then says the chosen installation can no longer
+/// be found and offers to choose again or forget the choice.
+#[must_use]
+pub fn prefer_chosen_installation<T>(
+    emulator_id: &str,
+    items: Vec<T>,
+    found: impl Fn(&T) -> Found<'_>,
+) -> Vec<T> {
+    if ignoring_choices() {
+        return items;
+    }
+    let Some(chosen) = get(emulator_id) else {
+        return items;
+    };
+    items
+        .into_iter()
+        .filter(|item| chosen.is(found(item)))
+        .collect()
+}
+
+thread_local! {
+    static IGNORE_CHOICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn ignoring_choices() -> bool {
+    IGNORE_CHOICES.with(std::cell::Cell::get)
+}
+
+/// Runs `work` with every finder on this thread reporting all the
+/// installations it finds, whatever the player chose. Emulator Setup checks
+/// each copy this way, so a copy that is not the chosen one can still be
+/// chosen instead (Play keeps using the choice).
+pub fn without_choice<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IGNORE_CHOICES.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(IGNORE_CHOICES.with(|flag| flag.replace(true)));
+    work()
+}
+
+/// Whether `found` is the program the player chose: the same path, or the
+/// same file reached another way (`/bin/x` and `/usr/bin/x` on a merged
+/// system). A chosen path that has itself become a link is never matched
+/// through that link, so a different program is never taken for it.
+#[must_use]
+pub fn same_program(chosen: &Path, found: &Path) -> bool {
+    if chosen == found {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(own) = std::fs::symlink_metadata(chosen) else {
+            return false;
+        };
+        if own.file_type().is_symlink() {
+            return false;
+        }
+        match (std::fs::metadata(chosen), std::fs::metadata(found)) {
+            (Ok(a), Ok(b)) => a.is_file() && a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Why the installation the player chose for an emulator cannot be used,
+/// when Play has nothing it may start for that emulator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChosenCopyProblem {
+    /// The chosen program or Flatpak is not there any more.
+    Gone,
+    /// The folder or drive holding the chosen program is not available (an
+    /// unplugged drive): the choice is kept for when it returns.
+    PlaceUnavailable { folder: PathBuf },
+}
+
+/// The reason, if any, that `emulator_id`'s saved choice explains Play
+/// having nothing to start. `None` when nothing is chosen, or the chosen
+/// copy is still there (Play's own refusal then speaks for itself).
+#[must_use]
+pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
+    match get(emulator_id)? {
+        Choice::Path { path } => {
+            if path.is_file() {
+                return None;
+            }
+            match path.parent() {
+                Some(folder) if !folder.is_dir() => Some(ChosenCopyProblem::PlaceUnavailable {
+                    folder: folder.to_path_buf(),
+                }),
+                _ => Some(ChosenCopyProblem::Gone),
+            }
+        }
+        Choice::Flatpak { app_id } => {
+            let roots = crate::launch::installation_known::KnownInstallRoots::from_environment()?;
+            crate::launch::installation_known::resolve_flatpak_launch(&app_id, &roots)
+                .is_err()
+                .then_some(ChosenCopyProblem::Gone)
+        }
+    }
+}
+
+/// A finder's [`Found`] for an installation described by `launch`.
+#[must_use]
+pub fn found_by_launch<'a>(
+    path: &'a Path,
+    launch: &'a crate::launch::installation::LaunchInstallation,
+) -> Found<'a> {
+    match launch {
+        crate::launch::installation::LaunchInstallation::Flatpak { app_id } => {
+            Found::Flatpak(app_id)
+        }
+        _ => Found::Program(path),
+    }
 }
 
 /// Saves (or, for `None`, clears) the choice for one emulator.
@@ -155,16 +317,25 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// A test's choices belong to its own thread: a choice one test sets (a gone
+// program, say, which now hides every copy) never reaches a test running
+// beside it, and no test reads the real choices file once it has set one.
+#[cfg(test)]
+thread_local! {
+    static TEST_CHOICES: std::cell::RefCell<Option<BTreeMap<String, Choice>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 pub(crate) fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let choices = cache.get_or_insert_with(BTreeMap::new);
-    match choice {
-        Some(choice) => choices.insert(key(emulator_id), choice),
-        None => choices.remove(&key(emulator_id)),
-    };
+    TEST_CHOICES.with(|choices| {
+        let mut choices = choices.borrow_mut();
+        let choices = choices.get_or_insert_with(BTreeMap::new);
+        match choice {
+            Some(choice) => choices.insert(key(emulator_id), choice),
+            None => choices.remove(&key(emulator_id)),
+        };
+    });
 }
 
 #[cfg(test)]
@@ -310,6 +481,49 @@ mod tests {
     }
 
     #[test]
+    fn a_flatpak_choice_keeps_only_that_flatpak_and_a_missing_one_keeps_nothing() {
+        let _guard = test_guard();
+        let items = [
+            Found::Program(Path::new("/usr/bin/pcsx2")),
+            Found::Flatpak("net.pcsx2.PCSX2"),
+            Found::Flatpak("org.other.Other"),
+        ];
+        set_in_memory_for_test(
+            "PCSX2",
+            Some(Choice::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            }),
+        );
+        let kept = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
+        set_in_memory_for_test(
+            "PCSX2",
+            Some(Choice::Flatpak {
+                app_id: "net.pcsx2.Gone".into(),
+            }),
+        );
+        let gone = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
+        set_in_memory_for_test("PCSX2", None);
+        let unchosen = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
+        assert_eq!(kept, vec![Found::Flatpak("net.pcsx2.PCSX2")]);
+        // A chosen copy that has gone never lets another copy start.
+        assert!(gone.is_empty());
+        // Emulator Setup sees every copy, whatever is chosen.
+        set_in_memory_for_test(
+            "PCSX2",
+            Some(Choice::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            }),
+        );
+        let setup =
+            without_choice(|| prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item));
+        let after = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
+        set_in_memory_for_test("PCSX2", None);
+        assert_eq!(setup, items.to_vec());
+        assert_eq!(after, vec![Found::Flatpak("net.pcsx2.PCSX2")]);
+        assert_eq!(unchosen, items.to_vec());
+    }
+
+    #[test]
     fn choices_round_trip_through_the_file() {
         let directory = std::env::temp_dir().join(format!(
             "emuwiz-install-choice-{}-{}",
@@ -332,5 +546,37 @@ mod tests {
         save_at(&file, &choices).unwrap();
         assert_eq!(load_at(&file), choices);
         assert!(load_at(&directory.join("missing.json")).is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod same_program_tests {
+    use super::same_program;
+
+    #[test]
+    fn the_same_file_by_another_path_matches_but_a_link_never_stands_in() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let real = folder.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let program = real.join("emu");
+        std::fs::write(&program, b"x").unwrap();
+        let other = real.join("other");
+        std::fs::write(&other, b"y").unwrap();
+        // A merged /bin -> /usr/bin: a folder link, same file.
+        let merged = folder.path().join("merged");
+        std::os::unix::fs::symlink(&real, &merged).unwrap();
+        assert!(same_program(&merged.join("emu"), &program));
+        // A chosen file that has become a link to another program.
+        let chosen = folder.path().join("chosen");
+        std::os::unix::fs::symlink(&other, &chosen).unwrap();
+        assert!(!same_program(&chosen, &other));
+        assert!(!same_program(&program, &other));
+        // A working choice today: a stable link to a versioned AppImage,
+        // reported by the finder as that link, still matches.
+        let versioned = real.join("Emu-1.2.3-x86_64.AppImage");
+        std::fs::write(&versioned, b"z").unwrap();
+        let stable = folder.path().join("Emu.AppImage");
+        std::os::unix::fs::symlink(&versioned, &stable).unwrap();
+        assert!(same_program(&stable, &stable));
     }
 }
