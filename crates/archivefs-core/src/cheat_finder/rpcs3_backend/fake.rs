@@ -35,6 +35,10 @@ impl Fake {
     }
 
     fn command(&mut self, text: &str) {
+        if self.closed {
+            // The connection is gone: nothing is answered.
+            return;
+        }
         self.pending.push_back(b'+');
         if self.lose_reply_to.is_some_and(|p| text.starts_with(p)) {
             return;
