@@ -26,13 +26,14 @@ use serde_json::Value as Json;
 
 #[path = "cheat_finder_page/launch.rs"]
 pub(super) mod launch;
-#[path = "cheat_finder_page/xemu.rs"]
+#[path = "cheat_finder_page/ps3.rs"]
 pub(super) mod ps3;
 #[path = "cheat_finder_page/screens.rs"]
 pub(super) mod screens;
 #[cfg(test)]
 #[path = "cheat_finder_page/tests.rs"]
 mod tests;
+#[path = "cheat_finder_page/xemu.rs"]
 pub(super) mod xemu;
 
 /// The candidates screen opens at or below this many places.
