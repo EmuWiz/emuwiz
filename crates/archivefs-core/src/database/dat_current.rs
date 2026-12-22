@@ -291,14 +291,17 @@ pub(super) fn verified_content_sha1(
 }
 
 /// The SHA-256 of the game's own bytes, by the rules of `verified_content_sha1`.
-pub(super) fn verified_content_sha256(
+pub(crate) fn verified_content_sha256(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
 ) -> Option<String> {
     verified_content_hash(saved, "SHA-256", saved.audited_hashes.sha256.as_ref())
 }
 
-/// A checksum of the game itself: the file's own when it is not inside an
-/// archive, else the one matched catalogue entry's (never the archive's).
+/// A checksum of the game itself, never an archive's. For a game inside an
+/// archive: the one matched catalogue entry's. For a loose file: its own
+/// audited value, else the one matched entry's, but the entry's only when
+/// the match itself was on SHA-1 or SHA-256; a match on MD5 or CRC32 does
+/// not let a stronger checksum stand for bytes no one hashed that way.
 fn verified_content_hash(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     name: &str,
@@ -312,6 +315,7 @@ fn verified_content_hash(
     // file matched exactly (header matches are excluded above), or the one
     // member inside an archive. A loose file's own audited hash comes first;
     // the audit need not have computed every algorithm the entry lists.
+    let strong_match = matches!(algorithm, "SHA-1" | "SHA-256");
     let entry = || match saved.matched_entries.as_slice() {
         [entry] => (entry.checksums.iter())
             .find(|(label, _)| label.eq_ignore_ascii_case(name))
@@ -319,7 +323,8 @@ fn verified_content_hash(
         _ => None,
     };
     let value = if saved.archive_member.is_none() {
-        own.cloned().or_else(entry)
+        own.cloned()
+            .or_else(|| if strong_match { entry() } else { None })
     } else {
         entry()
     };
