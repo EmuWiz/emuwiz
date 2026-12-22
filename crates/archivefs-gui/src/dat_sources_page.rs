@@ -13827,41 +13827,8 @@ fn show_toolbar(
             }
         }
 
-        if let Some(row) = view
-            .last_import
-            .as_deref()
-            .and_then(|id| view.rows.iter().find(|row| row.id == id))
-        {
-            ui.add_space(6.0);
-            ui.push_id("last_import", |ui| {
-                if row.catalogue_use == CatalogueUse::InUse && !row.use_unsaved {
-                    ui.label(format!(
-                        "\u{201c}{}\u{201d} is now used for {}.",
-                        row.display_name,
-                        row.platform_display.as_deref().unwrap_or("its system"),
-                    ));
-                    return;
-                }
-                ui.label(format!(
-                    "\u{201c}{}\u{201d} was imported.",
-                    row.display_name
-                ));
-                if let Some(Err(error)) = &view.platform_assignment {
-                    ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
-                }
-                // Saved in the same press: nothing else is waiting for Save.
-                if let Some(chosen) = show_platform_control(ui, row, ui_state) {
-                    action = Some(match chosen {
-                        DatSourcesPageAction::SetPlatform {
-                            id,
-                            platform: Some(platform),
-                        } if !view.dirty && row.platform_id.is_none() => {
-                            DatSourcesPageAction::AssignPlatformNow { id, platform }
-                        }
-                        other => other,
-                    });
-                }
-            });
+        if let Some(chosen) = show_last_import(ui, view, ui_state) {
+            action = Some(chosen);
         }
 
         if let Some(chosen) = put_back::show_put_back(ui, view) {
@@ -13876,6 +13843,48 @@ fn show_toolbar(
         });
     });
     action
+}
+
+/// What became of the catalogue just imported: in use for its system, or the
+/// question which system it is for, on the page where it was imported.
+fn show_last_import(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let row = view
+        .last_import
+        .as_deref()
+        .and_then(|id| view.rows.iter().find(|row| row.id == id))?;
+    ui.add_space(6.0);
+    ui.push_id("last_import", |ui| {
+        if row.catalogue_use == CatalogueUse::InUse && !row.use_unsaved {
+            ui.label(format!(
+                "\u{201c}{}\u{201d} is now used for {}.",
+                row.display_name,
+                row.platform_display.as_deref().unwrap_or("its system"),
+            ));
+            return None;
+        }
+        ui.label(format!(
+            "\u{201c}{}\u{201d} was imported.",
+            row.display_name
+        ));
+        if let Some(Err(error)) = &view.platform_assignment {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+        }
+        // Saved in the same press: nothing else is waiting for Save.
+        show_platform_control(ui, row, ui_state).map(|chosen| match chosen {
+            DatSourcesPageAction::SetPlatform {
+                id,
+                platform: Some(platform),
+            } if !view.dirty && row.platform_id.is_none() => {
+                DatSourcesPageAction::AssignPlatformNow { id, platform }
+            }
+            other => other,
+        })
+    })
+    .inner
 }
 
 /// The final tally banner for the last completed (or cancelled) "Validate

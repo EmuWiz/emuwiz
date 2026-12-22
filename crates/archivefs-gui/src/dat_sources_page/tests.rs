@@ -1173,6 +1173,74 @@ fn an_imported_homebrew_list_asks_for_its_system_and_is_used_once_chosen() {
     assert!(!rendered_text_contains(&output, "Choose its system"));
 }
 
+/// A list whose header names one system is used for it, and identification is
+/// told, with no step after choosing the file.
+#[test]
+fn an_imported_list_with_a_clear_system_is_used_by_itself() {
+    let fixture = Fixture::new();
+    fixture.write("config/auto_catalogues.json", "{\"enabled\": true}");
+    // Only a header with TOSEC's homepage makes the system certain.
+    let signed = TOSEC_AMIGA_FLOPPY
+        .replace(
+            "<author>TOSEC</author>",
+            "<author>TOSEC</author><homepage>TOSEC</homepage>",
+        )
+        .replace("Amiga - Games - Floppy", "Commodore Amiga - Games - [ADF]");
+    let dat = fixture.write("amiga.dat", &signed);
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
+    run_to_completion(&mut page);
+    let imported = page.identity_enrichment_generation();
+    let deadline = Instant::now() + JOB_TIMEOUT;
+    while page.view().rows[0].catalogue_use != CatalogueUse::InUse {
+        assert!(Instant::now() < deadline, "no system was set");
+        page.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let view = page.view();
+    assert!(!view.dirty);
+    assert_eq!(page.saved.entries()[0].platform.as_deref(), Some("Amiga"));
+    assert!(page.identity_enrichment_generation() > imported);
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, "is now used for"));
+}
+
+/// Imported from Check My Games, the question is asked there, not only on the
+/// DATs page.
+#[test]
+fn an_import_from_check_my_games_asks_for_the_system_on_that_page() {
+    let fixture = Fixture::new();
+    let dat = fixture.write(
+        "gb.dat",
+        &LOGIQX.replace(
+            "Test No-Intro Collection",
+            "Nintendo Game Boy - Homebrew - Games",
+        ),
+    );
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportVerificationData { path: dat });
+    run_to_completion(&mut page);
+    let show = |view: &DatSourcesPageView| {
+        let mut ui_state = DatSourcesPageUi::default();
+        egui::Context::default().run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let _ =
+                    simple::show_with_inputs(ui, view, &mut ui_state, None, TrustedRoots::none());
+            });
+        })
+    };
+    let output = show(&page.view());
+    for text in ["was imported.", "Choose its system"] {
+        assert!(rendered_text_contains(&output, text), "missing {text}");
+    }
+    page.apply(DatSourcesPageAction::AssignPlatformNow {
+        id: "gb".into(),
+        platform: "Game Boy".into(),
+    });
+    let output = show(&page.view());
+    assert!(rendered_text_contains(&output, "is now used for"));
+}
+
 /// The after-run of dev.10.4 imported a list and nothing looked at the games
 /// again until EmuWiz was restarted: only pack imports asked for it. Each
 /// saved change now asks exactly once, and an unchanged save never does.
