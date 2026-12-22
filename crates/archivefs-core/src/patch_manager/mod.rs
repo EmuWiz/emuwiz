@@ -169,6 +169,7 @@ mod launch_memory;
 mod scummvm_trainer;
 mod shared_preview;
 mod shared_transaction;
+mod snes9x_cht;
 mod snes9x_local;
 mod staging_job;
 mod stella_local;
