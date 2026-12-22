@@ -216,6 +216,27 @@ impl<S: Read + Write> Rpcs3Backend<S> {
         Ok(before)
     }
 
+    /// Runs `with` on the stopped game and leaves it as it was found. If the
+    /// game cannot be stopped it is told to run again before the error is
+    /// returned.
+    fn stopped<T>(
+        &mut self,
+        with: impl FnOnce(&mut Self) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let ran = self.gdb.is_running();
+        if let Err(e) = self.gdb.interrupt() {
+            if ran {
+                let _ = self.gdb.resume();
+            }
+            return Err(e);
+        }
+        let out = with(self);
+        if ran {
+            self.gdb.resume()?;
+        }
+        out
+    }
+
     /// Whether the byte at `addr` exists now.
     fn mapped(&mut self, addr: u64) -> Result<bool, BackendError> {
         match self.gdb.read_memory(addr, 1) {
