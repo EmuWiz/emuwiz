@@ -462,8 +462,8 @@ fn asking_for_a_list_whose_file_is_gone_says_so() {
 fn asking_for_a_list_that_does_not_fit_says_why_and_adds_nothing() {
     let setup = Setup::new();
     let fake = Fake::default();
-    setup.run(&["hdm"], &fake);
-    let report = setup.ask(&["hdm"], &fake);
+    setup.run(&["d88"], &fake);
+    let report = setup.ask(&["d88"], &fake);
     assert!(report.added.is_empty());
     assert_eq!(report.declined.len(), 1, "{report:?}");
     assert_eq!(setup.ask(&[], &fake).problems.len(), 1);
