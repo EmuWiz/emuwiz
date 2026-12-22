@@ -315,8 +315,7 @@ pub fn analyze_for(spec: &PadSpec, global: Option<&str>) -> Result<PadStatus, St
     } else {
         PadVerdict::Partial
     };
-    let keyboard_kept =
-        verdict == PadVerdict::Controller && kinds.iter().any(|k| *k == BindingKind::Keyboard);
+    let keyboard_kept = verdict == PadVerdict::Controller && kinds.contains(&BindingKind::Keyboard);
     Ok(PadStatus {
         pad_type,
         rows,
