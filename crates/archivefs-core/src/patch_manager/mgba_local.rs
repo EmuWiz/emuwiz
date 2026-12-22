@@ -206,10 +206,7 @@ fn profile(
     let config = config_path.as_ref().map(|p| inspect_config(p));
     let matching: Vec<_> = all
         .iter()
-        .filter(|e| {
-            e.installation_type == installation_type
-                || installation_type == MgbaInstallationType::Explicit
-        })
+        .filter(|e| binds(installation_type, e, all))
         .cloned()
         .collect();
     let eligible = !matching.is_empty() && config.as_ref().is_none_or(|c| c.readable);
@@ -231,6 +228,30 @@ fn profile(
         executable_candidates: matching,
         config,
     }
+}
+
+/// Whether `exe` starts with a profile of `profile_type`. An executable the
+/// player named (an AppImage chosen in Emulator Setup, say) that has no
+/// `portable.ini` beside it keeps its settings in `~/.config/mgba`, exactly as
+/// an installed `mgba` does, so it serves the native profile; when there is
+/// one, it is used there instead of an `mgba` found on PATH, because it is
+/// the one the player chose.
+fn binds(profile_type: MgbaInstallationType, exe: &MgbaExecutable, all: &[MgbaExecutable]) -> bool {
+    let named_shared = |e: &MgbaExecutable| {
+        e.installation_type == MgbaInstallationType::Explicit && !portable_beside(&e.path)
+    };
+    match profile_type {
+        MgbaInstallationType::Explicit => true,
+        MgbaInstallationType::Native if all.iter().any(named_shared) => named_shared(exe),
+        _ => exe.installation_type == profile_type,
+    }
+}
+
+/// mGBA's portable mode: a `portable.ini` beside the program.
+fn portable_beside(program: &Path) -> bool {
+    program
+        .parent()
+        .is_some_and(|folder| folder.join("portable.ini").exists())
 }
 
 pub fn discover_mgba_profiles(roots: &MgbaProfileDiscoveryRoots) -> MgbaProfileDiscovery {
@@ -322,10 +343,7 @@ pub fn resolve_mgba_native_launch_binding(
     let valid: Vec<_> = profile
         .executable_candidates
         .iter()
-        .filter(|e| {
-            e.installation_type == profile.installation_type
-                || profile.installation_type == MgbaInstallationType::Explicit
-        })
+        .filter(|e| binds(profile.installation_type, e, &profile.executable_candidates))
         .filter(|e| executable(&e.path))
         .collect();
     match valid.as_slice() {
@@ -391,6 +409,59 @@ mod tests {
             MgbaBiosState::PresentUnverified
         );
         assert!(resolve_mgba_native_launch_binding(p).is_ok());
+    }
+
+    /// The owner's case: an mGBA AppImage named as the program (no
+    /// `portable.ini` beside it) uses `~/.config/mgba`, so Play starts that
+    /// AppImage with the native profile. With `portable.ini` beside it, it
+    /// keeps its own settings and is not bound to `~/.config/mgba`.
+    #[test]
+    fn a_named_appimage_without_portable_ini_serves_the_native_profile() {
+        let d = tempdir().unwrap();
+        let config = d.path().join("config");
+        fs::create_dir_all(config.join("mgba")).unwrap();
+        let apps = d.path().join("Applications/mGBA");
+        fs::create_dir_all(&apps).unwrap();
+        let appimage = apps.join("mGBA.AppImage");
+        fs::write(&appimage, b"x").unwrap();
+        #[cfg(unix)]
+        mark_exec(&appimage);
+        let roots = MgbaProfileDiscoveryRoots {
+            home: d.path().into(),
+            xdg_config_home: config.clone(),
+            explicit_configuration_roots: vec![],
+            portable_configuration_roots: vec![],
+            explicit_executables: vec![appimage.clone()],
+            known_version_outputs: BTreeMap::new(),
+        };
+        let native = |roots: &MgbaProfileDiscoveryRoots| {
+            discover_mgba_profiles(roots)
+                .profiles
+                .into_iter()
+                .find(|p| p.installation_type == MgbaInstallationType::Native)
+                .expect("the native profile is listed")
+        };
+        let profile = native(&roots);
+        assert!(profile.eligible, "{profile:?}");
+        assert_eq!(
+            resolve_mgba_native_launch_binding(&profile).map(|b| b.executable),
+            Ok(appimage.clone())
+        );
+
+        fs::write(apps.join("portable.ini"), b"").unwrap();
+        let profile = native(&roots);
+        assert!(
+            !profile
+                .executable_candidates
+                .iter()
+                .any(|e| e.path == appimage
+                    && binds(
+                        MgbaInstallationType::Native,
+                        e,
+                        &profile.executable_candidates
+                    )),
+            "{profile:?}"
+        );
     }
 }
 
