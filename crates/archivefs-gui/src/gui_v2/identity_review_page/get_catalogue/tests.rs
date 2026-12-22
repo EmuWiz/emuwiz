@@ -14,7 +14,14 @@ fn page(platform: &str, data_missing: bool) -> (egui::Context, App) {
 }
 
 fn shown(context: &egui::Context, app: &mut App) -> String {
-    text(&frame(context, app, [1280.0, 900.0])).join("\n")
+    text(&frame(context, app, [1280.0, 1400.0])).join("\n")
+}
+
+/// Hands the ended check's answer to the page, which then reads the game's
+/// saved record again; that is done at once, without a worker or a database.
+fn take_answer(context: &egui::Context, app: &mut App) {
+    app.poll_get_catalogue(context);
+    app.review.knowledge_for = Some(1);
 }
 
 /// The one system whose list EmuWiz may download itself today.
@@ -99,7 +106,7 @@ fn a_check_that_saved_no_answer_says_why() {
         let (context, mut app) = page("SNES", false);
         let target = Target::of(&app.library.games[0]);
         app.game_dat_check = Check::ended_by_itself(target, stage);
-        app.poll_get_catalogue(&context);
+        take_answer(&context, &mut app);
         let strings = shown(&context, &mut app);
         assert!(strings.contains(said), "{said}: {strings}");
         assert!(strings.contains(CHECK_NOW), "{strings}");
@@ -188,7 +195,7 @@ fn check(context: &egui::Context, app: &mut App, lists: &[Listed]) {
         app.game_dat_check.poll();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    app.poll_get_catalogue(context);
+    take_answer(context, app);
 }
 
 const GAME_BOY: Listed = ("my-list.dat", "My list", Some("Game Boy"), true);
