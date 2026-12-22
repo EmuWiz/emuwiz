@@ -2934,16 +2934,30 @@ fn audit_archives(
         if is_lha_path(path) && lha_provider.is_none() {
             lha_provider = Some(LhaProvider::discover(LHA_DISCOVERY_TIMEOUT));
         }
-        let identity_before = crate::dat::rename_apply::capture_identity(path).ok();
-        let mut source = match open_archive_source(
-            path,
-            trusted,
-            ArchiveLimits::default(),
-            cancel,
-            rar_provider.as_ref(),
-            lha_provider.as_ref(),
-        ) {
-            Ok(source) => source,
+        let identity_before = super::archive_reads::identity(path);
+        // Another catalogue of this screening had the same content unpacked.
+        let recalled = identity_before
+            .as_ref()
+            .and_then(|identity| super::archive_reads::recall(path, identity));
+        let unpacked = match recalled {
+            Some(kept) => Ok((kept, true)),
+            None => open_archive_source(
+                path,
+                trusted,
+                ArchiveLimits::default(),
+                cancel,
+                rar_provider.as_ref(),
+                lha_provider.as_ref(),
+            )
+            .map(|mut source| {
+                #[cfg(test)]
+                super::archive_reads::UNPACKED.with(|count| count.set(count.get() + 1));
+                let pass = source.verify_all(cancel, &mut run_budget);
+                ((source.archive_format(), pass), false)
+            }),
+        };
+        let ((format, mut pass), was_recalled) = match unpacked {
+            Ok(unpacked) => unpacked,
             Err(ArchiveMemberSourceError::Cancelled) => return Err(DatAuditError::Cancelled),
             Err(error) => {
                 archives.push(DatArchiveAudit {
@@ -2963,17 +2977,27 @@ fn audit_archives(
             }
         };
 
-        let mut pass = source.verify_all(cancel, &mut run_budget);
-        let identity_after = crate::dat::rename_apply::capture_identity(path).ok();
+        // Nothing was read since the proof when the result was recalled.
+        let identity_after = if was_recalled {
+            identity_before.clone()
+        } else {
+            super::archive_reads::identity(path)
+        };
         let stable_outer_identity = identity_before.filter(|before| {
             identity_after
                 .as_ref()
                 .is_some_and(|after| crate::dat::rename_apply::identity_matches(before, after))
         });
-        if stable_outer_identity.is_none() {
-            pass.completion = ArchivePassCompletion::Incomplete {
-                reason: ArchivePassStopReason::OuterFileChanged,
-            };
+        match &stable_outer_identity {
+            Some(identity) if !was_recalled => {
+                super::archive_reads::keep(path, identity, format, &pass);
+            }
+            Some(_) => {}
+            None => {
+                pass.completion = ArchivePassCompletion::Incomplete {
+                    reason: ArchivePassStopReason::OuterFileChanged,
+                };
+            }
         }
         let outer_changed = matches!(
             pass.completion,
@@ -3020,7 +3044,7 @@ fn audit_archives(
         let archive_audit = DatArchiveAudit {
             archive_path: path.clone(),
             outer_identity: stable_outer_identity,
-            format: source.archive_format().to_string(),
+            format: format.to_string(),
             total_members: pass.total_members,
             completion: pass.completion,
             members,
