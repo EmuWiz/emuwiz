@@ -131,9 +131,9 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
         LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
             emulator: (*adapter_id).to_string(),
         },
-        LaunchTarget::RetroArchCore { .. } => PlayInstallation::NotYetShared {
-            emulator: "retroarch".into(),
-        },
+        LaunchTarget::RetroArchCore {
+            profile, core_stem, ..
+        } => retroarch::for_play(*profile, core_stem),
     }
 }
 
@@ -533,6 +533,9 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
         shared_with: Vec::new(),
     }))
 }
+
+#[path = "play_installation_retroarch.rs"]
+mod retroarch;
 
 #[cfg(test)]
 #[path = "play_installation_tests.rs"]

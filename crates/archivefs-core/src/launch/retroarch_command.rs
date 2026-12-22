@@ -216,7 +216,7 @@ fn selected_core<'a>(
     Some(core)
 }
 
-fn executable_paths(profile: &RetroArchProfile) -> Vec<&EncodedPath> {
+pub(crate) fn executable_paths(profile: &RetroArchProfile) -> Vec<&EncodedPath> {
     match profile.profile_kind {
         // The native executable finder has already verified these PATH
         // entries as regular executable files.  Do not supplement them with
@@ -266,7 +266,7 @@ fn flatpak_data_root(profile: &RetroArchProfile) -> Option<PathBuf> {
 /// person's settings name one that exists: the core's own override value if
 /// it sets one, otherwise `retroarch.cfg`'s (the same precedence readiness
 /// warns with). `Err` when it is named but its path is not exact.
-fn configured_save_directory(
+pub(crate) fn configured_save_directory(
     profile: &RetroArchProfile,
     core: &CoreFinding,
     purpose: PathPurpose,
