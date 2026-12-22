@@ -35,10 +35,7 @@ use archivefs_core::{
     save_snapshots::{
         EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveSnapshot, SaveSnapshotCompleteness,
         SaveSnapshotError, SaveSnapshotRequest,
-        history::{
-            create_snapshot_observed, list_snapshots, nearest_existing_directory,
-            snapshot_emulator_use,
-        },
+        history::{nearest_existing_directory, snapshot_emulator_use},
         tree_restore::safety::{FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider},
         verify_snapshot,
     },
@@ -130,7 +127,7 @@ pub(super) fn load_card_history(
     location: &SaveLocation,
     observer: &dyn QuiescenceProvider,
 ) -> CardHistory {
-    let listing = list_snapshots(root);
+    let listing = archivefs_core::save_snapshots::history::list_snapshots_and_checked_copies(root);
     let mut snapshots = listing
         .snapshots
         .into_iter()
@@ -168,7 +165,7 @@ pub(super) fn create_card_snapshot(
 ) -> Result<String, String> {
     let available_space_bytes =
         nearest_existing_directory(root).and_then(|dir| FilesystemSpace.available_bytes(&dir).ok());
-    create_snapshot_observed(
+    archivefs_core::save_snapshots::history::create_snapshot_observed_or_checked_copy(
         StateEmulator::Pcsx2,
         SaveSnapshotRequest {
         location: location.clone(),
@@ -1104,7 +1101,10 @@ pub(super) fn show(
                 .card_restore
                 .paths
                 .as_ref()
-                .map(|paths| paths.snapshot_root.as_path()),
+                .map(|paths| {
+                    archivefs_core::save_snapshots::checked_copy_root_beside(&paths.snapshot_root)
+                })
+                .as_deref(),
         );
         super::save_snapshots::unwatchable_notice(ui, app, reason, &location.path);
     } else if !create_allowed && !busy {

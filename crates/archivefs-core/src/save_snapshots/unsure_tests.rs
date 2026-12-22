@@ -2,7 +2,10 @@
 //! is open (owner 2026-12-22). These pretend the drive is such a drive and
 //! turn kernel leases off for the test's thread, so they mean the same on
 //! every runner.
-use super::history::{create_snapshot_observed, list_snapshots};
+use super::history::{
+    create_snapshot_observed, create_snapshot_observed_or_checked_copy, list_snapshots,
+    list_snapshots_and_checked_copies,
+};
 use super::*;
 use crate::persistent_state_inventory::StateEmulator;
 use crate::save_snapshots::tree_restore::safety::{
@@ -87,16 +90,24 @@ fn snapshot(
     } else {
         SaveArtifactType::Other
     };
-    create_snapshot_observed(emulator, request(save, root, artifact_type), &Scan(scan))
+    // The Create snapshot button's call.
+    create_snapshot_observed_or_checked_copy(
+        emulator,
+        request(save, root, artifact_type),
+        &Scan(scan),
+    )
 }
 
-/// Everything kept under the snapshot store, partial folders included.
+/// Everything kept in either store, partial folders included.
 fn kept(root: &Path) -> Vec<PathBuf> {
-    let game = root.join("game");
-    let Ok(entries) = fs::read_dir(&game) else {
-        return Vec::new();
-    };
-    entries.map(|entry| entry.unwrap().path()).collect()
+    let mut found = Vec::new();
+    for store in [root.to_path_buf(), checked_copy_root_beside(root)] {
+        if let Ok(entries) = fs::read_dir(store.join("game")) {
+            found.extend(entries.map(|entry| entry.unwrap().path()));
+        }
+    }
+    found.sort();
+    found
 }
 
 #[test]
@@ -120,8 +131,12 @@ fn a_save_emuwiz_cannot_watch_is_backed_up_checked_and_marked_for_good() {
         fs::read(made.storage_path.join("files").join("Game.srm")).unwrap(),
         b"battery"
     );
-    // The mark is in the stored manifest, so the list shows it later.
-    let listed = list_snapshots(&root);
+    // Kept in its own store, marked; the Save pages list it from there.
+    assert!(
+        made.storage_path
+            .starts_with(checked_copy_root_beside(&root))
+    );
+    let listed = list_snapshots_and_checked_copies(&root);
     assert_eq!(listed.snapshots.len(), 1);
     assert!(listed.snapshots[0].manifest.made_while_unsure);
     // Only read: the save is unchanged.
@@ -129,7 +144,12 @@ fn a_save_emuwiz_cannot_watch_is_backed_up_checked_and_marked_for_good() {
     // Kept like any snapshot the person made: never automatic, never pruned.
     assert!(!destination::is_automatic(&listed.snapshots[0]));
     assert_eq!(
-        destination::prune(&root, listed.snapshots.clone(), 1, None),
+        destination::prune(
+            &checked_copy_root_beside(&root),
+            listed.snapshots.clone(),
+            1,
+            None
+        ),
         0
     );
     assert_eq!(kept(&root).len(), 1);
@@ -393,7 +413,7 @@ fn a_snapshot_removed_by_hand_leaves_the_others_listed_and_whole() {
     fs::remove_dir_all(&checked.storage_path).unwrap();
     fs::remove_dir_all(half.storage_path.join("files")).unwrap();
 
-    let listed = list_snapshots(&root);
+    let listed = list_snapshots_and_checked_copies(&root);
     let ids: Vec<&str> = listed
         .snapshots
         .iter()
@@ -415,4 +435,171 @@ fn a_snapshot_removed_by_hand_leaves_the_others_listed_and_whole() {
     }
     // The save itself is untouched.
     assert_eq!(fs::read(&save).unwrap(), b"battery");
+}
+
+#[test]
+fn the_listing_every_earlier_version_uses_never_shows_a_checked_copy() {
+    // list_snapshots is unchanged since dev.10.4 (8874c8e7): what it lists
+    // over the snapshot folder is what an older EmuWiz, after a rollback,
+    // and every automatic step (Play with cheats, kept saves) would see.
+    let _drive = Drive::unwatchable(true);
+    let dir = tempdir().unwrap();
+    let save = dir.path().join("Game.srm");
+    fs::write(&save, b"battery").unwrap();
+    let root = dir.path().join("snapshots");
+    let safe = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Closed,
+    )
+    .unwrap();
+    let checked = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .unwrap();
+    let old = list_snapshots(&root);
+    assert_eq!(old.snapshots, vec![safe.clone()]);
+    assert!(old.warnings.is_empty(), "{:?}", old.warnings);
+    assert!(!checked.storage_path.starts_with(&root));
+    let pages = list_snapshots_and_checked_copies(&root);
+    assert_eq!(pages.snapshots.len(), 2);
+}
+
+#[test]
+fn a_snapshot_is_listed_only_from_its_own_kind_of_store() {
+    let _drive = Drive::unwatchable(true);
+    let dir = tempdir().unwrap();
+    let save = dir.path().join("Game.srm");
+    fs::write(&save, b"battery").unwrap();
+    let root = dir.path().join("snapshots");
+    let checked_root = checked_copy_root_beside(&root);
+    let safe = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Closed,
+    )
+    .unwrap();
+    let checked = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .unwrap();
+
+    // Each copied by hand into the other store.
+    let copy_tree = |from: &Path, to: &Path| {
+        fs::create_dir_all(to.join("files")).unwrap();
+        fs::copy(from.join("manifest.json"), to.join("manifest.json")).unwrap();
+        for entry in fs::read_dir(from.join("files")).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), to.join("files").join(entry.file_name())).unwrap();
+        }
+    };
+    copy_tree(
+        &checked.storage_path,
+        &root.join("game").join(&checked.manifest.snapshot_id),
+    );
+    copy_tree(
+        &safe.storage_path,
+        &checked_root.join("game").join(&safe.manifest.snapshot_id),
+    );
+
+    let pages = list_snapshots_and_checked_copies(&root);
+    let kinds: Vec<(PathBuf, bool)> = pages
+        .snapshots
+        .iter()
+        .map(|s| (s.storage_path.clone(), s.manifest.made_while_unsure))
+        .collect();
+    // Exactly the two originals, each from its own store; neither stray.
+    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    assert!(
+        kinds.contains(&(safe.storage_path.clone(), false)),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(checked.storage_path.clone(), true)),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn a_checked_copy_store_that_cannot_be_made_says_why_and_leaves_nothing() {
+    let _drive = Drive::unwatchable(true);
+    let dir = tempdir().unwrap();
+    let save = dir.path().join("Game.srm");
+    fs::write(&save, b"battery").unwrap();
+    let root = dir.path().join("snapshots");
+    // Something that is not a folder where the store would be.
+    fs::write(checked_copy_root_beside(&root), b"not a folder").unwrap();
+    let error = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .expect_err("no store, no checked copy");
+    assert!(
+        error.to_string().contains("save-checked-copies"),
+        "the reason names the folder: {error}"
+    );
+    assert_eq!(
+        fs::read(checked_copy_root_beside(&root)).unwrap(),
+        b"not a folder"
+    );
+    assert!(
+        !root.exists(),
+        "nothing written in the snapshot folder either"
+    );
+    assert_eq!(fs::read(&save).unwrap(), b"battery");
+}
+
+#[test]
+fn a_save_that_cannot_be_read_says_why() {
+    let _drive = Drive::unwatchable(true);
+    let dir = tempdir().unwrap();
+    let save = dir.path().join("SAVEDATA");
+    fs::create_dir_all(&save).unwrap();
+    // A link inside a save is never followed.
+    std::os::unix::fs::symlink("/etc/hostname", save.join("LINK")).unwrap();
+    let root = dir.path().join("snapshots");
+    let error = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .expect_err("refused");
+    assert!(
+        !matches!(error, SaveSnapshotError::SourceChanged(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("could not be read"), "{error}");
+    assert!(kept(&root).is_empty());
+}
+
+#[test]
+fn every_other_snapshot_still_refuses_when_emuwiz_cannot_tell() {
+    // Only the Create snapshot button keeps a checked copy (reviewer A, B1):
+    // the shared create_snapshot_observed every automatic step uses is
+    // exactly as in dev.10.4.
+    let _drive = Drive::unwatchable(true);
+    let dir = tempdir().unwrap();
+    let save = dir.path().join("Game.srm");
+    fs::write(&save, b"battery").unwrap();
+    let root = dir.path().join("snapshots");
+    assert!(matches!(
+        create_snapshot_observed(
+            StateEmulator::RetroArch,
+            request(&save, &root, SaveArtifactType::Other),
+            &Scan(EmulatorQuiescence::Unknown),
+        ),
+        Err(SaveSnapshotError::EmulatorUseUnknown)
+    ));
+    assert!(kept(&root).is_empty());
 }

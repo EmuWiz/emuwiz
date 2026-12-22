@@ -981,7 +981,7 @@ fn on_a_drive_emuwiz_cannot_watch_a_checked_copy_can_still_be_made_and_is_named_
         archivefs_core::save_snapshots::SAFE_BACKUP,
         "EmuWiz read the save twice and both readings matched",
         "EmuWiz never removes checked copies by itself.",
-        "Snapshot folder:",
+        "Checked copies folder:",
     ] {
         assert!(has(&strings, expected), "missing {expected}: {strings:?}");
     }
@@ -1174,4 +1174,70 @@ fn a_save_emuwiz_cannot_copy_yet_says_so_instead_of_offering_nothing() {
         !has(&strings, "Copy the save to a drive in this computer first"),
         "a save that cannot be copied is not told to copy it: {strings:?}"
     );
+}
+
+#[test]
+fn restoring_a_checked_copy_shows_its_limits_before_anything_is_confirmed() {
+    // Owner 2026-12-22: matching readings show only that the contents were
+    // the same at two moments. The review says so before Confirm restore.
+    use archivefs_core::save_storage_guard::{
+        LocalCopy, record_working_copy, working_copy_root_beside,
+    };
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let local = world.dir.path().join("this-computer");
+    std::fs::create_dir(&local).unwrap();
+    let copy_path = local.join("Synthetic.srm");
+    std::fs::write(&copy_path, b"CHECKPOINT-TWO-LATER").unwrap();
+    let record = record_working_copy(
+        &working_copy_root_beside(&world.root()),
+        &world.save,
+        &LocalCopy {
+            path: copy_path.clone(),
+            sha256: String::new(),
+            bytes: 20,
+        },
+    )
+    .unwrap();
+    let mut app = world.app(&context);
+    let mut snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+        .entries[0]
+        .snapshot
+        .clone();
+    snapshot.manifest.made_while_unsure = true;
+    let outcome = sfr::run_with(
+        Job::Prepare {
+            snapshot: Box::new(snapshot),
+            target: Box::new(save_snapshots::copy_target(&target, &record)),
+            records: world.dirs().record_root,
+            working_copy: Some(Box::new(record)),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert!(matches!(
+        app.saves_states.single_file.flow,
+        Flow::Confirm(_)
+    ));
+    let strings = shown(&context, &mut app);
+    for expected in [
+        archivefs_core::save_snapshots::CHECKED_COPY,
+        "only that the contents were the same at those two moments",
+        "Confirm restore",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    let limits = strings
+        .iter()
+        .position(|line| line.contains("only that the contents were the same"))
+        .unwrap();
+    let confirm = strings
+        .iter()
+        .position(|line| line.contains("Confirm restore"))
+        .unwrap();
+    assert!(limits < confirm, "{strings:?}");
+    // Nothing is written until the person confirms.
+    assert_eq!(std::fs::read(&copy_path).unwrap(), b"CHECKPOINT-TWO-LATER");
 }

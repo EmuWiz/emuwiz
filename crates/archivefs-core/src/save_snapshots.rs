@@ -549,16 +549,25 @@ pub fn create_snapshot_checked(
 
 /// The words shown with a snapshot made while EmuWiz could not tell whether
 /// the game was open, in the list and when it is restored.
-pub const MADE_WHILE_UNSURE: &str = "Made while EmuWiz couldn't tell whether the game was open. EmuWiz read the save twice and both readings matched, but that can't prove the game wasn't partway through saving.";
+pub const MADE_WHILE_UNSURE: &str = "Made while EmuWiz couldn't tell whether the game was open. EmuWiz read the save twice and both readings matched, which shows only that the contents were the same at those two moments. It doesn't prove the save was complete or that the emulator was closed.";
+
+/// Where checked copies are kept: a folder of their own beside the snapshot
+/// folder (owner 2026-12-22), so that only the Save pages, which read both,
+/// ever list them. Automatic steps and older EmuWiz versions read only the
+/// snapshot folder and never mistake one for a backup made while the
+/// emulator was closed.
+pub fn checked_copy_root_beside(snapshot_root: &Path) -> PathBuf {
+    snapshot_root.with_file_name("save-checked-copies")
+}
 
 /// The two kinds of snapshot, as a player tells them apart (owner
 /// 2026-12-22): a readable, unchanged copy versus a backup proven safe while
 /// the emulator was closed. A checked copy never replaces, clears out or
 /// outranks a safe backup.
 pub const CHECKED_COPY: &str = "Checked copy: the game may have been open";
-pub const SAFE_BACKUP: &str = "Safe backup: the emulator was closed";
+pub const SAFE_BACKUP: &str = "Backup: the emulator was closed on this computer";
 /// Said on the page where checked copies can be made.
-pub const CHECKED_COPIES_KEPT: &str = "EmuWiz never removes checked copies by itself. Each one takes as much space as the save, in EmuWiz's snapshot folder, until you remove it from that folder.";
+pub const CHECKED_COPIES_KEPT: &str = "EmuWiz never removes checked copies by itself. They are kept in a folder of their own, apart from your other backups, and each takes as much space as the save until you remove it from that folder.";
 /// Said on the Create snapshot button where only a checked copy can be made.
 pub const CHECKED_COPY_HOVER: &str = "EmuWiz can't tell whether the game is open on this drive. It reads the save twice and keeps the snapshot only if both readings match, marked as a checked copy. Your save is only read.";
 
@@ -579,8 +588,12 @@ pub(crate) fn create_snapshot_while_unsure(
     request: &SaveSnapshotRequest,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
     let path = &request.location.path;
-    let changed = || SaveSnapshotError::SourceChanged(path.clone());
-    let before = crate::save_storage_guard::fingerprint_save(path).map_err(|_| changed())?;
+    let before = crate::save_storage_guard::fingerprint_save(path).map_err(|detail| {
+        SaveSnapshotError::InvalidPath {
+            path: path.clone(),
+            detail: format!("the save could not be read: {detail}"),
+        }
+    })?;
     #[cfg(test)]
     unsure_tests::BETWEEN_READS.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {

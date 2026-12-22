@@ -27,9 +27,8 @@ use archivefs_core::{
         EmulatorUseStatus, SaveArtifactType, SaveLocation, SaveProvenance, SaveRestoreConflict,
         SaveSnapshot, SaveSnapshotError, SaveSnapshotRequest,
         history::{
-            SnapshotFreshness, SnapshotHistoryEntry, SnapshotIntegrity, create_snapshot_observed,
-            history_for_location, list_snapshots, nearest_existing_directory,
-            snapshot_closure_supported, snapshot_emulator_use,
+            SnapshotFreshness, SnapshotHistoryEntry, SnapshotIntegrity, history_for_location,
+            nearest_existing_directory, snapshot_closure_supported, snapshot_emulator_use,
         },
         tree_restore::safety::{FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider},
     },
@@ -300,7 +299,7 @@ pub(super) fn load_history(
     observer: &dyn QuiescenceProvider,
     receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
 ) -> SnapshotReport {
-    let listing = list_snapshots(root);
+    let listing = archivefs_core::save_snapshots::history::list_snapshots_and_checked_copies(root);
     let records = targets
         .iter()
         .map(|target| {
@@ -386,7 +385,7 @@ pub(super) fn create(
     }
     let available_space_bytes =
         nearest_existing_directory(root).and_then(|dir| FilesystemSpace.available_bytes(&dir).ok());
-    create_snapshot_observed(
+    archivefs_core::save_snapshots::history::create_snapshot_observed_or_checked_copy(
         target.emulator,
         SaveSnapshotRequest {
         location,
@@ -835,7 +834,15 @@ pub(super) fn show(
         }
     }
     if let Some(reason) = &unwatchable {
-        kept_copies_note(ui, app.saves_states.snapshots.root.as_deref());
+        kept_copies_note(
+            ui,
+            app.saves_states
+                .snapshots
+                .root
+                .as_deref()
+                .map(archivefs_core::save_snapshots::checked_copy_root_beside)
+                .as_deref(),
+        );
         unwatchable_notice(ui, app, reason, &target.location.path);
     } else if !create_allowed && !busy {
         tip(
@@ -899,7 +906,7 @@ pub(super) fn kept_copies_note(ui: &mut egui::Ui, folder: Option<&std::path::Pat
     ui.weak(archivefs_core::save_snapshots::CHECKED_COPIES_KEPT);
     if let Some(folder) = folder {
         ui.horizontal_wrapped(|ui| {
-            ui.weak("Snapshot folder:");
+            ui.weak("Checked copies folder:");
             ui.add(
                 egui::Label::new(egui::RichText::new(folder.display().to_string()).monospace())
                     .selectable(true),
