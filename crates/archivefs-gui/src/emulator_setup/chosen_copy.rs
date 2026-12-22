@@ -1807,12 +1807,22 @@ mod tests {
         assert!(held(&plan), "{plan:?}");
         assert_eq!(automatic(&plan), None, "{plan:?}");
         let card = held_choice(&plan).expect("held");
-        assert_eq!(card.line, held_sentence("Flycast", &found[0].sentence));
+        // The chosen copy's reason, then Flycast's own, in its own words.
+        assert_eq!(
+            card.line,
+            format!(
+                "{} Flycast's own check: {}.",
+                held_sentence("Flycast", &found[0].sentence),
+                archivefs_core::patch_manager::FLYCAST_NOT_SET_UP
+            )
+        );
         assert!(
             card.line.contains("isn't ready to play yet"),
             "{}",
             card.line
         );
+        // Flycast's entry still leads with the chosen copy's sentence.
+        assert_eq!(detail_of(&plan, "flycast"), Some(found[0].sentence.clone()));
         // Fix: Emulator Setup, where another copy can be chosen.
         assert!(
             card.fixes
