@@ -85,8 +85,8 @@ pub(super) fn clear_interrupted_imports(packs_path: &Path) {
 }
 
 /// Whether the ZIP or folder is there and its drive answers; on the worker.
-fn source_answers(source: &Path) -> Result<(), tosec::TosecPackError> {
-    let why = match StorageWatch::shared().stat_waiting(source, true) {
+fn source_answers(storage: &StorageWatch, source: &Path) -> Result<(), tosec::TosecPackError> {
+    let why = match storage.stat_waiting(source, true) {
         Bounded::Answered(_) => return Ok(()),
         Bounded::Absent => "it is not there now",
         Bounded::Unreadable(_) => "it cannot be read",
@@ -225,11 +225,12 @@ impl DatSourcesPageState {
         let (sender, messages) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let asked = Arc::clone(&cancel);
+        let storage = self.storage.clone();
         let importing = source.clone();
         let spawned = std::thread::Builder::new()
             .name("tosec-pack-import".to_string())
             .spawn(move || {
-                let there = source_answers(&source);
+                let there = source_answers(&storage, &source);
                 let key = there.is_ok().then(|| attempts::file_key(&source)).flatten();
                 // Before anything is read, so that an import the program ends
                 // in the middle of is known at the next start.

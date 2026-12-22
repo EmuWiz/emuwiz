@@ -3689,6 +3689,8 @@ pub(crate) struct DatSourcesPageState {
     mame_replacement_job: Option<RunningMameReplacementJob>,
     /// A TOSEC pack import/staging running on its own worker thread.
     tosec_job: Option<tosec_job::RunningTosecJob>,
+    /// Asks whether a pack's drive answers; only the import worker waits.
+    storage: archivefs_core::source_availability::StorageWatch,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
     pack_detect: Option<Receiver<pack_autodetect::FoundAtStart>>,
     pack_detect_started: bool,
@@ -4048,6 +4050,7 @@ impl DatSourcesPageState {
             job: None,
             mame_replacement_job: None,
             tosec_job: None,
+            storage: archivefs_core::source_availability::StorageWatch::shared().clone(),
             pack_detect: None,
             pack_detect_started: false,
             pack_reconcile_seen: 0,

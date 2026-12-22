@@ -511,6 +511,63 @@ fn a_pack_whose_drive_is_away_is_looked_for_by_the_worker_and_keeps_its_reason()
     assert_eq!(unfinished[0].source, source);
 }
 
+/// A drive that never answers: only the worker waits for it, the window goes
+/// on and Cancel is taken at once.
+#[cfg(unix)]
+#[test]
+fn a_drive_that_never_answers_holds_up_the_worker_and_not_the_window() {
+    use archivefs_core::dat::tosec_release_pack::attempts;
+    use archivefs_core::save_library::storage::{Place, Storage};
+    use archivefs_core::source_availability::{SourceProber, StorageWatch};
+    use std::time::{Duration, Instant};
+    let hanging = |deadline: Duration| {
+        let mut reader =
+            SourceProber::new("/bin/sh".into(), vec!["-c".into(), "exec sleep 600".into()])
+                .with_own_ledger();
+        reader.deadline = deadline;
+        StorageWatch::new(
+            reader,
+            Arc::new(|_: &Path| Place {
+                storage: Storage::Remote,
+                mount_id: Some(7),
+                absent: false,
+                through_link: false,
+            }),
+        )
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    // There, so that anything asking the file directly would find it.
+    let source = temp.path().join("TOSEC-pack.zip");
+    std::fs::write(&source, b"not a ZIP").unwrap();
+
+    let wait = Duration::from_secs(8);
+    page.storage = hanging(wait);
+    let pressed = Instant::now();
+    page.start_pack_import(source.clone());
+    while page.storage.readers() == 0 {
+        assert!(pressed.elapsed() < wait, "the drive was never asked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The worker is waiting now. Everything the window does goes on.
+    page.poll_tosec_job();
+    let _ = page.view();
+    page.apply(DatSourcesPageAction::CancelJob);
+    assert!(page.tosec_job.is_some(), "still waiting for the drive");
+    assert!(pressed.elapsed() < wait, "the window waited for the drive");
+    page.wait_tosec_job();
+
+    // Once the wait is over, the reason is given and the import stays.
+    let mut page = self::page(temp.path());
+    page.storage = hanging(Duration::from_millis(200));
+    page.start_pack_import(source.clone());
+    page.wait_tosec_job();
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("does not answer"), "{error}");
+    assert_eq!(page.view().unfinished_imports[0].source, source);
+    assert!(attempts::attempts_path(&page.tosec_packs_path).is_file());
+}
+
 #[test]
 fn an_import_that_cannot_be_noted_starts_only_when_asked() {
     use archivefs_core::dat::tosec_release_pack::attempts;
