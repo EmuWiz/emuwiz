@@ -59,9 +59,9 @@ const MAX_SAVE_BYTES: u64 = 256 * 1024 * 1024;
 const DEBUGGER: &str = "gdb.sock";
 /// The longest a socket path may be (`sockaddr_un`).
 pub const SOCKET_PATH_MAX: usize = 107;
-/// After this long without a game, the player is told RPCS3 may be asking
-/// a question in its window.
-const QUESTION_AFTER: Duration = Duration::from_secs(30);
+/// After this long without a game (with a window), the player is told RPCS3
+/// may be asking a question in its window. EmuWiz cannot see that window.
+const QUESTION_AFTER: Duration = Duration::from_secs(10);
 /// The longest RPCS3 may take over one answer, in either direction. A look,
 /// change or read is several answers; none waits longer than this for one.
 const ANSWER: Duration = Duration::from_millis(1500);
@@ -302,6 +302,33 @@ impl Rpcs3Emulator {
         self.shader_store.as_ref().map(|s| s.join(&self.title_id))
     }
 
+    /// Takes the session's compiled shaders into EmuWiz's own copy, once
+    /// RPCS3 has really ended on its own. Says in words why it did not.
+    fn keep_shaders(&self, scratch: &Path, ended: bool) -> Vec<String> {
+        let Some(store) = self.shader_dir() else {
+            return Vec::new();
+        };
+        let cache = shader_cache(scratch);
+        if std::fs::symlink_metadata(&cache).is_err() {
+            return vec![format!(
+                "EmuWiz found no graphics shaders to keep ({} does not exist).",
+                cache.display()
+            )];
+        }
+        if !ended {
+            return vec![
+                "RPCS3's graphics shaders were not kept: RPCS3 did not end by itself, so its files may be incomplete."
+                    .into(),
+            ];
+        }
+        match shaders::keep_from(&cache, &store) {
+            Ok(()) => Vec::new(),
+            Err(why) => vec![format!(
+                "RPCS3's graphics shaders could not be kept: {why}."
+            )],
+        }
+    }
+
     /// The folder RPCS3 reads its settings from, inside scratch.
     fn config_dir(&self, app: &FlatpakApp, scratch: &Path) -> PathBuf {
         app.app_data(scratch).join("config").join("rpcs3")
@@ -536,10 +563,8 @@ impl StandaloneEmulator for Rpcs3Emulator {
         Ok(())
     }
 
-    fn after_exit(&mut self, scratch: &Path, quit_cleanly: bool) {
-        if let (true, Some(store)) = (quit_cleanly, self.shader_dir()) {
-            let _ = shaders::keep_from(&shader_cache(scratch), &store);
-        }
+    fn after_exit(&mut self, scratch: &Path, ended: bool) -> Vec<String> {
+        self.keep_shaders(scratch, ended)
     }
 
     fn quits_when_asked_to_terminate(&self) -> Option<&'static str> {

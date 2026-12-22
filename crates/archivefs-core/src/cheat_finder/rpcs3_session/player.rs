@@ -141,7 +141,7 @@ pub fn has_kept_shaders(title_id: &str) -> bool {
 }
 
 /// Said before a first start with a window.
-pub const FIRST_START_NOTE: &str = "The first start with a window can take several minutes while RPCS3 prepares the game's graphics. EmuWiz keeps its own copy of that work, so later starts are much quicker.";
+pub const FIRST_START_NOTE: &str = "The first start with a window can take several minutes while RPCS3 prepares the game's graphics.";
 
 /// What a look at the player's RPCS3 found for one game (read only).
 #[derive(Debug, Clone, PartialEq, Eq)]

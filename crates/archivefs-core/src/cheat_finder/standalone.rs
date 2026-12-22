@@ -255,11 +255,15 @@ pub trait StandaloneEmulator {
         Vec::new()
     }
 
-    /// Called once the emulator has stopped, before the session folder goes;
-    /// `quit_cleanly`: it left by itself when asked. Whatever the emulator
-    /// wants to take out of the session (a cache) it takes here; nothing here
-    /// can fail the close.
-    fn after_exit(&mut self, _scratch: &Path, _quit_cleanly: bool) {}
+    /// Called once the emulator has stopped, before the session folder goes.
+    /// `ended`: the program really ended by itself after it was asked to
+    /// (whatever its exit code), and was not stopped by EmuWiz. Whatever the
+    /// emulator wants to take out of the session (a cache) it takes here.
+    /// Nothing here can fail the close; what could not be done is returned
+    /// as words, for the closing message.
+    fn after_exit(&mut self, _scratch: &Path, _ended: bool) -> Vec<String> {
+        Vec::new()
+    }
 
     /// A polite quit through the emulator's own interface.
     fn ask_to_quit(&mut self, _backend: &mut Self::Backend) -> Result<(), String> {
@@ -337,6 +341,20 @@ fn ask_descendant_to_terminate(child: &Child, name: &str) -> Result<(), String> 
 /// Waits up to `wait` for the child to leave; says whether it left by itself
 /// **and** reported success. A crash, a kill or an unreadable status is not
 /// a clean exit.
+/// Waits up to `wait` for the child to end; its exit status when it did.
+fn left_in_time(child: &mut Child, wait: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => return None,
+            Ok(None) => std::thread::sleep(POLL),
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn left_cleanly(child: &mut Child, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
@@ -413,6 +431,8 @@ pub struct Closed {
     /// It had to be told to stop, or killed.
     pub forced: bool,
     pub scratch: Discard,
+    /// What the emulator could not do at the end (for the closing message).
+    pub notes: Vec<String>,
 }
 
 pub struct Waits {
@@ -705,11 +725,17 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         }
         // Clean only when it was asked, left within the wait and reported
         // success: a crash or a forced stop is never called clean.
-        let quit_cleanly = asked && left_cleanly(&mut child.child, quit_wait);
+        let exit = if asked {
+            left_in_time(&mut child.child, quit_wait)
+        } else {
+            None
+        };
+        let quit_cleanly = exit.is_some_and(|status| status.success());
+        let ended = exit.is_some();
         // The child is stopped (if it has not left) before its saves are
         // read or their folder goes.
         drop(child);
-        emulator.after_exit(&root, quit_cleanly);
+        let notes = emulator.after_exit(&root, ended);
         let mut not_kept = Vec::new();
         if let Some(keeper) = keeper {
             for mut progress in emulator.progress(&root) {
@@ -731,6 +757,7 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
             quit_cleanly,
             forced: !quit_cleanly,
             scratch,
+            notes,
         }
     }
 }
