@@ -3473,3 +3473,7 @@ mod xemu_profile_input_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "readiness_input_arcade_tests.rs"]
+mod arcade_check_tests;

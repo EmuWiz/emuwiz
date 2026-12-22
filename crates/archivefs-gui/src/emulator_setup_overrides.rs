@@ -240,6 +240,13 @@ impl EmulatorPathOverrides {
         }
     }
 
+    /// An override held in memory only, for tests: nothing is written, so
+    /// a test never touches the person's saved settings.
+    #[cfg(test)]
+    pub(crate) fn set_executable_for_test(&mut self, emulator: OverridableEmulator, path: PathBuf) {
+        self.set_executable_in_memory(emulator, Some(path));
+    }
+
     /// Persists (or, for `None`, clears) an executable override, updating
     /// both the on-disk file and this in-memory copy. A no-op for an
     /// adapter [`OverridableEmulator::supports_executable_override`] does
