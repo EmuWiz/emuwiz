@@ -2981,6 +2981,9 @@ pub(crate) struct Pcsx2LaunchContext {
     /// executable CRC when no serial was verified) - see
     /// [`pcsx2_launch_request`].
     pub(crate) verified_ps2_serial: Option<String>,
+    /// Per profile id, when PCSX2 will choose a BIOS itself: the short note
+    /// for Game Details and the details behind "Readiness details".
+    pub(crate) choice_notes: std::collections::HashMap<String, (String, String)>,
 }
 
 // ---------------------------------------------------------------------------

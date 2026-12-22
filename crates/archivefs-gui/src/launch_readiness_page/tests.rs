@@ -3264,6 +3264,7 @@ fn build_ready_pcsx2_fixture(label: &str) -> ReadyPcsx2Fixture {
         roots,
         firmware_evidence: vec![matching_ps2_firmware_record()],
         verified_ps2_serial: Some(PS2_SERIAL.to_string()),
+        choice_notes: Default::default(),
     };
     ReadyPcsx2Fixture {
         fixture,
@@ -3294,6 +3295,7 @@ fn empty_pcsx2_context() -> Pcsx2LaunchContext {
         },
         firmware_evidence: Vec::new(),
         verified_ps2_serial: Some(PS2_SERIAL.to_string()),
+        choice_notes: Default::default(),
     }
 }
 

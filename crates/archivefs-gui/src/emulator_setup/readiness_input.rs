@@ -1363,13 +1363,14 @@ impl ReadinessSources<'_> {
                 | Pcsx2FirmwareEvidenceState::Loading { .. }
                 | Pcsx2FirmwareEvidenceState::Error(_) => &[],
             };
-        let pcsx2_context = match &self.readiness.pcsx2_launch_profiles {
+        let mut pcsx2_context = match &self.readiness.pcsx2_launch_profiles {
             Pcsx2LaunchProfilesState::Ready(ready) => {
                 Some(launch_readiness_page::Pcsx2LaunchContext {
                     discovery: ready.discovery.clone(),
                     roots: ready.roots.clone(),
                     firmware_evidence: pcsx2_firmware_evidence.to_vec(),
                     verified_ps2_serial: verified_ps2_serial.clone(),
+                    choice_notes: Default::default(),
                 })
             }
             Pcsx2LaunchProfilesState::NotScanned
@@ -1383,7 +1384,7 @@ impl ReadinessSources<'_> {
         // honest inspection, not a placeholder.
         // Per profile: the words for "PCSX2 will choose a BIOS itself", put on
         // the card's note below.
-        let mut pcsx2_choice_words: std::collections::HashMap<String, String> =
+        let mut pcsx2_choice_words: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
         let pcsx2_standalone_profiles: Vec<archivefs_core::launch::StandaloneProfileInput> =
             pcsx2_context
@@ -1444,6 +1445,10 @@ impl ReadinessSources<'_> {
                         .collect()
                 })
                 .unwrap_or_default();
+
+        if let Some(context) = pcsx2_context.as_mut() {
+            context.choice_notes = pcsx2_choice_words;
+        }
 
         // Flycast is additive to the existing readiness view. Its adapter
         // already owns configuration, executable and firmware inspection;
@@ -2277,25 +2282,6 @@ impl ReadinessSources<'_> {
                 )
             });
             hatari_dat::say_how_it_starts(path, &mut plan);
-        }
-        // "PCSX2 will choose a BIOS itself": the card's note names the file set
-        // in PCSX2, that it is not in the folder, and where to choose one.
-        for candidate in &mut plan.candidates {
-            let archivefs_core::launch::LaunchTarget::Standalone {
-                adapter_id: "pcsx2",
-                profile_id,
-                ..
-            } = &candidate.target
-            else {
-                continue;
-            };
-            if let Some(words) = pcsx2_choice_words.get(profile_id) {
-                for warning in &mut candidate.warnings {
-                    if warning.kind == archivefs_core::launch::LaunchWarningKind::Pcsx2ChoosesBios {
-                        warning.detail = words.clone();
-                    }
-                }
-            }
         }
         // The emulators whose unusable chosen copy holds this game's other
         // routes: only one that would have been its automatic route with a

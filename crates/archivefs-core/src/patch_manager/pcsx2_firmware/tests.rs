@@ -866,16 +866,24 @@ fn a_missing_configured_file_with_several_candidates_is_not_ready() {
     let words = selection.explain();
     assert!(
         words.contains("gone.bin")
-            && words.contains("choose one itself")
+            && words.contains("pick another one itself")
             && words.contains("has not verified")
-            && words.contains("another region"),
+            && words.contains("another region")
+            && !words.contains("predict"),
         "{words}"
     );
+    // Said once: the card line, the note and the details never repeat.
+    let (note, details) = selection.choice_words().unwrap();
+    assert_eq!(note.matches("gone.bin").count(), 1, "{note}");
+    assert!(!details.contains("is set to"), "{details}");
+    assert_eq!(words.matches("another region").count(), 1, "{words}");
+    assert_eq!(words.matches("has not verified").count(), 1, "{words}");
+    assert_eq!(selection.summary(), "PCSX2 will choose a BIOS itself.");
+    assert!(note.chars().count() < 260 && !note.contains("77"), "{note}");
     assert!(
         selection
             .summary()
-            .starts_with("PCSX2 will choose a BIOS itself")
-            && selection.summary().contains("gone.bin"),
+            .starts_with("PCSX2 will choose a BIOS itself"),
         "{}",
         selection.summary()
     );
@@ -900,7 +908,8 @@ fn a_file_with_the_configured_name_nearby_is_named_by_name_only() {
         ),
     );
     let evidence = vec![record_for("a", &a), record_for("b", &b)];
-    let selection = answer(&profile_at(&root), &evidence);
+    let mut selection = answer(&profile_at(&root), &evidence);
+    selection.look_for_named_file(std::time::Duration::from_secs(10));
     assert_eq!(
         selection.elsewhere,
         Some(root.join("bios/pcsx2/bios/gone.bin"))
@@ -911,7 +920,10 @@ fn a_file_with_the_configured_name_nearby_is_named_by_name_only() {
         "{words}"
     );
     // A name that is a path never leaves the folders looked at.
-    assert_eq!(super::find_named_nearby(&folder, "../ps2/a.bin"), None);
+    assert_eq!(
+        super::find_named_elsewhere(&folder, "../ps2/a.bin", &Default::default()),
+        None
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -985,8 +997,20 @@ fn a_folder_for_pcsx2_to_choose_from_is_opened_read_only_only_when_not_visible()
     fs::remove_dir_all(root).unwrap();
 }
 
+fn start_arguments(game: &std::path::Path, grants: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    let mut visibility = crate::launch::installation::VisibilityPlan::new();
+    visibility.content(game);
+    for grant in grants {
+        visibility.read_only(grant, "the selected PCSX2 BIOS (read-only)");
+    }
+    crate::launch::installation::LaunchInstallation::flatpak("net.pcsx2.PCSX2")
+        .unwrap()
+        .wrap_arguments(&visibility, vec![game.as_os_str().to_owned()])
+        .unwrap()
+}
+
 #[test]
-fn links_in_the_folder_add_the_real_folders_they_lead_to_up_to_a_small_limit() {
+fn links_in_the_folder_are_opened_as_files_when_few_and_as_folders_when_many() {
     // The owner's layout: the folder holds links to files in its parent.
     let root = fixture_root("fallback-links");
     let (a, b) = (big_bios(5), big_bios(6));
@@ -1005,53 +1029,162 @@ fn links_in_the_folder_add_the_real_folders_they_lead_to_up_to_a_small_limit() {
         ),
     );
     let profile = profile_at(&root);
-    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    let evidence = [record_for("a", &a), record_for("b", &b)];
+    let mut selection = answer(&profile, &evidence);
     assert!(selection.picks_itself, "{selection:?}");
     let none = |_: &std::path::Path| FlatpakAccess::None;
     let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let canonical = fs::canonicalize(&real).unwrap();
+    // The folder, then the two real FILES: not the folder behind the links.
     assert!(
         grants.contains(&lexical_normal(&selection.folder)),
         "{grants:?}"
     );
-    assert!(
-        grants.contains(&fs::canonicalize(&real).unwrap()),
-        "the folder the links lead to is opened too: {grants:?}"
-    );
-    // The start arguments the code makes from these grants (the owner's layout:
-    // game folder, the BIOS folder, the folder its links lead to).
+    assert!(grants.contains(&canonical.join("a.bin")), "{grants:?}");
+    assert!(grants.contains(&canonical.join("b.bin")), "{grants:?}");
+    assert!(!grants.contains(&canonical), "{grants:?}");
     let game = root.join("games/ps2/game.iso");
-    let mut visibility = crate::launch::installation::VisibilityPlan::new();
-    visibility.content(&game);
-    for grant in &grants {
-        visibility.read_only(grant, "the selected PCSX2 BIOS (read-only)");
+    let arguments = start_arguments(&game, &grants);
+    for file in ["a.bin", "b.bin"] {
+        let wanted: std::ffi::OsString =
+            format!("--filesystem={}:ro", canonical.join(file).display()).into();
+        assert!(arguments.contains(&wanted), "{arguments:?}");
     }
-    let arguments = crate::launch::installation::LaunchInstallation::flatpak("net.pcsx2.PCSX2")
-        .unwrap()
-        .wrap_arguments(&visibility, vec![game.clone().into_os_string()])
-        .unwrap();
-    assert_eq!(
-        arguments,
-        vec![
-            std::ffi::OsString::from("run"),
-            format!("--filesystem={}:ro", game.parent().unwrap().display()).into(),
-            format!("--filesystem={}:ro", folder.display()).into(),
-            format!(
-                "--filesystem={}:ro",
-                fs::canonicalize(&real).unwrap().display()
-            )
-            .into(),
-            "net.pcsx2.PCSX2".into(),
-            game.into_os_string(),
-        ]
+    // The details say how many links and which way it goes.
+    selection.look_for_named_file(std::time::Duration::from_secs(10));
+    let (_, details) = selection.choice_words().unwrap();
+    assert!(
+        details.contains("2 of the BIOS files there are links to files in 1 other folder")
+            && details.contains("those files are opened read-only"),
+        "{details}"
     );
-    // Links into more folders than the limit: refused with the reason.
+    // Many links: the folders holding most are opened (at most three), and the
+    // BIOS still starts with those that are readable.
     for i in 0..4 {
         let other = root.join(format!("store{i}"));
-        write_bios(&other, "x.bin", &big_bios(10 + i));
-        symlink(other.join("x.bin"), folder.join(format!("l{i}.bin"))).unwrap();
+        for n in 0..3u8 {
+            write_bios(&other, &format!("x{n}.bin"), &big_bios(20 + i * 3 + n));
+            symlink(
+                other.join(format!("x{n}.bin")),
+                folder.join(format!("l{i}{n}.bin")),
+            )
+            .unwrap();
+        }
     }
-    let error = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap_err();
-    assert!(error.contains("more than"), "{error}");
+    let selection = answer(&profile, &evidence);
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let stores = (0..4)
+        .filter(|i| grants.contains(&fs::canonicalize(root.join(format!("store{i}"))).unwrap()))
+        .count();
+    assert_eq!(stores, 3, "{grants:?}");
+    assert!(
+        !grants
+            .iter()
+            .any(|g| g.file_name().is_some_and(|n| n == "x0.bin")),
+        "folders, not files, above eight links: {grants:?}"
+    );
+    // One folder that can never be opened (too close to the top of the disk)
+    // is left out and named; the others still are given.
+    let loose = PathBuf::from(format!("/tmp/pcsx2-loose-{}.bin", std::process::id()));
+    fs::write(&loose, big_bios(90)).unwrap();
+    symlink(&loose, folder.join("loose.bin")).unwrap();
+    let selection = answer(&profile, &evidence);
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    fs::remove_file(&loose).unwrap();
+    assert!(
+        !grants
+            .iter()
+            .any(|g| g.as_path() == std::path::Path::new("/tmp")),
+        "{grants:?}"
+    );
+    assert!(grants.len() >= 4, "{grants:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn links_are_followed_even_when_the_sandbox_already_sees_the_folder() {
+    // R1: the folder is PCSX2's own (nothing granted for it, never read-only),
+    // but a link in it leads to a drive the sandbox cannot see.
+    let root = fixture_root("fallback-own-links");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let own_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&own_root.join("bios"), "a.bin", &a);
+    let store = root.join("elsewhere");
+    write_bios(&store, "b.bin", &b);
+    symlink(store.join("b.bin"), own_root.join("bios/b.bin")).unwrap();
+    write_ini(&own_root, "[Filenames]\nBIOS = gone.bin\n");
+    let profile = profile_at(&own_root);
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert_eq!(
+        grants,
+        vec![fs::canonicalize(store.join("b.bin")).unwrap()],
+        "only the file the link leads to; never PCSX2's own folder"
+    );
+    // A sandbox that already sees the folder AND the target needs nothing.
+    let seen = |_: &std::path::Path| FlatpakAccess::ReadOnly;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &seen),
+        Ok(Vec::new())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_neighbouring_mount_is_never_touched_when_looking_for_the_named_file() {
+    let root = fixture_root("fallback-mount");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let folder = root.join("bios/ps2");
+    write_bios(&folder, "a.bin", &a);
+    write_bios(&folder, "b.bin", &b);
+    // A neighbour that holds the name, standing in for a mount.
+    let neighbour = root.join("bios/dead-mount");
+    write_bios(&neighbour, "gone.bin", &a);
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let mounts: std::collections::HashSet<PathBuf> = [neighbour.clone()].into_iter().collect();
+    assert_eq!(
+        super::find_named_elsewhere(&folder, "gone.bin", &mounts),
+        None
+    );
+    assert_eq!(
+        super::find_named_elsewhere(&folder, "gone.bin", &Default::default()),
+        Some(neighbour.join("gone.bin"))
+    );
+    // Never above the parent.
+    write_bios(&root, "gone.bin", &a);
+    assert_ne!(
+        super::find_named_elsewhere(&folder, "gone.bin", &mounts),
+        Some(root.join("gone.bin"))
+    );
+    // The answer and Play do not depend on the lookup at all.
+    let selection = answer(
+        &profile_at(&root),
+        &[record_for("a", &a), record_for("b", &b)],
+    );
+    assert!(selection.picks_itself);
+    assert_eq!(selection.elsewhere, None);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn too_many_entries_is_its_own_state_not_a_wording_check() {
+    let root = fixture_root("fallback-too-many");
+    let folder = root.join("bios");
+    fs::create_dir_all(&folder).unwrap();
+    for n in 0..(super::MAX_FALLBACK_ENTRIES + 5) {
+        fs::write(folder.join(format!("f{n}.txt")), b"x").unwrap();
+    }
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let selection = answer(&profile_at(&root), &[]);
+    assert!(!selection.picks_itself, "{selection:?}");
     fs::remove_dir_all(root).unwrap();
 }
 

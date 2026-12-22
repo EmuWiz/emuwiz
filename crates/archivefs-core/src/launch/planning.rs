@@ -368,7 +368,7 @@ fn firmware_condition(
             None,
             Some(LaunchWarning::new(
                 LaunchWarningKind::Pcsx2ChoosesBios,
-                "PCSX2 will choose a BIOS itself: the BIOS file set in PCSX2 is not in its folder. EmuWiz has not verified which BIOS it uses.",
+                "PCSX2 will choose a BIOS itself",
             )),
         ),
         FirmwareReadiness::Missing => (
