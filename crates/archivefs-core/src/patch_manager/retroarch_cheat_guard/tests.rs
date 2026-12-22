@@ -264,3 +264,32 @@ fn a_file_of_an_earlier_version_is_tied_to_the_game_only_after_the_player_agreed
     fs::write(&bench.file, fs::read_to_string(&bench.file).unwrap() + "\n").unwrap();
     assert!(tie_to_current_contents(&game, &history).is_err());
 }
+
+#[test]
+fn a_different_file_moved_to_the_same_path_never_gets_the_cheats() {
+    let bench = bench(None);
+    let game = bench.root.join("Game.zip");
+    fs::write(&game, b"game one").unwrap();
+    let history = bench.root.join("history");
+    bench.apply("first", &closed).unwrap();
+    let before = fs::metadata(&game).unwrap().modified().unwrap();
+    // Same size, same name, the old modification date: only the contents differ.
+    fs::remove_file(&game).unwrap();
+    fs::write(&game, b"game two").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&game)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    assert!(matches!(
+        written_cht_for_game(&game, &history),
+        WrittenCht::Unusable { why, .. } if why.contains("not the game file")
+    ));
+    // A game that cannot be read is never fingerprinted.
+    assert!(game_fingerprint(&bench.root.join("missing.gb")).is_none());
+    // A game file that is a link to another file is never fingerprinted.
+    let link = bench.root.join("Link.gb");
+    std::os::unix::fs::symlink(&game, &link).unwrap();
+    assert!(game_fingerprint(&link).is_none());
+}
