@@ -270,9 +270,9 @@ use crate::playing_library_page::{PlayingLibraryPageAction, PlayingLibraryPageSt
 use activity::Activity;
 
 pub(super) const DUPLICATE_SCAN_TITLE: &str = "Finding exact duplicate files";
-/// Shown once the artwork index worker has stopped; it cannot restart.
 /// Most worker messages taken in one frame.
 const EVENTS_A_FRAME: usize = 32;
+/// Shown once the artwork index worker has stopped; it cannot restart.
 pub(super) const ARTWORK_STOPPED: &str =
     "Artwork discovery has stopped. Restart EmuWiz to show pictures again.";
 use artwork::Artwork;
