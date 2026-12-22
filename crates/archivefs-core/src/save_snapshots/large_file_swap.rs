@@ -681,22 +681,30 @@ fn earlier_receipt(
     same.then_some(receipt)
 }
 
-/// Puts the backup's bytes back after a failed exchange.
+/// Puts the backup's bytes back after a failed exchange. `Ok(false)` when
+/// the image was opened during the long copy: then it is left as it is.
 fn roll_back(
     request: &ImageSwapRequest,
     parent: &Path,
     place: &BackupPlace,
     transaction: &str,
-) -> Result<(), SaveRestoreError> {
+    after_place_safe: &dyn Fn() -> bool,
+) -> Result<bool, SaveRestoreError> {
     let prefix = stage_prefix(&request.player_image, "swap-rollback", transaction);
     remove_owned_stale_stages(parent, &prefix);
     let stage = parent.join(unique_stage_name(&prefix));
     copy_and_verify(&place.file, &stage, &request.player_sha256)?;
+    // Checked again after the long copy, just before the rename.
+    if !after_place_safe() {
+        let _ = fs::remove_file(&stage);
+        return Ok(false);
+    }
     if let Err(error) = fs::rename(&stage, &request.player_image) {
         let _ = fs::remove_file(&stage);
         return Err(io_at(&request.player_image, error));
     }
-    sync_parent(parent).map_err(|detail| io_at(parent, detail))
+    sync_parent(parent).map_err(|detail| io_at(parent, detail))?;
+    Ok(true)
 }
 
 /// The record of a finished exchange: the backup made read-only (it is no
@@ -928,13 +936,20 @@ pub fn swap_in(
         // Never put the old image back over one the emulator may be using.
         _ if !(options.after_place_safe)() => Err(ImageSwapError::ReplacedThenOpened),
         _ => Err(
-            if roll_back(request, parent, &place, &transaction).is_ok() {
-                discard_journal();
-                refused(SaveRestoreRefusal::PostWriteVerificationFailed)
-            } else {
-                refused(SaveRestoreRefusal::RollbackFailed)
-            }
-            .into(),
+            match roll_back(
+                request,
+                parent,
+                &place,
+                &transaction,
+                options.after_place_safe,
+            ) {
+                Ok(true) => {
+                    discard_journal();
+                    refused(SaveRestoreRefusal::PostWriteVerificationFailed).into()
+                }
+                Ok(false) => ImageSwapError::ReplacedThenOpened,
+                Err(_) => refused(SaveRestoreRefusal::RollbackFailed).into(),
+            },
         ),
     }
 }

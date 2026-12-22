@@ -52,6 +52,8 @@ pub enum XboxDriveError {
     Damaged(String),
     /// The save asked for is not on the drive.
     NotFound,
+    /// A save bigger than EmuWiz reads (what): not damage, only a limit.
+    TooLarge(String),
     Io(String),
 }
 
@@ -67,6 +69,7 @@ impl std::fmt::Display for XboxDriveError {
             }
             Self::Damaged(what) => write!(f, "the drive's save partition looks damaged ({what})"),
             Self::NotFound => write!(f, "that save is not on this drive"),
+            Self::TooLarge(what) => write!(f, "{what}, more than EmuWiz reads in one save"),
             Self::Io(what) => write!(f, "the drive could not be read: {what}"),
         }
     }
@@ -543,6 +546,9 @@ pub struct XboxSave {
     pub save_name: Option<String>,
     pub files: Vec<(String, u64)>,
     pub size_bytes: u64,
+    /// Why EmuWiz does not read this save's files (it is bigger than it
+    /// reads), if so: it is still listed, and the drive still backed up.
+    pub too_large: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -588,7 +594,13 @@ pub fn list_saves(image: &Path) -> Result<DriveListing, XboxDriveError> {
             .iter()
             .filter(|e| e.directory && is_hex_id(&e.name, 12))
         {
-            let files = save_files(&mut drive, &fatx, save.first_cluster)?;
+            // One save over the limits is listed as such; it never hides the
+            // other saves or stops the drive from being backed up.
+            let (files, too_large) = match save_files(&mut drive, &fatx, save.first_cluster) {
+                Ok(files) => (files, None),
+                Err(XboxDriveError::TooLarge(what)) => (Vec::new(), Some(what)),
+                Err(error) => return Err(error),
+            };
             let save_name = match files
                 .iter()
                 .map(|(_, e)| e)
@@ -611,6 +623,7 @@ pub fn list_saves(image: &Path) -> Result<DriveListing, XboxDriveError> {
                     .iter()
                     .map(|(path, f)| (path.clone(), u64::from(f.size)))
                     .collect(),
+                too_large,
             });
         }
         if !any {
@@ -620,6 +633,15 @@ pub fn list_saves(image: &Path) -> Result<DriveListing, XboxDriveError> {
         }
     }
     Ok(listing)
+}
+
+/// Whether `image` is an Xbox drive EmuWiz can read at all (its format and
+/// the save partition's header), without reading any save: enough for a
+/// whole-drive backup, which copies the file as it is.
+pub fn recognise_drive(image: &Path) -> Result<ImageFormat, XboxDriveError> {
+    let mut drive = Drive::open(image)?;
+    Fatx::open(&mut drive)?;
+    Ok(drive.format())
 }
 
 /// Copies one save's files out of the drive into a new folder
@@ -703,9 +725,9 @@ fn save_files(
         total: &mut u64,
     ) -> Result<(), XboxDriveError> {
         if depth > MAX_SAVE_DEPTH {
-            return Err(XboxDriveError::Damaged(
-                "folders nested too deeply in a save".into(),
-            ));
+            return Err(XboxDriveError::TooLarge(format!(
+                "folders nested more than {MAX_SAVE_DEPTH} deep"
+            )));
         }
         for entry in fatx.list(drive, cluster)? {
             if entry.name.is_empty()
@@ -729,10 +751,16 @@ fn save_files(
                 continue;
             }
             *total = total.saturating_add(u64::from(entry.size));
-            if out.len() >= MAX_SAVE_FILES || *total > MAX_SAVE_BYTES {
-                return Err(XboxDriveError::Damaged(
-                    "a save larger than EmuWiz reads".into(),
-                ));
+            if out.len() >= MAX_SAVE_FILES {
+                return Err(XboxDriveError::TooLarge(format!(
+                    "more than {MAX_SAVE_FILES} files"
+                )));
+            }
+            if *total > MAX_SAVE_BYTES {
+                return Err(XboxDriveError::TooLarge(format!(
+                    "more than {} MB",
+                    MAX_SAVE_BYTES / (1024 * 1024)
+                )));
             }
             out.push((path, entry));
         }
@@ -807,6 +835,11 @@ pub fn compare_drives(
     for save in &now.saves {
         let change = match then.saves.iter().find(|old| same(old, save)) {
             None => SaveChange::Lost,
+            // A save too big to read cannot be compared: the whole drive
+            // goes back, so it is counted as going back.
+            Some(old) if save.too_large.is_some() || old.too_large.is_some() => {
+                SaveChange::GoesBack
+            }
             Some(old) => {
                 let a = save_fingerprint(&mut now_drive, &now_fatx, &save.title_id, &save.save_id)?;
                 let b = save_fingerprint(&mut then_drive, &then_fatx, &old.title_id, &old.save_id)?;
@@ -1049,6 +1082,24 @@ impl<'a> DriveClosed<'a> {
         }
     }
 
+    /// After the exchange: the drive's name now holds the new file, so only
+    /// its own lease (taken before the exchange) and a scan under that lease
+    /// speak. The old drive's lease is on a file that is no longer the drive.
+    pub fn still_closed_after_exchange(&self) -> bool {
+        if !self.incoming_intact() {
+            return false;
+        }
+        let binding = drive_binding(&self.drive);
+        match lock_lease(&self.incoming).as_ref() {
+            Some(lease) => {
+                self.observer.observe_under_card_lease(&binding, lease)
+                    == EmulatorQuiescence::Closed
+            }
+            None if self.had_lease => false,
+            None => self.observer.observe(&binding) == EmulatorQuiescence::Closed,
+        }
+    }
+
     /// The leased drive was not opened for writing since (true without a
     /// lease: then only the scan speaks).
     pub fn lease_intact(&self) -> bool {
@@ -1128,9 +1179,9 @@ pub fn saves_for_title<'a>(
 mod whole_drive;
 pub use whole_drive::{
     BEFORE_RESTORE_SUFFIX, ConsoleMatch, DRIVE_BACKUP_IDENTITY, DiskNeed, DriveContext,
-    DriveRestoreDone, DriveRestorePreview, RestoreSpace, backup_drive, delete_drive_backup,
-    drive_backup_limit, drive_backups, drive_restores, emulator_snapshot_count,
-    preview_drive_restore, restore_drive, undo_drive_restore,
+    DriveRestoreDone, DriveRestorePreview, DriveUndoDone, RestoreSpace, backup_drive,
+    delete_drive_backup, drive_backup_limit, drive_backups, drive_change_limit, drive_restores,
+    emulator_snapshot_count, preview_drive_restore, restore_drive, undo_drive_restore,
 };
 
 #[cfg(test)]

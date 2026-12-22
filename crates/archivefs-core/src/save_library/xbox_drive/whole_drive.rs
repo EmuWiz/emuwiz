@@ -66,6 +66,13 @@ pub fn drive_backup_limit(drive: &Path) -> Option<String> {
     })
 }
 
+/// Why EmuWiz offers no backup, restore or Undo for this drive, in plain
+/// words: a link or a second name, a filesystem where no lease can be
+/// trusted, or a file over 4 GB. `None` when all three are offered.
+pub fn drive_change_limit(drive: &Path) -> Option<String> {
+    unchangeable(drive).or_else(|| drive_backup_limit(drive))
+}
+
 /// Why EmuWiz will not change this drive file at all, in plain words.
 fn unchangeable(drive: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
@@ -77,7 +84,7 @@ fn unchangeable(drive: &Path) -> Option<String> {
         return Some("This drive file also has another name (a hard link). Replacing it would leave the other name on the old drive, so EmuWiz does not replace it.".into());
     }
     if crate::memory_card_inventory::restore_guard::card_storage_unprotectable(drive) {
-        return Some("This drive is on a network, FUSE or overlay filesystem, where EmuWiz cannot prove that no program writes to it. EmuWiz only replaces drives on a local disk.".into());
+        return Some("This drive is on a kind of filesystem where EmuWiz cannot prove that no program writes to it while it is replaced (EmuWiz replaces drives only on ext4, XFS, btrfs, F2FS or tmpfs, not on network, FUSE, overlay, ZFS or bcachefs storage).".into());
     }
     None
 }
@@ -146,7 +153,9 @@ fn backup_drive_held(
     snapshot_id: Option<String>,
 ) -> Result<SaveSnapshot, String> {
     let (drive, profile, snapshot_root) = (context.drive, context.profile, context.snapshot_root);
-    super::list_saves(drive).map_err(|e| e.to_string())?;
+    // Only that it is an Xbox drive: a save EmuWiz cannot read never stops
+    // the drive itself from being kept.
+    super::recognise_drive(drive).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(snapshot_root).map_err(|e| e.to_string())?;
     let request = SaveSnapshotRequest {
         location: SaveLocation {
@@ -388,7 +397,7 @@ fn what_is_there(drive: &Path, before: &str, after: &str, why: &str) -> String {
     match hash_large_file(drive) {
         Ok(now) if now.sha256 == before => format!("Nothing was changed: {why}."),
         Ok(now) if now.sha256 == after => format!(
-            "The drive WAS changed, but EmuWiz could not finish recording it ({why}). Do not start xemu yet; open Saves again so EmuWiz can check the record."
+            "The drive WAS changed and is complete, but EmuWiz could not finish recording it ({why}), so Undo may not be offered. The drive as it was before is kept under Whole drive backups (\"Kept before the restore\"); putting that backup back returns the drive to it."
         ),
         _ => format!(
             "EmuWiz cannot tell what is on the drive now ({why}). Do not start xemu; the drive as it was is kept in your drive backups."
@@ -609,7 +618,7 @@ fn restore_held(
         game_identity: Some(DRIVE_BACKUP_IDENTITY.into()),
     };
     let still_safe = || held.still_closed();
-    let after_place_safe = || held.incoming_intact() && held.still_closed();
+    let after_place_safe = || held.still_closed_after_exchange();
     let options = ImageSwapOptions {
         backup_root: backup_root.to_path_buf(),
         receipt_root: receipt_root.to_path_buf(),
@@ -648,7 +657,7 @@ fn restore_held(
 pub fn undo_drive_restore(
     receipt: &SaveRestoreReceipt,
     observer: &dyn QuiescenceProvider,
-) -> Result<(), String> {
+) -> Result<DriveUndoDone, String> {
     let drive = receipt.target_binding.target_path.clone();
     if let Some(why) = unchangeable(&drive) {
         return Err(why);
@@ -680,7 +689,19 @@ pub fn undo_drive_restore(
             &still_safe,
         )
     })
-    .map_err(|e| what_is_there(&drive, &restored, &earlier, &e.to_string()))
+    .map_err(|e| what_is_there(&drive, &restored, &earlier, &e.to_string()))?;
+    // Neither drive was opened for writing during the Undo (the lease on the
+    // drive it replaced), and the drive put back is provably closed now.
+    let opened_during = !held.lease_intact() || DriveClosed::prove(observer, &drive).is_err();
+    Ok(DriveUndoDone { opened_during })
+}
+
+/// What an Undo of a drive restore did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveUndoDone {
+    /// A program (probably xemu) opened the drive while it was put back or
+    /// right after. Nothing was reversed: the drive is the earlier one.
+    pub opened_during: bool,
 }
 
 /// The drive restores recorded for `drive`, newest first.
@@ -689,11 +710,25 @@ pub fn drive_restores(
     backup_root: &Path,
     receipt_root: &Path,
 ) -> Vec<SaveRestoreReceipt> {
+    // The Undo marker is written before an Undo starts, and a repeated
+    // restore of the same backup reuses the same record, so the marker alone
+    // never hides a restore: while the drive still holds exactly what the
+    // restore put there, its Undo is offered (decided by the drive's bytes,
+    // as for every other save's Undo). Hashed once, only when needed.
+    let current = std::cell::OnceCell::new();
+    let drive_holds = |sha256: &str| {
+        current
+            .get_or_init(|| hash_large_file(drive).ok().map(|hash| hash.sha256))
+            .as_deref()
+            == Some(sha256)
+    };
     list_swaps(receipt_root, backup_root)
         .into_iter()
         .filter(|receipt| receipt.target_binding.target_path == drive)
-        // An undone restore is finished: it is not offered again.
-        .filter(|receipt| !crate::save_snapshots::single_file_restore_undone(receipt))
+        .filter(|receipt| {
+            !crate::save_snapshots::single_file_restore_undone(receipt)
+                || drive_holds(&receipt.post_restore_actual_sha256)
+        })
         .collect()
 }
 

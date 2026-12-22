@@ -26,7 +26,6 @@ use archivefs_core::save_snapshots::{
         restore_single_file_guarded, restore_state_guarded, undo_single_file_guarded,
         undo_single_file_keeping_newer_guarded,
     },
-    single_file_restore_undone,
     tree_restore::safety::QuiescenceProvider,
     verify_snapshot,
 };
@@ -427,8 +426,10 @@ fn live_sha256(path: &Path) -> Option<String> {
     )
 }
 
-/// The newest restore of `path`, when the save has been played since it: not
-/// yet undone, and the file no longer holds the bytes it published. Undoing
+/// The newest restore of `path`, when the save has been played since it: the
+/// file holds neither the bytes it published nor the bytes it replaced (an
+/// Undo that finished put those back; one that failed early, after its
+/// marker was written, did not, so it is offered again). Undoing
 /// it replaces that newer progress, so the page offers it only through the
 /// explained, explicit step (never the plain Undo). Only the newest restore
 /// of the file counts: an older one is never offered over a later one.
@@ -443,8 +444,8 @@ pub(super) fn played_since_receipt(
         .find(|receipt| receipt.target_binding.target_path == path)
         .filter(|receipt| {
             receipt.rollback_eligible
-                && !single_file_restore_undone(receipt)
                 && receipt.post_restore_actual_sha256 != hash
+                && receipt.pre_restore_target_sha256.as_deref() != Some(hash.as_str())
         })
         .map(Box::new)
 }

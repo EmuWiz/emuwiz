@@ -1120,3 +1120,122 @@ fn without_a_kernel_lease_a_drive_is_never_replaced() {
     assert!(why.contains("did not grant EmuWiz a lease"), "{why}");
     assert_eq!(first_save_bytes(&j.drive), j.played, "nothing changed");
 }
+
+/// N1: Undo stays offered while the drive holds what the restore put there,
+/// whatever marker an earlier Undo left: after restoring the same backup
+/// again (the same record is reused), and after an Undo that failed before
+/// it changed anything.
+#[test]
+fn undo_stays_offered_until_it_has_really_happened() {
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    // Restore, Undo, then the same restore again: its Undo is offered.
+    let preview = j.preview(&closed).unwrap();
+    let done = j.restore(&preview, &closed).unwrap();
+    undo_drive_restore(&done.swap.receipt, &closed).unwrap();
+    assert_eq!(first_save_bytes(&j.drive), j.played);
+    let preview = j.preview(&closed).unwrap();
+    let again = j.restore(&preview, &closed).unwrap();
+    let offered = drive_restores(&j.drive, &j.backups, &j.receipts);
+    assert_eq!(offered.len(), 1, "the repeated restore's Undo is offered");
+    let undone = undo_drive_restore(&offered[0], &closed).unwrap();
+    assert!(!undone.opened_during);
+    assert_eq!(first_save_bytes(&j.drive), j.played);
+    assert!(drive_restores(&j.drive, &j.backups, &j.receipts).is_empty());
+
+    // An Undo that fails before the exchange (the copy it puts back cannot
+    // be read) changes nothing, says so, and is offered again.
+    let preview = j.preview(&closed).unwrap();
+    j.restore(&preview, &closed).unwrap();
+    let receipt = drive_restores(&j.drive, &j.backups, &j.receipts)
+        .pop()
+        .unwrap();
+    fn find(folder: &Path, name: &str) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(folder).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path, name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let kept = find(
+        receipt.backup_snapshot_path.as_ref().unwrap(),
+        "xbox_hdd.qcow2",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&kept).is_err() {
+        let why = undo_drive_restore(&receipt, &closed).unwrap_err();
+        assert!(why.starts_with("Nothing was changed"), "{why}");
+        assert_eq!(first_save_bytes(&j.drive), j.data);
+        assert_eq!(
+            drive_restores(&j.drive, &j.backups, &j.receipts).len(),
+            1,
+            "the failed Undo is offered again"
+        );
+    }
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+    undo_drive_restore(&receipt, &closed).unwrap();
+    assert_eq!(first_save_bytes(&j.drive), j.played);
+    let _ = again;
+}
+
+/// A save over EmuWiz's limits is not damage: it is listed as too big,
+/// the other saves are still listed and the drive is still backed up.
+#[test]
+fn a_save_too_big_to_read_is_listed_and_the_drive_still_backed_up() {
+    let temp = tempdir().unwrap();
+    let (mut disk, _) = console_drive();
+    // A second save (cluster 15) whose one file claims 300 MB.
+    disk.cluster(
+        3,
+        &folder(&[
+            entry("0123456789AB", true, 5, 0),
+            entry("BA9876543210", true, 15, 0),
+        ]),
+    );
+    disk.cluster(
+        15,
+        &folder(&[entry("huge.bin", false, 16, 300 * 1024 * 1024)]),
+    );
+    disk.link(15, END);
+    disk.link(16, END);
+    // qcow2, as xemu keeps it: a raw drive is too big to back up.
+    let image = temp.path().join("xbox_hdd.qcow2");
+    disk.qcow2(&image, |_, _| {});
+    let listing = list_saves(&image).unwrap();
+    assert_eq!(listing.saves.len(), 2, "{listing:?}");
+    let huge = listing
+        .saves
+        .iter()
+        .find(|s| s.save_id == "BA9876543210")
+        .unwrap();
+    assert!(huge.too_large.as_deref().is_some_and(|w| w.contains("MB")));
+    let normal = listing
+        .saves
+        .iter()
+        .find(|s| s.save_id == "0123456789AB")
+        .unwrap();
+    assert_eq!(normal.too_large, None);
+    assert_eq!(normal.files.len(), 3);
+    let root = |name: &str| temp.path().join(name);
+    let (snapshots, consoles, backups) = (root("s"), root("c"), root("b"));
+    backup_drive(
+        &DriveContext {
+            drive: &image,
+            profile: "xemu-kvm",
+            eeprom: None,
+            snapshot_root: &snapshots,
+            console_root: &consoles,
+            restore_backups: &backups,
+        },
+        &Sees(EmulatorQuiescence::Closed),
+    )
+    .unwrap();
+}

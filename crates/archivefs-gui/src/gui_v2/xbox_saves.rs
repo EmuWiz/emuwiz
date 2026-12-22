@@ -58,7 +58,8 @@ pub(super) struct DriveHistory {
     pub(super) eeprom: Option<PathBuf>,
     /// Space taken by the drives restores replaced, kept for Undo.
     pub(super) undo_bytes: u64,
-    /// Why this drive cannot be backed up (read on the worker), if so.
+    /// Why this drive cannot be backed up, put back or undone (read on the
+    /// worker), if so: then none of the three is offered.
     pub(super) backup_limit: Option<String>,
 }
 
@@ -100,7 +101,7 @@ pub(super) enum Outcome {
     Previewed(Result<(Box<SaveSnapshot>, Box<DriveRestorePreview>), String>),
     /// Ok(true) when xemu was found running again right after the swap.
     Restored(Result<bool, String>),
-    Undone(Result<(), String>),
+    Undone(Result<bool, String>),
     Deleted(Result<(), String>),
 }
 
@@ -137,7 +138,7 @@ fn history_of(
                     restores: xbox_drive::drive_restores(&d.drive, &backups, &receipts),
                     eeprom: eeproms.get(&d.drive).cloned(),
                     undo_bytes: 0,
-                    backup_limit: xbox_drive::drive_backup_limit(&d.drive),
+                    backup_limit: xbox_drive::drive_change_limit(&d.drive),
                 },
             )
         })
@@ -231,9 +232,9 @@ pub(super) fn run(job: Job) -> Outcome {
                 )
             }))
         }
-        Job::Undo(receipt) => {
-            Outcome::Undone(xbox_drive::undo_drive_restore(&receipt, &observer()))
-        }
+        Job::Undo(receipt) => Outcome::Undone(
+            xbox_drive::undo_drive_restore(&receipt, &observer()).map(|done| done.opened_during),
+        ),
         Job::Export {
             drive,
             title_id,
@@ -354,7 +355,13 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             state.drives = None;
             settle(
                 state,
-                result.map(|()| "The previous drive is back.".into()),
+                result.map(|xemu_started| {
+                    if xemu_started {
+                        "The previous drive is back, but a program (probably xemu) opened the drive while it was being put back. EmuWiz reversed nothing. Close xemu before changing anything else.".into()
+                    } else {
+                        "The previous drive is back.".into()
+                    }
+                }),
                 "Undo did not finish. The drive as it was before the restore is also kept as a backup (\"kept before the restore\").",
             )
         }
@@ -389,7 +396,7 @@ pub(super) fn job_failed(app: &mut super::App, error: &str) {
     state.feedback = Some((
         false,
         format!(
-            "The step stopped unexpectedly ({error}). EmuWiz cannot be sure whether the drive was changed, so do not start xemu yet: open Saves again and EmuWiz checks it."
+            "The step stopped unexpectedly ({error}). EmuWiz cannot be sure whether the drive was changed, so do not start xemu yet. The drive as it was before is kept under Whole drive backups (\"Kept before the restore\"), if the step got that far; putting that backup back returns the drive to it."
         ),
     ));
 }
@@ -472,11 +479,16 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
                 if let Some(title) = &save.title_name {
                     ui.label(format!("· {title}"));
                 }
-                ui.label(format!(
-                    "· {} · {} file(s)",
-                    size_text(save.size_bytes),
-                    save.files.len()
-                ));
+                match &save.too_large {
+                    Some(why) => ui.label(format!(
+                        "· too big for EmuWiz to read ({why}); it is kept in whole-drive backups"
+                    )),
+                    None => ui.label(format!(
+                        "· {} · {} file(s)",
+                        size_text(save.size_bytes),
+                        save.files.len()
+                    )),
+                };
             });
             ui.weak(if drive.in_use_by_play {
                 format!("On the drive Play uses ({})", drive.drive.display())
@@ -710,11 +722,13 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                 .unwrap_or_default();
             ui.strong(drive.drive.display().to_string());
             ui.horizontal_wrapped(|ui| {
-                let readable = drive.listing.is_ok();
+                // A drive whose saves cannot all be read is still backed up
+                // (the backup copies the file; it refuses only what is not
+                // an Xbox drive at all, with the reason).
                 if let Some(why) = &history.backup_limit {
                     ui.weak(why);
                 } else if ui
-                    .add_enabled(!busy && readable, egui::Button::new("Back up whole drive"))
+                    .add_enabled(!busy, egui::Button::new("Back up whole drive"))
                     .on_hover_text("Keeps a full copy of this drive: every game's saves on it. The drive is only read.")
                     .clicked()
                 {
@@ -728,6 +742,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                     );
                 }
                 if let Some(last) = history.restores.first()
+                    && history.backup_limit.is_none()
                     && ui
                         .add_enabled(!busy, egui::Button::new("Undo last drive restore"))
                         .on_hover_text("Puts back the drive that the last restore replaced.")
@@ -781,7 +796,8 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                         app.saves_states.xbox.delete =
                             Some((drive.drive.clone(), snapshot.clone()));
                     }
-                    if ui
+                    if history.backup_limit.is_none()
+                        && ui
                         .add_enabled(!busy, egui::Button::new("Put this backup back…"))
                         .on_hover_text("Shows every save that would change before anything happens.")
                         .clicked()
