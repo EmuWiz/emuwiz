@@ -731,3 +731,32 @@ fn pause_says_pausing_until_the_pass_and_the_count_have_really_stopped() {
     state.resume(now);
     assert!(state.counts_wanted(ready()));
 }
+
+#[test]
+fn the_person_can_identify_beside_a_running_game_until_it_ends() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.tick(now, ready());
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    state.note_gaming(Some("Ico (PCSX2)".into()));
+    let later = now + FIRST_DELAY + Duration::from_secs(1);
+    assert!(!state.tick(later, playing));
+    assert_eq!(state.held_by_game(), Some("Ico (PCSX2)"));
+
+    state.identify_anyway(later);
+    assert!(state.tick(later, playing), "starts beside the game");
+    assert_eq!(state.held_by_game(), None);
+    assert!(state.counts_wanted(playing));
+
+    // Another game is another choice.
+    state.ask(later);
+    state.note_gaming(Some("Hades (Steam)".into()));
+    assert!(!state.tick(later, playing));
+    assert_eq!(state.held_by_game(), Some("Hades (Steam)"));
+    // And it carries on by itself once that one has ended.
+    state.note_gaming(None);
+    assert!(state.tick(later, ready()));
+}
