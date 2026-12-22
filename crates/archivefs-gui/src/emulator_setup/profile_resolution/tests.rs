@@ -325,7 +325,13 @@ fn an_unreadable_remembered_choice_is_reported_not_hidden() {
             .any(|w| w.contains("could not be read")),
         "{view:#?}"
     );
-    assert_eq!(view.health, ResolutionHealth::HealthyWithNotes);
+    // Play starts no copy now, and the page says the same, naming none.
+    assert_eq!(view.health, ResolutionHealth::Unavailable);
+    assert_eq!(
+        view.headline,
+        archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE
+    );
+    assert_eq!(view.executable, None);
 }
 
 // ---- Launch consumes the shared resolver --------------------------------

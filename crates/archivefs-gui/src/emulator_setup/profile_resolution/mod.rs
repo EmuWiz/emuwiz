@@ -681,6 +681,19 @@ pub(crate) fn present_resolution_for(
             );
         }
     }
+    // Play starts no copy while the remembered choice cannot be read: the
+    // page says the same and names no copy, so the two never contradict.
+    if view.choice_unreadable {
+        presentation.health = ResolutionHealth::Unavailable;
+        presentation.headline =
+            archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE.into();
+        presentation.executable = None;
+        presentation.profile_directory = None;
+        presentation.layout = None;
+        presentation.next_steps = vec![format!(
+            "Choose which {name} to use with \"Use this installation\" in Emulator Setup. The unreadable choice is kept, not deleted."
+        )];
+    }
     presentation
 }
 

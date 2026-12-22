@@ -116,6 +116,11 @@ pub fn resolve_for_play(inputs: &DuckStationPlayInputs) -> DuckStationResolution
             ),
         },
     };
+    // Choosing a copy in Emulator Setup is how the player answers: that
+    // choice hides every other copy from discovery, so nothing can be
+    // substituted and the damaged file no longer stands in the way.
+    let choice_unreadable =
+        choice_unreadable && crate::emulator_install_choice::get("DuckStation").is_none();
     let adapter = DuckStationAdapter::new(inputs.roots.clone(), inputs.desktop_directories.clone());
     let outcome = resolve_emulator_profile(&adapter, &mode);
     DuckStationResolution {
@@ -354,6 +359,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn roots(home: &Path) -> DuckStationProfileDiscoveryRoots {
+        // No saved Setup choice from this machine reaches these tests.
+        crate::emulator_install_choice::set_in_memory_for_test("DuckStation", None);
         DuckStationProfileDiscoveryRoots {
             home: home.join("home"),
             xdg_config_home: home.join("config"),
@@ -511,6 +518,48 @@ mod tests {
         match duckstation_play_uses(&inputs) {
             PlayInstallation::Gone { what, .. } => assert_eq!(what, CHOICE_UNREADABLE),
             other => panic!("expected no copy, got {other:?}"),
+        }
+    }
+
+    /// The way out: with the remembered choice still unreadable, the player
+    /// chooses a copy in Emulator Setup, and Play uses exactly that copy.
+    #[test]
+    fn choosing_a_copy_in_setup_answers_an_unreadable_choice() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = roots(temp.path());
+        let _ = portable_copy(temp.path(), "First", &mut roots);
+        let (second, second_folder) = portable_copy(temp.path(), "Second", &mut roots);
+        let selection = temp.path().join("selection.toml");
+        std::fs::write(
+            &selection,
+            "[[emulator_selection]]\nthis is not a selection\n",
+        )
+        .unwrap();
+        let inputs = DuckStationPlayInputs {
+            roots,
+            desktop_directories: Vec::new(),
+            selection_path: Some(selection),
+        };
+        assert!(matches!(
+            duckstation_play_uses(&inputs),
+            PlayInstallation::Gone { .. }
+        ));
+        set_in_memory_for_test(
+            "DuckStation",
+            Some(Choice::Path {
+                path: second.clone(),
+            }),
+        );
+        let answer = duckstation_play_uses(&inputs);
+        set_in_memory_for_test("DuckStation", None);
+        match answer {
+            PlayInstallation::Exact(facts) => {
+                assert_eq!(facts.program, second);
+                assert_eq!(facts.settings_folder, second_folder);
+            }
+            other => panic!("expected the copy chosen in Setup, got {other:?}"),
         }
     }
 
