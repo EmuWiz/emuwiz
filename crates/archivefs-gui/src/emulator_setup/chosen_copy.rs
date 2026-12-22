@@ -557,7 +557,12 @@ pub(crate) fn add_missing_entries(profiles: &mut Vec<StandaloneProfileInput>, fo
 /// with one usable settings folder of it (a remembered folder of it stays
 /// remembered), and that emulator gets the `SoleEligible` or `Remembered`
 /// preference (Flycast on Dreamcast by `flycast::prefer_standalone`, as Play
-/// does). Never for an opt-in emulator (Mesen, Amiberry for a floppy,
+/// does). Also when, with that usable copy, the emulator would be eligible
+/// and Play would ask (no route automatic), while without it another route
+/// becomes automatic (an unreviewed RetroArch core or the other DS emulator
+/// left alone): that route would start the game without a word, so the
+/// question is kept. A game another route leads anyway (a reviewed core)
+/// is unchanged. Never for an opt-in emulator (Mesen, Amiberry for a floppy,
 /// and the others `planning::opt_in_standalone` names), and never for a
 /// system the builder doesn't offer it for. Pure: builds a plan in memory.
 #[must_use]
@@ -586,6 +591,7 @@ pub(crate) fn would_lead(
         eligible: true,
         firmware,
     });
+    let remembered_today = remembered;
     let remembered: Vec<RememberedPreference> = remembered
         .iter()
         .map(|preference| {
@@ -599,23 +605,51 @@ pub(crate) fn would_lead(
             }
         })
         .collect();
-    let mut plan = archivefs_core::launch::build_launch_plan(
-        identity,
-        content,
-        &usable,
-        retroarch,
-        &remembered,
-    );
     // Dreamcast: an installed standalone Flycast is the automatic route
-    // (Play's own promotion, run here on the hypothetical plan too).
-    crate::launch_readiness_page::flycast::prefer_standalone(&mut plan, &[]);
-    plan.candidates.iter().any(|candidate| {
+    // (Play's own promotion, run on both plans here too).
+    let plan_of = |profiles: &[StandaloneProfileInput], remembered: &[RememberedPreference]| {
+        let mut plan = archivefs_core::launch::build_launch_plan(
+            identity, content, profiles, retroarch, remembered,
+        );
+        crate::launch_readiness_page::flycast::prefer_standalone(&mut plan, &[]);
+        plan
+    };
+    let with_copy = plan_of(&usable, &remembered);
+    let is_it = |candidate: &&LaunchCandidate| {
         matches!(&candidate.target, LaunchTarget::Standalone { adapter_id: found, .. } if *found == adapter_id)
+            && !archivefs_core::launch::planning::opt_in_standalone(candidate)
+    };
+    // It would be the automatic route itself.
+    let leads = with_copy.candidates.iter().filter(is_it).any(|candidate| {
+        matches!(
+            candidate.preference,
+            CandidatePreference::SoleEligible | CandidatePreference::Remembered
+        )
+    });
+    // Or Play would ask, this emulator being one of the answers, while
+    // without it another route becomes automatic and would start the game
+    // without a word (an unreviewed RetroArch core left alone): the
+    // question is kept instead. A game where another route leads anyway
+    // (a reviewed core) is not changed.
+    leads
+        || (automatic_route(&with_copy).is_none()
+            && with_copy
+                .candidates
+                .iter()
+                .filter(is_it)
+                .any(|candidate| candidate.readiness != LaunchReadiness::Blocked)
+            && automatic_route(&plan_of(profiles, remembered_today)).is_some())
+}
+
+/// The route Play starts by itself, if any: not blocked, and the only
+/// eligible or the remembered one.
+fn automatic_route(plan: &LaunchPlan) -> Option<&LaunchCandidate> {
+    plan.candidates.iter().find(|candidate| {
+        candidate.readiness != LaunchReadiness::Blocked
             && matches!(
                 candidate.preference,
                 CandidatePreference::SoleEligible | CandidatePreference::Remembered
             )
-            && !archivefs_core::launch::planning::opt_in_standalone(candidate)
     })
 }
 
@@ -1861,7 +1895,7 @@ mod tests {
         let saved_before = state.preferences.clone();
 
         let (plan, _, _) = dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), &[], &[]);
-        let once = play_once_choice(&plan).expect("RetroArch can start it once");
+        let once = play_once_choice(&plan, &|_| true).expect("RetroArch can start it once");
         assert!(once.option_id.starts_with("retroarch/"), "{once:?}");
         state.handle(LaunchChoiceAction::UseOnce(once.clone()));
         // Nothing saved: no file, no default, no installation choice.
@@ -1920,7 +1954,7 @@ mod tests {
         );
         let card = held_choice(&plan).expect("held");
         assert_eq!(card.play_once, None, "{plan:?}");
-        assert_eq!(play_once_choice(&plan), None);
+        assert_eq!(play_once_choice(&plan, &|_| true), None);
     }
 
     /// The owner's mGBA AppImage where mGBA would be the game's route (no
@@ -1959,70 +1993,110 @@ mod tests {
         retroarch_platform_matches,
     };
 
+    /// The route that stands in for a row's chosen emulator.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StandIn {
+        /// The reviewed RetroArch core the platform map names first.
+        ReviewedCore,
+        /// A RetroArch core whose `.info` names the system but that no
+        /// review names (`retroarch_launch_core_hints`): never automatic
+        /// beside another eligible route.
+        UnreviewedCore,
+        /// Another standalone emulator offered for the same system, with a
+        /// usable settings folder.
+        Standalone(&'static str),
+    }
+
+    /// A RetroArch core stem no platform's review names.
+    const UNREVIEWED_CORE: &str = "unreviewed_stand_in";
+
     /// The game each row of the table below plays: a file the platform
-    /// registry accepts for one system the emulator is offered for. That
-    /// system, the RetroArch core that can stand in and the core's database
-    /// name all come from the platform map ([`stand_in_for`]).
-    const ROW_GAMES: &[(&str, &str)] = &[
-        ("duckstation", "/g/game.chd"),
-        ("ppsspp", "/g/a.iso"),
-        ("melonds", "/g/a.nds"),
-        ("desmume", "/g/a.nds"),
-        ("amiberry", "/g/game.lha"),
-        ("fsuae", "/g/disk.adf"),
-        ("flycast", "/g/game.gdi"),
-        ("hatari", "/g/a.st"),
-        ("mesen", "/g/a.nes"),
-        ("mgba", "/g/a.gba"),
-        ("rmg", "/g/a.z64"),
-        ("sameboy", "/g/a.gb"),
-        ("snes9x", "/g/a.sfc"),
-        ("stella", "/g/a.a26"),
-        ("vice", "/g/a.d64"),
+    /// registry accepts for one system the emulator is offered for, and the
+    /// route that stands in for it. That system, the RetroArch core and the
+    /// core's database name all come from the platform map
+    /// ([`stand_in_for`]).
+    const ROW_GAMES: &[(&str, &str, StandIn)] = &[
+        ("duckstation", "/g/game.chd", StandIn::ReviewedCore),
+        ("ppsspp", "/g/a.iso", StandIn::ReviewedCore),
+        ("melonds", "/g/a.nds", StandIn::ReviewedCore),
+        ("desmume", "/g/a.nds", StandIn::ReviewedCore),
+        ("amiberry", "/g/game.lha", StandIn::ReviewedCore),
+        ("fsuae", "/g/disk.adf", StandIn::ReviewedCore),
+        ("flycast", "/g/game.gdi", StandIn::ReviewedCore),
+        ("hatari", "/g/a.st", StandIn::ReviewedCore),
+        ("mesen", "/g/a.nes", StandIn::ReviewedCore),
+        ("mgba", "/g/a.gba", StandIn::ReviewedCore),
+        ("rmg", "/g/a.z64", StandIn::ReviewedCore),
+        ("sameboy", "/g/a.gb", StandIn::ReviewedCore),
+        ("snes9x", "/g/a.sfc", StandIn::ReviewedCore),
+        ("stella", "/g/a.a26", StandIn::ReviewedCore),
+        ("vice", "/g/a.d64", StandIn::ReviewedCore),
+        // A working copy and an unreviewed core: Play asks. Gone, the core
+        // would be the only route and start silently, so the game is held.
+        ("pcsx2", "/g/a.iso", StandIn::UnreviewedCore),
+        ("azahar", "/g/a.3ds", StandIn::UnreviewedCore),
+        ("openmsx", "/g/a.mx1", StandIn::UnreviewedCore),
+        ("snes9x", "/g/a.sfc", StandIn::UnreviewedCore),
+        // The same with the other DS emulator and no core at all.
+        ("melonds", "/g/a.nds", StandIn::Standalone("desmume")),
+        ("desmume", "/g/a.nds", StandIn::Standalone("melonds")),
         // Dolphin and RetroArch's dolphin core are both automatic candidates
-        // for GameCube, so a usable Dolphin would make Play ask, not lead:
-        // a gone Dolphin holds nothing there.
-        ("dolphin", "/g/game.rvz"),
+        // for GameCube, so a usable Dolphin would make Play ask, and without
+        // it the reviewed core still asks nothing new: not held.
+        ("dolphin", "/g/game.rvz", StandIn::ReviewedCore),
     ];
+
+    /// A row's name in [`HELD_ROWS`]: the emulator, and the stand-in when
+    /// it is not the reviewed core.
+    fn row_name(adapter: &str, stand_in: StandIn) -> String {
+        match stand_in {
+            StandIn::ReviewedCore => adapter.to_owned(),
+            StandIn::UnreviewedCore => format!("{adapter}+unreviewed core"),
+            StandIn::Standalone(other) => format!("{adapter}+{other}"),
+        }
+    }
 
     /// The rows whose game is held: where that emulator is the automatic
     /// route with a working copy (Flycast on Dreamcast, DuckStation on a
-    /// PlayStation CHD, Hatari as the incumbent Atari ST route). Every other
-    /// row plays exactly as with no choice, in the RetroArch core Play
-    /// already uses.
-    const HELD_ROWS: &[&str] = &["duckstation", "flycast", "hatari"];
+    /// PlayStation CHD, Hatari as the incumbent Atari ST route), and where
+    /// Play would ask with a working copy but another route would start the
+    /// game by itself without it. Every other row plays exactly as with no
+    /// choice, in the RetroArch core Play already uses.
+    const HELD_ROWS: &[&str] = &[
+        "azahar+unreviewed core",
+        "desmume+melonds",
+        "duckstation",
+        "flycast",
+        "hatari",
+        "melonds+desmume",
+        "openmsx+unreviewed core",
+        "pcsx2+unreviewed core",
+        "snes9x+unreviewed core",
+    ];
 
-    /// Chosen emulators with no stand-in route at all: on every system they
-    /// play, the platform map names no RetroArch core and no other
-    /// standalone, so a held game has no "Play once" to offer.
+    /// Systems no RetroArch core plays at all (no libretro core exists for
+    /// them), so not even an unreviewed core can stand in there.
+    const NO_LIBRETRO_CORE: &[&str] = &["PS3", "PS4", "WiiU", "PlayStation Vita"];
+
+    /// Chosen emulators with no stand-in route of any kind: every system
+    /// they play is in [`NO_LIBRETRO_CORE`] and offers no other standalone,
+    /// so a held game has no "Play once" to offer.
     const NO_STAND_IN: &[(&str, &str)] = &[
         (
             "shadps4",
-            "PS4: the platform map names no RetroArch core and no other standalone",
-        ),
-        (
-            "pcsx2",
-            "PS2: the platform map names no RetroArch core and no other standalone",
+            "PS4: no RetroArch core exists, reviewed or not, and no other standalone",
         ),
         (
             "rpcs3",
-            "PS3: the platform map names no RetroArch core and no other standalone",
+            "PS3: no RetroArch core exists, reviewed or not, and no other standalone",
         ),
         (
             "cemu",
-            "Wii U: the platform map names no RetroArch core and no other standalone",
+            "Wii U: no RetroArch core exists, reviewed or not, and no other standalone",
         ),
         (
             "vita3k",
-            "PlayStation Vita: the platform map names no RetroArch core and no other standalone",
-        ),
-        (
-            "azahar",
-            "Nintendo 3DS: the platform map names no RetroArch core and no other standalone",
-        ),
-        (
-            "openmsx",
-            "MSX and MSX2: the platform map names no RetroArch core and no other standalone",
+            "PlayStation Vita: no RetroArch core exists, reviewed or not, and no other standalone",
         ),
     ];
 
@@ -2041,13 +2115,15 @@ mod tests {
         }
     }
 
-    /// Whether some system `adapter` plays has another route the platform
-    /// map names: a reviewed RetroArch core, or another standalone.
+    /// Whether some system `adapter` plays has another route: a RetroArch
+    /// core, reviewed or not (every system but those in
+    /// [`NO_LIBRETRO_CORE`]), or another standalone.
     fn has_stand_in(adapter: &str) -> bool {
         platforms_for_standalone_adapter(adapter)
             .into_iter()
             .any(|platform| {
                 !retroarch_launch_core_hints(platform).is_empty()
+                    || !NO_LIBRETRO_CORE.contains(&platform)
                     || archivefs_core::launch::launch_compatibility_for_platform(platform)
                         .is_some_and(|row| {
                             row.standalone_adapters
@@ -2058,11 +2134,17 @@ mod tests {
     }
 
     /// From the platform map: the first system `adapter` is offered for
-    /// that accepts `file` and has a reviewed RetroArch core, that core's
-    /// stem, and a database name its `.info` would carry that resolves to
-    /// the system (the registry's name, id or a folder alias, checked with
-    /// `retroarch_platform_matches`).
-    fn stand_in_for(adapter: &str, file: &str) -> Option<(&'static str, &'static str, String)> {
+    /// that accepts `file` and has a RetroArch core of the row's kind
+    /// (the reviewed one, or [`UNREVIEWED_CORE`]), that core's stem, and a
+    /// database name its `.info` would carry that resolves to the system
+    /// (the registry's name, id or a folder alias, checked with
+    /// `retroarch_platform_matches`). A standalone stand-in has no core:
+    /// the first system that accepts `file` and offers both emulators.
+    fn stand_in_for(
+        adapter: &str,
+        file: &str,
+        stand_in: StandIn,
+    ) -> Option<(&'static str, Option<(&'static str, String)>)> {
         let extension = Path::new(file).extension()?.to_str()?.to_ascii_lowercase();
         platforms_for_standalone_adapter(adapter)
             .into_iter()
@@ -2070,13 +2152,27 @@ mod tests {
                 if !extension_narrows_candidate(&extension, platform) {
                     return None;
                 }
-                let core = *retroarch_launch_core_hints(platform).first()?;
+                let core = match stand_in {
+                    StandIn::ReviewedCore => *retroarch_launch_core_hints(platform).first()?,
+                    StandIn::UnreviewedCore => {
+                        assert!(
+                            !retroarch_launch_core_hints(platform).contains(&UNREVIEWED_CORE),
+                            "{platform}"
+                        );
+                        UNREVIEWED_CORE
+                    }
+                    StandIn::Standalone(other) => {
+                        return platforms_for_standalone_adapter(other)
+                            .contains(&platform)
+                            .then_some((platform, None));
+                    }
+                };
                 let registry = archivefs_core::platform::platform_by_id(platform)?;
                 let database = [registry.display_name, registry.id]
                     .into_iter()
                     .chain(registry.folder_aliases.iter().copied())
                     .find(|name| retroarch_platform_matches(&core_info(name), platform))?;
-                Some((platform, core, database.to_owned()))
+                Some((platform, Some((core, database.to_owned()))))
             })
     }
 
@@ -2093,7 +2189,7 @@ mod tests {
         for entry in CHOOSABLE {
             let row = ROW_GAMES
                 .iter()
-                .any(|(adapter, _)| *adapter == entry.adapter_id);
+                .any(|(adapter, _, _)| *adapter == entry.adapter_id);
             let exception = NO_STAND_IN
                 .iter()
                 .find(|(adapter, _)| *adapter == entry.adapter_id);
@@ -2115,7 +2211,8 @@ mod tests {
                 );
             }
         }
-        for (adapter, _) in ROW_GAMES.iter().chain(NO_STAND_IN) {
+        let row_adapters = ROW_GAMES.iter().map(|(adapter, _, _)| adapter);
+        for adapter in row_adapters.chain(NO_STAND_IN.iter().map(|(adapter, _)| adapter)) {
             assert!(
                 CHOOSABLE.iter().any(|entry| entry.adapter_id == *adapter),
                 "{adapter} is not a choosable emulator"
@@ -2124,23 +2221,45 @@ mod tests {
 
         let mut held_for = Vec::new();
         let mut ran = Vec::new();
-        for &(adapter, file) in ROW_GAMES {
+        for &(adapter, file, stand_in) in ROW_GAMES {
+            let name = row_name(adapter, stand_in);
             let entry = CHOOSABLE
                 .iter()
                 .find(|entry| entry.adapter_id == adapter)
                 .unwrap_or_else(|| panic!("{adapter} is not choosable"));
-            let (platform, core, database) = stand_in_for(adapter, file)
-                .unwrap_or_else(|| panic!("{adapter}: no system with a RetroArch core for {file}"));
-            assert!(
-                offered_for(entry.choice_id, platform),
-                "{adapter} {platform}"
-            );
-            let environment = retroarch(&[(core, database.as_str())]);
+            let (platform, core) = stand_in_for(adapter, file, stand_in)
+                .unwrap_or_else(|| panic!("{name}: no system with that stand-in for {file}"));
+            assert!(offered_for(entry.choice_id, platform), "{name} {platform}");
+            let environment = match core {
+                Some((core, database)) => retroarch(&[(core, database.as_str())]),
+                None => retroarch(&[]),
+            };
+            // The other standalone emulator, with a usable settings folder.
+            let others: Vec<StandaloneProfileInput> = match stand_in {
+                StandIn::Standalone(other) => vec![StandaloneProfileInput {
+                    adapter_id: other,
+                    profile_id: format!("{other}:usable"),
+                    profile_path: None,
+                    eligible: true,
+                    firmware: FirmwareReadiness::NotRequired,
+                }],
+                StandIn::ReviewedCore | StandIn::UnreviewedCore => Vec::new(),
+            };
+            // The stand-in route: what "Play once" would start.
+            let is_stand_in = |candidate: &LaunchCandidate| match stand_in {
+                StandIn::Standalone(other) => matches!(
+                    candidate.target,
+                    LaunchTarget::Standalone { adapter_id, .. } if adapter_id == other
+                ),
+                StandIn::ReviewedCore | StandIn::UnreviewedCore => {
+                    matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+                }
+            };
             let (identity, content) = game(platform, file);
             let (plan, found) = plan_with_choice(
                 platform,
                 file,
-                &[],
+                &others,
                 &environment,
                 (entry.choice_id, ChosenCopyProblem::Gone, Some("/apps/gone")),
             );
@@ -2148,18 +2267,16 @@ mod tests {
                 found.iter().any(|unusable| unusable.adapter_id == adapter),
                 "{adapter} {platform}: the gone choice is explained"
             );
-            let mut with_entry = Vec::new();
+            let mut with_entry = others.clone();
             add_missing_entries(&mut with_entry, &found);
             let leads = would_lead(&identity, &content, &with_entry, &environment, &[], adapter);
-            let mut today = plan_today(platform, file, &[], &environment);
+            let mut today = plan_today(platform, file, &others, &environment);
             crate::launch_readiness_page::flycast::prefer_standalone(&mut today, &[]);
             if leads && only_the_chosen_copy_stops(&plan, adapter) {
-                held_for.push(adapter);
-                assert!(held(&plan), "{adapter} {platform}: {plan:?}");
-                assert!(
-                    !is_retroarch(automatic(&plan)),
-                    "{adapter} {platform}: {plan:?}"
-                );
+                held_for.push(name.clone());
+                assert!(held(&plan), "{name} {platform}: {plan:?}");
+                // Nothing starts by itself: no stand-in takes over.
+                assert_eq!(automatic(&plan), None, "{name} {platform}: {plan:?}");
                 let card = held_choice(&plan).expect("held card");
                 assert!(
                     !card.fixes.is_empty() || card.unfixable.is_some(),
@@ -2173,42 +2290,63 @@ mod tests {
                     "{}",
                     card.line
                 );
-                // The RetroArch core stands in only when it can start the
+                // The stand-in is offered once only when it can start the
                 // game: then "Play once" is offered, never otherwise.
                 assert_eq!(
                     card.play_once.is_some(),
                     plan.candidates.iter().any(|candidate| {
-                        matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+                        is_stand_in(candidate)
                             && candidate.readiness != LaunchReadiness::Blocked
                             && candidate.blockers.is_empty()
                     }),
-                    "{adapter}: {card:?}"
+                    "{name}: {card:?}"
                 );
-                // Repaired: a usable copy, and it is the route again.
-                let repaired_profiles = [StandaloneProfileInput {
+                // Repaired: a usable copy, and it is the route again, or
+                // (beside an unreviewed core or another emulator) Play asks
+                // again exactly as before it went.
+                let mut repaired_profiles = others.clone();
+                repaired_profiles.push(StandaloneProfileInput {
                     adapter_id: adapter,
                     profile_id: format!("{adapter}:repaired"),
                     profile_path: None,
                     eligible: true,
                     firmware: FirmwareReadiness::NotRequired,
-                }];
+                });
                 let mut repaired = plan_today(platform, file, &repaired_profiles, &environment);
                 crate::launch_readiness_page::flycast::prefer_standalone(&mut repaired, &[]);
-                assert!(
+                let own_route = |target: Option<&LaunchTarget>| {
                     matches!(
-                        automatic(&repaired),
+                        target,
                         Some(LaunchTarget::Standalone { adapter_id, .. }) if *adapter_id == adapter
-                    ),
-                    "{adapter} {platform}: {repaired:?}"
-                );
+                    )
+                };
+                if stand_in == StandIn::ReviewedCore {
+                    assert!(
+                        own_route(automatic(&repaired)),
+                        "{name} {platform}: {repaired:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        automatic(&repaired),
+                        None,
+                        "{name} {platform}: {repaired:?}"
+                    );
+                    assert!(
+                        repaired.candidates.iter().any(|candidate| {
+                            own_route(Some(&candidate.target))
+                                && candidate.readiness != LaunchReadiness::Blocked
+                        }),
+                        "{name} {platform}: {repaired:?}"
+                    );
+                }
                 assert_eq!(held_choice(&repaired), None);
             } else {
                 // Never the automatic route, or a later check stops it too
                 // (see `explain`): nothing is held and nothing changes.
-                assert!(!held(&plan), "{adapter} {platform}: {plan:?}");
-                assert_eq!(automatic(&plan), automatic(&today), "{adapter} {platform}");
+                assert!(!held(&plan), "{name} {platform}: {plan:?}");
+                assert_eq!(automatic(&plan), automatic(&today), "{name} {platform}");
             }
-            ran.push(adapter);
+            ran.push(name);
         }
         assert_eq!(ran.len(), ROW_GAMES.len(), "{ran:?}");
         // The whole expected list, not a sample: exactly these rows are held.

@@ -449,6 +449,23 @@ fn refocus(previous: Option<GameAction>, actions: &[GameAction]) -> usize {
         .unwrap_or(0)
 }
 
+/// Where Big Picture goes after "Play once using …": nowhere once the game
+/// started (the running-game strip says the rest); otherwise always the
+/// Launch step, which says why it was refused or watches the check that is
+/// still running until it answers (`play_waiting` is cleared only there).
+fn play_once_step(id: i64, route: Option<&Route>, started: bool) -> Option<Step> {
+    if started {
+        return None;
+    }
+    Some(match route {
+        Some(Route::Task {
+            section: super::routes::Section::Launch,
+            game,
+        }) => Step::Launch(*game),
+        _ => Step::Launch(id),
+    })
+}
+
 /// What a Launch-step Play says when it did not start the game at once.
 /// `None` once it started: the running-game strip says the rest.
 fn launch_play_notice(started: bool, waiting: bool) -> Option<Notice> {
@@ -1111,15 +1128,10 @@ impl App {
                     workflows.readiness_action_route(context, ReadinessAction::PlayOnceInstead, id);
                 let waiting = workflows.play_pending() == Some(id);
                 let started = workflows.launch_in_progress();
-                // Refused: the Launch step below says why, as for Play.
-                if !started
-                    && !waiting
-                    && let Some(Route::Task {
-                        section: super::routes::Section::Launch,
-                        game,
-                    }) = route
-                {
-                    state.enter_step(Step::Launch(game));
+                // Not started: the Launch step says why, or watches the
+                // check until it answers ("Checking…" never stays up).
+                if let Some(step) = play_once_step(id, route.as_ref(), started) {
+                    state.enter_step(step);
                 }
                 state.play_waiting = waiting;
                 state.notice = launch_play_notice(started, waiting);
@@ -1995,6 +2007,37 @@ mod tests {
         state.enter_step(Step::Launch(1));
         assert!(state.launch_play);
         assert!(!state.play_waiting, "a new visit never inherits a wait");
+    }
+
+    /// "Play once using …" that did not start the game always goes to the
+    /// Launch step, also while its check is still running or when no route
+    /// came back, so "Checking…" is answered there and never left hanging.
+    #[test]
+    fn play_once_goes_to_the_launch_step_unless_the_game_started() {
+        let launch = Route::Task {
+            section: crate::gui_v2::routes::Section::Launch,
+            game: 7,
+        };
+        assert_eq!(play_once_step(7, Some(&launch), true), None);
+        assert_eq!(play_once_step(7, None, true), None);
+        assert_eq!(
+            play_once_step(7, Some(&launch), false),
+            Some(Step::Launch(7))
+        );
+        // Waiting for the check (no route back) or any other route: the
+        // Launch step all the same.
+        assert_eq!(play_once_step(7, None, false), Some(Step::Launch(7)));
+        assert_eq!(
+            play_once_step(7, Some(&Route::Game(7)), false),
+            Some(Step::Launch(7))
+        );
+        // And there the wait is watched: a new visit starts clean, then the
+        // caller records the wait the Launch step polls.
+        let mut state = BigPicture::new(None, None);
+        state.play_waiting = true;
+        state.enter_step(play_once_step(7, None, false).expect("launch step"));
+        assert_eq!(state.step, Step::Launch(7));
+        assert!(!state.play_waiting);
     }
 
     #[test]

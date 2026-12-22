@@ -1939,13 +1939,11 @@ impl NativeWorkflows {
             return false;
         };
         // Only a route that really builds a launch request once chosen
-        // (the Launch page's "Use once" gate).
-        if !launch_readiness_summary::play_once_route(plan)
-            .is_some_and(|route| launch_readiness_page::launchable_once(&shown.input, route))
-        {
-            return false;
-        }
-        let Some(once) = launch_readiness_summary::play_once_choice(plan) else {
+        // (the Launch page's "Use once" gate): the first one that does.
+        let launchable = |route: &archivefs_core::launch::LaunchCandidate| {
+            launch_readiness_page::launchable_once(&shown.input, route)
+        };
+        let Some(once) = launch_readiness_summary::play_once_choice(plan, &launchable) else {
             return false;
         };
         self.app
