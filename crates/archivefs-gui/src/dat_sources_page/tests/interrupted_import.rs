@@ -26,7 +26,7 @@ fn download(root: &Path) -> DetectedPack {
                 .unwrap();
             write!(
                 writer,
-                "<?xml version=\"1.0\"?><datafile><header><name>{name}</name></header></datafile>"
+                r#"<?xml version="1.0"?><datafile><header><name>Acorn Archimedes - {name}</name><category>TOSEC</category><version>2025-01-01</version><author>TOSEC</author><homepage>https://www.tosecdev.org/</homepage></header><game name="{name}"><rom name="{name}.adf" size="3" crc="12345678"/></game></datafile>"#
             )
             .unwrap();
         }
