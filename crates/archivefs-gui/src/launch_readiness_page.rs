@@ -3858,7 +3858,7 @@ impl RetroArchLaunchState {
     /// (and, if it is still in the temporary area, that a restart empties
     /// it). Said once the launch has ended.
     fn tracked_kept_folder_notes(&self) -> Vec<CheatTrackingNote> {
-        use archivefs_core::launch::cheat_runtime::KEPT_FOLDER_NOTE_START;
+        use archivefs_core::launch::cheat_runtime::is_kept_folder_note;
         let Some((_, RetroArchLaunchStage::ExitedCheats { session, .. })) = self.tracked.as_ref()
         else {
             return Vec::new();
@@ -3867,7 +3867,7 @@ impl RetroArchLaunchState {
             .receipt()
             .notes
             .iter()
-            .filter(|text| text.starts_with(KEPT_FOLDER_NOTE_START))
+            .filter(|text| is_kept_folder_note(text))
             .map(|text| CheatTrackingNote {
                 text: text.clone(),
                 attention: true,

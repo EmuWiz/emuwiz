@@ -1908,3 +1908,271 @@ fn an_existing_destination_is_never_overwritten_and_the_temporary_folder_stays()
     assert_eq!(fs::read(kept.join("game.srm")).unwrap(), b"newer");
     assert_eq!(kept_notes(&receipt), vec![restart_wording(&kept)]);
 }
+
+// Kept folders an earlier launch left behind (EmuWiz closed during the copy).
+
+fn leftover_notes(receipt: &CheatRuntimeReceipt) -> Vec<String> {
+    receipt
+        .notes
+        .iter()
+        .filter(|n| n.starts_with(LEFTOVER_KEPT_NOTE_START))
+        .cloned()
+        .collect()
+}
+
+fn kept_dir(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    let dir = root.join(format!("{KEPT_FOLDER_PREFIX}{WORKSPACE_DIR_PREFIX}{name}"));
+    fs::create_dir_all(&dir).unwrap();
+    for (file, bytes) in files {
+        fs::write(dir.join(file), bytes).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn a_leftover_kept_folder_is_copied_and_named_at_the_next_launch() {
+    let td = tempfile::TempDir::new().unwrap();
+    let env = Env {
+        base: td.path().join("w"),
+        roots: CheatRuntimeRoots {
+            approved_root: td.path().join("w").join("approved"),
+        },
+    };
+    fs::create_dir_all(&env.base).unwrap();
+    let data = td.path().join("data");
+    let built = build(&env, "next");
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    // What an earlier launch left when EmuWiz closed during its copy.
+    let leftover = kept_dir(
+        &env.roots.approved_root,
+        "old-system",
+        &[("game.srm", b"progress")],
+    );
+    session.keep_durably_in(data.clone());
+    session.recover_earlier_kept_folders(vec![env.roots.approved_root.clone()]);
+    fake.exit_with(true);
+    let receipt = finish(&mut session);
+
+    let durable = data.join(DURABLE_KEPT_DIR).join("old-system");
+    assert_eq!(fs::read(durable.join("game.srm")).unwrap(), b"progress");
+    assert!(!leftover.exists(), "removed from temp only after the copy");
+    // Said once, with the path, by the note Game Details shows.
+    let notes = leftover_notes(&receipt);
+    assert_eq!(
+        notes,
+        vec![format!(
+            "{LEFTOVER_KEPT_NOTE_START} EmuWiz kept them here: {}",
+            durable.display()
+        )]
+    );
+    assert!(is_kept_folder_note(&notes[0]));
+    assert!(!notes[0].contains("restarts"));
+    // Nothing left for the next launch to find.
+    let again = recover_kept_folders(&[env.roots.approved_root.clone()], &data);
+    assert_eq!(again, KeptRecovery::default());
+}
+
+#[test]
+fn an_interrupted_copy_is_redone_and_never_shown_as_finished() {
+    let td = tempfile::TempDir::new().unwrap();
+    let approved = td.path().join("approved");
+    let data = td.path().join("data");
+    let durable = data.join(DURABLE_KEPT_DIR);
+    fs::create_dir_all(&durable).unwrap();
+    let dead = dead_pid();
+    // Interrupted, its kept folder still there: EmuWiz's own, incomplete.
+    let source = kept_dir(&approved, "old-system", &[("game.srm", b"whole")]);
+    let half = durable.join(format!(".staging-old-system-{dead}-123"));
+    fs::create_dir_all(&half).unwrap();
+    fs::write(half.join("game.srm"), b"wh").unwrap();
+    // Interrupted, its kept folder gone: left exactly as it is and named.
+    let orphan = durable.join(format!(".staging-gone-system-{dead}-9"));
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("game.srm"), b"part").unwrap();
+    // A copy this process is making: never touched.
+    let busy_source = kept_dir(&approved, "busy-system", &[("a.srm", b"a")]);
+    let busy = durable.join(format!(".staging-busy-system-{}-1", std::process::id()));
+    fs::create_dir_all(&busy).unwrap();
+
+    let found = recover_kept_folders(&[approved.clone()], &data);
+
+    assert!(!half.exists());
+    assert_eq!(
+        fs::read(durable.join("old-system").join("game.srm")).unwrap(),
+        b"whole"
+    );
+    assert!(!source.exists());
+    assert_eq!(fs::read(orphan.join("game.srm")).unwrap(), b"part");
+    assert!(!durable.join("gone-system").exists());
+    assert!(busy.exists() && busy_source.join("a.srm").exists());
+    assert!(!durable.join("busy-system").exists());
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    assert_eq!(found.notes.len(), 2, "{:?}", found.notes);
+    assert!(found.notes.iter().all(|n| is_kept_folder_note(n)));
+    let orphan_note = found
+        .notes
+        .iter()
+        .find(|n| n.contains(&orphan.display().to_string()))
+        .expect("the incomplete copy is named");
+    assert!(orphan_note.contains("interrupted") && orphan_note.contains("incomplete"));
+    assert!(!orphan_note.contains("EmuWiz kept them here"));
+    assert!(
+        found
+            .notes
+            .iter()
+            .all(|n| !n.contains(&half.display().to_string()))
+    );
+}
+
+#[test]
+fn under_a_data_folder_root_there_is_no_restart_sentence() {
+    let td = tempfile::TempDir::new().unwrap();
+    let data = td.path().join("data");
+    let outside = td.path().join("outside.txt");
+    fs::write(&outside, b"user data").unwrap();
+    // Flatpak: the launch root is in the data folder. The copy fails (a
+    // link), so the folder stays where it is: no restart sentence.
+    let flatpak_root = data.join("retroarch-launches");
+    let kept = kept_dir(&flatpak_root, "fp-system", &[("game.srm", b"x")]);
+    symlink(&outside, kept.join("link")).unwrap();
+    let found = recover_kept_folders(&[flatpak_root], &data);
+    assert_eq!(found.notes.len(), 1, "{:?}", found.notes);
+    assert!(found.notes[0].contains(&kept.display().to_string()));
+    assert!(!found.notes[0].contains("restarts"), "{}", found.notes[0]);
+    assert!(kept.join("game.srm").exists());
+    assert_eq!(kept_note_for(&kept, Some(&data)), kept_folder_note(&kept));
+
+    // The temporary root: the sentence is said.
+    let temp_root = td.path().join("tmp-root");
+    let kept = kept_dir(&temp_root, "tp-system", &[("game.srm", b"x")]);
+    symlink(&outside, kept.join("link")).unwrap();
+    let found = recover_kept_folders(&[temp_root], &data);
+    assert_eq!(found.notes.len(), 1, "{:?}", found.notes);
+    assert!(found.notes[0].contains("emptied when the computer restarts"));
+    assert_eq!(kept_note_for(&kept, Some(&data)), restart_wording(&kept));
+    assert_eq!(fs::read(&outside).unwrap(), b"user data");
+}
+
+#[test]
+fn a_failed_leftover_copy_logs_its_reason_and_keeps_the_folder() {
+    let td = tempfile::TempDir::new().unwrap();
+    let approved = td.path().join("approved");
+    let data = td.path().join("data");
+    // The destination is taken: never overwritten, and why is logged.
+    let taken = data.join(DURABLE_KEPT_DIR).join("dup-system");
+    fs::create_dir_all(&taken).unwrap();
+    fs::write(taken.join("game.srm"), b"older").unwrap();
+    let source = kept_dir(&approved, "dup-system", &[("game.srm", b"newer")]);
+
+    let found = recover_kept_folders(&[approved], &data);
+
+    assert_eq!(found.failures.len(), 1, "{:?}", found.failures);
+    let why = &found.failures[0];
+    assert!(
+        why.contains(&source.display().to_string())
+            && why.contains("could not be copied")
+            && why.contains("already exists"),
+        "{why}"
+    );
+    assert_eq!(fs::read(taken.join("game.srm")).unwrap(), b"older");
+    assert_eq!(fs::read(source.join("game.srm")).unwrap(), b"newer");
+    assert_eq!(found.notes.len(), 1);
+    assert!(found.notes[0].contains(&source.display().to_string()));
+}
+
+// The settings write-back and clean-up wait for RetroArch itself.
+
+/// A process list holding `processes` (pid, name, command line).
+fn fake_proc(root: &Path, processes: &[(&str, &str, &str)]) {
+    for (pid, comm, cmdline) in processes {
+        let dir = root.join(pid);
+        fs::create_dir_all(dir.join("fd")).unwrap();
+        fs::write(dir.join("comm"), comm).unwrap();
+        fs::write(dir.join("cmdline"), cmdline.replace(' ', "\0")).unwrap();
+        fs::write(dir.join("cgroup"), "0::/user.slice/user-1000.slice\n").unwrap();
+    }
+}
+
+#[test]
+fn the_write_back_and_clean_up_wait_while_retroarch_still_runs() {
+    use crate::launch::cheat_runtime_retroarch::{RETROARCH_STILL_RUNNING, retroarch_closed_check};
+    use std::sync::atomic::AtomicBool;
+    let td = tempfile::TempDir::new().unwrap();
+    let env = Env {
+        base: td.path().join("w"),
+        roots: CheatRuntimeRoots {
+            approved_root: td.path().join("w").join("approved"),
+        },
+    };
+    fs::create_dir_all(&env.base).unwrap();
+    let proc_root = td.path().join("proc");
+    fake_proc(
+        &proc_root,
+        &[
+            ("900100", "bash", "/bin/bash"),
+            ("900101", "retroarch", "/usr/bin/retroarch --config x.cfg"),
+        ],
+    );
+    let built = build(&env, "wait");
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    let written = Arc::new(AtomicBool::new(false));
+    let flag = written.clone();
+    session.after_exit(move || {
+        flag.store(true, Ordering::SeqCst);
+        "written back".into()
+    });
+    let scanned = proc_root.clone();
+    session.wait_until_emulator_closed(move || {
+        retroarch_closed_check(crate::cheat_finder::running_guard::retroarch_running_in(
+            &scanned, None,
+        ))
+    });
+    session.closed_check.as_mut().unwrap().every = std::time::Duration::ZERO;
+
+    // The launcher (the watched child) ended; RetroArch itself still runs.
+    fake.exit_with(true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut polls = 0;
+    while polls < 3 {
+        assert!(std::time::Instant::now() < deadline, "no answer");
+        session.poll();
+        if session
+            .receipt()
+            .notes
+            .iter()
+            .any(|n| n == RETROARCH_STILL_RUNNING)
+        {
+            polls += 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !written.load(Ordering::SeqCst),
+        "never written while it runs"
+    );
+    assert!(env.root_for("wait").exists(), "its files are left in place");
+    assert_eq!(
+        session.receipt().cleanup,
+        CleanupOutcome::DeferredEmulatorRunning
+    );
+    assert!(!session.is_finished());
+
+    // RetroArch closed: written back, then cleaned up.
+    fs::remove_dir_all(proc_root.join("900101")).unwrap();
+    let receipt = finish(&mut session);
+    assert!(written.load(Ordering::SeqCst));
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
+    assert!(!env.root_for("wait").exists());
+    // The waiting sentence was said once.
+    assert_eq!(
+        receipt
+            .notes
+            .iter()
+            .filter(|n| *n == RETROARCH_STILL_RUNNING)
+            .count(),
+        1
+    );
+    assert!(receipt.notes.iter().any(|n| n == "written back"));
+}

@@ -51,6 +51,27 @@ fn idle_in(proc_root: &Path, cheat_root: &Path) -> Result<(), String> {
     }
 }
 
+/// Whether any RetroArch is running now (a Cheat Finder session's own
+/// excepted), through the same process scan, for a step that must wait
+/// until RetroArch has closed. `program`: the RetroArch the launch used, so a
+/// renamed AppImage is found too. Never on the window thread.
+pub fn retroarch_running_now(
+    program: Option<&Path>,
+) -> crate::memory_card_inventory::restore_guard::RunningCheck {
+    retroarch_running_in(Path::new("/proc"), program)
+}
+
+/// [`retroarch_running_now`] against a process list (tests use a fake one).
+pub(crate) fn retroarch_running_in(
+    proc_root: &Path,
+    program: Option<&Path>,
+) -> crate::memory_card_inventory::restore_guard::RunningCheck {
+    let root = proc_root.to_path_buf();
+    ProcScanQuiescence::with_root(root.clone())
+        .with_executables(program.map(Path::to_path_buf))
+        .running_check("RetroArch", &|pid| is_finder_session(&root, pid))
+}
+
 /// A RetroArch started by a finder session: `--config` names that session's
 /// own generated configuration, whose only cheat folder is the session's.
 fn is_finder_session(proc_root: &Path, pid: u32) -> bool {
