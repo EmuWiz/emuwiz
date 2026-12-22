@@ -142,10 +142,12 @@ fn regular(path: &Path) -> bool {
 /// The installation the player chose in Emulator Setup wins over every other
 /// one found; see [`crate::emulator_install_choice::prefer_chosen`].
 fn executable_candidates(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonDsExecutable> {
-    crate::emulator_install_choice::prefer_chosen(
+    crate::emulator_install_choice::prefer_chosen_installation(
         "melonDS",
         executable_candidates_all(roots),
-        |executable| &executable.path,
+        |executable| {
+            crate::emulator_install_choice::found_by_launch(&executable.path, &executable.launch)
+        },
     )
 }
 

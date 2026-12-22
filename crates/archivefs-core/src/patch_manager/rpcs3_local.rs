@@ -773,10 +773,15 @@ fn validate_profile(candidate: ProfileCandidate, executables: &[Rpcs3Executable]
 fn discover_executables(roots: &Rpcs3ProfileDiscoveryRoots) -> Vec<Rpcs3Executable> {
     // The installation chosen in Emulator Setup wins over every other one
     // found, so the launch never has two candidates to choose between.
-    crate::emulator_install_choice::prefer_chosen(
+    crate::emulator_install_choice::prefer_chosen_installation(
         "RPCS3",
         discover_executables_all(roots),
-        |executable| &executable.path,
+        |executable| match executable.installation_type {
+            Rpcs3InstallationType::FlatpakUser => {
+                crate::emulator_install_choice::Found::Flatpak(FLATPAK_APP_ID)
+            }
+            _ => crate::emulator_install_choice::Found::Program(&executable.path),
+        },
     )
 }
 

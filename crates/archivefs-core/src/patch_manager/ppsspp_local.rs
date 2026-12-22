@@ -732,10 +732,12 @@ fn validate_profile(
 fn discover_executables(roots: &PpssppProfileDiscoveryRoots) -> Vec<PpssppExecutable> {
     // The installation chosen in Emulator Setup wins over every other one
     // found, so the launch never has two candidates to choose between.
-    crate::emulator_install_choice::prefer_chosen(
+    crate::emulator_install_choice::prefer_chosen_installation(
         "PPSSPP",
         discover_executables_all(roots),
-        |executable| &executable.path,
+        |executable| {
+            crate::emulator_install_choice::found_by_launch(&executable.path, &executable.launch)
+        },
     )
 }
 
@@ -1466,6 +1468,64 @@ mod tests {
             .into_iter()
             .find(|profile| profile.eligible)
             .unwrap()
+    }
+
+    /// Writes an executable file (never run) and returns its path.
+    fn program(path: PathBuf) -> PathBuf {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The owner's machine: PPSSPP saved as the Flatpak in Emulator Setup,
+    /// with a native copy also present. The saved Flatpak must be the only
+    /// installation left, and a saved native program the only one too.
+    #[test]
+    fn a_saved_flatpak_choice_wins_over_a_native_copy() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let temp = TempDir::new().unwrap();
+        let mut roots = roots(&temp);
+        let native = program(roots.home.join(".local/bin/PPSSPPSDL"));
+        let bin = temp.path().join("bin");
+        program(bin.join("flatpak"));
+        roots.path_override = Some(vec![bin]);
+        let metadata = roots
+            .xdg_data_home
+            .join("flatpak/app")
+            .join(FLATPAK_APP_ID)
+            .join("current/active/metadata");
+        fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        fs::write(&metadata, b"[Application]\n").unwrap();
+        assert_eq!(discover_executables_all(&roots).len(), 2);
+
+        set_in_memory_for_test(
+            "PPSSPP",
+            Some(Choice::Flatpak {
+                app_id: FLATPAK_APP_ID.into(),
+            }),
+        );
+        let flatpak_chosen = discover_executables(&roots);
+        set_in_memory_for_test(
+            "PPSSPP",
+            Some(Choice::Path {
+                path: native.clone(),
+            }),
+        );
+        let native_chosen = discover_executables(&roots);
+        set_in_memory_for_test("PPSSPP", None);
+
+        assert_eq!(flatpak_chosen.len(), 1, "{flatpak_chosen:?}");
+        assert_eq!(
+            flatpak_chosen[0].launch,
+            LaunchInstallation::Flatpak {
+                app_id: FLATPAK_APP_ID.into()
+            }
+        );
+        assert_eq!(native_chosen.len(), 1, "{native_chosen:?}");
+        assert_eq!(native_chosen[0].path, native);
     }
 
     #[test]

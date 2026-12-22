@@ -116,18 +116,67 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
 /// usable ones (it was uninstalled or moved), every item is returned and the
 /// adapter's own selection rules apply, exactly as before; the player's
 /// choice is never silently replaced by a guess while it still exists.
+///
+/// Only for finders that never report a Flatpak; a finder that does uses
+/// [`prefer_chosen_installation`], or a saved Flatpak choice is ignored.
 #[must_use]
 pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -> &Path) -> Vec<T> {
-    let Some(chosen) = chosen_program(emulator_id) else {
+    prefer_chosen_installation(emulator_id, items, |item| Found::Program(path_of(item)))
+}
+
+/// How a finder identifies one installation it found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found<'a> {
+    /// A program file: native, AppImage or portable.
+    Program(&'a Path),
+    /// A Flatpak, by its application id.
+    Flatpak(&'a str),
+}
+
+impl Choice {
+    fn is(&self, found: Found<'_>) -> bool {
+        match (self, found) {
+            (Self::Path { path }, Found::Program(program)) => path == program,
+            (Self::Flatpak { app_id }, Found::Flatpak(found)) => app_id == found,
+            _ => false,
+        }
+    }
+}
+
+/// [`prefer_chosen`] for finders that report Flatpaks too: a saved Flatpak
+/// choice keeps only that Flatpak, a saved program keeps only that program.
+/// The fallback is the same: with no choice, or a choice no longer among
+/// `items`, every item is returned and the adapter's own rules apply.
+#[must_use]
+pub fn prefer_chosen_installation<T>(
+    emulator_id: &str,
+    items: Vec<T>,
+    found: impl Fn(&T) -> Found<'_>,
+) -> Vec<T> {
+    let Some(chosen) = get(emulator_id) else {
         return items;
     };
-    if !items.iter().any(|item| path_of(item) == chosen) {
+    if !items.iter().any(|item| chosen.is(found(item))) {
         return items;
     }
     items
         .into_iter()
-        .filter(|item| path_of(item) == chosen)
+        .filter(|item| chosen.is(found(item)))
         .collect()
+}
+
+/// A finder's [`Found`] for an installation described by `launch`.
+#[must_use]
+pub fn found_by_launch<'a>(
+    path: &'a Path,
+    launch: &'a crate::launch::installation::LaunchInstallation,
+) -> Found<'a> {
+    match launch {
+        crate::launch::installation::LaunchInstallation::Flatpak { app_id } => {
+            Found::Flatpak(app_id)
+        }
+        _ => Found::Program(path),
+    }
 }
 
 /// Saves (or, for `None`, clears) the choice for one emulator.
@@ -307,6 +356,36 @@ mod tests {
         .unwrap();
         assert!(flatpak.path().is_none());
         assert!(!flatpak.selects(&native("/a/azahar")));
+    }
+
+    #[test]
+    fn a_flatpak_choice_keeps_only_that_flatpak_and_a_missing_one_keeps_all() {
+        let _guard = test_guard();
+        let items = [
+            Found::Program(Path::new("/usr/bin/pcsx2")),
+            Found::Flatpak("net.pcsx2.PCSX2"),
+            Found::Flatpak("org.other.Other"),
+        ];
+        set_in_memory_for_test(
+            "PCSX2",
+            Some(Choice::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            }),
+        );
+        let kept = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
+        // The older path-only filter cannot see a Flatpak choice.
+        let path_only = prefer_chosen("PCSX2", vec![Path::new("/usr/bin/pcsx2")], |path| path);
+        set_in_memory_for_test(
+            "PCSX2",
+            Some(Choice::Flatpak {
+                app_id: "net.pcsx2.Gone".into(),
+            }),
+        );
+        let gone = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
+        set_in_memory_for_test("PCSX2", None);
+        assert_eq!(kept, vec![Found::Flatpak("net.pcsx2.PCSX2")]);
+        assert_eq!(path_only.len(), 1);
+        assert_eq!(gone, items.to_vec());
     }
 
     #[test]

@@ -641,10 +641,12 @@ pub(crate) fn discover_duckstation_executables(
 fn discover_executables(roots: &DuckStationProfileDiscoveryRoots) -> Vec<DuckStationExecutable> {
     // The installation chosen in Emulator Setup wins over every other one
     // found, so the launch never has two candidates to choose between.
-    crate::emulator_install_choice::prefer_chosen(
+    crate::emulator_install_choice::prefer_chosen_installation(
         "DuckStation",
         discover_executables_all(roots),
-        |executable| &executable.path,
+        |executable| {
+            crate::emulator_install_choice::found_by_launch(&executable.path, &executable.launch)
+        },
     )
 }
 

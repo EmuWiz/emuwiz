@@ -697,10 +697,12 @@ fn blocked_profile(
 fn discover_pcsx2_local_executables(roots: &Pcsx2ProfileDiscoveryRoots) -> Vec<Pcsx2Executable> {
     // The installation chosen in Emulator Setup wins over every other one
     // found, so the launch never has two candidates to choose between.
-    crate::emulator_install_choice::prefer_chosen(
+    crate::emulator_install_choice::prefer_chosen_installation(
         "PCSX2",
         discover_pcsx2_local_executables_all(roots),
-        |executable| &executable.path,
+        |executable| {
+            crate::emulator_install_choice::found_by_launch(&executable.path, &executable.launch)
+        },
     )
 }
 
