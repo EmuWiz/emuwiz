@@ -20,11 +20,12 @@ use sha2::{Digest, Sha256};
 use crate::canonical_platform_for_alias;
 
 use super::cheat_provider::ProviderGameMatchConfidence;
-use super::cht_document::{ChtDocument, parse_cht_bytes};
+use super::cht_document::{ChtDocument, parse_cht_bytes, parse_cht_text};
 use super::dolphin_local::parse_game_identity as parse_dolphin_game_identity;
 use super::gecko_document::parse_dolphin_ini;
 use super::pcsx2::{normalize_crc, normalize_serial, parse_patch_identity};
 use super::pcsx2_pnach::PnachPatchLine;
+use super::snes9x_cht::{looks_like_classic_binary, parse_snes9x_cht};
 use super::xenia_patch_document::parse_xenia_patch_toml;
 
 /// Maximum bytes read from one selected user cheat file.
@@ -685,7 +686,29 @@ fn parse_one_file(
             .unwrap_or_default(),
         source_sha256,
     };
-    if format == UserCheatFormat::RetroarchCht
+    if format == UserCheatFormat::RetroarchCht && looks_like_classic_binary(&bytes) {
+        report.diagnostic(
+            UserCheatDiagnostic {
+                kind: UserCheatDiagnosticKind::UnsupportedFormat,
+                path: path.to_path_buf(),
+                message: "this looks like Snes9x's older binary cheat file; only its current text \
+                          .cht is read, so nothing was imported. Open it in Snes9x and save it \
+                          again to get the text form"
+                    .to_string(),
+            },
+            limits,
+        );
+        return Ok(None);
+    }
+    // Snes9x's own text `.cht` (`cheat` / `name:` / `code:` blocks) is read into the same
+    // candidate shape; what it cannot use is named in the warnings.
+    let snes9x = if format == UserCheatFormat::RetroarchCht {
+        parse_snes9x_cht(&bytes)
+    } else {
+        None
+    };
+    if snes9x.is_none()
+        && format == UserCheatFormat::RetroarchCht
         && let Some(message) = foreign_cht_dialect(&bytes)
     {
         report.diagnostic(
@@ -700,13 +723,27 @@ fn parse_one_file(
     }
     let mut candidate = match format {
         UserCheatFormat::RetroarchCht => {
-            let document = parse_cht_bytes(&bytes).map_err(|error| UserCheatImportError::Io {
+            let parsed = match &snes9x {
+                Some(read) => parse_cht_text(&read.retroarch_text),
+                None => parse_cht_bytes(&bytes),
+            };
+            let document = parsed.map_err(|error| UserCheatImportError::Io {
                 path: path.to_path_buf(),
                 message: error.to_string(),
             })?;
-            Ok(Some(candidate_from_cht(
-                path, provenance, document, limits, library,
-            )))
+            let mut found = candidate_from_cht(path, provenance, document, limits, library);
+            if let Some(read) = &snes9x {
+                let mut notes = vec![format!(
+                    "Snes9x's own cheat file, only read here (nothing is applied or changed): {} cheat(s) read as codes, {} could not be",
+                    read.usable,
+                    read.unusable.len()
+                )];
+                notes.extend(read.unusable.iter().cloned());
+                notes.append(&mut found.parser_warnings);
+                notes.truncate(limits.max_warnings);
+                found.parser_warnings = notes;
+            }
+            Ok(Some(found))
         }
         UserCheatFormat::Pcsx2Pnach => parse_pnach(path, provenance, &bytes, limits, library),
         UserCheatFormat::DolphinGameSettingsIni => {
@@ -1626,6 +1663,55 @@ cheat0_enable = true
             "# sha256: {DECLARED}\ncheats = 1\ncheat0_desc = \"A door\"\ncheat0_code = \"ATBT-AA5G+2LGA-L5EW\"\ncheat0_enable = false\n"
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn a_snes9x_own_cht_is_indexed_and_what_it_cannot_use_is_named() {
+        let root = tempdir().unwrap();
+        let platform_root = root.path().join("Super Nintendo");
+        fs::create_dir_all(&platform_root).unwrap();
+        let text = "cheat\n  name: Lives\n  code: 7e0dbe=63\n  enable\n\ncheat\n  name: Needs item\n  code: 7e0dbe=00?63\n";
+        let path = write(
+            &platform_root,
+            "Super Mario World (USA).cht",
+            text.as_bytes(),
+        );
+        let before = fs::read(&path).unwrap();
+        let report = scan_user_cheat_file(&path, &[]).unwrap();
+        assert_eq!(report.candidates.len(), 1);
+        let found = &report.candidates[0];
+        assert_eq!(found.cheat_count, 1);
+        assert!(found.parser_warnings[0].contains("only read here"));
+        assert!(found.parser_warnings[0].contains("1 cheat(s) read as codes, 1 could not be"));
+        assert!(
+            found
+                .parser_warnings
+                .iter()
+                .any(|w| w.contains("Needs item"))
+        );
+        assert_eq!(found.match_state, UserCheatMatchState::NoMatch);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "the player's file is never written"
+        );
+    }
+
+    #[test]
+    fn a_snes9x_binary_cht_is_named_and_not_imported() {
+        let root = tempdir().unwrap();
+        let mut classic = vec![0u8; 56];
+        classic[2] = 0xBE;
+        classic[8] = b'A';
+        let path = write(root.path(), "Old Game.cht", &classic);
+        let report = scan_user_cheat_file(&path, &[]).unwrap();
+        assert!(report.candidates.is_empty());
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("older binary cheat file"))
+        );
     }
 
     #[test]
