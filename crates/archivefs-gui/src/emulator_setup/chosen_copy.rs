@@ -65,6 +65,7 @@ const CHOOSABLE: &[Choosable] = &[
     choosable("rpcs3", "RPCS3", "RPCS3", Rule::Installation),
     choosable("melonds", "melonDS", "melonDS", Rule::Installation),
     choosable("cemu", "Cemu", "Cemu", Rule::Installation),
+    choosable("dolphin", "Dolphin", "Dolphin", Rule::Installation),
     choosable("amiberry", "Amiberry", "Amiberry", Rule::Program),
     choosable("azahar", "Azahar", "Azahar", Rule::Program),
     choosable("desmume", "DeSmuME", "DeSmuME", Rule::Program),
@@ -1253,5 +1254,50 @@ mod tests {
                 .sentence
                 .contains("looked for /apps/azahar.AppImage")
         );
+    }
+
+    /// Dolphin, chosen as the owner's AppImage and gone, beside a Flatpak
+    /// settings folder and a native one that cannot start it: its own entry
+    /// says the chosen copy can't be found, and the RetroArch core waits only
+    /// when Dolphin would have been the GameCube game's automatic route.
+    /// With no choice the game plays exactly as today.
+    #[test]
+    fn a_gone_dolphin_is_explained_on_its_entry_and_holds_only_where_it_would_lead() {
+        const APPIMAGE: &str = "/home/player/Applications/Dolphin/Dolphin.AppImage";
+        let folder = |id: &str| StandaloneProfileInput {
+            adapter_id: "dolphin",
+            profile_id: format!("dolphin:{id}"),
+            profile_path: None,
+            eligible: false,
+            firmware: FirmwareReadiness::NotRequired,
+        };
+        let profiles = [
+            folder("/home/player/.config/dolphin-emu"),
+            folder("/home/player/.var/app/org.DolphinEmu.dolphin-emu/config/dolphin-emu"),
+        ];
+        let environment = retroarch(&[("dolphin", "Nintendo - GameCube")]);
+        assert!(offered_for("Dolphin", "GameCube") && offered_for("Dolphin", "Wii"));
+        let (plan, found) = plan_with_choice(
+            "GameCube",
+            "/g/game.rvz",
+            &profiles,
+            &environment,
+            ("Dolphin", ChosenCopyProblem::Gone, Some(APPIMAGE)),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        let said = detail_of(&plan, "dolphin").unwrap_or_default();
+        assert_eq!(said, found[0].sentence);
+        assert!(said.contains(&format!("looked for {APPIMAGE}")), "{said}");
+        assert!(is_refusal(&said) && !is_not_ready(&said), "{said}");
+        let (identity, content) = game("GameCube", "/g/game.rvz");
+        let leads = would_lead(&identity, &content, &profiles, &environment, &[], "dolphin");
+        assert_eq!(held(&plan), leads, "{plan:?}");
+        if !leads {
+            let today = plan_today("GameCube", "/g/game.rvz", &profiles, &environment);
+            assert_eq!(automatic(&plan), automatic(&today));
+        }
+        // No choice: nothing is explained, held or changed.
+        let unchosen = unusable(&profiles, |_| None, |_| None, |_| None);
+        assert!(unchosen.is_empty(), "{unchosen:?}");
     }
 }

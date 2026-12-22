@@ -2264,6 +2264,10 @@ pub enum DolphinLaunchBlockerKind {
     /// A `portable.txt` marker or legacy `~/.dolphin-emu` directory would
     /// change which directories Dolphin actually resolves to.
     PortableOrLegacyLayoutConflict,
+    /// The player chose another copy of Dolphin in Emulator Setup (or the
+    /// saved choices cannot be read), so this copy is never started in its
+    /// place: it may keep other settings and saves.
+    NotChosenCopy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2429,11 +2433,19 @@ fn resolve_flatpak_binding(
         &crate::launch::installation_known::DOLPHIN,
         &known,
     );
-    let Some(found) = found_flatpaks.first() else {
+    if found_flatpaks.is_empty() {
         return Err(launch_blocker(
             DolphinLaunchBlockerKind::UnsupportedInstallationType,
             "Dolphin Flatpak deployment was not found",
         ));
+    }
+    let found_flatpaks = crate::emulator_install_choice::prefer_chosen_installation(
+        "Dolphin",
+        found_flatpaks,
+        |found| crate::emulator_install_choice::Found::Flatpak(&found.app_id),
+    );
+    let Some(found) = found_flatpaks.first() else {
+        return Err(not_chosen_copy());
     };
     let executable =
         crate::launch::installation_known::flatpak_binary(&known).ok_or_else(|| {
@@ -2596,6 +2608,17 @@ fn resolve_native_executable(
             Err(error) => last_error = Some(error),
         }
     }
+    // Only the copy chosen in Emulator Setup, when one is chosen; never
+    // another copy in its place.
+    if !valid.is_empty() {
+        valid =
+            crate::emulator_install_choice::prefer_chosen_installation("Dolphin", valid, |path| {
+                crate::emulator_install_choice::Found::Program(path.as_path())
+            });
+        if valid.is_empty() {
+            return Err(not_chosen_copy());
+        }
+    }
     match valid.len() {
         0 => Err(last_error.expect("at least one candidate was inspected")),
         1 => Ok(valid.into_iter().next().expect("length checked above")),
@@ -2610,6 +2633,13 @@ fn resolve_native_executable(
             ),
         )),
     }
+}
+
+fn not_chosen_copy() -> DolphinLaunchBlocker {
+    launch_blocker(
+        DolphinLaunchBlockerKind::NotChosenCopy,
+        "another copy of Dolphin is chosen in Emulator Setup, or the saved choices cannot be read",
+    )
 }
 
 fn validate_native_executable(path: &Path) -> Result<(), DolphinLaunchBlocker> {
@@ -4105,6 +4135,123 @@ mod tests {
             binding.user_directory_mode,
             DolphinUserDirectoryMode::ExplicitRoot(user_root)
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Only the Dolphin chosen in Emulator Setup starts. The owner's shape:
+    /// an AppImage with its own `User` folder beside an installed Flatpak and
+    /// a `dolphin-emu` on PATH, each with its own settings folder. A chosen
+    /// copy that has gone starts nothing and is left for Dolphin's own entry
+    /// to explain; with no choice every copy binds exactly as before.
+    #[test]
+    fn only_the_chosen_dolphin_starts_and_a_gone_choice_starts_none() {
+        use crate::emulator_install_choice::{
+            Choice, ChosenCopyProblem, chosen_copy_problem, set_in_memory_for_test, test_guard,
+        };
+        use crate::launch::dolphin_binding_readiness::dolphin_launch_profiles;
+        let _guard = test_guard();
+        let root = fixture("launch-chosen-copy");
+        let mut roots = local_roots(&root);
+        let bin = root.join("bin");
+        let flatpak = bin.join("flatpak");
+        make_executable(&flatpak);
+        let on_path = bin.join("dolphin-emu");
+        make_executable(&on_path);
+        roots.path_override = Some(vec![bin]);
+        make_local_profile(
+            &roots.xdg_config_home.join("dolphin-emu"),
+            &roots.xdg_data_home.join("dolphin-emu"),
+        );
+        let app_id = crate::launch::installation_known::DOLPHIN.flatpak_ids[0];
+        let deployment = roots
+            .xdg_data_home
+            .join("flatpak/app")
+            .join(app_id)
+            .join("current/active/metadata");
+        fs::create_dir_all(deployment.parent().unwrap()).unwrap();
+        fs::write(&deployment, b"[Application]\n").unwrap();
+        let flatpak_home = roots.home.join(".var/app").join(app_id);
+        make_local_profile(
+            &flatpak_home.join("config/dolphin-emu"),
+            &flatpak_home.join("data/dolphin-emu"),
+        );
+        let image = roots.home.join("Applications/Dolphin/Dolphin.AppImage");
+        make_executable(&image);
+        let user_root = image.parent().unwrap().join("User");
+        fs::create_dir_all(user_root.join("Config")).unwrap();
+        fs::write(user_root.join("Config/Dolphin.ini"), b"[Core]\n").unwrap();
+        let bindings = || -> Vec<DolphinNativeLaunchBinding> {
+            discover_dolphin_local_profiles(&roots)
+                .profiles
+                .iter()
+                .filter_map(|profile| resolve_dolphin_native_launch_binding(profile, &roots).ok())
+                .collect()
+        };
+        let readiness =
+            || dolphin_launch_profiles(&discover_dolphin_local_profiles(&roots), &roots);
+        let not_chosen =
+            |profiles: &crate::launch::dolphin_binding_readiness::DolphinLaunchProfiles| {
+                profiles
+                    .unavailable
+                    .iter()
+                    .filter(|(_, refusal)| refusal.kind == DolphinLaunchBlockerKind::NotChosenCopy)
+                    .count()
+            };
+
+        // No choice: the PATH copy, the Flatpak and the AppImage all bind.
+        set_in_memory_for_test("Dolphin", None);
+        let mut today: Vec<PathBuf> = bindings().into_iter().map(|b| b.executable).collect();
+        today.sort();
+        let mut expected = vec![on_path.clone(), flatpak.clone(), image.clone()];
+        expected.sort();
+        assert_eq!(today, expected);
+
+        // The AppImage chosen: only it starts, with its own User folder; the
+        // other two say they are not the chosen copy.
+        set_in_memory_for_test(
+            "Dolphin",
+            Some(Choice::Path {
+                path: image.clone(),
+            }),
+        );
+        let chosen = bindings();
+        let profiles = readiness();
+        assert_eq!(chosen.len(), 1, "{chosen:?}");
+        assert_eq!(chosen[0].executable, image);
+        assert_eq!(
+            chosen[0].user_directory_mode,
+            DolphinUserDirectoryMode::ExplicitRoot(user_root.clone())
+        );
+        assert_eq!(profiles.inputs.iter().filter(|p| p.eligible).count(), 1);
+        assert_eq!(not_chosen(&profiles), 2, "{profiles:?}");
+
+        // The Flatpak chosen: only the Flatpak starts.
+        set_in_memory_for_test(
+            "Dolphin",
+            Some(Choice::Flatpak {
+                app_id: app_id.into(),
+            }),
+        );
+        let chosen = bindings();
+        assert_eq!(chosen.len(), 1, "{chosen:?}");
+        assert!(matches!(
+            chosen[0].installation,
+            crate::launch::installation::LaunchInstallation::Flatpak { .. }
+        ));
+
+        // The chosen AppImage gone (renamed away): nothing starts, and no
+        // folder says "not the chosen copy", so Dolphin's own entry explains.
+        let gone = image.with_file_name("Dolphin-old.AppImage");
+        set_in_memory_for_test("Dolphin", Some(Choice::Path { path: gone }));
+        let profiles = readiness();
+        assert!(bindings().is_empty());
+        assert!(profiles.inputs.iter().all(|p| !p.eligible), "{profiles:?}");
+        assert_eq!(not_chosen(&profiles), 0, "{profiles:?}");
+        assert_eq!(
+            chosen_copy_problem("Dolphin"),
+            Some(ChosenCopyProblem::Gone)
+        );
+        set_in_memory_for_test("Dolphin", None);
         fs::remove_dir_all(root).unwrap();
     }
 
