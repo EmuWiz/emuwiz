@@ -665,6 +665,15 @@ fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameR
             IdentitySummary::NeedsReview,
             ReadinessAction::ReviewProblem,
         )
+    } else if has(K::MameCouldNotRun) {
+        // MAME would not start: waiting will not help, setting it up will.
+        (
+            ReadinessPresentationState::NeedsEmulator,
+            "EmuWiz couldn't start MAME",
+            "EmuWiz tried to ask MAME about this game, and MAME would not start. Check the MAME that EmuWiz is set to use. Your files are unchanged.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::SetUpEmulator,
+        )
     } else if has(K::MameCheckDidNotFinish) {
         // MAME gave no answer (too slow, stopped, or could not run): that is
         // not a verdict on the game, so the one action is to ask again.
@@ -2530,6 +2539,12 @@ pub(crate) mod tests {
             no_answer.primary_action,
             Some(ReadinessAction::RecheckReadiness)
         );
+        let no_mame = project(
+            &arcade_plan(LaunchBlockerKind::MameCouldNotRun),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(no_mame.headline, "EmuWiz couldn't start MAME");
+        assert_eq!(no_mame.primary_action, Some(ReadinessAction::SetUpEmulator));
         let incomplete = project(
             &arcade_plan(LaunchBlockerKind::MameSetIncomplete),
             ReadinessFreshness::Current,

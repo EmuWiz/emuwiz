@@ -419,7 +419,19 @@ pub enum ArcadeBlockReason {
     RomsIncomplete,
     RomsWrongVersion,
     ArtworkMissing,
+    /// MAME was asked and gave no answer in time, was stopped, or gave
+    /// nothing usable. Not a verdict on the game.
     CheckFailed,
+    /// MAME itself could not be started (missing, not executable, broken).
+    /// Not a verdict on the game either, with a different cure: set MAME up.
+    MameCouldNotRun,
+}
+
+impl ArcadeBlockReason {
+    /// The check produced no answer about the game, whatever the reason.
+    pub fn is_no_answer(self) -> bool {
+        matches!(self, Self::CheckFailed | Self::MameCouldNotRun)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1719,14 +1731,28 @@ fn probe_arcade_set_traced(
     cancel: &AtomicBool,
 ) -> (ArcadeProbe, ProbeTrace) {
     let mut trace = ProbeTrace::default();
-    let failed = |detail: &str| ArcadeProbe {
+    let failed_with = |reason: ArcadeBlockReason, detail: &str| ArcadeProbe {
         facts: None,
         verify: VerifyReport {
             state: VerifyState::Unrecognised,
             problems: Vec::new(),
         },
-        verdict: block(ArcadeBlockReason::CheckFailed, detail.to_string()),
+        verdict: block(reason, detail.to_string()),
         bios_evidence: None,
+    };
+    let failed = |detail: &str| failed_with(ArcadeBlockReason::CheckFailed, detail);
+    // A run that never started MAME is told apart from one that ran out of
+    // time or was stopped: the cure is different.
+    let no_answer = |run: &Result<RunOutput, RunFailure>, detail: &str| {
+        let reason = if matches!(
+            run,
+            Err(RunFailure::Spawn(_) | RunFailure::PipeMissing | RunFailure::Wait(_))
+        ) {
+            ArcadeBlockReason::MameCouldNotRun
+        } else {
+            ArcadeBlockReason::CheckFailed
+        };
+        failed_with(reason, detail)
     };
     if !is_probe_safe_set_name(set) {
         return (
@@ -1762,23 +1788,29 @@ fn probe_arcade_set_traced(
     ]);
     let mut xml_args = base.to_vec();
     xml_args.extend([OsString::from("-listxml"), OsString::from(set)]);
-    let verify_run =
+    let verify_run: &Result<RunOutput, RunFailure> =
         trace
             .verify_run
             .insert(run_bounded(executable, &verify_args, timeout, cancel));
     let Ok(verify_output) = verify_run else {
         return (
-            failed("MAME's ROM check did not finish (timed out or cancelled)"),
+            no_answer(
+                verify_run,
+                "MAME's ROM check did not finish (timed out or cancelled)",
+            ),
             trace,
         );
     };
     let verify = parse_verify_output(&verify_output.text, set);
-    let xml_run = trace
+    let xml_run: &Result<RunOutput, RunFailure> = trace
         .listxml_run
         .insert(run_bounded(executable, &xml_args, timeout, cancel));
     let Ok(xml_output) = xml_run else {
         return (
-            failed("MAME's machine data query did not finish (timed out or cancelled)"),
+            no_answer(
+                xml_run,
+                "MAME's machine data query did not finish (timed out or cancelled)",
+            ),
             trace,
         );
     };

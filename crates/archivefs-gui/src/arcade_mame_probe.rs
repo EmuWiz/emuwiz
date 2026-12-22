@@ -51,7 +51,11 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub(crate) struct ArcadeSetProbe {
     pub(crate) set: String,
-    pub(crate) resolution: SetResolution,
+    /// What MAME said about the set's files. `None` is "not known": the check
+    /// gave no answer (timed out, stopped, MAME could not run), which says
+    /// nothing about the set and must never make a complete set look
+    /// incomplete. Readers fall back to the catalogue's own state.
+    pub(crate) resolution: Option<SetResolution>,
     pub(crate) verdict: ArcadeMameVerdict,
     /// Playable, or which kind of problem it is.
     pub(crate) condition: ArcadeSetCondition,
@@ -510,31 +514,36 @@ struct Job {
 fn answer(job: &Job, verdict: ArcadeMameVerdict) -> ArcadeSetProbe {
     let (_, set_dir, extras) = &job.id;
     let blocked = verdict.readiness == ArcadeReadiness::Blocked;
-    ArcadeSetProbe {
-        resolution: SetResolution {
-            identity: SetIdentity {
-                source_id: "mame-installed".to_string(),
-                game_name: job.set.clone(),
-            },
-            archive_path: set_dir.clone(),
-            state: if blocked {
-                SetState::Incomplete
-            } else {
-                SetState::Complete
-            },
-            members_required: Vec::new(),
-            members_verified: Vec::new(),
-            members_bad: Vec::new(),
-            members_optional: Vec::new(),
-            members_borrowed: Vec::new(),
-            disks_required: Vec::new(),
-            disks_identity_matched: Vec::new(),
-            disks_parent_required: Vec::new(),
-            dependencies: SetDependencyReport {
-                state: DependencyState::NotApplicable,
-                requirements: Vec::new(),
-            },
+    // No answer from MAME says nothing about the set: its state is not known.
+    let unknown = verdict
+        .block_reason
+        .is_some_and(ArcadeBlockReason::is_no_answer);
+    let resolution = SetResolution {
+        identity: SetIdentity {
+            source_id: "mame-installed".to_string(),
+            game_name: job.set.clone(),
         },
+        archive_path: set_dir.clone(),
+        state: if blocked {
+            SetState::Incomplete
+        } else {
+            SetState::Complete
+        },
+        members_required: Vec::new(),
+        members_verified: Vec::new(),
+        members_bad: Vec::new(),
+        members_optional: Vec::new(),
+        members_borrowed: Vec::new(),
+        disks_required: Vec::new(),
+        disks_identity_matched: Vec::new(),
+        disks_parent_required: Vec::new(),
+        dependencies: SetDependencyReport {
+            state: DependencyState::NotApplicable,
+            requirements: Vec::new(),
+        },
+    };
+    ArcadeSetProbe {
+        resolution: (!unknown).then_some(resolution),
         set: job.set.clone(),
         verdict,
         condition: ArcadeSetCondition::Ready,
@@ -670,8 +679,11 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
     let listings = correction::listings();
     let corrected = correction::correct(job, probe, cancel, &slot);
     let probe = corrected.probe;
-    let failed =
-        corrected.unfinished || probe.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed);
+    let failed = corrected.unfinished
+        || probe
+            .verdict
+            .block_reason
+            .is_some_and(ArcadeBlockReason::is_no_answer);
     let blocked = probe.verdict.readiness == ArcadeReadiness::Blocked;
     let dep_names = {
         use archivefs_core::arcade_mame_routing::VerifyProblemKind;
@@ -813,6 +825,7 @@ pub(crate) fn blocker_for(probe: &ArcadeSetProbe) -> LaunchBlocker {
         // No answer from MAME (timed out, cancelled, could not run): not a
         // refusal, so it must not read as one.
         Some(ArcadeBlockReason::CheckFailed) => LaunchBlockerKind::MameCheckDidNotFinish,
+        Some(ArcadeBlockReason::MameCouldNotRun) => LaunchBlockerKind::MameCouldNotRun,
         _ => LaunchBlockerKind::MameSetVerdictUnavailable,
     };
     let mut detail = verdict.blockers.join("; ");
@@ -908,7 +921,10 @@ pub(crate) fn apply_verdict(
             let mut blocker = blocker_for(probe);
             // Only a real answer from MAME may say it cannot start the set.
             if catalogue == Some(SetState::Complete)
-                && probe.verdict.block_reason != Some(ArcadeBlockReason::CheckFailed)
+                && !probe
+                    .verdict
+                    .block_reason
+                    .is_some_and(ArcadeBlockReason::is_no_answer)
             {
                 blocker.detail.push_str(
                     ". Your DAT catalogue identifies this set as complete, but the installed MAME cannot start it as it is",
@@ -922,6 +938,7 @@ pub(crate) fn apply_verdict(
                         | LaunchBlockerKind::MameDependencyBlocked
                         | LaunchBlockerKind::MameSetVerdictUnavailable
                         | LaunchBlockerKind::MameCheckDidNotFinish
+                        | LaunchBlockerKind::MameCouldNotRun
                 )
             });
             candidate.blockers.insert(0, blocker);

@@ -54,6 +54,7 @@ fn classify(kind: LaunchBlockerKind) -> Cause {
     use LaunchBlockerKind::*;
     match kind {
         InspectionIncomplete | MameCheckDidNotFinish => Cause::InspectionIncomplete,
+        MameCouldNotRun => Cause::EmulatorSetupIncomplete,
         ContentNotResolved => Cause::GameFileUnavailable,
         MediaTopologyBlocked => Cause::DiscSetProblem,
         MediaTopologyReviewRequired => Cause::DiscSetNeedsReview,
@@ -218,6 +219,14 @@ const ARCADE_CHECK_DID_NOT_FINISH: Wording = Wording {
     fix: Some(ReadinessAction::RecheckReadiness),
 };
 
+/// MAME itself could not be started to ask it about the game.
+const ARCADE_MAME_COULD_NOT_RUN: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz couldn't start MAME",
+    why: "EmuWiz tried to ask MAME about this game, and MAME would not start. Check the MAME that EmuWiz is set to use. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const ARCADE_NEEDS_REVIEW: Wording = Wording {
     cause: Cause::IdentityNotConfirmed,
     title: "This arcade set needs a closer look",
@@ -353,6 +362,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
     Some(match kind {
         ContentNotResolved if adapter == Some("mame") => ARCADE_CATALOGUE_NEEDED,
         MameCheckDidNotFinish => ARCADE_CHECK_DID_NOT_FINISH,
+        MameCouldNotRun => ARCADE_MAME_COULD_NOT_RUN,
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,

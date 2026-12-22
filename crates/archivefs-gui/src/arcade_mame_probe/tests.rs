@@ -105,7 +105,7 @@ fn first_lookup_is_checking_off_thread_and_then_resolves_to_ready() {
     ));
     let probe = settle(&exe, &dir, &[]);
     assert_eq!(probe.verdict.readiness, ArcadeReadiness::Ready);
-    assert_eq!(probe.resolution.state, SetState::Complete);
+    assert_eq!(probe.resolution.as_ref().unwrap().state, SetState::Complete);
 }
 
 #[test]
@@ -178,7 +178,10 @@ fn blocked_set_yields_an_exact_blocker_and_an_incomplete_resolution() {
         "romset gam is bad\ngam         : x.bin (10 bytes) - NOT FOUND (neogeo)",
     );
     let probe = settle(&exe, &set_dir(root.path()), &[]);
-    assert_eq!(probe.resolution.state, SetState::Incomplete);
+    assert_eq!(
+        probe.resolution.as_ref().unwrap().state,
+        SetState::Incomplete
+    );
     let blocker = blocker_for(&probe);
     assert_eq!(blocker.kind, LaunchBlockerKind::MameDependencyBlocked);
     assert!(blocker.detail.contains("neogeo"));
@@ -204,7 +207,10 @@ fn fruit_and_video_with_the_same_mame_data_get_the_same_readiness() {
     let dir = set_dir(root.path());
     let v = settle(&video, &dir, &[]);
     let f = settle(&fruit, &dir, &[]);
-    assert_eq!(v.resolution.state, f.resolution.state);
+    assert_eq!(
+        v.resolution.as_ref().map(|r| r.state.clone()),
+        f.resolution.as_ref().map(|r| r.state.clone())
+    );
     assert_ne!(f.verdict.readiness, ArcadeReadiness::Blocked);
     assert!(
         f.verdict
@@ -408,7 +414,7 @@ fn invalid_extra_rompath_lines_become_visible_diagnostics() {
     );
     let probe = ArcadeSetProbe {
         set: "gam".into(),
-        resolution: plan_resolution(),
+        resolution: Some(plan_resolution()),
         verdict: archivefs_core::arcade_mame_routing::evaluate_arcade_set(
             "gam",
             None,
@@ -754,11 +760,14 @@ fn a_check_that_did_not_finish_is_never_worded_as_mame_refusing_the_game() {
     let missing = root.path().join("no-such-mame");
     let not_run = probe_arcade_set(&missing, "gam", &dir, &[], PROBE_TIMEOUT, &never_cancelled);
 
-    for (exe, probe, what) in [
-        (&slow, timed_out, "timeout"),
-        (&good, stopped, "cancel"),
-        (&missing, not_run, "failed to run"),
-    ] {
+    // Could not be run at all: its own reason and cure (Emulator Setup).
+    let probe = answer_from(&missing, &dir, not_run);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::MameCouldNotRun)
+    );
+    assert_eq!(blocker_for(&probe).kind, LaunchBlockerKind::MameCouldNotRun);
+    for (exe, probe, what) in [(&slow, timed_out, "timeout"), (&good, stopped, "cancel")] {
         let probe = answer_from(exe, &dir, probe);
         assert_eq!(
             probe.verdict.block_reason,
@@ -820,9 +829,11 @@ fn a_check_that_did_not_finish_is_not_saved_and_try_again_recovers() {
     // First the program is missing: the check cannot run.
     let exe = root.path().join("mame-later");
     let first = settle(&exe, &dir, &[]);
-    assert_eq!(
-        first.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+    assert!(
+        first
+            .verdict
+            .block_reason
+            .is_some_and(ArcadeBlockReason::is_no_answer)
     );
     // Nothing was written down as an answer, so a restart asks again.
     assert!(
@@ -840,4 +851,30 @@ fn a_check_that_did_not_finish_is_not_saved_and_try_again_recovers() {
     let second = settle(&exe, &dir, &[]);
     assert_eq!(second.verdict.readiness, ArcadeReadiness::Ready);
     saved::TEST_FILE.with(|f| *f.borrow_mut() = None);
+}
+
+#[test]
+fn an_unfinished_check_leaves_the_set_state_not_known_never_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let missing = root.path().join("no-such-mame");
+    let stopped = AtomicBool::new(true);
+    let good = fake(root.path(), "good", "", "", GOOD);
+    for probe in [
+        probe_arcade_set(
+            &missing,
+            "gam",
+            &dir,
+            &[],
+            PROBE_TIMEOUT,
+            &AtomicBool::new(false),
+        ),
+        probe_arcade_set(&good, "gam", &dir, &[], PROBE_TIMEOUT, &stopped),
+    ] {
+        let probe = answer_from(&good, &dir, probe);
+        assert!(probe.resolution.is_none());
+    }
+    // A real answer still carries a state.
+    let real = settle(&good, &dir, &[]);
+    assert_eq!(real.resolution.as_ref().unwrap().state, SetState::Complete);
 }

@@ -386,7 +386,10 @@ impl ReadinessSources<'_> {
                     game_key: probe.set.clone(),
                 },
             );
-            mame_set_resolutions = vec![probe.resolution.clone()];
+            // A check with no answer leaves the catalogue's own state as it is.
+            if let Some(resolution) = &probe.resolution {
+                mame_set_resolutions = vec![resolution.clone()];
+            }
         }
 
         // A loose ADF has no header identity; its only launch identity is a

@@ -6621,8 +6621,12 @@ fn mame_launch_request(
                 {
                     return Err(crate::arcade_mame_probe::blocker_for(&probe));
                 }
+                // No resolution means MAME gave no answer: never launched.
+                let Some(resolution) = probe.resolution.clone() else {
+                    return Err(crate::arcade_mame_probe::blocker_for(&probe));
+                };
                 (
-                    probe.resolution.clone(),
+                    resolution,
                     probe.extra_rompaths.clone(),
                     probe.bios_evidence.clone(),
                 )
