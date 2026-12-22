@@ -29,6 +29,7 @@ pub(in crate::gui_v2) fn export(dir: &Path, run: &str, at: u64, cheats: &[SavedC
         rule: native_export::rule_for(GAME_BOY_PROFILE).unwrap(),
         cheat_root: dir.join("cheats"),
         core_file: None,
+        cores: Vec::new(),
         applies_on_load: None,
     };
     std::fs::create_dir_all(&target.cheat_root).unwrap();
@@ -70,6 +71,8 @@ impl Page {
             state: State {
                 test_source: Some(Source {
                     applies_on_load: None,
+                    cores: Vec::new(),
+                    reads_folder: |_, _| Ok(()),
                     data_dir: dir.join("data"),
                     // Undo must not need RetroArch's folder of today.
                     target_root: Err("another RetroArch is selected".into()),
