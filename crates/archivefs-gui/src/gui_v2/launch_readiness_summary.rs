@@ -188,7 +188,39 @@ pub(crate) struct HeldChoice {
     /// "Play once using RetroArch": the label, and the launch option it
     /// starts this once ([`play_once_route`]).
     pub(crate) play_once: Option<(String, String)>,
+    /// Held by a saved emulator default (no chosen copy): the card keeps
+    /// that choice's own headline and words.
+    pub(crate) saved_default: bool,
 }
+
+/// The emulator a held saved default names, by the player's name for it,
+/// from the hold's own words ("The emulator in your saved emulator default
+/// for this system (duckstation at /apps/…) is no longer available. …").
+/// `None` when the words name no emulator (the saved choices can't be read).
+fn saved_default_emulator(detail: &str) -> Option<String> {
+    let rest = detail.strip_prefix("The emulator in your ")?;
+    let (_, named) = rest.split_once(" (")?;
+    let named = named.split(") is ").next()?;
+    if named.starts_with("RetroArch") {
+        return Some("RetroArch".to_owned());
+    }
+    let adapter = named
+        .split([' ', '('])
+        .next()
+        .filter(|adapter| !adapter.is_empty())?;
+    Some(
+        crate::emulator_setup::chosen_copy::display_name_of(adapter)
+            .map_or_else(|| human_emulator_name(adapter), str::to_owned),
+    )
+}
+
+/// The planner's own words for a settings folder it may not use; not a
+/// reason the player can act on.
+const PLANNER_NOT_ELIGIBLE: &str = "the discovered profile is not eligible";
+
+/// Said on a held game whose saved emulator choices can't be read: nothing
+/// in Emulator Setup fixes that file.
+pub(crate) const SAVED_CHOICES_UNREADABLE: &str = "Your saved emulator choices can't be read; fix or remove that file, or choose another emulator.";
 
 /// The player's name for a route.
 fn route_display_name(candidate: &LaunchCandidate) -> String {
@@ -283,11 +315,21 @@ pub(crate) fn held_choice(plan: &LaunchPlan) -> Option<HeldChoice> {
                 .iter()
                 .find(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
         })?;
+        // Its Fix: Emulator Setup for the emulator it names, or the plain
+        // line where nothing there helps.
+        let (fixes, unfixable) = match saved_default_emulator(&warning.detail) {
+            Some(name) => (
+                vec![(ReadinessAction::SetUpEmulator, format!("Fix {name}"))],
+                None,
+            ),
+            None => (Vec::new(), Some(SAVED_CHOICES_UNREADABLE.to_owned())),
+        };
         return Some(HeldChoice {
             line: warning.detail.clone(),
-            fixes: Vec::new(),
-            unfixable: None,
+            fixes,
+            unfixable,
             play_once,
+            saved_default: true,
         });
     };
     let LaunchTarget::Standalone { adapter_id, .. } = &stopped.target else {
@@ -320,15 +362,32 @@ pub(crate) fn held_choice(plan: &LaunchPlan) -> Option<HeldChoice> {
         }
         fixes
     };
+    // The emulator's own reason beside the chosen copy's (Flycast's "not
+    // set up yet", say), in its own words.
+    let own = stopped
+        .blockers
+        .iter()
+        .filter(|blocker| {
+            blocker.kind == LaunchBlockerKind::ProfileIneligible
+                && !chosen_copy::is_chosen_copy_text(&blocker.detail)
+                && blocker.detail != PLANNER_NOT_ELIGIBLE
+        })
+        .map(|blocker| blocker.detail.trim().trim_end_matches('.'))
+        .find(|own| !own.is_empty());
+    let mut line = if detail.is_empty() {
+        format!("Your chosen {display_name} can't start this game.")
+    } else {
+        chosen_copy::held_sentence(display_name, detail)
+    };
+    if let Some(own) = own {
+        line.push_str(&format!(" {display_name}'s own check: {own}."));
+    }
     Some(HeldChoice {
-        line: if detail.is_empty() {
-            format!("Your chosen {display_name} can't start this game.")
-        } else {
-            chosen_copy::held_sentence(display_name, detail)
-        },
+        line,
         fixes,
         unfixable,
         play_once,
+        saved_default: false,
     })
 }
 
@@ -386,6 +445,19 @@ pub(crate) fn chosen_copy_aside(plan: &LaunchPlan) -> Option<ChosenCopyAside> {
 pub(crate) fn project(
     input: &LaunchReadinessInput,
     freshness: ReadinessFreshness,
+) -> GameReadinessSummary {
+    project_gated(input, freshness, &|candidate| {
+        crate::launch_readiness_page::launchable_once(input, candidate)
+    })
+}
+
+/// [`project`], with `launchable` the gate "Play once using …" must pass:
+/// whether choosing that route once really builds a launch request (the
+/// check behind the Launch page's "Use once").
+pub(crate) fn project_gated(
+    input: &LaunchReadinessInput,
+    freshness: ReadinessFreshness,
+    launchable: &dyn Fn(&LaunchCandidate) -> bool,
 ) -> GameReadinessSummary {
     let mut summary = match input {
         LaunchReadinessInput::EvidenceNotLoaded | LaunchReadinessInput::RetroArchNotScanned => {
@@ -520,12 +592,16 @@ pub(crate) fn project(
             summary.status,
             ReadinessPresentationState::Ready | ReadinessPresentationState::ReadyWithWarnings
         )
-        && let Some(held) = held_choice(plan)
+        && let Some(mut held) = held_choice(plan)
     {
+        // "Play once" only where that route really starts this game once.
+        if !play_once_route(plan).is_some_and(launchable) {
+            held.play_once = None;
+        }
         // Never switched away from by itself: the card says which emulator
         // the player chose and why it can't start this game. (A held saved
         // emulator default keeps its own headline and words.)
-        if !held.fixes.is_empty() || held.unfixable.is_some() {
+        if !held.saved_default && (!held.fixes.is_empty() || held.unfixable.is_some()) {
             summary.status = ReadinessPresentationState::NeedsEmulator;
             summary.headline = HELD_HEADLINE.into();
             summary.explanation = HELD_EXPLANATION.into();
@@ -2116,6 +2192,34 @@ pub(crate) struct CompactReadiness {
     /// No final answer yet.
     pub(crate) pending: bool,
     pub(crate) more_findings: usize,
+    /// A held game ([`HeldChoice`]): its first Fix and "Play once using …",
+    /// each with its label, offered beside Choose another emulator. Empty
+    /// otherwise.
+    pub(crate) held_actions: Vec<(ReadinessAction, String)>,
+}
+
+/// The reason a held game's compact card gives: the held line, then the
+/// plain line where nothing in EmuWiz can fix it.
+fn held_reason(held: &HeldChoice) -> String {
+    match &held.unfixable {
+        Some(line) => format!("{} {line}", held.line),
+        None => held.line.clone(),
+    }
+}
+
+/// The held card's first Fix and "Play once using …", for the compact card
+/// and Big Picture.
+fn held_actions(held: &HeldChoice) -> Vec<(ReadinessAction, String)> {
+    held.fixes
+        .first()
+        .cloned()
+        .into_iter()
+        .chain(
+            held.play_once
+                .as_ref()
+                .map(|(label, _)| (ReadinessAction::PlayOnceInstead, label.clone())),
+        )
+        .collect()
 }
 
 /// What the Library shows for a projection. `checksum_pending` means the
@@ -2152,6 +2256,11 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
         },
         (_, None) => summary.explanation.clone(),
     };
+    // A held game: why its chosen emulator can't start it, with its Fix and
+    // "Play once using …" beside Choose another emulator (owner 2026-12-22).
+    let held = summary.held_choice.as_ref().filter(|_| !refused);
+    let reason = held.map_or(reason, held_reason);
+    let held_actions = held.map(held_actions).unwrap_or_default();
     let fix = summary
         .primary_action
         .filter(|action| *action != ReadinessAction::Play);
@@ -2167,6 +2276,7 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             fix: None,
             pending: true,
             more_findings: 0,
+            held_actions: Vec::new(),
         },
         State::Stale => CompactReadiness {
             badge: status_label(State::Stale),
@@ -2178,6 +2288,7 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             fix,
             pending: true,
             more_findings,
+            held_actions: Vec::new(),
         },
         State::NeedsIdentityReview if checksum_pending => CompactReadiness {
             badge: "Not fully checked",
@@ -2191,6 +2302,7 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             fix,
             pending: true,
             more_findings: 0,
+            held_actions: Vec::new(),
         },
         status => {
             let ready = summary.primary_action == Some(ReadinessAction::Play);
@@ -2223,6 +2335,7 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
                 fix,
                 pending: false,
                 more_findings,
+                held_actions,
             }
         }
     }
@@ -2386,6 +2499,17 @@ pub(crate) fn show_compact(
             }
         },
     );
+    // A held game: its Fix and "Play once using …", each a full-width
+    // button under Choose another emulator.
+    for (action, label) in &view.held_actions {
+        let mut response = ui.add_sized([width, 44.0], egui::Button::new(label.as_str()).wrap());
+        if *action == ReadinessAction::PlayOnceInstead {
+            response = response.on_hover_text(PLAY_ONCE_HINT);
+        }
+        if response.clicked() {
+            choice = Some(CompactChoice::Action(*action));
+        }
+    }
     if !inline_trailing
         && let Some(label) = trailing
         && let Some(clicked) = trailing_button(ui, label, width)
@@ -4059,6 +4183,167 @@ pub(crate) mod tests {
         }
     }
 
+    /// A game held because the player's chosen DuckStation AppImage has
+    /// gone: with `stand_in`, a ready PCSX2 option "Play once" can name;
+    /// without, nothing else could start it (the dead end the compact card
+    /// and Big Picture must still explain).
+    pub(crate) fn held_duckstation(stand_in: bool) -> LaunchReadinessInput {
+        use crate::emulator_setup::chosen_copy;
+        let sentence = chosen_copy::sentence(
+            "DuckStation",
+            &archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone,
+            Some("/apps/DuckStation.AppImage"),
+        );
+        let mut chosen = candidate(
+            LaunchReadiness::Blocked,
+            FirmwareReadiness::NotRequired,
+            vec![LaunchBlocker::new(
+                LaunchBlockerKind::ProfileIneligible,
+                sentence.clone(),
+            )],
+            vec![],
+            CandidatePreference::Undetermined,
+            Some("/game.chd"),
+        );
+        chosen.target = LaunchTarget::Standalone {
+            adapter_id: "duckstation",
+            profile_id: "duckstation:chosen-copy-unusable".into(),
+            profile_path: None,
+        };
+        let mut candidates = vec![chosen];
+        if stand_in {
+            let mut other = candidate(
+                LaunchReadiness::ReadyWithWarnings,
+                FirmwareReadiness::NotRequired,
+                vec![],
+                vec![LaunchWarning::new(
+                    LaunchWarningKind::PreferredLaunchChoiceUnavailable,
+                    sentence,
+                )],
+                CandidatePreference::Undetermined,
+                Some("/game.chd"),
+            );
+            other.target = LaunchTarget::Standalone {
+                adapter_id: "pcsx2",
+                profile_id: "pcsx2:stand-in".into(),
+                profile_path: None,
+            };
+            candidates.push(other);
+        }
+        plan(candidates)
+    }
+
+    /// The Library's compact card of a held game says why its chosen
+    /// emulator can't start it and offers the first Fix and "Play once
+    /// using …" beside Choose another emulator; with no other emulator
+    /// (a gone DuckStation AppImage alone) it still says why and offers
+    /// the Fix, never a dead end.
+    #[test]
+    fn the_compact_card_of_a_held_game_says_why_and_offers_fix_and_play_once() {
+        let summary = project_gated(
+            &held_duckstation(true),
+            ReadinessFreshness::Current,
+            &|_| true,
+        );
+        let held = summary.held_choice.clone().expect("held");
+        let view = compact(&summary, false);
+        assert_eq!(view.reason, held.line);
+        assert!(
+            view.reason
+                .starts_with("Your chosen DuckStation can't start this game: "),
+            "{}",
+            view.reason
+        );
+        assert!(!view.play_enabled);
+        assert_eq!(view.fix, Some(ReadinessAction::ChooseEmulator));
+        assert_eq!(
+            view.held_actions,
+            vec![
+                (ReadinessAction::SetUpEmulator, "Choose another".to_owned()),
+                (
+                    ReadinessAction::PlayOnceInstead,
+                    "Play once using PCSX2".to_owned()
+                ),
+            ]
+        );
+        let (labels, action) = click_compact_button(&summary, "Play once using PCSX2");
+        assert_eq!(action, Some(ReadinessAction::PlayOnceInstead), "{labels:?}");
+        let (labels, action) = click_compact_button(&summary, "Choose another");
+        assert_eq!(action, Some(ReadinessAction::SetUpEmulator), "{labels:?}");
+
+        // No other emulator at all: still the reason and the Fix.
+        let summary = project(&held_duckstation(false), ReadinessFreshness::Current);
+        assert_eq!(summary.headline, HELD_HEADLINE);
+        let view = compact(&summary, false);
+        assert!(
+            view.reason
+                .starts_with("Your chosen DuckStation can't start this game: "),
+            "{}",
+            view.reason
+        );
+        assert_eq!(
+            view.held_actions,
+            vec![(ReadinessAction::SetUpEmulator, "Choose another".to_owned())]
+        );
+        let (labels, action) = click_compact_button(&summary, "Choose another");
+        assert_eq!(action, Some(ReadinessAction::SetUpEmulator), "{labels:?}");
+    }
+
+    /// A held saved emulator default (no chosen copy) gets the same Fix
+    /// route, Emulator Setup for the emulator it names; where the saved
+    /// choices can't be read, the plain line instead of a Fix.
+    #[test]
+    fn a_held_saved_default_offers_fix_for_its_emulator() {
+        let held_by = |detail: &str| {
+            plan(vec![candidate(
+                LaunchReadiness::ReadyWithWarnings,
+                FirmwareReadiness::NotRequired,
+                vec![],
+                vec![LaunchWarning::new(
+                    LaunchWarningKind::PreferredLaunchChoiceUnavailable,
+                    detail,
+                )],
+                CandidatePreference::Undetermined,
+                Some("/game.chd"),
+            )])
+        };
+        let summary = project(
+            &held_by(
+                "The emulator in your saved emulator default for this system (duckstation at /apps/DuckStationRemoved) is no longer available. No other emulator is used instead; choose one to continue.",
+            ),
+            ReadinessFreshness::Current,
+        );
+        let held = summary.held_choice.clone().expect("held");
+        assert!(held.saved_default);
+        assert_eq!(
+            held.fixes,
+            vec![(ReadinessAction::SetUpEmulator, "Fix DuckStation".to_owned())]
+        );
+        assert_eq!(held.unfixable, None);
+        assert!(summary.headline.contains("saved emulator choice"));
+        let (labels, action) = click_card_button(&summary, "Fix DuckStation");
+        assert_eq!(action, Some(ReadinessAction::SetUpEmulator), "{labels:?}");
+
+        let core = project(
+            &held_by(
+                "The emulator in your saved emulator default for this game (RetroArch core mednafen_psx (native, user)) is blocked. No other emulator is used instead; choose one to continue.",
+            ),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(
+            core.held_choice.expect("held").fixes,
+            vec![(ReadinessAction::SetUpEmulator, "Fix RetroArch".to_owned())]
+        );
+
+        let unreadable = project(
+            &held_by("Saved emulator choices cannot be read, so none is used: broken file"),
+            ReadinessFreshness::Current,
+        );
+        let held = unreadable.held_choice.expect("held");
+        assert!(held.fixes.is_empty());
+        assert_eq!(held.unfixable.as_deref(), Some(SAVED_CHOICES_UNREADABLE));
+    }
+
     /// Owner 2026-12-22: a game whose chosen emulator can't start it is
     /// held, never handed to another emulator by itself. Its card says why
     /// and offers Fix (the chosen copy's own fixes), "Play once using …"
@@ -4105,7 +4390,24 @@ pub(crate) mod tests {
             profile_path: None,
         };
         let input = plan(vec![chosen, stand_in]);
-        let summary = project(&input, ReadinessFreshness::Current);
+        // No launch request can be built for the stand-in here (no PCSX2 is
+        // set up in this fixture): no "Play once", never one that fails.
+        let without = project(&input, ReadinessFreshness::Current);
+        assert_eq!(without.headline, HELD_HEADLINE);
+        assert_eq!(
+            without
+                .held_choice
+                .as_ref()
+                .map(|held| held.play_once.clone()),
+            Some(None)
+        );
+        let (labels, _) = click_card_button(&without, "Play once using PCSX2");
+        assert!(
+            !labels.iter().any(|label| label.starts_with("Play once")),
+            "{labels:?}"
+        );
+        // Where it can be built (the Launch page's "Use once" gate): offered.
+        let summary = project_gated(&input, ReadinessFreshness::Current, &|_| true);
         assert_eq!(summary.headline, HELD_HEADLINE);
         assert_eq!(
             summary.primary_action,

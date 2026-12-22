@@ -21,6 +21,8 @@ mod fresh_session_cheats_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_workflows/mesen_stop_tests.rs"]
 mod mesen_stop_tests;
+#[cfg(test)]
+mod play_once_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
 
@@ -1863,6 +1865,11 @@ impl NativeWorkflows {
         // "Play once using …" on a held game: the other route for this one
         // launch, as the Launch page's "Use once" does (kept in memory,
         // never saved), then the ordinary Play with all its checks.
+        // An ordinary Play never inherits an earlier "Play once": that
+        // one-time choice is dropped before it runs.
+        if action == ReadinessAction::Play {
+            self.end_play_once();
+        }
         let play_once = action == ReadinessAction::PlayOnceInstead && self.start_play_once(game_id);
         if action == ReadinessAction::Play && !self.play_offered(game_id) {
             // Nothing is queued: the Launch page shows the checks, and Play
@@ -1931,6 +1938,13 @@ impl NativeWorkflows {
         let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &*shown.input else {
             return false;
         };
+        // Only a route that really builds a launch request once chosen
+        // (the Launch page's "Use once" gate).
+        if !launch_readiness_summary::play_once_route(plan)
+            .is_some_and(|route| launch_readiness_page::launchable_once(&shown.input, route))
+        {
+            return false;
+        }
         let Some(once) = launch_readiness_summary::play_once_choice(plan) else {
             return false;
         };

@@ -103,6 +103,9 @@ enum Overlay {
 enum GameAction {
     Play,
     Fix(ReadinessAction),
+    /// A held game's own Fix or "Play once using …" (its label is the
+    /// card's, from `CompactReadiness::held_actions`).
+    Held(ReadinessAction),
     Details,
 }
 
@@ -401,6 +404,13 @@ fn game_actions(view: &CompactReadiness) -> Vec<GameAction> {
     let mut actions = Vec::with_capacity(3);
     if !view.pending {
         actions.extend(fix);
+        // A held game: why is said above; its Fix and "Play once using …"
+        // follow Choose emulator, each reachable with a controller alone.
+        actions.extend(
+            view.held_actions
+                .iter()
+                .map(|(action, _)| GameAction::Held(*action)),
+        );
     }
     // While nothing is known yet Play keeps its place, disabled.
     if view.play_enabled || view.pending {
@@ -413,11 +423,19 @@ fn game_actions(view: &CompactReadiness) -> Vec<GameAction> {
     actions
 }
 
-fn action_label(action: GameAction) -> &'static str {
+fn action_label(action: GameAction, view: Option<&CompactReadiness>) -> String {
     match action {
-        GameAction::Play => "Play",
-        GameAction::Fix(fix) => readiness::action_label(fix),
-        GameAction::Details => "Game details",
+        GameAction::Play => "Play".to_owned(),
+        GameAction::Fix(fix) => readiness::action_label(fix).to_owned(),
+        GameAction::Held(held) => view
+            .and_then(|view| {
+                view.held_actions
+                    .iter()
+                    .find(|(action, _)| *action == held)
+                    .map(|(_, label)| label.clone())
+            })
+            .unwrap_or_else(|| readiness::action_label(held).to_owned()),
+        GameAction::Details => "Game details".to_owned(),
     }
 }
 
@@ -1081,7 +1099,33 @@ impl App {
                 None => state.enter_step(Step::Launch(id)),
             },
             GameAction::Details => self.go(Route::Game(id)),
-            GameAction::Fix(fix) => {
+            // "Play once using …": that route for this one launch, nothing
+            // saved, then the ordinary Play with all its checks, here.
+            GameAction::Held(ReadinessAction::PlayOnceInstead) => {
+                let workflows = self.native_workflows.get_or_insert_with(|| {
+                    Box::new(super::native_workflows::NativeWorkflows::new(
+                        context.clone(),
+                    ))
+                });
+                let route =
+                    workflows.readiness_action_route(context, ReadinessAction::PlayOnceInstead, id);
+                let waiting = workflows.play_pending() == Some(id);
+                let started = workflows.launch_in_progress();
+                // Refused: the Launch step below says why, as for Play.
+                if !started
+                    && !waiting
+                    && let Some(Route::Task {
+                        section: super::routes::Section::Launch,
+                        game,
+                    }) = route
+                {
+                    state.enter_step(Step::Launch(game));
+                }
+                state.play_waiting = waiting;
+                state.notice = launch_play_notice(started, waiting);
+                context.request_repaint();
+            }
+            GameAction::Fix(fix) | GameAction::Held(fix) => {
                 let route = self
                     .native_workflows
                     .as_mut()
@@ -1448,7 +1492,9 @@ impl App {
                     for (index, action) in state.actions.iter().enumerate() {
                         let focused = index == state.action;
                         let off = *action == GameAction::Play && state.play_refusal.is_some();
-                        let mut label = RichText::new(action_label(*action)).size(24.0).strong();
+                        let mut label = RichText::new(action_label(*action, view.as_ref()))
+                            .size(24.0)
+                            .strong();
                         if off {
                             label = label.color(blue::SECONDARY_TEXT);
                         }
@@ -1802,7 +1848,80 @@ mod tests {
             fix,
             pending,
             more_findings: 0,
+            held_actions: Vec::new(),
         }
+    }
+
+    /// With only a controller, a held game's Game step says why its chosen
+    /// emulator can't start it (the card's text) and offers Choose
+    /// emulator, the Fix and "Play once using …" as actions of the list the
+    /// pad moves through and Select runs; with no other emulator, still the
+    /// reason and the Fix.
+    #[test]
+    fn a_held_game_offers_its_fix_and_play_once_to_a_controller() {
+        use crate::gui_v2::launch_readiness_summary::{
+            self as summary, ReadinessFreshness, tests::held_duckstation,
+        };
+        let projected = summary::project_gated(
+            &held_duckstation(true),
+            ReadinessFreshness::Current,
+            &|_| true,
+        );
+        let view = summary::compact(&projected, false);
+        assert!(
+            view.reason
+                .starts_with("Your chosen DuckStation can't start this game: "),
+            "{}",
+            view.reason
+        );
+        let actions = game_actions(&view);
+        assert_eq!(
+            actions,
+            [
+                GameAction::Fix(ReadinessAction::ChooseEmulator),
+                GameAction::Held(ReadinessAction::SetUpEmulator),
+                GameAction::Held(ReadinessAction::PlayOnceInstead),
+                GameAction::Details
+            ]
+        );
+        let labels: Vec<String> = actions
+            .iter()
+            .map(|action| action_label(*action, Some(&view)))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Choose emulator",
+                "Choose another",
+                "Play once using PCSX2",
+                "Game details"
+            ]
+        );
+        // Focus stays on Play once when the answer is drawn again.
+        assert_eq!(
+            refocus(
+                Some(GameAction::Held(ReadinessAction::PlayOnceInstead)),
+                &actions
+            ),
+            2
+        );
+
+        let projected = summary::project(&held_duckstation(false), ReadinessFreshness::Current);
+        let view = summary::compact(&projected, false);
+        assert!(
+            view.reason
+                .starts_with("Your chosen DuckStation can't start this game: "),
+            "{}",
+            view.reason
+        );
+        assert_eq!(
+            game_actions(&view),
+            [
+                GameAction::Fix(ReadinessAction::ChooseEmulator),
+                GameAction::Held(ReadinessAction::SetUpEmulator),
+                GameAction::Details
+            ]
+        );
     }
 
     #[test]

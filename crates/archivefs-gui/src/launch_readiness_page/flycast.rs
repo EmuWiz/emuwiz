@@ -234,10 +234,8 @@ pub(crate) fn direct_offer_for(
 /// card offers "Play once using RetroArch" (nothing saved) instead.
 pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, String)]) {
     use crate::emulator_setup::chosen_copy::stopped_by_chosen_copy;
+    use archivefs_core::launch::{LaunchBlocker, LaunchBlockerKind};
     for candidate in &mut plan.candidates {
-        if stopped_by_chosen_copy(candidate) {
-            continue;
-        }
         let LaunchTarget::Standalone {
             adapter_id: "flycast",
             profile_id,
@@ -246,9 +244,25 @@ pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, Strin
         else {
             continue;
         };
-        if let Some((_, reason)) = reasons.iter().find(|(id, _)| id == profile_id) {
+        let Some((_, reason)) = reasons.iter().find(|(id, _)| id == profile_id) else {
+            continue;
+        };
+        if stopped_by_chosen_copy(candidate) {
+            // The chosen copy's sentence and fixes stay first; Flycast's own
+            // reason is kept beside them, so the held card can say it too.
+            if !candidate
+                .blockers
+                .iter()
+                .any(|blocker| blocker.detail == *reason)
+            {
+                candidate.blockers.push(LaunchBlocker::new(
+                    LaunchBlockerKind::ProfileIneligible,
+                    reason.clone(),
+                ));
+            }
+        } else {
             for blocker in &mut candidate.blockers {
-                if blocker.kind == archivefs_core::launch::LaunchBlockerKind::ProfileIneligible {
+                if blocker.kind == LaunchBlockerKind::ProfileIneligible {
                     blocker.detail = reason.clone();
                 }
             }

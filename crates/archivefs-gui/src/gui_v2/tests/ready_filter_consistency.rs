@@ -38,6 +38,7 @@ fn card(tone: State, pending: bool, spinner: bool) -> CompactReadiness {
         fix: None,
         pending,
         more_findings: 0,
+        held_actions: Vec::new(),
     }
 }
 
