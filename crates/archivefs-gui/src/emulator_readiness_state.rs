@@ -155,6 +155,32 @@ impl Default for EmulatorReadinessState {
 }
 
 impl EmulatorReadinessState {
+    /// An installation choice was saved or forgotten (Use this installation,
+    /// Use … instead, Browse, Clear, Forget this choice). Every cached
+    /// discovery the choice narrows is scanned again, so Play, Cheats & Mods
+    /// and the emulator pages never keep the copies that were offered under
+    /// the earlier choice: Play's PCSX2 profiles were kept from the first
+    /// scan, so a copy chosen afterwards was "not eligible" while Emulator
+    /// Setup, which asks afresh, said it was ready. A result still in flight
+    /// is dropped with its receiver (or by its generation).
+    pub(crate) fn installation_choice_changed(&mut self) {
+        self.pcsx2_launch_profiles = Pcsx2LaunchProfilesState::NotScanned;
+        self.pcsx2_profiles = Pcsx2ProfilesState::NotScanned;
+        self.flycast_profiles = FlycastProfilesState::NotScanned;
+        self.dolphin_profiles = DolphinProfilesState::NotScanned;
+        self.dolphin_local_profiles = DolphinLocalProfilesState::NotScanned;
+        self.duckstation_resolution_generation += 1;
+        self.duckstation_resolution =
+            crate::emulator_setup::profile_resolution::DuckStationResolutionState::NotScanned;
+        self.ppsspp_resolution_generation += 1;
+        self.ppsspp_resolution =
+            crate::emulator_setup::profile_resolution::ppsspp::PpssppResolutionState::NotScanned;
+        self.pcsx2_status_generation += 1;
+        self.pcsx2_status = pcsx2_page::Pcsx2StatusState::Idle;
+        self.rpcs3_status_generation += 1;
+        self.rpcs3_status = rpcs3_page::Rpcs3State::Idle;
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             retroarch_core_directory_override: crate::load_retroarch_core_directory_override(),
@@ -166,5 +192,101 @@ impl EmulatorReadinessState {
                 crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default(),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod installation_choice_tests {
+    use super::*;
+    use crate::Pcsx2LaunchProfilesReady;
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+    use archivefs_core::patch_manager::{
+        Pcsx2ProfileDiscoveryRoots, discover_pcsx2_profiles, resolve_pcsx2_native_launch_binding,
+    };
+    use std::fs;
+    use std::path::Path;
+
+    fn program(path: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    /// Play's PCSX2 scan as `start_pcsx2_launch_profile_scan` runs it, on
+    /// roots built under `root` (never the real HOME or PATH).
+    fn scan_if_needed(state: &mut EmulatorReadinessState, root: &Path) {
+        if !matches!(
+            state.pcsx2_launch_profiles,
+            Pcsx2LaunchProfilesState::NotScanned
+        ) {
+            return;
+        }
+        let home = root.join("home");
+        let roots = Pcsx2ProfileDiscoveryRoots {
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            documents_home: home.join("Documents"),
+            home,
+            flatpak_system_root: root.join("system-flatpak"),
+            appimage_directory: None,
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: archivefs_core::emulator_install_choice::chosen_programs("PCSX2"),
+            path_override: Some(vec![root.join("bin")]),
+        };
+        let discovery = discover_pcsx2_profiles(&roots).unwrap();
+        state.pcsx2_launch_profiles =
+            Pcsx2LaunchProfilesState::Ready(Pcsx2LaunchProfilesReady { discovery, roots });
+    }
+
+    /// The program Play's eligibility check binds, as `readiness_input`
+    /// computes it from the cached scan.
+    fn play_binds(state: &EmulatorReadinessState) -> Vec<PathBuf> {
+        let Pcsx2LaunchProfilesState::Ready(ready) = &state.pcsx2_launch_profiles else {
+            return Vec::new();
+        };
+        ready
+            .discovery
+            .profiles
+            .iter()
+            .filter_map(|profile| resolve_pcsx2_native_launch_binding(profile, &ready.roots).ok())
+            .map(|binding| binding.executable)
+            .collect()
+    }
+
+    /// Choosing copy B after Play scanned with copy A chosen: Play's cached
+    /// PCSX2 profiles are scanned again and bind B, not A.
+    #[test]
+    fn a_new_choice_rescans_plays_pcsx2_profiles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("home/.config/PCSX2/inis")).unwrap();
+        let a = program(&root.join("bin/pcsx2-qt"));
+        let b = program(&root.join("home/Applications/pcsx2-v2.2.0-x64-Qt.AppImage"));
+        let mut state = EmulatorReadinessState::default();
+
+        set_in_memory_for_test("PCSX2", Some(Choice::Path { path: a.clone() }));
+        scan_if_needed(&mut state, root);
+        assert_eq!(play_binds(&state), vec![a.clone()]);
+
+        // Without the reset the earlier scan is kept and Play binds A.
+        set_in_memory_for_test("PCSX2", Some(Choice::Path { path: b.clone() }));
+        scan_if_needed(&mut state, root);
+        let stale = play_binds(&state);
+
+        state.installation_choice_changed();
+        scan_if_needed(&mut state, root);
+        let fresh = play_binds(&state);
+
+        // Forgetting the choice leaves both copies: Play asks again.
+        set_in_memory_for_test("PCSX2", None);
+        state.installation_choice_changed();
+        scan_if_needed(&mut state, root);
+        let forgotten = play_binds(&state);
+
+        assert_eq!(stale, vec![a]);
+        assert_eq!(fresh, vec![b]);
+        assert!(forgotten.is_empty(), "{forgotten:?}");
     }
 }

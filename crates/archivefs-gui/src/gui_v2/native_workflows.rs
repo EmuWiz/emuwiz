@@ -7213,6 +7213,7 @@ fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String>
     if let Err(reason) = crate::emulator_install_choice::forget(emulator_id) {
         return Some(reason);
     }
+    app.emulator_readiness.installation_choice_changed();
     if let Some(emulator) = lifecycle_program_setting_emulator(emulator_id) {
         app.emulator_readiness.choose_program(emulator, None);
     }
@@ -7633,6 +7634,7 @@ fn choose_binding(
         return;
     };
     crate::emulator_install_choice::set(emulator_id, Some(choice));
+    app.emulator_readiness.installation_choice_changed();
     let path = lifecycle_executable_path(binding).map(|path| path.to_path_buf());
     if emulator_id == "RetroArch" {
         if let Some(path) = path {

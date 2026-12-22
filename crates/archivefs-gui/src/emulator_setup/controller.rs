@@ -342,6 +342,7 @@ impl ArchiveFsApp {
                         choice_id,
                         Some(crate::emulator_install_choice::Choice::Path { path: path.clone() }),
                     );
+                    self.emulator_readiness.installation_choice_changed();
                 }
                 self.emulator_readiness.choose_program(emulator, Some(path));
                 #[cfg(target_os = "linux")]
@@ -367,6 +368,7 @@ impl ArchiveFsApp {
                 // is left alone: Emulator Setup already says so.
                 if let Some(choice_id) = program_choice_id(emulator) {
                     let _ = crate::emulator_install_choice::forget(choice_id);
+                    self.emulator_readiness.installation_choice_changed();
                 }
                 self.emulator_readiness.choose_program(emulator, None);
                 #[cfg(target_os = "linux")]
