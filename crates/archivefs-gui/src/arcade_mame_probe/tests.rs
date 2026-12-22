@@ -291,6 +291,33 @@ fn answered_soon(executable: &Path, dir: &Path) -> Arc<ArcadeSetProbe> {
     }
 }
 
+/// A set that changes under a held answer must lead to a new check by itself:
+/// the answer is dropped and the drawn launch input is told (it is rebuilt when
+/// the count moves), so the card never stays on "could not build a request".
+#[test]
+fn a_changed_set_drops_its_answer_tells_the_card_and_is_checked_again() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    let exe = fake(root.path(), "mame", "", "", GOOD);
+    let first = settle(&exe, &zip, &[]);
+    let before = answers_dropped();
+    std::fs::write(&zip, b"an exchanged set, longer").unwrap();
+    std::thread::sleep(REVALIDATE_EVERY + Duration::from_millis(100));
+    // The window thread gets the held answer and a worker finds it out of date.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while answers_dropped() == before {
+        let _ = lookup_with(&exe, &zip, &[], &[]);
+        assert!(
+            Instant::now() < deadline,
+            "the changed set was never noticed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The card's next look asks MAME again and gets a new answer.
+    let second = settle(&exe, &zip, &[]);
+    assert!(!Arc::ptr_eq(&first, &second), "no new check was made");
+}
+
 #[test]
 fn a_program_that_could_not_run_is_tried_again_at_once_when_it_is_replaced() {
     let root = tempfile::tempdir().unwrap();

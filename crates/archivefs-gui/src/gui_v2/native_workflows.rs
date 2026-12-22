@@ -5550,6 +5550,8 @@ impl NativeWorkflows {
         std::mem::discriminant(hasheous).hash(&mut hasher);
         // Emulator scans, firmware evidence, emulator choices and settings.
         environment.hash(&mut hasher);
+        // A MAME answer that was dropped (the set changed): ask MAME again.
+        crate::arcade_mame_probe::answers_dropped().hash(&mut hasher);
         // The library: generation, and which loaded snapshots are in use.
         self.app.database_generation.0.hash(&mut hasher);
         self.app

@@ -385,6 +385,20 @@ pub(crate) fn lookup(executable: &Path, set_dir: &Path) -> Option<Lookup> {
     lookup_with(executable, set_dir, &extras, &diagnostics)
 }
 
+/// How many times a held answer was dropped (its folder, parent, BIOS set or
+/// MAME program changed, or a recheck was asked for). The drawn launch input
+/// is rebuilt when this moves, so the card asks MAME again by itself instead of
+/// staying on an answer that is gone.
+static ANSWERS_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_answer_dropped() {
+    ANSWERS_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn answers_dropped() -> u64 {
+    ANSWERS_DROPPED.load(Ordering::Relaxed)
+}
+
 /// As [`lookup`] but NEVER starts a probe: only reports an answer or a probe
 /// that the catalogue-gated readiness build already started. Click-time code
 /// uses this so it cannot probe an uncatalogued folder.
@@ -453,6 +467,7 @@ fn lookup_inner(
                             } else {
                                 state.done.remove(&id);
                                 state.dropped.insert(id.clone());
+                                note_answer_dropped();
                             }
                         }
                         wake_ui();
@@ -858,6 +873,7 @@ pub(crate) fn invalidate_path(set_dir: &Path) {
         }
         state.done.retain(|id, _| id.1 != set_dir);
         state.failed.retain(|id, _| id.1 != set_dir);
+        note_answer_dropped();
         // Asking again replaces a dropped answer: a start that relied on the
         // old one is no longer refused for ever.
         state.dropped.retain(|id| id.1 != set_dir);
@@ -923,6 +939,7 @@ pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), Strin
     if let Ok(mut state) = manager().state.lock() {
         state.done.remove(&id);
         state.dropped.insert(id);
+        note_answer_dropped();
     }
     Err(changed.into())
 }
