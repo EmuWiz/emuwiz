@@ -455,12 +455,20 @@ fn storage_that_does_not_answer_says_not_available_with_recheck_and_recovers() {
     // The storage answers again: one Recheck, no restart.
     delivering.store(true, Ordering::SeqCst);
     workflows.recheck_readiness_in_place(&context);
-    let summary = settled(&mut workflows);
-    assert_ne!(summary.headline, "Not available right now");
-    assert!(
-        !evidence_untouched(&workflows),
-        "the game was not read again"
-    );
+    // The answer can arrive in the middle of a frame, after that frame asked
+    // whether the storage is open. That frame still starts nothing and says
+    // "Checking whether this game is ready", which `settled` takes for an
+    // answer; the next frame reads the game. So the frames go on until it is.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let summary = project(&mut workflows, &context, &path);
+        assert_ne!(summary.headline, "Not available right now");
+        if !evidence_untouched(&workflows) {
+            break;
+        }
+        assert!(Instant::now() < until, "the game was not read again");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 thread_local! {

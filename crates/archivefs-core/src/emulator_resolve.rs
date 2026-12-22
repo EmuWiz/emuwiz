@@ -357,6 +357,13 @@ fn emulator_named(id: &str) -> Option<InventoryEmulator> {
         Beebjit,
         Cemu,
         Amiberry,
+        Mesen,
+        Mgba,
+        Vita3k,
+        Xenia,
+        Eden,
+        Rmg,
+        MelonDs,
     ]
     .into_iter()
     .find(|e| e.label().eq_ignore_ascii_case(id))
@@ -386,10 +393,14 @@ pub fn enrich_with(
             continue;
         }
         let mut item = new_installation(emulator, path.clone());
+        // Only a real AppImage is one: a loose program (such as a hand-built
+        // xemu) is a manual install and is never replaced.
         item.installation_type = if *portable {
             InstallationType::Portable
-        } else {
+        } else if appimage_squashfs_offset(path).is_some() {
             InstallationType::AppImage
+        } else {
+            InstallationType::Manual
         };
         inventory.installations.push(item);
     }
@@ -413,6 +424,12 @@ pub fn enrich_with(
         if let Some(id) = flatpak_id {
             i.installation_type = InstallationType::Flatpak;
             i.update_capability = UpdateCapability::Flatpak;
+            // The scope comes from `flatpak list`, not from where the
+            // wrapper script lives: a system install behind a home-folder
+            // wrapper is a system install (never updated as the user's own).
+            if flatpak_for(flatpaks, &id).is_some_and(|a| a.scope.as_deref() == Some("system")) {
+                i.installation_root = PathBuf::from("/var/lib/flatpak/app").join(&id);
+            }
             if let Some(app) = flatpak_for(flatpaks, &id)
                 && i.version.is_none()
                 && let Some(v) = app.version.as_deref()
@@ -481,6 +498,15 @@ pub fn enrich_with(
                         v,
                         VersionSource::PackageMetadata,
                         VersionConfidence::PackageMetadata,
+                    );
+                } else if let Some(v) = sibling_name_version(&real) {
+                    // The player's own naming: a link such as
+                    // `Cemu-2.6-x86_64.AppImage` pointing at this file.
+                    set_version(
+                        &mut i,
+                        v,
+                        VersionSource::FileName,
+                        VersionConfidence::FileName,
                     );
                 }
             }
@@ -561,8 +587,106 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
         &flatpaks,
         &package_owner,
         &appimages,
-        &appimage_declared_version,
+        &cached_appimage_version,
     );
+}
+
+const VERSION_CACHE_FILE: &str = "emulator_version_cache.json";
+const VERSION_CACHE_MAX: usize = 256;
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+struct VersionCache {
+    entries: std::collections::BTreeMap<String, CacheEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+struct CacheEntry {
+    size: u64,
+    mtime: u64,
+    version: Option<String>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let m = fs::metadata(path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((m.len(), mtime))
+}
+
+/// `compute` for one AppImage, remembered on disk until the file's size or
+/// modification time changes (so a page open never re-reads every AppImage).
+/// A missing or damaged cache just means computing again.
+fn cached_version_with(
+    cache_file: Option<&Path>,
+    path: &Path,
+    compute: &dyn Fn(&Path) -> Option<String>,
+) -> Option<String> {
+    let stamp = file_stamp(path);
+    let key = path.to_string_lossy().into_owned();
+    let mut cache: VersionCache = cache_file
+        .and_then(|f| fs::read(f).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if let (Some((size, mtime)), Some(hit)) = (stamp, cache.entries.get(&key))
+        && hit.size == size
+        && hit.mtime == mtime
+    {
+        return hit.version.clone();
+    }
+    let version = compute(path);
+    if let (Some((size, mtime)), Some(file)) = (stamp, cache_file) {
+        cache.entries.insert(
+            key,
+            CacheEntry {
+                size,
+                mtime,
+                version: version.clone(),
+            },
+        );
+        while cache.entries.len() > VERSION_CACHE_MAX {
+            let Some(first) = cache.entries.keys().next().cloned() else {
+                break;
+            };
+            cache.entries.remove(&first);
+        }
+        if let Some(dir) = file.parent()
+            && fs::create_dir_all(dir).is_ok()
+            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+            && let Ok(bytes) = serde_json::to_vec(&cache)
+        {
+            use std::io::Write;
+            if tmp.write_all(&bytes).is_ok() {
+                let _ = tmp.persist(file);
+            }
+        }
+    }
+    version
+}
+
+fn cached_appimage_version(path: &Path) -> Option<String> {
+    let file = crate::app_dirs::data_dir()
+        .ok()
+        .map(|d| d.join(VERSION_CACHE_FILE));
+    cached_version_with(file.as_deref(), path, &appimage_declared_version)
+}
+
+/// A version carried by another name in the same folder that resolves to
+/// `real` (a symlink the player or an installer made). Read-only, bounded.
+fn sibling_name_version(real: &Path) -> Option<String> {
+    let dir = real.parent()?;
+    std::fs::read_dir(dir)
+        .ok()?
+        .take(200)
+        .flatten()
+        .filter(|e| e.path() != real)
+        .filter(|e| std::fs::canonicalize(e.path()).ok().as_deref() == Some(real))
+        .find_map(|e| {
+            crate::emulator_inventory::version_from_file_name(&e.file_name().to_string_lossy())
+        })
 }
 
 /// The newest version the distribution's own repositories offer for
@@ -802,11 +926,123 @@ mod tests {
             &images,
             &|_| None,
         );
-        assert_eq!(inv.installations.len(), 1);
-        let i = &inv.installations[0];
+        let cemu: Vec<_> = inv
+            .installations
+            .iter()
+            .filter(|i| i.emulator == InventoryEmulator::Cemu)
+            .collect();
+        assert_eq!(cemu.len(), 1, "joined once");
+        assert_eq!(inv.installations.len(), 2, "Mesen joins as its own entry");
+        let i = cemu[0];
         assert_eq!(i.emulator, InventoryEmulator::Cemu);
-        assert_eq!(i.installation_type, InstallationType::AppImage);
+        // Not a readable AppImage on disk, so it is not called one.
+        assert_eq!(i.installation_type, InstallationType::Manual);
         assert_eq!(i.version.as_deref(), Some("2.6"));
+    }
+
+    /// Launch, Save Centre, Cheats and Mods take their programs from the
+    /// launch resolver. The Setup inventory must show exactly those programs
+    /// at exactly those paths, drop none of them, and leave the player's
+    /// xemu-kvm choice alone beside an ordinary xemu.
+    #[test]
+    fn the_inventory_shows_every_program_the_launch_resolver_found_at_the_same_path() {
+        let mut inv = EmulatorInventory::default();
+        let images = vec![
+            (
+                "xemu".to_string(),
+                PathBuf::from("/home/u/bin/xemu-kvm"),
+                false,
+            ),
+            (
+                "xemu".to_string(),
+                PathBuf::from("/home/u/Applications/xemu/xemu-v0.8.0-x86_64.AppImage"),
+                false,
+            ),
+            (
+                "Cemu".to_string(),
+                PathBuf::from("/home/u/Applications/Cemu/Cemu-2.6-x86_64.AppImage"),
+                false,
+            ),
+        ];
+        let before = images.clone();
+        enrich_with(
+            &mut inv,
+            Some(Path::new("/home/u")),
+            &[],
+            &|_| None,
+            &images,
+            &|_| None,
+        );
+        assert_eq!(images, before, "the launch resolver's list is not altered");
+        let shown: Vec<_> = inv
+            .installations
+            .iter()
+            .map(|i| i.executable_path.clone())
+            .collect();
+        for (_, path, _) in &images {
+            assert!(
+                shown.contains(path),
+                "{} is missing from the inventory: {shown:?}",
+                path.display()
+            );
+        }
+    }
+
+    /// The program Launch assesses (`discover_known_programs`, the same call
+    /// Cheats' profile discovery builds on) is the one Setup shows and the
+    /// one that stays selected: xemu-kvm in `~/Applications` keeps its path
+    /// and its own config root (its folder), beside any other xemu.
+    #[test]
+    fn launch_and_setup_resolve_the_same_program_and_root() {
+        use crate::launch::installation_known::KnownInstallRoots;
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let apps = home.path().join("Applications");
+        fs::create_dir_all(&apps).unwrap();
+        let kvm = apps.join("xemu-kvm");
+        fs::write(&kvm, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&kvm, fs::Permissions::from_mode(0o755)).unwrap();
+        let roots = KnownInstallRoots {
+            home: home.path().to_path_buf(),
+            user_data: home.path().join(".local/share"),
+            system_data: home.path().join("var-lib"),
+            path_dirs: Vec::new(),
+        };
+        let launch = crate::launch::installation_support::discover_known_programs(&roots);
+        assert!(
+            launch.iter().any(|p| p.path == kvm),
+            "Launch's resolver finds xemu-kvm"
+        );
+        let images: Vec<(String, PathBuf, bool)> = launch
+            .iter()
+            .map(|a| {
+                (
+                    a.emulator_id.to_string(),
+                    a.path.clone(),
+                    a.portable_marker.is_some(),
+                )
+            })
+            .collect();
+        let mut inv = EmulatorInventory::default();
+        enrich_with(
+            &mut inv,
+            Some(home.path()),
+            &[],
+            &|_| None,
+            &images,
+            &|_| None,
+        );
+        let shown = inv
+            .installations
+            .iter()
+            .find(|i| i.executable_path == kvm)
+            .expect("Setup shows the program Launch resolves");
+        assert_eq!(shown.emulator, InventoryEmulator::Xemu);
+        assert_eq!(shown.installation_type, InstallationType::Manual);
+        assert_eq!(
+            shown.installation_root, apps,
+            "config root is the program's own folder"
+        );
     }
 
     #[test]
@@ -955,5 +1191,48 @@ mod tests {
         }
         assert_eq!(appimage_declared_version(&fake), None);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_version_is_read_once_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("X.AppImage");
+        fs::write(&image, b"one").unwrap();
+        let cache = dir.path().join("cache.json");
+        let calls = std::cell::Cell::new(0);
+        let compute = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Some("1.2.3".to_string())
+        };
+        assert_eq!(
+            cached_version_with(Some(&cache), &image, &compute).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            cached_version_with(Some(&cache), &image, &compute).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(calls.get(), 1);
+        fs::write(&image, b"a different, larger file").unwrap();
+        cached_version_with(Some(&cache), &image, &compute);
+        assert_eq!(calls.get(), 2);
+        fs::write(&cache, b"{ damaged").unwrap();
+        assert_eq!(
+            cached_version_with(Some(&cache), &image, &compute).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_link_named_with_a_version_names_the_file_it_points_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("Cemu.AppImage");
+        std::fs::write(&real, b"x").unwrap();
+        assert_eq!(sibling_name_version(&real), None);
+        std::os::unix::fs::symlink(&real, real.with_file_name("Cemu-2.6-x86_64.AppImage")).unwrap();
+        assert_eq!(sibling_name_version(&real).as_deref(), Some("2.6"));
     }
 }

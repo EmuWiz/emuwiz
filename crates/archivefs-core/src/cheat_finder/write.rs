@@ -272,8 +272,23 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
         start: 0x0010_0000,
         end: 0x03F0_0000,
     }];
+    // RPCS3 (CALIBURN 2026-12-21): the program's range and the game's heap;
+    // the stacks and everything else stay out. The program's range includes
+    // its code, which RPCS3 refuses to write (measured: E03, nothing changes),
+    // so the refusal, not this list, protects it.
+    const PS3_GAME: [Span; 2] = [
+        Span {
+            start: 0x0001_0000,
+            end: 0x1000_0000,
+        },
+        Span {
+            start: 0x3000_0000,
+            end: 0x4000_0000,
+        },
+    ];
     match profile_id {
         "playstation-2-pcsx2" => &PS2_GAME,
+        "playstation-3-rpcs3" => &PS3_GAME,
         "xbox-xemu" => &XBOX_GAME,
         // 128K: the same three pages. Each is ONE physical bank for the whole
         // session (5, 2 and the bank paged in when the game file loaded), not
@@ -332,6 +347,8 @@ pub fn profile_max_width(profile_id: &str) -> u32 {
         // xemu: written and read back over its GDB stub (measured
         // 2026-12-04), up to 32 bits.
         "xbox-xemu" => 4,
+        // RPCS3: written and read back over its GDB server, up to 32 bits.
+        "playstation-3-rpcs3" => 4,
         id if super::core_ram::binding(id).is_some() => 1,
         _ => 2,
     }
@@ -349,6 +366,7 @@ pub fn profile_may_write(profile_id: &str) -> bool {
             | "game-boy-gambatte"
             | "playstation-2-pcsx2"
             | "xbox-xemu"
+            | "playstation-3-rpcs3"
     ) || super::core_ram::binding(profile_id).is_some()
 }
 
