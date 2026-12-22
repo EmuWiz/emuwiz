@@ -393,21 +393,26 @@ fn an_emulator_that_loses_its_reader_still_quits_normally_and_writes_its_save() 
 /// reaches its save.
 #[test]
 fn without_that_protection_the_same_emulator_is_killed_before_it_saves() {
-    // A process another test started at the same moment can still hold a
-    // copy of the read end (between fork and exec) and so keeps the pipe
-    // open; that child then ends normally for a reason that has nothing to
-    // do with the protection. Such a run is tried again; the hazard must
-    // still show in a run, and never with a save.
-    let mut last = None;
+    // A process another test forked at the same moment can still hold a copy
+    // of the read end until it execs, which keeps the pipe open: the child
+    // then ends normally and writes its save. Only exactly that shape is
+    // tried again; any other result fails at once, and five of them in a row
+    // fail too. (Making the pipe and the start one step would not help: the
+    // other test's fork is what holds the descriptor.)
+    let mut stray_readers = 0;
     for _ in 0..5 {
         let (status, saved) = child_that_loses_its_reader(false);
-        if status.signal() == Some(libc::SIGPIPE) {
-            assert!(!saved);
-            return;
+        if status.success() && saved {
+            stray_readers += 1;
+            continue;
         }
-        last = Some((status, saved));
+        assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
+        assert!(!saved);
+        return;
     }
-    panic!("never killed by SIGPIPE in 5 tries: {last:?}");
+    panic!(
+        "the pipe stayed open in {stray_readers} tries in a row: no SIGPIPE ever reached the child"
+    );
 }
 
 /// Proves the explanation above: while anything holds a copy of the read
