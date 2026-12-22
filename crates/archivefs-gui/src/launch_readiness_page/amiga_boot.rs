@@ -403,6 +403,7 @@ mod tests {
                 kick_name: None,
                 kick_size: None,
                 kick_crc: None,
+                kick_hints: Vec::new(),
                 config: None,
                 extension_bytes: vec![],
             },

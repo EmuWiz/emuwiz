@@ -112,6 +112,17 @@ pub fn check_amiberry_helpers(
             Look::Unknown(why) => unknown = unknown.or(Some(why)),
         }
     }
+    let mut probably = Vec::new();
+    for name in &slave.kick_hints {
+        match look_for_table(&folder.join("save-data/Kickstarts"), &format!("{name}.RTB")) {
+            Look::There => {}
+            Look::Absent => probably.push(format!(
+                "Amiberry does not have the file {name}.RTB, which this game probably needs. In \
+                 Amiberry, open Paths and press \"Update WHDBooter files\"."
+            )),
+            Look::Unknown(why) => unknown = unknown.or(Some(why)),
+        }
+    }
     let mut said = Vec::new();
     if !missing.is_empty() {
         said.push(format!(
@@ -137,26 +148,48 @@ pub fn check_amiberry_helpers(
         places,
     });
     said.extend(kickstarts.missing);
+    probably.extend(kickstarts.probably);
     unknown = unknown.or(kickstarts.unknown);
     AmiberryStart {
-        check: judged(said, unknown, slave),
+        check: judged(said, probably, unknown, slave),
         hand_over: kickstarts.hand_over,
     }
 }
 
 fn judged(
     mut said: Vec<String>,
+    probably: Vec<String>,
     unknown: Option<String>,
     slave: &ParsedWHDLoadSlave,
 ) -> HelperCheck {
     if !said.is_empty() {
+        said.extend(probably);
         said.push("Then press Check again here.".into());
         return HelperCheck::Missing(said.join(" "));
     }
     if let Some(why) = unknown {
-        return HelperCheck::NotChecked(format!(
+        let mut text = vec![format!(
             "Not checked: {why}, so EmuWiz cannot tell whether Amiberry has everything this game \
              needs. If the game does not start, look at Amiberry's Paths page."
+        )];
+        text.extend(probably);
+        return HelperCheck::NotChecked(text.join(" "));
+    }
+    // A name in the start-up file is a hint: it can say what to look at, but
+    // neither that the game needs it nor that it needs nothing else.
+    if !probably.is_empty() {
+        return HelperCheck::NotChecked(format!(
+            "Not checked: this older game does not say for certain which Kickstart files it needs. \
+             {} You can try to play it as it is.",
+            probably.join(" ")
+        ));
+    }
+    if slave.runtime_version < KICKSTART_IN_HEADER && !slave.kick_hints.is_empty() {
+        return HelperCheck::NotChecked(format!(
+            "Not checked: this older game does not say for certain which Kickstart files it needs. \
+             It probably needs {}, and that is there with its .RTB file. If the game does not \
+             start, its own ReadMe names what it needs.",
+            slave.kick_hints.join(" and ")
         ));
     }
     if slave.runtime_version < KICKSTART_IN_HEADER {
@@ -489,6 +522,43 @@ mod tests {
         let said = lab.missing();
         assert!(said.contains("is not connected"), "{said}");
         assert!(said.contains(&away.display().to_string()), "{said}");
+    }
+
+    /// King's Quest VI's shape: version 15, the name only in its code.
+    #[test]
+    fn a_kickstart_an_older_game_hints_at_is_handed_over_but_never_makes_it_ready() {
+        let mut lab = Lab::new();
+        lab.add("WHDLoad");
+        std::fs::remove_file(lab.roms().join("any name.bin")).unwrap();
+        lab.list(&[]);
+        let host = lab.bios("a.rom", &a1200());
+        lab.slave.runtime_version = 15;
+        lab.slave.kick_hints = vec!["kick34005.A500"];
+        // Not found: said, and Play stays available.
+        let said = lab.not_checked();
+        assert!(said.contains("kick34005.A500.RTB"), "{said}");
+        assert!(
+            said.contains("has kick34005.A500, which this game probably needs"),
+            "{said}"
+        );
+        assert_eq!(lab.start().arguments().len(), 2);
+
+        let named = super::super::amiberry_kickstarts::made_up_rom(256 * 1024, 0xc4f0_f55f);
+        let game = lab.bios("b.rom", &named);
+        lab.add("save-data/Kickstarts/kick34005.a500.rtb");
+        let said = lab.not_checked();
+        assert!(
+            said.contains("probably needs kick34005.A500, and that is there"),
+            "{said}"
+        );
+        let argument = |file: &Path| format!("kickstart_rom_file={}", file.display());
+        assert_eq!(
+            lab.start().arguments(),
+            ["-s", &argument(&host), "-s", &argument(&game)]
+        );
+        // What it certainly needs still stops Play.
+        std::fs::remove_file(host).unwrap();
+        assert!(lab.missing().contains("Kickstart 3.1 for the Amiga 1200"));
     }
 
     #[test]

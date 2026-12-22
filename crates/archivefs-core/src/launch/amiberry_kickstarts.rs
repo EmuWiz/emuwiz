@@ -36,19 +36,25 @@ struct Known {
     name: &'static str,
     id: u16,
     crc32: u32,
+    role: &'static str,
 }
 
 const KNOWN: [Known; 7] = [
-    known("kick33180.A500", 5, 0xa6ce_1636),
-    known("kick34005.A500", 6, 0xc4f0_f55f),
-    known("kick37175.A500", 7, 0xc3bd_b240),
-    known("kick39106.A1200", 11, 0x6c9b_07d2),
-    known("kick40063.A600", 14, 0xfc24_ae0d),
-    known("kick40068.A1200", 15, 0x1483_a091),
-    known("kick40068.A4000", 16, 0xd6ba_e334),
+    known("kick33180.A500", 5, 0xa6ce_1636, "Kickstart 1.2 (A500)"),
+    known("kick34005.A500", 6, 0xc4f0_f55f, "Kickstart 1.3 (A500)"),
+    known("kick37175.A500", 7, 0xc3bd_b240, "Kickstart 2.04 (A500)"),
+    known("kick39106.A1200", 11, 0x6c9b_07d2, "Kickstart 3.0 (A1200)"),
+    known("kick40063.A600", 14, 0xfc24_ae0d, "Kickstart 3.1 (A600)"),
+    known("kick40068.A1200", 15, 0x1483_a091, "Kickstart 3.1 (A1200)"),
+    known("kick40068.A4000", 16, 0xd6ba_e334, "Kickstart 3.1 (A4000)"),
 ];
-const fn known(name: &'static str, id: u16, crc32: u32) -> Known {
-    Known { name, id, crc32 }
+const fn known(name: &'static str, id: u16, crc32: u32, role: &'static str) -> Known {
+    Known {
+        name,
+        id,
+        crc32,
+        role,
+    }
 }
 
 /// Any of these in its list gives Amiberry its Amiga 1200, first one first.
@@ -123,6 +129,8 @@ pub(super) struct Kickstarts {
     pub hand_over: Vec<HandedOver>,
     /// Whole sentences.
     pub missing: Vec<String>,
+    /// The same, about Kickstarts the game only probably needs.
+    pub probably: Vec<String>,
     /// The reason, for "Not checked: ...".
     pub unknown: Option<String>,
 }
@@ -143,6 +151,18 @@ struct Need {
     crc32: Vec<u32>,
     /// What the game's own start-up file asks for.
     size_and_crc16: Option<(u64, u16)>,
+    /// Only a hint says that it is needed: never a reason to refuse Play.
+    probably: bool,
+}
+
+impl Kickstarts {
+    fn say(&mut self, probably: bool, sentence: String) {
+        if probably {
+            self.probably.push(sentence);
+        } else {
+            self.missing.push(sentence);
+        }
+    }
 }
 
 impl Need {
@@ -174,6 +194,7 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
         ids: A1200_IDS.to_vec(),
         crc32: A1200_WANTED.to_vec(),
         size_and_crc16: None,
+        probably: false,
     }];
     if let (Some(name), Some(size), Some(crc16)) = (
         start.slave.kick_name.as_deref().map(str::trim),
@@ -185,22 +206,39 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
         let known = KNOWN
             .iter()
             .find(|known| known.name.eq_ignore_ascii_case(name));
-        match beside_whdload(start.whdboot, name, wanted) {
+        let right = |rom: &Rom| (rom.size, rom.crc16) == wanted;
+        match beside_whdload(start.whdboot, name, right) {
             Beside::Right => {}
-            Beside::Wrong(place) => out.missing.push(format!(
-                "The file {name} in {} is not the Kickstart this game needs, and Amiberry does \
-                 not replace it. Move it out of that folder.",
-                place.display()
-            )),
+            Beside::Wrong(place) => out.missing.push(in_the_way(name, &place)),
             Beside::Absent => match known {
                 Some(known) => needs.push(Need {
                     name: format!("{}, which this game needs", known.name),
                     ids: vec![known.id],
                     crc32: vec![known.crc32],
                     size_and_crc16: Some(wanted),
+                    probably: false,
                 }),
                 None => out.unknown = Some(format!("Amiberry does not hand {name} on by itself")),
             },
+        }
+    }
+    for name in &start.slave.kick_hints {
+        let Some(known) = KNOWN.iter().find(|known| known.name == *name) else {
+            out.probably.push(format!(
+                "This game probably needs {name}, which Amiberry does not hand on by itself."
+            ));
+            continue;
+        };
+        match beside_whdload(start.whdboot, name, |rom| rom.crc32 == known.crc32) {
+            Beside::Right => {}
+            Beside::Wrong(place) => out.probably.push(in_the_way(name, &place)),
+            Beside::Absent => needs.push(Need {
+                name: format!("{name}, which this game probably needs"),
+                ids: vec![known.id],
+                crc32: vec![known.crc32],
+                size_and_crc16: None,
+                probably: true,
+            }),
         }
     }
 
@@ -213,11 +251,14 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
                 match listed(&need, &list) {
                     Listed::There => {}
                     Listed::Unsure(why) => out.unknown = out.unknown.take().or(Some(why)),
-                    Listed::Stale => out.missing.push(format!(
-                        "Amiberry's own list has {}, but that file is gone or has changed. Open \
-                         Paths in Amiberry and press \"Rescan ROMs\".",
-                        need.name
-                    )),
+                    Listed::Stale => out.say(
+                        need.probably,
+                        format!(
+                            "Amiberry's own list has {}, but that file is gone or has changed. \
+                             Open Paths in Amiberry and press \"Rescan ROMs\".",
+                            need.name
+                        ),
+                    ),
                     Listed::No => open.push(need),
                 }
             }
@@ -255,11 +296,14 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
             continue;
         }
         if waiting.found[index].is_some() {
-            out.missing.push(format!(
-                "Amiberry's ROM folder holds {}, but Amiberry has not listed it yet. Open Paths \
-                 in Amiberry and press \"Rescan ROMs\".",
-                need.name
-            ));
+            out.say(
+                need.probably,
+                format!(
+                    "Amiberry's ROM folder holds {}, but Amiberry has not listed it yet. Open \
+                     Paths in Amiberry and press \"Rescan ROMs\".",
+                    need.name
+                ),
+            );
             continue;
         }
         let unsure = searched
@@ -278,10 +322,18 @@ pub(super) fn look(start: &Start<'_>) -> Kickstarts {
                 need.name
             )));
         } else {
-            out.missing.push(what_to_do(start, &need.name, version));
+            out.say(need.probably, what_to_do(start, &need.name, version));
         }
     }
     out
+}
+
+fn in_the_way(name: &str, place: &Path) -> String {
+    format!(
+        "The file {name} in {} is not the Kickstart this game asks for, and Amiberry does not \
+         replace it. Move it out of that folder.",
+        place.display()
+    )
 }
 
 /// The sentence for a Kickstart that was found nowhere.
@@ -357,7 +409,7 @@ enum Beside {
 
 /// A file the player put beside WHDLoad's tables. A link there is Amiberry's
 /// own and is made anew at each start.
-fn beside_whdload(whdboot: &Path, name: &str, (size, crc16): (u64, u16)) -> Beside {
+fn beside_whdload(whdboot: &Path, name: &str, right: impl Fn(&Rom) -> bool) -> Beside {
     let folder = whdboot.join("save-data/Kickstarts");
     let Ok(entries) = std::fs::read_dir(&folder) else {
         return Beside::Absent;
@@ -369,7 +421,7 @@ fn beside_whdload(whdboot: &Path, name: &str, (size, crc16): (u64, u16)) -> Besi
             .is_some_and(|held| held.eq_ignore_ascii_case(name));
         if same && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             return match rom_facts(&entry.path()) {
-                Ok(Some(rom)) if rom.size == size && rom.crc16 == crc16 => Beside::Right,
+                Ok(Some(rom)) if right(&rom) => Beside::Right,
                 _ => Beside::Wrong(folder),
             };
         }
@@ -696,10 +748,53 @@ fn likely(path: &Path) -> bool {
 
 type Stamp = (u64, SystemTime);
 
+static HELD: Mutex<Option<HashMap<PathBuf, (Stamp, Rom)>>> = Mutex::new(None);
+
+/// What an emulator printed, with the files handed to Amiberry named by what
+/// they are and not by where the player keeps them. `cut`: the output was
+/// longer than what is kept, so it may end inside such a path.
+pub(super) fn without_paths(mut output: Vec<u8>, arguments: &[OsString], cut: bool) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    for argument in arguments {
+        let Some(path) = argument.as_bytes().strip_prefix(ROM_ARGUMENT.as_bytes()) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let role = role_of(Path::new(std::ffi::OsStr::from_bytes(path)));
+        let mut kept = Vec::with_capacity(output.len());
+        let mut rest = output.as_slice();
+        while let Some(at) = rest.windows(path.len()).position(|held| held == path) {
+            kept.extend_from_slice(&rest[..at]);
+            kept.extend_from_slice(role.as_bytes());
+            rest = &rest[at + path.len()..];
+        }
+        if cut && let Some(part) = (2..path.len()).rev().find(|&n| rest.ends_with(&path[..n])) {
+            rest = &rest[..rest.len() - part];
+        }
+        kept.extend_from_slice(rest);
+        output = kept;
+    }
+    output
+}
+
+/// From what was read before the start; the file is not asked again.
+fn role_of(path: &Path) -> &'static str {
+    let crc32 = HELD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|held| held.get(path).map(|(_, rom)| rom.crc32));
+    KNOWN
+        .iter()
+        .find(|known| Some(known.crc32) == crc32)
+        .map_or("a Kickstart file", |known| known.role)
+}
+
 /// `None` for a file that is not there or not the size of a Kickstart. A file
 /// is read once while its size and time stay the same.
 fn rom_facts(path: &Path) -> std::io::Result<Option<Rom>> {
-    static HELD: Mutex<Option<HashMap<PathBuf, (Stamp, Rom)>>> = Mutex::new(None);
     let facts = match std::fs::metadata(path) {
         Ok(facts) => facts,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -756,6 +851,45 @@ fn read_rom(path: &Path) -> std::io::Result<Option<(Stamp, Rom)>> {
             crc16: crc16.finish(),
         },
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_output_names_a_handed_over_file_by_what_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let rom = root.path().join("My [BIOS] (all) kick.rom");
+        std::fs::write(&rom, made_up_rom(512 * 1024, 0x1483_a091)).unwrap();
+        rom_facts(&rom).unwrap().unwrap();
+        let path = rom.to_str().unwrap();
+        let unread = "/another drive/x.rom";
+        let arguments = arguments(&[
+            HandedOver {
+                path: rom.clone(),
+                crc32: 0x1483_a091,
+            },
+            HandedOver {
+                path: unread.into(),
+                crc32: 0,
+            },
+        ]);
+        let printed = format!("a '{path}' b {path}\nc {unread} d");
+        assert_eq!(
+            without_paths(printed.into_bytes(), &arguments, false),
+            b"a 'Kickstart 3.1 (A1200)' b Kickstart 3.1 (A1200)\nc a Kickstart file d"
+        );
+        // Cut off inside a path.
+        let printed = format!("opening {}", &path[..path.len() - 3]);
+        assert_eq!(
+            without_paths(printed.into_bytes(), &arguments, true),
+            b"opening "
+        );
+        // Another emulator's output stays as it is.
+        let printed = format!("x {path}").into_bytes();
+        assert_eq!(without_paths(printed.clone(), &[], true), printed);
+    }
 }
 
 /// Made-up bytes of this size whose CRC32 is `wanted`: no real ROM in tests.
