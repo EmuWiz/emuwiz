@@ -2757,6 +2757,10 @@ fn a_finished_upgrade_reload_waits_for_a_load_already_in_flight() {
         app.load_job.is_some(),
         "the reload ran once the other load ended"
     );
+    assert!(
+        !app.library_reload_wanted,
+        "nothing is left waiting: one request, one load"
+    );
 }
 
 #[test]
