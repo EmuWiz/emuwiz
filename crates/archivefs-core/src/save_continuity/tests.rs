@@ -5,6 +5,7 @@ mod baseline;
 mod crash_evidence;
 mod device;
 mod discover;
+mod emuwiz_marks;
 mod exit_tracking;
 mod observer;
 mod session;

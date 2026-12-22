@@ -882,7 +882,11 @@ impl NativeWorkflows {
             let failure = error
                 .clone()
                 .map(|error| self.launch_failure_in_words(error));
-            self.session_tracking.launch_finished(error.clone());
+            let marks = match self.launch_kind {
+                Some(LaunchKind::RetroArch) => self.app.launch_retroarch.session_marks(),
+                _ => None,
+            };
+            self.session_tracking.launch_finished(error.clone(), marks);
             super::kept_copies::session_ended(self.launch_played.take());
             self.launches_finished = self.launches_finished.wrapping_add(1);
             self.launch_refusal_new = failure.is_some();
