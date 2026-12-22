@@ -173,8 +173,10 @@ pub(super) enum Command {
         resume: Option<archivefs_core::ScanStoppedAt>,
     },
     EnvironmentCheck,
-    /// The Setup page's facts about the library database, on the queue: never
-    /// read beside a load, upgrade, repair or restore of the same file.
+    /// The Setup page's facts about the library database: its schema number,
+    /// read without a full check. On the queue, so it is never read beside a
+    /// load, upgrade or restore the queue runs; repair and recovery have
+    /// workers of their own and are not ordered with it.
     DatabaseFacts,
     LoadRommLibrary,
     NativeRomm(Box<super::native_workflows::native_romm::Work>),
@@ -790,6 +792,10 @@ fn replaced_list_answer(id: u64, command: Command) -> Option<Event> {
         _ => None,
     }
 }
+
+/// The id the game list's requests are sent with: never an activity's (they
+/// count up from 1), so the list's own failure can be told from others'.
+pub(super) const LIST_REQUEST_ID: u64 = u64::MAX - 1;
 
 pub(super) struct Backend {
     queues: Arc<std::sync::Mutex<Queues>>,

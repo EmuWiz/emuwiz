@@ -574,6 +574,12 @@ pub(super) struct App {
     filter_inflight: bool,
     /// When the filter in flight was sent (for the timing line in the log).
     filter_sent: Option<Instant>,
+    /// The start-up catalogue check's verdicts this library was read with
+    /// (see `dat_catalogue_picker::startup_verdicts_generation`).
+    catalogue_verdicts_seen: u64,
+    /// The newest Setup check whose answer was shown: an older one finishing
+    /// later never replaces it.
+    environment_shown: u64,
     big_picture: Option<Box<big_picture::BigPicture>>,
     pad_shell: Option<Box<pad_shell::PadShell>>,
     filter_dirty: Option<Instant>,
@@ -792,6 +798,8 @@ impl App {
             filter_generation: 0,
             filter_inflight: false,
             filter_sent: None,
+            catalogue_verdicts_seen: crate::dat_catalogue_picker::startup_verdicts_generation(),
+            environment_shown: 0,
             big_picture: None,
             pad_shell: None,
             filter_dirty: None,
@@ -1167,7 +1175,9 @@ impl App {
         self.missing.plan = None;
         self.loaded = true;
         self.indices.clear();
-        self.change_filter();
+        // Loading is not the person choosing anything: a new computer's
+        // empty library must not keep the welcome from opening.
+        self.refilter();
         self.detail = None;
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
@@ -2006,10 +2016,14 @@ impl App {
         }
     }
     fn change_filter(&mut self) {
-        self.filter_generation += 1;
-        self.filter_dirty = Some(Instant::now());
+        self.refilter();
         self.interacted = true;
         self.preferences_dirty = Some(Instant::now());
+    }
+    /// Works the list out again (a new library, a changed filter).
+    fn refilter(&mut self) {
+        self.filter_generation += 1;
+        self.filter_dirty = Some(Instant::now());
     }
     fn check_platform(&mut self, platform: String) {
         self.check_platform = Some(platform);
@@ -3005,14 +3019,24 @@ impl App {
                                     }
                                 }
                                 Payload::Environment(_)
-                                    if self.environment_job.is_some_and(|job| job != id) =>
+                                    if id < self.environment_shown
+                                        || self.environment_job.is_some_and(|job| job != id) =>
                                 {
                                     // An older check finishing after a newer one
                                     // started (it runs beside the queue now): its
                                     // picture is out of date.
                                 }
-                                Payload::Environment(snapshot) => {
+                                Payload::Environment(mut snapshot) => {
                                     self.environment_job = None;
+                                    self.environment_shown = id;
+                                    // What is known about the database stays
+                                    // shown until DatabaseFacts answers again.
+                                    if let Some(shown) = &self.environment {
+                                        snapshot.database_schema = shown.database_schema;
+                                        snapshot.database_error = shown.database_error.clone();
+                                        snapshot.database_upgrade_required =
+                                            shown.database_upgrade_required;
+                                    }
                                     let fresh = snapshot.is_fresh();
                                     self.environment = Some(snapshot);
                                     // The database part follows on the queue,
@@ -3516,7 +3540,12 @@ impl App {
                                 .is_some_and(|job| zip_loose_duplicates::runs_beside(&job.title))
                             {
                                 self.detail_failed = self.detail_pending.take();
+                            }
+                            // Only the list's own failure ends its wait: it
+                            // runs on its own lane, so nothing else's does.
+                            if id == backend::LIST_REQUEST_ID {
                                 self.filter_inflight = false;
+                                self.filter_sent = None;
                             }
                             let title = self.activity.jobs.get(&id).map(|job| job.title.clone());
                             if error == activity::CANCELLED {
@@ -3576,7 +3605,7 @@ impl App {
             self.filter_inflight = true;
             self.filter_sent = Some(Instant::now());
             let sent = self.send(
-                0,
+                backend::LIST_REQUEST_ID,
                 Command::Filter {
                     library: self.library.clone(),
                     filter: self.filter.clone(),
@@ -3882,6 +3911,13 @@ impl eframe::App for App {
             if self.load_job.is_none() && self.tools.relocation.take_library_changed() {
                 reload_library = true;
             }
+        }
+        // The start-up check gave catalogues a verdict after the library read
+        // the list (it is never waited for long): read it again.
+        let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+        if verdicts != self.catalogue_verdicts_seen {
+            self.catalogue_verdicts_seen = verdicts;
+            reload_library = true;
         }
         if self.library_reload_due(reload_library) {
             self.load(false);

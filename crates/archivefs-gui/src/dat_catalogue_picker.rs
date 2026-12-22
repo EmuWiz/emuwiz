@@ -601,31 +601,105 @@ pub(crate) fn check_unchecked_catalogues_at_startup() {
             .name("catalogue-startup-check".into())
             .spawn(|| {
                 let cancel = std::sync::atomic::AtomicBool::new(false);
-                let _ = check_unchecked_catalogues(&cancel, &mut |_| {});
+                let result = check_unchecked_catalogues(&cancel, &mut |_| {});
+                if result.is_some_and(|checked| checked.checked_any()) {
+                    VERDICTS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                finish(&STARTUP_CHECK_DONE);
             });
-        if let Ok(handle) = started {
-            *STARTUP_CHECK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+        if started.is_err() {
+            finish(&STARTUP_CHECK_DONE);
         }
     });
 }
 
-static STARTUP_CHECK: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
-    std::sync::Mutex::new(None);
+type DoneSignal = (std::sync::Mutex<bool>, std::sync::Condvar);
 
-/// For the library load, on its worker thread: the start-up check of
-/// unchecked catalogues has run (it is started here if nothing started it
-/// yet), so the catalogue list the load reads already holds its verdicts.
-/// Once it has finished this returns at once.
+static STARTUP_CHECK_DONE: DoneSignal = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// Goes up each time the start-up check gave catalogues a verdict, so a
+/// library read before then is read again (the same as after a check by hand).
+static VERDICTS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The longest the library load waits for the start-up check: long enough
+/// that a quick check is in the list it reads, never long enough to keep the
+/// library closed while thousands of catalogues or a silent drive are checked.
+pub(crate) const STARTUP_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+fn finish(done: &DoneSignal) {
+    *done
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    done.1.notify_all();
+}
+
+/// Waits until `done` or for `limit`, whichever is first; whether it is done.
+fn wait_at_most(done: &DoneSignal, limit: std::time::Duration) -> bool {
+    let guard = done
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (guard, _) = done
+        .1
+        .wait_timeout_while(guard, limit, |finished| !*finished)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard
+}
+
+/// For the library load, on its worker thread: starts the start-up check of
+/// unchecked catalogues if nothing has, and gives it at most
+/// [`STARTUP_CHECK_WAIT`]. A check that takes longer changes
+/// [`startup_verdicts_generation`] when it saves, and the library is then
+/// read again.
 pub(crate) fn wait_for_startup_catalogue_check() {
     check_unchecked_catalogues_at_startup();
-    let running = STARTUP_CHECK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(handle) = running {
-        let _ = handle.join();
+    wait_at_most(&STARTUP_CHECK_DONE, STARTUP_CHECK_WAIT);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_VERDICTS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`VERDICTS_CHANGED`]. Tests set their own value for their thread.
+pub(crate) fn startup_verdicts_generation() -> u64 {
+    #[cfg(test)]
+    if let Some(value) = TEST_VERDICTS.with(std::cell::Cell::get) {
+        return value;
+    }
+    VERDICTS_CHANGED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn set_startup_verdicts_generation_for_test(value: Option<u64>) {
+    TEST_VERDICTS.with(|cell| cell.set(value));
+}
+
+#[cfg(test)]
+mod startup_check_wait_tests {
+    use super::*;
+
+    /// A start-up check that never finishes (thousands of catalogues, a
+    /// drive that does not answer) holds the library load for the short
+    /// limit only.
+    #[test]
+    fn a_check_that_hangs_holds_the_load_for_the_short_limit_only() {
+        let never: DoneSignal = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let started = std::time::Instant::now();
+        assert!(!wait_at_most(&never, STARTUP_CHECK_WAIT));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(STARTUP_CHECK_WAIT <= std::time::Duration::from_millis(500));
+    }
+
+    /// A check that finishes within the limit ends the wait at once.
+    #[test]
+    fn a_finished_check_ends_the_wait_at_once() {
+        let done: DoneSignal = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        finish(&done);
+        let started = std::time::Instant::now();
+        assert!(wait_at_most(&done, std::time::Duration::from_secs(30)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }
 

@@ -118,6 +118,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter_generation: 0,
         filter_inflight: false,
         filter_sent: None,
+        catalogue_verdicts_seen: 0,
+        environment_shown: 0,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,

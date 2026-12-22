@@ -165,8 +165,8 @@ impl Default for EnvironmentSnapshot {
 /// Gather all filesystem/process probes used by the v2 onboarding and Doctor.
 /// This is called only from the existing GUI-v2 background worker.
 /// What the Setup page says about the library database. Read on the
-/// backend's queue, so it is never read beside a load, an upgrade, a repair
-/// or a restore of the same file (they run one at a time there).
+/// backend's queue, so never beside a load, upgrade or restore the queue
+/// runs; repair and recovery have workers of their own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DatabaseFacts {
     pub schema: Option<i64>,
@@ -179,10 +179,14 @@ impl DatabaseFacts {
         let data_path = archivefs_core::default_database_path().ok();
         let present = data_path.as_deref().is_some_and(path_present);
         let (schema, error) = if present {
-            let report = data_path.as_deref().map(archivefs_core::diagnose_database);
-            let schema = report.as_ref().and_then(|report| report.schema_version);
-            let error = report.as_ref().and_then(|report| {
-                (!report.diagnostics.is_empty() && schema.is_none())
+            // The schema number only: no full check of every page, which
+            // took seconds on a large library and would hold the queue.
+            let health = data_path
+                .as_deref()
+                .map(archivefs_core::check_database_health);
+            let schema = health.as_ref().and_then(|health| health.schema_version);
+            let error = health.as_ref().and_then(|health| {
+                ((!health.database_opens || health.error.is_some()) && schema.is_none())
                     .then(|| "The library database could not be opened safely.".to_string())
             });
             (schema, error)

@@ -356,6 +356,17 @@ fn an_older_setup_check_never_replaces_a_newer_one() {
     app.poll(&context);
     assert!(app.environment.is_some());
     assert_eq!(app.environment_job, None);
+    // The older one, finishing only now, still does not replace it.
+    let mut late = super::blue_home_library::snapshot_with_sources();
+    late.source_count = 99;
+    answers
+        .send(Event::Finished {
+            id: 4,
+            outcome: Ok(Payload::Environment(late)),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert_ne!(app.environment.as_ref().unwrap().source_count, 99);
 }
 
 /// The Setup check no longer opens the library database. When its answer
@@ -407,4 +418,139 @@ fn the_database_part_of_the_setup_check_follows_on_the_queue() {
     let shown = app.environment.as_ref().unwrap();
     assert_eq!(shown.database_schema, Some(3));
     assert!(shown.database_upgrade_required);
+}
+
+/// The library load gives the start-up catalogue check only a short wait;
+/// a verdict it saves later still reaches the library: it is read again.
+#[test]
+fn a_catalogue_verdict_saved_after_the_load_reads_the_library_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.load_job = None;
+    app.catalogue_verdicts_seen = 0;
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(0));
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    assert!(app.load_job.is_none(), "nothing changed, nothing is read");
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
+    assert!(app.load_job.is_some(), "the library is read again");
+    assert_eq!(app.catalogue_verdicts_seen, 1);
+}
+
+/// A later Setup check does not blank what is known about the database
+/// while its database part is still on the queue.
+#[test]
+fn a_later_setup_check_keeps_the_known_database_facts_until_they_are_read_again() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let mut known = super::blue_home_library::snapshot_with_sources();
+    known.database_schema = Some(31);
+    known.database_upgrade_required = true;
+    app.environment = Some(known);
+    app.environment_job = Some(9);
+    let mut fresh = super::blue_home_library::snapshot_with_sources();
+    fresh.database_schema = None;
+    fresh.database_upgrade_required = false;
+    answers
+        .send(Event::Finished {
+            id: 9,
+            outcome: Ok(Payload::Environment(fresh)),
+        })
+        .unwrap();
+    app.poll(&context);
+    let shown = app.environment.as_ref().unwrap();
+    assert_eq!(shown.database_schema, Some(31));
+    assert!(shown.database_upgrade_required);
+}
+
+fn fresh_snapshot() -> crate::gui_v2::environment::EnvironmentSnapshot {
+    let mut fresh = super::blue_home_library::snapshot_with_sources();
+    fresh.config_present = false;
+    fresh.database_present = false;
+    fresh.source_count = 0;
+    fresh.identification_data_count = 0;
+    fresh.legacy_config_present = false;
+    fresh.legacy_data_present = false;
+    assert!(fresh.is_fresh());
+    fresh
+}
+
+fn library_then_setup(app: &mut App, context: &egui::Context, click_between: bool) {
+    use super::backend::{Backend, Event, Payload};
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.interacted = false;
+    app.welcome_dismissed = false;
+    app.router.current = Route::Section(Section::Home);
+    app.load_job = Some(12);
+    app.environment = None;
+    app.environment_job = Some(13);
+    // On a new computer the empty library now answers before Setup does.
+    answers
+        .send(Event::Finished {
+            id: 12,
+            outcome: Ok(Payload::Library(Arc::new(Library::new(Vec::new())))),
+        })
+        .unwrap();
+    app.poll(context);
+    if click_between {
+        app.change_filter();
+    }
+    answers
+        .send(Event::Finished {
+            id: 13,
+            outcome: Ok(Payload::Environment(fresh_snapshot())),
+        })
+        .unwrap();
+    app.poll(context);
+}
+
+/// Loading the library is not the person doing anything: on a new computer
+/// the welcome (Setup) still opens when the empty library answered first.
+/// A real choice in between keeps the person where they are.
+#[test]
+fn a_new_computer_still_opens_setup_when_the_empty_library_answers_first() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    library_then_setup(&mut app, &context, false);
+    assert_eq!(app.router.current, Route::Section(Section::Setup));
+    let mut app = fixture(&context);
+    library_then_setup(&mut app, &context, true);
+    assert_eq!(app.router.current, Route::Section(Section::Home));
+}
+
+/// The list runs on its own lane: another command's failure does not end
+/// its wait (the page would say no games match), only its own does.
+#[test]
+fn only_the_lists_own_failure_ends_its_wait() {
+    use super::backend::{Backend, Event, LIST_REQUEST_ID};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.filter_inflight = true;
+    answers
+        .send(Event::Finished {
+            id: 0,
+            outcome: Err("something else failed".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.filter_inflight, "still waiting for its own answer");
+    answers
+        .send(Event::Finished {
+            id: LIST_REQUEST_ID,
+            outcome: Err("the list failed".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(!app.filter_inflight);
 }
