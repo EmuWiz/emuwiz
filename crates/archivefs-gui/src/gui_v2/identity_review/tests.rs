@@ -289,6 +289,21 @@ fn the_most_decisive_source_wins_among_several() {
     assert!(matches!(best.state, State::VerifiedSingleMatch { .. }));
 }
 
+#[test]
+fn the_name_without_a_release_number_is_shown_in_any_order() {
+    for (first, second, shown) in [
+        ("z017 - MySims (World)", "MySims (World)", "MySims (World)"),
+        ("MySims (World)", "z017 - MySims (World)", "MySims (World)"),
+        ("2921 - Game (USA)", "Game (USA)", "Game (USA)"),
+        ("Game (USA)", "2921 - Game (USA)", "Game (USA)"),
+        // Any other difference: as before.
+        ("Game (USA)", "Game (Europe)", "Game (Europe)"),
+    ] {
+        let best = DatKnowledge::best(vec![exact(first), exact(second)]).unwrap();
+        assert_eq!(best.title.as_deref(), Some(shown));
+    }
+}
+
 fn summary(state: State) -> LibraryDatIdentitySummary {
     use archivefs_core::dat::library_identity_summary::*;
     use archivefs_core::dat::model::DatEcosystem;
