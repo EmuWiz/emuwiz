@@ -644,7 +644,7 @@ fn split_achievements(text: &str) -> Result<(String, Option<(usize, String)>), S
     let mut inside = false;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         match super::header_of(line) {
-            Some(name) if name == ACHIEVEMENTS => {
+            Some(name) if name.eq_ignore_ascii_case(ACHIEVEMENTS) => {
                 if at.is_some() {
                     return Err("PCSX2's settings file has two [Achievements] sections, so EmuWiz changed nothing.".into());
                 }

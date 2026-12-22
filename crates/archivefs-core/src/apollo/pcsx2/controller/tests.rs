@@ -626,6 +626,21 @@ fn the_backup_never_holds_the_achievements_section_and_undo_is_still_byte_exact(
 }
 
 #[test]
+fn a_differently_written_achievements_header_is_kept_out_of_the_backup_too() {
+    let original = with_achievements_in_the_middle().replace("[Achievements]", "[achievements]");
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    for entry in fs::read_dir(&f.stores.backups).unwrap() {
+        let kept = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!kept.to_lowercase().contains("[achievements]"));
+        assert!(!kept.contains(LOGIN_LINE));
+    }
+    undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+#[test]
 fn undo_after_the_player_logged_out_keeps_their_logout_and_takes_back_the_buttons() {
     let original = with_achievements_in_the_middle();
     let f = fx(&original);
