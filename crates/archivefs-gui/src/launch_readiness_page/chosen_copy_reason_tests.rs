@@ -302,6 +302,63 @@ fn the_chosen_copys_own_specific_reason_is_shown_with_its_name() {
     );
 }
 
+use crate::emulator_setup::chosen_copy;
+use archivefs_core::emulator_environment::retroarch::RetroArchEnvironmentReport;
+use archivefs_core::emulator_install_choice::ChosenCopyProblem;
+use archivefs_core::launch::{
+    CanonicalIdentityStatus, LaunchContentKind, ResolvedIdentity, StandaloneProfileInput,
+    build_launch_plan,
+};
+
+/// The plan the app builds: ineligible PCSX2 profiles (all of them stopped by
+/// the chosen copy), Emulator Setup's own entry and sentence from the real
+/// `unusable`/`add_missing_entries`/`explain`.
+fn real_plan(
+    profile_ids: &[&str],
+    problem: ChosenCopyProblem,
+    chosen: Option<&str>,
+) -> (LaunchPlan, Vec<chosen_copy::Unusable>) {
+    let mut profiles: Vec<StandaloneProfileInput> = profile_ids
+        .iter()
+        .map(|id| StandaloneProfileInput {
+            adapter_id: "pcsx2",
+            profile_id: (*id).into(),
+            profile_path: None,
+            eligible: false,
+            firmware: FirmwareReadiness::Verified,
+        })
+        .collect();
+    let found = chosen_copy::unusable(
+        &profiles,
+        |id| id.eq_ignore_ascii_case("pcsx2").then(|| problem.clone()),
+        |_| chosen.map(str::to_owned),
+        |_| Vec::new(),
+    );
+    chosen_copy::add_missing_entries(&mut profiles, &found);
+    let mut plan = build_launch_plan(
+        &CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+            platform_id: "PS2".into(),
+            game_key: "fixture".into(),
+        }),
+        &LaunchContentRef {
+            kind: Some(LaunchContentKind::OpticalDisc),
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some("/games/fixture.iso".into()),
+            requires_mount: false,
+            provenance: "test".into(),
+        },
+        &profiles,
+        &RetroArchEnvironmentReport {
+            format_version: 1,
+            profiles: Vec::new(),
+            diagnostics: Vec::new(),
+        },
+        &[],
+    );
+    chosen_copy::explain(&mut plan, &found, |_| true);
+    (plan, found)
+}
+
 #[test]
 fn while_the_search_is_running_a_missing_chosen_copy_is_not_decided() {
     let (plan, _) = real_plan(
