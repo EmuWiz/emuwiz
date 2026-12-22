@@ -213,7 +213,7 @@ fn a_write_is_refused_when_the_copy_play_uses_changed_since_the_plan() {
     );
     assert_eq!(still_the_copy("PCSX2", &planned, &moved_data), refused);
     for now in [
-        PlayCopy::ChooseOne { copies: 2 },
+        PlayCopy::<PathBuf>::ChooseOne { copies: 2 },
         PlayCopy::NotFound,
         PlayCopy::ChosenUnusable {
             reason: "it can't be found".into(),
