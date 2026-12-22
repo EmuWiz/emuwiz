@@ -255,19 +255,6 @@ pub trait StandaloneEmulator {
         Vec::new()
     }
 
-    /// Called once the emulator has stopped, before the session folder goes:
-    /// the places the player asked to keep for the next start (`address`,
-    /// width in bytes, value), when the emulator can. Returns what the player
-    /// is told, one line each. `quit_cleanly`: it left by itself.
-    fn after_exit(
-        &mut self,
-        _scratch: &Path,
-        _keeps: &[(u32, u8, u32)],
-        _quit_cleanly: bool,
-    ) -> Vec<String> {
-        Vec::new()
-    }
-
     /// A polite quit through the emulator's own interface.
     fn ask_to_quit(&mut self, _backend: &mut Self::Backend) -> Result<(), String> {
         Ok(())
@@ -420,8 +407,6 @@ pub struct Closed {
     /// It had to be told to stop, or killed.
     pub forced: bool,
     pub scratch: Discard,
-    /// What the player is told besides how it ended (kept cheats).
-    pub notes: Vec<String>,
 }
 
 pub struct Waits {
@@ -458,8 +443,6 @@ pub struct StandaloneSession<E: StandaloneEmulator> {
     child: OwnChild,
     scratch: ScratchFolder,
     waits: Waits,
-    /// Places to keep for the next start, handed to the emulator at close.
-    keeps: Vec<(u32, u8, u32)>,
 }
 
 /// True when `path` is inside `root` without stepping out of it.
@@ -643,13 +626,7 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
             child,
             scratch,
             waits,
-            keeps: Vec::new(),
         })
-    }
-
-    /// What to keep for the next start when the session closes.
-    pub fn set_keeps(&mut self, keeps: Vec<(u32, u8, u32)>) {
-        self.keeps = keeps;
     }
 
     pub fn backend(&mut self) -> &mut E::Backend {
@@ -708,7 +685,6 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
             backend,
             scratch,
             mut child,
-            keeps,
             ..
         } = self;
         // The session's own connection closes before the wait: an emulator
@@ -727,7 +703,6 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         // The child is stopped (if it has not left) before its saves are
         // read or their folder goes.
         drop(child);
-        let notes = emulator.after_exit(&root, &keeps, quit_cleanly);
         let mut not_kept = Vec::new();
         if let Some(keeper) = keeper {
             for mut progress in emulator.progress(&root) {
@@ -749,7 +724,6 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
             quit_cleanly,
             forced: !quit_cleanly,
             scratch,
-            notes,
         }
     }
 }

@@ -153,8 +153,6 @@ mod retroarch_inventory;
 mod retroarch_materialization;
 mod rmg_local;
 mod rpcs3_activation;
-pub mod rpcs3_keep;
-pub mod rpcs3_keep_files;
 mod rpcs3_local;
 mod rpcs3_ordinary_mod;
 mod rpcs3_patch;

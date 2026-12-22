@@ -731,9 +731,8 @@ fn ps3_before(
     ui.label(ps3.saves_line());
     ui.strong(super::ps3::SESSION_ONLY);
     ui.weak(
-        "Values you find can be changed while the game runs. Only a value in the program's \
-         data can be kept for the next start, and it counts as kept once EmuWiz has seen it \
-         work after a restart. A value in the heap works only while the game is running.",
+        "Values you find can be changed while the game runs, and are checked and read back. \
+         They are not saved, and they are not played again.",
     );
     let may_start = !page.waiting && ps3.may_start();
     if may_start && primary(ui, "Start the game") {

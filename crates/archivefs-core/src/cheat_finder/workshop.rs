@@ -102,9 +102,6 @@ pub struct Workshop {
     /// Whether the last change at a place was a set or a freeze (what
     /// `save` keeps).
     last_kind: BTreeMap<u32, &'static str>,
-    /// PlayStation 3: saved cheats whose place is in the program's data, so
-    /// that they can be kept for the next start (`address -> width, value`).
-    keep_for_restart: BTreeMap<u32, (u8, u32)>,
     /// W3: for each place last frozen, how many times the game changed it
     /// and the freeze put it back (kept after Unfreeze). A freeze can be
     /// confirmed only once this is above zero.
@@ -852,7 +849,6 @@ impl Workshop {
             frozen: BTreeMap::new(),
             last_tick: None,
             last_kind: BTreeMap::new(),
-            keep_for_restart: BTreeMap::new(),
             put_back: BTreeMap::new(),
             state: None,
             live: None,
@@ -2264,27 +2260,17 @@ values again, close this session and start a new one. {kept}"
                 &format!("{address:#06x}: the game never tried to change the frozen value"),
             );
         }
-        // PlayStation 3: the game's heap is set up as it plays, and its
-        // addresses are different each time the game starts. A value found
-        // there works for this session only; it is never saved, so no
-        // address that was not checked in a running session is used again.
+        // PlayStation 3: the values found in a game are only changed in the
+        // running session. Its places are different each time the game
+        // starts, so nothing found is saved or played again.
         if self.profile_id == super::profiles::RPCS3_PROFILE_ID {
-            use crate::patch_manager::rpcs3_keep::{KeepClass, keep_class, keep_notice};
-            let width = match &value {
-                Value::U8(_) => 1u8,
-                Value::U16 { .. } => 2,
-                Value::U32 { .. } => 4,
-            };
-            if keep_class(address, width) == KeepClass::SessionOnly {
-                return refused(
-                    "save",
-                    &format!(
-                        "{address:#010x} is not saved. {} It stays available here, in this \
-                         session, with set and freeze.",
-                        keep_notice(KeepClass::SessionOnly)
-                    ),
-                );
-            }
+            return refused(
+                "save",
+                &format!(
+                    "{address:#010x} is not saved. Values found in PS3 games only last for this \
+                     session. It stays available here with set and freeze."
+                ),
+            );
         }
         let core_sha256 = session.running_identity().unwrap_or_default();
         let (store, key) = match self.store() {
@@ -2334,28 +2320,10 @@ values again, close this session and start a new one. {kept}"
         };
         let added = store.add(&key, cheat);
         self.show_added();
-        // PlayStation 3: say, at once and before anything else is tried,
-        // whether this cheat can be kept for the next start.
-        let keep_line = if self.profile_id == super::profiles::RPCS3_PROFILE_ID {
-            use crate::patch_manager::rpcs3_keep::{KeepClass, keep_class, keep_notice};
-            let width = match &value {
-                Value::U8(_) => 1u8,
-                Value::U16 { .. } => 2,
-                Value::U32 { .. } => 4,
-            };
-            let class = keep_class(address, width);
-            if added.is_ok() && class == KeepClass::AfterRestart {
-                self.keep_for_restart
-                    .insert(address, (width, number(&value)));
-            }
-            format!(" {}", keep_notice(class))
-        } else {
-            String::new()
-        };
         match added {
             Ok(()) => ok(
                 format!(
-                    "Saved \"{}\" ({label}; {seen_words}). It is never applied by itself.{keep_line}",
+                    "Saved \"{}\" ({label}; {seen_words}). It is never applied by itself.",
                     name.as_str(),
                 ),
                 json!({"event": "save", "saved": true, "name": name.as_str(),
@@ -2363,15 +2331,6 @@ values again, close this session and start a new one. {kept}"
             ),
             Err(why) => refused("save", &why),
         }
-    }
-
-    /// Saved cheats that can be kept for the next start, when the session
-    /// closes: `(address, width in bytes, value)`.
-    pub fn keeps_for_next_start(&self) -> Vec<(u32, u8, u32)> {
-        self.keep_for_restart
-            .iter()
-            .map(|(address, (width, value))| (*address, *width, *value))
-            .collect()
     }
 
     fn saved(&mut self) -> Result<Reply, String> {
@@ -2693,19 +2652,9 @@ values again, close this session and start a new one. {kept}"
             return Err("that cheat was saved for another machine".into());
         }
         if self.profile_id == super::profiles::RPCS3_PROFILE_ID {
-            use crate::patch_manager::rpcs3_keep::{KeepClass, keep_class};
-            let width = match c.ty.as_str() {
-                "u8" => 1u8,
-                "u16le" | "u16be" => 2,
-                _ => 4,
-            };
-            if keep_class(c.address, width) == KeepClass::SessionOnly {
-                return Err(
-                    "that place is in the game's heap, whose addresses change each \
-                            time the game starts, so it is not used again"
-                        .into(),
-                );
-            }
+            return Err(
+                "values found in PS3 games only last for the session they were found in".into(),
+            );
         }
         if c.stage != Stage::BehaviourVerified {
             return Err(if c.stage == Stage::Imported {
@@ -3863,7 +3812,6 @@ mod tests {
             frozen: BTreeMap::new(),
             last_tick: None,
             last_kind: BTreeMap::new(),
-            keep_for_restart: BTreeMap::new(),
             put_back: BTreeMap::new(),
             state: None,
             live: None,

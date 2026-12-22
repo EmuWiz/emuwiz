@@ -114,11 +114,6 @@ pub struct Rpcs3Emulator {
     /// The game's title id (for example `NPEB00526`), from its own files.
     pub title_id: String,
     pub output: Output,
-    /// The player's RPCS3 settings folder, where kept cheats are written
-    /// when the session closes. `None`: keeping is not offered.
-    pub keep_config: Option<PathBuf>,
-    /// The game's program (set when the session is prepared).
-    content: Option<PathBuf>,
     /// The connection, made once and kept while the game starts.
     pending: Option<Rpcs3Backend<UnixStream>>,
     notes: Vec<String>,
@@ -131,8 +126,6 @@ impl Rpcs3Emulator {
             files,
             title_id: title_id.to_string(),
             output,
-            keep_config: None,
-            content: None,
             pending: None,
             notes: vec![FRAME_NOTE.to_string(), NO_KEEPING.to_string()],
         }
@@ -385,7 +378,6 @@ impl StandaloneEmulator for Rpcs3Emulator {
         std::fs::write(config.join("config.yml"), settings)
             .map_err(|e| format!("{}: {e}", config.join("config.yml").display()))?;
         // The game's own program: a folder holding it, or the program itself.
-        self.content = Some(content.to_path_buf());
         let arguments: Vec<OsString> = vec!["--no-gui".into(), content.into()];
         app.plan(scratch, arguments, vec![socket])
     }
@@ -430,85 +422,9 @@ impl StandaloneEmulator for Rpcs3Emulator {
         Ok(())
     }
 
-    /// Writes what the player asked to keep, now that this session's RPCS3
-    /// has gone. The program's hash is read from this session's own log: it
-    /// is never taken from anywhere else.
-    fn after_exit(
-        &mut self,
-        scratch: &Path,
-        keeps: &[(u32, u8, u32)],
-        _quit_cleanly: bool,
-    ) -> Vec<String> {
-        use crate::patch_manager::rpcs3_keep::ProgramHash;
-        use crate::patch_manager::rpcs3_keep_files::{hash_in_log, keep_all, rpcs3_state};
-        if keeps.is_empty() {
-            return Vec::new();
-        }
-        let Some(config) = self.keep_config.clone() else {
-            return vec![
-                "Cheats could not be kept: no RPCS3 settings folder to keep them in.".into(),
-            ];
-        };
-        let Some(content) = self.content.clone() else {
-            return vec!["Cheats could not be kept: the game was not known.".into()];
-        };
-        let Some(version) = player::app_version_of(&content) else {
-            return vec![
-                "Cheats could not be kept: EmuWiz could not read the game's version.".into(),
-            ];
-        };
-        let hash = log_candidates(scratch)
-            .iter()
-            .filter_map(|file| read_log(file))
-            .find_map(|text| hash_in_log(&text))
-            .and_then(|h| ProgramHash::from_own_session(&h, true).ok());
-        let Some(hash) = hash else {
-            return vec![
-                "Cheats could not be kept: EmuWiz could not read the game's program hash from \
-                 this session's own RPCS3 log."
-                    .into(),
-            ];
-        };
-        keep_all(
-            &config,
-            rpcs3_state(),
-            &hash,
-            &self.title_id,
-            &version,
-            keeps,
-        )
-    }
-
     fn quits_when_asked_to_terminate(&self) -> Option<&'static str> {
         Some("rpcs3")
     }
-}
-
-/// Where this session's RPCS3 may have written its log.
-fn log_candidates(scratch: &Path) -> Vec<PathBuf> {
-    let app = scratch.join("home/.var/app").join(APP_ID);
-    vec![
-        app.join("cache/rpcs3/RPCS3.log"),
-        app.join("config/rpcs3/RPCS3.log"),
-        app.join("config/rpcs3/log/RPCS3.log"),
-        scratch.join(super::standalone::LOG_NAME),
-    ]
-}
-
-/// A log read whole up to a limit; a log that is not there is not an error.
-fn read_log(file: &Path) -> Option<String> {
-    use std::io::Read as _;
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    std::fs::File::open(file)
-        .ok()?
-        .take(32 * 1024 * 1024)
-        .read_to_string(&mut text)
-        .ok()?;
-    Some(text)
 }
 
 #[cfg(test)]

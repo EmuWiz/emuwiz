@@ -246,7 +246,6 @@ where
         // Stop holding first; nothing is written back (as a RetroArch run).
         let restored = self.workshop.release_at_close(self.session.backend());
         let mut kept = Vec::new();
-        self.session.set_keeps(self.workshop.keeps_for_next_start());
         let closed = match self.keeper.take() {
             Some(mut keep) => self
                 .session
@@ -254,12 +253,6 @@ where
             None => self.session.close(),
         };
         let mut reply = closing(&closed);
-        if !closed.notes.is_empty() {
-            reply.text = format!("{} {}", closed.notes.join(" "), reply.text);
-            if let Some(map) = reply.json.as_object_mut() {
-                map.insert("kept_cheats".into(), json!(closed.notes));
-            }
-        }
         if !kept.is_empty() {
             reply.text = format!("{} {}", kept.join(" "), reply.text);
             if let Some(map) = reply.json.as_object_mut() {
