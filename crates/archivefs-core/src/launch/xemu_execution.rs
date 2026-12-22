@@ -817,6 +817,7 @@ pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) ->
                 .find(|own| own.profile_id == profile.profile_id)
                 .and_then(|own| resolve_xemu_native_launch_binding(own).ok())
                 .or_else(|| without_choice(|| resolve_xemu_native_launch_binding(profile).ok()));
+            let bound = binding.is_some();
             let programs: Vec<PathBuf> = match binding {
                 Some(binding) => vec![binding.executable],
                 // Every program that could use this folder, for the label.
@@ -845,8 +846,9 @@ pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) ->
             };
             let drive = path_of(crate::patch_manager::XemuSystemFileKind::HddImage);
             let eeprom = path_of(crate::patch_manager::XemuSystemFileKind::Eeprom);
-            // Listed when one program starts it, or its settings name a drive.
-            if programs.len() != 1 && drive.is_none() {
+            // Listed when a program really starts it, or its settings name a
+            // drive.
+            if !bound && drive.is_none() {
                 return None;
             }
             Some(XemuInstall {

@@ -780,8 +780,25 @@ fn every_xemu_drive_is_listed_whatever_the_number_of_programs() {
     );
 
     fs::remove_file(&second).unwrap();
+    let kvm_settings = fs::read(xbox.roots.xdg_data_home.join("xemu/xemu/xemu.toml")).unwrap();
     fs::remove_file(&xbox.kvm).unwrap();
     let gone = crate::launch::xemu_installs(&roots, None);
     let listed = native(&gone).expect("the drive of a gone program is still listed");
     assert!(listed.programs.is_empty(), "{listed:?}");
+
+    // A settings folder that names no drive is listed only when a program
+    // really starts it: one program that might match but cannot be started
+    // (not executable) gives no line.
+    let native_folder = xbox.roots.xdg_data_home.join("xemu/xemu");
+    fs::write(native_folder.join("xemu.toml"), b"").unwrap();
+    fs::write(&xbox.kvm, b"not a program").unwrap();
+    fs::set_permissions(&xbox.kvm, fs::Permissions::from_mode(0o644)).unwrap();
+    let no_drive = crate::launch::xemu_installs(&roots, None);
+    assert!(
+        no_drive
+            .iter()
+            .all(|install| install.profile_id != format!("xemu:{}", native_folder.display())),
+        "{no_drive:?}"
+    );
+    fs::write(native_folder.join("xemu.toml"), kvm_settings).unwrap();
 }
