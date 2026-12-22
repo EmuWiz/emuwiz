@@ -377,6 +377,12 @@ impl From<crate::save_snapshots::tree_restore::safety::EmulatorQuiescence> for Q
     }
 }
 
+impl From<crate::memory_card_inventory::restore_guard::RunningCheck> for QuiescenceEvidence {
+    fn from(check: crate::memory_card_inventory::restore_guard::RunningCheck) -> Self {
+        check.state.into()
+    }
+}
+
 impl QuiescenceEvidence {
     /// Combines two independent observations: any `Running` wins, then any
     /// `Unknown`; `Stopped` only when both say so.

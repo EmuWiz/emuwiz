@@ -40,6 +40,26 @@ pub struct ProcScanReport {
     pub covered_by_lease: Vec<u32>,
 }
 
+/// The shared running check's answer, for now only: callers check again
+/// immediately before writing. Only `Closed` may let a write through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningCheck {
+    pub state: EmulatorQuiescence,
+    /// For `Running`: which program. For `Unknown`: what could not be read.
+    /// `None` for `Closed`.
+    pub message: Option<String>,
+}
+
+/// A binding naming only the emulator: no file, no game.
+fn emulator_binding(emulator: &str) -> DirectorySaveBinding {
+    DirectorySaveBinding {
+        game: ResolvedSaveGame::Unique(String::new()),
+        emulator: emulator.to_string(),
+        profile: String::new(),
+        artifact_type: SaveArtifactType::Other,
+    }
+}
+
 pub struct ProcScanQuiescence {
     proc_root: PathBuf,
     /// The emulator executables the person configured (a chosen AppImage
@@ -111,13 +131,7 @@ impl ProcScanQuiescence {
     /// `ignore` drops processes the caller has proved its own (Cheat
     /// Finder's session RetroArch); they count neither way.
     pub fn report_emulator(&self, emulator: &str, ignore: &dyn Fn(u32) -> bool) -> ProcScanReport {
-        let binding = DirectorySaveBinding {
-            game: ResolvedSaveGame::Unique(String::new()),
-            emulator: emulator.to_string(),
-            profile: String::new(),
-            artifact_type: SaveArtifactType::Other,
-        };
-        let mut report = self.scan(&binding, None, false, true);
+        let mut report = self.scan(&emulator_binding(emulator), None, false, true);
         report.emulator_processes.retain(|pid| !ignore(*pid));
         report.unreadable_processes.retain(|pid| !ignore(*pid));
         report.state = if !report.emulator_processes.is_empty() {
@@ -128,6 +142,46 @@ impl ProcScanQuiescence {
             EmulatorQuiescence::Closed
         };
         report
+    }
+    /// [`Self::report_emulator`] with a plain sentence for `Running` (which
+    /// program) and `Unknown` (what could not be read).
+    pub fn running_check(&self, emulator: &str, ignore: &dyn Fn(u32) -> bool) -> RunningCheck {
+        let report = self.report_emulator(emulator, ignore);
+        let read = |pid: u32, leaf: &str| fs::read(self.proc_root.join(pid.to_string()).join(leaf));
+        let message = match report.state {
+            EmulatorQuiescence::Running => report.emulator_processes.first().map(|pid| {
+                let program = read(*pid, "comm")
+                    .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+                    .unwrap_or_default();
+                format!("{emulator} is running (program \"{program}\", process {pid}).")
+            }),
+            EmulatorQuiescence::Unknown => Some(match report.unreadable_processes.first() {
+                Some(pid) => {
+                    let fact = [
+                        ("comm", "name"),
+                        ("cmdline", "command line"),
+                        ("cgroup", "cgroup"),
+                    ]
+                    .into_iter()
+                    .find(|(leaf, _)| read(*pid, leaf).is_err())
+                    .map_or("details", |(_, fact)| fact);
+                    format!(
+                        "EmuWiz could not read the {fact} of process {pid}, so it cannot tell whether {emulator} is running."
+                    )
+                }
+                None if EmulatorIdentity::for_binding(&emulator_binding(emulator)).is_none() => {
+                    format!("EmuWiz does not know how to recognise {emulator} while it runs.")
+                }
+                None => format!(
+                    "EmuWiz could not read the list of running programs, so it cannot tell whether {emulator} is running."
+                ),
+            }),
+            _ => None,
+        };
+        RunningCheck {
+            state: report.state,
+            message,
+        }
     }
     fn scan(
         &self,

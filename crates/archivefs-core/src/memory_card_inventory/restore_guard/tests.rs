@@ -1465,3 +1465,72 @@ fn emulator_only_check_drops_only_the_processes_the_caller_proved_its_own() {
         QuiescenceEvidence::Unknown
     );
 }
+
+/// A process listed and then gone before it could be read (it exited during
+/// the scan) is not there: Closed, not Unknown, so a busy machine does not
+/// refuse at random. Simulated by a listing entry that no longer resolves.
+#[test]
+fn emulator_only_check_counts_a_process_that_exits_during_the_scan_as_gone() {
+    let proc = fake_proc(&[("5000", "bash", "/bin/bash", None)]);
+    std::os::unix::fs::symlink(proc.path().join("gone-5001"), proc.path().join("5001")).unwrap();
+    assert_eq!(
+        emulator_state(proc.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+}
+
+/// Running names the program and process; Unknown says what could not be
+/// read; Closed says nothing. A word in an editor's command line is not
+/// the emulator.
+#[test]
+fn emulator_only_check_explains_running_and_unknown_in_plain_words() {
+    let editor = fake_proc(&[("5100", "vim", "/usr/bin/vim retroarch.cfg", None)]);
+    let check = ProcScanQuiescence::with_root(editor.path().to_path_buf())
+        .running_check("retroarch", &|_| false);
+    assert_eq!(check.state, EmulatorQuiescence::Closed);
+    assert_eq!(check.message, None);
+
+    let running = fake_proc(&[("5200", "retroarch", "/usr/bin/retroarch", None)]);
+    let check = ProcScanQuiescence::with_root(running.path().to_path_buf())
+        .running_check("RetroArch", &|_| false);
+    assert_eq!(check.state, EmulatorQuiescence::Running);
+    let message = check.message.unwrap();
+    assert!(
+        message.contains("RetroArch is running") && message.contains("5200"),
+        "{message}"
+    );
+
+    let check = ProcScanQuiescence::with_root(running.path().to_path_buf())
+        .running_check("no-such-emulator", &|_| false);
+    assert_eq!(check.state, EmulatorQuiescence::Unknown);
+    assert!(
+        check
+            .message
+            .unwrap()
+            .contains("does not know how to recognise")
+    );
+
+    let check = ProcScanQuiescence::with_root(running.path().join("missing"))
+        .running_check("retroarch", &|_| false);
+    assert_eq!(check.state, EmulatorQuiescence::Unknown);
+    assert!(check.message.unwrap().contains("list of running programs"));
+
+    use std::os::unix::fs::PermissionsExt;
+    let hidden = fake_proc(&[("5300", "worker", "/usr/bin/worker", None)]);
+    let cmdline = hidden.path().join("5300/cmdline");
+    fs::set_permissions(&cmdline, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&cmdline).is_err() {
+        let check = ProcScanQuiescence::with_root(hidden.path().to_path_buf())
+            .running_check("retroarch", &|_| false);
+        assert_eq!(check.state, EmulatorQuiescence::Unknown);
+        let message = check.message.clone().unwrap();
+        assert!(
+            message.contains("command line of process 5300"),
+            "{message}"
+        );
+        assert_ne!(
+            crate::emulator_update::QuiescenceEvidence::from(check),
+            crate::emulator_update::QuiescenceEvidence::Stopped
+        );
+    }
+}

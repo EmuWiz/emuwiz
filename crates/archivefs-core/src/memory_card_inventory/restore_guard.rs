@@ -57,16 +57,18 @@ pub use discovery::{
     PS2_DISCOVERY_LIMIT, Ps2DiscoveryProblem, Ps2RecoveryRun, Ps2RestoreDiscovery,
     discover_ps2_restore_journals, recover_all_interrupted_ps2_restores,
 };
-pub use proc_scan::{ProcScanQuiescence, ProcScanReport, RETROARCH_FOR_PLAYSTATION_CARDS};
+pub use proc_scan::{
+    ProcScanQuiescence, ProcScanReport, RETROARCH_FOR_PLAYSTATION_CARDS, RunningCheck,
+};
 
 /// The shared "is this emulator running?" answer, with no file: `Running`,
-/// `Closed`, or `Unknown` when it genuinely cannot be told (see
-/// [`ProcScanQuiescence::report_emulator`]). Only `Closed` may let a write
-/// through. `ignore` drops processes the caller has proved its own.
-pub fn emulator_running_now(emulator: &str, ignore: &dyn Fn(u32) -> bool) -> EmulatorQuiescence {
-    ProcScanQuiescence::new()
-        .report_emulator(emulator, ignore)
-        .state
+/// `Closed`, or `Unknown` when it genuinely cannot be told, with a plain
+/// sentence for the first two (see [`ProcScanQuiescence::report_emulator`]
+/// for exactly what counts). For now only: check again immediately before
+/// writing, and run it off the window thread (it reads every process).
+/// `ignore` drops processes the caller has proved its own.
+pub fn emulator_running_now(emulator: &str, ignore: &dyn Fn(u32) -> bool) -> RunningCheck {
+    ProcScanQuiescence::new().running_check(emulator, ignore)
 }
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering};
