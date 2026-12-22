@@ -31,6 +31,8 @@ pub(super) struct Counter {
     looking: Option<(Receiver<FoundFiles>, usize)>,
     /// What the last change made from the status did, in plain words.
     pub(super) said: Option<String>,
+    /// The catalogues `said` counts as not added, by name.
+    pub(super) not_added: Vec<String>,
     just_removed: Option<String>,
     pub(super) pack_just_used: bool,
     /// Looks whether the files of entries that come back are the same.
@@ -337,8 +339,16 @@ impl DatSourcesPageState {
     }
 
     pub(super) fn pack_change(&self, pack_id: &str) -> Option<PackChange> {
-        self.tosec_packs
-            .change(pack_id, self.saved.entries(), &self.saved_revision)
+        let prepared = self.tosec_managed_staged.as_ref();
+        let left_out = prepared
+            .filter(|staged| staged.snapshot.pack_id == pack_id && !self.ticks_changed)
+            .map_or(&[][..], |staged| &staged.unusable);
+        self.tosec_packs.change(
+            pack_id,
+            left_out,
+            self.saved.entries(),
+            &self.saved_revision,
+        )
     }
 
     /// Whether "Undo" takes back the pack that was just taken into use.
@@ -541,6 +551,16 @@ impl DatSourcesPageState {
 
     pub(crate) fn status_said(&self) -> Option<&str> {
         self.status_counts.said.as_deref()
+    }
+
+    /// The names behind "were not added" in what was just said.
+    pub(crate) fn not_added(&self) -> &[String] {
+        let used = self.pack_just_used() && self.status_counts.said.is_some();
+        if used {
+            &self.status_counts.not_added
+        } else {
+            &[]
+        }
     }
 
     /// Uses the file the person chose for this entry.

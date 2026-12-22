@@ -637,8 +637,11 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         );
     }
     if let Some(pack) = &facts.ready_pack {
-        let what = match (pack.change.added, pack.change.newer) {
-            (_, 0) => format!(
+        let PackChange {
+            added, newer, same, ..
+        } = pack.change;
+        let what = match (added, newer, same) {
+            (_, 0, 0) => format!(
                 "{} not used yet.",
                 counted(
                     pack.catalogues,
@@ -646,11 +649,35 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                     "imported TOSEC catalogues are"
                 )
             ),
-            (added, newer) => format!(
-                "An imported TOSEC pack is not used yet. If you use it, {} added and {} older ones.",
-                counted(added, "catalogue is", "catalogues are"),
-                counted(newer, "newer version replaces", "newer versions replace"),
-            ),
+            _ => {
+                let mut parts = Vec::new();
+                if added > 0 {
+                    // Only using it finds one the person has as their own file.
+                    let more = counted(added, "catalogue is added", "catalogues are added");
+                    parts.push(format!("up to {more}"));
+                }
+                if newer > 0 {
+                    parts.push(counted(
+                        newer,
+                        "newer version replaces an older one",
+                        "newer versions replace older ones",
+                    ));
+                }
+                if same > 0 {
+                    parts.push(counted(
+                        same,
+                        "takes the place of the same one in your list",
+                        "take the place of the same ones in your list",
+                    ));
+                }
+                let last = parts.pop().unwrap_or_default();
+                let all = if parts.is_empty() {
+                    last
+                } else {
+                    format!("{} and {last}", parts.join(", "))
+                };
+                format!("An imported TOSEC pack is not used yet. If you use it, {all}.")
+            }
         };
         add(
             pack.prepared,
@@ -850,6 +877,58 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
 
 fn need_you(n: usize) -> String {
     format!("{} you", counted(n, "thing needs", "things need"))
+}
+
+/// What taking an imported pack into use did, each number as it happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackUsed {
+    /// Catalogues of the pack that came to the list.
+    pub added: usize,
+    /// Entries of earlier packs that made way for one of them.
+    pub replaced: usize,
+    /// In the list already, so not added again.
+    pub had: usize,
+    /// Left out: not recognised as TOSEC catalogues.
+    pub not_recognised: usize,
+    /// Left out: the file or its place in the list cannot be used.
+    pub unusable: usize,
+}
+
+impl PackUsed {
+    pub fn sentence(&self) -> String {
+        let mut said = counted(
+            self.added,
+            "catalogue of the pack is now in use.",
+            "catalogues of the pack are now in use.",
+        );
+        let mut add = |n: usize, one: &str, many: &str| {
+            if n > 0 {
+                said.push(' ');
+                said.push_str(&counted(n, one, many));
+            }
+        };
+        add(
+            self.replaced,
+            "took the place of the same or an older one in your list.",
+            "took the place of the same or older ones in your list.",
+        );
+        add(
+            self.had,
+            "was in your list already.",
+            "were in your list already.",
+        );
+        add(
+            self.not_recognised,
+            "was not added: EmuWiz does not recognise it as a TOSEC catalogue yet.",
+            "were not added: EmuWiz does not recognise them as TOSEC catalogues yet.",
+        );
+        add(
+            self.unusable,
+            "was not added: it cannot be used.",
+            "were not added: they cannot be used.",
+        );
+        said
+    }
 }
 
 fn counted(n: usize, one: &str, many: &str) -> String {
@@ -1098,21 +1177,35 @@ mod tests {
             catalogues: 2884,
             prepared: true,
             change: PackChange {
-                added: 2830,
-                newer: 54,
+                added: 2750,
+                newer: 3,
+                same: 54,
                 ..Default::default()
             },
         });
         let status = WorkflowStatus::new(facts);
         let said = &status.needs[0].sentence;
         for part in [
-            "2,830 catalogues are added",
-            "54 newer versions replace older ones",
+            "If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \
+             and 54 take the place of the same ones in your list.",
             "some results can change",
             "You can undo this",
         ] {
             assert!(said.contains(part), "{said}");
         }
         assert_eq!(status.next_step().unwrap().label(), "Use them now");
+        let used = PackUsed {
+            added: 2789,
+            replaced: 54,
+            had: 15,
+            not_recognised: 80,
+            unusable: 0,
+        };
+        assert_eq!(
+            used.sentence(),
+            "2,789 catalogues of the pack are now in use. 54 took the place of the same or older \
+             ones in your list. 15 were in your list already. 80 were not added: EmuWiz does not \
+             recognise them as TOSEC catalogues yet."
+        );
     }
 }

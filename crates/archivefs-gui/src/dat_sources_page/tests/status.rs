@@ -351,6 +351,157 @@ fn start_import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState) {
     page.finish_pack_import(registered, owned, &Default::default(), true);
 }
 
+/// The shape of the owner's list: 59 entries of two earlier packs whose import
+/// records are gone, 54 of them exactly the same as in the new pack. The page
+/// promised 54 replacements and none was made.
+#[test]
+fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back() {
+    use archivefs_core::dat::sources::DatSourceOwnership;
+    use archivefs_core::dat::tosec_release_pack::TosecDatProvenance;
+    use sha2::Digest;
+    let fixture = Fixture::new();
+    let root = fixture.dir("new-pack");
+    let mut registry = DatSourceRegistry::default();
+    let mut add = |n: usize, date: &str, text: &str, noted: bool| {
+        let name = format!("Commodore Amiga - Part {n:02} (TOSEC-v{date}_CM)");
+        let file = format!("{name}.dat");
+        let pack_id = if n < 36 { "gone-one" } else { "gone-two" }.to_string();
+        let digest: String = sha2::Sha256::digest(text)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let provenance = TosecDatProvenance {
+            pack_id: pack_id.clone(),
+            relative_path: file.clone().into(),
+            content_sha256: noted.then_some(digest),
+            tosec_header_name: "Amiga".into(),
+            tosec_version: None,
+        };
+        let path = fixture.write(&format!("earlier/{pack_id}/{file}"), text);
+        let mut entry =
+            DatSourceEntry::new(format!("earlier-{n:02}"), name, path, DatSourceKind::File);
+        entry.ownership = DatSourceOwnership::ImportedTosecReleasePack {
+            pack_id,
+            relative_path: file.into(),
+        };
+        entry.origin = Some(provenance.summary());
+        entry.enabled = n != 7;
+        entry.priority = 50 + u32::try_from(n).unwrap();
+        registry.add(entry).unwrap();
+    };
+    let day = "2023-06-10";
+    for n in 0..59 {
+        add(n, day, super::TOSEC_AMIGA_FLOPPY, true);
+        if ![5, 11, 23, 35, 47].contains(&n) {
+            let file = format!("new-pack/Commodore Amiga - Part {n:02} (TOSEC-v{day}_CM).dat");
+            fixture.write(&file, super::TOSEC_AMIGA_FLOPPY);
+        }
+    }
+    // In doubt they stay: the same day with another or an unknown content.
+    let other = super::TOSEC_AMIGA_FLOPPY.replace("Example", "Another");
+    add(60, day, &other, true);
+    add(61, day, super::TOSEC_AMIGA_FLOPPY, false);
+    // A really older one goes, whatever is known of its content.
+    add(62, "2020-01-01", &other, false);
+    for n in [60, 61, 62, 63] {
+        let file = format!("new-pack/Commodore Amiga - Part {n:02} (TOSEC-v{day}_CM).dat");
+        fixture.write(&file, super::TOSEC_AMIGA_FLOPPY);
+    }
+    // The person's own file of the same name, with another content.
+    let name = format!("Commodore Amiga - Part 63 (TOSEC-v{day}_CM)");
+    let own = fixture.write(&format!("own/{name}.dat"), &other);
+    let own = DatSourceEntry::new("own".into(), name, own, DatSourceKind::File);
+    registry.add(own).unwrap();
+    // A real TOSEC file whose header does not say so is left out, and named.
+    let unsigned = super::TOSEC_AMIGA_FLOPPY.replace("<author>TOSEC</author>", "");
+    fixture.write(
+        "new-pack/Altos - Systems (TOSEC-v2017-07-05_CM).dat",
+        &unsigned,
+    );
+    let mut page = fixture.page();
+    assert!(page.save_registry(registry, &[]));
+    let before = std::fs::read(&fixture.config_path).unwrap();
+
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = page.view().tosec_packs[0].clone();
+    for group in pack.groups.iter() {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack.pack_id.clone(),
+            key: group.key.clone(),
+            enabled: true,
+        });
+    }
+    let change = page.pack_change(&pack.pack_id).unwrap();
+    assert_eq!((change.added, change.newer, change.same), (4, 1, 54));
+    // Prepared, the one that cannot be used is known and not promised.
+    page.apply(DatSourcesPageAction::ApplyTosecSelection {
+        pack_id: pack.pack_id.clone(),
+    });
+    page.wait_tosec_job();
+    let change = page.pack_change(&pack.pack_id).unwrap();
+    assert_eq!((change.added, change.newer, change.same), (3, 1, 54));
+    let step = use_step(&page).expect("offered");
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+
+    let said = page.status_said().unwrap();
+    for part in [
+        "58 catalogues of the pack are now in use.",
+        "55 took the place of the same or older ones",
+        "1 was not added: EmuWiz does not recognise it",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(page.not_added()[0].contains("Altos - Systems"));
+    let stay: Vec<&str> = page
+        .saved
+        .entries()
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .filter(|id| id.starts_with("earlier") || *id == "own")
+        .collect();
+    let expected = [
+        "earlier-05",
+        "earlier-11",
+        "earlier-23",
+        "earlier-35",
+        "earlier-47",
+        "earlier-60",
+        "earlier-61",
+        "own",
+    ];
+    assert_eq!(stay, expected);
+    let new = |n: usize| {
+        let part = format!("Part {n:02} ");
+        page.saved
+            .entries()
+            .iter()
+            .find(|entry| {
+                let owner = entry.ownership.imported_tosec_release_pack();
+                owner.is_some_and(|(owner, _)| owner == pack.pack_id)
+                    && entry.display_name.contains(&part)
+            })
+            .unwrap()
+    };
+    assert_eq!((new(7).enabled, new(7).priority), (false, 57));
+    assert_eq!((new(8).enabled, new(8).priority), (true, 58));
+    assert!(
+        fixture
+            .root
+            .join("earlier/gone-one")
+            .read_dir()
+            .unwrap()
+            .count()
+            == 36,
+        "no file goes"
+    );
+
+    page.undo_tosec_pack_update();
+    let after = std::fs::read(&fixture.config_path).unwrap();
+    assert!(before == after, "Undo gives exactly the list from before");
+}
+
 #[test]
 fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
     let fixture = Fixture::new();

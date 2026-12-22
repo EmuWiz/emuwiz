@@ -3632,12 +3632,14 @@ impl NativeWorkflows {
         } else {
             let ask = crate::workflow_status_view::show(ui, &status, ui_state);
             let (said, removed) = (page.status_said(), page.just_removed());
-            ask.or(crate::workflow_status_view::show_way_back(
+            let way_back = crate::workflow_status_view::show_way_back(
                 ui,
                 said,
                 removed,
                 page.pack_just_used(),
-            ))
+            );
+            crate::workflow_status_view::show_not_added(ui, page.not_added());
+            ask.or(way_back)
         }?;
         match &ask {
             Ask::Cancel => {
