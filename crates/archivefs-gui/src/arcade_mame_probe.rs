@@ -870,11 +870,10 @@ pub(crate) fn cancel_all() {
 /// set folder still describes it. The window may have returned a held answer
 /// while a worker was still re-validating it; a folder that changed since is
 /// refused here with a reason, and its answer is dropped so the next Play asks
-/// MAME again. A set that is not a folder (a ZIP) was never probed this way.
+/// MAME again. A ZIP set is held the same way (its size and time are in the
+/// fingerprint), so an exchanged ZIP is refused too. A set judged without the
+/// probe holds no answer and is not refused here.
 pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), String> {
-    if !set_dir.is_dir() {
-        return Ok(());
-    }
     let (extras, _) = configured_extra_rompaths();
     let id: Id = (
         executable.to_path_buf(),

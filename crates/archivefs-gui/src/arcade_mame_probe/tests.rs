@@ -931,3 +931,16 @@ fn a_start_is_refused_when_the_folder_changed_since_the_answer_it_relied_on() {
     // the old answer.
     assert!(still_holds(&exe, &dir).is_err());
 }
+
+#[test]
+fn a_start_is_refused_when_a_zip_set_was_exchanged_since_the_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    let exe = fake(root.path(), "mz", "", "", GOOD);
+    let _ = settle(&exe, &zip, &[]);
+    assert!(still_holds(&exe, &zip).is_ok());
+    std::thread::sleep(Duration::from_millis(40));
+    std::fs::write(&zip, b"a different, longer set").unwrap();
+    let refusal = still_holds(&exe, &zip).unwrap_err();
+    assert!(refusal.contains("changed"), "{refusal}");
+}
