@@ -160,6 +160,11 @@ pub struct PlaylistEvent {
     /// RomM only: each moved game's predicted outcome.
     #[serde(default)]
     pub romm: Vec<crate::identity_source::romm::continuity::Prediction>,
+    /// ES-DE artwork named by a gamelist tag: each gamelist change, recorded
+    /// before the first change so a stop part-way can be settled from what
+    /// is really there (see `playlist_follow_tags`).
+    #[serde(default)]
+    pub tag_steps: Vec<crate::es_de_media_tags::TagStep>,
 }
 
 /// Every playlist change made for one History entry (a rename or
@@ -207,7 +212,11 @@ pub fn load_record(folder: &Path, history_id: &str) -> Result<Option<PlaylistRec
     }
 }
 
-fn append_event(folder: &Path, history_id: &str, event: &PlaylistEvent) -> Result<(), String> {
+pub(super) fn append_event(
+    folder: &Path,
+    history_id: &str,
+    event: &PlaylistEvent,
+) -> Result<(), String> {
     let path =
         record_path(folder, history_id).ok_or("the History id is not usable as a record name")?;
     let mut record = load_record(folder, history_id)?.unwrap_or(PlaylistRecord {
@@ -269,6 +278,7 @@ pub fn record_event_for(
         identities: report.identities.clone(),
         moved_entries: report.moved_entries.clone(),
         romm: Vec::new(),
+        tag_steps: Vec::new(),
     };
     let folder = record_folder(journal_dir);
     let failed: Vec<String> = history_ids
@@ -322,6 +332,7 @@ pub fn record_romm_predictions(
         identities: Vec::new(),
         moved_entries: Vec::new(),
         romm: predictions.clone(),
+        tag_steps: Vec::new(),
     };
     let folder = record_folder(journal_dir);
     let failed: Vec<String> = history_ids
@@ -378,6 +389,31 @@ pub fn record_planned(
     planned: &[(PathBuf, PathBuf)],
     identities: &[(u64, u64, u64)],
 ) -> Option<String> {
+    record_planned_steps(
+        target,
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+        planned,
+        identities,
+        &[],
+    )
+}
+
+/// [`record_planned`] also recording each gamelist tag change that goes with
+/// the renames.
+#[allow(clippy::too_many_arguments)]
+pub fn record_planned_steps(
+    target: Target,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    planned: &[(PathBuf, PathBuf)],
+    identities: &[(u64, u64, u64)],
+    steps: &[crate::es_de_media_tags::TagStep],
+) -> Option<String> {
     let event = PlaylistEvent {
         target,
         kind,
@@ -394,6 +430,7 @@ pub fn record_planned(
         identities: identities.to_vec(),
         moved_entries: Vec::new(),
         romm: Vec::new(),
+        tag_steps: steps.to_vec(),
     };
     let folder = record_folder(journal_dir);
     let failed: Vec<String> = history_ids
@@ -530,28 +567,31 @@ pub fn follow_media_and_record(
         }
     } else if plan.renames.is_empty() {
         media::apply(&plan)
-    } else if let Some(why) = record_planned(
-        Target::EsDeMedia,
-        journal_dir,
-        history_ids,
-        kind,
-        moves,
-        &plan.renames,
-        &plan.identities,
-    ) {
-        return Some(format!(
-            "ES-DE artwork was not renamed, because the change could not be recorded in History first ({why}); it keeps the previous name."
-        ));
     } else {
-        let (report, notes) = media::apply_following_tags(
-            &plan,
-            media_root,
-            gamelists,
-            rom_roots,
-            crate::dat::sources::now_unix(),
-        );
-        tag_notes = notes;
-        report
+        // Worked out first, written to History, and only then made: the
+        // gamelist tags, then the pictures.
+        let prep = media::prepare_following_tags(&plan, media_root, gamelists, rom_roots);
+        if prep.plan.renames.is_empty() {
+            media::apply(&prep.plan)
+        } else if let Some(why) = record_planned_steps(
+            Target::EsDeMedia,
+            journal_dir,
+            history_ids,
+            kind,
+            moves,
+            &prep.plan.renames,
+            &prep.plan.identities,
+            &prep.steps,
+        ) {
+            return Some(format!(
+                "ES-DE artwork was not renamed, because the change could not be recorded in History first ({why}); it keeps the previous name."
+            ));
+        } else {
+            let (report, notes) =
+                media::execute_following_tags(prep, media_root, crate::dat::sources::now_unix());
+            tag_notes = notes;
+            report
+        }
     };
     let lines: Vec<String> = media::summary_line(&report)
         .into_iter()
@@ -1234,6 +1274,9 @@ fn follow_is_complete(
     {
         return false;
     }
+    if super::playlist_follow_tags::open_steps(journal_dir, history_ids) > 0 {
+        return false;
+    }
     let mut pointed = moves.clone();
     pointed.extend(crate::rom_folder_media::folder_moves(moves));
     pointed.extend(renamed_before(journal_dir, history_ids, kind, moves));
@@ -1406,6 +1449,19 @@ fn follow_in_home_locked(
         history_ids
     };
     let mut lines: Vec<String> = Vec::new();
+    // First of all: an artwork rename that stopped between a gamelist tag and
+    // its picture is settled from what is really there.
+    if home.is_some()
+        && stage != FollowStage::Lists
+        && super::playlist_follow_tags::open_steps(journal_dir, history_ids) > 0
+    {
+        lines.extend(super::playlist_follow_tags::settle_open_steps(
+            journal_dir,
+            history_ids,
+            kind,
+            es_de_open,
+        ));
+    }
     // The old order: playlists and ES-DE's gamelists, ES-DE's artwork, then
     // the artwork and lists beside the games.
     if let Some(home) = home
@@ -1835,6 +1891,7 @@ mod list_backup_tests {
             identities: Vec::new(),
             moved_entries: Vec::new(),
             romm: Vec::new(),
+            tag_steps: Vec::new(),
         };
         append_event(&folder, id, &event).unwrap();
     }

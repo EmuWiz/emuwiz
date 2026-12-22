@@ -391,26 +391,34 @@ fn system_of_media(media_root: &Path, file: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// [`apply`] for artwork that an ES-DE gamelist may name by an explicit tag:
-/// the tag naming each renamed file is changed in the same step (only its last
-/// name; a backup of the gamelist is kept, and it is read again just before
-/// it is replaced). The tags are changed first, then the files are renamed; a
-/// file whose tag could not be changed is not renamed, and a tag whose file
-/// could not be renamed is put back. Returns the report and lines for the
-/// outcome message.
-pub fn apply_following_tags(
+/// The artwork renames worked out together with the gamelist changes that
+/// go with them, nothing written yet.
+#[derive(Debug, Clone, Default)]
+pub struct TagPrep {
+    /// The renames to make (those whose tag cannot be followed are in
+    /// `refused`).
+    pub plan: MediaPlan,
+    /// What to record before the first change.
+    pub steps: Vec<crate::es_de_media_tags::TagStep>,
+    /// Lines for the outcome message.
+    pub notes: Vec<String>,
+    systems: Vec<(String, PathBuf, crate::es_de_media_tags::Prepared)>,
+}
+
+/// Works out, without writing anything, which of `plan`'s renames can be made
+/// together with the ES-DE gamelist tag that names the file: a file whose tag
+/// cannot be changed is not renamed, a file no tag names is renamed as
+/// before.
+pub fn prepare_following_tags(
     plan: &MediaPlan,
     media_root: &Path,
     gamelists: &Path,
     roots: &[PathBuf],
-    stamp: u64,
-) -> (RelinkReport, Vec<String>) {
-    use crate::es_de_media_tags::retag_gamelist;
-    let mut notes = Vec::new();
+) -> TagPrep {
+    use crate::es_de_media_tags::{TagStep, prepare_retag};
+    let mut prep = TagPrep::default();
     let mut kept: Vec<usize> = Vec::new();
     let mut refused = plan.refused.clone();
-    // Per system: the indices of its renames and what its gamelist said.
-    let mut changed: BTreeSet<String> = BTreeSet::new();
     let mut systems: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (at, (from, _)) in plan.renames.iter().enumerate() {
         match system_of_media(media_root, from) {
@@ -423,21 +431,39 @@ pub fn apply_following_tags(
         let bases = tag_bases(media_root, gamelists, roots, &system);
         let pairs: Vec<(PathBuf, PathBuf)> =
             indices.iter().map(|&at| plan.renames[at].clone()).collect();
-        match retag_gamelist(&file, &bases, &pairs, crate::dat::sources::now_unix()) {
-            Ok(done) => {
-                if done.tags > 0 {
-                    notes.push(format!(
-                        "{} ES-DE gamelist tag{} changed to follow the artwork (a backup of the gamelist is kept beside it).",
-                        done.tags,
-                        if done.tags == 1 { "" } else { "s" }
-                    ));
-                    changed.insert(system.clone());
-                }
-                for why in done.left {
-                    notes.push(why);
+        match prepare_retag(&file, &bases, &pairs) {
+            Ok(Some(prepared)) => {
+                prep.notes.extend(prepared.left.iter().cloned());
+                if !prepared.changes.is_empty() {
+                    prep.steps.push(TagStep {
+                        gamelist: file.clone(),
+                        before_sha: prepared.before_sha.clone(),
+                        after_sha: prepared.after_sha.clone(),
+                        tags: prepared
+                            .changes
+                            .iter()
+                            .map(|(_, old, new)| (old.clone(), new.clone()))
+                            .collect(),
+                        // Only the pictures a tag names.
+                        pictures: prepared
+                            .changes
+                            .iter()
+                            .map(|(index, _, _)| {
+                                let at = indices[*index];
+                                let (from, to) = plan.renames[at].clone();
+                                (
+                                    from,
+                                    to,
+                                    plan.identities.get(at).copied().unwrap_or_default(),
+                                )
+                            })
+                            .collect(),
+                    });
+                    prep.systems.push((system.clone(), file.clone(), prepared));
                 }
                 kept.extend(indices);
             }
+            Ok(None) => kept.extend(indices),
             Err(why) => {
                 // The gamelist could not be changed: a file it names stays
                 // as it is. A file it does not name can still follow.
@@ -463,7 +489,7 @@ pub fn apply_following_tags(
         }
     }
     kept.sort_unstable();
-    let reduced = MediaPlan {
+    prep.plan = MediaPlan {
         renames: kept.iter().map(|&at| plan.renames[at].clone()).collect(),
         identities: kept
             .iter()
@@ -471,30 +497,108 @@ pub fn apply_following_tags(
             .collect(),
         refused,
     };
-    let report = apply(&reduced);
-    // A tag changed for a file that then could not be renamed is put back.
-    let renamed: BTreeSet<&PathBuf> = report.rewritten.iter().map(|(from, _)| from).collect();
-    let mut back: BTreeMap<String, Vec<(PathBuf, PathBuf)>> = BTreeMap::new();
-    for (from, to) in &reduced.renames {
-        if !renamed.contains(from)
-            && let Some(system) = system_of_media(media_root, from)
-            && changed.contains(&system)
-        {
-            back.entry(system)
-                .or_default()
-                .push((to.clone(), from.clone()));
+    prep
+}
+
+/// Makes what [`prepare_following_tags`] worked out: the gamelists first
+/// (a backup kept, read again just before each is replaced), then the
+/// renames. A tag changed for a file that then could not be renamed is put
+/// back. Returns the report and lines for the outcome message.
+pub fn execute_following_tags(
+    prep: TagPrep,
+    media_root: &Path,
+    stamp: u64,
+) -> (RelinkReport, Vec<String>) {
+    use crate::es_de_media_tags::{commit_retag, swap_tags};
+    let mut notes = prep.notes;
+    let mut written: BTreeSet<String> = BTreeSet::new();
+    let mut plan = prep.plan;
+    for (system, file, prepared) in &prep.systems {
+        match commit_retag(file, prepared, stamp) {
+            Ok(_) => {
+                notes.push(format!(
+                    "{} ES-DE gamelist tag{} changed to follow the artwork (a backup of the gamelist is kept beside it).",
+                    prepared.changes.len(),
+                    if prepared.changes.len() == 1 { "" } else { "s" }
+                ));
+                written.insert(system.clone());
+            }
+            Err(why) => {
+                // Not written: its pictures stay as they are.
+                let step = prep.steps.iter().find(|step| &step.gamelist == file);
+                for (from, to, _) in step.iter().flat_map(|step| step.pictures.iter()) {
+                    if let Some(at) = plan.renames.iter().position(|(f, t)| f == from && t == to) {
+                        plan.renames.remove(at);
+                        if at < plan.identities.len() {
+                            plan.identities.remove(at);
+                        }
+                        plan.refused.push((
+                            from.clone(),
+                            format!("its ES-DE gamelist tag could not be changed ({why}), so it was left as it was"),
+                        ));
+                    }
+                }
+            }
         }
     }
-    for (system, pairs) in back {
-        let file = gamelists.join(&system).join("gamelist.xml");
-        let bases = tag_bases(media_root, gamelists, roots, &system);
-        if let Err(why) = retag_gamelist(&file, &bases, &pairs, crate::dat::sources::now_unix()) {
+    let report = apply(&plan);
+    // A tag changed for a file that then could not be renamed is put back.
+    let renamed: BTreeSet<&PathBuf> = report.rewritten.iter().map(|(from, _)| from).collect();
+    for (system, file, prepared) in &prep.systems {
+        if !written.contains(system) {
+            continue;
+        }
+        let Some(step) = prep.steps.iter().find(|step| &step.gamelist == file) else {
+            continue;
+        };
+        let back: Vec<(String, String)> = step
+            .pictures
+            .iter()
+            .zip(&prepared.changes)
+            .filter(|((from, _, _), _)| {
+                plan.renames.iter().any(|(f, _)| f == from) && !renamed.contains(from)
+            })
+            .map(|(_, (_, old, new))| (new.clone(), old.clone()))
+            .collect();
+        if back.is_empty() {
+            continue;
+        }
+        let put_back = std::fs::read(file)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                let seal = crate::es_de_gamelist_relink::seal(file)?;
+                let text = String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
+                match swap_tags(&text, &back)? {
+                    Some(new_text) => {
+                        crate::es_de_gamelist_relink::replace_checked(file, &seal, &new_text, stamp)
+                            .map(|_| ())
+                    }
+                    None => Err("the tag was not found".to_string()),
+                }
+            });
+        if let Err(why) = put_back {
             notes.push(format!(
                 "A file was not renamed, and its ES-DE gamelist tag could not be put back ({why}); the gamelist backup beside it has the earlier text."
             ));
         }
     }
+    let _ = media_root;
     (report, notes)
+}
+
+/// [`prepare_following_tags`] then [`execute_following_tags`].
+pub fn apply_following_tags(
+    plan: &MediaPlan,
+    media_root: &Path,
+    gamelists: &Path,
+    roots: &[PathBuf],
+    stamp: u64,
+) -> (RelinkReport, Vec<String>) {
+    execute_following_tags(
+        prepare_following_tags(plan, media_root, gamelists, roots),
+        media_root,
+        stamp,
+    )
 }
 
 /// One line for an outcome message, or `None` when no artwork was involved.

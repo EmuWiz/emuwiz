@@ -16,7 +16,8 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use crate::es_de_gamelist_relink::{decode, encode, replace_checked, seal};
+use crate::es_de_gamelist_relink::{Seal, decode, encode, replace_checked, seal};
+use serde::{Deserialize, Serialize};
 
 /// Text span of every plain-text child element of a `<game>` or `<folder>`
 /// other than `<path>`, found by XML tokenising (a comment, CDATA section or
@@ -145,11 +146,23 @@ pub fn retag_text(
     bases: &[PathBuf],
     renames: &[(PathBuf, PathBuf)],
 ) -> Result<Option<(String, usize, Vec<String>)>, String> {
+    retag_text_with(xml, bases, renames)
+        .map(|found| found.map(|(text, changes, left)| (text, changes.len(), left)))
+}
+
+/// [`retag_text`] also returning each tag changed, as its text before and
+/// after (decoded), so a change can be recorded and put back by its text.
+pub fn retag_text_with(
+    xml: &str,
+    bases: &[PathBuf],
+    renames: &[(PathBuf, PathBuf)],
+) -> Result<Option<(String, Vec<(usize, String, String)>, Vec<String>)>, String> {
     let spans = tag_spans(xml).ok_or("not well-formed XML, so it was not changed")?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut changes: Vec<(usize, String, String)> = Vec::new();
     let mut left = Vec::new();
     let mut used = BTreeSet::new();
-    for (old, new) in renames {
+    for (index, (old, new)) in renames.iter().enumerate() {
         let tags = naming(xml, &spans, bases, old);
         match tags.len() {
             0 => continue,
@@ -183,19 +196,21 @@ pub fn retag_text(
             let mut changed = text[..leading].to_string();
             changed.push_str(&new_name);
             changed.push_str(&text[text.len() - trailing..]);
+            changes.push((index, text.clone(), changed.clone()));
             edits.push((start, end, encode(&changed)));
             continue;
         };
         let mut changed = text[..leading + cut + 1].to_string();
         changed.push_str(&new_name);
         changed.push_str(&text[text.len() - trailing..]);
+        changes.push((index, text.clone(), changed.clone()));
         edits.push((start, end, encode(&changed)));
     }
     if edits.is_empty() {
         return Ok(if left.is_empty() {
             None
         } else {
-            Some((xml.to_string(), 0, left))
+            Some((xml.to_string(), Vec::new(), left))
         });
     }
     edits.sort();
@@ -210,7 +225,107 @@ pub fn retag_text(
     if tag_spans(&out).is_none() {
         return Err("the updated text would not be well-formed XML, so it was not changed".into());
     }
-    Ok(Some((out, edits.len(), left)))
+    Ok(Some((out, changes, left)))
+}
+
+/// One gamelist change, written to History before the first change is made:
+/// the gamelist, its fingerprint before and after, each tag's text before and
+/// after, and each picture (from, to, identity). A stop part-way leaves the
+/// gamelist and the pictures each at one of their two names; this is what
+/// start-up compares them with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagStep {
+    pub gamelist: PathBuf,
+    pub before_sha: String,
+    pub after_sha: String,
+    pub tags: Vec<(String, String)>,
+    pub pictures: Vec<(PathBuf, PathBuf, (u64, u64, u64))>,
+}
+
+/// SHA-256 of `bytes`, in hex.
+pub fn fingerprint(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `xml` with every tag whose text is a pair's first text changed to its
+/// second text. `Ok(None)` when no tag is found for a pair; `Err` when a text
+/// is named by more than one tag or the result is not well-formed.
+pub fn swap_tags(xml: &str, pairs: &[(String, String)]) -> Result<Option<String>, String> {
+    let spans = tag_spans(xml).ok_or("not well-formed XML, so it was not changed")?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (from, to) in pairs {
+        let found: Vec<(usize, usize)> = spans
+            .iter()
+            .copied()
+            .filter(|&(start, end)| decode(&xml[start..end]).is_some_and(|text| &text == from))
+            .collect();
+        match found.as_slice() {
+            [] => return Ok(None),
+            [(start, end)] => edits.push((*start, *end, encode(to))),
+            _ => return Err("more than one tag has this text, so nothing was changed".into()),
+        }
+    }
+    edits.sort();
+    let mut out = String::with_capacity(xml.len());
+    let mut last = 0;
+    for (start, end, text) in &edits {
+        out.push_str(&xml[last..*start]);
+        out.push_str(text);
+        last = *end;
+    }
+    out.push_str(&xml[last..]);
+    if tag_spans(&out).is_none() {
+        return Err("the updated text would not be well-formed XML, so it was not changed".into());
+    }
+    Ok(Some(out))
+}
+
+/// A gamelist change worked out but not yet written.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    first: Seal,
+    new_text: String,
+    /// Each tag changed: the index of its rename, its text before and after.
+    pub changes: Vec<(usize, String, String)>,
+    pub left: Vec<String>,
+    pub before_sha: String,
+    pub after_sha: String,
+}
+
+/// Works out the tag changes for `renames` in the gamelist `file` without
+/// writing anything. `Ok(None)` when no tag names any of them.
+pub fn prepare_retag(
+    file: &Path,
+    bases: &[PathBuf],
+    renames: &[(PathBuf, PathBuf)],
+) -> Result<Option<Prepared>, String> {
+    if std::fs::symlink_metadata(file).is_err() {
+        return Ok(None);
+    }
+    let first = seal(file)?;
+    let text = std::str::from_utf8(&first.bytes).map_err(|_| "not UTF-8 text".to_string())?;
+    let Some((new_text, changes, left)) = retag_text_with(text, bases, renames)? else {
+        return Ok(None);
+    };
+    Ok(Some(Prepared {
+        before_sha: fingerprint(&first.bytes),
+        after_sha: fingerprint(new_text.as_bytes()),
+        first,
+        new_text,
+        changes,
+        left,
+    }))
+}
+
+/// Writes a [`Prepared`] change: the user's own file, a backup kept first,
+/// read again just before it is replaced and left alone if it changed.
+/// Returns the backup.
+pub fn commit_retag(file: &Path, prepared: &Prepared, stamp: u64) -> Result<PathBuf, String> {
+    replace_checked(file, &prepared.first, &prepared.new_text, stamp)
 }
 
 /// The outcome of [`retag_gamelist`].
@@ -224,35 +339,28 @@ pub struct Retagged {
     pub left: Vec<String>,
 }
 
-/// Changes the tags of the gamelist `file` that name each `old` to name `new`:
-/// the user's own file, a backup kept first, read again just before it is
-/// replaced and left alone if it changed. `Err` is the plain reason nothing
-/// was changed.
+/// Changes the tags of the gamelist `file` that name each `old` to name `new`
+/// (prepare, then commit). `Err` is the plain reason nothing was changed.
 pub fn retag_gamelist(
     file: &Path,
     bases: &[PathBuf],
     renames: &[(PathBuf, PathBuf)],
     stamp: u64,
 ) -> Result<Retagged, String> {
-    if std::fs::symlink_metadata(file).is_err() {
-        return Ok(Retagged::default());
-    }
-    let first = seal(file)?;
-    let text = std::str::from_utf8(&first.bytes).map_err(|_| "not UTF-8 text".to_string())?;
-    let Some((new_text, tags, left)) = retag_text(text, bases, renames)? else {
+    let Some(prepared) = prepare_retag(file, bases, renames)? else {
         return Ok(Retagged::default());
     };
-    if tags == 0 {
+    if prepared.changes.is_empty() {
         return Ok(Retagged {
-            left,
+            left: prepared.left,
             ..Retagged::default()
         });
     }
-    let backup = replace_checked(file, &first, &new_text, stamp)?;
+    let backup = commit_retag(file, &prepared, stamp)?;
     Ok(Retagged {
-        tags,
+        tags: prepared.changes.len(),
         backup: Some(backup),
-        left,
+        left: prepared.left,
     })
 }
 
