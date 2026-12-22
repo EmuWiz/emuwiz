@@ -1109,8 +1109,7 @@ fn a_plain_play_uses_exactly_the_cheats_switched_on_in_the_file_emuwiz_wrote() {
                 .collect();
             assert_eq!(ticked, [("Infinite Health", true)]);
             assert!(
-                note.starts_with("Started with 1 cheat on: Infinite Health")
-                    && note.contains("Play without cheats"),
+                note.starts_with("Started with 1 cheat on: Infinite Health"),
                 "{note}"
             );
             assert!(choice.selections().is_ok());

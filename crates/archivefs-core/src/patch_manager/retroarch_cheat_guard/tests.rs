@@ -91,7 +91,7 @@ impl Bench {
             operation_id: id.into(),
             timestamp_unix_seconds: 1_700_000_000,
             current_context: plan.context.clone(),
-            history_root: self.root.join("history"),
+            history_root: self.root.join("shared-cheat-history"),
             backup_root: self.root.join("backups"),
         }
     }
@@ -121,7 +121,7 @@ fn a_players_own_or_uncertain_cheat_file_is_never_replaced() {
     ] {
         let bench = bench(Some(text));
         let (report, _) = bench.plan("offered");
-        let history = bench.root.join("history");
+        let history = bench.root.join("shared-cheat-history");
         assert_eq!(
             retroarch_preview_replaceable(&report, &history),
             Err(OWN_CHEATS_KEPT.into()),
@@ -187,7 +187,7 @@ fn a_running_retroarch_refuses_both_install_and_undo() {
         },
         rollback_operation_id: "undo".into(),
         timestamp_unix_seconds: 1_700_000_001,
-        history_root: bench.root.join("history"),
+        history_root: bench.root.join("shared-cheat-history"),
         backup_root: bench.root.join("backups"),
     };
     assert!(rollback_with(&preview, &options, &running).is_err());
@@ -301,7 +301,7 @@ fn a_file_without_a_record_asks_once_and_is_tied_only_after_the_player_agreed() 
     );
     // The history is untouched by the record: older versions read it as before.
     assert!(
-        !discover_shared_apply_history(&bench.root.join("history"))
+        !discover_shared_apply_history(&bench.root.join("shared-cheat-history"))
             .journals
             .is_empty()
     );
