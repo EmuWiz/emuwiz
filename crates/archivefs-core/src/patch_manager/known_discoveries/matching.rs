@@ -50,6 +50,9 @@ pub enum MatchGap {
     SerialOnly(String),
     /// The entry has a complete checksum, the game has none saved yet.
     NotIdentified,
+    /// The same NES edition by name with another checksum: the list counts some
+    /// games without the file's header, which a saved checksum includes.
+    NesHeader,
     /// The same edition by name, and the entry has no checksum to compare.
     NoChecksum,
     /// The entry or the game does not say which edition it is.
@@ -96,6 +99,9 @@ impl MatchGap {
             Self::NotIdentified => "EmuWiz has no checksum of your game yet. Identify it and this \
                                     can be confirmed without importing the list again"
                 .into(),
+            Self::NesHeader => "the list may count this game's checksum without the file's \
+                                header. EmuWiz checks your exact file before it uses this"
+                .into(),
             Self::NoChecksum => {
                 "the name says the same edition, but the list gives no checksum to confirm it"
                     .into()
@@ -129,13 +135,14 @@ impl MatchGap {
             Self::PartialChecksum => 1,
             Self::SerialOnly(_) => 2,
             Self::NotIdentified => 3,
-            Self::NoChecksum => 4,
-            Self::EditionNotStated => 5,
-            Self::ShortName => 6,
-            Self::OtherChecksum => 7,
-            Self::OtherRevision { .. } => 8,
-            Self::OtherRegion { .. } => 9,
-            Self::OtherSerial { .. } => 10,
+            Self::NesHeader => 4,
+            Self::NoChecksum => 5,
+            Self::EditionNotStated => 6,
+            Self::ShortName => 7,
+            Self::OtherChecksum => 8,
+            Self::OtherRevision { .. } => 9,
+            Self::OtherRegion { .. } => 10,
+            Self::OtherSerial { .. } => 11,
         }
     }
 }
@@ -453,6 +460,7 @@ pub(super) struct MatchIndex {
 }
 
 const N64: &str = "Nintendo 64";
+const NES: &str = "Nintendo Entertainment System";
 /// An N64 header holds 20 characters; a name cut at a space has one fewer.
 const HEADER_NAME: usize = 20;
 const SHORTEST_CUT_NAME: usize = 12;
@@ -617,7 +625,11 @@ fn gap(entry: &KnownDiscovery, made_for: &Release, yours: &Release, game: &Known
         return MatchGap::PartialChecksum;
     }
     if other_content(entry, game) {
-        return MatchGap::OtherChecksum;
+        return if system(&game.platform) == system(NES) {
+            MatchGap::NesHeader
+        } else {
+            MatchGap::OtherChecksum
+        };
     }
     if let Some(serial) = shared {
         return MatchGap::SerialOnly(serial.clone());

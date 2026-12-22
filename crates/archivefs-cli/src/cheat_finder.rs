@@ -96,7 +96,7 @@ Xbox (--profile xbox-xemu) runs your own xemu (the Flatpak when installed) on
 a session folder of its own, with copies of your firmware; your hard disk is
 only read, and what the session saves can be kept afterwards only if you say so:
   --fresh                start on the xemu project's blank hard disk instead
-  --xemu-config <file>   your xemu settings (default: the ones EmuWiz finds)
+  --xemu-config <file>   your xemu settings: needed for the Flatpak, or with more than one xemu
   --test-display         controller 1 is the keyboard; no devices; software rendering
 
 The game file is only read: the finder runs a copy. It never freezes values,

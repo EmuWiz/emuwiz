@@ -302,7 +302,6 @@ impl ArchiveFsApp {
                 CheatPreviewResponse {
                     key: key.clone(),
                     outcome: CheatPreviewOutcome::NativePlanned,
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -328,7 +327,6 @@ impl ArchiveFsApp {
                     outcome: CheatPreviewOutcome::Failed(CheatPreviewFailure::DuckStationNative(
                         refusal,
                     )),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,

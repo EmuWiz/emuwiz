@@ -64,7 +64,6 @@ pub(crate) struct CheatWorkflowState {
     /// .path` identity the rest of the app uses, never a filename.
     pub(crate) archive_path: PathBuf,
     pub(crate) display_name: String,
-    pub(crate) normalized_name: String,
     pub(crate) platform: Option<String>,
     pub(crate) region: Option<String>,
     pub(crate) source_root: PathBuf,
@@ -85,6 +84,9 @@ pub(crate) struct CheatWorkflowState {
     /// installed slave/config binding is supplied; an archive name alone
     /// never manufactures trainer controls.
     pub(crate) whdload_editor: WhdloadTrainerEditorState,
+    /// The chosen cheats going into the game's own RetroArch cheat file.
+    pub(crate) add_to_retroarch: super::add_to_retroarch::AddToRetroArch,
+    pub(crate) retroarch_cheats: super::add_to_retroarch::GameCheats,
     /// ADF preview state is separate from WHDLoad launch options.
     pub(crate) adf_trainer: crate::cheats_mods::adf_trainer::AdfTrainerState,
     /// The explicitly selected profile. Preselected only when exactly
@@ -617,9 +619,6 @@ pub(crate) enum CheatPreviewFailure {
     /// The DuckStation native planner refused (typed, explainable).
     DuckStationNative(archivefs_core::patch_manager::DuckStationNativeRefusal),
     Shared(SharedPreviewError),
-    Materialization(RetroArchMaterializationError),
-    /// Generating, staging, or previewing a selected-cheat install failed.
-    InstallPlan(CheatInstallPlanError),
     /// Generating, staging, or previewing a Dolphin Gecko install failed.
     DolphinInstallPlan(DolphinInstallPlanError),
     /// Generating, staging, or previewing a Xenia patch install failed.
@@ -639,8 +638,6 @@ impl std::fmt::Display for CheatPreviewFailure {
         match self {
             Self::DuckStationNative(refusal) => formatter.write_str(&refusal.explain()),
             Self::Shared(error) => error.fmt(formatter),
-            Self::Materialization(error) => error.fmt(formatter),
-            Self::InstallPlan(error) => error.fmt(formatter),
             Self::DolphinInstallPlan(error) => error.fmt(formatter),
             Self::XeniaInstallPlan(error) => error.fmt(formatter),
             Self::Pcsx2InstallPlan(error) => error.fmt(formatter),
@@ -653,7 +650,6 @@ impl std::fmt::Display for CheatPreviewFailure {
 pub(crate) struct CheatPreviewResponse {
     pub(crate) key: CheatPreviewRequestKey,
     pub(crate) outcome: CheatPreviewOutcome,
-    pub(crate) materialized: Option<RetroArchMaterializedPreview>,
     /// Present only for the generated-file install path: the staged bytes
     /// and the destination they were previewed against.
     pub(crate) generated: Option<GeneratedCheatInstall>,
@@ -675,11 +671,6 @@ pub(crate) struct CheatPreviewResponse {
     pub(crate) bsfree_wii_generated: Option<GeneratedBsFreeWiiInstall>,
     /// Present only for the DuckStation native install path.
     pub(crate) duckstation_generated: Option<GeneratedDuckStationInstall>,
-}
-
-pub(crate) enum CheatPreviewWork {
-    Shared(SharedPreviewRequest),
-    RetroArch(RetroArchMaterializationRequest),
 }
 
 pub(crate) enum CheatTransactionState {
