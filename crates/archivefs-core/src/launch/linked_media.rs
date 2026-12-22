@@ -1203,16 +1203,15 @@ pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
     })
 }
 
+/// How a layout's lock is asked for: the layout's key and the waiting left;
+/// the answer is the lock (or the refusal) and how long it waited.
+type LayoutLocking<'a> =
+    dyn FnMut(&str, std::time::Duration) -> (Result<fs::File, String>, std::time::Duration) + 'a;
+
 /// [`retire_idle_linked_layouts`] with the locking given: it is asked for each
 /// layout's lock with the waiting that is left, and answers with the lock (or
 /// the refusal) and how long it waited. Tests count the waits through it.
-fn retire_idle_linked_layouts_locking(
-    root: &Path,
-    lock: &mut dyn FnMut(
-        &str,
-        std::time::Duration,
-    ) -> (Result<fs::File, String>, std::time::Duration),
-) -> RetireReport {
+fn retire_idle_linked_layouts_locking(root: &Path, lock: &mut LayoutLocking) -> RetireReport {
     let mut report = RetireReport::default();
     let Ok(listing) = fs::read_dir(root) else {
         return report;
