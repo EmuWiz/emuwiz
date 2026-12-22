@@ -2999,6 +2999,10 @@ impl App {
                                     // an Undo): the folder preview and any error
                                     // it showed are read again, ticks kept.
                                     self.folder_systems.loaded = false;
+                                    // A read that is running now started before
+                                    // this change: it is read again when it ends.
+                                    self.folder_systems.library_changed_during_read =
+                                        self.folder_systems.job.is_some();
                                 }
                                 Payload::Filter {
                                     indices,
@@ -3196,7 +3200,11 @@ impl App {
                                     let note = found.note.clone().unwrap_or_else(|| {
                                         "Read the folder systems. Nothing was changed.".into()
                                     });
-                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    let settled = match &found.stopped_part_way {
+                                        Some(error) => activity::Settled::Failed(error.clone()),
+                                        None => activity::Settled::Done,
+                                    };
+                                    self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
                                 Payload::LibraryFolders(found) => {

@@ -30,6 +30,16 @@ pub(super) struct State {
     /// A folder the Launch page asked to confirm, ticked once the preview
     /// arrives.
     pub wanted: Option<(PathBuf, String)>,
+    /// Why the folder the Launch page asked for could not be ticked.
+    pub wanted_why: Option<String>,
+    /// Ticks taken off because their folder was no longer offered.
+    pub lost_ticks: usize,
+    /// The library changed while a read of the folders was running.
+    pub library_changed_during_read: bool,
+    /// The read that is running (or ran last) was the automatic one.
+    pub last_was_load: bool,
+    /// The error shown came from something the person asked for.
+    pub error_from_action: bool,
     pub result: Option<String>,
     pub error: Option<String>,
     /// Why a folder cannot be reached, in plain words, by folder.
@@ -57,11 +67,15 @@ pub(super) struct FolderSystems {
     pub note: Option<String>,
     pub reasons: Vec<(PathBuf, String)>,
     pub review: Option<(PathBuf, folders::ReviewSamples)>,
+    /// What was asked stopped part-way (the error): never shown as a finished
+    /// activity, although the page is read again to show what was done.
+    pub stopped_part_way: Option<String>,
 }
 
 /// Runs `action` against the library at `database_path`.
 pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderSystems, String> {
     let store = folders::store_path(database_path);
+    let mut stopped_part_way = None;
     // A profile that has not scanned yet has no library, which is a normal
     // starting state: show what is confirmed and no games, not an error. A
     // library that may have existed keeps the real error below.
@@ -84,6 +98,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             note: None,
             reasons: Vec::new(),
             review: None,
+            stopped_part_way: None,
         });
     }
     let note = match action {
@@ -100,9 +115,21 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             }
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
-            let applied =
-                folders::confirm(&mut database, &store, &here).map_err(|e| e.to_string())?;
-            let mut note = confirmed_note(here.len(), &applied);
+            // An error part-way keeps the rule and the batches already
+            // written: the page is read again and says so, instead of
+            // showing only an error over a changed library.
+            let mut note = match folders::confirm(&mut database, &store, &here) {
+                Ok(applied) => confirmed_note(here.len(), &applied),
+                Err(error) => {
+                    let error = error.to_string();
+                    let error = error.trim_start_matches("database error: ").to_string();
+                    let text = format!(
+                        "Confirming stopped part-way ({error}). What was already confirmed stays, and Undo on the folder takes it back. Your game files were not changed."
+                    );
+                    stopped_part_way = Some(error);
+                    text
+                }
+            };
             if !away.is_empty() {
                 note.push(' ');
                 note.push_str(&away_text(&away));
@@ -113,12 +140,21 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::Undo(chosen) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
-            let changed =
-                folders::undo(&mut database, &store, chosen).map_err(|e| e.to_string())?;
-            Some(format!(
-                "Confirmation removed. {changed} game{} went back to the system EmuWiz had before. Your game files were not changed.",
-                plural(changed)
-            ))
+            match folders::undo(&mut database, &store, chosen) {
+                Ok(changed) => Some(format!(
+                    "Confirmation removed. {changed} game{} went back to the system EmuWiz had before. Your game files were not changed.",
+                    plural(changed)
+                )),
+                Err(error) => {
+                    let error = error.to_string();
+                    let error = error.trim_start_matches("database error: ").to_string();
+                    let text = format!(
+                        "Removing the confirmation stopped part-way ({error}). Some games may have gone back; the list below shows which, and Undo can be pressed again. Your game files were not changed."
+                    );
+                    stopped_part_way = Some(error);
+                    Some(text)
+                }
+            }
         }
     };
     // Reading the folders' systems never writes. A library that still waits
@@ -166,6 +202,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         note,
         reasons,
         review,
+        stopped_part_way,
     })
 }
 
@@ -281,16 +318,28 @@ impl App {
             self.activity
                 .queue_with(label, Route::FolderSystems, CancelPolicy::NotCancellable);
         self.folder_systems.job = Some(job);
-        self.folder_systems.error = None;
+        // The automatic re-read does not wipe an error a person's action left.
+        self.folder_systems.last_was_load = matches!(action, FolderAction::Load);
+        if !self.folder_systems.last_was_load {
+            self.folder_systems.error = None;
+            self.folder_systems.error_from_action = false;
+        }
         self.send(job, Command::FolderSystems { action });
     }
 
     pub(super) fn finish_folder_systems(&mut self, result: Result<FolderSystems, String>) {
         let state = &mut self.folder_systems;
         state.job = None;
-        state.loaded = true;
+        // A library change that arrived during this read is not lost: the
+        // preview is read again, and what this outdated answer cannot decide
+        // (ticks, the folder to tick) waits for that read.
+        let outdated = std::mem::take(&mut state.library_changed_during_read);
+        state.loaded = !outdated;
         match result {
             Ok(found) => {
+                if !state.error_from_action {
+                    state.error = None;
+                }
                 let changed = found.note.is_some();
                 state.rules = found.rules;
                 state.candidates = found.candidates;
@@ -299,19 +348,44 @@ impl App {
                     state.review = found.review;
                 }
                 state.result = found.note.or(state.result.take());
-                state.ticked.retain(|key| {
-                    state
+                let before = state.ticked.len();
+                if !outdated {
+                    state.ticked.retain(|key| {
+                        state
+                            .candidates
+                            .iter()
+                            .any(|c| (&c.folder, &c.platform) == (&key.0, &key.1) && offerable(c))
+                    });
+                    state.lost_ticks = before - state.ticked.len();
+                }
+                // The folder to tick stays until a read that is current.
+                if let Some(wanted) = state.wanted.take_if(|_| !outdated) {
+                    let found = state
                         .candidates
                         .iter()
-                        .any(|c| (&c.folder, &c.platform) == (&key.0, &key.1) && offerable(c))
-                });
-                if let Some(wanted) = state.wanted.take()
-                    && state
-                        .candidates
-                        .iter()
-                        .any(|c| (&c.folder, &c.platform) == (&wanted.0, &wanted.1) && offerable(c))
-                {
-                    state.ticked.insert(wanted);
+                        .find(|c| (&c.folder, &c.platform) == (&wanted.0, &wanted.1));
+                    match found {
+                        Some(c) if offerable(c) => {
+                            state.ticked.insert(wanted);
+                            state.wanted_why = None;
+                        }
+                        other => {
+                            state.wanted_why = Some(why_not_ticked(
+                                &wanted.0,
+                                other,
+                                state.reasons.get(&wanted.0).map(String::as_str),
+                            ));
+                        }
+                    }
+                }
+                let mixed = state
+                    .candidates
+                    .iter()
+                    .filter(|c| c.mixed > 0)
+                    .map(|c| c.folder.clone())
+                    .collect();
+                if let Some(workflows) = &mut self.native_workflows {
+                    workflows.set_mixed_folders(mixed);
                 }
                 if changed {
                     // Every game's system may have changed: read the library
@@ -321,6 +395,7 @@ impl App {
                 }
             }
             Err(error) => {
+                state.error_from_action = !state.last_was_load;
                 state.error = Some(error.trim_start_matches("database error: ").to_string())
             }
         }
@@ -347,6 +422,15 @@ impl App {
                 );
                 if let Some(result) = &state.result {
                     ui.label(result);
+                }
+                if let Some(why) = &state.wanted_why {
+                    ui.colored_label(ui.visuals().warn_fg_color, why);
+                }
+                if state.lost_ticks > 0 {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        lost_ticks_text(state.lost_ticks),
+                    );
                 }
                 if let Some(error) = state.error.clone() {
                     let shown = super::error_summary::show(
@@ -404,22 +488,90 @@ impl App {
                         if away_count == 1 { "it is" } else { "they are" },
                     ));
                 }
-                let accept_all = ready > 1
-                    && ui
-                        .add_enabled_ui(!busy, |ui| {
-                            page_kit::primary_button(ui, &format!("Confirm all {ready} with no conflicts"))
+                // Bulk: tick the folders wanted (a folder with games that stay as
+                // they are can be ticked too), see the totals, then agree.
+                if ready > 0 {
+                    let (mut games, mut kept, mut replaced, mut folders_ticked) =
+                        (0usize, 0usize, 0usize, 0usize);
+                    let mut ticked_names: Vec<String> = Vec::new();
+                    for c in offered.iter().filter(|c| offerable(c)) {
+                        if state.ticked.contains(&(c.folder.clone(), c.platform.clone())) {
+                            folders_ticked += 1;
+                            games += c.games;
+                            kept += c.conflicts + c.left_out;
+                            replaced += c.replaced;
+                            ticked_names.push(folder_name(&c.folder));
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(format!("Tick all {ready}")))
+                            .clicked()
+                        {
+                            state.ticked = offered
+                                .iter()
+                                .filter(|c| offerable(c))
+                                .map(|c| (c.folder.clone(), c.platform.clone()))
+                                .collect();
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy && !state.ticked.is_empty(),
+                                egui::Button::new("Clear ticks"),
+                            )
+                            .clicked()
+                        {
+                            state.ticked.clear();
+                            state.lost_ticks = 0;
+                        }
+                    });
+                    if folders_ticked > 0 {
+                        ui.label(bulk_summary(
+                            folders_ticked,
+                            ticked_names.first().map(String::as_str),
+                            games,
+                            kept,
+                            replaced,
+                        ));
+                        // Every earlier tick stays visible, by name.
+                        if folders_ticked > 1 {
+                            ui.weak(ticked_list(&ticked_names));
+                        }
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                page_kit::primary_button(
+                                    ui,
+                                    &match (folders_ticked, ticked_names.first()) {
+                                        (1, Some(name)) => {
+                                            format!("Confirm \u{201c}{name}\u{201d}")
+                                        }
+                                        _ => format!(
+                                            "Confirm {folders_ticked} ticked folders"
+                                        ),
+                                    },
+                                )
+                                .on_hover_text(CONFIRM_HELP)
                                 .clicked()
-                        })
-                        .inner;
-                if accept_all {
-                    action = Some(FolderAction::Confirm(
-                        offered
-                            .iter()
-                            .filter(|c| offerable(c))
-                            .map(|c| (c.folder.clone(), c.platform.clone()))
-                            .collect(),
-                    ));
-                    state.ticked.clear();
+                            })
+                            .inner
+                        {
+                            action = Some(FolderAction::Confirm(
+                                offered
+                                    .iter()
+                                    .filter(|c| {
+                                        offerable(c)
+                                            && state
+                                                .ticked
+                                                .contains(&(c.folder.clone(), c.platform.clone()))
+                                    })
+                                    .map(|c| (c.folder.clone(), c.platform.clone()))
+                                    .collect(),
+                            ));
+                            state.ticked.clear();
+                        }
+                    } else {
+                        ui.weak("Tick the folders you want, see the totals, then confirm them together.");
+                    }
                 }
                 ui.add_space(6.0);
                 let review_now = state.review.clone();
@@ -475,7 +627,7 @@ impl App {
                                 );
                         }
                         if state.ticked.contains(&key) {
-                            page_kit::status_chip(ui, "Chosen from Play", Chip::Neutral);
+                            page_kit::status_chip(ui, "Ticked", Chip::Neutral);
                         }
                     });
                     if !candidate.reachable()
@@ -484,6 +636,20 @@ impl App {
                         ui.label(reason);
                     }
                     ui.add_space(4.0);
+                    if offerable(candidate) {
+                        let mut on = state.ticked.contains(&key);
+                        if ui
+                            .add_enabled(!busy, egui::Checkbox::new(&mut on, "Tick for bulk confirm"))
+                            .on_hover_text(candidate_text(candidate))
+                            .changed()
+                        {
+                            if on {
+                                state.ticked.insert(key.clone());
+                            } else {
+                                state.ticked.remove(&key);
+                            }
+                        }
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if offerable(candidate)
                             && ui
@@ -542,7 +708,7 @@ impl App {
                     });
                 }
                 ui.add_space(10.0);
-                page_kit::section_title(ui, "Confirmed folders");
+                page_kit::section_title(ui, "Folders you confirmed");
                 if state.rules.is_empty() {
                     ui.label("None yet.");
                 }
@@ -599,6 +765,89 @@ impl App {
     }
 }
 
+/// What confirming the ticked folders together would do, before the person
+/// agrees: games confirmed and games left as they are, in total.
+pub(super) fn bulk_summary(
+    folders: usize,
+    only: Option<&str>,
+    games: usize,
+    kept: usize,
+    replaced: usize,
+) -> String {
+    // One folder is named, never just "1 folder".
+    let ticked = match (folders, only) {
+        (1, Some(name)) => format!("Folder \u{201c}{name}\u{201d} ticked"),
+        _ => format!("{folders} folder{} ticked", plural(folders)),
+    };
+    let mut text = format!(
+        "{ticked}: {games} game{} will be confirmed as your choice (not a catalogue match).",
+        plural(games)
+    );
+    if replaced > 0 {
+        text.push_str(&format!(
+            " {replaced} of them only had a system guessed from their folder or file name; that changes.",
+        ));
+    }
+    if kept > 0 {
+        text.push_str(&format!(
+            " {kept} game{} stay as they are: their own content, a catalogue match or your choice for that game wins, or the system does not use that format.",
+            plural(kept)
+        ));
+    } else {
+        text.push_str(" No game stays out.");
+    }
+    text
+}
+
+/// Why "Yes, they are all …" could not tick the folder, in plain words.
+pub(super) fn why_not_ticked(
+    folder: &Path,
+    found: Option<&Candidate>,
+    unreachable_reason: Option<&str>,
+) -> String {
+    let name = folder_name(folder);
+    let why = match found {
+        None => "EmuWiz has no games of this system to confirm there. Pick the folder's system from its Launch page, or confirm one game.".to_owned(),
+        Some(c) if c.already_confirmed => {
+            "It is already confirmed, so there is nothing to tick. Undo it below to change it.".to_owned()
+        }
+        Some(c) if c.mixed > 0 => format!(
+            "{} file{} in it look like another system's, so it is not offered as a whole.",
+            c.mixed,
+            plural(c.mixed)
+        ),
+        Some(c) if !c.reachable() => format!(
+            "It cannot be reached now ({}).",
+            unreachable_reason.unwrap_or("drive not connected, not answering, or the folder moved")
+        ),
+        Some(_) => "None of its games can be confirmed: they already have a system from their own content, or use a format this system does not use.".to_owned(),
+    };
+    format!("\u{201c}{name}\u{201d} was not ticked. {why}")
+}
+
+/// Ticks that vanished because their folder is not offered any more.
+pub(super) fn lost_ticks_text(lost: usize) -> String {
+    format!(
+        "{lost} ticked folder{} {} no longer offered (confirmed meanwhile, or its drive stopped answering), so {} unticked. Nothing was changed.",
+        plural(lost),
+        if lost == 1 { "is" } else { "are" },
+        if lost == 1 { "it was" } else { "they were" },
+    )
+}
+
+/// The ticked folders by name, as many as fit.
+pub(super) fn ticked_list(names: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let more = sorted.len().saturating_sub(SHOWN);
+    let mut text = format!("Ticked: {}", sorted[..sorted.len().min(SHOWN)].join(", "));
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    text
+}
+
 /// The folder's own name for a card title; the full path is on hover.
 fn folder_name(folder: &Path) -> String {
     folder
@@ -624,6 +873,12 @@ pub(super) fn candidate_text(candidate: &Candidate) -> String {
         parts.push(format!(
             "{} keep another system (their own content, a catalogue or your choice)",
             candidate.conflicts
+        ));
+    }
+    if candidate.replaced > 0 {
+        parts.push(format!(
+            "{} only had a system guessed from their path; that changes",
+            candidate.replaced
         ));
     }
     if candidate.mixed > 0 {
@@ -694,6 +949,7 @@ mod tests {
             left_out,
             conflicts,
             mixed,
+            replaced: 0,
             already_confirmed: false,
             reach: folders::Reach::Reachable,
         }
@@ -758,6 +1014,22 @@ mod tests {
             (PathBuf::from("/b"), "y".into()),
         ]);
         assert!(many.starts_with("2 folders"), "{many}");
+    }
+
+    #[test]
+    fn the_bulk_preview_gives_totals_for_confirmed_and_left_out_and_never_says_verified() {
+        let text = bulk_summary(2, None, 3900, 1, 0);
+        assert!(text.contains("2 folders ticked"), "{text}");
+        assert!(text.contains("3900 games will be confirmed"), "{text}");
+        assert!(text.contains("1 game stay as they are"), "{text}");
+        assert!(!text.to_lowercase().contains("verified"), "{text}");
+        assert!(bulk_summary(1, Some("Atari ST"), 5, 0, 0).contains("No game stays out"));
+        // One folder is named; guessed systems that change are said.
+        let one = bulk_summary(1, Some("C64"), 5, 0, 2);
+        assert!(one.contains("C64"), "{one}");
+        assert!(one.contains("2 of them only had a system guessed"), "{one}");
+        assert!(lost_ticks_text(2).contains("2 ticked folders are no longer offered"));
+        assert_eq!(ticked_list(&["B".into(), "A".into()]), "Ticked: A, B");
     }
 
     #[test]
