@@ -881,6 +881,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) coverage_loading: bool,
     pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
+    pub(crate) unfinished_imports:
+        Vec<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
     /// A replace-in-place update can be undone in one step.
     pub(crate) pack_undo_available: bool,
     pub(crate) recommended_preview: bool,
@@ -2412,6 +2414,14 @@ pub(crate) fn rename_plan_page_bounds(total: usize, page: usize) -> (usize, usiz
 /// the global preferences by accident.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DatSourcesPageAction {
+    /// Imports a pack whose import did not finish.
+    TryImportAgain {
+        source: PathBuf,
+    },
+    /// Takes such an import off the page.
+    ForgetImport {
+        source: PathBuf,
+    },
     /// Runs the last audit again, reading the files on network or
     /// archive-mounted storage it skipped. `confirmed` is the number of
     /// files and the size the person was shown.
@@ -3682,6 +3692,7 @@ pub(crate) struct DatSourcesPageState {
     /// The once-per-session look at Downloads for a freshly downloaded pack.
     pack_detect: Option<
         Receiver<(
+            Option<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
             Vec<archivefs_core::dat::pack_detect::DetectedPack>,
             pack_autodetect::Reconciled,
         )>,
@@ -3985,6 +3996,9 @@ impl DatSourcesPageState {
             managed_job: None,
             update_all: update_all::Coordinator {
                 pack_undo_available,
+                attempts: archivefs_core::dat::tosec_release_pack::attempts::load(
+                    &tosec_packs_path,
+                ),
                 ..Default::default()
             },
             update_health: update_health::Coordinator::default(),
@@ -5079,6 +5093,8 @@ impl DatSourcesPageState {
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
                 self.start_pack_import(path);
             }
+            DatSourcesPageAction::TryImportAgain { source } => self.try_import_again(&source),
+            DatSourcesPageAction::ForgetImport { source } => self.forget_import(&source),
             DatSourcesPageAction::RetryManagedDat { source_id } => {
                 self.start_update_all(Some(source_id));
             }
@@ -8190,6 +8206,7 @@ impl DatSourcesPageState {
             coverage_loading: self.coverage_loading(),
             coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
+            unfinished_imports: self.unfinished_imports(),
             pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,
             update_health: self.health_rows(
@@ -12823,7 +12840,13 @@ fn show_tosec_release_packs_section(
             widgets::StatusTone::Blocked,
         );
     }
-    if let Some(error) = &view.tosec_action_error {
+    // An import's reason is shown once, with its button, at the top.
+    if let Some(error) = view.tosec_action_error.as_ref().filter(|error| {
+        !view
+            .unfinished_imports
+            .iter()
+            .any(|one| one.reason == **error)
+    }) {
         widgets::banner(
             ui,
             "TOSEC release-pack action could not be completed",

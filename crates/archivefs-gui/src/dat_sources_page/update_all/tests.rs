@@ -465,7 +465,7 @@ fn the_same_pack_again_is_said_at_once_and_its_copy_is_removed() {
     pack_zip(&changed, "", "2");
     assert!(matches!(
         import(&changed, &page.tosec_packs),
-        tosec_job::TosecJobResult::Prepared(Ok(_))
+        tosec_job::TosecJobResult::Prepared(prepared) if prepared.is_ok()
     ));
 
     // The pack's own folder is gone: the same release is needed again, and
@@ -478,10 +478,10 @@ fn the_same_pack_again_is_said_at_once_and_its_copy_is_removed() {
     page.tosec_packs = ticked.into();
     std::fs::rename(&folder, temp.path().join("elsewhere")).unwrap();
     let result = import(&again, &page.tosec_packs);
-    assert!(matches!(result, tosec_job::TosecJobResult::Prepared(Ok(_))));
-    let tosec_job::TosecJobResult::Prepared(Ok(prepared)) = result else {
-        unreachable!()
+    let tosec_job::TosecJobResult::Prepared(prepared) = result else {
+        panic!("not prepared")
     };
+    let prepared = prepared.unwrap_or_else(|error| panic!("{error}"));
     let registered = page
         .register_inventory(prepared.inventory, &prepared.gone)
         .expect("imported again");

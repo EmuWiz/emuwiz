@@ -5,6 +5,8 @@
 use super::super::*;
 use archivefs_core::dat::auto_catalogues::{AutoState, default_state_path};
 use archivefs_core::dat::pack_detect::{DetectedPack, DetectedPackKind};
+use archivefs_core::dat::tosec_release_pack::TosecPackError;
+use archivefs_core::dat::tosec_release_pack::attempts::{self, AttemptState, ImportAttempt};
 use std::process::Command;
 
 const STEP: &str = "EMUWIZ_TEST_IMPORT_STEP";
@@ -46,6 +48,102 @@ fn copies() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// What a start does with a download that is still there.
+fn start(page: &mut DatSourcesPageState, pack: &DetectedPack) {
+    let again = attempts::due_at_start(&page.tosec_packs_path, |path| path.exists());
+    page.import_again(again);
+    if page.is_busy() {
+        page.wait_tosec_job();
+    }
+    page.act_on_detected_packs(vec![pack.clone()]);
+}
+
+fn only_unfinished(page: &DatSourcesPageState) -> ImportAttempt {
+    let mut all = page.view().unfinished_imports;
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+/// Every other way an import can end without the pack: each stays visible
+/// with its reason, and each start does what suits that reason.
+fn other_endings(page: &mut DatSourcesPageState, root: &Path) {
+    let zip = root.join("pack.zip");
+    let good = std::fs::read(&zip).unwrap();
+    let key = |mut pack: DetectedPack| {
+        let meta = pack.path.metadata().unwrap();
+        pack.size_bytes = meta.len();
+        pack.modified_unix_seconds = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        pack
+    };
+
+    // Damaged: said once, and left alone until the file changes.
+    std::fs::write(&zip, "this is no ZIP file").unwrap();
+    let damaged = key(download(root));
+    page.act_on_detected_packs(vec![damaged.clone()]);
+    page.wait_tosec_job();
+    let one = only_unfinished(page);
+    assert_eq!(one.state, AttemptState::Damaged, "{}", one.reason);
+    assert!(one.text().contains("not a readable ZIP"), "{}", one.text());
+    start(page, &damaged);
+    assert!(!page.is_busy(), "the same damaged file again");
+    assert!(copies().is_empty());
+
+    // The file is a good one now, and something outside it stops the import.
+    std::fs::write(&zip, &good).unwrap();
+    let pack = key(download(root));
+    let packs_path = page.tosec_packs_path.clone();
+    let ends = |page: &mut DatSourcesPageState, result| {
+        attempts::begin(&packs_path, &zip, true, false).unwrap();
+        page.update_all.importing = Some(zip.clone());
+        page.apply_tosec_job_result(result);
+        only_unfinished(page)
+    };
+    let full = TosecPackError::Unreadable("the disk is full".into());
+    let one = ends(page, tosec_job::refused(full));
+    assert_eq!(one.state, AttemptState::Stopped);
+    assert_eq!(one.button(), "Try again");
+    page.act_on_detected_packs(vec![pack.clone()]);
+    assert!(!page.is_busy(), "not a second time in one start");
+
+    // Cancelled: it waits for the person.
+    let one = ends(page, tosec_job::TosecJobResult::Cancelled);
+    assert_eq!(one.button(), "Import now");
+    start(page, &pack);
+    assert!(!page.is_busy(), "a cancelled import started by itself");
+    only_unfinished(page);
+
+    // Stopped once more; the next start imports it, and the note goes.
+    let gone = TosecPackError::Unreadable("the drive is missing".into());
+    ends(page, tosec_job::refused(gone));
+    start(page, &pack);
+    assert_eq!(page.tosec_action_error, None);
+    assert_eq!(page.tosec_packs.len(), 1);
+    assert!(page.view().unfinished_imports.is_empty());
+
+    // Taking a note off the page touches no file.
+    let one = ends(page, tosec_job::TosecJobResult::Cancelled);
+    page.apply(DatSourcesPageAction::ForgetImport { source: one.source });
+    assert!(page.view().unfinished_imports.is_empty());
+    assert_eq!(std::fs::read(&zip).unwrap(), good);
+}
+
+fn files_in(folder: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap().flatten() {
+        if entry.path().is_dir() {
+            found.extend(files_in(&entry.path()));
+        } else {
+            found.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+        }
+    }
+    found
+}
+
 fn catalogues_in(folder: &Path) -> usize {
     std::fs::read_dir(folder.join("TOSEC")).map_or(0, |read| read.count())
 }
@@ -83,13 +181,44 @@ fn step() {
             }
         }
         "start again" => {
-            page.act_on_detected_packs(vec![pack]);
-            assert!(page.is_busy(), "(a) the download is never tried again");
-            page.wait_tosec_job();
+            start(&mut page, &pack);
+            assert_eq!(
+                page.tosec_packs.len(),
+                1,
+                "(a) the download is never tried again"
+            );
+            assert!(!page.is_busy(), "and not a second time");
+            assert!(page.view().unfinished_imports.is_empty());
         }
         "import by hand" => {
             page.start_pack_import(pack.path);
             page.wait_tosec_job();
+        }
+        // As dev.10.4 left it: a copy without a marker, that nothing uses.
+        "leftover without a marker" => {
+            let old = copies().remove(0);
+            for file in files_in(&old).keys() {
+                if file.extension().is_none_or(|kind| kind != "dat") {
+                    std::fs::remove_file(file).unwrap();
+                }
+            }
+            let before = files_in(&old);
+            assert_eq!(before.len(), 3);
+            page.start_pack_import(pack.path);
+            page.wait_tosec_job();
+            assert_eq!(page.tosec_action_error, None);
+            assert_eq!(files_in(&old), before, "the old copy was changed");
+            assert_eq!(copies().len(), 2, "the import has a folder of its own");
+            let used = &page.tosec_packs[0].root_path;
+            assert!(!used.starts_with(std::fs::canonicalize(&old).unwrap()));
+            assert_eq!(catalogues_in(used), 3);
+            println!("step done");
+            std::process::exit(0);
+        }
+        "other endings" => {
+            other_endings(&mut page, &root);
+            println!("step done");
+            std::process::exit(0);
         }
         other => panic!("{other}"),
     }
@@ -140,10 +269,15 @@ fn run(root: &Path, step: &str) -> Result<(), String> {
         .ok_or(said)
 }
 
-fn closed_midway() -> tempfile::TempDir {
+fn profile() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(temp.path().join("data")).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    temp
+}
+
+fn closed_midway() -> tempfile::TempDir {
+    let temp = profile();
     run(temp.path(), "close midway").unwrap();
     temp
 }
@@ -158,4 +292,16 @@ fn an_import_closed_midway_is_finished_at_the_next_start() {
 fn an_import_closed_midway_can_be_done_again_by_hand() {
     let temp = closed_midway();
     run(temp.path(), "import by hand").unwrap();
+}
+
+#[test]
+fn a_leftover_copy_without_a_marker_is_never_touched() {
+    let temp = closed_midway();
+    run(temp.path(), "leftover without a marker").unwrap();
+}
+
+#[test]
+fn an_import_that_did_not_finish_stays_visible_with_its_reason() {
+    let temp = profile();
+    run(temp.path(), "other endings").unwrap();
 }

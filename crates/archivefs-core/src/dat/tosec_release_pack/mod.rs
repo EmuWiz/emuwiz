@@ -582,13 +582,15 @@ pub struct TosecClassification {
 pub enum TosecPackError {
     NotADirectory(PathBuf),
     Unreadable(String),
+    /// The pack itself cannot be imported: damaged, or no catalogue pack.
+    Damaged(String),
 }
 
 impl std::fmt::Display for TosecPackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotADirectory(path) => write!(f, "{} is not a directory", path.display()),
-            Self::Unreadable(detail) => write!(f, "{detail}"),
+            Self::Unreadable(detail) | Self::Damaged(detail) => write!(f, "{detail}"),
         }
     }
 }
@@ -2607,6 +2609,7 @@ pub fn undo_pack_update(
     Ok(outcome)
 }
 
+pub mod attempts;
 pub mod background;
 pub mod suggest;
 pub mod unfinished;

@@ -36,6 +36,10 @@ pub(super) struct Coordinator {
     pub(super) pack_undo_available: bool,
     /// The download being imported by itself; noted as done when it is.
     pub(super) importing_download: Option<String>,
+    /// The ZIP or folder being imported.
+    pub(super) importing: Option<PathBuf>,
+    /// Imports that did not finish, as last read from their notes.
+    pub(super) attempts: Vec<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
     /// What imports and refreshes did to the person's choices, for Activity.
     pub(super) activity_notes: Vec<String>,
     pub(super) coverage: Vec<CoverageRow>,
@@ -850,6 +854,54 @@ fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
 }
 
 /// The compact catalogue overview at the top of the page.
+/// Each import that did not finish: what, why, and the way on.
+fn show_unfinished_imports(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
+    let mut action = None;
+    for one in &view.unfinished_imports {
+        let name = one.source.file_name().map_or_else(
+            || one.source.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        ui.push_id(("unfinished-import", &one.source), |ui| {
+            ui.strong(format!("Catalogue pack \u{201c}{name}\u{201d}"))
+                .on_hover_text(one.source.display().to_string());
+            ui.label(one.text());
+            ui.horizontal_wrapped(|ui| {
+                if widgets::action_button(
+                    ui,
+                    one.button(),
+                    widgets::ActionStyle::Secondary,
+                    !view.background_busy,
+                )
+                .on_disabled_hover_text("Waits for the catalogue work that is running.")
+                .clicked()
+                {
+                    action = Some(DatSourcesPageAction::TryImportAgain {
+                        source: one.source.clone(),
+                    });
+                }
+                if widgets::action_button(
+                    ui,
+                    "Don\u{2019}t show again",
+                    widgets::ActionStyle::Quiet,
+                    true,
+                )
+                .on_hover_text("Takes it off this page. The file stays where it is.")
+                .clicked()
+                {
+                    action = Some(DatSourcesPageAction::ForgetImport {
+                        source: one.source.clone(),
+                    });
+                }
+            });
+        });
+    }
+    action
+}
+
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let rows = || {
@@ -1017,6 +1069,9 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         }
         if let Some(notice) = &view.pack_notice {
             ui.label(notice);
+        }
+        if let Some(asked) = show_unfinished_imports(ui, view) {
+            action = Some(asked);
         }
         if view.pack_undo_available
             && widgets::action_button(

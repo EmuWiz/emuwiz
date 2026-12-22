@@ -804,6 +804,27 @@ pub fn unpack_pack_zip(
     extract_pack_zip_capped(zip_path, destination_parent, MAX_TOTAL_BYTES)
 }
 
+fn unpacking(error: &dyn std::fmt::Display) -> String {
+    format!("Could not unpack the pack: {error}")
+}
+
+/// Whether reading a ZIP failed because of what is in it, or because of the
+/// disk it is on or is unpacked to.
+fn io_fault(error: &std::io::Error, detail: String) -> TosecPackError {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+    match error.kind() {
+        InvalidData | InvalidInput | UnexpectedEof => TosecPackError::Damaged(detail),
+        _ => TosecPackError::Unreadable(detail),
+    }
+}
+
+fn zip_fault(error: &zip::result::ZipError, detail: String) -> TosecPackError {
+    match error {
+        zip::result::ZipError::Io(error) => io_fault(error, detail),
+        _ => TosecPackError::Damaged(detail),
+    }
+}
+
 /// [`extract_pack_zip`] with an explicit cap on the bytes actually written.
 /// The cap counts what is really copied out, never the sizes a ZIP header
 /// declares, so a header that understates its entry cannot defeat it.
@@ -813,6 +834,7 @@ fn extract_pack_zip_capped(
     max_total_bytes: u64,
 ) -> Result<UnfinishedCopy, TosecPackError> {
     let unreadable = |detail: String| TosecPackError::Unreadable(detail);
+    let damaged = |detail: String| TosecPackError::Damaged(detail);
     let stem = zip_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -842,21 +864,29 @@ fn extract_pack_zip_capped(
         })?;
     let file = std::fs::File::open(zip_path)
         .map_err(|e| unreadable(format!("{}: {e}", zip_path.display())))?;
-    let mut archive = crate::zip_open::open_zip_for_use(file)
-        .map_err(|e| unreadable(format!("This is not a readable ZIP file: {e}")))?;
+    let mut archive = crate::zip_open::open_zip_for_use(file).map_err(|e| {
+        let detail = format!("This is not a readable ZIP file: {e}");
+        if crate::zip_open::is_unsearched(&e) {
+            unreadable(detail)
+        } else {
+            zip_fault(&e, detail)
+        }
+    })?;
     if archive.len() > MAX_ZIP_ENTRIES {
-        return Err(unreadable(format!(
+        return Err(damaged(format!(
             "This ZIP has {} entries, more than EmuWiz will unpack ({MAX_ZIP_ENTRIES}).",
             archive.len()
         )));
     }
     let copy = UnfinishedCopy::create(&target)
         .map_err(|e| unreadable(format!("{}: {e}", target.display())))?;
-    let result = (|| -> Result<usize, String> {
+    let result = (|| -> Result<usize, TosecPackError> {
         let mut total = 0_u64;
         let mut written = 0_usize;
         for index in 0..archive.len() {
-            let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|e| zip_fault(&e, unpacking(&e)))?;
             if entry.is_dir() || entry.is_symlink() {
                 continue;
             }
@@ -877,19 +907,22 @@ fn extract_pack_zip_capped(
             }
             let out_path = target.join(&relative);
             if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(parent).map_err(|e| unreadable(unpacking(&e)))?;
             }
-            let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+            let mut out =
+                std::fs::File::create(&out_path).map_err(|e| unreadable(unpacking(&e)))?;
             let remaining = max_total_bytes.saturating_sub(total);
             // One byte beyond what is allowed proves the cap was exceeded.
             let copied = std::io::copy(
                 &mut (&mut entry).take(MAX_DAT_BYTES.min(remaining.saturating_add(1))),
                 &mut out,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| io_fault(&e, unpacking(&e)))?;
             total = total.saturating_add(copied);
             if total > max_total_bytes {
-                return Err("The DATs in this ZIP are larger than EmuWiz will unpack.".into());
+                return Err(damaged(unpacking(
+                    &"The DATs in this ZIP are larger than EmuWiz will unpack.",
+                )));
             }
             written += 1;
         }
@@ -898,14 +931,14 @@ fn extract_pack_zip_capped(
     match result {
         Ok(0) => {
             copy.discard();
-            Err(unreadable(
+            Err(damaged(
                 "This ZIP contains no DAT files. Choose the TOSEC release pack ZIP.".into(),
             ))
         }
         Ok(_) => Ok(copy),
         Err(error) => {
             copy.discard();
-            Err(unreadable(format!("Could not unpack the pack: {error}")))
+            Err(error)
         }
     }
 }

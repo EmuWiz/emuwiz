@@ -11,6 +11,8 @@
 use super::*;
 use archivefs_core::dat::auto_catalogues::{self, AutoState};
 use archivefs_core::dat::pack_detect::{DetectedPack, DetectedPackKind, detect_packs};
+use archivefs_core::dat::tosec_release_pack::attempts;
+use archivefs_core::source_availability::{Bounded, StorageWatch};
 
 impl DatSourcesPageState {
     /// Starts the one look at Downloads, when allowed and nothing else runs.
@@ -33,13 +35,22 @@ impl DatSourcesPageState {
             .name("catalogue-pack-detect".to_string())
             .spawn(move || {
                 tosec_job::clear_interrupted_imports(&packs_path);
-                let Some(folder) = folder.filter(|_| enabled) else {
-                    return;
+                let again = attempts::due_at_start(&packs_path, |source| {
+                    matches!(
+                        StorageWatch::shared().stat_waiting(source, true),
+                        Bounded::Answered(_)
+                    )
+                });
+                // Also with automatic catalogues off: an unfinished import is
+                // one that was asked for.
+                let (packs, reconciled) = match folder.filter(|_| enabled) {
+                    Some(folder) => (
+                        detect_packs(&folder),
+                        reconcile_catalogues(&state_path, &registry_path, database_path.as_deref()),
+                    ),
+                    None => Default::default(),
                 };
-                let packs = detect_packs(&folder);
-                let reconciled =
-                    reconcile_catalogues(&state_path, &registry_path, database_path.as_deref());
-                let _ = sender.send((packs, reconciled));
+                let _ = sender.send((again, packs, reconciled));
             });
         if spawned.is_ok() {
             self.pack_detect = Some(receiver);
@@ -156,7 +167,7 @@ impl DatSourcesPageState {
         let Some(receiver) = self.pack_detect.as_ref() else {
             return false;
         };
-        let (found, reconciled) = match receiver.try_recv() {
+        let (again, found, reconciled) = match receiver.try_recv() {
             Ok(found) => found,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -165,13 +176,35 @@ impl DatSourcesPageState {
             }
         };
         self.pack_detect = None;
-        let took = self.take_reconciled(&reconciled);
+        let took = self.take_reconciled(&reconciled) | self.import_again(again);
         if self.is_busy() {
             // Try again on the next poll with the same answer.
             self.pack_detect_pending = found;
             return took;
         }
         self.act_on_detected_packs(found) || took
+    }
+
+    /// At a start: does an import again that did not finish. Once for each
+    /// start, because this runs once.
+    pub(super) fn import_again(&mut self, again: Option<attempts::ImportAttempt>) -> bool {
+        let Some(again) = again.filter(|_| !self.is_busy()) else {
+            return false;
+        };
+        self.start_pack_read(again.source.clone(), again.one_step, true);
+        if self.tosec_job.is_none() {
+            return false;
+        }
+        self.update_all.importing_download = attempts::file_key(&again.source);
+        self.update_all.pack_notice = Some(format!(
+            "The import of \u{201c}{}\u{201d} did not finish last time. Importing it again now.",
+            again
+                .source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ));
+        true
     }
 
     /// Acts on one TOSEC and one No-Intro pack at most, newest first, and
@@ -188,7 +221,14 @@ impl DatSourcesPageState {
         let (mut did_tosec, mut did_no_intro) = (false, false);
         for pack in found {
             let key = pack.seen_key();
-            if state.packs_seen.contains(&key) {
+            // An import of this very file that did not finish has rules of its
+            // own for starting again.
+            let noted = self
+                .update_all
+                .attempts
+                .iter()
+                .any(|one| one.file_key.as_deref() == Some(key.as_str()));
+            if noted || state.packs_seen.contains(&key) {
                 continue;
             }
             match pack.kind {
