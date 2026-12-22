@@ -236,6 +236,7 @@ fn cheats_in_a_folder_retroarch_does_not_read_are_offered_and_added() {
     let dir = std::fs::canonicalize(d.path()).unwrap();
     let cheats = dir.join("cheats");
     std::fs::create_dir_all(cheats.join("Genesis Plus GX")).unwrap();
+    std::fs::create_dir(dir.join("data")).unwrap();
     let real = cheats.join("Genesis Plus GX/Game.cht");
     let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"AA\"\n";
     std::fs::write(&real, mine).unwrap();
