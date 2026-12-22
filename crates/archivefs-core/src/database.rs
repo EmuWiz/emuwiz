@@ -13216,7 +13216,9 @@ fn look_for_default_xbe(
     #[cfg(test)]
     DEFAULT_XBE_LOOKS.with(|looks| looks.set(looks.get() + 1));
     let trusted = crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
-    let title = crate::safe_read::open_bounded_read(&archive.path, &trusted)
+    // Opened exactly as scan discovery opens a game file (links the scan
+    // followed included), so a disc discovery could read is read here too.
+    let title = crate::scan_links::open_scanned_row(&archive.path)
         .ok()
         .and_then(|file| {
             crate::xbox_boot_evidence::xbox_title_id_in_disc_image(&mut file.into_file())
