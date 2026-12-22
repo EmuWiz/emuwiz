@@ -273,8 +273,14 @@ fn portable_installs(around: &Surroundings, guard: &Guard) -> BTreeSet<(StateEmu
             let program = folder.join(program);
             look(StateEmulator::DuckStation, &program, &["portable.txt"]);
         }
+        // A native pcsx2-qt reads a marker beside itself (unlike its
+        // AppImage, see `installation_known::PCSX2`).
         let program = folder.join("pcsx2-qt");
-        look(StateEmulator::Pcsx2, &program, PCSX2.portable_markers);
+        look(
+            StateEmulator::Pcsx2,
+            &program,
+            &["portable.ini", "portable.txt"],
+        );
     }
     for (emulator, known) in [
         (StateEmulator::DuckStation, &DUCKSTATION),

@@ -97,6 +97,33 @@ fn pick<'a>(
     }
 }
 
+/// The xemu a session uses: with a copy chosen in Emulator Setup, exactly
+/// the one Play starts (`play`, from
+/// [`crate::launch::play_installation::xemu_chosen_copy`]), with its own
+/// settings, hard disk and EEPROM, or a refusal saying why; otherwise
+/// [`pick`] among `found()`.
+fn session_copy(
+    play: Option<Result<XemuProfile, String>>,
+    found: impl FnOnce() -> Vec<XemuProfile>,
+    config: Option<&PathBuf>,
+) -> Result<XemuProfile, String> {
+    match play {
+        Some(Ok(copy)) if config.is_none_or(|config| *config == copy.config_path) => Ok(copy),
+        Some(Ok(copy)) => Err(format!(
+            "Play uses the xemu whose settings file is {}, chosen in Emulator Setup, not the \
+             one this session asked for. Nothing was started; check again, or choose another \
+             copy in Emulator Setup",
+            copy.config_path.display()
+        )),
+        Some(Err(why)) => Err(format!(
+            "Play can't use the xemu chosen in Emulator Setup: {why}. Nothing was started, and \
+             EmuWiz did not switch to another xemu, because its saves would be different. Open \
+             Emulator Setup to fix it or choose another copy"
+        )),
+        None => pick(&found(), config).cloned(),
+    }
+}
+
 /// The program for the player's own xemu: the one chosen in EmuWiz, else the
 /// only one there is. Two that share one settings file are never told apart
 /// by a guess (`xemu-kvm` beside the ordinary `xemu`).
@@ -155,8 +182,13 @@ pub fn start_for_player(
     let roots = XemuProfileDiscoveryRoots::from_environment().map_err(|_| {
         refusal("EmuWiz could not work out where xemu keeps its settings on this computer")
     })?;
-    let found = discover_xemu_profiles(&roots);
-    let chosen = pick(&found.profiles, options.config.as_ref()).map_err(refusal)?;
+    let chosen = session_copy(
+        crate::launch::play_installation::xemu_chosen_copy(&roots),
+        || discover_xemu_profiles(&roots).profiles,
+        options.config.as_ref(),
+    )
+    .map_err(refusal)?;
+    let chosen = &chosen;
     let inspected = inspect_xemu_game(chosen, &XemuGameRequest::default());
     let file = |kind: XemuSystemFileKind| {
         inspected
@@ -291,6 +323,69 @@ mod tests {
             assert!(why.contains("did not switch"), "{why}");
         }
         assert!(pick(&[], None).is_err());
+    }
+
+    /// With a copy chosen in Emulator Setup the session uses exactly Play's
+    /// copy (even the Flatpak, when that is the choice), refuses a page's
+    /// stale pick of another one, and refuses with the reason when the
+    /// chosen copy cannot be started: never another copy. With no choice
+    /// the page's own rule is unchanged.
+    #[test]
+    fn a_session_uses_the_copy_play_starts_or_refuses() {
+        use XemuInstallationType::{FlatpakUser, Native};
+        let one = |kind, name: &str| XemuProfile {
+            profile_id: name.into(),
+            installation_type: kind,
+            scope: crate::patch_manager::XemuProfileScope::User,
+            configuration_path: PathBuf::from("/h").join(name),
+            config_path: PathBuf::from("/h").join(name).join("xemu.toml"),
+            provenance: "test",
+            eligible: true,
+            blockers: Vec::new(),
+            executable_candidates: Vec::new(),
+        };
+        let (own, flatpak) = (one(Native, "own"), one(FlatpakUser, "flat"));
+        let both = || vec![own.clone(), flatpak.clone()];
+        let never = || -> Vec<XemuProfile> { panic!("Play's copy is not looked up again") };
+        // The Flatpak chosen: it is the session's copy, by itself.
+        let id = |found: Result<XemuProfile, String>| found.map(|p| p.profile_id);
+        assert_eq!(
+            id(session_copy(Some(Ok(flatpak.clone())), never, None)),
+            Ok("flat".into())
+        );
+        assert_eq!(
+            id(session_copy(
+                Some(Ok(flatpak.clone())),
+                never,
+                Some(&flatpak.config_path)
+            )),
+            Ok("flat".into())
+        );
+        // A page still holding the other copy is refused, never followed.
+        let stale = session_copy(Some(Ok(flatpak.clone())), never, Some(&own.config_path));
+        assert!(
+            stale
+                .as_ref()
+                .is_err_and(|why| why.contains("Emulator Setup")),
+            "{stale:?}"
+        );
+        // The chosen copy is gone: the reason, and nothing else is used.
+        let gone = session_copy(
+            Some(Err("the xemu you chose can't be found".into())),
+            never,
+            Some(&own.config_path),
+        );
+        let why = gone.unwrap_err();
+        assert!(
+            why.contains("can't be found") && why.contains("did not switch"),
+            "{why}"
+        );
+        // No choice: the page's own rule (the Flatpak is never picked alone).
+        assert!(session_copy(None, both, None).is_err());
+        assert_eq!(
+            id(session_copy(None, both, Some(&own.config_path))),
+            Ok("own".into())
+        );
     }
 
     #[test]

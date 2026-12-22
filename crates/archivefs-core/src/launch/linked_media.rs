@@ -1211,6 +1211,23 @@ fn layouts_in_use_in(
 /// Crash recovery: retires every layout no launch holds (by its lock), using
 /// its own record. A layout without a readable record is left as it is.
 pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
+    retire_idle_linked_layouts_locking(root, &mut |key, patience| {
+        let waited_from = std::time::Instant::now();
+        let locked = lock_layout_within(root, key, patience);
+        (locked, waited_from.elapsed())
+    })
+}
+
+/// [`retire_idle_linked_layouts`] with the locking given: it is asked for each
+/// layout's lock with the waiting that is left, and answers with the lock (or
+/// the refusal) and how long it waited. Tests count the waits through it.
+fn retire_idle_linked_layouts_locking(
+    root: &Path,
+    lock: &mut dyn FnMut(
+        &str,
+        std::time::Duration,
+    ) -> (Result<fs::File, String>, std::time::Duration),
+) -> RetireReport {
     let mut report = RetireReport::default();
     let Ok(listing) = fs::read_dir(root) else {
         return report;
@@ -1231,9 +1248,8 @@ pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || key.len() != 16 {
             continue;
         }
-        let waited_from = std::time::Instant::now();
-        let locked = lock_layout_within(root, &key, patience);
-        patience = patience.saturating_sub(waited_from.elapsed());
+        let (locked, waited) = lock(&key, patience);
+        patience = patience.saturating_sub(waited);
         match locked {
             Ok(lock) => held.push((dir, key, lock)),
             Err(_) => report.busy.push(dir),
