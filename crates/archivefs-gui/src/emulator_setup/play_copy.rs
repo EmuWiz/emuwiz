@@ -462,6 +462,43 @@ pub(crate) fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscov
     archivefs_core::launch::play_installation::pcsx2_play_roots(managed)
 }
 
+/// xemu's inputs exactly as Play builds them: the program chosen in Emulator
+/// Setup, the EmuWiz-managed AppImages and the xemu Play remembers. Pages
+/// that show xemu's drives use this, so they mark the copy Play starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct XemuPlayInputs {
+    pub(crate) chosen: Option<PathBuf>,
+    pub(crate) remembered: Option<String>,
+}
+
+impl XemuPlayInputs {
+    /// From the same files Play's readiness reads. Worker only.
+    pub(crate) fn load() -> Self {
+        let chosen = EmulatorPathOverrides::load()
+            .executable(OverridableEmulator::Xemu)
+            .map(Path::to_path_buf);
+        let remembered = archivefs_core::patch_manager::load_remembered_emulator_profiles_default()
+            .ok()
+            .and_then(|all| all.into_iter().find(|one| one.adapter == "xemu"))
+            .map(|one| one.profile_id);
+        Self { chosen, remembered }
+    }
+
+    /// Play's xemu roots (`xemu_launch_roots` with Play's own arguments).
+    /// Worker only: finds the managed AppImages on disk.
+    pub(crate) fn roots(&self) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+        super::readiness_input::xemu_launch_roots(self.chosen.as_deref(), managed_appimages("xemu"))
+    }
+
+    /// The xemu Play starts from `roots`, or why that cannot be said.
+    pub(crate) fn play_uses(
+        &self,
+        roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    ) -> archivefs_core::launch::play_installation::PlayInstallation {
+        archivefs_core::launch::play_installation::xemu_play_uses(roots, self.remembered.as_deref())
+    }
+}
+
 /// PPSSPP's roots as Play's readiness builds them: Setup's overrides plus
 /// managed AppImages.
 pub(crate) fn ppsspp_play_roots(
