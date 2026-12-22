@@ -162,8 +162,6 @@ impl Default for EnvironmentSnapshot {
     }
 }
 
-/// Gather all filesystem/process probes used by the v2 onboarding and Doctor.
-/// This is called only from the existing GUI-v2 background worker.
 /// What the Setup page says about the library database. Read on the
 /// backend's queue, so never beside a load, upgrade or restore the queue
 /// runs; repair and recovery have workers of their own.
@@ -217,6 +215,9 @@ impl EnvironmentSnapshot {
     }
 }
 
+/// Gather all filesystem/process probes used by the v2 onboarding and Doctor,
+/// except the library database (see [`DatabaseFacts`]). Runs on its own
+/// thread beside the GUI-v2 background queue.
 pub(super) fn gather() -> EnvironmentSnapshot {
     let began = std::time::Instant::now();
     let step = |name: &str| {
