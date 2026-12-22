@@ -583,6 +583,8 @@ impl State {
     }
 
     fn finish(&mut self, now: Instant, result: Result<AutoPassReport, String>) {
+        // Finished, stopped or failed: a pass leaves much free memory behind.
+        super::free_later::hand_back_soon();
         self.receiver = None;
         self.cancel = None;
         self.running = None;
