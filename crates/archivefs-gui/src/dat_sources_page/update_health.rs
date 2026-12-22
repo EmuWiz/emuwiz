@@ -259,7 +259,7 @@ impl DatSourcesPageState {
             }
             let conflict = pack_conflict
                 || matches!(
-                    self.look(&entry.path),
+                    self.storage.stat_shown(&entry.path, true).known(),
                     Some(archivefs_core::source_availability::Bounded::Absent)
                 )
                 || conflicting_ids.contains(&entry.id)

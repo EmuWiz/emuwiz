@@ -409,21 +409,34 @@ fn a_launch_on_storage_that_stalled_after_a_good_answer_is_refused_within_the_bo
     release(&watch, &pipe);
 }
 
+/// A list looks at its files in every frame: a changed file is seen at once,
+/// but its drive is not worked out again each time.
 #[test]
-fn the_facts_count_moves_only_when_a_drive_says_something_else() {
+fn a_shown_local_file_is_looked_at_each_time_and_its_drive_is_not() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("list.dat");
     fs::write(&file, b"one").unwrap();
-    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
-    settle(|| watch.stat(&file, true));
-    assert_eq!(watch.facts_changed(), 0, "a first answer changes nothing");
+    let asked = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&asked);
+    let watch = StorageWatch::new(
+        SourceProber::live(),
+        Arc::new(move |_: &Path| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            LOCAL
+        }),
+    );
+    let size = || {
+        let look = watch.stat_shown(&file, true).known().unwrap();
+        look.answered().map(|facts| facts.size)
+    };
+    assert_eq!(size(), Some(3));
     fs::write(&file, b"longer").unwrap();
-    let until = Instant::now() + Duration::from_secs(20);
-    while watch.facts_changed() == 0 {
-        assert!(Instant::now() < until, "the other answer was not counted");
-        watch.stat(&file, true);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let facts = settle(|| watch.stat(&file, true)).answered().unwrap();
-    assert_eq!(facts.size, 6);
+    std::thread::sleep(PLACE_LASTS + Duration::from_millis(200));
+    assert_eq!(size(), Some(6));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(size(), None);
+    // Everything else still asks for the drive after a moment.
+    watch.stat(&file, true);
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
