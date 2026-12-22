@@ -545,3 +545,16 @@ fn closed_the_card_gives_one_plain_sentence_and_hides_the_counts() {
     assert!(!text.contains("lost their proof"), "{text}");
     assert!(text.contains("Check 3 games again"), "{text}");
 }
+
+#[test]
+fn a_profile_that_has_not_scanned_has_nothing_to_check_and_no_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("library.sqlite3");
+    assert_eq!(
+        plan_when_never_scanned(&database),
+        Some(ReauditPlan::default())
+    );
+    // A library that may have existed is not waved through.
+    std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+    assert_eq!(plan_when_never_scanned(&database), None);
+}

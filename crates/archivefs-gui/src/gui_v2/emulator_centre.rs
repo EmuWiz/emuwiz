@@ -287,6 +287,16 @@ impl App {
         if let Some(route) = self.emulator_coverage_section(ui) {
             go = Some(route);
         }
+        if let Some(summary) = self.bulk_setup.take_finished() {
+            let job =
+                self.activity
+                    .queue("Emulator setup", Route::Section(Section::Emulators), false);
+            self.activity.not_library_work(job);
+            self.activity.start(job);
+            self.activity.finish(job, summary, None);
+            let context = ui.ctx().clone();
+            self.refresh_environment(&context);
+        }
         // Every shortcut the old overview offered stays reachable.
         ui.add_space(page_kit::GAP);
         collapsible_section(

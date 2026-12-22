@@ -2,7 +2,13 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
+use crate::source_availability::{Refused, StorageWatch};
 use zip::ZipArchive;
 use zip::read::{ArchiveOffset, Config};
 use zip::result::{ZipError, ZipResult};
@@ -71,16 +77,17 @@ fn no_identity(file: &File) -> bool {
         || crate::identity_source::hashing::is_network_type(kind.f_type as u32)
 }
 
-/// Fails once more than its allowance has been read.
+/// Never reads more than its allowance, and fails once that is used up.
 struct Budget<R>(R, u64);
 
 impl<R: Read> Read for Budget<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.0.read(buffer)?;
-        self.1 = self
-            .1
-            .checked_sub(read as u64)
-            .ok_or_else(|| std::io::Error::other(UNSEARCHED))?;
+        if self.1 == 0 && !buffer.is_empty() {
+            return Err(std::io::Error::other(UNSEARCHED));
+        }
+        let most = usize::try_from(self.1).map_or(buffer.len(), |left| left.min(buffer.len()));
+        let read = self.0.read(&mut buffer[..most])?;
+        self.1 -= read as u64;
         Ok(read)
     }
 }
@@ -116,6 +123,132 @@ fn open<R: Read + Seek>(mut reader: R, search: bool, budget: u64) -> ZipResult<Z
         }
     }
     Err(ZipError::InvalidArchive(UNSEARCHED.into()))
+}
+
+/// The names in a ZIP's directory, reading at most `budget` bytes in all and
+/// only where the end of the file leads. `None`: no directory was found there.
+fn names_near_the_end<R: Read + Seek>(reader: R, budget: u64) -> Option<Vec<String>> {
+    let mut reader = Budget(reader, budget);
+    let mut offsets = vec![0];
+    offsets.extend(prepended_length(&mut reader).ok()?);
+    offsets.into_iter().find_map(|offset| {
+        let config = Config {
+            archive_offset: ArchiveOffset::Known(offset),
+        };
+        let archive = ZipArchive::with_config(config, &mut reader).ok()?;
+        Some(
+            archive
+                .file_names()
+                .filter_map(|name| name.ok().map(|name| name.into_owned()))
+                .collect(),
+        )
+    })
+}
+
+/// What [`NameReader::names`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZipNames {
+    Listed(Vec<String>),
+    /// The file answered, but it has no directory where a ZIP has one.
+    NoDirectory,
+    /// Not known: the file did not answer in time, its storage is not
+    /// answering, the time for all files is used up, or it was cancelled.
+    NotAnswered,
+}
+
+/// Lists the names in ZIPs that somebody else's work is waiting for: each
+/// file has a limit in bytes and in time, all of them together have one in
+/// time, and a file that does not answer is left behind on its own thread
+/// (counted against its storage, so they cannot pile up there).
+pub struct NameReader {
+    cancel: Arc<AtomicBool>,
+    until: Instant,
+    each: Duration,
+}
+
+/// The time one ZIP has to give its names.
+const NAMES_EACH: Duration = Duration::from_secs(5);
+
+impl NameReader {
+    /// `all` is the time for every file together; `cancel` ends it at once.
+    pub fn new(all: Duration, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            until: Instant::now() + all,
+            each: NAMES_EACH,
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn names(&self, path: &Path) -> ZipNames {
+        self.names_with(path, |path| File::open(path))
+    }
+
+    fn names_with<R: Read + Seek + 'static>(
+        &self,
+        path: &Path,
+        open: impl FnOnce(&Path) -> std::io::Result<R> + Send + 'static,
+    ) -> ZipNames {
+        let until = self.until.min(Instant::now() + self.each);
+        let over = || self.cancelled() || Instant::now() >= until;
+        let permit = loop {
+            if over() {
+                return ZipNames::NotAnswered;
+            }
+            match StorageWatch::shared().permit(path, 0) {
+                Ok(permit) => break permit,
+                Err(Refused::Checking) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => return ZipNames::NotAnswered,
+            }
+        };
+        let given_up = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (path, stop) = (path.to_path_buf(), Arc::clone(&given_up));
+        let started = std::thread::Builder::new()
+            .name("zip-names".into())
+            .spawn(move || {
+                let _permit = permit;
+                let names = open(&path)
+                    .ok()
+                    .and_then(|file| names_near_the_end(Until(file, stop), CHECK_BUDGET));
+                let _ = sender.send(names);
+            });
+        if started.is_err() {
+            return ZipNames::NotAnswered;
+        }
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(Some(names)) => return ZipNames::Listed(names),
+                Ok(None) => return ZipNames::NoDirectory,
+                Err(RecvTimeoutError::Timeout) if !over() => {}
+                Err(_) => {
+                    given_up.store(true, Ordering::Relaxed);
+                    return ZipNames::NotAnswered;
+                }
+            }
+        }
+    }
+}
+
+/// Fails as soon as nobody waits for the answer any more.
+struct Until<R>(R, Arc<AtomicBool>);
+
+impl<R: Read> Read for Until<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other(UNSEARCHED));
+        }
+        self.0.read(buffer)
+    }
+}
+
+impl<R: Seek> Seek for Until<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
 }
 
 /// How many bytes stand before the ZIP, going by its last end record: the
@@ -227,9 +360,9 @@ pub(crate) mod tests {
     }
     use std::io::{Cursor, Read, Seek, SeekFrom};
 
-    struct Counting<'a>(Cursor<Vec<u8>>, &'a mut u64);
+    struct Counting<'a, R = Cursor<Vec<u8>>>(R, &'a mut u64);
 
-    impl Read for Counting<'_> {
+    impl<R: Read> Read for Counting<'_, R> {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             let read = self.0.read(buffer)?;
             *self.1 += read as u64;
@@ -237,7 +370,7 @@ pub(crate) mod tests {
         }
     }
 
-    impl Seek for Counting<'_> {
+    impl<R: Seek> Seek for Counting<'_, R> {
         fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
             self.0.seek(position)
         }
@@ -436,6 +569,111 @@ pub(crate) mod tests {
         assert_eq!(open_zip_for_use(file()).unwrap().len(), 2);
     }
 
+    /// A ZIP of `length` bytes that takes no room on the disk: its game is a
+    /// hole, and its directory is where a ZIP has one.
+    fn sparse_zip(path: &std::path::Path, length: u32) {
+        use std::os::unix::fs::FileExt;
+        let small = crate::synthetic_media::stored_zip(&[("disc/game.iso", b"x")]);
+        let end = small.len() - 22;
+        let at = u32::from_le_bytes(small[end + 16..end + 20].try_into().unwrap()) as usize;
+        let mut directory = small[at..].to_vec();
+        directory[end - at + 16..end - at + 20].copy_from_slice(&length.to_le_bytes());
+        let file = std::fs::File::create(path).unwrap();
+        file.write_all_at(&small[..at], 0).unwrap();
+        file.write_all_at(&directory, u64::from(length)).unwrap();
+    }
+
+    /// Why a pack import read 168 GB of games: the library looks for bytes
+    /// put before a ZIP from the start of the file, so listing the names of
+    /// any healthy ZIP reads all of it.
+    #[test]
+    fn the_library_reads_a_whole_healthy_zip_to_list_it_and_this_does_not() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("game.zip");
+        let length = 64_u32 << 20;
+        sparse_zip(&path, length);
+        let mut read = 0;
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(zip::ZipArchive::new(Counting(file, &mut read)).is_ok());
+        assert!(read > u64::from(length), "the library read {read} bytes");
+
+        let mut read = 0;
+        let file = std::fs::File::open(&path).unwrap();
+        let names = super::names_near_the_end(Counting(file, &mut read), super::CHECK_BUDGET);
+        assert_eq!(names, Some(vec!["disc/game.iso".to_string()]));
+        assert!(read < 200 * 1024, "{read} bytes");
+    }
+
+    #[test]
+    fn names_of_huge_zips_with_and_without_a_directory_take_a_bounded_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let healthy = folder.path().join("healthy.zip");
+        sparse_zip(&healthy, 3 << 30);
+        let bare = folder.path().join("bare.zip");
+        let file = std::fs::File::create(&bare).unwrap();
+        file.set_len(8 << 30).unwrap();
+        // An end record that leads nowhere is not searched for further.
+        let lost = folder.path().join("lost.zip");
+        {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::File::create(&lost).unwrap();
+            let mut end = crate::synthetic_media::stored_zip(&[("a.iso", b"x")]);
+            let end = end.split_off(end.len() - 22);
+            file.write_all_at(&end, 8 << 30).unwrap();
+        }
+        for (path, found) in [(&healthy, true), (&bare, false), (&lost, false)] {
+            let mut read = 0;
+            let file = std::fs::File::open(path).unwrap();
+            let names = super::names_near_the_end(Counting(file, &mut read), super::CHECK_BUDGET);
+            assert_eq!(names.is_some(), found, "{}", path.display());
+            assert!(read <= super::CHECK_BUDGET, "{read} bytes");
+        }
+    }
+
+    /// A file whose storage never answers.
+    struct Silent;
+    impl Read for Silent {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            Ok(0)
+        }
+    }
+    impl Seek for Silent {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            Ok(1 << 30)
+        }
+    }
+
+    #[test]
+    fn a_zip_that_does_not_answer_is_left_behind_and_cancel_is_immediate() {
+        use super::{NameReader, ZipNames};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        // No mount of its own, so it is asked in place whatever runs this.
+        let path = std::path::Path::new("silent.zip");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let mut reader = NameReader::new(Duration::from_secs(60), cancel.clone());
+        reader.each = Duration::from_millis(200);
+        let begun = Instant::now();
+        let names = reader.names_with(path, |_| Ok(Silent));
+        assert_eq!(names, ZipNames::NotAnswered);
+        assert!(begun.elapsed() < Duration::from_secs(2));
+
+        reader.each = Duration::from_secs(60);
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            reader.names_with(path, |_| Ok(Silent)),
+            ZipNames::NotAnswered
+        );
+        assert!(reader.cancelled());
+        // The time for all of them together ends it as well.
+        let spent = NameReader::new(Duration::ZERO, std::sync::Arc::default());
+        assert_eq!(
+            spent.names_with(path, |_| Ok(Silent)),
+            ZipNames::NotAnswered
+        );
+    }
+
     /// Routine readers of the person's own files must not go back to the
     /// library's whole-file search.
     #[test]
@@ -444,6 +682,8 @@ pub(crate) mod tests {
         for name in [
             "archive_member_content_evidence.rs",
             "archive_platform_members.rs",
+            "dat/auto_catalogues.rs",
+            "dat/pack_detect.rs",
             "dat/archive/zip.rs",
             "folder_platform_check.rs",
             "game_identity.rs",
@@ -456,7 +696,12 @@ pub(crate) mod tests {
             "zip_cartridge_stage.rs",
         ] {
             let text = std::fs::read_to_string(source.join(name)).unwrap();
-            assert!(!text.contains("ZipArchive::new(file)"), "{name}");
+            for whole in [
+                "ZipArchive::new(file)",
+                "ZipArchive::new(std::io::BufReader",
+            ] {
+                assert!(!text.contains(whole), "{name}");
+            }
         }
     }
 

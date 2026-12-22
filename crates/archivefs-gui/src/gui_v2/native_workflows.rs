@@ -805,6 +805,11 @@ impl NativeWorkflows {
         self.app.source_action_available()
     }
 
+    /// A game or library work is running: scheduled maintenance waits.
+    pub(super) fn maintenance_hold_off(&self) -> bool {
+        self.launch_active() || !self.app.database_writers_idle()
+    }
+
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
         self.show_save_choice(context);
         self.show_disc_choice(context);
@@ -1653,6 +1658,42 @@ impl NativeWorkflows {
     /// Read-only view of the emulator readiness state, for background checks.
     pub(super) fn emulator_readiness(&self) -> &crate::EmulatorReadinessState {
         &self.app.emulator_readiness
+    }
+
+    /// Starts whichever of the scans a launch decision needs have not run yet.
+    /// Whether the player's emulators are still being looked for.
+    pub(super) fn look_for_emulators(&mut self, context: &egui::Context) -> bool {
+        let ready = &self.app.emulator_readiness;
+        let retroarch = matches!(ready.retroarch_profiles, RetroArchProfilesState::NotScanned);
+        let dolphin = matches!(
+            ready.dolphin_local_profiles,
+            DolphinLocalProfilesState::NotScanned
+        );
+        let pcsx2 = matches!(
+            ready.pcsx2_launch_profiles,
+            Pcsx2LaunchProfilesState::NotScanned
+        );
+        let firmware = matches!(
+            ready.pcsx2_firmware_evidence,
+            Pcsx2FirmwareEvidenceState::NotLoaded
+        );
+        if retroarch {
+            self.app.start_retroarch_profile_scan(context.clone());
+        }
+        if dolphin {
+            self.app.start_dolphin_local_profile_scan(context.clone());
+        }
+        if pcsx2 {
+            self.app.start_pcsx2_launch_profile_scan(context.clone());
+        }
+        if firmware {
+            self.app.start_pcsx2_firmware_evidence_load(context.clone());
+        }
+        // A failed RetroArch search will not get better by waiting.
+        !matches!(
+            self.app.emulator_readiness.retroarch_profiles,
+            RetroArchProfilesState::Error(_)
+        )
     }
 
     pub(super) fn database_generation(&self) -> u64 {
@@ -3485,7 +3526,11 @@ impl NativeWorkflows {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&row.display_name);
                         ui.label(row.kind_label);
-                        ui.label(dat_health_label(row.health_state));
+                        ui.label(if row.readable_but_unused() {
+                            crate::dat_sources_page::not_used_yet_label(row.health_state)
+                        } else {
+                            dat_health_label(row.health_state)
+                        });
                     });
                     ui.label(format!(
                         "Ecosystem / platform: {}",
