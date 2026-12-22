@@ -694,7 +694,7 @@ pub fn plan(
 }
 
 /// At most the parser's own bound is ever read.
-pub(super) fn read_cht(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_cht(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -711,7 +711,7 @@ pub(super) fn read_cht(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Reads a cheat file only when nothing in it is uncertain. A cheat without
 /// a code is normal (memory cheats have none).
-fn read_certain(bytes: &[u8]) -> Result<ChtDocument, String> {
+pub(crate) fn read_certain(bytes: &[u8]) -> Result<ChtDocument, String> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err("it starts with a byte-order mark".into());
     }

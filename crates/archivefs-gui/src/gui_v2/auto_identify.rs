@@ -143,6 +143,8 @@ pub(super) struct State {
     pub counts: Option<CollectionCounts>,
     counts_error: Option<String>,
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
+    /// Raised by Pause: the count under way gives up.
+    counts_cancel: Option<Arc<AtomicBool>>,
     /// An extras list the person asked to use (source id, system), and the
     /// last answer about one. Never set by the program itself.
     pub(super) extras_request: Option<(String, String)>,
@@ -181,6 +183,7 @@ impl Default for State {
             counts: None,
             counts_error: None,
             counts_receiver: None,
+            counts_cancel: None,
             extras_request: None,
             extras_answer: None,
             extras_applied: Vec::new(),
@@ -217,7 +220,7 @@ impl State {
     /// while a pass runs (its messages do not wake the window), and when the
     /// next pass is due. `None` when nothing is pending.
     pub(super) fn wake_after(&self, now: Instant) -> Option<Duration> {
-        if self.busy() {
+        if self.busy() || self.pausing() {
             return Some(WHILE_RUNNING);
         }
         if !self.enabled || self.stopped_for_session {
@@ -326,6 +329,15 @@ impl State {
     pub(super) fn stop_for_session(&mut self) {
         self.stopped_for_session = true;
         self.request_stop();
+        if let Some(cancel) = &self.counts_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Paused, but the work under way has not ended yet (it stops at its next
+    /// check, within a few seconds).
+    pub(super) fn pausing(&self) -> bool {
+        self.stopped_for_session && (self.busy() || self.counts_receiver.is_some())
     }
 
     pub(super) fn resume(&mut self, now: Instant) {
@@ -361,19 +373,23 @@ impl State {
             && !frame.gaming
             && !self.busy()
             && self.counts_receiver.is_none()
+            // Paused means nothing is read: Resume counts again.
+            && !self.stopped_for_session
             && self.counts_stale
     }
 
     pub(super) fn start_counts(
         &mut self,
-        work: impl FnOnce() -> Result<CollectionCounts, String> + Send + 'static,
+        work: impl FnOnce(&AtomicBool) -> Result<CollectionCounts, String> + Send + 'static,
     ) {
         let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.counts_cancel = Some(cancel.clone());
         self.counts_receiver = Some(receiver);
         self.counts_stale = false;
         crate::gui_v2::backend::spawn_worker(move || {
             lower_this_thread_priority();
-            let _ = sender.send(work());
+            let _ = sender.send(work(&cancel));
         });
     }
 
@@ -383,6 +399,16 @@ impl State {
         };
         match receiver.try_recv() {
             Err(TryRecvError::Empty) => {}
+            // Given up for a Pause: what was counted before stays shown.
+            Ok(Err(_))
+                if self
+                    .counts_cancel
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.load(Ordering::Relaxed)) =>
+            {
+                self.counts_stale = true;
+                self.counts_receiver = None;
+            }
             Ok(Ok(counts)) => {
                 self.counts = Some(counts);
                 self.counts_error = None;
@@ -402,9 +428,13 @@ impl State {
     /// locations or the several results one game may have.
     pub(super) fn counts_line(&self) -> Option<String> {
         if let Some(counts) = &self.counts {
-            return Some(counts_text(counts));
+            let mut text = counts_text(counts);
+            if self.stopped_for_session && self.counts_stale {
+                text.push_str(" Counted before you paused; Resume counts again.");
+            }
+            return Some(text);
         }
-        if self.counts_receiver.is_some() {
+        if self.counts_receiver.is_some() && !self.stopped_for_session {
             return Some("Counting your collection…".into());
         }
         self.counts_error
@@ -552,6 +582,9 @@ impl State {
         if !self.enabled {
             return "Off. Games are only checked when you ask (Check Games below).".into();
         }
+        if self.pausing() {
+            return "Pausing… it stops in a moment. Finished results are kept.".into();
+        }
         if let Some(running) = &self.running {
             let what = match running.phase {
                 Some(AutoPhase::Recheck) => "Checking saved results again",
@@ -614,7 +647,9 @@ impl State {
                 changed = Some(enabled);
             }
             if self.enabled {
-                if self.busy() && !self.stopped_for_session {
+                if self.pausing() {
+                    ui.add_enabled(false, egui::Button::new("Pausing…").small());
+                } else if self.busy() {
                     if ui.small_button("Pause").clicked() {
                         self.stop_for_session();
                     }
@@ -929,9 +964,10 @@ fn production_pass(
             trusted: &trusted,
             gate: &archivefs_core::dat::rename_apply::writer_gate::check,
             make_backup: &|path| {
-                archivefs_core::create_verified_library_backup(
+                archivefs_core::create_verified_library_backup_unless_stopped(
                     path,
                     archivefs_core::dat::auto_identify::FIRST_RUN_BACKUP_PURPOSE,
+                    cancel,
                 )
             },
             busy: &|| others.load(Ordering::Relaxed),
@@ -986,6 +1022,11 @@ impl super::App {
                 self.activity.not_library_work(id);
                 self.activity.start(id);
                 self.auto_identify.activity_job = Some(id);
+            }
+            (Some(_), Some(id)) if self.auto_identify.pausing() => {
+                if let Some(job) = self.activity.jobs.get_mut(&id) {
+                    job.summary = "Pausing… it stops in a moment.".into();
+                }
             }
             (Some((done, planned)), Some(id)) => {
                 if let Some(job) = self.activity.jobs.get_mut(&id) {
@@ -1043,14 +1084,15 @@ impl super::App {
         self.sync_activity();
         self.auto_identify.poll_counts();
         if self.auto_identify.counts_wanted(frame) && !cfg!(test) {
-            self.auto_identify.start_counts(|| {
+            self.auto_identify.start_counts(|stop| {
                 let database =
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
-                archivefs_core::dat::collection_counts::collection_counts(
+                archivefs_core::dat::collection_counts::collection_counts_unless_stopped(
                     &database,
                     snapshot.inputs(),
+                    stop,
                 )
             });
         }

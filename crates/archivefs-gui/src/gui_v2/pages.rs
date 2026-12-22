@@ -347,6 +347,9 @@ impl App {
             self.load(false);
         }
         super::simple_shell::prepare_keyboard_reveal(context);
+        // Before anything is drawn: a file chosen for a page the person has
+        // left is dropped, not handed to the page now showing.
+        crate::ui::picker::set_page(context, format!("{:?}", self.router.current));
         if self.show_manual_viewer(context) || self.show_text_guide_viewer(context) {
             return;
         }
@@ -4737,8 +4740,9 @@ impl App {
         });
         open(ui, "Local manuals and guides", &mut |ui| {
             ui.label(egui::RichText::new("EmuWiz checks each game's folder and these optional folders for documents. It never searches the whole filesystem.").size(page_kit::BODY));
-            if page_kit::secondary_button(ui, "Add documentation root").clicked()
-                && let Some(root) = rfd::FileDialog::new().pick_folder()
+            let pick_clicked = page_kit::secondary_button(ui, "Add documentation root").clicked();
+            if let Some(root) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
                 && !self.document_preferences.roots.contains(&root)
             {
                 self.document_preferences.roots.push(root);

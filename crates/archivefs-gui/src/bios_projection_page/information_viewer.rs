@@ -256,16 +256,16 @@ impl FirmwareInformationViewer {
 
     fn show_catalogue_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if crate::widgets::action_button(
+            let pick_clicked = crate::widgets::action_button(
                 ui,
                 "Import RetroBIOS Metadata…",
                 crate::widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("RetroBIOS metadata", &["json"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .add_filter("RetroBIOS metadata", &["json"])
+                .pick_file_if(ui.ctx(), pick_clicked)
             {
                 self.import(&path);
             }

@@ -554,9 +554,8 @@ pub(crate) fn show(
         if ui.button("Recheck shadPS4").clicked() {
             snapshot.refresh();
         }
-        if ui.button("Choose shadPS4 core executable…").clicked()
-            && let Some(path) = rfd::FileDialog::new().pick_file()
-        {
+        let pick_clicked = ui.button("Choose shadPS4 core executable…").clicked();
+        if let Some(path) = crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked) {
             // Reuse existing override persistence. This supplies discovery
             // evidence; AUTO/PREFERRED/FORCED still select the actual pair.
             match overrides::classify_picked_executable(&path) {

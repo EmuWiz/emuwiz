@@ -915,10 +915,10 @@ pub(super) fn settings(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                 }
-            } else if ui.button("Choose folder…").clicked()
-                && let Some(folder) = rfd::FileDialog::new()
+            } else if let clicked = ui.button("Choose folder…").clicked()
+                && let Some(folder) = crate::ui::picker::Dialog::new()
                     .set_title("Folder for save backups")
-                    .pick_folder()
+                    .pick_folder_if(ui.ctx(), clicked)
             {
                 // A network folder may not answer.
                 let (sender, receiver) = channel();

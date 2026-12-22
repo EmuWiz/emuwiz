@@ -171,11 +171,12 @@ fn render_empty_stage(
                 .color(theme::SECONDARY_TEXT),
             );
             ui.add_space(theme::SPACE_LG);
-            if widgets::action_button(ui, "Add games", widgets::ActionStyle::Primary, !busy)
-                .clicked()
-                && let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Choose your games folder")
-                    .pick_folder()
+            let pick_clicked =
+                widgets::action_button(ui, "Add games", widgets::ActionStyle::Primary, !busy)
+                    .clicked();
+            if let Some(folder) = crate::ui::picker::Dialog::new()
+                .set_title("Choose your games folder")
+                .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 *action = Some(GamerViewAction::AddGamesFolder(folder));
             }
