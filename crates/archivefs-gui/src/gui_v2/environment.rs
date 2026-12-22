@@ -209,10 +209,24 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let lifecycle = lifecycle_projections();
     let retroarch_cores = installed_retroarch_cores();
     let (database_schema, database_error) = if database_present {
-        let report = data_path.as_deref().map(archivefs_core::diagnose_database);
+        // The setup check looks at the state (present, schema version); the
+        // full SQLite check reads the whole file (about 30 s on a big library
+        // and it ran beside the library's own load) and belongs to Doctor.
+        let report = data_path
+            .as_deref()
+            .map(archivefs_core::diagnose_database_without_full_check);
         let schema = report.as_ref().and_then(|report| report.schema_version);
         let error = report.as_ref().and_then(|report| {
-            (!report.diagnostics.is_empty() && schema.is_none())
+            // A database in use at this very moment (the library is loading
+            // beside this check) is busy, not damaged: no fault is reported.
+            let busy = report.diagnostics.iter().any(|item| {
+                matches!(
+                    item.code,
+                    archivefs_core::DatabaseDiagnosticCode::DatabaseBusy
+                        | archivefs_core::DatabaseDiagnosticCode::DatabaseLocked
+                )
+            });
+            (!report.diagnostics.is_empty() && schema.is_none() && !busy)
                 .then(|| "The library database could not be opened safely.".to_string())
         });
         (schema, error)

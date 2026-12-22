@@ -3111,7 +3111,18 @@ pub struct DatabaseHealthReport {
 /// Inspects an existing catalogue without creating files/directories, running
 /// migrations, changing pragmas, checkpointing WAL, or attempting recovery.
 pub fn diagnose_database(path: impl AsRef<Path>) -> DatabaseHealthReport {
-    let path = path.as_ref();
+    diagnose_database_with(path.as_ref(), true)
+}
+
+/// As [`diagnose_database`] without SQLite's `quick_check`, which reads the
+/// whole file (about 30 s on a library of a million files). For a look at the
+/// state (present, schema version, journal files), not a health verdict: the
+/// report's `quick_check` is "not run".
+pub fn diagnose_database_without_full_check(path: impl AsRef<Path>) -> DatabaseHealthReport {
+    diagnose_database_with(path.as_ref(), false)
+}
+
+fn diagnose_database_with(path: &Path, full_check: bool) -> DatabaseHealthReport {
     let mut diagnostics = Vec::new();
     let (database_present, main_file) = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => (true, Some(file_finding(path, &metadata))),
@@ -3306,7 +3317,9 @@ pub fn diagnose_database(path: impl AsRef<Path>) -> DatabaseHealthReport {
         }
         Err(error) => push_unique_diagnostic(&mut report.diagnostics, sqlite_diagnostic(&error)),
     }
-    report.quick_check = run_check(&connection, "PRAGMA quick_check", &mut report.diagnostics);
+    if full_check {
+        report.quick_check = run_check(&connection, "PRAGMA quick_check", &mut report.diagnostics);
+    }
     if report
         .diagnostics
         .iter()
@@ -15252,6 +15265,24 @@ mod tests {
         assert!(health.foreign_keys_enabled);
         assert!(health.error.is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_light_diagnostic_reads_the_schema_without_the_full_check_or_any_write() {
+        let root = temp_dir("database-diagnostic-light");
+        let path = root.join("library.sqlite3");
+        Database::open_or_create(&path).unwrap().close().unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let report = diagnose_database_without_full_check(&path);
+
+        assert!(report.database_present);
+        assert_eq!(report.open_outcome, DatabaseOpenOutcome::OpenedReadOnly);
+        assert_eq!(report.schema_version, Some(latest_schema_version()));
+        assert_eq!(report.quick_check.status, DatabaseCheckStatus::NotRun);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert_eq!(fs::read(&path).unwrap(), before);
         let _ = fs::remove_dir_all(&root);
     }
 
