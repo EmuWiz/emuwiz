@@ -88,6 +88,7 @@ mod identity_review;
 mod identity_review_page;
 mod imagery;
 mod installed_look;
+mod installed_retry;
 mod job_card;
 mod known_discoveries_view;
 mod research_coverage;
@@ -1276,6 +1277,24 @@ impl App {
             }
         } else if scan {
             self.scan_pause.scan_started();
+        }
+    }
+    /// A retry of the installed-games refresh ended (the library database was
+    /// busy at first): load the Library again to show what it added, or say
+    /// once, in one plain sentence, that it could not.
+    fn installed_games_retry_ended(&mut self, end: installed_retry::End) {
+        match end {
+            // Not `load` itself: a load may be running (the retry can end
+            // before it does) and would be skipped silently. The request is
+            // kept until `library_reload_due` can serve it.
+            installed_retry::End::Refreshed => self.library_reload_wanted = true,
+            installed_retry::End::GaveUp => {
+                self.notice = Some(Notice {
+                    message: installed_retry::GAVE_UP.into(),
+                    done: false,
+                    technical: "The installed-games refresh could not write the library database after several tries.".into(),
+                });
+            }
         }
     }
     /// Whether the embedded native app is writing the catalogue (a Sources
@@ -2777,6 +2796,11 @@ impl App {
             archivefs_core::launch::snes9x_saves::take_retention_notices(),
         );
         self.pbp_export.poll();
+        // A retry of the installed-games refresh (the library database was
+        // busy) ended: show what it added, or say once that it could not.
+        if let Some(end) = installed_retry::RETRIER.take_end() {
+            self.installed_games_retry_ended(end);
+        }
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
         }

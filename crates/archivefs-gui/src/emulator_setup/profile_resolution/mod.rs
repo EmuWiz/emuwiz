@@ -279,6 +279,10 @@ pub(crate) fn select_for_launch_from_view(
         // PATH add another.
         roots.explicit_executables = vec![executable.clone()];
         roots.path_override = Some(Vec::new());
+        // Nor the folder of EmuWiz's own AppImage (`$APPIMAGE` of this
+        // process): it is where EmuWiz was started from, not where the
+        // chosen DuckStation is, and could add a second program.
+        roots.appimage_directory = None;
     }
     let mut discovery = archivefs_core::patch_manager::discover_duckstation_profiles(&roots);
     match &authority {
