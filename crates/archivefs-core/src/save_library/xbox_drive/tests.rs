@@ -1569,3 +1569,128 @@ fn older_emuwiz_never_lists_a_game_backup_as_a_drive_backup() {
     assert!(drive_backups(&image, &snapshots).is_empty());
     assert!(drive_backups(&image, &root).is_empty());
 }
+
+/// Only the game's own data is damaged: its saves are still measured and
+/// backed up, and the reason is kept for the page to show.
+#[test]
+fn damaged_game_data_never_blocks_backing_up_the_saves() {
+    let temp = tempdir().unwrap();
+    let image = temp.path().join("xbox_hdd.qcow2");
+    let (mut disk, data, _) = game_drive();
+    disk.cluster(14, &folder(&[entry("dl/c.bin", false, 15, 4)]));
+    disk.qcow2(&image, |_, _| {});
+    let sizes = measure_game(&image, "4D530004").unwrap();
+    assert_eq!(sizes.saves_files, 4, "the saves are still measured");
+    let title_data = sizes.title_data.unwrap();
+    assert!(
+        title_data.damaged.is_some() && title_data.too_large.is_none(),
+        "{title_data:?}"
+    );
+    let root = temp.path().join(GAME_BACKUP_FOLDER);
+    let made = backup_game(
+        &image,
+        "4D530004",
+        false,
+        &root,
+        100,
+        &Sees(EmulatorQuiescence::Closed),
+    )
+    .unwrap();
+    assert_eq!(made.manifest.title_data, TitleDataChoice::NotIncluded);
+    assert_eq!(
+        std::fs::read(made.folder.join("UDATA/4D530004/0123456789AB/save.dat")).unwrap(),
+        data
+    );
+}
+
+/// A damaged folder listing the same save folder twice is refused, never
+/// merged into one folder that looks like a good backup.
+#[test]
+fn a_save_folder_listed_twice_is_refused_not_merged() {
+    let temp = tempdir().unwrap();
+    let image = temp.path().join("xbox_hdd.qcow2");
+    let (mut disk, _, _) = game_drive();
+    let title_meta = utf16("TitleName=Halo\r\n");
+    disk.cluster(
+        3,
+        &folder(&[
+            entry("TitleMeta.xbx", false, 4, title_meta.len() as u32),
+            entry("0123456789AB", true, 5, 0),
+            entry("0123456789AB", true, 16, 0),
+        ]),
+    );
+    disk.cluster(16, &folder(&[entry("other.dat", false, 17, 5)]));
+    disk.cluster(17, b"other");
+    disk.link(16, END);
+    disk.link(17, END);
+    disk.qcow2(&image, |_, _| {});
+    let root = temp.path().join(GAME_BACKUP_FOLDER);
+    let why = backup_game(
+        &image,
+        "4D530004",
+        false,
+        &root,
+        100,
+        &Sees(EmulatorQuiescence::Closed),
+    )
+    .unwrap_err();
+    assert!(why.contains("twice"), "{why}");
+    assert!(game_backups(&root, "4D530004").is_empty());
+    assert_eq!(
+        std::fs::read_dir(root.join("4D530004")).unwrap().count(),
+        0,
+        "no unfinished copy left"
+    );
+}
+
+/// Cancel keeps nothing and leaves the drive as it was.
+#[test]
+fn a_cancelled_game_backup_keeps_nothing() {
+    use std::sync::atomic::AtomicBool;
+    let temp = tempdir().unwrap();
+    let image = temp.path().join("xbox_hdd.qcow2");
+    game_drive().0.qcow2(&image, |_, _| {});
+    let before = digest(&image);
+    let root = temp.path().join(GAME_BACKUP_FOLDER);
+    let why = backup_game_cancellable(
+        &image,
+        "4D530004",
+        true,
+        &root,
+        100,
+        &Sees(EmulatorQuiescence::Closed),
+        &AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert_eq!(why, GAME_BACKUP_CANCELLED);
+    assert!(game_backups(&root, "4D530004").is_empty());
+    let left = std::fs::read_dir(root.join("4D530004"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "no unfinished copy left");
+    assert_eq!(digest(&image), before);
+}
+
+/// Too little free space is refused before anything is copied.
+#[test]
+fn a_game_backup_without_room_is_refused_before_copying() {
+    use super::whole_drive::FREE_BYTES;
+    let temp = tempdir().unwrap();
+    let image = temp.path().join("xbox_hdd.qcow2");
+    game_drive().0.qcow2(&image, |_, _| {});
+    let root = temp.path().join(GAME_BACKUP_FOLDER);
+    FREE_BYTES.with(|free| free.set(Some(1024)));
+    let refused = backup_game(
+        &image,
+        "4D530004",
+        true,
+        &root,
+        100,
+        &Sees(EmulatorQuiescence::Closed),
+    );
+    FREE_BYTES.with(|free| free.set(None));
+    let why = refused.unwrap_err();
+    assert!(why.starts_with("Not enough free space"), "{why}");
+    assert!(why.contains("Nothing was copied"), "{why}");
+    assert_eq!(std::fs::read_dir(root.join("4D530004")).unwrap().count(), 0);
+}

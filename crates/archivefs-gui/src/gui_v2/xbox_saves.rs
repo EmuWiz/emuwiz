@@ -67,8 +67,17 @@ pub(super) struct State {
     /// confirmation: (drive, backup).
     delete: Option<(PathBuf, SaveSnapshot)>,
     /// One game's backup, measured and waiting for the person to choose
-    /// what goes in it: (drive, sizes).
-    game_confirm: Option<(PathBuf, xbox_drive::GameSizes)>,
+    /// what goes in it: (drive, sizes, game's name). Shown only on the page
+    /// of the game it was measured for (`sizes.title_id`).
+    game_confirm: Option<(PathBuf, xbox_drive::GameSizes, String)>,
+    /// What the last single-game measure or backup said: (title ID, ok,
+    /// message). Shown only on that game's page, never in the shared
+    /// feedback, so another game's page never claims its saves are backed up.
+    pub(super) game_feedback: Option<(String, bool, String)>,
+    /// The single-game measure or backup under way: (title ID, game's name).
+    game_job: Option<(String, String)>,
+    /// Set to stop the single-game backup under way.
+    game_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The single-game backups of the game shown: (title ID, newest first).
     pub(super) game_backups: Option<(String, Vec<xbox_drive::GameBackup>)>,
     /// Title IDs read from the disc on the worker for games whose library
@@ -384,14 +393,20 @@ pub(super) enum Job {
         snapshot: Box<SaveSnapshot>,
     },
     /// What backing up one game would copy (read while xemu is closed).
+    /// Runs on its own thread, never the shared queue.
     MeasureGame {
         drive: PathBuf,
         title_id: String,
+        name: String,
     },
+    /// Runs on its own thread, never the shared queue: it can read a large
+    /// drive twice. `cancel` stops it, keeping nothing.
     BackupGame {
         drive: PathBuf,
         title_id: String,
+        name: String,
         include_title_data: bool,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     ListGameBackups(String),
 }
@@ -411,8 +426,14 @@ pub(super) enum Outcome {
     Restored(Result<bool, String>),
     Undone(Result<bool, xbox_drive::DriveUndoError>),
     Deleted(Result<(), String>),
-    Measured(Result<(PathBuf, xbox_drive::GameSizes), String>),
-    GameBackedUp(Result<xbox_drive::GameBackup, String>),
+    /// (title ID, game's name, result).
+    Measured(
+        String,
+        String,
+        Result<(PathBuf, xbox_drive::GameSizes), String>,
+    ),
+    /// (title ID, game's name, result).
+    GameBackedUp(String, String, Result<xbox_drive::GameBackup, String>),
     GameBackups(String, Vec<xbox_drive::GameBackup>),
 }
 
@@ -543,9 +564,13 @@ pub(super) fn run(job: Job) -> Outcome {
                 )
             }))
         }
-        Job::MeasureGame { drive, title_id } => {
+        Job::MeasureGame {
+            drive,
+            title_id,
+            name,
+        } => {
             let observer = observer();
-            Outcome::Measured(xbox_drive::DriveClosed::prove(&observer, &drive).and_then(|held| {
+            Outcome::Measured(title_id.clone(), name, xbox_drive::DriveClosed::prove(&observer, &drive).and_then(|held| {
                 let sizes = held
                     .guard(|| xbox_drive::measure_game(&drive, &title_id))
                     .map_err(|e| e.to_string())?;
@@ -559,17 +584,23 @@ pub(super) fn run(job: Job) -> Outcome {
         Job::BackupGame {
             drive,
             title_id,
+            name,
             include_title_data,
-        } => Outcome::GameBackedUp(roots().and_then(|(snapshots, _, _)| {
-            xbox_drive::backup_game(
-                &drive,
-                &title_id,
-                include_title_data,
-                &xbox_drive::game_backup_root_beside(&snapshots),
-                now(),
-                &observer(),
-            )
-        })),
+            cancel,
+        } => {
+            let result = roots().and_then(|(snapshots, _, _)| {
+                xbox_drive::backup_game_cancellable(
+                    &drive,
+                    &title_id,
+                    include_title_data,
+                    &xbox_drive::game_backup_root_beside(&snapshots),
+                    now(),
+                    &observer(),
+                    &cancel,
+                )
+            });
+            Outcome::GameBackedUp(title_id, name, result)
+        }
         Job::ListGameBackups(title_id) => {
             let found = roots()
                 .map(|(snapshots, _, _)| {
@@ -747,34 +778,9 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             state.drives = None;
             undo_settled(state, result)
         }
-        Outcome::Measured(Ok((drive, sizes))) => {
-            state.game_confirm = Some((drive, sizes));
-            state.feedback = None;
-            (
-                "Measured this game's saves. Nothing was copied or changed yet.".into(),
-                true,
-            )
-        }
-        Outcome::Measured(Err(why)) => settle(
-            state,
-            Err(why),
-            "This game's saves were not backed up. The drive was not changed.",
-        ),
-        Outcome::GameBackedUp(result) => {
-            // Listed again with the new backup.
-            state.game_backups = None;
-            settle(
-                state,
-                result.map(|made| {
-                    let files = made.manifest.items.iter().filter(|i| !i.folder).count();
-                    format!(
-                        "This game's saves are backed up ({} file(s), {}), each checked after copying. The drive was not changed.",
-                        files,
-                        size_text(made.size_bytes())
-                    )
-                }),
-                "This game's saves were not backed up. The drive was not changed.",
-            )
+        Outcome::Measured(title_id, name, result) => game_measured(state, title_id, name, result),
+        Outcome::GameBackedUp(title_id, name, result) => {
+            game_backed_up(state, title_id, name, result)
         }
         Outcome::GameBackups(title_id, found) => {
             state.game_backups = Some((title_id, found));
@@ -859,7 +865,102 @@ fn settle(state: &mut State, result: Result<String, String>, failed: &str) -> (S
 pub(super) fn job_failed(app: &mut super::App, error: &str) {
     let state = &mut app.saves_states.xbox;
     state.job = None;
-    state.feedback = Some((false, stopped_text(error)));
+    state.game_cancel = None;
+    match state.game_job.take() {
+        // Measuring and backing up one game only ever read the drive.
+        Some((title_id, name)) => {
+            state.game_feedback = Some((title_id, false, game_stopped_text(&name, error)));
+        }
+        None => state.feedback = Some((false, stopped_text(error))),
+    }
+}
+
+/// What a single-game measure or backup that stopped unexpectedly says: it
+/// only read the drive, so the drive is as it was.
+fn game_stopped_text(name: &str, error: &str) -> String {
+    format!(
+        "Backing up {name}'s saves stopped unexpectedly ({error}). The drive was only read, so it was not changed, and no backup was kept from this attempt. You can start xemu and back up again."
+    )
+}
+
+/// A measure for one game: its confirmation (that game's page only).
+fn game_measured(
+    state: &mut State,
+    title_id: String,
+    name: String,
+    result: Result<(PathBuf, xbox_drive::GameSizes), String>,
+) -> (String, bool) {
+    state.game_job = None;
+    match result {
+        Ok((drive, sizes)) => {
+            state.game_confirm = Some((drive, sizes, name.clone()));
+            state.game_feedback = None;
+            (
+                format!("Measured {name}'s saves. Nothing was copied or changed yet."),
+                true,
+            )
+        }
+        Err(why) => {
+            let message =
+                format!("{name}'s saves were not backed up. The drive was not changed. {why}");
+            state.game_feedback = Some((title_id, false, message.clone()));
+            (message, false)
+        }
+    }
+}
+
+/// A finished single-game backup, said on that game's page only.
+fn game_backed_up(
+    state: &mut State,
+    title_id: String,
+    name: String,
+    result: Result<xbox_drive::GameBackup, String>,
+) -> (String, bool) {
+    state.game_job = None;
+    state.game_cancel = None;
+    // Listed again with the new backup.
+    state.game_backups = None;
+    let (ok, message) = match result {
+        Ok(made) => {
+            let files = made.manifest.items.iter().filter(|i| !i.folder).count();
+            (
+                true,
+                format!(
+                    "{name}'s saves are backed up ({files} file(s), {}), each checked after copying. The drive was not changed.",
+                    size_text(made.size_bytes())
+                ),
+            )
+        }
+        Err(why) if why == xbox_drive::GAME_BACKUP_CANCELLED => {
+            (false, format!("Backing up {name}'s saves: {why}"))
+        }
+        Err(why) => (
+            false,
+            format!("{name}'s saves were not backed up. The drive was not changed. {why}"),
+        ),
+    };
+    state.game_feedback = Some((title_id, ok, message.clone()));
+    (message, ok)
+}
+
+/// The measured backup waiting for confirmation, if it is this game's.
+fn game_confirm_for<'a>(
+    state: &'a State,
+    title_id: &str,
+) -> Option<&'a (PathBuf, xbox_drive::GameSizes, String)> {
+    state
+        .game_confirm
+        .as_ref()
+        .filter(|(_, sizes, _)| sizes.title_id.eq_ignore_ascii_case(title_id))
+}
+
+/// The last single-game result, if it is this game's: (ok, message).
+fn game_feedback_for<'a>(state: &'a State, title_id: &str) -> Option<(bool, &'a str)> {
+    state
+        .game_feedback
+        .as_ref()
+        .filter(|(id, _, _)| id.eq_ignore_ascii_case(title_id))
+        .map(|(_, ok, message)| (*ok, message.as_str()))
 }
 
 /// Whether this game is an Original Xbox game (not Xbox 360).
@@ -1068,7 +1169,14 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
             }
         });
     }
-    show_game_backups(ui, app, &title_id, &saves_drives(&drives, &title_id), busy);
+    show_game_backups(
+        ui,
+        app,
+        &title_id,
+        &game.title,
+        &saves_drives(&drives, &title_id),
+        busy,
+    );
     show_drives(ui, app, &drives, busy);
     if let Some((ok, message)) = &app.saves_states.xbox.feedback {
         let color = if *ok {
@@ -1102,6 +1210,13 @@ pub(super) fn game_backup_plan(sizes: &xbox_drive::GameSizes) -> (String, GameDa
     );
     match &sizes.title_data {
         None => (saves, GameDataOffer::None),
+        Some(data) if data.damaged.is_some() => (
+            format!(
+                "{saves} The game's own data on the drive could not be read ({}), so only the saves are backed up.",
+                data.damaged.as_deref().unwrap_or_default()
+            ),
+            GameDataOffer::Damaged,
+        ),
         Some(data) if data.too_large.is_some() => (
             format!(
                 "{saves} The game's own data on the drive ({}) is more than EmuWiz copies, so only the saves are backed up; it stays in whole-drive backups.",
@@ -1137,13 +1252,17 @@ pub(super) enum GameDataOffer {
     Choose(u64),
     /// More than EmuWiz copies: saves only.
     TooLarge,
+    /// Damaged, so it cannot be read: saves only.
+    Damaged,
 }
 
 /// "Back up this game's saves", its confirmation, and the game's backups.
+/// Everything here is this game's (`title_id`) only.
 fn show_game_backups(
     ui: &mut egui::Ui,
     app: &mut super::App,
     title_id: &str,
+    name: &str,
     drives: &[PathBuf],
     busy: bool,
 ) {
@@ -1159,9 +1278,39 @@ fn show_game_backups(
             Job::ListGameBackups(title_id.to_string()),
         );
     }
-    if let Some((drive, sizes)) = app.saves_states.xbox.game_confirm.clone() {
+    let backing_up = app
+        .saves_states
+        .xbox
+        .game_job
+        .as_ref()
+        .is_some_and(|(id, _)| id.eq_ignore_ascii_case(title_id));
+    if let Some(cancel) = app.saves_states.xbox.game_cancel.clone()
+        && backing_up
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                ui.label(format!("Stopping the backup of {name}'s saves…"));
+            } else {
+                ui.label(format!(
+                    "Backing up {name}'s saves. The drive is only read."
+                ));
+                if ui
+                    .button("Cancel")
+                    .on_hover_text(
+                        "Stops the backup. Nothing is kept, and the drive is not changed.",
+                    )
+                    .clicked()
+                {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    } else if let Some((drive, sizes, _)) =
+        game_confirm_for(&app.saves_states.xbox, title_id).cloned()
+    {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong(format!("Back up this game's saves from {}?", drive.display()));
+            ui.strong(format!("Back up {name}'s saves from {}?", drive.display()));
             let (plan, offer) = game_backup_plan(&sizes);
             ui.label(plan);
             ui.weak("EmuWiz only reads the drive, while xemu is closed, and checks every file after copying it.");
@@ -1190,6 +1339,11 @@ fn show_game_backups(
                             start = Some(true);
                         }
                     }
+                    GameDataOffer::Damaged => {
+                        if ui.add_enabled(!busy, egui::Button::new("Back up saves only")).clicked() {
+                            start = Some(false);
+                        }
+                    }
                     GameDataOffer::None | GameDataOffer::TooLarge => {
                         if ui.add_enabled(!busy, egui::Button::new("Back up")).clicked() {
                             start = Some(false);
@@ -1201,15 +1355,27 @@ fn show_game_backups(
                 }
             });
             if let Some(include_title_data) = start {
-                app.saves_states.xbox.game_confirm = None;
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let xbox = &mut app.saves_states.xbox;
+                xbox.game_confirm = None;
+                xbox.game_feedback = None;
+                xbox.game_job = Some((sizes.title_id.clone(), name.to_string()));
+                xbox.game_cancel = Some(cancel.clone());
                 app.start_xbox_saves(
                     "Backing up one Xbox game's saves",
                     Job::BackupGame {
                         drive: drive.clone(),
                         title_id: sizes.title_id.clone(),
+                        name: name.to_string(),
                         include_title_data,
+                        cancel,
                     },
                 );
+                if app.saves_states.xbox.job.is_none() {
+                    // It did not start: nothing is under way.
+                    app.saves_states.xbox.game_job = None;
+                    app.saves_states.xbox.game_cancel = None;
+                }
             }
         });
     } else {
@@ -1224,15 +1390,29 @@ fn show_game_backups(
                 .on_hover_text("Keeps a checked copy of every save of this game inside EmuWiz. The drive is only read.")
                 .clicked()
             {
+                app.saves_states.xbox.game_feedback = None;
+                app.saves_states.xbox.game_job = Some((title_id.to_string(), name.to_string()));
                 app.start_xbox_saves(
                     "Measuring one Xbox game's saves",
                     Job::MeasureGame {
                         drive: drive.clone(),
                         title_id: title_id.to_string(),
+                        name: name.to_string(),
                     },
                 );
+                if app.saves_states.xbox.job.is_none() {
+                    app.saves_states.xbox.game_job = None;
+                }
             }
         }
+    }
+    if let Some((ok, message)) = game_feedback_for(&app.saves_states.xbox, title_id) {
+        let color = if ok {
+            theme::success(ui)
+        } else {
+            theme::warning(ui)
+        };
+        ui.colored_label(color, message);
     }
     let backups = match &app.saves_states.xbox.game_backups {
         Some((id, found)) if id.eq_ignore_ascii_case(title_id) && !found.is_empty() => {
@@ -1965,6 +2145,7 @@ mod tests {
             bytes,
             files: 1,
             too_large,
+            damaged: None,
         };
         let (text, offer) = game_backup_plan(&sizes(None));
         assert!(text.starts_with("Every save of Halo: 4 file(s)"), "{text}");
@@ -1983,5 +2164,114 @@ mod tests {
         assert!(text.contains("only the saves are backed up"), "{text}");
         assert!(GAME_BACKUP_NOTE.contains("cannot put it back by itself yet"));
         assert!(!GAME_BACKUP_NOTE.to_lowercase().contains("restore"));
+        let damaged = TitleDataSize {
+            bytes: 0,
+            files: 0,
+            too_large: None,
+            damaged: Some("a file name in the game's folder".into()),
+        };
+        let (text, offer) = game_backup_plan(&sizes(Some(damaged)));
+        assert_eq!(offer, GameDataOffer::Damaged, "saves only, never blocked");
+        assert!(
+            text.contains("could not be read (a file name in the game's folder)")
+                && text.contains("only the saves are backed up"),
+            "{text}"
+        );
+    }
+
+    /// Review of #1235 (B1): backing up one game said so on every Xbox
+    /// game's page, and its confirmation showed on another game's page. Both
+    /// now belong to the game they were made for, and name it.
+    #[test]
+    fn a_game_backup_is_only_shown_on_that_games_page() {
+        use xbox_drive::{GameBackup, GameBackupManifest, GameSizes, TitleDataChoice};
+        let (halo, other) = ("4D530004", "41560017");
+        let mut state = State::default();
+        let sizes = GameSizes {
+            title_id: halo.into(),
+            title_name: Some("Halo".into()),
+            saves_bytes: 20_000,
+            saves_files: 4,
+            title_data: None,
+        };
+        state.game_job = Some((halo.into(), "Halo".into()));
+        let (message, ok) = game_measured(
+            &mut state,
+            halo.into(),
+            "Halo".into(),
+            Ok(("/drives/xbox_hdd.qcow2".into(), sizes)),
+        );
+        assert!(ok && message.contains("Halo"), "{message}");
+        assert!(game_confirm_for(&state, halo).is_some());
+        assert!(
+            game_confirm_for(&state, other).is_none(),
+            "Halo's confirmation is not on another game's page"
+        );
+        let made = GameBackup {
+            folder: "/backups/4D530004/1".into(),
+            manifest: GameBackupManifest {
+                kind: "emuwiz-xbox-game-backup".into(),
+                format: 1,
+                title_id: halo.into(),
+                title_name: Some("Halo".into()),
+                drive: "/drives/xbox_hdd.qcow2".into(),
+                drive_sha256: "0".repeat(64),
+                drive_size_bytes: 1,
+                created_unix_seconds: 1,
+                title_data: TitleDataChoice::NotIncluded,
+                items: Vec::new(),
+            },
+        };
+        state.game_confirm = None;
+        let (message, ok) = game_backed_up(&mut state, halo.into(), "Halo".into(), Ok(made));
+        assert!(
+            ok && message.starts_with("Halo's saves are backed up"),
+            "{message}"
+        );
+        assert_eq!(
+            game_feedback_for(&state, "4d530004"),
+            Some((true, message.as_str()))
+        );
+        assert!(
+            game_feedback_for(&state, other).is_none(),
+            "another game's page never says its saves are backed up"
+        );
+        assert!(
+            state.feedback.is_none(),
+            "not in the feedback every page shows"
+        );
+        assert!(state.game_job.is_none() && state.game_cancel.is_none());
+    }
+
+    /// A single-game measure or backup only reads the drive: if its worker
+    /// stops, the page says the drive was not changed, never "do not start
+    /// xemu".
+    #[test]
+    fn a_game_backup_that_stops_unexpectedly_says_the_drive_was_only_read() {
+        let text = game_stopped_text("Halo", "worker ended");
+        assert!(
+            text.contains("The drive was only read, so it was not changed")
+                && text.contains("no backup was kept")
+                && !text.contains("do not start xemu"),
+            "{text}"
+        );
+    }
+
+    /// Cancel's own words, and a cancelled backup is reported on its game.
+    #[test]
+    fn a_cancelled_game_backup_says_nothing_was_kept() {
+        let mut state = State::default();
+        let (message, ok) = game_backed_up(
+            &mut state,
+            "4D530004".into(),
+            "Halo".into(),
+            Err(xbox_drive::GAME_BACKUP_CANCELLED.into()),
+        );
+        assert!(!ok);
+        assert!(
+            message.contains("No backup was kept") && message.contains("Halo"),
+            "{message}"
+        );
+        assert!(game_feedback_for(&state, "4D530004").is_some());
     }
 }

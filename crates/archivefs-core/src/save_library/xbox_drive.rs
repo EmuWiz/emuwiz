@@ -1235,9 +1235,9 @@ pub fn saves_for_title<'a>(
 
 mod game_backup;
 pub use game_backup::{
-    GAME_BACKUP_FOLDER, GAME_BACKUP_MANIFEST, GameBackup, GameBackupItem, GameBackupManifest,
-    GameSizes, LARGE_TITLE_DATA_BYTES, TitleDataChoice, TitleDataSize, backup_game,
-    game_backup_root_beside, game_backups, measure_game,
+    GAME_BACKUP_CANCELLED, GAME_BACKUP_FOLDER, GAME_BACKUP_MANIFEST, GameBackup, GameBackupItem,
+    GameBackupManifest, GameSizes, LARGE_TITLE_DATA_BYTES, TitleDataChoice, TitleDataSize,
+    backup_game, backup_game_cancellable, game_backup_root_beside, game_backups, measure_game,
 };
 mod whole_drive;
 pub use whole_drive::{

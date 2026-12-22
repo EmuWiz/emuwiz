@@ -22,10 +22,10 @@ use super::{
     DIR_ENTRY, Drive, DriveClosed, Entry, Fatx, MAX_META_BYTES, XboxDriveError, is_hex_id,
     meta_value,
 };
-use crate::save_snapshots::large_file_swap::hash_large_file;
 use crate::save_snapshots::tree_restore::safety::QuiescenceProvider;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The folder, beside the save snapshots, that holds single-game backups.
 pub const GAME_BACKUP_FOLDER: &str = "xbox-game-backups";
@@ -53,6 +53,9 @@ pub struct TitleDataSize {
     pub files: usize,
     /// Why EmuWiz cannot copy it (more than it copies), if so.
     pub too_large: Option<String>,
+    /// Why EmuWiz cannot read it (the folder is damaged), if so. The saves
+    /// are still offered on their own.
+    pub damaged: Option<String>,
 }
 
 impl TitleDataSize {
@@ -265,9 +268,18 @@ pub fn measure_game(image: &Path, title_id: &str) -> Result<GameSizes, XboxDrive
     let mut items = Vec::new();
     tree(&mut drive, &fatx, &udata, "UDATA", &mut items, &mut 0)?;
     let (saves_bytes, saves_files) = bytes_and_files(&items);
-    let title_data = match title_folder(&mut drive, &fatx, "TDATA", title_id)? {
-        None => None,
-        Some(tdata) => {
+    // The game's own data never stops its saves from being backed up: too
+    // large or damaged, it is left out and the reason is shown.
+    let damaged = |error: XboxDriveError| TitleDataSize {
+        bytes: 0,
+        files: 0,
+        too_large: None,
+        damaged: Some(error.to_string()),
+    };
+    let title_data = match title_folder(&mut drive, &fatx, "TDATA", title_id) {
+        Ok(None) => None,
+        Err(error) => Some(damaged(error)),
+        Ok(Some(tdata)) => {
             let mut items = Vec::new();
             Some(
                 match tree(&mut drive, &fatx, &tdata, "TDATA", &mut items, &mut 0) {
@@ -277,6 +289,7 @@ pub fn measure_game(image: &Path, title_id: &str) -> Result<GameSizes, XboxDrive
                             bytes,
                             files,
                             too_large: None,
+                            damaged: None,
                         }
                     }
                     Err(XboxDriveError::TooLarge(what)) => {
@@ -285,9 +298,10 @@ pub fn measure_game(image: &Path, title_id: &str) -> Result<GameSizes, XboxDrive
                             bytes,
                             files,
                             too_large: Some(what),
+                            damaged: None,
                         }
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => damaged(error),
                 },
             )
         }
@@ -323,6 +337,34 @@ pub fn backup_game(
     now_unix_seconds: u64,
     observer: &dyn QuiescenceProvider,
 ) -> Result<GameBackup, String> {
+    backup_game_cancellable(
+        drive,
+        title_id,
+        include_title_data,
+        root,
+        now_unix_seconds,
+        observer,
+        &AtomicBool::new(false),
+    )
+}
+
+/// What a cancelled backup says. Nothing was kept and the drive was only
+/// read.
+pub const GAME_BACKUP_CANCELLED: &str =
+    "Cancelled. No backup was kept, and the drive was not changed.";
+
+/// [`backup_game`], stopped when `cancel` is set: checked between files,
+/// within each file's copy and while the drive and the copies are hashed.
+/// A cancelled backup keeps nothing.
+pub fn backup_game_cancellable(
+    drive: &Path,
+    title_id: &str,
+    include_title_data: bool,
+    root: &Path,
+    now_unix_seconds: u64,
+    observer: &dyn QuiescenceProvider,
+    cancel: &AtomicBool,
+) -> Result<GameBackup, String> {
     if !is_hex_id(title_id, 8) {
         return Err("That is not an Xbox title ID.".into());
     }
@@ -335,8 +377,73 @@ pub fn backup_game(
             root,
             now_unix_seconds,
             &held,
+            cancel,
         )
     })
+}
+
+fn cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed)
+}
+
+/// A file's SHA-256 (lower-case hex) and size, read in pieces so `cancel`
+/// stops a long read (a raw drive can be many gigabytes).
+fn hash_cancellable(path: &Path, cancel: &AtomicBool) -> Result<(String, u64), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut size = 0u64;
+    loop {
+        if cancelled(cancel) {
+            return Err(GAME_BACKUP_CANCELLED.into());
+        }
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((hex(&hash.finalize()), size))
+}
+
+/// Writes through to `out`, refusing once `cancel` is set, so a large
+/// file's copy stops part way.
+struct Cancellable<'a, W> {
+    out: W,
+    cancel: &'a AtomicBool,
+}
+
+impl<W: std::io::Write> std::io::Write for Cancellable<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if cancelled(self.cancel) {
+            return Err(std::io::Error::other(GAME_BACKUP_CANCELLED));
+        }
+        self.out.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Room the backup leaves free on its disk beyond its own files.
+const FREE_SPACE_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuses a backup of `bytes` into `folder` that the disk cannot hold, or
+/// whose free space cannot be read.
+fn room_for(folder: &Path, bytes: u64) -> Result<(), String> {
+    let needed = bytes.saturating_add(FREE_SPACE_MARGIN_BYTES);
+    match super::whole_drive::free_bytes(folder) {
+        Some(free) if free >= needed => Ok(()),
+        Some(free) => Err(format!(
+            "Not enough free space for this backup: it needs {} MB and {} MB is free where EmuWiz keeps backups. Nothing was copied, and the drive was not changed.",
+            needed.div_ceil(1024 * 1024),
+            free / (1024 * 1024)
+        )),
+        None => Err("EmuWiz could not read how much free space there is where it keeps backups, so nothing was copied. The drive was not changed.".into()),
+    }
 }
 
 fn backup_held(
@@ -346,9 +453,9 @@ fn backup_held(
     root: &Path,
     now: u64,
     held: &DriveClosed<'_>,
+    cancel: &AtomicBool,
 ) -> Result<GameBackup, String> {
     let text = |e: XboxDriveError| e.to_string();
-    let before = hash_large_file(image).map_err(|e| e.to_string())?;
     let mut drive = Drive::open(image).map_err(text)?;
     let fatx = Fatx::open(&mut drive).map_err(text)?;
     let udata = title_folder(&mut drive, &fatx, "UDATA", title_id)
@@ -364,6 +471,7 @@ fn backup_held(
     }) {
         return Err("This game has no saves on this drive.".into());
     }
+    let mut areas = vec!["UDATA"];
     let title_data = if include_title_data {
         match title_folder(&mut drive, &fatx, "TDATA", title_id).map_err(text)? {
             None => TitleDataChoice::NoneOnDrive,
@@ -372,6 +480,7 @@ fn backup_held(
                 tree(&mut drive, &fatx, &tdata, "TDATA", &mut more, &mut total).map_err(text)?;
                 under(&mut more, "TDATA", &tdata);
                 items.extend(more);
+                areas.push("TDATA");
                 TitleDataChoice::Included
             }
         }
@@ -382,16 +491,39 @@ fn backup_held(
     let title_upper = title_id.to_ascii_uppercase();
     let game_root = root.join(&title_upper);
     std::fs::create_dir_all(&game_root).map_err(|e| e.to_string())?;
+    // Before anything is copied: the files, plus their manifest.
+    room_for(&game_root, total.saturating_add(1024 * 1024))?;
+    if cancelled(cancel) {
+        return Err(GAME_BACKUP_CANCELLED.into());
+    }
+    let (before_sha, before_size) = hash_cancellable(image, cancel)?;
     let id = format!("{now}-{:09}", nanos());
     let partial = game_root.join(format!(".partial-{id}"));
     let published = game_root.join(&id);
     std::fs::create_dir(&partial).map_err(|e| e.to_string())?;
     let result = (|| -> Result<GameBackupManifest, String> {
+        for area in &areas {
+            std::fs::create_dir(partial.join(area)).map_err(|e| e.to_string())?;
+        }
         let mut recorded = Vec::with_capacity(items.len());
         for item in &items {
+            if cancelled(cancel) {
+                return Err(GAME_BACKUP_CANCELLED.into());
+            }
             let target = partial.join(&item.path);
             if item.entry.directory {
-                std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                // Never merged into a folder already made: two entries
+                // that name the same folder are damage, not one folder.
+                std::fs::create_dir(&target).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!(
+                            "The drive lists {} twice, so it looks damaged; the copy was not kept. The drive was not changed.",
+                            item.path
+                        )
+                    } else {
+                        e.to_string()
+                    }
+                })?;
                 recorded.push(GameBackupItem {
                     path: item.path.clone(),
                     folder: true,
@@ -401,15 +533,31 @@ fn backup_held(
                 });
                 continue;
             }
-            let mut out = std::fs::OpenOptions::new()
+            let file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&target)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!(
+                            "The drive lists {} twice, so it looks damaged; the copy was not kept. The drive was not changed.",
+                            item.path
+                        )
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            let mut out = Cancellable { out: file, cancel };
             let sha = fatx
                 .copy_file(&mut drive, &item.entry, &mut out)
-                .map_err(text)?;
-            out.sync_all().map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    if cancelled(cancel) {
+                        GAME_BACKUP_CANCELLED.to_string()
+                    } else {
+                        text(e)
+                    }
+                })?;
+            out.out.sync_all().map_err(|e| e.to_string())?;
             recorded.push(GameBackupItem {
                 path: item.path.clone(),
                 folder: false,
@@ -422,22 +570,23 @@ fn backup_held(
         if !held.still_closed() {
             return Err("xemu or another program opened the drive while the game's saves were being copied, so the copy was not kept. Close it and back up again.".to_string());
         }
-        let after = hash_large_file(image).map_err(|e| e.to_string())?;
-        if after != before {
+        let (after_sha, after_size) = hash_cancellable(image, cancel)?;
+        if (after_sha.as_str(), after_size) != (before_sha.as_str(), before_size) {
             return Err("The drive changed while the game's saves were being copied, so the copy was not kept. Close xemu and back up again.".to_string());
         }
         // Read every file back before the backup counts.
         for item in recorded.iter().filter(|i| !i.folder) {
             let file = partial.join(&item.path);
-            let back = hash_large_file(&file).map_err(|e| e.to_string())?;
-            if Some(back.sha256.to_ascii_lowercase()) != item.sha256
-                || back.size_bytes != item.size_bytes
-            {
+            let (back, size) = hash_cancellable(&file, cancel)?;
+            if Some(back) != item.sha256 || size != item.size_bytes {
                 return Err(format!(
                     "{} did not read back as it was copied, so the copy was not kept.",
                     item.path
                 ));
             }
+        }
+        if cancelled(cancel) {
+            return Err(GAME_BACKUP_CANCELLED.into());
         }
         let manifest = GameBackupManifest {
             kind: KIND.into(),
@@ -445,8 +594,8 @@ fn backup_held(
             title_id: title_upper.clone(),
             title_name: name.clone(),
             drive: image.to_path_buf(),
-            drive_sha256: before.sha256.clone(),
-            drive_size_bytes: before.size_bytes,
+            drive_sha256: before_sha.clone(),
+            drive_size_bytes: before_size,
             created_unix_seconds: now,
             title_data,
             items: recorded,
