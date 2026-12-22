@@ -22,6 +22,8 @@ pub(super) enum CancelPolicy {
     SafeNow,
     /// The current atomic step finishes first, then it stops at a safe point.
     AfterCurrentStep,
+    /// Stops soon and can be carried on later; what is done is kept.
+    Pause,
     /// Must run to the end to stay consistent.
     NotCancellable,
 }
@@ -31,7 +33,17 @@ impl CancelPolicy {
         match self {
             Self::SafeNow => "Stops right away; nothing is left half done.",
             Self::AfterCurrentStep => "Stops after the current step finishes, at a safe point.",
+            Self::Pause => "Pausing is safe: finished results are kept, and Resume carries on.",
             Self::NotCancellable => "This has to finish to keep your files consistent.",
+        }
+    }
+
+    /// What the button that stops it says.
+    pub(super) fn button(self) -> &'static str {
+        if self == Self::Pause {
+            "Pause"
+        } else {
+            "Cancel"
         }
     }
 }
@@ -124,7 +136,9 @@ impl Job {
     }
     /// The status in words: "Cancelling…" while a stop is pending.
     pub fn status_label(&self) -> &'static str {
-        if self.cancelling() {
+        if self.cancelling() && self.cancel_policy == CancelPolicy::Pause {
+            "Pausing…"
+        } else if self.cancelling() {
             "Cancelling…"
         } else {
             self.phase.label()

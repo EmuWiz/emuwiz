@@ -36,6 +36,7 @@ mod cue_bin_order;
 mod interrupted_import;
 mod multidisc_order;
 mod save_results;
+mod status;
 mod tosec_bulk;
 
 #[test]

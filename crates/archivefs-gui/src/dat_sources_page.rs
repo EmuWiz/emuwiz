@@ -142,6 +142,7 @@ mod pack_check;
 mod platform_corrections_panel;
 mod put_back;
 mod save_result;
+mod status;
 mod tosec_job;
 mod tosec_packs;
 #[cfg(test)]
@@ -768,10 +769,12 @@ pub(crate) struct RunningJobView {
 /// Coarse, privacy-safe state exported to GUI v2's shared Activity surface.
 /// The DAT page remains the owner of execution and detailed progress; this is
 /// deliberately only enough for navigation-independent lifecycle reporting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct DatBackgroundActivity {
     pub(crate) title: &'static str,
     pub(crate) detail: String,
+    /// Raised to stop it, where stopping is safe.
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
 }
 
 impl RunningJobView {
@@ -3599,6 +3602,7 @@ pub(crate) struct DatSourcesPageState {
     managed_statuses: BTreeMap<String, ManagedDatStatusView>,
     managed_job: Option<RunningManagedDatJob>,
     update_all: update_all::Coordinator,
+    status_counts: status::Counter,
     update_health: update_health::Coordinator,
     /// Persisted, user-selected local TOSEC release packs. This is wholly
     /// separate from both the local DAT registry and managed remote sources.
@@ -3988,6 +3992,7 @@ impl DatSourcesPageState {
             managed_action_error: None,
             managed_statuses: BTreeMap::new(),
             managed_job: None,
+            status_counts: Default::default(),
             update_all: update_all::Coordinator {
                 pack_undo_available,
                 attempts: archivefs_core::dat::tosec_release_pack::attempts::load(
@@ -4201,12 +4206,14 @@ impl DatSourcesPageState {
             return Some(DatBackgroundActivity {
                 title: "Updating catalogues",
                 detail: "Checking and updating every catalogue, one at a time.".into(),
+                cancel: None,
             });
         }
         if self.update_health.job.is_some() {
             return Some(DatBackgroundActivity {
                 title: "Checking DAT updates",
                 detail: "Checking installed providers serially; no catalogues are replaced.".into(),
+                cancel: None,
             });
         }
         if let Some(job) = &self.job {
@@ -4216,18 +4223,22 @@ impl DatSourcesPageState {
                     JobKind::Audit => "Rechecking library",
                 },
                 detail: job.latest.clone(),
+                cancel: matches!(job.kind, JobKind::Audit | JobKind::ValidateAll)
+                    .then(|| job.cancel.clone()),
             });
         }
         if let Some(job) = &self.tosec_job {
             return Some(DatBackgroundActivity {
                 title: "Preparing TOSEC catalogues",
                 detail: job.detail.clone(),
+                cancel: job.cancel.clone(),
             });
         }
         if let Some(job) = &self.mame_replacement_job {
             return Some(DatBackgroundActivity {
                 title: "Checking replacement DAT",
                 detail: format!("Validating candidate for {}", job.source_id),
+                cancel: None,
             });
         }
         if let Some(job) = &self.managed_job {
@@ -4241,18 +4252,21 @@ impl DatSourcesPageState {
                     "Checking verification data"
                 },
                 detail: job.source_id.to_string(),
+                cancel: None,
             });
         }
         if self.apply_running {
             return Some(DatBackgroundActivity {
                 title: "Applying verified renames",
                 detail: "Writing the approved transaction and its recovery journal.".to_string(),
+                cancel: None,
             });
         }
         if self.rollback_running || self.resume_running {
             return Some(DatBackgroundActivity {
                 title: "Restoring verification history",
                 detail: "Using the existing transaction journal.".to_string(),
+                cancel: None,
             });
         }
         None
@@ -4596,6 +4610,7 @@ impl DatSourcesPageState {
         }
         changed |= self.poll_managed_dat_job();
         changed |= self.poll_catalogue_check();
+        changed |= self.poll_status_counts();
         changed |= self.poll_no_intro_check();
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
@@ -4616,6 +4631,8 @@ impl DatSourcesPageState {
         let Some(job) = self.job.as_mut() else {
             return changed;
         };
+        // Cancel can also be pressed in Activity.
+        job.cancel_requested |= job.cancel.load(Ordering::Relaxed);
         let mut finished = false;
         let mut arcade_setup_ready = false;
         // Read the clock once per drain pass. Every queued message was produced

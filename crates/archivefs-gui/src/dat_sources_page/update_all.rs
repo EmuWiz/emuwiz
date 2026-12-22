@@ -846,14 +846,13 @@ pub(crate) const LIBRETRO_REDUMP_LINK: &str =
 
 /// Redump game lists are never downloaded automatically (Redump does not
 /// allow it), so they are not counted as automatic sources.
-fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
+pub(super) fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
     row.provider == ManagedDatProvider::RedumpGames
         && redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
             !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
         })
 }
 
-/// The compact catalogue overview at the top of the page.
 /// Each import that did not finish: what, why, and the way on.
 fn show_unfinished_imports(
     ui: &mut egui::Ui,
@@ -902,6 +901,7 @@ fn show_unfinished_imports(
     action
 }
 
+/// The catalogues EmuWiz downloads, the imports and the systems.
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let rows = || {

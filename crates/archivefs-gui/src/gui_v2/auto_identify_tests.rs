@@ -760,3 +760,34 @@ fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     state.note_gaming(None);
     assert!(state.tick(later, ready()));
 }
+
+#[test]
+fn the_shared_status_says_why_identification_waits() {
+    let now = Instant::now();
+    let mut state = State::default();
+    assert_eq!(state.status_part().hold, None);
+    state.waiting_for_other_work = true;
+    assert_eq!(state.status_part().hold, Some(HoldReason::OtherLibraryWork));
+    state.note_gaming(Some("Sonic".into()));
+    assert_eq!(
+        state.status_part().hold,
+        Some(HoldReason::GameRunning {
+            game: "Sonic".into()
+        })
+    );
+    state.identify_anyway(now);
+    assert_ne!(
+        state.status_part().hold,
+        Some(HoldReason::GameRunning {
+            game: "Sonic".into()
+        })
+    );
+    state.stop_for_session();
+    assert_eq!(state.status_part().hold, Some(HoldReason::PausedByYou));
+    state.set_enabled(false, now);
+    assert_eq!(state.status_part().hold, Some(HoldReason::SwitchedOff));
+    assert!(
+        state.status_part().games.is_none(),
+        "not counted is no zero"
+    );
+}

@@ -15,6 +15,9 @@ use archivefs_core::dat::auto_identify::{
 };
 use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
+use archivefs_core::dat::workflow_status::{
+    GameCounts, HoldReason, SystemWithoutCatalogue, Work, WorkKind, systems_without_catalogue,
+};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,6 +148,8 @@ pub(super) struct State {
     /// The collection counted once (see [`CollectionCounts`]); kept while a
     /// newer count is being made so the line never blinks away.
     pub counts: Option<CollectionCounts>,
+    /// The same count as the shared status shows it.
+    status_counts: Option<(GameCounts, Vec<SystemWithoutCatalogue>)>,
     counts_error: Option<String>,
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
     /// Raised by Pause: the count under way gives up.
@@ -186,6 +191,7 @@ impl Default for State {
             beside: None,
             gaming_checked: None,
             counts: None,
+            status_counts: None,
             counts_error: None,
             counts_receiver: None,
             counts_cancel: None,
@@ -445,6 +451,10 @@ impl State {
                 self.counts_receiver = None;
             }
             Ok(Ok(counts)) => {
+                self.status_counts = Some((
+                    GameCounts::from_collection(&counts),
+                    systems_without_catalogue(&counts),
+                ));
                 self.counts = Some(counts);
                 self.counts_error = None;
                 self.counts_receiver = None;
@@ -475,6 +485,54 @@ impl State {
         self.counts_error
             .as_ref()
             .map(|error| format!("The collection could not be counted: {error}"))
+    }
+
+    /// Counts again, when the last count could not be made.
+    pub(super) fn count_again(&mut self) {
+        self.counts_error = None;
+        self.counts_stale = true;
+    }
+
+    /// Its part of the one status that the catalogue page and Activity show.
+    pub(super) fn status_part(&self) -> crate::workflow_status_view::Identification {
+        let work = self.running.as_ref().map(|running| Work {
+            kind: match running.phase {
+                Some(AutoPhase::Recheck) => WorkKind::CheckingSavedResults,
+                _ => WorkKind::IdentifyingGames,
+            },
+            done: running.done,
+            total: (running.planned > 0).then_some(running.planned),
+            at: None,
+            can_cancel: true,
+            stopping: self.pausing(),
+        });
+        let hold = if work.is_some() {
+            None
+        } else if !self.enabled {
+            Some(HoldReason::SwitchedOff)
+        } else if self.stopped_for_session {
+            Some(HoldReason::PausedByYou)
+        } else if let Some(game) = self.held_by_game() {
+            Some(HoldReason::GameRunning { game: game.into() })
+        } else if let Some(why) = &self.problem {
+            Some(HoldReason::TriesAgain { why: why.clone() })
+        } else if self.waiting_for_other_work {
+            Some(HoldReason::OtherLibraryWork)
+        } else {
+            None
+        };
+        let (games, systems) = self.status_counts.clone().unzip();
+        crate::workflow_status_view::Identification {
+            work,
+            hold,
+            games: games.map(|games| GameCounts {
+                checked_now: self.totals.read,
+                newly_verified: self.totals.verified,
+                ..games
+            }),
+            systems_without_catalogue: systems.unwrap_or_default(),
+            unreadable: self.counts_error.is_some(),
+        }
     }
 
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
@@ -1051,6 +1109,17 @@ impl super::App {
     /// with the pass, shows how many games are done, and ends with what
     /// happened. It is display only, so it never holds the pass back.
     fn sync_activity(&mut self) {
+        // "Pause" on the Activity card is the same Pause as everywhere else.
+        if let Some(job) = self.auto_identify.activity_job
+            && self
+                .activity
+                .jobs
+                .get(&job)
+                .is_some_and(|job| job.cancelling())
+            && !self.auto_identify.stopped_for_session
+        {
+            self.auto_identify.stop_for_session();
+        }
         let running = self
             .auto_identify
             .running
@@ -1058,10 +1127,10 @@ impl super::App {
             .map(|running| (running.done, running.planned));
         match (running, self.auto_identify.activity_job) {
             (Some(_), None) => {
-                let id = self.activity.queue(
+                let id = self.activity.queue_with(
                     "Identifying games in the background",
                     super::routes::Route::Section(super::routes::Section::OrganisationFamily),
-                    false,
+                    super::activity::CancelPolicy::Pause,
                 );
                 self.activity.not_library_work(id);
                 self.activity.start(id);
@@ -1075,7 +1144,7 @@ impl super::App {
             (Some((done, planned)), Some(id)) => {
                 if let Some(job) = self.activity.jobs.get_mut(&id) {
                     job.summary = format!(
-                        "{} of {} games. Runs at low priority; pause it from this page.",
+                        "{} of {} games. Runs at low priority.",
                         count(done),
                         count(planned)
                     );

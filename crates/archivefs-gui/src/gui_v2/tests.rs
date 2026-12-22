@@ -5247,6 +5247,7 @@ fn gui_v2_dat_worker_lifecycle_is_reflected_in_activity() {
         Some(crate::dat_sources_page::DatBackgroundActivity {
             title: "Validating DAT",
             detail: "Reading catalogue entries".into(),
+            cancel: None,
         }),
         None,
     );
