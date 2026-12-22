@@ -587,7 +587,7 @@ pub(super) enum PlaySource {
     WillAsk,
     /// A kind of game the shared installation answer does not cover.
     NotCovered,
-    Candidate(archivefs_core::launch::LaunchCandidate),
+    Candidate(Box<archivefs_core::launch::LaunchCandidate>),
 }
 
 impl NativeWorkflows {
@@ -1572,7 +1572,7 @@ impl NativeWorkflows {
             }
             launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
                 match launch_readiness_summary::selected_candidate(plan) {
-                    Some(candidate) => PlaySource::Candidate(candidate.clone()),
+                    Some(candidate) => PlaySource::Candidate(Box::new(candidate.clone())),
                     None => PlaySource::WillAsk,
                 }
             }

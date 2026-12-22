@@ -343,7 +343,7 @@ fn emulator_for(
         PlaySource::NotCovered => emulator_text(&Held::NotCovered),
         PlaySource::Candidate(candidate) => {
             let mut state = held.0.lock().unwrap_or_else(|e| e.into_inner());
-            let want = (game, candidate.clone());
+            let want = (game, (**candidate).clone());
             if state.key.as_ref() != Some(&want) {
                 state.key = Some(want.clone());
                 state.result = None;
