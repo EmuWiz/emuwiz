@@ -297,6 +297,101 @@ fn case_collisions_traversal_prefix_collisions_sidecars_and_ambiguous_slaves_ref
     }
 }
 
+/// The game's slave and `others` more data files.
+fn repackage_with(lab: &mut Lab, others: usize, extra: &[(&str, &[u8])]) {
+    let slave = slave_bytes();
+    let names: Vec<String> = (0..others).map(|n| format!("Nested/room{n:04}")).collect();
+    let mut entries: Vec<(&str, &[u8])> = vec![("Nested/Game.slave", &slave)];
+    entries.extend(names.iter().map(|name| (name.as_str(), name.as_bytes())));
+    entries.extend(extra);
+    lab.repackage(&entries);
+}
+
+#[test]
+fn a_package_with_as_many_files_as_kings_quest_vi_is_prepared_in_full() {
+    let mut lab = Lab::new();
+    repackage_with(&mut lab, 1_518, &[]);
+    let before = std::fs::read(lab.root.path().join("game.lha")).unwrap();
+    let approval = lab.approve();
+    let prepared = prepare_boot(&lab.request, &approval).unwrap();
+    let game = prepared.workspace_path().join("Game/Nested");
+    assert_eq!(std::fs::read_dir(&game).unwrap().count(), 1_519);
+    for n in [0, 511, 512, 1_517] {
+        let name = format!("room{n:04}");
+        assert_eq!(
+            std::fs::read(game.join(&name)).unwrap(),
+            format!("Nested/{name}").as_bytes()
+        );
+    }
+    let workspace = prepared.workspace_path().to_path_buf();
+    drop(prepared);
+    assert!(!workspace.exists());
+    assert_eq!(
+        std::fs::read(lab.root.path().join("game.lha")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn a_package_above_the_limit_says_so_in_words_with_both_numbers() {
+    let mut lab = Lab::new();
+    repackage_with(&mut lab, MAX_MEMBERS_PER_ARCHIVE, &[]);
+    let approval = lab.approve();
+    let Err(message) = prepare_boot(&lab.request, &approval) else {
+        panic!("4,097 files must not start");
+    };
+    assert_eq!(
+        message,
+        "This WHDLoad game cannot be started: the package holds 4,097 files, and the most \
+         EmuWiz can open is 4,096"
+    );
+}
+
+#[test]
+fn a_large_package_with_a_dangerous_path_is_still_refused() {
+    for name in [
+        "Nested/../escape",
+        "Nested/data.uaem",
+        "bad:name",
+        "NESTED/ROOM0600",
+    ] {
+        let mut lab = Lab::new();
+        repackage_with(&mut lab, 700, &[(name, b"x")]);
+        let approval = lab.approve();
+        assert!(prepare_boot(&lab.request, &approval).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_data_file_may_have_brackets_but_the_slave_path_may_not() {
+    let mut lab = Lab::new();
+    repackage_with(&mut lab, 1, &[("Nested/B(6)-Map", b"map")]);
+    let approval = lab.approve();
+    let prepared = prepare_boot(&lab.request, &approval).unwrap();
+    assert_eq!(
+        std::fs::read(prepared.workspace_path().join("Game/Nested/B(6)-Map")).unwrap(),
+        b"map"
+    );
+    lab.manifest.slave_member = "Nes(ted)/Game.slave".into();
+    lab.save();
+    assert!(inspect_boot(&lab.request).is_err());
+}
+
+#[test]
+fn the_boot_template_keeps_its_own_file_limit() {
+    let lab = Lab::new();
+    let mut manifest = lab.manifest.clone();
+    for n in manifest.files.len()..=MAX_TEMPLATE_FILES {
+        manifest.files.push(TemplateFile {
+            path: format!("Boot/Fonts/f{n}"),
+            sha256: "00".repeat(32),
+        });
+    }
+    assert!(template_files(&manifest).is_err());
+    manifest.files.pop();
+    assert!(template_files(&manifest).is_ok());
+}
+
 #[test]
 fn full_slave_path_and_parsed_requirements_must_match() {
     let mut lab = Lab::new();

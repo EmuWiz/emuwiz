@@ -1208,7 +1208,7 @@ impl RarArchiveSource {
         let session = provider.open(path, open_timeout).map_err(rar_open_error)?;
         if session.members.len() > limits.max_members {
             return Err(ArchiveMemberSourceError::RefusedLimits {
-                reason: "member count",
+                reason: super::limits::MEMBER_COUNT,
             });
         }
         Ok(Self {

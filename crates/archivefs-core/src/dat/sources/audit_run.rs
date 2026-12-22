@@ -49,7 +49,9 @@ use super::audit_cache::{AuditCacheConfig, AuditCacheMetrics, AuditHashCache};
 use super::audit_targets::{AuditPopulation, AuditPopulationBasis, AuditTargets, RemoteFiles};
 use super::{DatSourceKind, validation};
 use crate::dat::archive::lha::{LhaError, LhaProvider};
-use crate::dat::archive::limits::{ArchiveLimits, MAX_ARCHIVE_RUN_LOGICAL_BYTES};
+use crate::dat::archive::limits::{
+    ArchiveLimits, MAX_ARCHIVE_RUN_LOGICAL_BYTES, MEMBER_COUNT, too_many_files,
+};
 use crate::dat::archive::rar::{RarArchiveSource, RarError, RarProvider};
 use crate::dat::archive::sevenz::SevenZArchiveSource;
 use crate::dat::archive::zip::ZipArchiveSource;
@@ -2329,7 +2331,7 @@ fn audit_combined_archives(
                     total_members: 0,
                     completion: ArchivePassCompletion::Incomplete {
                         reason: ArchivePassStopReason::SourceError {
-                            detail: format!("{error:?}"),
+                            detail: open_failure(&error),
                         },
                     },
                     members: Vec::new(),
@@ -2654,10 +2656,23 @@ const LHA_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// the same supervised per-member envelope as the optional RAR backend.
 const LHA_MEMBER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Why an archive could not be opened, as the report keeps it.
+fn open_failure(error: &ArchiveMemberSourceError) -> String {
+    match error {
+        ArchiveMemberSourceError::RefusedLimits { reason } if *reason == MEMBER_COUNT => {
+            too_many_files()
+        }
+        other => format!("{other:?}"),
+    }
+}
+
 fn lha_open_error(error: LhaError) -> ArchiveMemberSourceError {
     match error {
         LhaError::Cancelled => ArchiveMemberSourceError::Cancelled,
         LhaError::RefusedLimits { reason } => ArchiveMemberSourceError::RefusedLimits { reason },
+        LhaError::TooManyMembers { .. } => ArchiveMemberSourceError::RefusedLimits {
+            reason: MEMBER_COUNT,
+        },
         LhaError::BackendNotFound | LhaError::Unsupported { .. } => {
             ArchiveMemberSourceError::Unsupported {
                 detail: error.to_string(),
@@ -2824,7 +2839,7 @@ fn audit_archives(
                     total_members: 0,
                     completion: ArchivePassCompletion::Incomplete {
                         reason: ArchivePassStopReason::SourceError {
-                            detail: format!("{error:?}"),
+                            detail: open_failure(&error),
                         },
                     },
                     members: Vec::new(),

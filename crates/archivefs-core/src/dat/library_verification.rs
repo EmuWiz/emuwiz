@@ -1262,7 +1262,7 @@ impl VerificationPreview {
                         )
                     })
                 {
-                    "Archive content was unreadable, unsupported or incompletely inspected".into()
+                    archive_not_read(&archive.completion)
                 } else {
                     MEMBERS_WITHOUT_RESULT.into()
                 }
@@ -1311,6 +1311,18 @@ impl VerificationPreview {
             totals,
             member_hits,
         })
+    }
+}
+
+/// Why an archive has no result, in the words the list of games shows.
+fn archive_not_read(completion: &super::archive::ArchivePassCompletion) -> String {
+    use super::archive::{ArchivePassCompletion, ArchivePassStopReason};
+    let too_many = super::archive::limits::too_many_files();
+    match completion {
+        ArchivePassCompletion::Incomplete {
+            reason: ArchivePassStopReason::SourceError { detail },
+        } if *detail == too_many => too_many,
+        _ => "Archive content was unreadable, unsupported or incompletely inspected".into(),
     }
 }
 
