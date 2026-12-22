@@ -478,9 +478,10 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
         "earlier-23",
         "earlier-35",
         "earlier-47",
+        // In the order of priority: 100, 110 and 111.
+        "own",
         "earlier-60",
         "earlier-61",
-        "own",
     ];
     assert_eq!(stay, expected);
     let new = |n: usize| {
