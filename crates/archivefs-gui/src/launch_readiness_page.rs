@@ -1306,12 +1306,14 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             format!("This multi-disc game cannot be launched safely: {reason}."),
         ));
     }
-    let requests: Vec<TypedLaunchRequest> = plan
-        .candidates
-        .iter()
-        .filter(preferred)
-        .filter_map(|candidate| candidate_launch_request(input, plan, candidate))
-        .collect();
+    let build_requests = || -> Vec<TypedLaunchRequest> {
+        plan.candidates
+            .iter()
+            .filter(preferred)
+            .filter_map(|candidate| candidate_launch_request(input, plan, candidate))
+            .collect()
+    };
+    let mut requests = build_requests();
     // mGBA's offer waits on a one-time Bubblewrap capability check; say so
     // (and keep repainting) rather than showing a generic blocker.
     if requests.is_empty()
@@ -1390,6 +1392,13 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         } else {
             GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
         });
+    }
+    // Each reason branch above asks its adapter again. A one-time check (such
+    // as mGBA's Bubblewrap check) can finish between the first ask and that
+    // one, so a second answer of "ready" matches no branch: ask once more
+    // instead of dropping Play as blocked.
+    if requests.is_empty() {
+        requests = build_requests();
     }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(
