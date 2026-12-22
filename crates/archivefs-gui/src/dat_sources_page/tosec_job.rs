@@ -895,13 +895,18 @@ impl DatSourcesPageState {
     }
 
     /// Whether "Add compatible catalogues automatically" is on.
+    #[cfg(not(test))]
     fn adds_by_itself(&self) -> bool {
-        #[cfg(test)]
-        return self.adds_by_itself;
-        #[cfg(not(test))]
-        archivefs_core::dat::auto_catalogues::default_state_path()
-            .and_then(|path| archivefs_core::dat::auto_catalogues::AutoState::load(&path))
+        use archivefs_core::dat::auto_catalogues::{AutoState, default_state_path};
+        default_state_path()
+            .and_then(|path| AutoState::load(&path))
             .is_ok_and(|state| state.enabled)
+    }
+
+    /// Tests never read the person's settings.
+    #[cfg(test)]
+    fn adds_by_itself(&self) -> bool {
+        self.adds_by_itself
     }
 
     /// One press in the status: prepares the ticked catalogues of an imported

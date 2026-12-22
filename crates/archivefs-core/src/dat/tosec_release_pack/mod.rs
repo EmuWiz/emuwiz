@@ -2422,7 +2422,7 @@ pub fn supersede_pack_registrations(
     };
     let newer = change::ByName::new(list.iter().enumerate().filter_map(|(index, entry)| {
         let (pack, path) = entry.ownership.imported_tosec_release_pack()?;
-        (pack == new_pack_id).then_some((entry.display_name.as_str(), path.as_path(), index))
+        (pack == new_pack_id).then_some((entry.display_name.as_str(), path, index))
     }));
     let mut carry = Vec::new();
     let mut remove = Vec::new();
