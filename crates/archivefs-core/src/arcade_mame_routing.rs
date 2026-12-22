@@ -1744,7 +1744,6 @@ fn probe_arcade_set_traced(
         verdict: block(reason, detail.to_string()),
         bios_evidence: None,
     };
-    let failed = |detail: &str| failed_with(ArcadeBlockReason::CheckFailed, detail);
     let unusable = |detail: &str| failed_with(ArcadeBlockReason::SetFolderNotUsable, detail);
     // A run that never started MAME is told apart from one that ran out of
     // time or was stopped: the cure is different.
