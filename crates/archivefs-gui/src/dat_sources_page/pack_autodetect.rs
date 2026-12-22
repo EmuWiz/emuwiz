@@ -58,6 +58,7 @@ impl DatSourcesPageState {
                     ),
                     None => Default::default(),
                 };
+                note_not_imported(&state_path, &packs_path, &packs);
                 let _ = sender.send((again, packs, reconciled));
             });
         if spawned.is_ok() {
@@ -87,15 +88,18 @@ impl DatSourcesPageState {
                 }
             };
         }
-        if cfg!(test)
-            || self.identity_enrichment_generation == self.pack_reconcile_seen
+        if self.identity_enrichment_generation == self.pack_reconcile_seen
+            // It sets the systems itself, once it knows them.
+            || self.catalogue_check.is_some()
+            // The look at the start sets them too; not both at once.
+            || self.pack_detect.is_some()
             || self.is_busy()
             || self.is_dirty()
         {
             return false;
         }
         self.pack_reconcile_seen = self.identity_enrichment_generation;
-        let Ok(state_path) = auto_catalogues::default_state_path() else {
+        let Some(state_path) = self.automatic_catalogues_path() else {
             return false;
         };
         let database_path = self.database_path.clone();
@@ -184,6 +188,8 @@ impl DatSourcesPageState {
             }
         };
         self.pack_detect = None;
+        // The look at Downloads may have noted one that is not imported yet.
+        self.update_all.attempts = attempts::load(&self.tosec_packs_path);
         let took = self.take_reconciled(&reconciled) | self.import_again(again);
         if self.is_busy() {
             // Try again on the next poll with the same answer.
@@ -201,13 +207,19 @@ impl DatSourcesPageState {
         };
         if again.pack_id.is_some() {
             // Its pack is there; the file it came from is not needed again.
-            let _ = attempts::begin(
+            if let Err(error) = attempts::begin(
                 &self.tosec_packs_path,
                 &again.source,
                 again.file_key.clone(),
                 again.one_step,
                 true,
-            );
+            ) {
+                // As for an import: without a note it would start every time.
+                self.tosec_action_error = Some(format!(
+                    "The catalogues of an imported pack were not prepared by themselves: EmuWiz could not save a note about it ({error})."
+                ));
+                return false;
+            }
             self.update_all.importing = Some(again.source.clone());
             if self.prepare_registered() {
                 // The download is in the list already: never read it again.
@@ -304,16 +316,44 @@ impl DatSourcesPageState {
         }
         let saved = auto_catalogues::default_state_path().and_then(|path| {
             AutoState::update(&path, |fresh| {
-                fresh.packs_seen.extend(keys);
-                fresh.packs_seen.dedup();
-                let excess = fresh.packs_seen.len().saturating_sub(200);
-                fresh.packs_seen.drain(..excess);
+                for list in [&mut fresh.packs_seen, &mut fresh.packs_settled] {
+                    list.extend(keys.iter().cloned());
+                    list.dedup();
+                    let excess = list.len().saturating_sub(200);
+                    list.drain(..excess);
+                }
             })
         });
         if let Err(error) = &saved {
             self.tosec_action_error = Some(error.to_string());
         }
         saved.is_ok()
+    }
+}
+
+/// A TOSEC download that an earlier EmuWiz (up to dev.10.4) began with: it
+/// noted it as dealt with before the import was done, and kept no other note.
+/// When its catalogues are in no pack, that import never finished. It is shown
+/// as not imported yet, once; nothing is imported for it here.
+pub(super) fn note_not_imported(state_path: &Path, packs_path: &Path, found: &[DetectedPack]) {
+    use archivefs_core::dat::tosec_release_pack::load_tosec_packs;
+    let (Ok(state), Ok(packs)) = (AutoState::load(state_path), load_tosec_packs(packs_path)) else {
+        return;
+    };
+    for one in found {
+        let key = one.seen_key();
+        if one.kind != DetectedPackKind::Tosec
+            || !state.packs_seen.contains(&key)
+            || state.packs_settled.contains(&key)
+        {
+            continue;
+        }
+        if !packs.iter().any(|pack| one.is_in(pack))
+            && attempts::not_imported(packs_path, &one.path, key.clone()).is_err()
+        {
+            continue;
+        }
+        let _ = AutoState::update(state_path, |fresh| fresh.packs_settled.push(key));
     }
 }
 

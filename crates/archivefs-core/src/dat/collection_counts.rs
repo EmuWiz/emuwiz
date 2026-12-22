@@ -118,6 +118,8 @@ pub struct CollectionCounts {
     /// Installed extras lists that name games the person has but are not
     /// used for their system yet; a proposal only.
     pub extras: Vec<super::extras_lists::ExtrasProposal>,
+    /// What the last change of the catalogues did, once compared.
+    pub change: Option<super::catalogue_change::ChangeTally>,
 }
 
 impl std::ops::Deref for CollectionCounts {
@@ -180,6 +182,28 @@ pub fn collection_counts_by_game(
     each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
 ) -> Result<CollectionCounts, String> {
     counts_by_game(database_path, inputs, &Default::default(), each)
+}
+
+/// [`collection_counts_unless_stopped`], also compared game by game with what
+/// was verified before the last change of the catalogues. `note` and
+/// `outdated` as in [`catalogue_change`](super::catalogue_change).
+pub fn collection_counts_since_change(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+    note: &Path,
+    outdated: &Path,
+) -> Result<CollectionCounts, String> {
+    let failed = |error: crate::ArchiveFsError| error.to_string();
+    let mut compare =
+        super::catalogue_change::Compare::start(database_path, note).map_err(failed)?;
+    let mut counts = counts_by_game(database_path, inputs, stop, &mut |record, _, one| {
+        if let Some(one) = one {
+            compare.game(record.id, one);
+        }
+    })?;
+    counts.change = compare.finish(outdated).map_err(failed)?;
+    Ok(counts)
 }
 
 fn counts_by_game(

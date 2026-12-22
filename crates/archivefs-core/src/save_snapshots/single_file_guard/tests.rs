@@ -1487,3 +1487,76 @@ fn the_keeping_variant_is_the_plain_undo_when_the_save_was_not_played() {
     assert_eq!(fs::read(&f.save).unwrap(), b"newer progress");
     assert!(!keep(&f).backup_root.exists());
 }
+
+/// Kernel leases off for this thread while it lives (as on a network or
+/// special drive), back on even when the test fails.
+struct NoLeases;
+impl NoLeases {
+    fn new() -> Self {
+        crate::memory_card_inventory::restore_guard::LEASES_DISABLED
+            .with(|disabled| disabled.set(true));
+        Self
+    }
+}
+impl Drop for NoLeases {
+    fn drop(&mut self) {
+        crate::memory_card_inventory::restore_guard::LEASES_DISABLED
+            .with(|disabled| disabled.set(false));
+    }
+}
+
+#[test]
+fn without_leases_a_complete_scan_restores_and_undoes() {
+    // Owner 2026-12-22: on a drive without a trusted lease the strict scan is
+    // all there is. A complete scan (root, a container) that sees RetroArch
+    // closed and nothing holding the save must still restore, keep the
+    // backup and Undo exactly.
+    let _no_leases = NoLeases::new();
+    let f = fixture();
+    let observer = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    let done = restore(&f, &observer).unwrap();
+    assert!(!done.opened_during_restore);
+    assert_eq!(fs::read(&f.save).unwrap(), b"good progress");
+    let receipts =
+        list_single_file_restore_receipts(&options(&f).receipt_root, &options(&f).backup_root);
+    assert_eq!(receipts.len(), 1);
+    undo_single_file_guarded(&receipts[0], StateEmulator::RetroArch, &observer).unwrap();
+    assert_eq!(fs::read(&f.save).unwrap(), b"newer progress");
+}
+
+#[test]
+fn without_leases_an_incomplete_scan_refuses_restore_and_undo() {
+    // The ordinary desktop on such a drive: one process cannot be read, so
+    // neither the restore nor an Undo writes anything.
+    let f = fixture();
+    let closed = proc(f.dir.path(), "closed", &[("10", "bash", b"/bin/bash\0")]);
+    restore(&f, &closed).unwrap();
+    let receipts =
+        list_single_file_restore_receipts(&options(&f).receipt_root, &options(&f).backup_root);
+    let _no_leases = NoLeases::new();
+    let unreadable = proc(f.dir.path(), "ambiguous", &[("15", "bash", b"/bin/bash\0")]);
+    fs::remove_file(f.dir.path().join("ambiguous/15/comm")).unwrap();
+    fs::create_dir(f.dir.path().join("ambiguous/15/comm")).unwrap();
+    assert_eq!(
+        refused(undo_single_file_guarded(
+            &receipts[0],
+            StateEmulator::RetroArch,
+            &unreadable
+        )),
+        SaveRestoreRefusal::EmulatorStateUnknown
+    );
+    assert_eq!(fs::read(&f.save).unwrap(), b"good progress");
+    let fresh = fixture();
+    let unreadable = proc(
+        fresh.dir.path(),
+        "ambiguous",
+        &[("15", "bash", b"/bin/bash\0")],
+    );
+    fs::remove_file(fresh.dir.path().join("ambiguous/15/comm")).unwrap();
+    fs::create_dir(fresh.dir.path().join("ambiguous/15/comm")).unwrap();
+    assert_eq!(
+        refused(restore(&fresh, &unreadable)),
+        SaveRestoreRefusal::EmulatorStateUnknown
+    );
+    assert_eq!(fs::read(&fresh.save).unwrap(), b"newer progress");
+}

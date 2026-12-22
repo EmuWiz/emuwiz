@@ -752,7 +752,7 @@ fn welcome(ui: &mut egui::Ui) -> Option<Action> {
             ui.heading("Welcome to EmuWiz");
             ui.label("EmuWiz helps you understand, preserve, and play a game collection without changing original files unexpectedly.");
             // "›", not "→": egui's default fonts have no arrow glyph and drew a box.
-            ui.label("The usual path is: add a source › scan and inspect › identify releases › review problems › prepare an emulator or a playing library.");
+            ui.label("The usual path is: add your game folder › scan it › let EmuWiz identify the games › look at anything it is unsure about › set up an emulator so you can play.");
             ui.label("Metadata, artwork, cheats, and mods are optional. Preservation keeps what you own; a playing library is a reviewed view arranged for a frontend.");
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.heading("Get started");

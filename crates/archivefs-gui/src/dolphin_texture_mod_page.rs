@@ -173,9 +173,84 @@ pub(crate) struct DolphinTextureModPageState {
     stage: Option<DolphinTextureModStage>,
     builder_name: String,
     builder_version: String,
+    /// The Dolphin folder of the profile shown (its `configuration_path`),
+    /// asked about right before a write: it must be the Dolphin Play uses.
+    profile_folder: Option<PathBuf>,
+    /// The Play-copy refusal an apply worker sends before it stops.
+    play_copy_refusal: Option<Receiver<String>>,
+    /// The last install was refused because the folder is not the Dolphin
+    /// Play uses: the failure offers Emulator Setup.
+    needs_emulator_setup: bool,
+    /// "Open Emulator Setup" was pressed; the host takes it.
+    open_emulator_setup: bool,
+}
+
+/// The check a texture apply worker runs before writing: the folder must be
+/// the one the Dolphin Play starts uses. A refusal is sent on `refusal` and
+/// nothing is written.
+struct PlayCopyCheck {
+    folder: Option<PathBuf>,
+    find: crate::cheats_mods::dolphin::DolphinCheatPlayCopy,
+    refusal: mpsc::Sender<String>,
+}
+
+impl PlayCopyCheck {
+    /// Whether nothing may be written; the refusal is then already sent.
+    fn refuses(&self) -> bool {
+        let checked = match &self.folder {
+            Some(folder) => {
+                crate::cheats_mods::dolphin::writes_into_play_copy(folder, Some(&self.find))
+            }
+            None => Err(crate::emulator_setup::play_copy::changed_sentence(
+                "Dolphin",
+            )),
+        };
+        match checked {
+            Ok(()) => false,
+            Err(refusal) => {
+                let _ = self.refusal.send(refusal);
+                true
+            }
+        }
+    }
 }
 
 impl DolphinTextureModPageState {
+    /// Whether "Open Emulator Setup" was pressed since the last call.
+    pub(crate) fn take_open_emulator_setup(&mut self) -> bool {
+        std::mem::take(&mut self.open_emulator_setup)
+    }
+
+    /// The Play-copy check for the next apply, with `find` asking which
+    /// Dolphin Play uses (`None`: nothing to ask, as in tests).
+    fn play_copy_check(
+        &mut self,
+        find: Option<crate::cheats_mods::dolphin::DolphinCheatPlayCopy>,
+    ) -> Option<PlayCopyCheck> {
+        let find = find?;
+        let (refusal, receiver) = mpsc::channel();
+        self.play_copy_refusal = Some(receiver);
+        self.needs_emulator_setup = false;
+        Some(PlayCopyCheck {
+            folder: self.profile_folder.clone(),
+            find,
+            refusal,
+        })
+    }
+
+    /// The stage after an apply worker stopped without a result: the
+    /// Play-copy refusal when it sent one, otherwise `otherwise`.
+    fn worker_stopped(&mut self, otherwise: &str) -> DolphinTextureModStage {
+        let refused = self
+            .play_copy_refusal
+            .take()
+            .and_then(|receiver| receiver.try_recv().ok());
+        self.needs_emulator_setup = refused.is_some();
+        DolphinTextureModStage::Failed {
+            detail: refused.unwrap_or_else(|| otherwise.to_string()),
+        }
+    }
+
     fn reset(&mut self) {
         self.key = None;
         self.stage = None;
@@ -370,9 +445,10 @@ impl DolphinTextureModPageState {
                     false
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.stage = Some(DolphinTextureModStage::Failed {
-                        detail: "the install worker stopped without reporting a result".to_string(),
-                    });
+                    self.stage =
+                        Some(self.worker_stopped(
+                            "the install worker stopped without reporting a result",
+                        ));
                     true
                 }
             },
@@ -415,11 +491,9 @@ impl DolphinTextureModPageState {
                     false
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.stage = Some(DolphinTextureModStage::Failed {
-                        detail:
-                            "the texture-pack install worker stopped without reporting a result"
-                                .to_string(),
-                    });
+                    self.stage = Some(self.worker_stopped(
+                        "the texture-pack install worker stopped without reporting a result",
+                    ));
                     true
                 }
             },
@@ -563,6 +637,7 @@ pub(crate) fn show_dolphin_texture_mod_panel(
         profile_id: profile.profile_id.clone(),
         verified_game_id: identity.game_id.clone(),
     });
+    state.profile_folder = Some(profile.configuration_path.clone());
 
     match state.stage.take() {
         None => show_idle(ui, state, archive_path, &identity, &destination_root),
@@ -765,10 +840,25 @@ pub(crate) fn show_dolphin_texture_mod_panel(
                 &detail,
                 widgets::StatusTone::Blocked,
             );
+            // Not the Dolphin Play uses: choosing happens in Emulator Setup.
+            if state.needs_emulator_setup
+                && widgets::action_button(
+                    ui,
+                    crate::emulator_setup::play_copy::OPEN_SETUP,
+                    widgets::ActionStyle::Primary,
+                    true,
+                )
+                .clicked()
+            {
+                state.open_emulator_setup = true;
+            }
             if widgets::action_button(ui, "Try again", widgets::ActionStyle::Secondary, true)
                 .clicked()
             {
                 state.stage = None;
+                state.needs_emulator_setup = false;
+            } else {
+                state.stage = Some(DolphinTextureModStage::Failed { detail });
             }
         }
     }
@@ -1426,7 +1516,13 @@ fn show_pack_confirmation(
     if cancel {
         state.stage = None;
     } else if confirm {
-        state.stage = Some(spawn_pack_apply(plan, destination_root.to_path_buf()));
+        let check =
+            state.play_copy_check(crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder());
+        state.stage = Some(spawn_pack_apply(
+            plan,
+            destination_root.to_path_buf(),
+            check,
+        ));
     } else {
         state.stage = Some(DolphinTextureModStage::PackConfirmationPending { plan });
     }
@@ -1435,9 +1531,14 @@ fn show_pack_confirmation(
 fn spawn_pack_apply(
     plan: SharedTransactionPlan,
     destination_root: PathBuf,
+    check: Option<PlayCopyCheck>,
 ) -> DolphinTextureModStage {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
+        // Only into the Dolphin Play uses, asked right before writing.
+        if check.as_ref().is_some_and(PlayCopyCheck::refuses) {
+            return;
+        }
         let result = (|| -> Result<DolphinTexturePackApplyResult, String> {
             let history_root = default_shared_history_root().map_err(|error| error.detail)?;
             let backup_root = default_shared_backup_root().map_err(|error| error.detail)?;
@@ -1589,15 +1690,25 @@ fn show_confirmation(
     }
     if confirm {
         let destination_root = destination_root.to_path_buf();
-        state.stage = Some(spawn_apply(plan, destination_root));
+        let check =
+            state.play_copy_check(crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder());
+        state.stage = Some(spawn_apply(plan, destination_root, check));
     } else {
         state.stage = Some(DolphinTextureModStage::ConfirmationPending { plan });
     }
 }
 
-fn spawn_apply(plan: SharedTransactionPlan, destination_root: PathBuf) -> DolphinTextureModStage {
+fn spawn_apply(
+    plan: SharedTransactionPlan,
+    destination_root: PathBuf,
+    check: Option<PlayCopyCheck>,
+) -> DolphinTextureModStage {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
+        // Only into the Dolphin Play uses, asked right before writing.
+        if check.as_ref().is_some_and(PlayCopyCheck::refuses) {
+            return;
+        }
         let result = (|| -> Result<SharedApplyResult, String> {
             let history_root = default_shared_history_root().map_err(|error| error.detail)?;
             let backup_root = default_shared_backup_root().map_err(|error| error.detail)?;

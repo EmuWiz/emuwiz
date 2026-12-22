@@ -1202,23 +1202,7 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         retroarch,
         retroarch_scanned,
         standalone_scans_complete,
-        dolphin,
-        pcsx2,
         duckstation,
-        ppsspp,
-        rpcs3,
-        xemu,
-        xenia,
-        melonds,
-        cemu,
-        flycast,
-        xroar,
-        azahar,
-        vita3k,
-        vice,
-        amiga_whdload,
-        #[cfg(target_os = "linux")]
-        shadps4,
         ..
     } = input
     else {
@@ -1322,178 +1306,14 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             format!("This multi-disc game cannot be launched safely: {reason}."),
         ));
     }
-    let requests: Vec<TypedLaunchRequest> = plan
-        .candidates
-        .iter()
-        .filter(preferred)
-        .filter_map(|candidate| {
-            if let Some(request) = flycast.as_ref().and_then(|c| c.request(plan, candidate)) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Flycast(request),
-                ));
-            }
-            // Direct Dreamcast CHD/CDI: click-time re-verification in
-            // `flycast::DirectRequest::execute`.
-            if let Some(Ok(request)) = flycast::direct_offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Flycast(request),
-                ));
-            }
-            if let Some(request) = mame_software::offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::MameSoftware(request),
-                ));
-            }
-            if let Some(request) = vice.as_ref().and_then(|c| c.request(plan, candidate)) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Vice(request),
-                ));
-            }
-            if let Some(request) = xroar
-                .as_ref()
-                .and_then(|context| context.request(plan, candidate))
-            {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::XRoar(request),
-                ));
-            }
-            // Same request, preflight and spawn as the Gold panel's DeSmuME
-            // offer; an unready or refused offer simply falls through to the
-            // ordinary blocker below.
-            if let Some(Ok(request)) = desmume::offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Desmume(request),
-                ));
-            }
-            // Same request, fresh content-hash recheck, preflight and spawn
-            // as the Gold panel's SameBoy offer.
-            if let Some(Ok(request)) = sameboy::offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::SameBoy(request),
-                ));
-            }
-            // mGBA, RMG and Stella: the same Gold-panel requests (click-time
-            // rediscovery, content and identity recheck, Core preflight and spawn).
-            if let Some(Ok(request)) = mgba::offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Mgba(request),
-                ));
-            }
-            if let Some(Ok(request)) = rmg::offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Rmg(request),
-                ));
-            }
-            if let Some(Ok(request)) = stella::offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Stella(request),
-                ));
-            }
-            // Hatari for a catalogue-verified Atari ST disk: click-time
-            // identity re-derivation, profile/TOS rediscovery, Core preflight
-            // and the isolated session (see `hatari`).
-            if let Some(Ok(request)) = hatari::offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Hatari(request),
-                ));
-            }
-            // Atari800: click-time setup, firmware and disk recheck, then
-            // Core's sandboxed disposable session.
-            // Play starts it only as the chosen route or the sole ready one.
-            // When the other routes are merely tied, nothing is preferred and
-            // every candidate reaches this point: native Atari800 must then
-            // wait for the person's choice like the rest, never win by default.
-            #[cfg(target_os = "linux")]
-            if matches!(
-                candidate.preference,
-                CandidatePreference::Remembered | CandidatePreference::SoleEligible
-            ) && let Some(Ok(request)) = atari800::offer_for(plan, candidate)
-            {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Atari800(request),
-                ));
-            }
-            // Native Caprice32: the same opt-in rule. RetroArch's cap32 route
-            // keeps Play; native starts only when chosen or the sole route.
-            #[cfg(target_os = "linux")]
-            if matches!(
-                candidate.preference,
-                CandidatePreference::Remembered | CandidatePreference::SoleEligible
-            ) && let Some(Ok(request)) = caprice32::offer_for(plan, candidate)
-            {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Caprice32(request),
-                ));
-            }
-            // Snes9x: the same click-time rediscovery, content and identity
-            // recheck, Core preflight and spawn as the Gold panel's offer.
-            if let Some(Ok(request)) = snes9x::offer_for(plan, candidate) {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Snes9x(request),
-                ));
-            }
-            // Native Mesen 2 (NES/FDS): opt-in like Atari800. Play starts it
-            // only as the chosen route or the sole ready one, never in place
-            // of another working route. Click time rediscovers the profile,
-            // re-reads the recorded version check and hashes the program.
-            if matches!(
-                candidate.preference,
-                CandidatePreference::Remembered | CandidatePreference::SoleEligible
-            ) && let Some(Ok(request)) = mesen::offer_for(plan, candidate)
-            {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Mesen(request),
-                ));
-            }
-            if let Some(request) = azahar
-                .as_ref()
-                .and_then(|context| context.request(plan, candidate))
-            {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Azahar(request),
-                ));
-            }
-            if let Some(request) = vita3k
-                .as_ref()
-                .and_then(|context| context.request(plan, candidate))
-            {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Vita3k(request),
-                ));
-            }
-            if let Some(request) = cemu
-                .as_ref()
-                .and_then(|context| context.request(plan, candidate))
-            {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::Cemu(request),
-                ));
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(request) = shadps4
-                .as_ref()
-                .and_then(|snapshot| snapshot.request(candidate))
-            {
-                return Some(TypedLaunchRequest::Standalone(
-                    StandaloneLaunchRequest::ShadPs4(request),
-                ));
-            }
-            typed_launch_request(
-                plan,
-                candidate,
-                retroarch.as_ref(),
-                dolphin.as_ref(),
-                pcsx2.as_ref(),
-                duckstation.as_ref(),
-                ppsspp.as_ref(),
-                rpcs3.as_ref(),
-                xemu.as_ref(),
-                xenia.as_ref(),
-                melonds.as_ref(),
-                amiga_whdload.as_ref(),
-            )
-        })
-        .collect();
+    let build_requests = || -> Vec<TypedLaunchRequest> {
+        plan.candidates
+            .iter()
+            .filter(preferred)
+            .filter_map(|candidate| candidate_launch_request(input, plan, candidate))
+            .collect()
+    };
+    let mut requests = build_requests();
     // mGBA's offer waits on a one-time Bubblewrap capability check; say so
     // (and keep repainting) rather than showing a generic blocker.
     if requests.is_empty()
@@ -1501,8 +1321,17 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
     {
         return GamerPlayAction::BlockedTyped(blocker);
     }
+    // Set when an adapter asked again below now answers "ready": its one-time
+    // check finished after the requests were built (see the rebuild below).
+    let mut answered_ready = false;
     if requests.is_empty() {
         for candidate in plan.candidates.iter().filter(preferred) {
+            answered_ready |= matches!(flycast::direct_offer_for(plan, candidate), Some(Ok(_)));
+            #[cfg(target_os = "linux")]
+            {
+                answered_ready |= matches!(atari800::offer_for(plan, candidate), Some(Ok(_)))
+                    || matches!(caprice32::offer_for(plan, candidate), Some(Ok(_)));
+            }
             match mgba::offer_for(plan, candidate) {
                 Some(Err(reason)) if mgba::is_checking(&reason) => {
                     return GamerPlayAction::BlockedTyped(GamerBlocker::new(
@@ -1518,6 +1347,7 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
                         reason,
                     ));
                 }
+                Some(Ok(_)) => answered_ready = true,
                 _ => {}
             }
         }
@@ -1572,6 +1402,14 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         } else {
             GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
         });
+    }
+    // Each reason branch above asks its adapter again. A one-time check (such
+    // as mGBA's Bubblewrap check) can finish between the first ask and that
+    // one, so a second answer of "ready" matches no branch: ask once more
+    // instead of dropping Play as blocked. Only then: Play is worked out every
+    // frame, so a game with no route is not built twice per frame.
+    if requests.is_empty() && answered_ready {
+        requests = build_requests();
     }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(
@@ -1632,6 +1470,209 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         blocker.detail = reason.clone();
     }
     GamerPlayAction::BlockedTyped(blocker)
+}
+
+/// The launch request one candidate of `plan` gives, through each adapter's
+/// own request or offer. It is the one per-candidate dispatch: Play
+/// (`gamer_play_action_now`) asks it of the plan on screen, and the "Use
+/// once" / "Choose" / "Play once using …" gate (`launchable_if_chosen`) asks
+/// it of the plan as it would be once that candidate is chosen, so the two
+/// never disagree. `input` supplies only the discovered emulator contexts;
+/// its own plan is not read here.
+fn candidate_launch_request(
+    input: &LaunchReadinessInput,
+    plan: &LaunchPlan,
+    candidate: &LaunchCandidate,
+) -> Option<TypedLaunchRequest> {
+    let LaunchReadinessInput::Plan {
+        retroarch,
+        dolphin,
+        pcsx2,
+        duckstation,
+        ppsspp,
+        rpcs3,
+        xemu,
+        xenia,
+        melonds,
+        cemu,
+        flycast,
+        xroar,
+        azahar,
+        vita3k,
+        vice,
+        amiga_whdload,
+        #[cfg(target_os = "linux")]
+        shadps4,
+        ..
+    } = input
+    else {
+        return None;
+    };
+    if let Some(request) = flycast.as_ref().and_then(|c| c.request(plan, candidate)) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Flycast(request),
+        ));
+    }
+    // Direct Dreamcast CHD/CDI: click-time re-verification in
+    // `flycast::DirectRequest::execute`.
+    if let Some(Ok(request)) = flycast::direct_offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Flycast(request),
+        ));
+    }
+    if let Some(request) = mame_software::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::MameSoftware(request),
+        ));
+    }
+    if let Some(request) = vice.as_ref().and_then(|c| c.request(plan, candidate)) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Vice(request),
+        ));
+    }
+    if let Some(request) = xroar
+        .as_ref()
+        .and_then(|context| context.request(plan, candidate))
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::XRoar(request),
+        ));
+    }
+    // Same request, preflight and spawn as the Gold panel's DeSmuME
+    // offer; an unready or refused offer simply falls through to the
+    // ordinary blocker below.
+    if let Some(Ok(request)) = desmume::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Desmume(request),
+        ));
+    }
+    // Same request, fresh content-hash recheck, preflight and spawn
+    // as the Gold panel's SameBoy offer.
+    if let Some(Ok(request)) = sameboy::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::SameBoy(request),
+        ));
+    }
+    // mGBA, RMG and Stella: the same Gold-panel requests (click-time
+    // rediscovery, content and identity recheck, Core preflight and spawn).
+    if let Some(Ok(request)) = mgba::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Mgba(request),
+        ));
+    }
+    if let Some(Ok(request)) = rmg::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Rmg(request),
+        ));
+    }
+    if let Some(Ok(request)) = stella::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Stella(request),
+        ));
+    }
+    // Hatari for a catalogue-verified Atari ST disk: click-time
+    // identity re-derivation, profile/TOS rediscovery, Core preflight
+    // and the isolated session (see `hatari`).
+    if let Some(Ok(request)) = hatari::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Hatari(request),
+        ));
+    }
+    // Atari800: click-time setup, firmware and disk recheck, then
+    // Core's sandboxed disposable session.
+    // Play starts it only as the chosen route or the sole ready one.
+    // When the other routes are merely tied, nothing is preferred and
+    // every candidate reaches this point: native Atari800 must then
+    // wait for the person's choice like the rest, never win by default.
+    #[cfg(target_os = "linux")]
+    if matches!(
+        candidate.preference,
+        CandidatePreference::Remembered | CandidatePreference::SoleEligible
+    ) && let Some(Ok(request)) = atari800::offer_for(plan, candidate)
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Atari800(request),
+        ));
+    }
+    // Native Caprice32: the same opt-in rule. RetroArch's cap32 route
+    // keeps Play; native starts only when chosen or the sole route.
+    #[cfg(target_os = "linux")]
+    if matches!(
+        candidate.preference,
+        CandidatePreference::Remembered | CandidatePreference::SoleEligible
+    ) && let Some(Ok(request)) = caprice32::offer_for(plan, candidate)
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Caprice32(request),
+        ));
+    }
+    // Snes9x: the same click-time rediscovery, content and identity
+    // recheck, Core preflight and spawn as the Gold panel's offer.
+    if let Some(Ok(request)) = snes9x::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Snes9x(request),
+        ));
+    }
+    // Native Mesen 2 (NES/FDS): opt-in like Atari800. Play starts it
+    // only as the chosen route or the sole ready one, never in place
+    // of another working route. Click time rediscovers the profile,
+    // re-reads the recorded version check and hashes the program.
+    if matches!(
+        candidate.preference,
+        CandidatePreference::Remembered | CandidatePreference::SoleEligible
+    ) && let Some(Ok(request)) = mesen::offer_for(plan, candidate)
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Mesen(request),
+        ));
+    }
+    if let Some(request) = azahar
+        .as_ref()
+        .and_then(|context| context.request(plan, candidate))
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Azahar(request),
+        ));
+    }
+    if let Some(request) = vita3k
+        .as_ref()
+        .and_then(|context| context.request(plan, candidate))
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Vita3k(request),
+        ));
+    }
+    if let Some(request) = cemu
+        .as_ref()
+        .and_then(|context| context.request(plan, candidate))
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Cemu(request),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(request) = shadps4
+        .as_ref()
+        .and_then(|snapshot| snapshot.request(candidate))
+    {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::ShadPs4(request),
+        ));
+    }
+    typed_launch_request(
+        plan,
+        candidate,
+        retroarch.as_ref(),
+        dolphin.as_ref(),
+        pcsx2.as_ref(),
+        duckstation.as_ref(),
+        ppsspp.as_ref(),
+        rpcs3.as_ref(),
+        xemu.as_ref(),
+        xenia.as_ref(),
+        melonds.as_ref(),
+        amiga_whdload.as_ref(),
+    )
 }
 
 #[derive(Clone)]
@@ -1914,6 +1955,26 @@ enum StandaloneLaunchStage {
     Failed(String),
 }
 
+/// The longest a start waits for the held-answer check (it reads the set, its
+/// parent and BIOS sets and the program, which may be on a drive that hangs).
+const HELD_ANSWER_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs `work` on a helper thread and waits at most `limit` for its result.
+/// A hung `work` is left behind on its own thread; the caller gets `None`.
+fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        // A background worker like the one that starts the launch: anything on
+        // this path that asks the storage gate gets a bounded answer, never the
+        // window thread's "not known yet".
+        let _ = sender.send(crate::storage_gate::waiting(work));
+    });
+    receiver.recv_timeout(limit).ok()
+}
+
 /// On a launch's own worker: the file readiness knew is still that file.
 fn still_as_checked(promise: Option<&media_checks::Promise>) -> Result<(), String> {
     match promise {
@@ -2062,6 +2123,9 @@ impl StandaloneLaunchState {
         thread::spawn(move || {
             let result = crate::storage_gate::before_launch(&storage)
                 .and_then(|()| prepare())
+                // The panel has just checked the set for itself, so the held
+                // answer is not consulted here (`StandaloneLaunchState::start`
+                // does that for an ordinary Play).
                 .and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
             let _ = sender.send(result);
         });
@@ -2072,6 +2136,8 @@ impl StandaloneLaunchState {
         ));
     }
 
+    /// (Only the Playing Library panel starts this, and it checks the set for
+    /// itself just before, so no held answer is consulted here either.)
     /// As [`Self::start_mame_revalidated`], but starts MAME through the core's
     /// per-launch cheat runtime with the user's explicit selection. The core
     /// re-reads and re-validates the native cheat file; any refusal stops the
@@ -2370,6 +2436,24 @@ impl StandaloneLaunchState {
             // wrap it in quotes and escape them.
             let result = still_as_checked(promise.as_ref())
                 .and_then(|()| crate::storage_gate::before_launch(&storage))
+                // On this worker, right before MAME starts: the answer the
+                // window held must still describe the set, the parent and
+                // BIOS sets and the MAME program as they are now.
+                .and_then(|()| match &request {
+                    StandaloneLaunchRequest::Mame(mame) => {
+                        let (executable, set) =
+                            (mame.expected_executable.clone(), mame.selected_content.clone());
+                        // A drive that stopped answering must not hold every
+                        // launch: the check gets a limited time.
+                        within(HELD_ANSWER_CHECK_LIMIT, move || {
+                            crate::arcade_mame_probe::still_holds(&executable, &set)
+                        })
+                        .unwrap_or_else(|| {
+                            Err("The drive with this game's files isn't answering. Nothing was started.".into())
+                        })
+                    }
+                    _ => Ok(()),
+                })
                 .and_then(|()| request.execute());
             let _ = sender.send(result);
         });
@@ -3786,6 +3870,28 @@ impl RetroArchLaunchState {
             .into_iter()
             .chain(self.tracked_cheat_tracking_warning())
             .chain(self.tracked_game_boy_bank1_notes())
+            .chain(self.tracked_kept_folder_notes())
+            .collect()
+    }
+
+    /// A folder the game stored files in was kept, not deleted: where it is
+    /// (and, if it is still in the temporary area, that a restart empties
+    /// it). Said once the launch has ended.
+    fn tracked_kept_folder_notes(&self) -> Vec<CheatTrackingNote> {
+        use archivefs_core::launch::cheat_runtime::KEPT_FOLDER_NOTE_START;
+        let Some((_, RetroArchLaunchStage::ExitedCheats { session, .. })) = self.tracked.as_ref()
+        else {
+            return Vec::new();
+        };
+        session
+            .receipt()
+            .notes
+            .iter()
+            .filter(|text| text.starts_with(KEPT_FOLDER_NOTE_START))
+            .map(|text| CheatTrackingNote {
+                text: text.clone(),
+                attention: true,
+            })
             .collect()
     }
 
@@ -4116,6 +4222,11 @@ impl DolphinLaunchState {
             let roots = crate::storage_gate::before_launch_io(&request.selected_content_path)
                 .and_then(|()| {
                     DolphinLocalDiscoveryRoots::from_environment()
+                        .map(|mut roots| {
+                            // GUI tests never read the saved choices.
+                            roots.follow_choice = !cfg!(test);
+                            roots
+                        })
                         .map_err(|error| std::io::Error::other(error.to_string()))
                 });
             let result = match roots {
@@ -5451,6 +5562,7 @@ pub(crate) fn show_launch_readiness_panel(
             if !(dos && plan.candidates.is_empty())
                 && show_plan(
                     ui,
+                    input,
                     plan,
                     retroarch.as_ref(),
                     dolphin.as_ref(),
@@ -5492,6 +5604,7 @@ pub(crate) fn show_launch_readiness_panel(
 #[allow(clippy::too_many_arguments)]
 fn show_plan(
     ui: &mut egui::Ui,
+    input: &LaunchReadinessInput,
     plan: &LaunchPlan,
     retroarch: Option<&RetroArchLaunchContext>,
     dolphin: Option<&DolphinLaunchContext>,
@@ -5611,6 +5724,7 @@ fn show_plan(
         ui.add_space(6.0);
         open_doctor |= show_candidate(
             ui,
+            input,
             plan,
             candidate,
             retroarch,
@@ -6669,8 +6783,12 @@ fn mame_launch_request(
                 {
                     return Err(crate::arcade_mame_probe::blocker_for(&probe));
                 }
+                // No resolution means MAME gave no answer: never launched.
+                let Some(resolution) = probe.resolution.clone() else {
+                    return Err(crate::arcade_mame_probe::blocker_for(&probe));
+                };
                 (
-                    probe.resolution.clone(),
+                    resolution,
                     probe.extra_rompaths.clone(),
                     probe.bios_evidence.clone(),
                 )
@@ -6847,6 +6965,74 @@ fn block_mame_candidate(plan: &mut LaunchPlan, index: usize, blockers: Vec<Launc
         .iter()
         .filter(|candidate| candidate.readiness == LaunchReadiness::Blocked)
         .count();
+}
+
+/// Whether choosing `candidate` once would give a real Launch request
+/// through the very dispatch Play uses ([`candidate_launch_request`]): the
+/// check behind "Use once" and "Choose" on the Launch page and "Play once
+/// using …" on a held game's card.
+fn launchable_if_chosen(
+    input: &LaunchReadinessInput,
+    plan: &LaunchPlan,
+    candidate: &LaunchCandidate,
+) -> bool {
+    request_if_chosen(input, plan, candidate).is_some()
+}
+
+/// The launch request `candidate` gives once chosen, judged on the plan as
+/// it would be then (`plan_if_chosen`), so a hold warning on the held plan
+/// never refuses the stand-in. A RetroArch route needs the RetroArch that
+/// discovery found.
+fn request_if_chosen(
+    input: &LaunchReadinessInput,
+    plan: &LaunchPlan,
+    candidate: &LaunchCandidate,
+) -> Option<TypedLaunchRequest> {
+    // A RetroArch request can be built with no discovered RetroArch (Play's
+    // preflight looks for it again), but with none found there is no
+    // RetroArch to start: such a route is never offered to choose or to
+    // play once.
+    if matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+        && !matches!(
+            input,
+            LaunchReadinessInput::Plan {
+                retroarch: Some(_),
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let chosen_plan = launch_choice::plan_if_chosen(plan, candidate)?;
+    let chosen = chosen_plan
+        .candidates
+        .iter()
+        .find(|chosen| chosen.target == candidate.target)?;
+    candidate_launch_request(input, &chosen_plan, chosen)
+}
+
+/// What "Play once using …" on a held card starts for `candidate`: the
+/// launch request choosing it once gives, or `None` when it can't be chosen
+/// or gives none.
+#[must_use]
+pub(crate) fn request_once(
+    input: &LaunchReadinessInput,
+    candidate: &LaunchCandidate,
+) -> Option<TypedLaunchRequest> {
+    let LaunchReadinessInput::Plan { plan, .. } = input else {
+        return None;
+    };
+    if !archivefs_core::launch::launch_choice::is_choosable(plan, candidate) {
+        return None;
+    }
+    request_if_chosen(input, plan, candidate)
+}
+
+/// Whether "Play once using …" on a held card can really start `candidate`
+/// once ([`request_once`]).
+#[must_use]
+pub(crate) fn launchable_once(input: &LaunchReadinessInput, candidate: &LaunchCandidate) -> bool {
+    request_once(input, candidate).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7253,6 +7439,7 @@ fn gamer_blocker_for_plan(
 #[allow(clippy::too_many_arguments)]
 fn show_candidate(
     ui: &mut egui::Ui,
+    input: &LaunchReadinessInput,
     plan: &LaunchPlan,
     candidate: &LaunchCandidate,
     retroarch: Option<&RetroArchLaunchContext>,
@@ -7363,43 +7550,15 @@ fn show_candidate(
             .color(theme::muted(ui)),
         );
         // Offer a choice only where choosing would produce a real Launch
-        // request through the very gate the Launch buttons use.
-        if archivefs_core::launch::launch_choice::is_choosable(plan, candidate) {
-            let launchable_if_chosen =
-                launch_choice::plan_if_chosen(plan, candidate).is_some_and(|chosen_plan| {
-                    chosen_plan
-                        .candidates
-                        .iter()
-                        .find(|chosen| chosen.target == candidate.target)
-                        .is_some_and(|chosen| {
-                            typed_launch_request(
-                                &chosen_plan,
-                                chosen,
-                                retroarch,
-                                dolphin,
-                                pcsx2,
-                                duckstation,
-                                ppsspp,
-                                rpcs3,
-                                xemu,
-                                xenia,
-                                melonds,
-                                amiga_whdload,
-                            )
-                            .is_some()
-                                || atari800_launchable(&chosen_plan, chosen)
-                                || caprice32_launchable(&chosen_plan, chosen)
-                        })
-                });
-            if let Some(choice) = launch_choice::show_controls(
-                ui,
-                plan,
-                candidate,
-                launch_choices,
-                launchable_if_chosen,
-            ) {
-                *choice_action = Some(choice);
-            }
+        // request through the very gate the Launch buttons use. An emulator
+        // that can't be chosen for this game says why ("Can't be chosen for
+        // this game" and its reason), so no one picks it blind.
+        let launchable = archivefs_core::launch::launch_choice::is_choosable(plan, candidate)
+            && launchable_if_chosen(input, plan, candidate);
+        if let Some(choice) =
+            launch_choice::show_controls(ui, plan, candidate, launch_choices, launchable)
+        {
+            *choice_action = Some(choice);
         }
 
         show_launch_recipe(
@@ -7618,6 +7777,7 @@ fn melonds_exit_line(report: &archivefs_core::launch::process_spawn::ProcessExit
 
 /// Whether choosing native Caprice32 would produce a real launch request,
 /// for the emulator chooser's own "can this be chosen" gate.
+#[cfg(test)]
 fn caprice32_launchable(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -7632,6 +7792,7 @@ fn caprice32_launchable(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool 
 
 /// Whether choosing native Atari800 would produce a real launch request, for
 /// the emulator chooser's own "can this be chosen" gate.
+#[cfg(test)]
 fn atari800_launchable(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -8858,6 +9019,8 @@ fn detail_label(ui: &mut egui::Ui, label: &str, value: &str) {
     });
 }
 
+#[cfg(test)]
+mod mame_start_tests;
 #[cfg(test)]
 mod melonds_tests;
 #[cfg(test)]

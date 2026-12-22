@@ -121,24 +121,42 @@ fn executable(path: &Path) -> bool {
 const RMG_EXECUTABLE_NAME: &str = "RMG";
 
 fn candidate_executables(roots: &RmgProfileDiscoveryRoots) -> Vec<RmgExecutable> {
-    let mut paths: Vec<(PathBuf, RmgInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .take(RMG_MAX_EXPLICIT_EXECUTABLES)
-        .cloned()
-        .map(|p| (p, RmgInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, RmgInstallationType)> = Vec::new();
     if let Some(path_env) = &roots.path_env {
         for dir in env::split_paths(path_env) {
             paths.push((dir.join(RMG_EXECUTABLE_NAME), RmgInstallationType::Native));
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "RMG",
+        &roots.explicit_executables[..roots
+            .explicit_executables
+            .len()
+            .min(RMG_MAX_EXPLICIT_EXECUTABLES)],
+        &paths,
+        RmgInstallationType::Explicit,
+        // The ordinary profile is the one on `PATH`; without `PATH` there is
+        // only the `Explicit` profile, so a chosen program found nowhere
+        // else belongs to it.
+        if roots.path_env.is_some() {
+            RmgInstallationType::Native
+        } else {
+            RmgInstallationType::Explicit
+        },
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);
-    paths
+    paths.retain(|(p, _)| executable(p));
+    // The program the player chose in Emulator Setup is the only one offered;
+    // a chosen program that has gone offers none (another copy on `PATH`
+    // never stands in for it). See
+    // [`crate::emulator_install_choice::prefer_chosen`].
+    crate::emulator_install_choice::prefer_chosen("RMG", paths, |entry| entry.0.as_path())
         .into_iter()
-        .filter(|(p, _)| executable(p))
         .map(|(path, installation_type)| RmgExecutable {
             version: roots
                 .known_version_outputs
@@ -304,6 +322,46 @@ mod tests {
         assert!(native.eligible);
         assert_eq!(native.executable_candidates[0].path, exe);
         assert!(resolve_rmg_native_launch_binding(native).is_ok());
+    }
+
+    /// The RMG page (Play's launch) never uses a native RMG for a chosen
+    /// Flatpak: nothing binds until another copy is chosen.
+    #[test]
+    fn a_chosen_flatpak_never_binds_the_native_rmg() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join(RMG_EXECUTABLE_NAME);
+        fs::write(&exe, b"x").unwrap();
+        #[cfg(unix)]
+        mark_exec(&exe);
+        let roots = RmgProfileDiscoveryRoots {
+            explicit_executables: Vec::new(),
+            path_env: Some(dir.path().as_os_str().to_owned()),
+            known_version_outputs: std::collections::BTreeMap::new(),
+        };
+        set_in_memory_for_test(
+            "RMG",
+            Some(Choice::Flatpak {
+                app_id: "com.github.Rosalie241.RMG".into(),
+            }),
+        );
+        let flatpak = discover_rmg_profiles(&roots);
+        set_in_memory_for_test("RMG", None);
+        let unchosen = discover_rmg_profiles(&roots);
+        assert!(
+            flatpak
+                .profiles
+                .iter()
+                .all(|profile| resolve_rmg_native_launch_binding(profile).is_err()),
+            "{flatpak:?}"
+        );
+        assert!(
+            unchosen
+                .profiles
+                .iter()
+                .any(|profile| resolve_rmg_native_launch_binding(profile).is_ok())
+        );
     }
 
     #[test]

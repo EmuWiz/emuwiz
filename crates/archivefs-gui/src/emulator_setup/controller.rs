@@ -334,6 +334,19 @@ impl ArchiveFsApp {
                 emulator,
                 path,
             )) => {
+                // Browse chooses that program, as "Use this installation"
+                // does: the shared choice every page and Play read, and the
+                // program setting.
+                if let Some(choice_id) = program_choice_id(emulator) {
+                    self.emulator_readiness
+                        .note_xemu_drive_before_choice(choice_id);
+                    crate::emulator_install_choice::set(
+                        choice_id,
+                        Some(crate::emulator_install_choice::Choice::Path { path: path.clone() }),
+                    );
+                    self.emulator_readiness
+                        .installation_choice_changed(choice_id);
+                }
                 self.emulator_readiness.choose_program(emulator, Some(path));
                 #[cfg(target_os = "linux")]
                 if emulator == crate::emulator_setup_overrides::OverridableEmulator::ShadPs4 {
@@ -353,6 +366,16 @@ impl ArchiveFsApp {
                 self.start_doctor_scan(context.clone());
             }
             Some(emulator_setup_page::EmulatorSetupAction::ResetExecutableOverride(emulator)) => {
+                // Clear also forgets the saved choice (only the choices file;
+                // nothing is uninstalled). A choices file that can't be read
+                // is left alone: Emulator Setup already says so.
+                if let Some(choice_id) = program_choice_id(emulator) {
+                    self.emulator_readiness
+                        .note_xemu_drive_before_choice(choice_id);
+                    let _ = crate::emulator_install_choice::forget(choice_id);
+                    self.emulator_readiness
+                        .installation_choice_changed(choice_id);
+                }
                 self.emulator_readiness.choose_program(emulator, None);
                 #[cfg(target_os = "linux")]
                 if emulator == crate::emulator_setup_overrides::OverridableEmulator::ShadPs4 {
@@ -1359,15 +1382,29 @@ impl ArchiveFsApp {
             .map(|workflow| workflow.dolphin_explicit_root.trim().to_string())
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
+        // Cheats go only into the Dolphin Play starts: its folder (an
+        // AppImage's `User/` folder too) is added, every other folder is
+        // marked as not Play's copy. Asked here (tests set it per thread).
+        let find_play_copy = crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder();
         thread::spawn(move || {
+            let play = find_play_copy.map(|find| find());
             let result = DolphinProfileDiscoveryRoots::from_environment().map(|mut roots| {
                 if let Some(explicit_root) = explicit_root {
                     roots.explicit_configuration_roots.push(explicit_root);
                 }
+                roots.play_copy = play
+                    .as_ref()
+                    .and_then(crate::cheats_mods::dolphin::play_copy_folders);
                 roots
             });
             let result = result
                 .and_then(|roots| discover_dolphin_profiles(&roots))
+                .map(|mut discovery| {
+                    if let Some(play) = &play {
+                        crate::cheats_mods::dolphin::keep_only_play_copy(&mut discovery, play);
+                    }
+                    discovery
+                })
                 .map_err(|error| error.to_string());
             let _ = sender.send(result);
             context.request_repaint();
@@ -1469,7 +1506,9 @@ impl ArchiveFsApp {
             let result =
                 archivefs_core::patch_manager::DolphinLocalDiscoveryRoots::from_environment()
                     .map_err(|error| error.to_string())
-                    .map(|roots| {
+                    .map(|mut roots| {
+                        // GUI tests never read the saved choices.
+                        roots.follow_choice = !cfg!(test);
                         let discovery =
                             archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
                         DolphinLocalProfilesReady { discovery, roots }
@@ -2274,6 +2313,18 @@ pub(crate) fn managed_redump_bios_evidence(
 /// Returns an empty vec whenever no such validated install exists, so
 /// feeding it into `ProfileDiscoveryRoots` is a no-op on any machine that
 /// does not have one - launch readiness there is byte-for-byte unchanged.
+/// The id the shared installation choice is saved under for an emulator
+/// whose program setting Browse and Clear change (the saved file keys it in
+/// lower case, as its adapter id). xemu too: Play follows its saved choice,
+/// so Browse must choose the program it names there as well.
+fn program_choice_id(
+    emulator: crate::emulator_setup_overrides::OverridableEmulator,
+) -> Option<&'static str> {
+    emulator
+        .supports_executable_override()
+        .then_some(emulator.adapter_id())
+}
+
 pub(crate) fn managed_appimage_explicit_executables(
     installations: &[LinuxEmulatorInstallationEvidence],
     emulator: &str,

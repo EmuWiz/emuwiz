@@ -29,7 +29,17 @@ pub const PCSX2: KnownEmulator = KnownEmulator {
     id: "PCSX2",
     appimage_stems: &["pcsx2"],
     flatpak_ids: &["net.pcsx2.PCSX2"],
-    portable_markers: &["portable.ini", "portable.txt"],
+    // None beside an AppImage: PCSX2 looks for portable.ini/portable.txt
+    // only in the folder of its own running binary (`EmuFolders::AppRoot`,
+    // from `/proc/self/exe`), which for an AppImage is inside the image, so
+    // a marker beside the `.AppImage` file is never read and the AppImage
+    // keeps its data in `$XDG_CONFIG_HOME/PCSX2` like a native install.
+    // PCSX2 af128f3b810607ba3484184508bb4266e05be809, pcsx2/Pcsx2Config.cpp
+    // (`ShouldUsePortableMode`, `SetAppRoot`) and common/FileSystem.cpp
+    // (`GetProgramPath`); confirmed by a real start (PANTHEON, 2026-12-22).
+    // A native `pcsx2-qt` with a marker beside it is held instead
+    // (`PortableMarkerConflict`).
+    portable_markers: &[],
 };
 pub const DUCKSTATION: KnownEmulator = KnownEmulator {
     id: "DuckStation",
@@ -338,6 +348,29 @@ pub fn flatpak_binary(roots: &KnownInstallRoots) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
+/// The folders portable copies of `def` keep their data in: the folder of
+/// each AppImage in `found` (found at a known place) or `chosen` (the
+/// program chosen in Emulator Setup, wherever it is) with a portable marker
+/// beside it. The rule that types such an AppImage portable, so a chosen
+/// portable copy always has its own settings folder, never the ordinary
+/// one or the Flatpak's.
+#[must_use]
+pub fn portable_roots(def: &KnownEmulator, found: &[PathBuf], chosen: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = found
+        .iter()
+        .chain(chosen)
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
+                && portable_marker_beside(def, path).is_some()
+        })
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 /// A portable-mode marker file beside `executable`, if the emulator has one.
 #[must_use]
 pub fn portable_marker_beside(def: &KnownEmulator, executable: &Path) -> Option<PathBuf> {
@@ -372,6 +405,60 @@ pub fn flatpak_wrapper_app_id(path: &Path) -> Option<&'static str> {
         .flat_map(|def| def.flatpak_ids.iter())
         .find(|id| text.contains(*id))
         .copied()
+}
+
+/// Whether the Flatpak `app_id` is installed for this person or system-wide
+/// (its deployment's metadata file). Names and `stat` only; nothing is run.
+#[must_use]
+pub fn flatpak_installed(app_id: &str, roots: &KnownInstallRoots) -> bool {
+    valid_flatpak_app_id(app_id)
+        && [&roots.user_data, &roots.system_data].iter().any(|base| {
+            regular_file(
+                &base
+                    .join("flatpak/app")
+                    .join(app_id)
+                    .join("current/active/metadata"),
+            )
+        })
+}
+
+/// Whether the program at `path` is the Flatpak `app_id` itself: its export
+/// (`…/exports/bin/<id>`, or a deployment's `…/export/bin/<id>`), or a small
+/// script that only runs `flatpak run … <id>`. Nothing is run.
+#[must_use]
+pub fn flatpak_program_matches(path: &Path, app_id: &str) -> bool {
+    if !valid_flatpak_app_id(app_id) {
+        return false;
+    }
+    let exported = path.file_name().and_then(|name| name.to_str()) == Some(app_id)
+        && path.parent().is_some_and(|parent| {
+            parent.ends_with("exports/bin") || parent.ends_with("export/bin")
+        });
+    exported || script_runs_flatpak(path, app_id)
+}
+
+fn script_runs_flatpak(path: &Path, app_id: &str) -> bool {
+    use std::io::Read;
+    if !regular_file(path) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let read = fs::File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut bytes))
+        .is_ok();
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    read && text.starts_with("#!") && text.contains("flatpak run") && names_whole(text, app_id)
+}
+
+/// Whether `text` names `id` on its own, not as part of a longer id.
+fn names_whole(text: &str, id: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    text.match_indices(id).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + id.len()..].chars().next().is_some_and(part)
+    })
 }
 
 /// Validates an AppImage path for launching directly.

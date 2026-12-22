@@ -47,7 +47,14 @@ pub fn dolphin_launch_profiles(
                 firmware: FirmwareReadiness::NotRequired,
             }
         })
-        .collect();
+        .collect::<Vec<StandaloneProfileInput>>();
+    // With nothing of Dolphin able to start, a chosen copy that has gone (or
+    // choices that cannot be read) is explained once, on Dolphin's own entry,
+    // by Emulator Setup's chosen-copy sentence instead of "not the copy you
+    // chose" on every settings folder.
+    if !inputs.iter().any(|input| input.eligible) {
+        unavailable.retain(|(_, refusal)| refusal.kind != DolphinLaunchBlockerKind::NotChosenCopy);
+    }
     DolphinLaunchProfiles {
         inputs,
         unavailable,
@@ -104,6 +111,9 @@ fn message(refusal: &DolphinLaunchBlocker) -> String {
         | K::EnvironmentOverridePresent
         | K::PortableOrLegacyLayoutConflict => {
             "Dolphin would not use this settings folder, so EmuWiz cannot start it from here."
+        }
+        K::NotChosenCopy => {
+            "This isn't the copy of Dolphin you chose in Emulator Setup, so EmuWiz doesn't start it."
         }
     };
     format!("{summary} Detail: {}", refusal.detail)

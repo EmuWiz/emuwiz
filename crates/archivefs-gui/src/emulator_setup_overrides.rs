@@ -206,7 +206,11 @@ impl EmulatorPathOverrides {
         }
     }
 
-    fn set_executable_in_memory(&mut self, emulator: OverridableEmulator, value: Option<PathBuf>) {
+    pub(crate) fn set_executable_in_memory(
+        &mut self,
+        emulator: OverridableEmulator,
+        value: Option<PathBuf>,
+    ) {
         match emulator {
             OverridableEmulator::Mame => self.mame_executable = value,
             OverridableEmulator::ShadPs4 => self.shadps4_executable = value,
@@ -238,6 +242,13 @@ impl EmulatorPathOverrides {
             OverridableEmulator::Xemu => self.xemu_configuration_folder = value,
             OverridableEmulator::Dolphin => self.dolphin_configuration_folder = value,
         }
+    }
+
+    /// An override held in memory only, for tests: nothing is written, so
+    /// a test never touches the person's saved settings.
+    #[cfg(test)]
+    pub(crate) fn set_executable_for_test(&mut self, emulator: OverridableEmulator, path: PathBuf) {
+        self.set_executable_in_memory(emulator, Some(path));
     }
 
     /// Persists (or, for `None`, clears) an executable override, updating

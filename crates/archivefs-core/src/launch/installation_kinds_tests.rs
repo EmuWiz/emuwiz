@@ -50,7 +50,7 @@ struct Machine {
 }
 
 /// DuckStation: portable AppImage + plain AppImage, no native.
-/// PCSX2: portable AppImage + Flatpak. PPSSPP: Flatpak + wrapper script.
+/// PCSX2: AppImage (a marker beside it, which PCSX2 never reads) + Flatpak. PPSSPP: Flatpak + wrapper script.
 /// melonDS: AppImage. A `flatpak` program is on PATH.
 fn machine() -> Machine {
     let dir = tempfile::tempdir().unwrap();
@@ -73,6 +73,8 @@ fn machine() -> Machine {
     exe(&home.join("Applications/PCSX2/PCSX2.AppImage"));
     write(&home.join("Applications/PCSX2/portable.ini"), b"");
     write(&home.join("Applications/PCSX2/inis/PCSX2.ini"), b"[UI]\n");
+    // What the AppImage really uses: PCSX2 never reads the marker beside it.
+    write(&home.join(".config/PCSX2/inis/PCSX2.ini"), b"[UI]\n");
     flatpak_app(&home, "net.pcsx2.PCSX2");
     write(
         &home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2/inis/PCSX2.ini"),
@@ -140,7 +142,9 @@ fn machine() -> Machine {
             documents_home: home.join("Documents"),
             flatpak_system_root: dir.path().join("var/lib/flatpak"),
             appimage_directory: None,
-            portable_configuration_roots: portable("PCSX2"),
+            // As discovery gives them: PCSX2 never reads a marker beside an
+            // AppImage, so its folder is no settings root.
+            portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
             path_override: Some(vec![bin.clone(), home.join(".local/bin")]),
         },
@@ -189,6 +193,7 @@ fn machine() -> Machine {
             appimage_directory: None,
             dolphin_emu_userpath_override: None,
             path_override: Some(vec![bin.clone(), home.join(".local/bin")]),
+            follow_choice: false,
         },
         rpcs3: crate::patch_manager::Rpcs3ProfileDiscoveryRoots {
             home: home.clone(),
@@ -322,8 +327,12 @@ fn portable_appimages_bind_to_their_own_directory_and_plain_ones_to_the_default_
     );
 }
 
+/// The owner's PCSX2: an AppImage with an empty `portable.ini` beside it
+/// and the Flatpak. PCSX2 reads a portable marker only beside its own binary
+/// inside the image, so the AppImage uses `~/.config/PCSX2` like a native
+/// install; the folder beside it is no settings folder and is left as it is.
 #[test]
-fn pcsx2_flatpak_and_portable_appimage_each_get_their_own_binding() {
+fn pcsx2_flatpak_and_appimage_with_a_marker_beside_it_each_get_their_own_binding() {
     let m = machine();
     let roots = &m.roots.pcsx2;
     let profiles = discover_pcsx2_profiles(roots).unwrap().profiles;
@@ -337,18 +346,26 @@ fn pcsx2_flatpak_and_portable_appimage_each_get_their_own_binding() {
         LaunchInstallation::flatpak("net.pcsx2.PCSX2").unwrap()
     );
     assert!(binding.executable.ends_with("bin/flatpak"));
-    let portable = profiles
+    assert!(
+        !profiles
+            .iter()
+            .any(|p| p.installation_type == Pcsx2InstallationType::Portable),
+        "no portable PCSX2 profile from a marker beside an AppImage"
+    );
+    let native = profiles
         .iter()
-        .find(|p| p.installation_type == Pcsx2InstallationType::Portable && p.eligible)
+        .find(|p| p.installation_type == Pcsx2InstallationType::Native && p.eligible)
         .unwrap();
-    let binding = resolve_pcsx2_native_launch_binding(portable, roots).unwrap();
+    assert_eq!(native.configuration_path, m.home.join(".config/PCSX2"));
+    let binding = resolve_pcsx2_native_launch_binding(native, roots).unwrap();
     assert!(
         binding
             .executable
             .ends_with("Applications/PCSX2/PCSX2.AppImage")
     );
-    // The portable marker is only recorded: it is still there, untouched.
+    // The marker and the old folder beside the AppImage are untouched.
     assert!(m.home.join("Applications/PCSX2/portable.ini").is_file());
+    assert!(m.home.join("Applications/PCSX2/inis/PCSX2.ini").is_file());
 }
 
 #[test]
@@ -381,7 +398,8 @@ fn a_flatpak_wrapper_script_is_not_a_native_emulator_and_the_real_flatpak_is_bou
 #[test]
 fn a_detected_but_unbindable_install_is_distinct_from_ready_and_from_missing() {
     let m = machine();
-    // A third PCSX2 AppImage with no portable marker and no default profile.
+    // A third PCSX2 AppImage: with the first it makes two programs for the one
+    // default profile, so Play cannot tell which one is meant.
     exe(&m.home.join("Applications/emulators/PCSX2-v9.AppImage"));
     let a = assess(&m.roots);
     let binding = appimage(m.home.join("Applications/emulators/PCSX2-v9.AppImage"));

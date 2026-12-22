@@ -396,6 +396,32 @@ fn a_chosen_xemu_kvm_is_play_s_program_with_its_own_drive_and_eeprom() {
     );
 }
 
+/// Without a game, the xemu Play starts is Play's own pick from the roots
+/// and remembered profile the caller builds as Play does: the program chosen
+/// in Setup is the one copy, with its own drive; a remembered copy that can
+/// no longer start is refused in Play's words, never replaced by another.
+#[test]
+fn a_panel_without_a_game_gets_play_s_own_xemu_pick() {
+    let _guard = test_guard();
+    let mut xbox = xbox();
+    set_in_memory_for_test("xemu", None);
+    // As the GUI's xemu_launch_roots builds them for a chosen program.
+    xbox.roots.explicit_executables = vec![xbox.kvm.clone()];
+    let facts = exact(super::xemu_play_uses(&xbox.roots, None));
+    assert_eq!(facts.program, xbox.kvm);
+    assert!(facts.save_folders.contains(&SaveFolder {
+        kind: SaveFolderKind::DriveImage,
+        path: xbox.kvm_drive.clone(),
+    }));
+    match super::xemu_play_uses(&xbox.roots, Some("not-there")) {
+        PlayInstallation::Gone { emulator, what } => {
+            assert_eq!(emulator, "xemu");
+            assert!(what.contains("cannot be started"), "{what}");
+        }
+        other => panic!("a remembered copy that cannot start is Gone, not {other:?}"),
+    }
+}
+
 #[test]
 fn the_standard_appimage_link_beside_xemu_kvm_is_never_picked_in_its_place() {
     let _guard = test_guard();
@@ -495,4 +521,284 @@ fn play_s_pcsx2_roots_carry_the_managed_appimage_core_and_pages_share() {
     let without = pcsx2_play_roots(&[]).expect("roots");
     assert_eq!(with_managed.explicit_executables, vec![managed]);
     assert!(without.explicit_executables.is_empty());
+}
+
+/// The xemu Play starts with Emulator Setup's choice, from roots built as
+/// Play builds them (the chosen program as the one explicit program).
+fn play_answer(xbox: &Xbox, choice: Option<Choice>) -> PlayInstallation {
+    set_in_memory_for_test("xemu", choice);
+    let mut roots = xbox.roots.clone();
+    roots.explicit_executables = crate::emulator_install_choice::chosen_programs("xemu");
+    let answer = super::xemu_play_uses(&roots, None);
+    set_in_memory_for_test("xemu", None);
+    answer
+}
+
+/// xemu-kvm, an AppImage and the Flatpak all installed, plus another `xemu`
+/// in ~/.local/bin: each choice starts exactly that copy, with its own
+/// settings folder, drive and EEPROM, and never another one.
+#[test]
+fn each_chosen_xemu_is_the_one_play_starts_and_never_another() {
+    let _guard = test_guard();
+    let xbox = xbox();
+    let home = xbox.roots.home.clone();
+    let appimage = home.join("Applications/Xemu/Xemu.AppImage");
+    let other = program(home.join(".local/bin/xemu"));
+    let native = home.join(".local/share/xemu/xemu");
+    let flatpak_folder = home.join(".var/app/app.xemu.xemu/data/xemu/xemu");
+    let has = |facts: &PlayInstallationFacts, kind, path: PathBuf| {
+        facts.save_folders.contains(&SaveFolder { kind, path })
+    };
+
+    // Nothing chosen: two programs share the native settings folder, so
+    // Play would not guess between them there.
+    set_in_memory_for_test("xemu", None);
+    assert!(matches!(
+        xemu(&xemu_profile(&xbox, false), &xbox.roots),
+        PlayInstallation::Ambiguous { .. }
+    ));
+
+    for chosen in [&xbox.kvm, &appimage] {
+        let facts = exact(play_answer(
+            &xbox,
+            Some(Choice::Path {
+                path: chosen.clone(),
+            }),
+        ));
+        assert_eq!(&facts.program, chosen);
+        assert_ne!(facts.program, other);
+        assert_eq!(facts.settings_folder, native);
+        assert!(has(
+            &facts,
+            SaveFolderKind::DriveImage,
+            xbox.kvm_drive.clone()
+        ));
+        assert!(has(
+            &facts,
+            SaveFolderKind::Eeprom,
+            native.join("eeprom.bin")
+        ));
+        assert!(!has(
+            &facts,
+            SaveFolderKind::DriveImage,
+            xbox.flatpak_drive.clone()
+        ));
+    }
+    let appimage_facts = exact(play_answer(
+        &xbox,
+        Some(Choice::Path {
+            path: appimage.clone(),
+        }),
+    ));
+    assert!(matches!(
+        appimage_facts.launch,
+        LaunchInstallation::AppImage { .. }
+    ));
+
+    // The Flatpak: never a program on this computer. Exact only where this
+    // machine has a real `flatpak` launcher; otherwise nothing starts.
+    match play_answer(
+        &xbox,
+        Some(Choice::Flatpak {
+            app_id: "app.xemu.xemu".into(),
+        }),
+    ) {
+        PlayInstallation::Exact(facts) => {
+            assert_eq!(
+                facts.launch,
+                LaunchInstallation::Flatpak {
+                    app_id: "app.xemu.xemu".into()
+                }
+            );
+            assert_eq!(facts.settings_folder, flatpak_folder);
+            assert!(has(
+                &facts,
+                SaveFolderKind::DriveImage,
+                xbox.flatpak_drive.clone()
+            ));
+            assert!(has(
+                &facts,
+                SaveFolderKind::Eeprom,
+                flatpak_folder.join("eeprom.bin")
+            ));
+        }
+        PlayInstallation::Gone { .. } => {}
+        other => panic!("a chosen Flatpak never answers with another copy: {other:?}"),
+    }
+
+    // A chosen program refuses the Flatpak in its own words, whatever
+    // launcher this machine has.
+    set_in_memory_for_test(
+        "xemu",
+        Some(Choice::Path {
+            path: xbox.kvm.clone(),
+        }),
+    );
+    let flatpak_profile = crate::patch_manager::discover_xemu_profiles(&xbox.roots)
+        .profiles
+        .into_iter()
+        .find(|p| p.installation_type == crate::patch_manager::XemuInstallationType::FlatpakUser)
+        .unwrap();
+    let refused = crate::patch_manager::resolve_xemu_native_launch_binding(&flatpak_profile);
+    set_in_memory_for_test("xemu", None);
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|blocker| blocker.detail.contains("another xemu is chosen")),
+        "{refused:?}"
+    );
+}
+
+/// The chosen copy is gone, or is the Flatpak that has never been opened (no
+/// settings yet), or the Flatpak was removed: Play starts nothing, and
+/// never xemu-kvm or the AppImage in its place. The other copies are still
+/// listed with their own drives, so their saves stay visible.
+#[test]
+fn a_chosen_xemu_that_cannot_start_starts_nothing_and_every_drive_stays_listed() {
+    let _guard = test_guard();
+    let xbox = xbox();
+    let home = xbox.roots.home.clone();
+    let flatpak_folder = home.join(".var/app/app.xemu.xemu/data/xemu/xemu");
+    let gone = Choice::Path {
+        path: home.join("Applications/xemu-kvm-old"),
+    };
+    let flatpak = Choice::Flatpak {
+        app_id: "app.xemu.xemu".into(),
+    };
+    let not_exact = |answer: PlayInstallation| {
+        assert!(
+            !matches!(&answer, PlayInstallation::Exact(facts) if facts.program == xbox.kvm),
+            "{answer:?}"
+        );
+        assert!(
+            !matches!(&answer, PlayInstallation::Exact(facts) if facts.launch == LaunchInstallation::Native),
+            "{answer:?}"
+        );
+    };
+    not_exact(play_answer(&xbox, Some(gone.clone())));
+    // The Flatpak's settings folder taken away (never opened): only the
+    // Flatpak's own settings could be used, and there are none.
+    fs::rename(&flatpak_folder, home.join("flatpak-settings-aside")).unwrap();
+    let unopened = play_answer(&xbox, Some(flatpak.clone()));
+    assert!(
+        matches!(unopened, PlayInstallation::Gone { .. }),
+        "{unopened:?}"
+    );
+    fs::rename(home.join("flatpak-settings-aside"), &flatpak_folder).unwrap();
+    // The Flatpak removed: no program on this computer starts in its place.
+    fs::remove_dir_all(home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
+    not_exact(play_answer(&xbox, Some(flatpak.clone())));
+
+    // Saves: with the Flatpak chosen, xemu-kvm's copy (which Play does not
+    // use) is still listed, with its own drive and EEPROM.
+    set_in_memory_for_test("xemu", Some(flatpak));
+    let installs = crate::launch::xemu_installs(&xbox.roots, None);
+    set_in_memory_for_test("xemu", None);
+    let kvm = installs
+        .iter()
+        .find(|install| install.programs == [xbox.kvm.clone()])
+        .expect("xemu-kvm's copy is still listed");
+    assert_eq!(kvm.drive.as_deref(), Some(xbox.kvm_drive.as_path()));
+    assert!(kvm.eeprom.is_some());
+    assert!(!kvm.flatpak);
+}
+
+/// A chosen xemu-kvm gives Play exactly the settings file, drive and EEPROM
+/// it used for that program before choices were followed (the program
+/// passed as the one explicit program, nothing chosen): never another
+/// folder, which would show an empty drive.
+#[test]
+fn a_chosen_xemu_kvm_keeps_the_settings_drive_and_eeprom_it_had_before() {
+    let _guard = test_guard();
+    let xbox = xbox();
+    let mut roots = xbox.roots.clone();
+    roots.explicit_executables = vec![xbox.kvm.clone()];
+    set_in_memory_for_test("xemu", None);
+    let before = exact(super::xemu_play_uses(&roots, None));
+    set_in_memory_for_test(
+        "xemu",
+        Some(Choice::Path {
+            path: xbox.kvm.clone(),
+        }),
+    );
+    let after = exact(super::xemu_play_uses(&roots, None));
+    set_in_memory_for_test("xemu", None);
+    assert_eq!(after.program, xbox.kvm);
+    assert_eq!(after.profile_id, before.profile_id);
+    assert_eq!(after.settings_folder, before.settings_folder);
+    assert_eq!(after.config_file, before.config_file);
+    assert_eq!(after.save_folders, before.save_folders);
+    assert!(after.save_folders.contains(&SaveFolder {
+        kind: SaveFolderKind::DriveImage,
+        path: xbox.kvm_drive.clone(),
+    }));
+    assert!(
+        after
+            .save_folders
+            .iter()
+            .any(|folder| folder.kind == SaveFolderKind::Eeprom)
+    );
+}
+
+/// Saves lists every xemu settings folder that names a drive, however many
+/// programs use it: with the Flatpak chosen and two native programs (no
+/// single one starts the native folder) the native drive is still listed,
+/// with both programs; with the only native program gone it is listed with
+/// none. Starting and binding keep their exactly-one rule.
+#[test]
+fn every_xemu_drive_is_listed_whatever_the_number_of_programs() {
+    let _guard = test_guard();
+    let xbox = xbox();
+    let bin = xbox.roots.home.join("bin");
+    let second = program(bin.join("xemu"));
+    let mut roots = xbox.roots.clone();
+    roots.path_override = Some(vec![bin]);
+    let native = |installs: &[crate::launch::XemuInstall]| {
+        installs
+            .iter()
+            .find(|install| install.drive.as_deref() == Some(xbox.kvm_drive.as_path()))
+            .cloned()
+    };
+    set_in_memory_for_test(
+        "xemu",
+        Some(Choice::Flatpak {
+            app_id: "app.xemu.xemu".into(),
+        }),
+    );
+    let two = crate::launch::xemu_installs(&roots, None);
+    set_in_memory_for_test("xemu", None);
+    let listed = native(&two).expect("the native drive is listed");
+    let mut programs = listed.programs.clone();
+    programs.sort();
+    let mut expected = vec![xbox.kvm.clone(), second.clone()];
+    expected.sort();
+    assert_eq!(programs, expected);
+    assert!(!listed.flatpak);
+    assert!(
+        two.iter()
+            .any(|install| install.drive.as_deref() == Some(xbox.flatpak_drive.as_path()))
+    );
+
+    fs::remove_file(&second).unwrap();
+    let kvm_settings = fs::read(xbox.roots.xdg_data_home.join("xemu/xemu/xemu.toml")).unwrap();
+    fs::remove_file(&xbox.kvm).unwrap();
+    let gone = crate::launch::xemu_installs(&roots, None);
+    let listed = native(&gone).expect("the drive of a gone program is still listed");
+    assert!(listed.programs.is_empty(), "{listed:?}");
+
+    // A settings folder that names no drive is listed only when a program
+    // really starts it: one program that might match but cannot be started
+    // (not executable) gives no line.
+    let native_folder = xbox.roots.xdg_data_home.join("xemu/xemu");
+    fs::write(native_folder.join("xemu.toml"), b"").unwrap();
+    fs::write(&xbox.kvm, b"not a program").unwrap();
+    fs::set_permissions(&xbox.kvm, fs::Permissions::from_mode(0o644)).unwrap();
+    let no_drive = crate::launch::xemu_installs(&roots, None);
+    assert!(
+        no_drive
+            .iter()
+            .all(|install| install.profile_id != format!("xemu:{}", native_folder.display())),
+        "{no_drive:?}"
+    );
+    fs::write(native_folder.join("xemu.toml"), kvm_settings).unwrap();
 }

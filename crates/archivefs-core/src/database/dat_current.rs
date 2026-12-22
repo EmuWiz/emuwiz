@@ -457,6 +457,20 @@ impl Database {
         self.saved_dat_evidence_status_where(catalogues, Some(archive_id), None)
     }
 
+    /// The games with a saved verified result, whether or not it still holds.
+    pub(crate) fn games_saved_as_verified(&self) -> Result<Vec<i64>> {
+        let failed = |error| db_error("failed to read the verified games", error);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT archive_id FROM library_dat_identities \
+                 WHERE verification_state = 'verified_single_match' AND revision_marked_stale = 0",
+            )
+            .map_err(failed)?;
+        let rows = statement.query_map([], |row| row.get(0)).map_err(failed)?;
+        rows.collect::<std::result::Result<_, _>>().map_err(failed)
+    }
+
     fn saved_dat_evidence_status_where(
         &self,
         catalogues: &HashMap<String, ConfiguredCatalogue>,

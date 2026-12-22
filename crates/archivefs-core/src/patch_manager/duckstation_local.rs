@@ -150,6 +150,15 @@ pub struct DuckStationProfileDiscoveryRoots {
     pub path_override: Option<Vec<PathBuf>>,
 }
 
+/// The folders portable DuckStation copies keep their data in (see
+/// [`crate::launch::installation_known::portable_roots`]): an AppImage found
+/// at a known place, or the chosen one wherever it is, with `portable.txt`
+/// (or `settings.ini`) beside it.
+#[must_use]
+pub fn duckstation_portable_roots(found: &[PathBuf], chosen: &[PathBuf]) -> Vec<PathBuf> {
+    crate::launch::installation_known::portable_roots(&KNOWN_DUCKSTATION, found, chosen)
+}
+
 impl DuckStationProfileDiscoveryRoots {
     pub fn from_environment() -> Result<Self, DuckStationDiscoveryError> {
         let home = env::var_os("HOME")
@@ -168,17 +177,23 @@ impl DuckStationProfileDiscoveryRoots {
         let appimage_directory = env::var_os("APPIMAGE")
             .map(PathBuf::from)
             .and_then(|path| path.parent().map(Path::to_path_buf));
-        // The data root of a known portable AppImage is the directory it
-        // sits in; only AppImages with a marker beside them qualify.
-        let portable_configuration_roots = KnownInstallRoots::from_environment()
-            .map(|known| {
-                discover_appimages(&KNOWN_DUCKSTATION, &known)
-                    .into_iter()
-                    .filter(|found| found.portable_marker.is_some())
-                    .filter_map(|found| found.path.parent().map(Path::to_path_buf))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // The program chosen in Emulator Setup is found wherever it is (it
+        // keeps the type its location and marker give it).
+        let chosen = crate::emulator_install_choice::chosen_programs("DuckStation");
+        // The data root of a portable AppImage is the directory it sits in;
+        // only AppImages with a marker beside them qualify, the chosen one
+        // too, wherever it is.
+        let portable_configuration_roots = duckstation_portable_roots(
+            &KnownInstallRoots::from_environment()
+                .map(|known| {
+                    discover_appimages(&KNOWN_DUCKSTATION, &known)
+                        .into_iter()
+                        .map(|found| found.path)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            &chosen,
+        );
         Ok(Self {
             home,
             xdg_config_home,
@@ -186,7 +201,7 @@ impl DuckStationProfileDiscoveryRoots {
             xdg_config_home_explicit,
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots,
-            explicit_executables: Vec::new(),
+            explicit_executables: chosen,
             known_version_outputs: BTreeMap::new(),
             appimage_directory,
             path_override: None,

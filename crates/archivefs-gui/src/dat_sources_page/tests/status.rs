@@ -1,0 +1,884 @@
+//! The one status as this page makes it, and as it is drawn.
+use super::super::*;
+use super::{Fixture, rendered_text_contains};
+use crate::workflow_status_view::{Identification, StatusUi, show};
+use archivefs_core::dat::workflow_status::{
+    GameCounts, HoldReason, Overall, Step, Work, WorkKind, WorkflowStatus,
+};
+
+fn draw(status: &WorkflowStatus) -> egui::FullOutput {
+    egui::Context::default().run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            show(ui, status, &mut StatusUi::default());
+        });
+    })
+}
+
+fn counted() -> Identification {
+    Identification {
+        games: Some(GameCounts {
+            games: 1234,
+            verified: 1000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_page_counts_on_a_worker_and_shows_no_zero_before_that() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    let before = page.workflow_status(counted());
+    assert_eq!(before.overall, Overall::Counting);
+    let drawn = draw(&before);
+    assert!(rendered_text_contains(&drawn, "Counting your catalogues"));
+    assert!(rendered_text_contains(
+        &drawn,
+        "1,234 games: 1,000 verified"
+    ));
+
+    let begun = Instant::now();
+    while !page.poll_status_counts() {
+        assert!(begun.elapsed().as_secs() < 30, "never counted");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(page.workflow_status(counted()).catalogues.is_some());
+    // The same list is not counted a second time.
+    assert!(!page.poll_status_counts());
+    assert!(page.status_counts.settled());
+}
+
+#[test]
+fn a_list_that_cannot_be_read_says_so_and_offers_to_read_again() {
+    let mut page = Fixture::new().page();
+    page.load_error = Some("denied".into());
+    let status = page.workflow_status(counted());
+    assert_eq!(status.next_step(), Some(&Step::ReadAgain));
+    let drawn = draw(&status);
+    assert!(rendered_text_contains(&drawn, "could not be read"));
+    assert!(rendered_text_contains(&drawn, "Read them again"));
+}
+
+#[test]
+fn work_shows_its_numbers_and_a_pause_its_reason_and_button() {
+    let page = Fixture::new().page();
+    let working = page.workflow_status(Identification {
+        work: Some(Work {
+            kind: WorkKind::IdentifyingGames,
+            done: 5,
+            total: Some(20),
+            at: None,
+            can_cancel: true,
+            stopping: false,
+        }),
+        ..counted()
+    });
+    let drawn = draw(&working);
+    assert!(rendered_text_contains(&drawn, "Identifying games, 5 of 20"));
+    assert!(rendered_text_contains(&drawn, "Pause"));
+
+    let paused = page.workflow_status(Identification {
+        hold: Some(HoldReason::GameRunning {
+            game: "Sonic".into(),
+        }),
+        ..counted()
+    });
+    let drawn = draw(&paused);
+    assert!(rendered_text_contains(
+        &drawn,
+        "paused while Sonic is running"
+    ));
+    assert!(rendered_text_contains(&drawn, "Identify now anyway"));
+}
+
+/// Two switched-off entries whose folder is gone, counted.
+fn page_with_old_entries(root: &Path) -> DatSourcesPageState {
+    let folder = root.join("old");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut registry = DatSourceRegistry::default();
+    for name in ["Atom", "BBC"] {
+        let path = folder.join(format!("{name}.dat"));
+        std::fs::write(&path, "<datafile/>").unwrap();
+        let mut entry = DatSourceEntry::new(name.into(), name.into(), path, DatSourceKind::File);
+        entry.enabled = false;
+        registry.add(entry).unwrap();
+    }
+    let list = root.join("dat_sources.toml");
+    archivefs_core::dat::sources::config::save_dat_sources_config_to(&list, &registry.to_config())
+        .unwrap();
+    std::fs::rename(&folder, root.join("moved")).unwrap();
+    open(root)
+}
+
+fn open(root: &Path) -> DatSourcesPageState {
+    let mut page = DatSourcesPageState::load_with_transaction_dir(
+        root.join("dat_sources.toml"),
+        Vec::new(),
+        TrustedRoots::none(),
+        root.join("journal"),
+    );
+    settle(&mut page);
+    page
+}
+
+fn settle(page: &mut DatSourcesPageState) {
+    let begun = Instant::now();
+    loop {
+        page.poll();
+        if !page.is_busy() && page.status_counts.settled() {
+            return;
+        }
+        assert!(begun.elapsed().as_secs() < 30, "never settled");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn old_entries(page: &DatSourcesPageState) -> Option<(Step, Option<Step>)> {
+    page.workflow_status(counted())
+        .needs
+        .into_iter()
+        .find(|need| matches!(need.step, Step::RemoveOldEntries { .. }))
+        .map(|need| (need.step, need.or))
+}
+
+#[test]
+fn old_entries_leave_the_list_and_come_back_and_no_file_is_touched() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let mut page = page_with_old_entries(&root);
+    let (remove, _) = old_entries(&page).unwrap();
+    assert!(matches!(&remove, Step::RemoveOldEntries { count: 2, .. }));
+    let before = page.saved.clone();
+
+    assert!(page.take_status_step(&remove));
+    settle(&mut page);
+    assert!(page.saved.entries().is_empty());
+    assert_eq!(old_entries(&page), None);
+    let (batch, count) = page.just_removed().unwrap();
+    assert_eq!(count, 2);
+    assert!(page.view().put_back.is_empty(), "one Undo, not two");
+    assert!(root.join("moved/Atom.dat").is_file());
+
+    // EmuWiz is closed and opened again, and another catalogue is added.
+    let mut page = open(&root);
+    assert_eq!(page.just_removed(), None);
+    let new = root.join("new.dat");
+    std::fs::write(&new, "<datafile/>").unwrap();
+    let added = DatSourceEntry::new("Atom".into(), "New".into(), new, DatSourceKind::File);
+    let mut saved = page.saved.clone();
+    saved.add(added.clone()).unwrap();
+    assert!(page.save_registry(saved.clone(), &[]));
+    page.draft = saved;
+    settle(&mut page);
+
+    let removals = page.removals();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].batch, batch);
+    assert_eq!(removals[0].names, ["Atom", "BBC"]);
+    page.undo_removal(&batch);
+    settle(&mut page);
+    let said = page.status_said().unwrap();
+    assert!(said.starts_with("2 put back"), "{said}");
+    assert!(page.removals().is_empty());
+    assert!(!page.is_dirty());
+    assert_eq!(page.saved.entries().len(), 3);
+    assert_eq!(page.saved.get("Atom").unwrap().path, added.path);
+    for entry in before.entries() {
+        let mut same = page
+            .saved
+            .entries()
+            .iter()
+            .filter(|now| now.path == entry.path);
+        assert!(!same.next().unwrap().enabled);
+    }
+    assert!(old_entries(&page).is_some());
+}
+
+#[test]
+fn a_folder_chosen_again_brings_its_old_entries_back_into_use() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let mut page = page_with_old_entries(&root);
+    let (_, again) = old_entries(&page).unwrap();
+    let Some(Step::ChooseFolderAgain { folder }) = again else {
+        panic!("{again:?}")
+    };
+    page.use_folder(folder.clone(), root.join("nowhere"));
+    settle(&mut page);
+    assert!(page.status_said().unwrap().starts_with("0 of 2 found"));
+    assert!(page.saved.entries().iter().all(|entry| !entry.enabled));
+
+    page.use_folder(folder, root.join("moved"));
+    settle(&mut page);
+    assert!(page.status_said().unwrap().starts_with("2 of 2 found"));
+    let atom = page.saved.get("Atom").unwrap();
+    assert!(atom.enabled);
+    assert_eq!(atom.path, root.join("moved/Atom.dat"));
+    assert_eq!(old_entries(&page), None);
+}
+
+#[test]
+fn a_catalogue_removed_by_hand_can_be_put_back_after_a_restart_too() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let file = root.join("gb.dat");
+    std::fs::write(&file, "<datafile/>").unwrap();
+    let mut registry = DatSourceRegistry::default();
+    let entry = DatSourceEntry::new("gb".into(), "GB".into(), file, DatSourceKind::File);
+    registry.add(entry.clone()).unwrap();
+    archivefs_core::dat::sources::config::save_dat_sources_config_to(
+        root.join("dat_sources.toml"),
+        &registry.to_config(),
+    )
+    .unwrap();
+    let remove = || DatSourcesPageAction::Remove { id: "gb".into() };
+
+    // Put back at once: nothing is left to undo.
+    let mut page = open(&root);
+    page.apply(remove());
+    let next = page.draft.clone();
+    assert!(page.save_registry(next, &[]));
+    assert_eq!(page.removals().len(), 1);
+    page.apply(DatSourcesPageAction::PutBackCatalogues);
+    assert!(page.is_busy(), "the file is looked at on a worker");
+    assert_eq!(page.status_said(), Some("Putting them back\u{2026}"));
+    settle(&mut page);
+    assert!(page.saved.get("gb").is_some());
+    assert!(page.removals().is_empty());
+    assert!(!page.is_dirty());
+
+    page.apply(remove());
+    let next = page.draft.clone();
+    assert!(page.save_registry(next, &[]));
+    let mut page = open(&root);
+    assert!(page.saved.is_empty());
+    let removals = page.removals();
+    assert_eq!((removals[0].names.len(), removals[0].switched_on), (1, 1));
+    page.undo_removal(&removals[0].batch);
+    settle(&mut page);
+    let back = page.saved.get("gb").unwrap();
+    assert_eq!((&back.path, back.enabled), (&entry.path, true));
+}
+
+/// Imports a pack of one catalogue, not ticked yet.
+fn page_with_pack(fixture: &Fixture) -> (DatSourcesPageState, String, TosecSelectionKey) {
+    let root = fixture.dir("ready-pack");
+    fixture.write(
+        "ready-pack/Amiga - Games - Floppy (TOSEC-v2021-01-09).dat",
+        super::TOSEC_AMIGA_FLOPPY,
+    );
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = &page.view().tosec_packs[0];
+    let (id, key) = (pack.pack_id.clone(), pack.groups[0].key.clone());
+    (page, id, key)
+}
+
+fn use_step(page: &DatSourcesPageState) -> Option<Step> {
+    let status = page.workflow_status(counted());
+    let need = status
+        .needs
+        .iter()
+        .find(|need| matches!(need.step, Step::UseImported { .. }))?;
+    assert!(!need.in_details());
+    Some(need.step.clone())
+}
+
+#[test]
+fn an_imported_pack_says_it_is_not_in_use_and_one_press_uses_it() {
+    let fixture = Fixture::new();
+    let (mut page, pack_id, key) = page_with_pack(&fixture);
+    assert_eq!(use_step(&page), None, "nothing is ticked");
+    page.apply(DatSourcesPageAction::SetTosecSelection {
+        pack_id: pack_id.clone(),
+        key,
+        enabled: true,
+    });
+    let step = use_step(&page).expect("offered");
+    assert!(page.view().rows.is_empty());
+
+    assert!(page.take_status_step(&step));
+    // Prepares them, then starts using them.
+    page.wait_tosec_job();
+    assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
+    assert_eq!(use_step(&page), None, "they are in use");
+    assert_eq!(use_step(&fixture.page()), None, "also after a restart");
+}
+
+#[test]
+fn ticks_changed_after_preparing_are_never_ignored() {
+    let fixture = Fixture::new();
+    let (mut page, pack_id, key) = page_with_pack(&fixture);
+    let tick = |page: &mut DatSourcesPageState, enabled| {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack_id.clone(),
+            key: key.clone(),
+            enabled,
+        });
+    };
+    tick(&mut page, true);
+    page.apply(DatSourcesPageAction::ApplyTosecSelection {
+        pack_id: pack_id.clone(),
+    });
+    page.wait_tosec_job();
+    let step = use_step(&page).expect("prepared");
+    tick(&mut page, false);
+    assert_eq!(use_step(&page), None, "nothing is ticked any more");
+    assert!(page.take_status_step(&step));
+    assert!(page.tosec_job.is_none());
+    assert!(page.view().rows.is_empty(), "the old choice was not used");
+}
+
+fn import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState, by_itself: bool) {
+    page.adds_by_itself = by_itself;
+    start_import_amiga(fixture, page);
+    page.wait_tosec_job();
+}
+
+fn start_import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState) {
+    let root = fixture.dir("only-adds");
+    fixture.write(
+        "only-adds/Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09_CM).dat",
+        super::TOSEC_AMIGA_FLOPPY,
+    );
+    let inventory = archivefs_core::dat::tosec_release_pack::inventory_release_pack(&root).unwrap();
+    let registered = page
+        .register_inventory(inventory, &Default::default())
+        .expect("a new pack");
+    let owned = ["Commodore Amiga".to_string()].into();
+    page.finish_pack_import(registered, owned, &Default::default(), true);
+}
+
+/// The shape of the owner's list: 59 entries of two earlier packs whose import
+/// records are gone, 54 of them exactly the same as in the new pack. The page
+/// promised 54 replacements and none was made.
+#[test]
+fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back() {
+    use archivefs_core::dat::sources::DatSourceOwnership;
+    use archivefs_core::dat::tosec_release_pack::TosecDatProvenance;
+    use sha2::Digest;
+    let fixture = Fixture::new();
+    let root = fixture.dir("new-pack");
+    let mut registry = DatSourceRegistry::default();
+    let mut add = |n: usize, date: &str, text: &str, noted: bool| {
+        let name = format!("Commodore Amiga - Part {n:02} (TOSEC-v{date}_CM)");
+        let file = format!("{name}.dat");
+        let pack_id = if n < 36 { "gone-one" } else { "gone-two" }.to_string();
+        let digest: String = sha2::Sha256::digest(text)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let provenance = TosecDatProvenance {
+            pack_id: pack_id.clone(),
+            relative_path: file.clone().into(),
+            content_sha256: noted.then_some(digest),
+            tosec_header_name: "Amiga".into(),
+            tosec_version: None,
+        };
+        let path = fixture.write(&format!("earlier/{pack_id}/{file}"), text);
+        let mut entry =
+            DatSourceEntry::new(format!("earlier-{n:02}"), name, path, DatSourceKind::File);
+        entry.ownership = DatSourceOwnership::ImportedTosecReleasePack {
+            pack_id,
+            relative_path: file.into(),
+        };
+        entry.origin = Some(provenance.summary());
+        entry.enabled = n != 7;
+        entry.priority = 50 + u32::try_from(n).unwrap();
+        registry.add(entry).unwrap();
+    };
+    let day = "2023-06-10";
+    for n in 0..59 {
+        add(n, day, super::TOSEC_AMIGA_FLOPPY, true);
+        if ![5, 11, 23, 35, 47].contains(&n) {
+            let file = format!("new-pack/Commodore Amiga - Part {n:02} (TOSEC-v{day}_CM).dat");
+            fixture.write(&file, super::TOSEC_AMIGA_FLOPPY);
+        }
+    }
+    // In doubt they stay: the same day with another or an unknown content.
+    let other = super::TOSEC_AMIGA_FLOPPY.replace("Example", "Another");
+    add(60, day, &other, true);
+    add(61, day, super::TOSEC_AMIGA_FLOPPY, false);
+    // A really older one goes, whatever is known of its content.
+    add(62, "2020-01-01", &other, false);
+    for n in [60, 61, 62, 63] {
+        let file = format!("new-pack/Commodore Amiga - Part {n:02} (TOSEC-v{day}_CM).dat");
+        fixture.write(&file, super::TOSEC_AMIGA_FLOPPY);
+    }
+    // The person's own file of the same name, with another content.
+    let name = format!("Commodore Amiga - Part 63 (TOSEC-v{day}_CM)");
+    let own = fixture.write(&format!("own/{name}.dat"), &other);
+    let own = DatSourceEntry::new("own".into(), name, own, DatSourceKind::File);
+    registry.add(own).unwrap();
+    // A real TOSEC file whose header does not say so is left out, and named.
+    let unsigned = super::TOSEC_AMIGA_FLOPPY
+        .replace("<author>TOSEC</author>", "")
+        .replace(" (TOSEC-v2021-01-09)", "");
+    fixture.write(
+        "new-pack/Altos - Systems (TOSEC-v2017-07-05_CM).dat",
+        &unsigned,
+    );
+    assert!(fixture.page().save_registry(registry, &[]));
+    let mut page = fixture.page();
+    let limits = page.limits;
+    archivefs_core::dat::sources::auto_validate::check_catalogues(
+        &fixture.config_path,
+        limits,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_, _, _| {},
+    )
+    .unwrap();
+    page.reload_setup();
+    let before = std::fs::read(&fixture.config_path).unwrap();
+
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = page.view().tosec_packs[0].clone();
+    for group in pack.groups.iter() {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack.pack_id.clone(),
+            key: group.key.clone(),
+            enabled: true,
+        });
+    }
+    let change = page.pack_change(&pack.pack_id).unwrap();
+    assert_eq!((change.added, change.newer, change.same), (4, 1, 54));
+    // Prepared, the one that cannot be used is known and not promised.
+    page.apply(DatSourcesPageAction::ApplyTosecSelection {
+        pack_id: pack.pack_id.clone(),
+    });
+    page.wait_tosec_job();
+    let change = page.pack_change(&pack.pack_id).unwrap();
+    assert_eq!((change.added, change.newer, change.same), (3, 1, 54));
+    let step = use_step(&page).expect("offered");
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+
+    let said = page.status_said().unwrap();
+    for part in [
+        "58 catalogues of the pack were added and are being read now.",
+        "55 took the place of the same or older ones",
+        "1 was not added: EmuWiz does not recognise it",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(page.not_added()[0].contains("Altos - Systems"));
+    let stay: Vec<&str> = page
+        .saved
+        .entries()
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .filter(|id| id.starts_with("earlier") || *id == "own")
+        .collect();
+    let expected = [
+        "earlier-05",
+        "earlier-11",
+        "earlier-23",
+        "earlier-35",
+        "earlier-47",
+        // In the order of priority: 100, 110 and 111.
+        "own",
+        "earlier-60",
+        "earlier-61",
+    ];
+    assert_eq!(stay, expected);
+    let new = |n: usize| {
+        let part = format!("Part {n:02} ");
+        page.saved
+            .entries()
+            .iter()
+            .find(|entry| {
+                let owner = entry.ownership.imported_tosec_release_pack();
+                owner.is_some_and(|(owner, _)| owner == pack.pack_id)
+                    && entry.display_name.contains(&part)
+            })
+            .unwrap()
+    };
+    assert_eq!((new(7).enabled, new(7).priority), (false, 57));
+    assert_eq!((new(8).enabled, new(8).priority), (true, 58));
+    assert!(
+        fixture
+            .root
+            .join("earlier/gone-one")
+            .read_dir()
+            .unwrap()
+            .count()
+            == 36,
+        "no file goes"
+    );
+
+    wait_catalogue_check(&mut page);
+    page.undo_tosec_pack_update();
+    let after = std::fs::read(&fixture.config_path).unwrap();
+    assert!(before == after, "Undo gives exactly the list from before");
+}
+
+/// Lets the page go on until the new catalogues were read.
+fn wait_catalogue_check(page: &mut DatSourcesPageState) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.catalogue_check.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the check never ended"
+        );
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The whole way, without a restart: a pack is taken into use, its catalogue
+/// gets its system, identification is told, and the game is verified. On the
+/// owner's list 2,789 new catalogues stayed without a system, so nothing was
+/// checked with them.
+#[test]
+fn a_pack_taken_into_use_verifies_a_game_without_a_restart() {
+    use archivefs_core::dat::auto_identify::{
+        AutoPassInputs, AutoPassLimits, FIRST_RUN_BACKUP_PURPOSE, run_background_pass,
+    };
+    use archivefs_core::dat::catalogue_selection::{
+        CatalogueInventoryInputs, resolve_catalogue_for_platform,
+    };
+    use archivefs_core::dat::configured_catalogues::{
+        configured_catalogues, resolve_configured_catalogue,
+    };
+    let fixture = Fixture::new();
+    let games = fixture.dir("collection");
+    let game = fixture.write("collection/Amiga/Synthetic (1990).adf", &"game".repeat(500));
+    let mounts = fixture.dir("mounts");
+    let config = fixture.write(
+        "config/config.toml",
+        &format!(
+            "source_folders = []\nmount_root = \"{}\"\n",
+            mounts.display()
+        ),
+    );
+    let database = fixture.root.join("config/library.sqlite3");
+    archivefs_core::add_source_folder_at(&config, &database, &games).unwrap();
+    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
+    let hashes = archivefs_core::identity_source::hashing::hash_file_reporting(
+        &game,
+        &TrustedRoots::none(),
+        None,
+        &|_| {},
+    )
+    .unwrap();
+    fixture.write(
+        "pack/TOSEC/Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09_CM).dat",
+        &format!(
+            "<?xml version=\"1.0\"?><datafile><header>\
+             <name>Commodore Amiga - Games - [ADF]</name>\
+             <description>Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09)</description>\
+             <category>TOSEC</category><version>2021-01-09</version><author>TOSEC</author>\
+             <homepage>TOSEC</homepage></header><game name=\"Synthetic (1990)\">\
+             <description>Synthetic (1990)</description>\
+             <rom name=\"Synthetic (1990).adf\" size=\"2000\" crc=\"{}\" sha1=\"{}\"/>\
+             </game></datafile>",
+            hashes.crc32, hashes.sha1
+        ),
+    );
+    fixture.write("config/auto_catalogues.json", "{\"enabled\": true}");
+
+    let mut page = fixture.page().with_database_path(Some(database.clone()));
+    let root = fixture.root.join("pack");
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = page.view().tosec_packs[0].clone();
+    page.apply(DatSourcesPageAction::SetTosecSelection {
+        pack_id: pack.pack_id.clone(),
+        key: pack.groups[0].key.clone(),
+        enabled: true,
+    });
+    let step = use_step(&page).expect("offered");
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+    let told = page.identity_enrichment_generation();
+    wait_catalogue_check(&mut page);
+
+    let entry = &page.saved.entries()[0];
+    assert_eq!(entry.platform.as_deref(), Some("Amiga"));
+    assert!(page.identity_enrichment_generation() > told);
+    // What identification does when it is told so.
+    let managed = Default::default();
+    let managed_root = fixture.dir("managed-dats");
+    let inputs = CatalogueInventoryInputs {
+        local_registry: &page.saved,
+        managed_sources: &managed,
+        managed_root: &managed_root,
+        limits: page.limits,
+    };
+    let configured = configured_catalogues(inputs);
+    let report = run_background_pass(
+        &database,
+        &AutoPassInputs {
+            configured: &configured,
+            for_platform: &|platform| resolve_catalogue_for_platform(platform, inputs),
+            resolve: &|id| resolve_configured_catalogue(id, inputs),
+            trusted: &TrustedRoots::none(),
+            gate: &|| Ok(()),
+            make_backup: &|path| {
+                archivefs_core::create_verified_library_backup(path, FIRST_RUN_BACKUP_PURPOSE)
+            },
+            busy: &|| false,
+            include_remote: false,
+        },
+        AutoPassLimits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let first = report.first_match.expect("a game was checked");
+    assert_eq!(first.verified, 1, "verified without a restart: {first:?}");
+}
+
+/// The file of the pack in use holds every catalogue of it. Read on the
+/// window's thread it froze the window for up to 18 seconds.
+#[test]
+fn the_pack_in_use_is_read_beside_the_window_and_none_is_offered_meanwhile() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, true);
+    let known = page.view().tosec_managed;
+    assert_eq!(known.active_dat_count, 1);
+    assert!(known.active_release.is_some());
+
+    // Not read before, as after a start: nothing is waited for.
+    page.tosec_managed_view = TosecManagedLifecycleView::empty();
+    page.start_reading_managed_view();
+    assert_eq!(page.view().tosec_managed.active_dat_count, 0);
+    assert_eq!(
+        use_step(&page),
+        None,
+        "not offered as if it were not in use"
+    );
+    assert!(!page.is_busy(), "the page stays usable");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.tosec_managed_reading.is_some() {
+        assert!(std::time::Instant::now() < deadline, "never read");
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(page.view().tosec_managed, known);
+    // The same pack is not read whole again, and says the same.
+    page.refresh_tosec_managed_view();
+    assert_eq!(page.view().tosec_managed, known);
+}
+
+/// EmuWiz was closed while it read a new pack: the next start reads the rest,
+/// and that also gives them their systems.
+#[test]
+fn what_the_next_start_reads_gets_its_system_too() {
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    // Only a header with TOSEC's homepage makes the system certain.
+    let signed = super::TOSEC_AMIGA_FLOPPY.replace(
+        "<author>TOSEC</author>",
+        "<author>TOSEC</author><homepage>TOSEC</homepage>",
+    );
+    let signed = signed.replace("Amiga - Games - Floppy", "Commodore Amiga - Games - [ADF]");
+    let file = fixture.write("a.dat", &signed);
+    let entry = DatSourceEntry::new("a".into(), "a".into(), file, DatSourceKind::File);
+    registry.add(entry).unwrap();
+    assert!(fixture.page().save_registry(registry, &[]));
+    fixture.write("config/auto_catalogues.json", "{\"enabled\": true}");
+
+    // The page is there before the check at the start is done.
+    let mut page = fixture.page();
+    let told = page.identity_enrichment_generation();
+    let checked = crate::dat_catalogue_picker::check_unchecked_catalogues_in(
+        &fixture.config_path,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    );
+    assert_eq!(checked.unwrap().now_ready, 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.saved.entries()[0].platform.is_none() {
+        assert!(std::time::Instant::now() < deadline, "no system was set");
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(page.saved.entries()[0].platform.as_deref(), Some("Amiga"));
+    assert!(page.identity_enrichment_generation() > told);
+}
+
+/// A download's check is still open when a pack is taken into use: the pack's
+/// catalogues are read after it, not forgotten.
+#[test]
+fn a_check_asked_for_during_another_one_follows_it() {
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    let add = |registry: &mut DatSourceRegistry, id: &str| {
+        let file = fixture.write(&format!("{id}.dat"), super::TOSEC_AMIGA_FLOPPY);
+        let entry = DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File);
+        registry.add(entry).unwrap();
+    };
+    add(&mut registry, "download");
+    let mut page = fixture.page();
+    assert!(page.save_registry(registry, &[]));
+    page.reload_setup();
+    page.start_catalogue_check();
+    // It saves what it read before the pack comes to the list.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let listed = || fixture.page().saved.clone();
+    while listed().entries()[0].health.current_header().is_none() {
+        assert!(std::time::Instant::now() < deadline, "nothing was saved");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    page.reload_setup();
+    let mut registry = page.saved.clone();
+    add(&mut registry, "pack");
+    assert!(page.save_registry(registry, &[]));
+    page.reload_setup();
+    page.start_catalogue_check();
+    wait_catalogue_check(&mut page);
+    let pack = page.saved.get("pack").unwrap();
+    assert!(
+        pack.health.current_header().is_some(),
+        "read after the other"
+    );
+}
+
+/// Stopping the check loses nothing: it says what is still to be read, and
+/// the next check reads the rest. One that cannot be read holds up no other.
+#[test]
+fn a_stopped_check_of_new_catalogues_is_finished_by_the_next_one() {
+    use archivefs_core::dat::sources::auto_validate::check_catalogues;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    for (id, text) in [
+        ("a", super::TOSEC_AMIGA_FLOPPY),
+        ("b", "not a catalogue"),
+        ("c", super::TOSEC_AMIGA_FLOPPY),
+    ] {
+        let file = fixture.write(&format!("{id}.dat"), text);
+        let entry = DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File);
+        registry.add(entry).unwrap();
+    }
+    let mut page = fixture.page();
+    assert!(page.save_registry(registry, &[]));
+    let stop = AtomicBool::new(false);
+    let first = check_catalogues(&fixture.config_path, page.limits, &stop, &mut |_, _, _| {
+        stop.store(true, Ordering::Relaxed);
+    })
+    .unwrap();
+    assert_eq!((first.now_ready, first.failed.len()), (1, 0));
+
+    page.reload_setup();
+    page.start_catalogue_check();
+    assert!(page.background_activity().unwrap().cancel.is_some());
+    assert!(!page.is_busy(), "the page stays usable");
+    wait_catalogue_check(&mut page);
+    let ready = |id: &str| {
+        page.saved
+            .get(id)
+            .unwrap()
+            .health
+            .current_header()
+            .is_some()
+    };
+    assert!(ready("a") && ready("c") && !ready("b"));
+}
+
+#[test]
+fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
+    let fixture = Fixture::new();
+    // Switched off: it waits for the button.
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, false);
+    assert!(page.view().rows.is_empty());
+    assert!(use_step(&page).is_some(), "{:?}", page.tosec_action_error);
+
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, true);
+    assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
+    assert!(
+        page.status_said()
+            .unwrap()
+            .starts_with("1 catalogue of the pack was added")
+    );
+    assert!(page.pack_just_used());
+    page.apply(DatSourcesPageAction::UndoTosecPackUpdate);
+    assert!(page.view().rows.is_empty(), "as before");
+    assert!(!page.pack_just_used());
+    // Not brought up again, but it can still be used, also after a restart.
+    for page in [page, fixture.page()] {
+        assert!(use_step(&page).is_some());
+        assert_eq!(page.workflow_status(counted()).next_step(), None);
+    }
+    let mut page = fixture.page();
+    let step = use_step(&page).unwrap();
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+    assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
+    assert_eq!(use_step(&page), None);
+}
+
+/// Closing EmuWiz between the two steps of "use" left the pack unused for good.
+#[test]
+fn a_pack_that_is_active_but_not_in_the_list_is_offered_again() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, false);
+    let candidate = page.tosec_managed_staged.clone().expect("prepared");
+    let store = page.tosec_managed_store().unwrap();
+    store.activate(&candidate, None).unwrap();
+
+    let mut page = fixture.page();
+    let step = use_step(&page).expect("offered");
+    assert_eq!(
+        page.workflow_status(counted()).next_step(),
+        Some(&step),
+        "somebody has to finish it"
+    );
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+    assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
+    assert_eq!(use_step(&page), None);
+    assert_eq!(use_step(&fixture.page()), None);
+}
+
+#[test]
+fn an_edit_made_while_a_pack_is_prepared_or_taken_into_use_is_never_lost() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    page.adds_by_itself = true;
+    let own = fixture.write("own.dat", "<datafile/>");
+    let mut registry = DatSourceRegistry::default();
+    let entry = DatSourceEntry::new("own".into(), "Own".into(), own, DatSourceKind::File);
+    registry.add(entry).unwrap();
+    assert!(page.save_registry(registry.clone(), &[]));
+    page.draft = registry;
+    let switch = |enabled| DatSourcesPageAction::SetEnabled {
+        id: "own".into(),
+        enabled,
+    };
+    let is_on = |page: &DatSourcesPageState| page.draft.get("own").unwrap().enabled;
+
+    start_import_amiga(&fixture, &mut page);
+    page.apply(switch(false));
+    page.wait_tosec_job();
+    assert!(!is_on(&page) && page.is_dirty(), "not switched on again");
+    assert_eq!(page.saved.entries().len(), 1, "not used by itself");
+    let step = use_step(&page).expect("offered instead");
+    assert!(page.take_status_step(&step));
+    assert!(page.tosec_job.is_none());
+    assert!(page.status_said().unwrap().starts_with("Save or revert"));
+
+    page.apply(DatSourcesPageAction::Save);
+    assert!(page.take_status_step(&step));
+    assert!(page.takes_pack_into_use());
+    page.apply(switch(true));
+    assert!(!is_on(&page), "refused, with the reason");
+    assert!(page.action_error.is_some());
+    page.wait_tosec_job();
+    assert_eq!(
+        page.saved.entries().len(),
+        2,
+        "{:?}",
+        page.tosec_action_error
+    );
+    assert!(!is_on(&page) && !page.is_dirty());
+}

@@ -245,6 +245,11 @@ pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary
                 summary.not_checked += 1;
                 continue;
             }
+            // An old entry of a folder that is gone: no fault.
+            DatHealthState::Unreadable if !row.enabled => {
+                summary.switched_off += 1;
+                continue;
+            }
             DatHealthState::Invalid => "Part of this catalogue could not be read",
             DatHealthState::Unreadable => "The file or folder is missing or cannot be opened",
         };
@@ -723,7 +728,7 @@ impl DatSourcesPageState {
             let staged = !dirty && self.tosec_action_error.is_none();
             if let Some(notice) = self.update_all.pack_notice.as_mut() {
                 notice.push_str(if staged {
-                    " They are staged and ready to activate."
+                    " Press \u{201c}Use them now\u{201d} in the status above to check your games against them."
                 } else {
                     " Not staged yet: save or discard your local DAT edits (or see the message above), then press Stage."
                 });
@@ -847,14 +852,13 @@ pub(crate) const LIBRETRO_REDUMP_LINK: &str =
 
 /// Redump game lists are never downloaded automatically (Redump does not
 /// allow it), so they are not counted as automatic sources.
-fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
+pub(super) fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
     row.provider == ManagedDatProvider::RedumpGames
         && redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {
             !archivefs_core::dat::updates::redump_games_automatic_download_permitted(system)
         })
 }
 
-/// The compact catalogue overview at the top of the page.
 /// Each import that did not finish: what, why, and the way on.
 fn show_unfinished_imports(
     ui: &mut egui::Ui,
@@ -903,6 +907,7 @@ fn show_unfinished_imports(
     action
 }
 
+/// The catalogues EmuWiz downloads, the imports and the systems.
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let rows = || {

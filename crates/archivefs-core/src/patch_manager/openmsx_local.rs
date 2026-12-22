@@ -105,7 +105,13 @@ pub fn discover_openmsx_profiles(roots: &OpenMsxProfileDiscoveryRoots) -> OpenMs
     let profiles = paths
         .into_iter()
         .map(|path| {
-            let installation_type = if roots.explicit_executables.iter().any(|p| p == &path) {
+            // Only a program set by hand is `Explicit`; the chosen one keeps
+            // its location's type (see `emulator_install_choice::set_by_hand`).
+            let installation_type = if crate::emulator_install_choice::set_by_hand(
+                "openMSX",
+                &path,
+                &roots.explicit_executables,
+            ) {
                 OpenMsxInstallationType::Explicit
             } else {
                 OpenMsxInstallationType::Native
@@ -291,6 +297,10 @@ mod chosen_installation_tests {
         crate::emulator_install_choice::set_in_memory_for_test("openMSX", None);
         assert_eq!(chosen.len(), 1);
         assert!(mentions(&chosen, &programs[1]));
-        assert_eq!(fallback, before);
+        // A chosen installation that has gone never lets another copy start.
+        assert!(
+            programs.iter().all(|program| !mentions(&fallback, program)),
+            "{fallback:?}"
+        );
     }
 }

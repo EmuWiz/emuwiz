@@ -134,6 +134,12 @@ fn xemu_profile_inputs(
             })
             .map(|profile| profile.profile_id.clone()),
     };
+    // With a copy chosen in Emulator Setup (or choices that can't be read),
+    // a settings folder no chosen copy starts is not offered, so a gone or
+    // unready choice holds the game with its reason instead of another copy
+    // being started.
+    let follows_choice = archivefs_core::emulator_install_choice::get("xemu").is_some()
+        || archivefs_core::emulator_install_choice::choices_unreadable().is_some();
     let inputs = discovery
         .profiles
         .iter()
@@ -141,7 +147,10 @@ fn xemu_profile_inputs(
             adapter_id: "xemu",
             profile_id: profile.profile_id.clone(),
             profile_path: Some(profile.configuration_path.clone()),
-            eligible: profile.eligible,
+            eligible: profile.eligible
+                && (!follows_choice
+                    || archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
+                        .is_ok()),
             // xemu's command planner performs its own MCPX/BIOS/EEPROM/HDD
             // health validation during preflight.
             firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
@@ -150,22 +159,53 @@ fn xemu_profile_inputs(
     (inputs, default_profile)
 }
 
+/// The xemu program Play starts: the installation chosen in Emulator Setup
+/// (none for a chosen Flatpak), else the program setting `setting` that was
+/// set before choices were shared.
+pub(crate) fn xemu_play_program(setting: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    use archivefs_core::emulator_install_choice::{Choice, get};
+    match get("xemu") {
+        Some(Choice::Path { path }) => Some(path),
+        Some(Choice::Flatpak { .. }) => None,
+        None => setting.map(std::path::Path::to_path_buf),
+    }
+}
+
 /// Where Play looks for xemu. A program chosen in Emulator Setup is the only
-/// executable considered, so a PATH or managed copy cannot make it ambiguous.
+/// executable considered, so a PATH or managed copy cannot make it ambiguous;
+/// the finder itself keeps only the chosen copy (a chosen Flatpak keeps no
+/// program). `setting` is the program setting, used only with no choice.
 pub(crate) fn xemu_launch_roots(
-    chosen: Option<&std::path::Path>,
+    setting: Option<&std::path::Path>,
     managed: Vec<std::path::PathBuf>,
 ) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
-    let mut roots =
+    xemu_roots_for_program(xemu_play_program(setting).as_deref(), managed)
+}
+
+/// [`xemu_launch_roots`] for exactly `program`, whatever is chosen.
+pub(crate) fn xemu_roots_for_program(
+    program: Option<&std::path::Path>,
+    managed: Vec<std::path::PathBuf>,
+) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+    let roots =
         archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment().ok()?;
-    if let Some(chosen) = chosen {
+    Some(xemu_roots_on(roots, program, managed))
+}
+
+/// [`xemu_roots_for_program`] on `roots` instead of the real home folder.
+pub(crate) fn xemu_roots_on(
+    mut roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    program: Option<&std::path::Path>,
+    managed: Vec<std::path::PathBuf>,
+) -> archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
+    if let Some(chosen) = program {
         roots.explicit_executables = vec![chosen.to_path_buf()];
         roots.path_override = Some(Vec::new());
         roots.appimage_directory = None;
     } else {
         roots.explicit_executables.extend(managed);
     }
-    Some(roots)
+    roots
 }
 
 /// Shown on a GameCube or Wii route while the disc's header has not been
@@ -385,7 +425,10 @@ impl ReadinessSources<'_> {
                     game_key: probe.set.clone(),
                 },
             );
-            mame_set_resolutions = vec![probe.resolution.clone()];
+            // A check with no answer leaves the catalogue's own state as it is.
+            if let Some(resolution) = &probe.resolution {
+                mame_set_resolutions = vec![resolution.clone()];
+            }
         }
 
         // A loose ADF has no header identity; its only launch identity is a
@@ -1483,7 +1526,11 @@ impl ReadinessSources<'_> {
             .readiness
             .emulator_setup_overrides
             .executable(crate::emulator_setup_overrides::OverridableEmulator::Mame)
-            && !mame_set_resolutions.is_empty()
+            // A set MAME gave no answer for (took too long, could not start)
+            // keeps its MAME candidate: the verdict then marks it with the
+            // real reason, and a remembered choice of MAME is not dropped for
+            // another emulator.
+            && (!mame_set_resolutions.is_empty() || arcade_probe.is_some())
         {
             standalone_profiles.push(archivefs_core::launch::StandaloneProfileInput {
                 adapter_id: "mame",
@@ -1754,7 +1801,8 @@ impl ReadinessSources<'_> {
             .emulator_setup_overrides
             .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu);
         if let Some(roots) = xemu_launch_roots(chosen_xemu, managed_xemu_appimages.clone()) {
-            let (inputs, default_profile) = xemu_profile_inputs(&roots, chosen_xemu);
+            let (inputs, default_profile) =
+                xemu_profile_inputs(&roots, xemu_play_program(chosen_xemu).as_deref());
             xemu_default_profile = default_profile;
             standalone_profiles.extend(inputs);
         }
@@ -2155,10 +2203,39 @@ impl ReadinessSources<'_> {
             }
             _ => None,
         };
-        let chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
+        // Only the emulators the builder offers for this game's system are
+        // asked about their chosen copy, and only for them is another copy
+        // searched for.
+        let chosen_platform = match &identity_status {
+            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
+                Some(identity.platform_id.clone())
+            }
+            _ => None,
+        };
+        let offered_here = |choice_id: &str| {
+            chosen_platform.as_deref().is_some_and(|platform| {
+                crate::emulator_setup::chosen_copy::offered_for(choice_id, platform)
+            })
+        };
+        let mut chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
             &standalone_profiles,
-            archivefs_core::emulator_install_choice::chosen_copy_problem,
+            |choice_id| {
+                if offered_here(choice_id) {
+                    archivefs_core::emulator_install_choice::chosen_copy_problem(choice_id)
+                } else {
+                    None
+                }
+            },
+            crate::emulator_setup::chosen_copy::chosen_copy_named,
+            |choice_id| {
+                if offered_here(choice_id) {
+                    crate::emulator_setup::chosen_copy::other_copies(choice_id)
+                } else {
+                    Vec::new()
+                }
+            },
         );
+        crate::emulator_setup::chosen_copy::keep_true_for_content(&mut chosen_unusable, &content);
         crate::emulator_setup::chosen_copy::add_missing_entries(
             &mut standalone_profiles,
             &chosen_unusable,
@@ -2185,6 +2262,36 @@ impl ReadinessSources<'_> {
             });
             hatari_dat::say_how_it_starts(path, &mut plan);
         }
+        // The emulators whose unusable chosen copy holds this game's other
+        // routes: only one that would have been its automatic route with a
+        // working copy, or the one the player's saved or one-time emulator
+        // choice for this game or system names.
+        let chosen_option: Option<String> = plan.platform_id.as_deref().and_then(|platform| {
+            archivefs_core::launch::launch_choice::effective_choice(
+                platform,
+                plan.game_key.as_deref(),
+                self.readiness.launch_choices.inputs(),
+            )
+            .ok()
+            .flatten()
+            .map(|(_, option_id)| option_id.to_owned())
+        });
+        let chosen_leads: Vec<&'static str> = chosen_unusable
+            .iter()
+            .map(|entry| entry.adapter_id)
+            .filter(|&adapter_id| {
+                chosen_option.as_deref().is_some_and(|option_id| {
+                    option_id.starts_with(&format!("standalone/{adapter_id}/"))
+                }) || crate::emulator_setup::chosen_copy::would_lead(
+                    &identity_status,
+                    &content,
+                    &standalone_profiles,
+                    retroarch_environment,
+                    &remembered,
+                    adapter_id,
+                )
+            })
+            .collect();
         // Only RetroArch can launch a zipped cartridge; a standalone emulator
         // would be handed the ZIP itself, which its preflight refuses. Mesen
         // is the one exception, for a zipped NES cartridge: its Play extracts
@@ -2323,7 +2430,9 @@ impl ReadinessSources<'_> {
             );
         }
         // A chosen installation that has gone: say so, never "not eligible".
-        crate::emulator_setup::chosen_copy::explain(&mut plan, &chosen_unusable);
+        crate::emulator_setup::chosen_copy::explain(&mut plan, &chosen_unusable, |adapter_id| {
+            chosen_leads.contains(&adapter_id)
+        });
         // After the unverified lane's own warning step: an Amiberry try on
         // the library-platform local route gets its "game not identified"
         // warning here, and a refused Amiberry shows its own reason.
@@ -3469,5 +3578,148 @@ mod xemu_profile_input_tests {
                 .iter()
                 .any(|input| input.profile_id == default_profile && input.eligible)
         );
+    }
+}
+
+#[cfg(test)]
+#[path = "readiness_input_arcade_tests.rs"]
+mod arcade_check_tests;
+
+#[cfg(test)]
+mod xemu_choice_tests {
+    use super::{xemu_play_program, xemu_profile_inputs};
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+    use std::path::{Path, PathBuf};
+
+    /// Fake programs and settings in a scratch folder: xemu-kvm with the
+    /// native settings, and the Flatpak's settings (never started).
+    fn machine() -> (
+        tempfile::TempDir,
+        archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+        PathBuf,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let kvm = home.join("Applications/xemu-kvm");
+        std::fs::create_dir_all(kvm.parent().unwrap()).unwrap();
+        std::fs::write(&kvm, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kvm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for folder in [
+            home.join(".local/share/xemu/xemu"),
+            home.join(".var/app/app.xemu.xemu/data/xemu/xemu"),
+        ] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("xemu.toml"), "").unwrap();
+        }
+        let roots = archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            home,
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: std::collections::BTreeMap::new(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        };
+        (temp, roots, kvm)
+    }
+
+    /// Play's xemu program is the one chosen in Emulator Setup (none for a
+    /// chosen Flatpak); the older program setting counts only with no
+    /// choice.
+    #[test]
+    fn play_takes_the_program_chosen_in_emulator_setup() {
+        let setting = Path::new("/opt/emuwiz-test/xemu");
+        set_in_memory_for_test("xemu", None);
+        assert_eq!(xemu_play_program(Some(setting)).as_deref(), Some(setting));
+        set_in_memory_for_test(
+            "xemu",
+            Some(Choice::Path {
+                path: "/home/p/Applications/xemu-kvm".into(),
+            }),
+        );
+        assert_eq!(
+            xemu_play_program(Some(setting)),
+            Some(PathBuf::from("/home/p/Applications/xemu-kvm"))
+        );
+        set_in_memory_for_test(
+            "xemu",
+            Some(Choice::Flatpak {
+                app_id: "app.xemu.xemu".into(),
+            }),
+        );
+        assert_eq!(xemu_play_program(Some(setting)), None);
+        set_in_memory_for_test("xemu", None);
+    }
+
+    /// A player who set an xemu program in the older program setting and
+    /// never chose a copy in Emulator Setup keeps that xemu: the same
+    /// program and settings folder Play used before choices were followed
+    /// (every folder offered as before, the program's folder the default).
+    /// Nothing is saved as a choice by itself.
+    #[test]
+    fn an_older_program_setting_without_a_choice_keeps_today_s_xemu() {
+        let (_temp, roots, kvm) = machine();
+        set_in_memory_for_test("xemu", None);
+        let choices_before = archivefs_core::emulator_install_choice::all();
+        assert!(choices_before.is_empty());
+        let program = xemu_play_program(Some(kvm.as_path()));
+        assert_eq!(program.as_deref(), Some(kvm.as_path()));
+        // As xemu_launch_roots builds them for that program.
+        let mut setting_roots = roots.clone();
+        setting_roots.explicit_executables = vec![kvm.clone()];
+        let (inputs, default) = xemu_profile_inputs(&setting_roots, program.as_deref());
+        assert!(inputs.iter().all(|input| input.eligible), "{inputs:?}");
+        assert_eq!(inputs.len(), 2);
+        let default = default.expect("the program's settings folder");
+        assert!(default.ends_with(".local/share/xemu/xemu"), "{default}");
+        assert_eq!(
+            archivefs_core::emulator_install_choice::all(),
+            choices_before
+        );
+    }
+
+    /// With a copy chosen, a settings folder no chosen copy starts is not
+    /// offered to Play: a gone choice leaves nothing eligible (the card then
+    /// holds the game with the reason), and the chosen program's folder is
+    /// the one offered. With no choice the folders are offered as before.
+    #[test]
+    fn only_the_chosen_copy_s_settings_are_offered_to_play() {
+        let (_temp, roots, kvm) = machine();
+        let eligible = |roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+                        chosen: Option<&Path>| {
+            let (inputs, default) = xemu_profile_inputs(roots, chosen);
+            let ids: Vec<String> = inputs
+                .into_iter()
+                .filter(|input| input.eligible)
+                .map(|input| input.profile_id)
+                .collect();
+            (ids, default)
+        };
+        set_in_memory_for_test("xemu", None);
+        let (unchosen, _) = eligible(&roots, None);
+        assert_eq!(unchosen.len(), 2, "{unchosen:?}");
+
+        let gone = PathBuf::from("/nonexistent/emuwiz-test/xemu-kvm");
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: gone.clone() }));
+        let mut gone_roots = roots.clone();
+        gone_roots.explicit_executables = vec![gone.clone()];
+        let (offered, default) = eligible(&gone_roots, Some(gone.as_path()));
+        assert!(offered.is_empty(), "{offered:?}");
+        assert_eq!(default, None);
+
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm.clone() }));
+        let mut kvm_roots = roots.clone();
+        kvm_roots.explicit_executables = vec![kvm.clone()];
+        let (offered, default) = eligible(&kvm_roots, Some(kvm.as_path()));
+        set_in_memory_for_test("xemu", None);
+        assert_eq!(offered.len(), 1, "{offered:?}");
+        assert!(
+            offered[0].ends_with(".local/share/xemu/xemu"),
+            "{offered:?}"
+        );
+        assert_eq!(default.as_deref(), Some(offered[0].as_str()));
     }
 }

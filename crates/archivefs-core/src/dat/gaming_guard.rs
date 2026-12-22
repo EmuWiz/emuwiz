@@ -69,6 +69,20 @@ fn known_program(name: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
+/// What Steam runs a Windows game in, from the folder beside the games: it
+/// comes first on the command line, and is no game.
+fn is_steam_tool(folder: &str) -> bool {
+    let proton = folder.strip_prefix("Proton").is_some_and(|rest| {
+        let rest = rest.trim_start_matches([' ', '-']);
+        rest.is_empty()
+            || rest.starts_with(|c: char| c.is_ascii_digit())
+            || ["Experimental", "Hotfix", "EasyAntiCheat", "BattlEye"]
+                .iter()
+                .any(|tool| rest.starts_with(tool))
+    });
+    proton || folder.starts_with("SteamLinuxRuntime") || folder.starts_with("Steam Linux Runtime")
+}
+
 /// The game a program was started with, from its command line: the folder of
 /// a Steam game, or the name of the file an emulator was given.
 fn game_in(arguments: &[String]) -> Option<String> {
@@ -78,7 +92,8 @@ fn game_in(arguments: &[String]) -> Option<String> {
     ];
     let steam = arguments.iter().find_map(|argument| {
         let (_, after) = argument.split_once("/steamapps/common/")?;
-        after.split('/').next().filter(|name| !name.is_empty())
+        let name = after.split('/').next()?;
+        (!name.is_empty() && !is_steam_tool(name)).then_some(name)
     });
     if let Some(name) = steam {
         return Some(name.to_string());
@@ -180,7 +195,28 @@ mod tests {
 
     #[test]
     fn games_are_named_from_what_was_started() {
-        let cases: [(&str, &[&str], &str); 6] = [
+        let cases: [(&str, &[&str], &str); 8] = [
+            (
+                "reaper",
+                &[
+                    "reaper",
+                    "SteamLaunch",
+                    "/s/steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point",
+                    "/s/steamapps/common/Proton 9.0 (Beta)/proton",
+                    "waitforexitandrun",
+                    "/s/steamapps/common/Elden Ring/eldenring.exe",
+                ],
+                "Elden Ring (Steam)",
+            ),
+            (
+                "reaper",
+                &[
+                    "reaper",
+                    "/s/steamapps/common/Proton - Experimental/proton",
+                    "/s/steamapps/common/Proton Pulse/pulse.exe",
+                ],
+                "Proton Pulse (Steam)",
+            ),
             ("RetroArch", &["retroarch"], "RetroArch"),
             (
                 "retroarch",

@@ -149,23 +149,28 @@ fn journal_write_fault(checkpoint: u8, json: bool) {
 
 #[test]
 fn post_reverse_entry_journal_failure_text() {
+    let _alone = super::one_at_a_time();
     journal_write_fault(1, false);
 }
 #[test]
 fn post_reverse_entry_journal_failure_json() {
+    let _alone = super::one_at_a_time();
     journal_write_fault(1, true);
 }
 #[test]
 fn post_reverse_final_journal_failure_text() {
+    let _alone = super::one_at_a_time();
     journal_write_fault(2, false);
 }
 #[test]
 fn post_reverse_final_journal_failure_json() {
+    let _alone = super::one_at_a_time();
     journal_write_fault(2, true);
 }
 
 #[test]
 fn foreign_published_chd_json_reports_restored_originals_without_preservation_claim() {
+    let _alone = super::one_at_a_time();
     let Some(disc) = Converted::new(ChdConversionSourceMode::QuarantineSource) else {
         return;
     };
@@ -197,6 +202,7 @@ fn foreign_published_chd_json_reports_restored_originals_without_preservation_cl
 
 #[test]
 fn legacy_refusal_does_not_claim_a_missing_chd_is_present() {
+    let _alone = super::one_at_a_time();
     let Some(disc) = Converted::new(ChdConversionSourceMode::QuarantineSource) else {
         return;
     };
@@ -233,6 +239,7 @@ fn legacy_refusal_does_not_claim_a_missing_chd_is_present() {
 
 #[test]
 fn unproven_originals_do_not_repeat_the_engines_retention_claim() {
+    let _alone = super::one_at_a_time();
     let Some(disc) = Converted::new(ChdConversionSourceMode::KeepSource) else {
         return;
     };
@@ -279,6 +286,7 @@ fn unproven_originals_do_not_repeat_the_engines_retention_claim() {
 
 #[test]
 fn a_misnamed_journal_cannot_redirect_chd_undo_to_another_transaction() {
+    let _alone = super::one_at_a_time();
     for json in [false, true] {
         let Some(disc) = Converted::new(ChdConversionSourceMode::QuarantineSource) else {
             return;

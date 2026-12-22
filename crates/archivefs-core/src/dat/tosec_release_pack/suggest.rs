@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use super::progress::{PackProgress, PackStep};
 use super::unfinished::UnfinishedCopy;
 use super::{TosecFriendlyCategory, TosecPackDat, TosecPackError, TosecSelectionKey};
 use crate::dat::tosec_system_projection::{PlatformForTosecSystem, platform_for_tosec_system};
@@ -792,17 +793,23 @@ pub fn extract_pack_zip(
     zip_path: &Path,
     destination_parent: &Path,
 ) -> Result<PathBuf, TosecPackError> {
-    unpack_pack_zip(zip_path, destination_parent).map(UnfinishedCopy::finish)
+    unpack_pack_zip(zip_path, destination_parent, &PackProgress::default())
+        .map(|(copy, _)| copy.finish())
 }
 
 /// [`extract_pack_zip`] for an import that is not finished with it: the folder
 /// stays marked until the caller says that the pack is registered.
+/// Also returns how many catalogues it unpacked. Ends early, and keeps
+/// nothing, when `progress` is cancelled.
 pub fn unpack_pack_zip(
     zip_path: &Path,
     destination_parent: &Path,
-) -> Result<UnfinishedCopy, TosecPackError> {
-    extract_pack_zip_capped(zip_path, destination_parent, MAX_TOTAL_BYTES)
+    progress: &PackProgress,
+) -> Result<(UnfinishedCopy, usize), TosecPackError> {
+    extract_pack_zip_capped(zip_path, destination_parent, MAX_TOTAL_BYTES, progress)
 }
+
+pub(super) const CANCELLED: &str = "Cancelled.";
 
 fn unpacking(error: &dyn std::fmt::Display) -> String {
     format!("Could not unpack the pack: {error}")
@@ -832,7 +839,8 @@ fn extract_pack_zip_capped(
     zip_path: &Path,
     destination_parent: &Path,
     max_total_bytes: u64,
-) -> Result<UnfinishedCopy, TosecPackError> {
+    progress: &PackProgress,
+) -> Result<(UnfinishedCopy, usize), TosecPackError> {
     let unreadable = |detail: String| TosecPackError::Unreadable(detail);
     let damaged = |detail: String| TosecPackError::Damaged(detail);
     let stem = zip_path
@@ -883,7 +891,11 @@ fn extract_pack_zip_capped(
     let result = (|| -> Result<usize, TosecPackError> {
         let mut total = 0_u64;
         let mut written = 0_usize;
+        progress.begin(PackStep::Unpacking, Some(archive.len()));
         for index in 0..archive.len() {
+            if index > 0 && !progress.one_done() || progress.cancelled() {
+                return Err(unreadable(CANCELLED.into()));
+            }
             let mut entry = archive
                 .by_index(index)
                 .map_err(|e| zip_fault(&e, unpacking(&e)))?;
@@ -935,7 +947,7 @@ fn extract_pack_zip_capped(
                 "This ZIP contains no DAT files. Choose the TOSEC release pack ZIP.".into(),
             ))
         }
-        Ok(_) => Ok(copy),
+        Ok(written) => Ok((copy, written)),
         Err(error) => {
             copy.discard();
             Err(error)
@@ -962,6 +974,35 @@ mod tests {
 
     const DAT: &[u8] =
         b"<?xml version=\"1.0\"?><datafile><header><name>x</name></header></datafile>";
+
+    #[test]
+    fn unpacking_and_reading_count_and_end_at_once_when_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("pack.zip");
+        let names: Vec<String> = (0..20).map(|n| format!("{n}.dat")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), DAT)).collect();
+        write_zip(&zip_path, &entries);
+        let parent = temp.path().join("unpacked");
+        std::fs::create_dir_all(&parent).unwrap();
+        let progress = PackProgress::default();
+        let (copy, written) = unpack_pack_zip(&zip_path, &parent, &progress).unwrap();
+        assert_eq!(written, 20);
+        assert_eq!(progress.now(), (PackStep::Unpacking, 19, Some(20)));
+        let read = |progress: &PackProgress| {
+            super::super::inventory_with_progress(copy.folder(), Some(written), progress)
+        };
+        assert_eq!(read(&progress).unwrap().dats.len(), 20);
+        assert_eq!(progress.now(), (PackStep::ReadingCatalogues, 20, Some(20)));
+
+        progress
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(read(&progress).is_err());
+        assert_eq!(progress.now().1, 1, "ends after the one it was reading");
+        copy.discard();
+        assert!(unpack_pack_zip(&zip_path, &parent, &progress).is_err());
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    }
 
     #[test]
     fn pack_comparison_tells_same_release_from_update_from_unrelated() {
@@ -1106,13 +1147,15 @@ mod tests {
         write_zip(&zip_path, &[("a/one.dat", &body), ("a/two.dat", &body)]);
         let parent = temp.path().join("packs");
         std::fs::create_dir_all(&parent).unwrap();
-        let error = extract_pack_zip_capped(&zip_path, &parent, 5000)
+        let error = extract_pack_zip_capped(&zip_path, &parent, 5000, &PackProgress::default())
             .unwrap_err()
             .to_string();
         assert!(error.contains("larger than EmuWiz will unpack"), "{error}");
         assert!(!parent.join("tosec-big").exists(), "cleaned up");
         // Within the cap it still works.
-        assert!(extract_pack_zip_capped(&zip_path, &parent, 10_000).is_ok());
+        assert!(
+            extract_pack_zip_capped(&zip_path, &parent, 10_000, &PackProgress::default()).is_ok()
+        );
     }
 
     #[test]

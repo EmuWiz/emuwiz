@@ -599,7 +599,13 @@ fn discover_executables_all(roots: &HatariProfileDiscoveryRoots) -> Vec<HatariEx
         .into_iter()
         .filter(|p| is_regular(p))
         .map(|path| HatariExecutable {
-            installation_type: if roots.explicit_executables.contains(&path) {
+            // Only a program set by hand is `Explicit`; the chosen one keeps
+            // its location's type (see `emulator_install_choice::set_by_hand`).
+            installation_type: if crate::emulator_install_choice::set_by_hand(
+                "Hatari",
+                &path,
+                &roots.explicit_executables,
+            ) {
                 HatariInstallationType::Explicit
             } else if roots
                 .appimage_directory
@@ -1688,7 +1694,7 @@ mod chosen_installation_tests {
             }),
         );
         let chosen = paths(&roots);
-        // A chosen installation that has gone falls back to the adapter's rules.
+        // A chosen installation that has gone never lets another copy start.
         crate::emulator_install_choice::set_in_memory_for_test(
             "Hatari",
             Some(crate::emulator_install_choice::Choice::Path {
@@ -1698,6 +1704,6 @@ mod chosen_installation_tests {
         let fallback = paths(&roots);
         crate::emulator_install_choice::set_in_memory_for_test("Hatari", None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        assert!(fallback.is_empty(), "{fallback:?}");
     }
 }

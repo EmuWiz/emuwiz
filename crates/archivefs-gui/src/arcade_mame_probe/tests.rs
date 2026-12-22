@@ -4,7 +4,7 @@ use super::*;
 /// it, a process another test starts at that moment would hold a copy of the
 /// writable descriptor until it execs, and running the script meanwhile fails
 /// with "Text file busy" (ETXTBSY, issue #479).
-pub(super) fn write_script(path: &Path, body: &str) {
+pub(crate) fn write_script(path: &Path, body: &str) {
     let mut writer = std::process::Command::new("/bin/sh")
         .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
         .arg(path)
@@ -17,7 +17,7 @@ pub(super) fn write_script(path: &Path, body: &str) {
 
 /// A stand-in for MAME (never the real program): answers `-listxml` with the
 /// given machine body and `-verifyroms` with the given text.
-pub(super) fn fake(
+pub(crate) fn fake(
     dir: &Path,
     name: &str,
     machine_inner: &str,
@@ -34,14 +34,14 @@ pub(super) fn fake(
     path
 }
 
-fn set_dir(root: &Path) -> PathBuf {
+pub(crate) fn set_dir(root: &Path) -> PathBuf {
     let dir = root.join("arcade").join("gam");
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 /// Waits (bounded) for the background probe to finish.
-pub(super) fn settle(executable: &Path, dir: &Path, extras: &[PathBuf]) -> Arc<ArcadeSetProbe> {
+pub(crate) fn settle(executable: &Path, dir: &Path, extras: &[PathBuf]) -> Arc<ArcadeSetProbe> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(Lookup::Done(probe)) = lookup_with(executable, dir, extras, &[]) {
@@ -105,7 +105,7 @@ fn first_lookup_is_checking_off_thread_and_then_resolves_to_ready() {
     ));
     let probe = settle(&exe, &dir, &[]);
     assert_eq!(probe.verdict.readiness, ArcadeReadiness::Ready);
-    assert_eq!(probe.resolution.state, SetState::Complete);
+    assert_eq!(probe.resolution.as_ref().unwrap().state, SetState::Complete);
 }
 
 #[test]
@@ -178,7 +178,10 @@ fn blocked_set_yields_an_exact_blocker_and_an_incomplete_resolution() {
         "romset gam is bad\ngam         : x.bin (10 bytes) - NOT FOUND (neogeo)",
     );
     let probe = settle(&exe, &set_dir(root.path()), &[]);
-    assert_eq!(probe.resolution.state, SetState::Incomplete);
+    assert_eq!(
+        probe.resolution.as_ref().unwrap().state,
+        SetState::Incomplete
+    );
     let blocker = blocker_for(&probe);
     assert_eq!(blocker.kind, LaunchBlockerKind::MameDependencyBlocked);
     assert!(blocker.detail.contains("neogeo"));
@@ -204,7 +207,10 @@ fn fruit_and_video_with_the_same_mame_data_get_the_same_readiness() {
     let dir = set_dir(root.path());
     let v = settle(&video, &dir, &[]);
     let f = settle(&fruit, &dir, &[]);
-    assert_eq!(v.resolution.state, f.resolution.state);
+    assert_eq!(
+        v.resolution.as_ref().map(|r| r.state.clone()),
+        f.resolution.as_ref().map(|r| r.state.clone())
+    );
     assert_ne!(f.verdict.readiness, ArcadeReadiness::Blocked);
     assert!(
         f.verdict
@@ -240,9 +246,10 @@ fn timeouts_and_spawn_failures_are_not_cached_as_answers() {
     let dir = set_dir(root.path());
     let missing = root.path().join("no-such-mame");
     let probe = settle(&missing, &dir, &[]);
+    // A program that cannot be started: no answer, and its own reason.
     assert_eq!(
         probe.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+        Some(ArcadeBlockReason::MameCouldNotRun)
     );
     let state = manager().state.lock().unwrap();
     let id: Id = (missing.clone(), dir.clone(), Vec::new());
@@ -254,6 +261,134 @@ fn timeouts_and_spawn_failures_are_not_cached_as_answers() {
         state.failed.contains_key(&id),
         "failure is tracked for back-off only"
     );
+}
+
+/// Makes the failure of `exe` on `dir` look old and repeated, as after a
+/// minute of failing checks: its back-off is then at its longest.
+fn age_failure(exe: &Path, dir: &Path) {
+    let id: Id = (exe.to_path_buf(), dir.to_path_buf(), Vec::new());
+    let mut state = manager().state.lock().unwrap();
+    let failure = state.failed.get_mut(&id).expect("the failure is tracked");
+    failure.at = Instant::now() - Duration::from_secs(6);
+    failure.attempts = 8;
+}
+
+/// A look that must be answered by `executable` itself within a couple of
+/// seconds, not after the back-off that follows a failure.
+fn answered_soon(executable: &Path, dir: &Path) -> Arc<ArcadeSetProbe> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(Lookup::Done(probe)) = lookup_with(executable, dir, &[], &[])
+            && probe.verdict.readiness == ArcadeReadiness::Ready
+        {
+            return probe;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still the old failure, the new MAME was not tried"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A set that changes under a held answer must lead to a new check by itself:
+/// the answer is dropped and the drawn launch input is told (it is rebuilt when
+/// the count moves), so the card never stays on "could not build a request".
+#[test]
+fn a_changed_set_drops_its_answer_tells_the_card_and_is_checked_again() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    let exe = fake(root.path(), "mame", "", "", GOOD);
+    let first = settle(&exe, &zip, &[]);
+    let before = answers_dropped();
+    std::fs::write(&zip, b"an exchanged set, longer").unwrap();
+    std::thread::sleep(REVALIDATE_EVERY + Duration::from_millis(100));
+    // The window thread is given the held answer, a worker finds it out of
+    // date and drops it (the count is shared with other tests, so it only
+    // proves it moved), and the next looks ask MAME again by themselves.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let second = loop {
+        if let Some(Lookup::Done(probe)) = lookup_with(&exe, &zip, &[], &[])
+            && !Arc::ptr_eq(&first, &probe)
+        {
+            break probe;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the changed set never led to a new check"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(answers_dropped() > before, "the drop was not counted");
+    drop(second);
+}
+
+#[test]
+fn a_program_that_could_not_run_is_tried_again_at_once_when_it_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    // Nothing at the path: MAME could not be started.
+    let exe = root.path().join("mame");
+    let probe = settle(&exe, &dir, &[]);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::MameCouldNotRun)
+    );
+    // The same path now holds a working MAME (installed, or a launcher fixed).
+    age_failure(&exe, &dir);
+    fake(root.path(), "mame", "", "", GOOD);
+    answered_soon(&exe, &dir);
+}
+
+#[test]
+fn a_program_that_ran_and_said_nothing_is_tried_again_at_once_when_it_is_updated() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let exe = root.path().join("mame");
+    write_script(&exe, "#!/bin/sh\nexit 3\n");
+    let probe = settle(&exe, &dir, &[]);
+    assert!(
+        probe
+            .verdict
+            .block_reason
+            .is_some_and(ArcadeBlockReason::is_no_answer),
+        "{:?}",
+        probe.verdict.block_reason
+    );
+    age_failure(&exe, &dir);
+    fake(root.path(), "mame", "", "", GOOD);
+    answered_soon(&exe, &dir);
+}
+
+#[test]
+fn a_replaced_program_is_not_asked_again_inside_the_minimum_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let exe = root.path().join("mame");
+    settle(&exe, &dir, &[]);
+    // A launcher that rewrites itself: changed, but only just failed.
+    fake(root.path(), "mame", "", "", GOOD);
+    for _ in 0..20 {
+        match lookup_with(&exe, &dir, &[], &[]) {
+            Some(Lookup::Done(probe)) => assert_ne!(
+                probe.verdict.readiness,
+                ArcadeReadiness::Ready,
+                "asked again inside the minimum gap"
+            ),
+            _ => panic!("the failure should still be held"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_different_program_path_is_not_held_back_by_the_failure_of_the_old_one() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let broken = root.path().join("no-such-mame");
+    settle(&broken, &dir, &[]);
+    let working = fake(root.path(), "mame", "", "", GOOD);
+    answered_soon(&working, &dir);
 }
 
 #[test]
@@ -408,7 +543,7 @@ fn invalid_extra_rompath_lines_become_visible_diagnostics() {
     );
     let probe = ArcadeSetProbe {
         set: "gam".into(),
-        resolution: plan_resolution(),
+        resolution: Some(plan_resolution()),
         verdict: archivefs_core::arcade_mame_routing::evaluate_arcade_set(
             "gam",
             None,
@@ -518,7 +653,7 @@ fn a_set_blocked_by_its_bios_setting_is_checked_again_once_corrected() {
     assert!(again.bios_evidence.is_some());
 }
 
-fn zip_set(root: &Path) -> PathBuf {
+pub(crate) fn zip_set(root: &Path) -> PathBuf {
     let collection = root.join("arcade");
     std::fs::create_dir_all(&collection).unwrap();
     let zip = collection.join("gam.zip");
@@ -580,9 +715,18 @@ fn a_new_mame_or_a_removed_bios_set_discards_a_successful_answer() {
     );
     let ready = |probe: &ArcadeSetProbe| probe.verdict.readiness == ArcadeReadiness::Ready;
     assert!(ready(&settle(&launcher, &zip, &[])));
-    let later = |exe: &Path| {
+    // The window thread hands back the held answer while a worker checks it
+    // is still current, so a changed one shows up on a later look.
+    let later = |exe: &Path, want_ready: bool| {
         std::thread::sleep(REVALIDATE_EVERY + Duration::from_millis(100));
-        settle(exe, &zip, &[])
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let probe = settle(exe, &zip, &[]);
+            if ready(&probe) == want_ready || Instant::now() > until {
+                return probe;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     };
 
     fake(
@@ -592,10 +736,13 @@ fn a_new_mame_or_a_removed_bios_set_discards_a_successful_answer() {
         "romof=\"thebios\"",
         "gam : new.bin (16 bytes) - NOT FOUND\nromset gam is bad",
     );
-    assert!(!ready(&later(&launcher)), "the upgrade went unnoticed");
+    assert!(
+        !ready(&later(&launcher, false)),
+        "the upgrade went unnoticed"
+    );
 
     fake(root.path(), "real-mame", "", "romof=\"thebios\"", GOOD);
-    assert!(ready(&later(&launcher)));
+    assert!(ready(&later(&launcher, true)));
     let before = fingerprint(&launcher, &zip, &[], &["thebios".into()]);
     std::fs::write(&bios, b"other bios").unwrap();
     assert!(before != fingerprint(&launcher, &zip, &[], &["thebios".into()]));
@@ -709,4 +856,231 @@ fn a_file_name_never_answers_for_a_differently_catalogued_set() {
     assert_eq!(renamed_set(&renamed, Some("pacman")), None);
     // Nothing catalogued: MAME's own content check is the only answer.
     assert_eq!(renamed_set(&renamed, None), None);
+}
+
+/// The answer the card and the Launch page get from a finished probe, built
+/// the way `run_job` builds it.
+fn answer_from(
+    exe: &Path,
+    dir: &Path,
+    probe: archivefs_core::arcade_mame_routing::ArcadeProbe,
+) -> ArcadeSetProbe {
+    let job = Job {
+        id: (exe.to_path_buf(), dir.to_path_buf(), Vec::new()),
+        set: "gam".into(),
+        executable: exe.to_path_buf(),
+        diagnostics: Vec::new(),
+        saved: None,
+        places: correction::places(),
+    };
+    answer(&job, probe.verdict)
+}
+
+#[test]
+fn a_check_that_did_not_finish_is_never_worded_as_mame_refusing_the_game() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let never_cancelled = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(true);
+
+    // Too slow: a MAME that outlasts the limit.
+    let slow = root.path().join("slow");
+    write_script(&slow, "#!/bin/sh\nsleep 5\n");
+    let timed_out = probe_arcade_set(
+        &slow,
+        "gam",
+        &dir,
+        &[],
+        Duration::from_millis(300),
+        &never_cancelled,
+    );
+    // Stopped by the player.
+    let good = fake(root.path(), "good", "", "", GOOD);
+    let stopped = probe_arcade_set(&good, "gam", &dir, &[], PROBE_TIMEOUT, &cancelled);
+    // Could not be run at all.
+    let missing = root.path().join("no-such-mame");
+    let not_run = probe_arcade_set(&missing, "gam", &dir, &[], PROBE_TIMEOUT, &never_cancelled);
+
+    // Could not be run at all: its own reason and cure (Emulator Setup).
+    let probe = answer_from(&missing, &dir, not_run);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::MameCouldNotRun)
+    );
+    assert_eq!(blocker_for(&probe).kind, LaunchBlockerKind::MameCouldNotRun);
+    for (exe, probe, what) in [(&slow, timed_out, "timeout"), (&good, stopped, "cancel")] {
+        let probe = answer_from(exe, &dir, probe);
+        assert_eq!(
+            probe.verdict.block_reason,
+            Some(ArcadeBlockReason::CheckFailed),
+            "{what}"
+        );
+        // Even where the catalogue calls the set complete.
+        let mut plan = plan_with_mame();
+        apply_verdict(&mut plan, &probe, Some(SetState::Complete));
+        let candidate = &plan.candidates[0];
+        assert_eq!(candidate.readiness, LaunchReadiness::Blocked, "{what}");
+        let blocker = &candidate.blockers[0];
+        assert_eq!(
+            blocker.kind,
+            LaunchBlockerKind::MameCheckDidNotFinish,
+            "{what}"
+        );
+        assert!(
+            !blocker.detail.contains("cannot start it"),
+            "{what}: {}",
+            blocker.detail
+        );
+        assert_eq!(
+            blocker_for(&probe).kind,
+            LaunchBlockerKind::MameCheckDidNotFinish
+        );
+    }
+}
+
+#[test]
+fn a_real_refusal_from_mame_still_says_mame_cannot_start_the_game() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let exe = fake(
+        root.path(),
+        "refuses",
+        "",
+        "",
+        "gam         : x.bin (10 bytes) - NOT FOUND\nromset gam is bad",
+    );
+    let probe = settle(&exe, &dir, &[]);
+    let mut plan = plan_with_mame();
+    apply_verdict(&mut plan, &probe, Some(SetState::Complete));
+    let blocker = &plan.candidates[0].blockers[0];
+    assert_ne!(blocker.kind, LaunchBlockerKind::MameCheckDidNotFinish);
+    assert!(
+        blocker.detail.contains("cannot start it as it is"),
+        "{}",
+        blocker.detail
+    );
+}
+
+#[test]
+fn a_check_that_did_not_finish_is_not_saved_and_try_again_recovers() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let saved_file = root.path().join("saved.json");
+    saved::TEST_FILE.with(|f| *f.borrow_mut() = Some(saved_file.clone()));
+    // First the program is missing: the check cannot run.
+    let exe = root.path().join("mame-later");
+    let first = settle(&exe, &dir, &[]);
+    assert!(
+        first
+            .verdict
+            .block_reason
+            .is_some_and(ArcadeBlockReason::is_no_answer)
+    );
+    // Nothing was written down as an answer, so a restart asks again.
+    assert!(
+        saved::find(&saved_file, &exe, &dir, &[]).is_none(),
+        "a check that did not finish was saved"
+    );
+    // The program now works. Within the back-off the failure is still shown...
+    fake(root.path(), "mame-later", "", "", GOOD);
+    assert!(matches!(
+        lookup_with(&exe, &dir, &[], &[]),
+        Some(Lookup::Done(ref p))
+            if p.verdict.block_reason.is_some_and(ArcadeBlockReason::is_no_answer)
+    ));
+    // ... and "Check again" (the explicit recheck) clears it at once.
+    invalidate_path(&dir);
+    let second = settle(&exe, &dir, &[]);
+    assert_eq!(second.verdict.readiness, ArcadeReadiness::Ready);
+    saved::TEST_FILE.with(|f| *f.borrow_mut() = None);
+}
+
+#[test]
+fn an_unfinished_check_leaves_the_set_state_not_known_never_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let missing = root.path().join("no-such-mame");
+    let stopped = AtomicBool::new(true);
+    let good = fake(root.path(), "good", "", "", GOOD);
+    for probe in [
+        probe_arcade_set(
+            &missing,
+            "gam",
+            &dir,
+            &[],
+            PROBE_TIMEOUT,
+            &AtomicBool::new(false),
+        ),
+        probe_arcade_set(&good, "gam", &dir, &[], PROBE_TIMEOUT, &stopped),
+    ] {
+        let probe = answer_from(&good, &dir, probe);
+        assert!(probe.resolution.is_none());
+    }
+    // A real answer still carries a state.
+    let real = settle(&good, &dir, &[]);
+    assert_eq!(real.resolution.as_ref().unwrap().state, SetState::Complete);
+}
+
+#[test]
+fn a_second_lookup_joins_the_running_check_and_closing_stops_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let calls = root.path().join("calls");
+    let slow = root.path().join("slow");
+    write_script(
+        &slow,
+        &format!("#!/bin/sh\necho x >> {}\nsleep 20\n", calls.display()),
+    );
+    // The first lookup starts the check; the second (Play pressed again) finds
+    // it running and does not start another.
+    assert!(matches!(
+        lookup_with(&slow, &dir, &[], &[]),
+        Some(Lookup::Checking)
+    ));
+    assert!(matches!(
+        lookup_with(&slow, &dir, &[], &[]),
+        Some(Lookup::Checking)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !calls.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let started = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert_eq!(started.lines().count(), 1, "a second check was started");
+    // Closing EmuWiz stops it, and leaves no answer behind.
+    cancel_all();
+    let state = manager().state.lock().unwrap();
+    let id: Id = (slow.clone(), dir.clone(), Vec::new());
+    assert!(!state.inflight.contains_key(&id), "check still running");
+    assert!(!state.done.contains_key(&id) && !state.failed.contains_key(&id));
+}
+
+#[test]
+fn a_start_is_refused_when_the_folder_changed_since_the_answer_it_relied_on() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = fake(root.path(), "m", "", "", "romset gam is good");
+    let dir = set_dir(root.path());
+    let _ = settle(&exe, &dir, &[]);
+    assert!(still_holds(&exe, &dir).is_ok(), "nothing changed yet");
+    // A ROM file appears (or goes) after the answer was held.
+    std::thread::sleep(Duration::from_millis(40));
+    std::fs::write(dir.join("rom.bin"), b"x").unwrap();
+    let refusal = still_holds(&exe, &dir).unwrap_err();
+    assert!(refusal.contains("changed"), "{refusal}");
+    // Until MAME has been asked again, it keeps refusing; it never starts on
+    // the old answer.
+    assert!(still_holds(&exe, &dir).is_err());
+}
+
+#[test]
+fn a_start_is_refused_when_a_zip_set_was_exchanged_since_the_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let zip = zip_set(root.path());
+    let exe = fake(root.path(), "mz", "", "", GOOD);
+    let _ = settle(&exe, &zip, &[]);
+    assert!(still_holds(&exe, &zip).is_ok());
+    std::thread::sleep(Duration::from_millis(40));
+    std::fs::write(&zip, b"a different, longer set").unwrap();
+    let refusal = still_holds(&exe, &zip).unwrap_err();
+    assert!(refusal.contains("changed"), "{refusal}");
 }

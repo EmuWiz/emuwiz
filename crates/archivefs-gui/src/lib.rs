@@ -402,6 +402,7 @@ pub(crate) mod tape_analysis_page;
 mod ui;
 mod view_mode;
 mod vmu_link;
+mod workflow_status_view;
 use view_mode::{GuiMode, load_gui_mode, save_gui_mode};
 
 use crate::romm_config::{

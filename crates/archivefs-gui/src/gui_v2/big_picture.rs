@@ -103,6 +103,9 @@ enum Overlay {
 enum GameAction {
     Play,
     Fix(ReadinessAction),
+    /// A held game's own Fix or "Play once using …" (its label is the
+    /// card's, from `CompactReadiness::held_actions`).
+    Held(ReadinessAction),
     Details,
 }
 
@@ -327,6 +330,17 @@ impl BigPicture {
         self.actions.clear();
         self.play_refusal = None;
     }
+
+    /// Once the check Play waited for has answered, "Checking…" gives way to
+    /// what happened: nothing once it started, else where the reason is. It
+    /// runs before anything that skips the Launch step's own Play, so a
+    /// refused "Play once" never leaves "Checking…" above the real reason.
+    fn settle_play_wait(&mut self, pending: bool, started: bool) {
+        if self.play_waiting && !pending {
+            self.play_waiting = false;
+            self.notice = launch_play_notice(started, false);
+        }
+    }
 }
 
 /// The controller on an ordinary page: it moves real keyboard focus, and Select
@@ -401,6 +415,13 @@ fn game_actions(view: &CompactReadiness) -> Vec<GameAction> {
     let mut actions = Vec::with_capacity(3);
     if !view.pending {
         actions.extend(fix);
+        // A held game: why is said above; its Fix and "Play once using …"
+        // follow Choose emulator, each reachable with a controller alone.
+        actions.extend(
+            view.held_actions
+                .iter()
+                .map(|(action, _)| GameAction::Held(*action)),
+        );
     }
     // While nothing is known yet Play keeps its place, disabled.
     if view.play_enabled || view.pending {
@@ -413,11 +434,19 @@ fn game_actions(view: &CompactReadiness) -> Vec<GameAction> {
     actions
 }
 
-fn action_label(action: GameAction) -> &'static str {
+fn action_label(action: GameAction, view: Option<&CompactReadiness>) -> String {
     match action {
-        GameAction::Play => "Play",
-        GameAction::Fix(fix) => readiness::action_label(fix),
-        GameAction::Details => "Game details",
+        GameAction::Play => "Play".to_owned(),
+        GameAction::Fix(fix) => readiness::action_label(fix).to_owned(),
+        GameAction::Held(held) => view
+            .and_then(|view| {
+                view.held_actions
+                    .iter()
+                    .find(|(action, _)| *action == held)
+                    .map(|(_, label)| label.clone())
+            })
+            .unwrap_or_else(|| readiness::action_label(held).to_owned()),
+        GameAction::Details => "Game details".to_owned(),
     }
 }
 
@@ -429,6 +458,23 @@ fn refocus(previous: Option<GameAction>, actions: &[GameAction]) -> usize {
     previous
         .and_then(|previous| actions.iter().position(|action| *action == previous))
         .unwrap_or(0)
+}
+
+/// Where Big Picture goes after "Play once using …": nowhere once the game
+/// started (the running-game strip says the rest); otherwise always the
+/// Launch step, which says why it was refused or watches the check that is
+/// still running until it answers (`play_waiting` is cleared only there).
+fn play_once_step(id: i64, route: Option<&Route>, started: bool) -> Option<Step> {
+    if started {
+        return None;
+    }
+    Some(match route {
+        Some(Route::Task {
+            section: super::routes::Section::Launch,
+            game,
+        }) => Step::Launch(*game),
+        _ => Step::Launch(id),
+    })
 }
 
 /// What a Launch-step Play says when it did not start the game at once.
@@ -691,6 +737,9 @@ impl App {
             .map(|command| (command, false))
             .collect();
         commands.extend(state.pad_commands(now, open));
+        if !commands.is_empty() {
+            super::free_later::note_input();
+        }
         if focused {
             // Taken even when closed, so a key held while a game runs or in
             // the grace period after it does not act on Big Picture. The Launch
@@ -985,14 +1034,6 @@ impl App {
     /// a fresh press or click runs it; the page below shows every check, and
     /// a refusal or a needed choice stays there with nothing started.
     fn big_picture_launch_play(&mut self, ui: &mut egui::Ui, state: &mut BigPicture, id: i64) {
-        if !state.launch_play
-            || self
-                .library
-                .game(id)
-                .is_none_or(|game| game.no_file_launch())
-        {
-            return;
-        }
         let pending = |app: &Self| {
             app.native_workflows
                 .as_ref()
@@ -1003,10 +1044,16 @@ impl App {
                 .as_ref()
                 .is_some_and(|workflows| workflows.launch_in_progress())
         };
-        if state.play_waiting && !pending(self) {
-            // The checks answered: it started, or it was refused below.
-            state.play_waiting = false;
-            state.notice = launch_play_notice(started(self), false);
+        // The checks answered: it started, or it was refused below. Also on
+        // a Launch step with no Play of its own ("Play once" on a held game).
+        state.settle_play_wait(pending(self), started(self));
+        if !state.launch_play
+            || self
+                .library
+                .game(id)
+                .is_none_or(|game| game.no_file_launch())
+        {
+            return;
         }
         let offered = self
             .native_workflows
@@ -1081,7 +1128,28 @@ impl App {
                 None => state.enter_step(Step::Launch(id)),
             },
             GameAction::Details => self.go(Route::Game(id)),
-            GameAction::Fix(fix) => {
+            // "Play once using …": that route for this one launch, nothing
+            // saved, then the ordinary Play with all its checks, here.
+            GameAction::Held(ReadinessAction::PlayOnceInstead) => {
+                let workflows = self.native_workflows.get_or_insert_with(|| {
+                    Box::new(super::native_workflows::NativeWorkflows::new(
+                        context.clone(),
+                    ))
+                });
+                let route =
+                    workflows.readiness_action_route(context, ReadinessAction::PlayOnceInstead, id);
+                let waiting = workflows.play_pending() == Some(id);
+                let started = workflows.launch_in_progress();
+                // Not started: the Launch step says why, or watches the
+                // check until it answers ("Checking…" never stays up).
+                if let Some(step) = play_once_step(id, route.as_ref(), started) {
+                    state.enter_step(step);
+                }
+                state.play_waiting = waiting;
+                state.notice = launch_play_notice(started, waiting);
+                context.request_repaint();
+            }
+            GameAction::Fix(fix) | GameAction::Held(fix) => {
                 let route = self
                     .native_workflows
                     .as_mut()
@@ -1448,7 +1516,9 @@ impl App {
                     for (index, action) in state.actions.iter().enumerate() {
                         let focused = index == state.action;
                         let off = *action == GameAction::Play && state.play_refusal.is_some();
-                        let mut label = RichText::new(action_label(*action)).size(24.0).strong();
+                        let mut label = RichText::new(action_label(*action, view.as_ref()))
+                            .size(24.0)
+                            .strong();
                         if off {
                             label = label.color(blue::SECONDARY_TEXT);
                         }
@@ -1802,7 +1872,80 @@ mod tests {
             fix,
             pending,
             more_findings: 0,
+            held_actions: Vec::new(),
         }
+    }
+
+    /// With only a controller, a held game's Game step says why its chosen
+    /// emulator can't start it (the card's text) and offers Choose
+    /// emulator, the Fix and "Play once using …" as actions of the list the
+    /// pad moves through and Select runs; with no other emulator, still the
+    /// reason and the Fix.
+    #[test]
+    fn a_held_game_offers_its_fix_and_play_once_to_a_controller() {
+        use crate::gui_v2::launch_readiness_summary::{
+            self as summary, ReadinessFreshness, tests::held_duckstation,
+        };
+        let projected = summary::project_gated(
+            &held_duckstation(true),
+            ReadinessFreshness::Current,
+            &|_| true,
+        );
+        let view = summary::compact(&projected, false);
+        assert!(
+            view.reason
+                .starts_with("Your chosen DuckStation can't start this game: "),
+            "{}",
+            view.reason
+        );
+        let actions = game_actions(&view);
+        assert_eq!(
+            actions,
+            [
+                GameAction::Fix(ReadinessAction::ChooseEmulator),
+                GameAction::Held(ReadinessAction::SetUpEmulator),
+                GameAction::Held(ReadinessAction::PlayOnceInstead),
+                GameAction::Details
+            ]
+        );
+        let labels: Vec<String> = actions
+            .iter()
+            .map(|action| action_label(*action, Some(&view)))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Choose emulator",
+                "Choose another",
+                "Play once using PCSX2",
+                "Game details"
+            ]
+        );
+        // Focus stays on Play once when the answer is drawn again.
+        assert_eq!(
+            refocus(
+                Some(GameAction::Held(ReadinessAction::PlayOnceInstead)),
+                &actions
+            ),
+            2
+        );
+
+        let projected = summary::project(&held_duckstation(false), ReadinessFreshness::Current);
+        let view = summary::compact(&projected, false);
+        assert!(
+            view.reason
+                .starts_with("Your chosen DuckStation can't start this game: "),
+            "{}",
+            view.reason
+        );
+        assert_eq!(
+            game_actions(&view),
+            [
+                GameAction::Fix(ReadinessAction::ChooseEmulator),
+                GameAction::Held(ReadinessAction::SetUpEmulator),
+                GameAction::Details
+            ]
+        );
     }
 
     #[test]
@@ -1876,6 +2019,67 @@ mod tests {
         state.enter_step(Step::Launch(1));
         assert!(state.launch_play);
         assert!(!state.play_waiting, "a new visit never inherits a wait");
+    }
+
+    /// "Play once using …" that did not start the game always goes to the
+    /// Launch step, also while its check is still running or when no route
+    /// came back, so "Checking…" is answered there and never left hanging.
+    #[test]
+    fn play_once_goes_to_the_launch_step_unless_the_game_started() {
+        let launch = Route::Task {
+            section: crate::gui_v2::routes::Section::Launch,
+            game: 7,
+        };
+        assert_eq!(play_once_step(7, Some(&launch), true), None);
+        assert_eq!(play_once_step(7, None, true), None);
+        assert_eq!(
+            play_once_step(7, Some(&launch), false),
+            Some(Step::Launch(7))
+        );
+        // Waiting for the check (no route back) or any other route: the
+        // Launch step all the same.
+        assert_eq!(play_once_step(7, None, false), Some(Step::Launch(7)));
+        assert_eq!(
+            play_once_step(7, Some(&Route::Game(7)), false),
+            Some(Step::Launch(7))
+        );
+        // And there the wait is watched: a new visit starts clean, then the
+        // caller records the wait the Launch step polls.
+        let mut state = BigPicture::new(None, None);
+        state.play_waiting = true;
+        state.enter_step(play_once_step(7, None, false).expect("launch step"));
+        assert_eq!(state.step, Step::Launch(7));
+        assert!(!state.play_waiting);
+    }
+
+    /// "Play once" on a held game: its Launch step has no Play of its own,
+    /// yet once the check answers "Checking…" gives way to the refusal (or
+    /// to nothing once it started), never staying above the real reason.
+    #[test]
+    fn a_refused_play_once_does_not_leave_checking_on_screen() {
+        let mut state = BigPicture::new(None, None);
+        state.enter_step(Step::Game(7));
+        state.actions = vec![
+            GameAction::Held(ReadinessAction::PlayOnceInstead),
+            GameAction::Details,
+        ];
+        state.enter_step(Step::Launch(7));
+        assert!(!state.launch_play, "a held game's Launch step has no Play");
+        state.play_waiting = true;
+        state.notice = launch_play_notice(false, true);
+        state.settle_play_wait(true, false);
+        assert!(state.play_waiting, "still checking");
+        assert_eq!(state.notice, launch_play_notice(false, true));
+        state.settle_play_wait(false, false);
+        assert!(!state.play_waiting);
+        assert_eq!(state.notice.as_ref().map(|n| n.tone), Some(Tone::Warning));
+        state.play_waiting = true;
+        state.notice = launch_play_notice(false, true);
+        state.settle_play_wait(false, true);
+        assert_eq!(
+            state.notice, None,
+            "started: the running strip says the rest"
+        );
     }
 
     #[test]

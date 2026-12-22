@@ -10,6 +10,9 @@ fn nothing_found() -> confirmed_folders_page::FolderSystems {
         reasons: Vec::new(),
         review: None,
         stopped_part_way: None,
+        unsystemed: Default::default(),
+        choices: Vec::new(),
+        effect: None,
     }
 }
 
@@ -148,4 +151,33 @@ fn the_automatic_reread_keeps_an_error_a_person_s_action_left_and_an_outdated_re
         app.folder_systems.wanted.is_none(),
         "the current read uses it"
     );
+}
+
+#[test]
+fn a_count_taken_while_the_library_changed_is_not_kept_and_the_page_is_read_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let key = (
+        std::path::PathBuf::from("/games/Disks"),
+        "Commodore 64".to_string(),
+    );
+    let counted = || {
+        let mut found = nothing_found();
+        found.effect = Some((key.0.clone(), key.1.clone(), Default::default()));
+        found
+    };
+    app.folder_systems.effects_asked.insert(key.clone());
+    app.folder_systems.job = Some(1);
+    app.folder_systems.library_changed_during_read = true;
+    app.finish_folder_systems(Ok(counted()));
+    assert!(
+        app.folder_systems.effects.is_empty(),
+        "an outdated count is not kept"
+    );
+    assert!(!app.folder_systems.loaded, "the page is read again");
+    assert!(!app.folder_systems.effects_asked.contains(&key));
+    // A count with no change meanwhile is kept.
+    app.folder_systems.job = Some(2);
+    app.finish_folder_systems(Ok(counted()));
+    assert!(app.folder_systems.effects.contains_key(&key));
 }

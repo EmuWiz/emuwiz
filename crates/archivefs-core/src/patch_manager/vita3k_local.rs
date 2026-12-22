@@ -149,18 +149,23 @@ fn executable_candidates(roots: &Vita3kProfileDiscoveryRoots) -> Vec<Vita3kExecu
 }
 
 fn executable_candidates_all(roots: &Vita3kProfileDiscoveryRoots) -> Vec<Vita3kExecutable> {
-    let mut paths: Vec<(PathBuf, Vita3kInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .cloned()
-        .map(|p| (p, Vita3kInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, Vita3kInstallationType)> = Vec::new();
     if let Some(path_env) = env::var_os("PATH") {
         for directory in env::split_paths(&path_env) {
             paths.push((directory.join("vita3k"), Vita3kInstallationType::Native));
             paths.push((directory.join("Vita3K"), Vita3kInstallationType::Native));
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "Vita3K",
+        &roots.explicit_executables,
+        &paths,
+        Vita3kInstallationType::Explicit,
+        Vita3kInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     paths
@@ -897,7 +902,7 @@ mod chosen_installation_tests {
             }),
         );
         let chosen = paths(&roots);
-        // A chosen installation that has gone falls back to the adapter's rules.
+        // A chosen installation that has gone never lets another copy start.
         crate::emulator_install_choice::set_in_memory_for_test(
             "Vita3K",
             Some(crate::emulator_install_choice::Choice::Path {
@@ -907,6 +912,6 @@ mod chosen_installation_tests {
         let fallback = paths(&roots);
         crate::emulator_install_choice::set_in_memory_for_test("Vita3K", None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        assert!(fallback.is_empty(), "{fallback:?}");
     }
 }

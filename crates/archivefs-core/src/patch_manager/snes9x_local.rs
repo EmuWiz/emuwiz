@@ -143,17 +143,20 @@ fn make_profile(exe: &Snes9xExecutable) -> Snes9xProfile {
 /// "installation found but unusable" apart from "no installation candidate"
 /// (an empty `profiles` list).
 pub fn discover_snes9x_profiles(roots: &Snes9xProfileDiscoveryRoots) -> Snes9xProfileDiscovery {
-    let mut ordered: Vec<(PathBuf, Snes9xInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .cloned()
-        .map(|p| (p, Snes9xInstallationType::Explicit))
+    let native: Vec<(PathBuf, Snes9xInstallationType)> = native_candidates(roots)
+        .into_iter()
+        .map(|p| (p, Snes9xInstallationType::Native))
         .collect();
-    ordered.extend(
-        native_candidates(roots)
-            .into_iter()
-            .map(|p| (p, Snes9xInstallationType::Native)),
+    // Explicit programs first. The chosen program keeps the type its
+    // location gives it (see `emulator_install_choice::set_by_hand`).
+    let mut ordered = crate::emulator_install_choice::listed_programs(
+        "Snes9x",
+        &roots.explicit_executables,
+        &native,
+        Snes9xInstallationType::Explicit,
+        Snes9xInstallationType::Native,
     );
+    ordered.extend(native);
 
     let ordered =
         crate::emulator_install_choice::prefer_chosen("Snes9x", ordered, |entry| entry.0.as_path());
@@ -402,6 +405,10 @@ mod chosen_installation_tests {
         crate::emulator_install_choice::set_in_memory_for_test("Snes9x", None);
         assert_eq!(chosen.len(), 1);
         assert!(mentions(&chosen, &programs[1]));
-        assert_eq!(fallback, before);
+        // A chosen installation that has gone never lets another copy start.
+        assert!(
+            programs.iter().all(|program| !mentions(&fallback, program)),
+            "{fallback:?}"
+        );
     }
 }

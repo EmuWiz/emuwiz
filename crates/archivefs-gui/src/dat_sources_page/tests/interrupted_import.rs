@@ -40,6 +40,9 @@ fn download(root: &Path) -> DetectedPack {
         path,
         kind: DetectedPackKind::Tosec,
         dat_count: 3,
+        dat_names: ["Games - [ADF]", "Demos - [ADF]", "Applications - [ADF]"]
+            .map(|name| format!("Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat"))
+            .into(),
         modified_unix_seconds: modified
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -127,14 +130,14 @@ fn other_endings(page: &mut DatSourcesPageState, root: &Path) {
     assert_eq!(std::fs::read(&zip).unwrap(), good);
 }
 
-/// Closed after the pack was registered, before its catalogues were ready;
-/// and the unpacked copy deleted by hand.
-fn registered_only(page: &mut DatSourcesPageState, pack: DetectedPack) {
+/// A pack that is registered and ticked, and whose catalogues are still to be
+/// prepared.
+fn registered_with_note(page: &mut DatSourcesPageState, pack: &DetectedPack) -> String {
     page.start_pack_import(pack.path.clone());
     page.wait_tosec_job();
     let mut packs = page.tosec_packs.to_vec();
     let ticked = packs[0].dats[0].selection_key();
-    packs[0].selections.insert(ticked.clone());
+    packs[0].selections.insert(ticked);
     archivefs_core::dat::tosec_release_pack::save_tosec_packs(&page.tosec_packs_path, &packs)
         .unwrap();
     let id = packs[0].pack_id.clone();
@@ -143,6 +146,52 @@ fn registered_only(page: &mut DatSourcesPageState, pack: DetectedPack) {
     attempts::begin(&page.tosec_packs_path, &pack.path, key, true, true).unwrap();
     attempts::registered(&page.tosec_packs_path, &pack.path, &id).unwrap();
     page.update_all.attempts = attempts::load(&page.tosec_packs_path);
+    id
+}
+
+/// dev.10.4 noted a download as dealt with when it began with it, and kept no
+/// note of an import that did not finish.
+fn begun_by_dev_10_4(page: &mut DatSourcesPageState, state: &Path, pack: &DetectedPack) {
+    let key = pack.seen_key();
+    AutoState::update(state, |state| state.packs_seen.push(key)).unwrap();
+    let found = std::slice::from_ref(pack);
+    let look = |page: &mut DatSourcesPageState| {
+        pack_autodetect::note_not_imported(state, &page.tosec_packs_path, found);
+        page.update_all.attempts = attempts::load(&page.tosec_packs_path);
+        start(page, pack);
+    };
+    look(page);
+    assert!(page.tosec_packs.is_empty(), "only the person decides");
+    let shown = only_unfinished(page);
+    assert_eq!(shown.button(), "Import now");
+    assert!(shown.text().starts_with("Not imported yet."));
+
+    // Taken off the page: it is not brought up again.
+    page.apply(DatSourcesPageAction::ForgetImport {
+        source: pack.path.clone(),
+    });
+    look(page);
+    assert!(page.view().unfinished_imports.is_empty());
+
+    AutoState::update(state, |state| state.packs_settled.clear()).unwrap();
+    look(page);
+    page.apply(DatSourcesPageAction::TryImportAgain {
+        source: pack.path.clone(),
+    });
+    page.wait_tosec_job();
+    assert_eq!(page.tosec_packs.len(), 1, "{:?}", page.tosec_action_error);
+    // One that is imported is none of these.
+    AutoState::update(state, |state| state.packs_settled.clear()).unwrap();
+    look(page);
+    assert!(page.view().unfinished_imports.is_empty());
+}
+
+/// Closed after the pack was registered, before its catalogues were ready;
+/// and the unpacked copy deleted by hand.
+fn registered_only(page: &mut DatSourcesPageState, pack: DetectedPack) {
+    let id = registered_with_note(page, &pack);
+    let ticked = page.tosec_packs[0].dats[0].selection_key();
+    assert_eq!(page.tosec_packs[0].pack_id, id);
     assert!(only_unfinished(page).text().starts_with("Imported, but"));
     assert!(page.tosec_managed_staged.is_none());
     start(page, &pack);
@@ -287,6 +336,42 @@ fn step() {
             println!("step done");
             std::process::exit(0);
         }
+        "removed" => {
+            let id = registered_with_note(&mut page, &pack);
+            page.apply(DatSourcesPageAction::RemoveTosecReleasePack { pack_id: id });
+            assert!(page.tosec_packs.is_empty());
+            assert!(page.view().unfinished_imports.is_empty());
+            println!("step done");
+            std::process::exit(0);
+        }
+        "after removing" => {
+            assert!(attempts::load(&page.tosec_packs_path).is_empty());
+            start(&mut page, &pack);
+            assert!(!page.is_busy(), "removed, and imported all the same");
+            assert!(page.tosec_packs.is_empty());
+            println!("step done");
+            std::process::exit(0);
+        }
+        "prepared by hand" => {
+            let id = registered_with_note(&mut page, &pack);
+            page.start_tosec_stage(&id, false, false);
+            page.wait_tosec_job();
+            assert!(
+                page.tosec_managed_staged.is_some(),
+                "{:?}",
+                page.tosec_managed_error
+            );
+            assert!(page.view().unfinished_imports.is_empty());
+            start(&mut page, &pack);
+            assert!(!page.is_busy(), "prepared a second time");
+            println!("step done");
+            std::process::exit(0);
+        }
+        "begun by dev.10.4" => {
+            begun_by_dev_10_4(&mut page, &state, &pack);
+            println!("step done");
+            std::process::exit(0);
+        }
         "registered only" => {
             registered_only(&mut page, pack);
             println!("step done");
@@ -410,4 +495,23 @@ fn a_registered_pack_is_prepared_at_the_next_start_and_a_deleted_copy_made_again
 fn an_import_that_did_not_finish_stays_visible_with_its_reason() {
     let temp = profile();
     run(&temp.root, "other endings").unwrap();
+}
+
+#[test]
+fn a_removed_pack_does_not_come_back_at_the_next_start() {
+    let temp = profile();
+    run(&temp.root, "removed").unwrap();
+    run(&temp.root, "after removing").unwrap();
+}
+
+#[test]
+fn a_pack_prepared_by_hand_is_not_prepared_again_at_the_next_start() {
+    let temp = profile();
+    run(&temp.root, "prepared by hand").unwrap();
+}
+
+#[test]
+fn a_download_dev_10_4_began_with_is_shown_as_not_imported_yet() {
+    let temp = profile();
+    run(&temp.root, "begun by dev.10.4").unwrap();
 }

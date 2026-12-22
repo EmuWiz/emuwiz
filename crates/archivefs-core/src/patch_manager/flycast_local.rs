@@ -520,8 +520,23 @@ fn discover_executables_all(roots: &FlycastProfileDiscoveryRoots) -> Vec<Flycast
     paths
         .into_iter()
         .filter(|path| is_regular_file(path))
+        // A copy chosen in Emulator Setup keeps the type its location gives
+        // it (Portable beside `$APPIMAGE`, Native otherwise): no profile is
+        // ever `Explicit` unless a settings folder was given explicitly, so
+        // typing the chosen program `Explicit` left it bound to nothing and
+        // choosing Flycast stopped it from starting. Only a program set by
+        // hand is `Explicit` (see `emulator_install_choice::set_by_hand`).
         .map(|path| FlycastExecutable {
-            installation_type: if roots.explicit_executables.contains(&path) {
+            // With a settings folder given explicitly, its `Explicit` profile is
+            // the one that runs, so every listed program, the chosen one too,
+            // is `Explicit` for it.
+            installation_type: if crate::emulator_install_choice::set_by_hand(
+                "Flycast",
+                &path,
+                &roots.explicit_executables,
+            ) || (!roots.explicit_configuration_roots.is_empty()
+                && roots.explicit_executables.contains(&path))
+            {
                 FlycastInstallationType::Explicit
             } else if roots
                 .appimage_directory
@@ -1327,6 +1342,96 @@ mod tests {
             image
         );
     }
+    /// Choosing the AppImage in Emulator Setup keeps it Play's binding: it
+    /// was typed `Explicit`, which no profile is, and Play was refused with
+    /// "no discovered executable is associated with this profile".
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_flycast_appimage_still_binds_the_native_profile() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let t = TempDir::new().unwrap();
+        let mut r = roots(&t);
+        let dir = r.home.join("Applications/Flycast");
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("flycast-x86_64-2.7.AppImage");
+        let mut bytes = b"\x7fELF\x02\x01\x01\x00AI\x02".to_vec();
+        bytes.resize(64, 0);
+        fs::write(&image, &bytes).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        write(&r.xdg_config_home.join("flycast"), "[config]\n");
+        set_in_memory_for_test(
+            "Flycast",
+            Some(Choice::Path {
+                path: image.clone(),
+            }),
+        );
+        // What `from_environment` reads from the choice.
+        r.explicit_executables = vec![image.clone()];
+        let discovery = discover_flycast_profiles(&r);
+        let native = discovery
+            .profiles
+            .iter()
+            .find(|p| p.installation_type == FlycastInstallationType::Native)
+            .unwrap();
+        assert!(native.eligible);
+        assert_eq!(
+            resolve_flycast_native_launch_binding(native)
+                .unwrap()
+                .executable,
+            image
+        );
+        set_in_memory_for_test("Flycast", None);
+    }
+    /// Flycast's pages (cheats, BIOS guidance and Play all take the profile
+    /// Play binds) never use the native Flycast folder for a chosen Flatpak:
+    /// no profile binds until another copy is chosen.
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_flatpak_never_binds_the_native_flycast_folder() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let t = TempDir::new().unwrap();
+        let r = roots(&t);
+        let dir = r.home.join("Applications/Flycast");
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("flycast-x86_64-2.7.AppImage");
+        let mut bytes = b"\x7fELF\x02\x01\x01\x00AI\x02".to_vec();
+        bytes.resize(64, 0);
+        fs::write(&image, &bytes).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        write(&r.xdg_config_home.join("flycast"), "[config]\n");
+        set_in_memory_for_test(
+            "Flycast",
+            Some(Choice::Flatpak {
+                app_id: "org.flycast.Flycast".into(),
+            }),
+        );
+        let flatpak = discover_flycast_profiles(&r);
+        set_in_memory_for_test("Flycast", None);
+        let unchosen = discover_flycast_profiles(&r);
+        assert!(
+            flatpak
+                .profiles
+                .iter()
+                .all(|profile| resolve_flycast_native_launch_binding(profile).is_err()),
+            "{:?}",
+            flatpak.profiles
+        );
+        let native = unchosen
+            .profiles
+            .iter()
+            .find(|p| p.installation_type == FlycastInstallationType::Native)
+            .unwrap();
+        assert_eq!(
+            resolve_flycast_native_launch_binding(native)
+                .unwrap()
+                .executable,
+            image
+        );
+    }
     fn write(root: &Path, text: &str) {
         fs::create_dir_all(root).unwrap();
         fs::write(root.join("emu.cfg"), text).unwrap()
@@ -1873,7 +1978,7 @@ mod chosen_installation_tests {
             }),
         );
         let chosen = paths(&roots);
-        // A chosen installation that has gone falls back to the adapter's rules.
+        // A chosen installation that has gone never lets another copy start.
         crate::emulator_install_choice::set_in_memory_for_test(
             "Flycast",
             Some(crate::emulator_install_choice::Choice::Path {
@@ -1883,6 +1988,6 @@ mod chosen_installation_tests {
         let fallback = paths(&roots);
         crate::emulator_install_choice::set_in_memory_for_test("Flycast", None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        assert!(fallback.is_empty(), "{fallback:?}");
     }
 }

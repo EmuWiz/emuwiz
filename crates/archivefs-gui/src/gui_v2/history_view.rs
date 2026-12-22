@@ -2037,6 +2037,7 @@ impl super::App {
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
+            super::history_removed_catalogues::show(ui, self);
         }
 
         if scoped_game.is_none() {

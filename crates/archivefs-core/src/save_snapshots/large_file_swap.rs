@@ -584,6 +584,7 @@ fn make_backup(
                 modified_unix_seconds: u64::try_from(player.stamp.modified.0).ok(),
             }],
             completeness: SaveSnapshotCompleteness::Complete,
+            made_while_unsure: false,
         };
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| io_at(&partial, error))?;
         write_file(&partial.join("manifest.json"), &bytes).map_err(SaveRestoreError::Snapshot)?;

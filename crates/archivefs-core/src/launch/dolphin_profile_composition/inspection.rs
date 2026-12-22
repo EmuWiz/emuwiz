@@ -237,6 +237,7 @@ mod tests {
                 appimage_directory: None,
                 dolphin_emu_userpath_override: None,
                 path_override: Some(vec![]),
+                follow_choice: false,
             };
             let profile = discover_dolphin_local_profiles(&roots)
                 .profiles

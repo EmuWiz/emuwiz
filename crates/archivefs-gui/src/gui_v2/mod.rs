@@ -20,6 +20,7 @@ mod bezel_history;
 mod bg_readiness;
 mod big_picture;
 mod browse_play;
+pub(crate) mod busy_symbol;
 mod card_restore;
 mod cheat_assistant_kit;
 mod cheat_extras_page;
@@ -76,6 +77,7 @@ mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_link_repair;
+mod history_removed_catalogues;
 mod history_retroarch_cheats;
 mod history_save_restores;
 mod history_system_choices;
@@ -270,6 +272,8 @@ use crate::playing_library_page::{PlayingLibraryPageAction, PlayingLibraryPageSt
 use activity::Activity;
 
 pub(super) const DUPLICATE_SCAN_TITLE: &str = "Finding exact duplicate files";
+/// Most worker messages taken in one frame.
+const EVENTS_A_FRAME: usize = 32;
 /// Shown once the artwork index worker has stopped; it cannot restart.
 pub(super) const ARTWORK_STOPPED: &str =
     "Artwork discovery has stopped. Restart EmuWiz to show pictures again.";
@@ -1099,7 +1103,7 @@ impl App {
         }
         // The old list is freed elsewhere: this frame still holds a copy, and
         // freeing it here could hold the window for seconds.
-        free_later::free_shared(std::mem::replace(&mut self.library, library));
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
         self.library.publish_launch_media();
@@ -1139,7 +1143,7 @@ impl App {
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
         if let Some(index) = self.artwork.index.take() {
-            free_later::free_shared(index);
+            free_later::free_shared_large(index);
         }
         self.artwork.index_loading = false;
         self.index_job = None;
@@ -1417,6 +1421,7 @@ impl App {
         &mut self,
         root: std::path::PathBuf,
         target: save_snapshots::SnapshotTarget,
+        off_queue: bool,
     ) {
         let panel = &mut self.saves_states.snapshots;
         if panel.create_job.is_some() || panel.history_job.is_some() {
@@ -1429,7 +1434,14 @@ impl App {
         );
         self.saves_states.snapshots.create_job = Some(id);
         self.saves_states.snapshots.feedback = None;
-        if !self.send(id, Command::CreateSaveSnapshot { root, target }) {
+        if !self.send(
+            id,
+            Command::CreateSaveSnapshot {
+                root,
+                target,
+                off_queue,
+            },
+        ) {
             self.saves_states.snapshots.create_job = None;
         }
     }
@@ -1472,6 +1484,37 @@ impl App {
         self.saves_states.xbox.job = Some(id);
         if !self.send(id, Command::XboxSaves(Box::new(job))) {
             self.saves_states.xbox.job = None;
+        }
+    }
+    /// "Copy this save to this computer": one copy at a time.
+    fn start_save_local_copy(&mut self, original: std::path::PathBuf, folder: std::path::PathBuf) {
+        let copy = &mut self.saves_states.snapshots.local_copy;
+        if copy.job.is_some() {
+            return;
+        }
+        let id = self.activity.queue(
+            "Copying a save to this computer",
+            Route::Section(Section::Saves),
+            false,
+        );
+        copy.job = Some(id);
+        copy.original = Some(original.clone());
+        copy.result = None;
+        let records = self
+            .saves_states
+            .snapshots
+            .root
+            .as_deref()
+            .map(archivefs_core::save_storage_guard::working_copy_root_beside);
+        if !self.send(
+            id,
+            Command::SaveLocalCopy {
+                original,
+                folder,
+                records,
+            },
+        ) {
+            self.saves_states.snapshots.local_copy.job = None;
         }
     }
     /// Looks again at Xbox drives that were open, keeping the list shown.
@@ -2853,10 +2896,14 @@ impl App {
         let library = self.library.clone();
         self.collections.poll(&library);
         self.one_per_game.poll(&library);
-        for _ in 0..32 {
+        for taken in 1..=EVENTS_A_FRAME {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;
             };
+            if taken == EVENTS_A_FRAME {
+                // More may be waiting; the next look must not be a slow one.
+                context.request_repaint();
+            }
             match event {
                 Event::Started(id) => self.activity.start(id),
                 Event::Progress { id, progress } => self.activity.update_progress(id, progress),
@@ -2980,6 +3027,12 @@ impl App {
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
+                                Payload::SaveLocalCopy { original, result } => {
+                                    let (message, ok) = save_snapshots::local_copy_received(
+                                        self, id, original, result,
+                                    );
                                     self.settle_save_step(id, message, ok);
                                 }
                                 Payload::SaveTracking(result) => {
@@ -3489,12 +3542,14 @@ impl App {
             self.preferences_dirty = None;
             self.send(0, Command::Save(self.saved_preferences()));
         }
-        if self.activity.active() > 0
-            || self.artwork.active() > 0
+        if self.artwork.active() > 0
             || self.filter_dirty.is_some()
             || self.preferences_dirty.is_some()
         {
             context.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(wait) = self.activity.look_again_after() {
+            context.request_repaint_after(wait);
         }
     }
     fn finish_frame(&mut self) {
@@ -3595,6 +3650,8 @@ impl eframe::App for App {
         // set they give up saves nothing, so no half-written result remains.
         self.auto_identify.stop_for_session();
         self.saved_recheck.stop();
+        // A running MAME check ends with the window, never left behind.
+        crate::arcade_mame_probe::cancel_all();
         self.mods.shutdown_finder();
     }
 
@@ -3672,6 +3729,7 @@ impl eframe::App for App {
         self.poll_romm_title();
         self.saved_recheck.poll();
         self.poll_auto_identify(ui.ctx());
+        self.note_quiet(ui.ctx());
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {

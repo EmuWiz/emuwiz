@@ -246,7 +246,11 @@ pub(crate) fn warn_unidentified_tries(
         else {
             continue;
         };
-        if let Some(refused) = refusals.iter().find(|r| &r.profile_id == profile_id) {
+        // After `chosen_copy::explain`: the player's chosen copy's sentence
+        // (and its fix) stays on an option it stops.
+        if let Some(refused) = refusals.iter().find(|r| &r.profile_id == profile_id)
+            && !crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate)
+        {
             for blocker in &mut candidate.blockers {
                 if blocker.kind == LaunchBlockerKind::ProfileIneligible {
                     blocker.detail = refused.reason.clone();

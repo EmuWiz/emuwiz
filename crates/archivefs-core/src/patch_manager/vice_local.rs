@@ -146,13 +146,7 @@ fn profile(
 }
 
 pub fn discover_vice_profiles(roots: &ViceProfileDiscoveryRoots) -> ViceProfileDiscovery {
-    let mut paths: Vec<(PathBuf, ViceInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .take(VICE_MAX_EXPLICIT_EXECUTABLES)
-        .cloned()
-        .map(|p| (p, ViceInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, ViceInstallationType)> = Vec::new();
     if let Some(path_env) = &roots.path_env {
         for directory in env::split_paths(path_env) {
             for name in NATIVE_EXECUTABLES {
@@ -160,8 +154,24 @@ pub fn discover_vice_profiles(roots: &ViceProfileDiscoveryRoots) -> ViceProfileD
             }
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "VICE",
+        &roots.explicit_executables[..roots
+            .explicit_executables
+            .len()
+            .min(VICE_MAX_EXPLICIT_EXECUTABLES)],
+        &paths,
+        ViceInstallationType::Explicit,
+        ViceInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
-    paths.dedup();
+    // One profile per program. A program both set by hand and found on PATH
+    // keeps its Native profile (sorted first): two eligible profiles for one
+    // program made Play refuse to pick one.
+    paths.dedup_by(|later, kept| later.0 == kept.0);
     let paths =
         crate::emulator_install_choice::prefer_chosen("VICE", paths, |entry| entry.0.as_path());
     ViceProfileDiscovery {
@@ -389,6 +399,10 @@ mod chosen_installation_tests {
         crate::emulator_install_choice::set_in_memory_for_test("VICE", None);
         assert_eq!(chosen.len(), 1);
         assert!(mentions(&chosen, &programs[1]));
-        assert_eq!(fallback, before);
+        // A chosen installation that has gone never lets another copy start.
+        assert!(
+            programs.iter().all(|program| !mentions(&fallback, program)),
+            "{fallback:?}"
+        );
     }
 }
