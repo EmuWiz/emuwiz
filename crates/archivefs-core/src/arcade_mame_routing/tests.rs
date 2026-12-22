@@ -670,7 +670,7 @@ fn parent_folder_with_a_semicolon_is_refused() {
     );
     assert_eq!(
         probe.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+        Some(ArcadeBlockReason::SetFolderNotUsable)
     );
     assert!(probe.verdict.blockers[0].contains("';'"));
 }
@@ -741,7 +741,7 @@ fn probe_is_bounded_and_cancellable() {
     );
     assert_eq!(
         unsafe_name.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+        Some(ArcadeBlockReason::SetFolderNotUsable)
     );
 }
 

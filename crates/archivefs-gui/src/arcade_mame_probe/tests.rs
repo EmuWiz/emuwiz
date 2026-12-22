@@ -587,9 +587,18 @@ fn a_new_mame_or_a_removed_bios_set_discards_a_successful_answer() {
     );
     let ready = |probe: &ArcadeSetProbe| probe.verdict.readiness == ArcadeReadiness::Ready;
     assert!(ready(&settle(&launcher, &zip, &[])));
-    let later = |exe: &Path| {
+    // The window thread hands back the held answer while a worker checks it
+    // is still current, so a changed one shows up on a later look.
+    let later = |exe: &Path, want_ready: bool| {
         std::thread::sleep(REVALIDATE_EVERY + Duration::from_millis(100));
-        settle(exe, &zip, &[])
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let probe = settle(exe, &zip, &[]);
+            if ready(&probe) == want_ready || Instant::now() > until {
+                return probe;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     };
 
     fake(
@@ -599,10 +608,13 @@ fn a_new_mame_or_a_removed_bios_set_discards_a_successful_answer() {
         "romof=\"thebios\"",
         "gam : new.bin (16 bytes) - NOT FOUND\nromset gam is bad",
     );
-    assert!(!ready(&later(&launcher)), "the upgrade went unnoticed");
+    assert!(
+        !ready(&later(&launcher, false)),
+        "the upgrade went unnoticed"
+    );
 
     fake(root.path(), "real-mame", "", "romof=\"thebios\"", GOOD);
-    assert!(ready(&later(&launcher)));
+    assert!(ready(&later(&launcher, true)));
     let before = fingerprint(&launcher, &zip, &[], &["thebios".into()]);
     std::fs::write(&bios, b"other bios").unwrap();
     assert!(before != fingerprint(&launcher, &zip, &[], &["thebios".into()]));
