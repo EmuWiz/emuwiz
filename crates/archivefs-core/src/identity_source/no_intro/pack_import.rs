@@ -1374,6 +1374,55 @@ fn ensure_directory(path: &Path) -> Result<(), NoIntroPackImportError> {
     Ok(())
 }
 
+/// What the active pack's own record says: its pack and snapshot identity, its
+/// catalogues, and when the record was written. Reads the record only.
+pub(super) type ActivePackRecord = (
+    String,
+    String,
+    Vec<super::managed_lifecycle::NoIntroPackMemberEvidence>,
+    u64,
+);
+
+pub(super) fn active_pack_record(
+    storage_root: &Path,
+) -> Result<Option<ActivePackRecord>, NoIntroPackImportError> {
+    let path = storage_root.join("state.json");
+    let state = match active_managed_state(storage_root)? {
+        Some((state, _)) => state,
+        None => match load_state(&path) {
+            Ok(state) => state,
+            Err(NoIntroPackImportError::Io { error, .. })
+                if error.kind() == io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        },
+    };
+    let written = fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_secs());
+    let members = state
+        .accepted_members
+        .into_iter()
+        .map(
+            |member| super::managed_lifecycle::NoIntroPackMemberEvidence {
+                source_member_name: member.member,
+                system_name: member.system_name,
+                variant: member.variant,
+                artifact_sha256: member.artifact_sha256,
+                upstream_version: member.upstream_version,
+            },
+        )
+        .collect();
+    let snapshot = state
+        .snapshot_sha256
+        .unwrap_or_else(|| state.pack_sha256.clone());
+    Ok(Some((state.pack_sha256, snapshot, members, written)))
+}
+
 fn load_state(path: &Path) -> Result<NoIntroPackState, NoIntroPackImportError> {
     let text = fs::read_to_string(path).map_err(|error| io_error(path, error))?;
     serde_json::from_str(&text).map_err(|error| NoIntroPackImportError::State(error.to_string()))

@@ -952,7 +952,11 @@ const INCUMBENT_STANDALONE_ADAPTERS: &[&str] = &["hatari"];
 /// (never `.adf` content) are unchanged.
 const OPT_IN_STANDALONE_ADAPTER_CONTENT: &[(&str, &str)] = &[("amiberry", "adf")];
 
-fn opt_in_standalone(candidate: &LaunchCandidate) -> bool {
+/// Whether `candidate` is an opt-in native route (`OPT_IN_STANDALONE_ADAPTERS`,
+/// or `OPT_IN_STANDALONE_ADAPTER_CONTENT` for its content): never the
+/// automatic route while another route can start the game.
+#[must_use]
+pub fn opt_in_standalone(candidate: &LaunchCandidate) -> bool {
     let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
         return false;
     };

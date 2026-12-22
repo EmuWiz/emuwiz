@@ -120,6 +120,11 @@ pub fn select_mgba_cheat_profile(
     let EmulatorProfileSelection::Auto { profile_id, .. } =
         select_emulator_profile(&candidates, remembered, None)
     else {
+        // The chosen Flatpak's own folder can't be used yet, and the native
+        // copy's folder is never used in its place.
+        if crate::emulator_install_choice::chosen_flatpak_not_usable("mGBA") {
+            return Err("You chose the Flatpak version of mGBA, which EmuWiz can't use yet, so no cheats are installed into another copy's folder. Choose another copy in Emulator Setup.".into());
+        }
         return Err("No unambiguous native mGBA profile. Check Emulator setup; unavailable remembered profiles are not replaced automatically.".into());
     };
     discovery

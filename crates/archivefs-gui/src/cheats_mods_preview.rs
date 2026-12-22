@@ -769,7 +769,8 @@ pub(crate) fn show_cheat_entry_picker(
                 ui,
                 "Preview the installed file",
                 widgets::ActionStyle::Primary,
-                !matches!(workflow.preview, CheatStepResource::Loading { .. }),
+                !matches!(workflow.preview, CheatStepResource::Loading { .. })
+                    && !workflow.add_to_retroarch.busy(),
             )
             .clicked()
             {
@@ -981,34 +982,6 @@ pub(crate) fn show_shared_cheat_preview(
             widgets::StatusTone::Blocked,
         ),
         CheatStepResource::Ready(response) => match &response.outcome {
-            CheatPreviewOutcome::Failed(CheatPreviewFailure::Materialization(error))
-                if error.kind == RetroArchMaterializationErrorKind::MatchingEntryExcluded =>
-            {
-                widgets::banner(
-                    ui,
-                    "Matching catalogue entry excluded",
-                    &format!("{}. Nothing can be applied.", error.detail),
-                    widgets::StatusTone::Warning,
-                )
-            }
-            CheatPreviewOutcome::Failed(CheatPreviewFailure::Materialization(error))
-                if error.kind == RetroArchMaterializationErrorKind::NoEligibleMatch =>
-            {
-                widgets::banner(
-                    ui,
-                    "No cheats found for this game",
-                    "Try another cheat source or check the selected game's platform.",
-                    widgets::StatusTone::Pending,
-                )
-            }
-            CheatPreviewOutcome::Failed(CheatPreviewFailure::InstallPlan(error)) => {
-                widgets::banner(
-                    ui,
-                    "Install preview blocked",
-                    &error.detail,
-                    widgets::StatusTone::Blocked,
-                )
-            }
             CheatPreviewOutcome::NativePlanned => {}
             CheatPreviewOutcome::Failed(error) => widgets::banner(
                 ui,
@@ -1026,44 +999,7 @@ pub(crate) fn show_shared_cheat_preview(
                 if let Some(generated) = &response.xenia_generated {
                     show_xenia_generated_install_preview(ui, generated, clipboard);
                 }
-                if let Some(materialized) = &response.materialized {
-                    widgets::technical_details(ui, "cheat_materialized_source", |ui| {
-                        ui.label("Trusted source prepared for this exact preview.");
-                        widgets::copyable_value(ui, "Snapshot ID", &materialized.snapshot_id);
-                        if let CheatStepResource::Ready(fetch) = &workflow.source_fetch {
-                            widgets::copyable_value(
-                                ui,
-                                "Upstream revision",
-                                &fetch.manifest.resolved_revision,
-                            );
-                        }
-                        if widgets::path_value(
-                            ui,
-                            "Immutable snapshot",
-                            &materialized.snapshot_root,
-                        ) {
-                            let _ = clipboard
-                                .set_text(materialized.snapshot_root.display().to_string());
-                        }
-                        ui.label(format!(
-                            "{} exact local source item{}",
-                            materialized.sources.len(),
-                            if materialized.sources.len() == 1 {
-                                ""
-                            } else {
-                                "s"
-                            }
-                        ));
-                        ui.label(format!(
-                            "Catalogue index: {:?} · {} indexed · {} excluded",
-                            materialized.catalogue_index_state,
-                            materialized.indexed_file_count,
-                            materialized.excluded_file_count
-                        ));
-                    });
-                }
-                let source_materialized = response.materialized.is_some()
-                    || response.generated.is_some()
+                let source_materialized = response.generated.is_some()
                     || response.dolphin_generated.is_some()
                     || response.xenia_generated.is_some()
                     || response.pcsx2_generated.is_some()
@@ -1236,8 +1172,7 @@ pub(crate) fn show_shared_cheat_preview(
                 action = show_shared_transaction_readiness(
                     ui,
                     report,
-                    response.materialized.is_some()
-                        || response.generated.is_some()
+                    response.generated.is_some()
                         || response.dolphin_generated.is_some()
                         || response.xenia_generated.is_some()
                         || response.pcsx2_generated.is_some()
@@ -1986,7 +1921,29 @@ pub(crate) fn show_cheats_mods_page(
                     action = show_cheat_candidate_stages(ui, workflow, clipboard).or(action);
                 }
                 ui.add_space(theme::SECTION_GAP);
-                action = show_shared_cheat_preview(ui, workflow, clipboard).or(action);
+                if workflow.source_mode == CheatSourceMode::ArchiveFsTrustedCatalogue {
+                    widgets::section_header(
+                        ui,
+                        "Add to your RetroArch cheats",
+                        Some("The cheats you already have are kept."),
+                    );
+                    if workflow.add_to_retroarch.is_idle() {
+                        ui.label(
+                            "Choose a cheat file and the cheats you want above. You see the \
+                             change before anything is written.",
+                        );
+                    }
+                    let target = workflow.candidate_selection.as_ref().and_then(|selection| {
+                        retroarch_target(workflow, profiles, &selection.candidate.display_name)
+                    });
+                    let add = &mut workflow.add_to_retroarch;
+                    add.drop_unless(target.as_ref(), CHEAT_TARGET_CHANGED);
+                    if add.show(ui, false, None) {
+                        action = Some(CheatWorkflowAction::ConfirmApply);
+                    }
+                }
+                let game = retroarch_target(workflow, profiles, &workflow.display_name);
+                workflow.retroarch_cheats.show(ui, game);
             }
             CheatEmulatorAdapter::Pcsx2 => {
                 action = show_pcsx2_workflow(ui, workflow, pcsx2_profiles, clipboard).or(action);
@@ -2032,6 +1989,9 @@ pub(crate) fn show_cheats_mods_page(
                             profile,
                             identity_report,
                         );
+                        if dolphin_texture_mod.take_open_emulator_setup() {
+                            action = Some(CheatWorkflowAction::OpenEmulatorSetup);
+                        }
                     }
                     None => {
                         widgets::section_header(ui, "Dolphin texture mod", None);

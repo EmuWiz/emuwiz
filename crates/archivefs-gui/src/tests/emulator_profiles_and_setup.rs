@@ -3792,10 +3792,11 @@ fn shared_preview_only_renders_for_the_retroarch_adapter_and_after_profile_selec
             );
         });
     });
-    assert!(rendered_text_contains(&output, "Shared preview"));
+    let heading = "Add to your RetroArch cheats";
+    assert!(rendered_text_contains(&output, heading));
     let profile_step_position =
         find_exact_text_center(&output, "Stage 1 · Archive and RetroArch profile");
-    let preview_position = find_exact_text_center(&output, "Shared preview");
+    let preview_position = find_exact_text_center(&output, heading);
     if let (Some(profile_pos), Some(preview_pos)) = (profile_step_position, preview_position) {
         assert!(
             profile_pos.y < preview_pos.y,
@@ -3832,7 +3833,8 @@ fn shared_preview_only_renders_for_the_retroarch_adapter_and_after_profile_selec
             });
         });
         assert!(
-            !rendered_text_contains(&output, "Shared preview"),
+            !rendered_text_contains(&output, "Shared preview")
+                && !rendered_text_contains(&output, heading),
             "{adapter:?} has no shared preview pipeline and must not render its section"
         );
         assert!(
@@ -4947,6 +4949,7 @@ fn selected_page_launch_readiness_receives_the_real_discovered_dolphin_profile_n
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     };
     let discovery = archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
     let profile_id = format!("dolphin:{}", directory.display());
@@ -5070,6 +5073,7 @@ fn an_incomplete_inspection_withdraws_blue_readiness_and_a_rescan_restores_it() 
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     };
     let discovery = archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
     app.emulator_readiness.dolphin_local_profiles =

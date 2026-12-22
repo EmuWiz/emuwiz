@@ -105,11 +105,12 @@ use archivefs_core::identity_source::no_intro::{
     NoIntroPackComparison, NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus,
     NoIntroPackInspection, activate_staged_no_intro_pack_at, compare_no_intro_sources,
     compare_staged_no_intro_pack_at, inspect_no_intro_pack, load_current_no_intro_pack,
-    load_current_no_intro_pack_summary, load_no_intro_pack_snapshots_at,
+    load_current_no_intro_pack_summary, load_no_intro_snapshots_in_use_at,
     load_staged_no_intro_pack_at, load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle,
     rollback_no_intro_pack_at, stage_no_intro_pack,
 };
 use archivefs_core::safe_read::TrustedRoots;
+use archivefs_core::source_availability::Bounded;
 use eframe::egui;
 use sha2::{Digest, Sha256};
 
@@ -142,6 +143,7 @@ mod pack_check;
 mod platform_corrections_panel;
 mod put_back;
 mod save_result;
+mod status;
 mod tosec_job;
 mod tosec_packs;
 #[cfg(test)]
@@ -768,10 +770,12 @@ pub(crate) struct RunningJobView {
 /// Coarse, privacy-safe state exported to GUI v2's shared Activity surface.
 /// The DAT page remains the owner of execution and detailed progress; this is
 /// deliberately only enough for navigation-independent lifecycle reporting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct DatBackgroundActivity {
     pub(crate) title: &'static str,
     pub(crate) detail: String,
+    /// Raised to stop it, where stopping is safe.
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
 }
 
 impl RunningJobView {
@@ -911,8 +915,11 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) no_intro_installed: Option<NoIntroPackInspection>,
     /// Read-only managed No-Intro lifecycle report. This is loaded once when
     /// the page state opens; rendering never walks DATs or reconstructs it.
+    /// The No-Intro catalogues in the list, however they came in; `None`
+    /// until they are counted.
+    pub(crate) no_intro_in_use: Option<archivefs_core::dat::catalogue_overview::ProviderInUse>,
     pub(crate) no_intro_status:
-        Option<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>,
+        Option<Arc<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>>,
     pub(crate) no_intro_status_error: Option<String>,
     /// The pack is still being read: whether one is installed is not known.
     pub(crate) no_intro_checking: bool,
@@ -993,6 +1000,8 @@ pub(crate) struct ManagedDatSourceRowView {
     pub(crate) installed: bool,
     pub(crate) current_revision: Option<String>,
     pub(crate) last_checked: Option<String>,
+    /// The last check or download, whichever is later.
+    pub(crate) last_checked_unix: Option<u64>,
     /// The previous locally retained snapshot's own revision label, as it
     /// stood while that snapshot was current - `None` when there is no
     /// previous snapshot, or one exists but predates this field (an older
@@ -1065,8 +1074,14 @@ pub(crate) struct TosecApplyView {
 pub(crate) struct TosecManagedLifecycleView {
     pub(crate) active_sha256: Option<String>,
     pub(crate) active_release: Option<String>,
+    pub(crate) active_since: Option<u64>,
     pub(crate) active_dat_count: usize,
     pub(crate) active_source_path: Option<PathBuf>,
+    active_pack_id: Option<String>,
+    /// The file names of the catalogues in it.
+    active_files: Arc<BTreeSet<std::ffi::OsString>>,
+    /// The pack taken into use last, and how that ended.
+    last_use: Option<(String, archivefs_core::dat::tosec_release_pack::PackUse)>,
     pub(crate) staged_preview: Option<TosecManagedPreviewView>,
     pub(crate) history_sha256: Vec<String>,
     pub(crate) error: Option<String>,
@@ -1090,7 +1105,11 @@ impl TosecManagedLifecycleView {
         Self {
             active_sha256: None,
             active_release: None,
+            active_since: None,
             active_dat_count: 0,
+            active_pack_id: None,
+            active_files: Arc::default(),
+            last_use: None,
             active_source_path: None,
             staged_preview: None,
             history_sha256: Vec::new(),
@@ -3599,6 +3618,7 @@ pub(crate) struct DatSourcesPageState {
     managed_statuses: BTreeMap<String, ManagedDatStatusView>,
     managed_job: Option<RunningManagedDatJob>,
     update_all: update_all::Coordinator,
+    status_counts: status::Counter,
     update_health: update_health::Coordinator,
     /// Persisted, user-selected local TOSEC release packs. This is wholly
     /// separate from both the local DAT registry and managed remote sources.
@@ -3608,6 +3628,12 @@ pub(crate) struct DatSourcesPageState {
     tosec_action_error: Option<String>,
     tosec_last_apply: Option<TosecApplyView>,
     tosec_managed_staged: Option<TosecManagedCandidate>,
+    /// The person asked to use this pack; it is being prepared for that.
+    use_when_prepared: Option<String>,
+    /// Ticks changed since the prepared catalogues were chosen.
+    ticks_changed: bool,
+    #[cfg(test)]
+    adds_by_itself: bool,
     tosec_managed_preview: Option<TosecManagedPreviewView>,
     tosec_managed_error: Option<String>,
     tosec_managed_view: TosecManagedLifecycleView,
@@ -3618,7 +3644,9 @@ pub(crate) struct DatSourcesPageState {
     no_intro_delta: Option<NoIntroPackDelta>,
     no_intro_installed: Option<NoIntroPackInspection>,
     no_intro_check: Option<std::sync::mpsc::Receiver<no_intro_check::Saved>>,
-    no_intro_status: Option<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>,
+    /// Shared with the view: it lists every catalogue of the pack.
+    no_intro_status:
+        Option<Arc<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>>,
     no_intro_status_error: Option<String>,
     no_intro_action_error: Option<String>,
     no_intro_import_status: Option<NoIntroPackImportStatus>,
@@ -3990,6 +4018,7 @@ impl DatSourcesPageState {
             managed_action_error: None,
             managed_statuses: BTreeMap::new(),
             managed_job: None,
+            status_counts: Default::default(),
             update_all: update_all::Coordinator {
                 pack_undo_available,
                 attempts: archivefs_core::dat::tosec_release_pack::attempts::load(
@@ -4004,6 +4033,10 @@ impl DatSourcesPageState {
             tosec_action_error: None,
             tosec_last_apply: None,
             tosec_managed_staged: None,
+            use_when_prepared: None,
+            ticks_changed: false,
+            #[cfg(test)]
+            adds_by_itself: false,
             tosec_managed_preview: None,
             tosec_managed_error: None,
             tosec_managed_view: TosecManagedLifecycleView::empty(),
@@ -4188,6 +4221,16 @@ impl DatSourcesPageState {
         self.platform_assignment.take()
     }
 
+    /// Asks for the next frame after a `poll`. A running job, which can take
+    /// half an hour, is looked at ten times a second, not at the screen's rate.
+    pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
+        if self.is_busy() {
+            context.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if changed {
+            context.request_repaint();
+        }
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.job.is_some()
             || self.native_verification_busy
@@ -4197,6 +4240,7 @@ impl DatSourcesPageState {
             || self.managed_job.is_some()
             || self.update_health.job.is_some()
             || self.update_all.job.is_some()
+            || self.status_counts.putting_back()
     }
 
     pub(crate) fn background_activity(&self) -> Option<DatBackgroundActivity> {
@@ -4204,12 +4248,14 @@ impl DatSourcesPageState {
             return Some(DatBackgroundActivity {
                 title: "Updating catalogues",
                 detail: "Checking and updating every catalogue, one at a time.".into(),
+                cancel: None,
             });
         }
         if self.update_health.job.is_some() {
             return Some(DatBackgroundActivity {
                 title: "Checking DAT updates",
                 detail: "Checking installed providers serially; no catalogues are replaced.".into(),
+                cancel: None,
             });
         }
         if let Some(job) = &self.job {
@@ -4219,18 +4265,22 @@ impl DatSourcesPageState {
                     JobKind::Audit => "Rechecking library",
                 },
                 detail: job.latest.clone(),
+                cancel: matches!(job.kind, JobKind::Audit | JobKind::ValidateAll)
+                    .then(|| job.cancel.clone()),
             });
         }
         if let Some(job) = &self.tosec_job {
             return Some(DatBackgroundActivity {
                 title: "Preparing TOSEC catalogues",
                 detail: job.detail.clone(),
+                cancel: job.cancel.clone(),
             });
         }
         if let Some(job) = &self.mame_replacement_job {
             return Some(DatBackgroundActivity {
                 title: "Checking replacement DAT",
                 detail: format!("Validating candidate for {}", job.source_id),
+                cancel: None,
             });
         }
         if let Some(job) = &self.managed_job {
@@ -4244,18 +4294,21 @@ impl DatSourcesPageState {
                     "Checking verification data"
                 },
                 detail: job.source_id.to_string(),
+                cancel: None,
             });
         }
         if self.apply_running {
             return Some(DatBackgroundActivity {
                 title: "Applying verified renames",
                 detail: "Writing the approved transaction and its recovery journal.".to_string(),
+                cancel: None,
             });
         }
         if self.rollback_running || self.resume_running {
             return Some(DatBackgroundActivity {
                 title: "Restoring verification history",
                 detail: "Using the existing transaction journal.".to_string(),
+                cancel: None,
             });
         }
         None
@@ -4585,6 +4638,15 @@ impl DatSourcesPageState {
     }
 
     pub(crate) fn poll(&mut self) -> bool {
+        let working = self.is_busy();
+        let changed = self.poll_work();
+        if working && !self.is_busy() {
+            self.read_downloads_again();
+        }
+        changed
+    }
+
+    fn poll_work(&mut self) -> bool {
         let mut changed = self.poll_apply();
         changed |= self.recovery_cleanup.take_finished();
         changed |= self.take_up_background_check();
@@ -4599,6 +4661,7 @@ impl DatSourcesPageState {
         }
         changed |= self.poll_managed_dat_job();
         changed |= self.poll_catalogue_check();
+        changed |= self.poll_status_counts();
         changed |= self.poll_no_intro_check();
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
@@ -4619,6 +4682,8 @@ impl DatSourcesPageState {
         let Some(job) = self.job.as_mut() else {
             return changed;
         };
+        // Cancel can also be pressed in Activity.
+        job.cancel_requested |= job.cancel.load(Ordering::Relaxed);
         let mut finished = false;
         let mut arcade_setup_ready = false;
         // Read the clock once per drain pass. Every queued message was produced
@@ -4923,6 +4988,21 @@ impl DatSourcesPageState {
 
     /// Applies one action.
     pub(crate) fn apply(&mut self, action: DatSourcesPageAction) {
+        let revision = self.saved_revision.clone();
+        self.apply_action(action);
+        self.read_downloads_again();
+        // The list on this page is about to be the one with the new pack: an
+        // edit made meanwhile would be lost without a word.
+        if self.takes_pack_into_use() && self.saved_revision == revision && self.is_dirty() {
+            self.draft = self.saved.clone();
+            self.action_error = Some(
+                "Your change was not made: the catalogues of a pack are being taken into use. Make it again in a moment."
+                    .to_string(),
+            );
+        }
+    }
+
+    fn apply_action(&mut self, action: DatSourcesPageAction) {
         // Any action clears the "saved" flash: leaving it up while the user
         // makes a new edit would say the current state is what is on disk.
         if !matches!(action, DatSourcesPageAction::Save) {
@@ -5010,7 +5090,7 @@ impl DatSourcesPageState {
                 self.abandon_job_for(&id);
                 // Registry only. The DAT file, the folder, and everything in it
                 // are untouched - see `DatSourceRegistry::remove`.
-                if self.draft.remove(&id).is_some() {
+                if self.remove_by_hand(&id) {
                     self.validations.remove(&id);
                     self.diagnostic_groups.remove(&id);
                     if self
@@ -6567,7 +6647,10 @@ impl DatSourcesPageState {
             return;
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next.into(),
+            Ok(()) => {
+                self.tosec_packs = next.into();
+                self.forget_pack_note(pack_id);
+            }
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -6610,7 +6693,10 @@ impl DatSourcesPageState {
             pack.set_group(&key, false);
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next.into(),
+            Ok(()) => {
+                self.tosec_packs = next.into();
+                self.ticks_changed = true;
+            }
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -6668,7 +6754,10 @@ impl DatSourcesPageState {
             return;
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next.into(),
+            Ok(()) => {
+                self.tosec_packs = next.into();
+                self.ticks_changed = true;
+            }
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -6682,6 +6771,7 @@ impl DatSourcesPageState {
         let staged_preview = self.tosec_managed_preview.clone();
         let mut view = TosecManagedLifecycleView {
             staged_preview,
+            last_use: archivefs_core::dat::tosec_release_pack::last_pack_use(&self.config_path),
             ..TosecManagedLifecycleView::empty()
         };
         match self.tosec_managed_store() {
@@ -6693,9 +6783,22 @@ impl DatSourcesPageState {
                 ) {
                     (Ok(record), Ok(snapshot), Ok(history)) => {
                         view.active_sha256 = record.as_ref().map(|record| record.sha256.clone());
+                        view.active_since = record
+                            .as_ref()
+                            .map(|record| record.retrieved_at_unix_seconds);
                         view.active_release = snapshot
                             .as_ref()
                             .and_then(|snapshot| snapshot.release_version.clone());
+                        view.active_pack_id =
+                            snapshot.as_ref().map(|snapshot| snapshot.pack_id.clone());
+                        view.active_files = Arc::new(
+                            snapshot
+                                .iter()
+                                .flat_map(|snapshot| &snapshot.dats)
+                                .filter_map(|(dat, _)| dat.relative_path.file_name())
+                                .map(|name| name.to_os_string())
+                                .collect(),
+                        );
                         view.active_dat_count =
                             snapshot.as_ref().map_or(0, |snapshot| snapshot.dats.len());
                         view.active_source_path = snapshot
@@ -6737,11 +6840,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        if self.is_dirty() {
-            self.tosec_action_error = Some(
-                "Save or revert local DAT source edits before applying TOSEC selections, so no local changes are lost."
-                    .to_string(),
-            );
+        if self.has_unsaved_edits() {
             return;
         }
         let Some(pack) = self.tosec_packs.iter().find(|pack| pack.pack_id == pack_id) else {
@@ -6791,6 +6890,7 @@ impl DatSourcesPageState {
                     unusable: candidate.unusable_text(),
                 });
                 self.tosec_managed_staged = Some(candidate);
+                self.ticks_changed = false;
             }
             Err(error) => {
                 self.tosec_managed_error = Some(error);
@@ -6807,6 +6907,9 @@ impl DatSourcesPageState {
     fn rollback_tosec_snapshot(&mut self, hash: &str) {
         self.tosec_action_error = None;
         self.tosec_managed_error = None;
+        if self.has_unsaved_edits() {
+            return;
+        }
         let result = self.tosec_managed_store().and_then(|store| {
             store.rollback(hash).map_err(|error| error.to_string())?;
             store
@@ -7706,7 +7809,18 @@ impl DatSourcesPageState {
                     .is_some_and(|p| p.eq_ignore_ascii_case("Arcade"))
                 && entry.display_name.to_ascii_lowercase().contains("mame")
                 && entry.health.current_header().is_some()
-                && !entry.health.is_stale_for(&entry.path, entry.kind)
+                && !self.is_stale_now(entry)
+        })
+    }
+
+    /// Whether a catalogue's file is another than the one that was checked, as
+    /// far as its drive has said. Never waits.
+    fn is_stale_now(&self, entry: &DatSourceEntry) -> bool {
+        let look = self.storage.stat_shown(&entry.path, true).known();
+        look.and_then(Bounded::answered).is_some_and(|file| {
+            entry
+                .health
+                .is_stale_now(entry.kind, file.size, file.modified)
         })
     }
 
@@ -7726,8 +7840,7 @@ impl DatSourcesPageState {
             .filter(|entry| {
                 !only_unchecked
                     || (entry.kind == DatSourceKind::File
-                        && (entry.health.current_header().is_none()
-                            || entry.health.is_stale_for(&entry.path, entry.kind)))
+                        && (entry.health.current_header().is_none() || self.is_stale_now(entry)))
             })
             .cloned()
             .collect();
@@ -8243,22 +8356,30 @@ impl DatSourcesPageState {
             tosec_load_error: self.tosec_load_error.clone(),
             tosec_action_error: self.tosec_action_error.clone(),
             tosec_last_apply: self.tosec_last_apply.clone(),
-            tosec_managed: self.tosec_managed_view.clone(),
+            tosec_managed: TosecManagedLifecycleView {
+                staged_preview: self.shown_preview(),
+                ..self.tosec_managed_view.clone()
+            },
             no_intro_selected_pack: self.no_intro_selected_pack.as_ref().and_then(|path| {
-                std::fs::metadata(path).ok().map(|metadata| {
-                    (
-                        path.file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "selected ZIP".to_string()),
-                        metadata.len(),
-                    )
-                })
+                self.storage
+                    .stat(path, true)
+                    .known()?
+                    .answered()
+                    .map(|facts| {
+                        (
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "selected ZIP".to_string()),
+                            facts.size,
+                        )
+                    })
             }),
             no_intro_inspection: self.no_intro_inspection.clone(),
             no_intro_staged: self.no_intro_staged.clone(),
             no_intro_staged_comparison: self.no_intro_staged_comparison,
             no_intro_delta: self.no_intro_delta.clone(),
             no_intro_installed: self.no_intro_installed.clone(),
+            no_intro_in_use: self.no_intro_in_use(),
             no_intro_status: self.no_intro_status.clone(),
             no_intro_status_error: self.no_intro_status_error.clone(),
             no_intro_checking: self.no_intro_checking(),
@@ -8592,6 +8713,11 @@ impl DatSourcesPageState {
             last_checked: state
                 .and_then(|state| state.last_checked_at_unix_seconds)
                 .map(format_unix_timestamp),
+            last_checked_unix: state.and_then(|state| {
+                state
+                    .last_checked_at_unix_seconds
+                    .max(state.retrieved_at_unix_seconds)
+            }),
             previous_revision: state.and_then(|state| state.previous_upstream_revision.clone()),
             previous_retrieved: state
                 .and_then(|state| state.previous_retrieved_at_unix_seconds)
@@ -9191,7 +9317,19 @@ impl DatSourcesPageState {
             })
             .flatten();
         let mame_replacement_available = mame_replacement_contract(entry).is_some();
-        let health_stale = entry.health.is_stale_for(&entry.path, entry.kind);
+        // Never waits: a drive that has not answered says nothing yet.
+        let look = self.storage.stat_shown(&entry.path, true).known();
+        let is_no_file = match &look {
+            Some(Bounded::Answered(facts)) => !facts.is_file(),
+            Some(Bounded::Absent) => true,
+            _ => false,
+        };
+        let file = look.and_then(Bounded::answered);
+        let health_stale = file.is_some_and(|facts| {
+            entry
+                .health
+                .is_stale_now(entry.kind, facts.size, facts.modified)
+        });
         let audit_readiness = if health_stale {
             Some("This DAT has changed since it was validated. Validate it again to refresh source health, or Audit to check games against its current bytes.".to_string())
         } else if entry.health.last_validated_unix_seconds.is_none() {
@@ -9205,10 +9343,13 @@ impl DatSourcesPageState {
             && (matches!(
                 entry.health.state(),
                 DatHealthState::Invalid | DatHealthState::Unreadable
-            ) || !entry.path.is_file()
+            ) || is_no_file
                 || health_stale);
         DatSourceRowView {
-            arcade_verification: simple::arcade_label(entry),
+            arcade_verification: simple::arcade_label(
+                entry,
+                file.is_some() && !is_no_file && !health_stale,
+            ),
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
             path: entry.path.to_string_lossy().into_owned(),
@@ -9346,7 +9487,7 @@ fn load_no_intro_lifecycle_status() -> (
             );
         }
     };
-    match load_no_intro_pack_snapshots_at(&root) {
+    match load_no_intro_snapshots_in_use_at(&root) {
         Ok(snapshots) => (Some(report_no_intro_lifecycle(&snapshots)), None),
         Err(error) => (None, Some(error.to_string())),
     }
@@ -9980,7 +10121,7 @@ fn verdict_detail(verdict: &archivefs_core::dat::audit::AuditVerdict) -> String 
 /// Hand-rolled rather than pulling in a date library for one label: the build
 /// has no date dependency, and the only requirement here is that the value be
 /// readable and unambiguous.
-fn format_unix_timestamp(seconds: u64) -> String {
+pub(crate) fn format_unix_timestamp(seconds: u64) -> String {
     let days_total = (seconds / 86_400) as i64;
     let time_of_day = seconds % 86_400;
     let (year, month, day) = civil_from_days(days_total);
@@ -12313,7 +12454,7 @@ fn show_managed_dat_source_row(
             let (label, tone) = managed_dat_status_presentation(&row.status);
             widgets::status_badge(ui, label, tone);
             if row.busy {
-                ui.spinner();
+                crate::gui_v2::busy_symbol::show(ui);
             }
         });
         ui.label(&row.source_label);
@@ -13598,7 +13739,7 @@ fn show_running_job(ui: &mut egui::Ui, running: &RunningJobView) -> Option<DatSo
     let mut action = None;
     widgets::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spinner();
+            crate::gui_v2::busy_symbol::show(ui);
             ui.label(egui::RichText::new(running.heading()).strong());
             if running.cancellation_requested {
                 // Cancel has been pressed; the button is gone and the wording
@@ -17188,9 +17329,8 @@ impl ArchiveFsApp {
             self.sources_ui.dat_authority.invalidate();
             self.needs_attention.invalidate();
         }
-        if dat_changed || page.is_busy() {
-            ui.ctx().request_repaint();
-        } else if page.no_intro_checking() || page.coverage_loading() {
+        page.look_again(ui.ctx(), dat_changed);
+        if page.no_intro_checking() || page.coverage_loading() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }

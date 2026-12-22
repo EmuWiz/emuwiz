@@ -18,14 +18,16 @@ use archivefs_core::emulator_install_choice::{self, Choice, ChosenCopyProblem};
 use archivefs_core::launch::installation::LaunchInstallation;
 use archivefs_core::launch::rpcs3_installed::{Rpcs3HddLocation, rpcs3_dev_hdd0_location};
 use archivefs_core::patch_manager::{
-    CemuLaunchBlockerKind, CemuProfile, CemuProfileDiscoveryRoots, MelonDsLaunchBlockerKind,
-    MelonDsProfile, MelonDsProfileDiscoveryRoots, Pcsx2LaunchBlockerKind, Pcsx2Profile,
-    Pcsx2ProfileDiscoveryRoots, PpssppLaunchBlockerKind, PpssppProfile,
-    PpssppProfileDiscoveryRoots, Rpcs3LaunchBlockerKind, Rpcs3Profile, Rpcs3ProfileDiscoveryRoots,
-    discover_cemu_profiles, discover_melonds_profiles, discover_pcsx2_profiles,
+    CemuLaunchBlockerKind, CemuProfile, CemuProfileDiscoveryRoots, DolphinLaunchBlockerKind,
+    DolphinLocalDiscoveryRoots, DolphinLocalProfile, MelonDsLaunchBlockerKind, MelonDsProfile,
+    MelonDsProfileDiscoveryRoots, Pcsx2LaunchBlockerKind, Pcsx2Profile, Pcsx2ProfileDiscoveryRoots,
+    PpssppLaunchBlockerKind, PpssppProfile, PpssppProfileDiscoveryRoots, Rpcs3LaunchBlockerKind,
+    Rpcs3Profile, Rpcs3ProfileDiscoveryRoots, discover_cemu_profiles,
+    discover_dolphin_local_profiles, discover_melonds_profiles, discover_pcsx2_profiles,
     discover_ppsspp_profiles, discover_rpcs3_profiles, resolve_cemu_native_launch_binding,
-    resolve_melonds_native_launch_binding, resolve_pcsx2_native_launch_binding,
-    resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
+    resolve_dolphin_native_launch_binding, resolve_melonds_native_launch_binding,
+    resolve_pcsx2_native_launch_binding, resolve_ppsspp_native_launch_binding,
+    resolve_rpcs3_native_launch_binding,
 };
 
 use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
@@ -328,6 +330,9 @@ fn chosen_reason(problem: Option<&ChosenCopyProblem>) -> String {
         Some(ChosenCopyProblem::ChoicesUnreadable { .. }) => {
             "your saved emulator choices could not be read".into()
         }
+        Some(ChosenCopyProblem::FlatpakNotStartable) => {
+            "it is the Flatpak version, which EmuWiz can't start yet".into()
+        }
         None => "Play can't start it".into(),
     }
 }
@@ -460,6 +465,46 @@ pub(crate) fn managed_appimages(emulator: &str) -> Vec<PathBuf> {
 /// these pages and core's `installation_play_uses` see the same copies.
 pub(crate) fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscoveryRoots, String> {
     archivefs_core::launch::play_installation::pcsx2_play_roots(managed)
+}
+
+/// xemu's inputs exactly as Play builds them: the program chosen in Emulator
+/// Setup, the EmuWiz-managed AppImages and the xemu Play remembers. Pages
+/// that show xemu's drives use this, so they mark the copy Play starts.
+// Test builds never read real drives (no test reads the owner's files).
+#[cfg_attr(test, allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct XemuPlayInputs {
+    pub(crate) chosen: Option<PathBuf>,
+    pub(crate) remembered: Option<String>,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl XemuPlayInputs {
+    /// From the same files Play's readiness reads. Worker only.
+    pub(crate) fn load() -> Self {
+        let chosen = EmulatorPathOverrides::load()
+            .executable(OverridableEmulator::Xemu)
+            .map(Path::to_path_buf);
+        let remembered = archivefs_core::patch_manager::load_remembered_emulator_profiles_default()
+            .ok()
+            .and_then(|all| all.into_iter().find(|one| one.adapter == "xemu"))
+            .map(|one| one.profile_id);
+        Self { chosen, remembered }
+    }
+
+    /// Play's xemu roots (`xemu_launch_roots` with Play's own arguments).
+    /// Worker only: finds the managed AppImages on disk.
+    pub(crate) fn roots(&self) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+        super::readiness_input::xemu_launch_roots(self.chosen.as_deref(), managed_appimages("xemu"))
+    }
+
+    /// The xemu Play starts from `roots`, or why that cannot be said.
+    pub(crate) fn play_uses(
+        &self,
+        roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    ) -> archivefs_core::launch::play_installation::PlayInstallation {
+        archivefs_core::launch::play_installation::xemu_play_uses(roots, self.remembered.as_deref())
+    }
 }
 
 /// PPSSPP's roots as Play's readiness builds them: Setup's overrides plus
@@ -643,6 +688,51 @@ pub(crate) fn melonds_play_copy(
         )
         .collect();
     decide_bound(answers, saved)
+}
+
+/// Dolphin, with Play's own binding. The folder is the one holding
+/// `GameSettings` (an AppImage's `User/` folder, which Play passes with
+/// `-u`), so cheats are written only where the Dolphin Play starts reads
+/// them. Play's roots follow the saved choice (`follow_choice`), so with
+/// several AppImages only the chosen one binds; [`decide`] repeats that.
+pub(crate) fn dolphin_play_copy(
+    roots: &DolphinLocalDiscoveryRoots,
+    saved: &SavedChoice,
+) -> PlayCopy<DolphinLocalProfile> {
+    let answers = discover_dolphin_local_profiles(roots)
+        .profiles
+        .into_iter()
+        .filter(|profile| profile.eligible)
+        .map(
+            |profile| match resolve_dolphin_native_launch_binding(&profile, roots) {
+                Ok(binding) => Bound::One(Candidate {
+                    folder: profile.data_root.clone(),
+                    program: binding.executable,
+                    launch: binding.installation,
+                    profile,
+                }),
+                Err(blocker) if blocker.kind == DolphinLaunchBlockerKind::AmbiguousExecutable => {
+                    Bound::Ambiguous
+                }
+                Err(_) => Bound::Unusable,
+            },
+        )
+        .collect();
+    decide_bound(answers, saved)
+}
+
+/// The Dolphin Play uses now, with Play's own roots (which follow the saved
+/// choice). Production only.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn dolphin_play_copy_now() -> PlayCopy<DolphinLocalProfile> {
+    let saved = SavedChoice::current("dolphin");
+    match DolphinLocalDiscoveryRoots::from_environment() {
+        Ok(mut roots) => {
+            roots.follow_choice = true;
+            dolphin_play_copy(&roots, &saved)
+        }
+        Err(_) => decide(Vec::new(), 0, &saved),
+    }
 }
 
 /// The melonDS Play uses now. Production only (tests never read the

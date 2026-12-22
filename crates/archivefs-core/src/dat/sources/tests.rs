@@ -1337,8 +1337,7 @@ fn bare_config_entry(id: &str, path: &str) -> DatSourceConfigEntry {
 fn an_entry_with_an_unusable_id_is_reported_rather_than_silently_dropped() {
     let config = DatSourcesConfig {
         sources: Some(vec![bare_config_entry("../escape", "/tmp/x.dat")]),
-        policy: None,
-        unknown_fields: toml::Table::new(),
+        ..Default::default()
     };
     let (registry, problems) = DatSourceRegistry::from_config(&config);
     assert!(registry.is_empty());
@@ -1353,8 +1352,7 @@ fn a_second_entry_claiming_one_id_is_reported_rather_than_shadowing_the_first() 
             bare_config_entry("x", "/tmp/first.dat"),
             bare_config_entry("x", "/tmp/second.dat"),
         ]),
-        policy: None,
-        unknown_fields: toml::Table::new(),
+        ..Default::default()
     };
     let (registry, problems) = DatSourceRegistry::from_config(&config);
     assert_eq!(registry.len(), 1);
@@ -1371,8 +1369,7 @@ fn a_hand_edited_priority_is_clamped_into_range() {
     entry.priority = Some(0);
     let (registry, _) = DatSourceRegistry::from_config(&DatSourcesConfig {
         sources: Some(vec![entry]),
-        policy: None,
-        unknown_fields: toml::Table::new(),
+        ..Default::default()
     });
     assert_eq!(registry.get("x").unwrap().priority, MIN_DAT_PRIORITY);
 }

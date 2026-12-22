@@ -40,6 +40,29 @@ pub struct SnapshotListing {
     pub unreadable: Vec<PathBuf>,
 }
 
+/// The Save pages' listing: the snapshots under `root` (exactly what
+/// [`list_snapshots`] and every earlier EmuWiz version list there) together
+/// with the checked copies kept apart beside it. A snapshot is taken from
+/// each store only if it is that store's kind, so a checked copy moved by
+/// hand into the snapshot folder never shows as a backup made while the
+/// emulator was closed, and the other way round.
+pub fn list_snapshots_and_checked_copies(root: &Path) -> SnapshotListing {
+    let mut listing = list_snapshots(root);
+    listing
+        .snapshots
+        .retain(|snapshot| !snapshot.manifest.made_while_unsure);
+    let checked = list_snapshots(&super::checked_copy_root_beside(root));
+    listing.snapshots.extend(
+        checked
+            .snapshots
+            .into_iter()
+            .filter(|snapshot| snapshot.manifest.made_while_unsure),
+    );
+    listing.warnings.extend(checked.warnings);
+    listing.unreadable.extend(checked.unreadable);
+    listing
+}
+
 /// Lists complete published snapshots under `root/<game>/<snapshot>`.
 /// Hidden `.partial-*` staging directories and symlinks are skipped. A
 /// missing root is an empty history, not an error.
@@ -352,8 +375,32 @@ fn emulator_use(state: EmulatorQuiescence) -> EmulatorUseStatus {
 /// `create_snapshot`'s size and modification-time recheck, as before.
 pub fn create_snapshot_observed(
     emulator: StateEmulator,
+    request: SaveSnapshotRequest,
+    observer: &dyn QuiescenceProvider,
+) -> Result<SaveSnapshot, SaveSnapshotError> {
+    create_observed(emulator, request, observer, false)
+}
+
+/// As [`create_snapshot_observed`], for the person's own Create snapshot
+/// button only (owner 2026-12-22). Where EmuWiz cannot tell whether the game
+/// is open because the save is on a drive it cannot watch, it keeps a
+/// checked copy instead of refusing: read twice, marked, and stored apart
+/// from every other snapshot (see [`super::checked_copy_root_beside`]), so
+/// no automatic step and no older EmuWiz version ever sees it. Every other
+/// case is exactly [`create_snapshot_observed`].
+pub fn create_snapshot_observed_or_checked_copy(
+    emulator: StateEmulator,
+    request: SaveSnapshotRequest,
+    observer: &dyn QuiescenceProvider,
+) -> Result<SaveSnapshot, SaveSnapshotError> {
+    create_observed(emulator, request, observer, true)
+}
+
+fn create_observed(
+    emulator: StateEmulator,
     mut request: SaveSnapshotRequest,
     observer: &dyn QuiescenceProvider,
+    checked_copy_allowed: bool,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
     if !snapshot_closure_supported(emulator) {
         request.emulator_use = EmulatorUseStatus::Unknown;
@@ -380,6 +427,17 @@ pub fn create_snapshot_observed(
         }
         CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
             request.emulator_use = emulator_use(observer.observe(&binding));
+            // Owner 2026-12-22: the person's own Create snapshot keeps a
+            // checked copy where the save can still be read safely. Only for
+            // "not known" on a drive EmuWiz cannot watch; read twice, marked,
+            // stored apart, and never a way to restore there.
+            if checked_copy_allowed
+                && request.emulator_use == EmulatorUseStatus::Unknown
+                && crate::save_storage_guard::on_unwatchable_storage(&path)
+            {
+                request.storage_root = super::checked_copy_root_beside(&request.storage_root);
+                return super::create_snapshot_while_unsure(&request);
+            }
             create_snapshot(&request)
         }
     }

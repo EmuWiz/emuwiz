@@ -117,6 +117,9 @@ pub(crate) struct OnFrameInstallSession {
     pub rollback_preview: Option<SharedRollbackPreview>,
     pub recovery_required: Option<String>,
     pub error: Option<String>,
+    /// The install was refused because its folder is not the Dolphin Play
+    /// uses: the page offers Emulator Setup.
+    pub needs_emulator_setup: bool,
 }
 
 impl OnFrameInstallSession {
@@ -322,6 +325,36 @@ impl OnFrameInstallSession {
     }
 
     pub(crate) fn apply_confirmed(&mut self, profile_id: &str) -> bool {
+        self.apply_confirmed_into_play_copy(
+            profile_id,
+            crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder(),
+        )
+    }
+
+    /// [`Self::apply_confirmed`], with `find` asking which Dolphin Play uses:
+    /// nothing is written unless the bound folder is that one.
+    pub(crate) fn apply_confirmed_into_play_copy(
+        &mut self,
+        profile_id: &str,
+        find: Option<crate::cheats_mods::dolphin::DolphinCheatPlayCopy>,
+    ) -> bool {
+        self.needs_emulator_setup = false;
+        if find.is_some() {
+            let checked = match self.binding.as_ref() {
+                Some(binding) => crate::cheats_mods::dolphin::writes_into_play_copy(
+                    &binding.profile_root,
+                    find.as_ref(),
+                ),
+                None => Err(crate::emulator_setup::play_copy::changed_sentence(
+                    "Dolphin",
+                )),
+            };
+            if let Err(refusal) = checked {
+                self.needs_emulator_setup = true;
+                self.set_error(refusal);
+                return false;
+            }
+        }
         if !matches!(
             self.workflow_state,
             OnFrameInstallState::AwaitingConfirmation { .. }
@@ -561,6 +594,7 @@ impl OnFrameInstallSession {
     fn clear_install_state(&mut self) {
         self.clear_binding_and_apply_state();
         self.error = None;
+        self.needs_emulator_setup = false;
     }
 
     fn clear_binding_and_apply_state(&mut self) {
@@ -983,6 +1017,37 @@ mod tests {
         assert_eq!(
             session.apply_warnings(),
             vec![format!("{WARNED_FILE}: {WARNING}")]
+        );
+    }
+
+    /// An OnFrame cheat is written only into the folder the Dolphin Play
+    /// uses: bound to another copy's folder it is refused (nothing written)
+    /// and the page offers Emulator Setup; bound to Play's folder the check
+    /// passes and the usual confirmation rule applies.
+    #[test]
+    fn onframe_apply_into_another_copy_is_refused_and_offers_emulator_setup() {
+        use crate::cheats_mods::dolphin::{DolphinCheatPlayCopy, play_copy_for_test};
+        let play_uses = |folder: &'static str| -> DolphinCheatPlayCopy {
+            std::sync::Arc::new(move || play_copy_for_test(Path::new(folder)))
+        };
+        let mut session = selected_session(CheatPlatform::GameCube);
+        assert!(session.bind_selected(Some("GMSE01"), Some(Path::new("/old/User")), false));
+        assert!(!session.apply_confirmed_into_play_copy("p", Some(play_uses("/play/User"))));
+        assert!(session.needs_emulator_setup);
+        let refusal = session.error.clone().unwrap_or_default();
+        assert!(
+            refusal.contains("Play uses the Dolphin in /play/User"),
+            "{refusal}"
+        );
+        assert!(session.transaction.is_none());
+
+        let mut session = selected_session(CheatPlatform::GameCube);
+        assert!(session.bind_selected(Some("GMSE01"), Some(Path::new("/play/User")), false));
+        assert!(!session.apply_confirmed_into_play_copy("p", Some(play_uses("/play/User"))));
+        assert!(!session.needs_emulator_setup);
+        assert_eq!(
+            session.error.as_deref(),
+            Some("OnFrame apply requires explicit confirmation")
         );
     }
 }

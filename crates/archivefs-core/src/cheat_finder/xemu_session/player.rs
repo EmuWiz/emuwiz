@@ -1,8 +1,9 @@
 //! Starting a Cheat Finder session on the player's own xemu, from a game
 //! file alone: the one way in for the command line and for Blue.
 //!
-//! Finds the player's xemu (the Flatpak when installed, else the program
-//! EmuWiz found), reads which firmware and hard disk their settings name,
+//! Uses the xemu the player chose, or the only one there is; the Flatpak is
+//! never chosen for them (owner 2026-12-22: each xemu has its own hard disk
+//! and saves). Reads which firmware and hard disk their settings name,
 //! and starts the session on copies and over the hard disk without ever
 //! writing it. Refusals are worded for a player: no terminal commands.
 
@@ -19,8 +20,8 @@ use super::super::verified_builds::installed_flatpak_commit;
 use super::super::xemu_backend::RETAIL_RAM;
 use super::{APP_ID, QemuImg, SILENT, XemuEmulator, XemuFiles, XemuFlatpak};
 use crate::patch_manager::{
-    XemuGameRequest, XemuInstallationType, XemuProfileDiscoveryRoots, XemuSystemFileKind,
-    discover_xemu_profiles, inspect_xemu_game,
+    XemuExecutable, XemuGameRequest, XemuInstallationType, XemuProfile, XemuProfileDiscoveryRoots,
+    XemuSystemFileKind, discover_xemu_profiles, inspect_xemu_game,
 };
 
 /// What the player chose for a session on xemu.
@@ -54,6 +55,70 @@ fn file_name(kind: XemuSystemFileKind) -> &'static str {
         XemuSystemFileKind::HddImage => "hard disk",
         XemuSystemFileKind::DvdImage => "game disc",
     }
+}
+
+/// The xemu a session uses. Without a choice it is only ever the single one
+/// there is, and never the Flatpak: another program EmuWiz cannot see may be
+/// the one Play starts, with other saves.
+fn pick<'a>(
+    profiles: &'a [XemuProfile],
+    config: Option<&PathBuf>,
+) -> Result<&'a XemuProfile, String> {
+    let usable = |p: &&XemuProfile| p.eligible;
+    if let Some(config) = config {
+        return profiles
+            .iter()
+            .filter(usable)
+            .find(|p| &p.config_path == config)
+            .ok_or_else(|| {
+                format!(
+                    "The xemu you chose cannot be used now (its settings file is {}). Nothing \
+                     was started, and EmuWiz did not switch to another xemu, because its saves \
+                     would be different",
+                    config.display()
+                )
+            });
+    }
+    let mut found = profiles.iter().filter(usable);
+    match (found.next(), found.next()) {
+        (Some(only), None) if only.installation_type != XemuInstallationType::FlatpakUser => {
+            Ok(only)
+        }
+        (Some(_), _) => Err(
+            "Choose which xemu to use first. Each one has its own hard disk and saves, so \
+             EmuWiz does not choose for you. Nothing was started"
+                .into(),
+        ),
+        (None, _) => Err(
+            "EmuWiz found no xemu it can use. Install xemu, start it once so that it makes its \
+             settings, then try again"
+                .into(),
+        ),
+    }
+}
+
+/// The program for the player's own xemu: the one chosen in EmuWiz, else the
+/// only one there is. Two that share one settings file are never told apart
+/// by a guess (`xemu-kvm` beside the ordinary `xemu`).
+fn program(profile: &XemuProfile) -> Result<PathBuf, String> {
+    let chosen = |e: &&XemuExecutable| e.installation_type == XemuInstallationType::Explicit;
+    let all = &profile.executable_candidates;
+    let only = |found: Vec<&XemuExecutable>| match found[..] {
+        [one] => Some(one.path.clone()),
+        _ => None,
+    };
+    only(all.iter().filter(chosen).collect())
+        .or_else(|| only(all.iter().collect()))
+        .ok_or_else(|| {
+            if all.is_empty() {
+                "EmuWiz found your xemu settings but not the xemu program. Choose it in Emulator \
+                 Setup, then try again. Nothing was started"
+            } else {
+                "There is more than one xemu program here. Choose the one you play with in \
+                 Emulator Setup, then try again. Nothing was started"
+            }
+            .into()
+        })
 }
 
 /// Starts a Cheat Finder session for `content` on the player's xemu.
@@ -91,21 +156,7 @@ pub fn start_for_player(
         refusal("EmuWiz could not work out where xemu keeps its settings on this computer")
     })?;
     let found = discover_xemu_profiles(&roots);
-    let chosen = found
-        .profiles
-        .iter()
-        .filter(|p| p.eligible)
-        .filter(|p| match &options.config {
-            Some(config) => &p.config_path == config,
-            None => true,
-        })
-        .min_by_key(|p| p.installation_type != XemuInstallationType::FlatpakUser)
-        .ok_or_else(|| {
-            refusal(
-                "EmuWiz found no xemu it can use. Install xemu, start it once so that it makes \
-                 its settings, then try again",
-            )
-        })?;
+    let chosen = pick(&found.profiles, options.config.as_ref()).map_err(refusal)?;
     let inspected = inspect_xemu_game(chosen, &XemuGameRequest::default());
     let file = |kind: XemuSystemFileKind| {
         inspected
@@ -128,11 +179,12 @@ pub fn start_for_player(
         eeprom: file(XemuSystemFileKind::Eeprom)?,
         hard_disk: file(XemuSystemFileKind::HddImage)?,
     };
-    let executable = chosen
-        .executable_candidates
-        .first()
-        .map(|e| e.path.clone())
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/xemu"));
+    let executable = if chosen.installation_type == XemuInstallationType::FlatpakUser {
+        // The Flatpak is started through `flatpak`, set below.
+        PathBuf::from("/usr/bin/xemu")
+    } else {
+        program(chosen).map_err(refusal)?
+    };
     let mut emulator = XemuEmulator::new(executable, files, RETAIL_RAM, title_id);
     if chosen.installation_type == XemuInstallationType::FlatpakUser {
         // Flatpak's own variable first, as `flatpak` itself reads it.
@@ -205,6 +257,70 @@ pub fn start_for_player(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's rule (2026-12-22): the Flatpak is an alternative, never a
+    /// fallback, and an unclear or missing choice starts nothing.
+    #[test]
+    fn the_flatpak_is_never_chosen_for_the_player() {
+        use XemuInstallationType::{FlatpakUser, Native};
+        let one = |kind, name: &str, eligible| XemuProfile {
+            profile_id: name.into(),
+            installation_type: kind,
+            scope: crate::patch_manager::XemuProfileScope::User,
+            configuration_path: PathBuf::from("/h").join(name),
+            config_path: PathBuf::from("/h").join(name).join("xemu.toml"),
+            provenance: "test",
+            eligible,
+            blockers: Vec::new(),
+            executable_candidates: Vec::new(),
+        };
+        let (own, flatpak) = (one(Native, "own", true), one(FlatpakUser, "flat", true));
+        let both = [flatpak.clone(), own.clone()];
+        let id = |found: Result<&XemuProfile, String>| found.map(|p| p.profile_id.clone());
+        assert!(pick(&both, None).is_err());
+        assert!(pick(std::slice::from_ref(&flatpak), None).is_err());
+        assert_eq!(id(pick(std::slice::from_ref(&own), None)), Ok("own".into()));
+        assert_eq!(id(pick(&both, Some(&own.config_path))), Ok("own".into()));
+        let asked = id(pick(&both, Some(&flatpak.config_path)));
+        assert_eq!(asked, Ok("flat".into()));
+        // Their own one is there but cannot be used, or is gone altogether.
+        let broken = [flatpak.clone(), one(Native, "own", false)];
+        assert!(pick(&broken, None).is_err());
+        for left in [&broken[..], std::slice::from_ref(&flatpak)] {
+            let why = pick(left, Some(&own.config_path)).unwrap_err();
+            assert!(why.contains("did not switch"), "{why}");
+        }
+        assert!(pick(&[], None).is_err());
+    }
+
+    #[test]
+    fn the_chosen_program_is_used_and_two_are_never_guessed_between() {
+        use XemuInstallationType::{Explicit, Native};
+        let with = |programs: &[(&str, XemuInstallationType)]| XemuProfile {
+            profile_id: "own".into(),
+            installation_type: Native,
+            scope: crate::patch_manager::XemuProfileScope::User,
+            configuration_path: "/h".into(),
+            config_path: "/h/xemu.toml".into(),
+            provenance: "test",
+            eligible: true,
+            blockers: Vec::new(),
+            executable_candidates: programs
+                .iter()
+                .map(|(path, kind)| XemuExecutable {
+                    installation_type: *kind,
+                    version: None,
+                    path: path.into(),
+                })
+                .collect(),
+        };
+        let kvm = Ok(PathBuf::from("/b/xemu-kvm"));
+        let (plain, own) = (("/b/xemu", Native), ("/b/xemu-kvm", Explicit));
+        assert_eq!(program(&with(&[plain, own])), kvm);
+        assert_eq!(program(&with(&[("/b/xemu-kvm", Native)])), kvm);
+        assert!(program(&with(&[plain, ("/b/xemu-kvm", Native)])).is_err());
+        assert!(program(&with(&[])).is_err());
+    }
 
     /// Blue holds the session as `Box<dyn LaneSession + Send>`: xemu's own
     /// part must be sendable. (The whole run is, once the shared run's

@@ -76,7 +76,8 @@ cases!(
     explicit_enable_state,
     malformed_truncated_source_refuses,
     corrupt_pending_blocks_install,
-    interruption_is_discoverable_after_restart
+    interruption_is_discoverable_after_restart,
+    chosen_flatpak_never_gets_the_native_folder
 );
 
 struct Fixture {
@@ -202,6 +203,26 @@ fn isolated_child() {
         f.request.selected[0].1 = true;
     }
     match case.as_str() {
+        "chosen_flatpak_never_gets_the_native_folder" => {
+            use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
+            set_in_memory_for_test("mGBA", None);
+            let native = select_mgba_cheat_profile(&f.roots, None);
+            set_in_memory_for_test(
+                "mGBA",
+                Some(Choice::Flatpak {
+                    app_id: "io.mgba.mGBA".into(),
+                }),
+            );
+            let flatpak = select_mgba_cheat_profile(&f.roots, None);
+            set_in_memory_for_test("mGBA", None);
+            assert!(native.is_ok(), "{native:?}");
+            let refusal = flatpak.unwrap_err();
+            assert!(
+                refusal.contains("You chose the Flatpak version of mGBA"),
+                "{refusal}"
+            );
+            return;
+        }
         "missing_remembered_profile_refuses" => {
             assert!(select_mgba_cheat_profile(&f.roots, Some("missing")).is_err());
             return;

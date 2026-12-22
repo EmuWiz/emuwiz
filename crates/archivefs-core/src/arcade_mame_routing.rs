@@ -343,7 +343,7 @@ pub fn parse_verify_output(output: &str, set: &str) -> VerifyReport {
     let not_found = format!("romset \"{set}\" not found");
     for line in output.lines() {
         let line = line.trim_end();
-        if line.starts_with("No matching systems found") {
+        if line.starts_with("No matching ") {
             state = VerifyState::UnknownSet;
         } else if line.starts_with(&not_found) {
             state = VerifyState::NoOwnFiles;
@@ -419,7 +419,23 @@ pub enum ArcadeBlockReason {
     RomsIncomplete,
     RomsWrongVersion,
     ArtworkMissing,
+    /// MAME was asked and gave no answer in time, was stopped, or gave
+    /// nothing usable. Not a verdict on the game.
     CheckFailed,
+    /// MAME itself could not be started (missing, not executable, broken).
+    /// Not a verdict on the game either, with a different cure: set MAME up.
+    MameCouldNotRun,
+    /// The set's folder cannot be given to MAME as it is (its name or its
+    /// collection folder's path). MAME was never asked; asking again would
+    /// not help until the folder is renamed or moved.
+    SetFolderNotUsable,
+}
+
+impl ArcadeBlockReason {
+    /// The check produced no answer about the game, whatever the reason.
+    pub fn is_no_answer(self) -> bool {
+        matches!(self, Self::CheckFailed | Self::MameCouldNotRun)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1719,30 +1735,50 @@ fn probe_arcade_set_traced(
     cancel: &AtomicBool,
 ) -> (ArcadeProbe, ProbeTrace) {
     let mut trace = ProbeTrace::default();
-    let failed = |detail: &str| ArcadeProbe {
+    let failed_with = |reason: ArcadeBlockReason, detail: &str| ArcadeProbe {
         facts: None,
         verify: VerifyReport {
             state: VerifyState::Unrecognised,
             problems: Vec::new(),
         },
-        verdict: block(ArcadeBlockReason::CheckFailed, detail.to_string()),
+        verdict: block(reason, detail.to_string()),
         bios_evidence: None,
+    };
+    let unusable = |detail: &str| failed_with(ArcadeBlockReason::SetFolderNotUsable, detail);
+    // A run that never started MAME is told apart from one that ran out of
+    // time or was stopped: the cure is different.
+    let no_answer = |run: &Result<RunOutput, RunFailure>, detail: &str| {
+        if matches!(
+            run,
+            Err(RunFailure::Spawn(_) | RunFailure::PipeMissing | RunFailure::Wait(_))
+        ) {
+            failed_with(
+                ArcadeBlockReason::MameCouldNotRun,
+                "MAME could not be started, so it could not check this set",
+            )
+        } else {
+            failed_with(ArcadeBlockReason::CheckFailed, detail)
+        }
     };
     if !is_probe_safe_set_name(set) {
         return (
-            failed("the set folder name is not a plain MAME set name"),
+            unusable(
+                "the set folder name is not a plain MAME set name, so MAME cannot be asked about it",
+            ),
             trace,
         );
     }
     let Some(parent) = set_dir.parent() else {
         return (
-            failed("the set folder has no parent collection folder"),
+            unusable(
+                "the set folder has no parent collection folder, so MAME cannot be asked about it",
+            ),
             trace,
         );
     };
     if parent.to_string_lossy().contains(';') || !parent.is_absolute() {
         return (
-            failed(
+            unusable(
                 "the collection folder path contains ';' or is not absolute, so it cannot be a MAME ROM path",
             ),
             trace,
@@ -1762,27 +1798,52 @@ fn probe_arcade_set_traced(
     ]);
     let mut xml_args = base.to_vec();
     xml_args.extend([OsString::from("-listxml"), OsString::from(set)]);
-    let verify_run =
+    let verify_run: &Result<RunOutput, RunFailure> =
         trace
             .verify_run
             .insert(run_bounded(executable, &verify_args, timeout, cancel));
     let Ok(verify_output) = verify_run else {
         return (
-            failed("MAME's ROM check did not finish (timed out or cancelled)"),
+            no_answer(
+                verify_run,
+                "MAME's ROM check did not finish (timed out or cancelled)",
+            ),
             trace,
         );
     };
     let verify = parse_verify_output(&verify_output.text, set);
-    let xml_run = trace
+    let xml_run: &Result<RunOutput, RunFailure> = trace
         .listxml_run
         .insert(run_bounded(executable, &xml_args, timeout, cancel));
     let Ok(xml_output) = xml_run else {
         return (
-            failed("MAME's machine data query did not finish (timed out or cancelled)"),
+            no_answer(
+                xml_run,
+                "MAME's machine data query did not finish (timed out or cancelled)",
+            ),
             trace,
         );
     };
     let facts = parse_machine_facts(&xml_output.text, set).unwrap_or(None);
+    // MAME that ended with an error and gave no machine data has not answered
+    // (a missing library, a crash): it must not read as "your MAME does not
+    // know this game". Silent, or only an error message, with the verify
+    // report recognising nothing either.
+    if !xml_output.status.success()
+        && (xml_output.text.trim().is_empty()
+            || (facts.is_none() && matches!(verify.state, VerifyState::Unrecognised)))
+    {
+        return (
+            failed_with(
+                ArcadeBlockReason::MameCouldNotRun,
+                &format!(
+                    "MAME started but ended with an error ({}) and gave no answer, so it could not check this set",
+                    xml_output.status
+                ),
+            ),
+            trace,
+        );
+    }
     let artwork = artwork_located(set, set_dir, executable);
     let verdict = evaluate_arcade_set(set, facts.as_ref(), &verify, artwork);
     let (verdict, bios_evidence) =

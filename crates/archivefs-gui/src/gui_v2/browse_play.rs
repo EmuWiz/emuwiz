@@ -2590,6 +2590,9 @@ impl App {
                 this.browse_play.readiness.record(game, result);
             }
             let rows = if tight { 2 } else { 3 };
+            if let Some(note) = workflows.copies_changed_note(id) {
+                ui.colored_label(crate::ui::theme::warning(ui), note);
+            }
             match readiness::show_compact(ui, &view, width, rows, Some("Game details")) {
                 Some(CompactChoice::Trailing) => true,
                 Some(CompactChoice::Action(action)) => {

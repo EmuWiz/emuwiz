@@ -78,6 +78,14 @@ pub enum SaveFolderKind {
     Eeprom,
 }
 
+/// How far [`PlayInstallationFacts::save_folders`] can be trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveFoldersState {
+    Known,
+    /// Why the folders cannot be named with certainty.
+    CannotTell(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayInstallationFacts {
     /// The launch adapter id, or `"retroarch"`.
@@ -100,17 +108,28 @@ pub struct PlayInstallationFacts {
     /// Override files Play applies on top of the settings, if any.
     pub overrides: Vec<PathBuf>,
     pub save_folders: Vec<SaveFolder>,
+    /// Whether [`Self::save_folders`] is the whole truth. `Known` with an empty
+    /// list means "not set"; `CannotTell` means settings EmuWiz does not read
+    /// (per-game folders, sorting, saves beside the game) may put them elsewhere.
+    pub save_folders_state: SaveFoldersState,
     /// RetroArch core stem.
     pub core: Option<String>,
+    /// RetroArch: the core's library file Play loads (`-L`).
+    pub core_library: Option<PathBuf>,
     /// Profile ids of other copies that use the same settings folder or
     /// drive (the same real path). Filled by [`installations_of`].
     pub shared_with: Vec<String>,
 }
 
 /// The installation Play starts for `candidate`, discovered from this
-/// user's environment. Blocking filesystem work: call from a worker thread.
+/// user's environment. Callers must pass the candidate Play will use for
+/// the game (the one it selected after the saved choices): a tied candidate
+/// is `Ambiguous`, and a RetroArch candidate Play would refuse is `Gone`. Blocking filesystem work: call from a worker thread.
 #[must_use]
 pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
+    if let Some(tied) = tied_candidate(candidate) {
+        return tied;
+    }
     match &candidate.target {
         LaunchTarget::Standalone {
             adapter_id: "pcsx2",
@@ -131,10 +150,45 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
         LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
             emulator: (*adapter_id).to_string(),
         },
-        LaunchTarget::RetroArchCore { .. } => PlayInstallation::NotYetShared {
-            emulator: "retroarch".into(),
-        },
+        LaunchTarget::RetroArchCore {
+            profile, core_stem, ..
+        } => {
+            // Play refuses a candidate it would not start (a blocker, or a
+            // warning other than the few it allows): so is the answer.
+            if !candidate.retroarch_play_eligible() {
+                return gone(
+                    "retroarch",
+                    candidate.blockers.first().map_or_else(
+                        || "RetroArch can't start this game as it is set up".to_string(),
+                        |blocker| blocker.detail.clone(),
+                    ),
+                );
+            }
+            retroarch::for_play(*profile, core_stem)
+        }
     }
+}
+
+/// A candidate Play itself would not pick on its own: it is one of several
+/// equally good ways to play and nothing chosen decides between them.
+fn tied_candidate(candidate: &LaunchCandidate) -> Option<PlayInstallation> {
+    use crate::launch::readiness::{LaunchBlockerKind, LaunchWarningKind};
+    let tied = candidate
+        .blockers
+        .iter()
+        .any(|blocker| blocker.kind == LaunchBlockerKind::AmbiguousCore)
+        || candidate
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == LaunchWarningKind::MultipleEligibleProfiles);
+    tied.then(|| PlayInstallation::Ambiguous {
+        emulator: match &candidate.target {
+            LaunchTarget::Standalone { adapter_id, .. } => (*adapter_id).to_string(),
+            LaunchTarget::RetroArchCore { .. } => "retroarch".to_string(),
+        },
+        reason: "more than one way to play this game is set up and none is chosen; choose one in Emulator Setup"
+            .into(),
+    })
 }
 
 /// The discovery roots exactly as Play builds them for `emulator`.
@@ -295,6 +349,39 @@ pub fn installation_play_uses(emulator: &str) -> PlayInstallation {
     }
 }
 
+/// The xemu Play starts, for a panel with no game: Play's own pick
+/// ([`crate::launch::xemu_choice`]) from `roots` and `remembered`, which the
+/// caller builds exactly as Play does (the GUI's `xemu_launch_roots` with
+/// Setup's program and the managed AppImages, and Play's remembered xemu).
+/// Core cannot build them itself, so `installation_play_uses("xemu")` stays
+/// `NotYetShared`. Several startable copies and nothing to choose between
+/// them is `Ambiguous` (Play would ask); otherwise a refusal is `Gone`, in
+/// Play's own words. Blocking filesystem work: call from a worker.
+#[must_use]
+pub fn xemu_play_uses(
+    roots: &XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+) -> PlayInstallation {
+    match crate::launch::xemu_choice(roots, remembered) {
+        Ok(choice) => xemu(&choice.profile_id, roots),
+        Err(reason) => {
+            let startable = discover_xemu_profiles(roots)
+                .profiles
+                .iter()
+                .filter(|profile| resolve_xemu_native_launch_binding(profile).is_ok())
+                .count();
+            if remembered.is_none() && startable > 1 {
+                PlayInstallation::Ambiguous {
+                    emulator: "xemu".into(),
+                    reason,
+                }
+            } else {
+                gone("xemu", reason)
+            }
+        }
+    }
+}
+
 pub(crate) fn pcsx2_play_uses(roots: &Pcsx2ProfileDiscoveryRoots) -> PlayInstallation {
     let Ok(discovery) = discover_pcsx2_profiles(roots) else {
         return gone("pcsx2", "PCSX2's settings could not be read");
@@ -329,6 +416,9 @@ fn why_nothing_starts(display_name: &str) -> String {
         }
         Some(ChosenCopyProblem::ChoicesUnreadable { kept_copy }) => {
             emulator_install_choice::choices_unreadable_sentence(display_name, &kept_copy)
+        }
+        Some(ChosenCopyProblem::FlatpakNotStartable) => {
+            format!("you chose the Flatpak version of {display_name}, which EmuWiz can't start yet")
         }
         None => format!("no copy of {display_name} can be started"),
     }
@@ -440,7 +530,9 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
         config_file: None,
         overrides: Vec::new(),
         save_folders: Vec::new(),
+        save_folders_state: SaveFoldersState::Known,
         core: None,
+        core_library: None,
         shared_with: Vec::new(),
     }))
 }
@@ -529,10 +621,15 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
         config_file: Some(profile.config_path.clone()),
         overrides: Vec::new(),
         save_folders,
+        save_folders_state: SaveFoldersState::Known,
         core: None,
+        core_library: None,
         shared_with: Vec::new(),
     }))
 }
+
+#[path = "play_installation_retroarch.rs"]
+mod retroarch;
 
 #[cfg(test)]
 #[path = "play_installation_tests.rs"]

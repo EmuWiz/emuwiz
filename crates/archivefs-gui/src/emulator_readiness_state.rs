@@ -154,7 +154,26 @@ impl Default for EmulatorReadinessState {
     }
 }
 
+/// Dolphin's cheat and texture folders, found for the copy Play started
+/// before `emulator_id`'s choice changed, are looked for again.
+fn forget_folders_found_for_old_choice(
+    dolphin_profiles: &mut DolphinProfilesState,
+    emulator_id: &str,
+) {
+    if emulator_id.eq_ignore_ascii_case("dolphin") {
+        *dolphin_profiles = DolphinProfilesState::NotScanned;
+    }
+}
+
 impl EmulatorReadinessState {
+    /// A saved installation choice changed (Use this installation, Forget,
+    /// Browse, Clear, Start fresh). Dolphin's cheat folders were found for
+    /// the copy Play started before, so they are looked for again: nothing
+    /// is written into the old copy's folder.
+    pub(crate) fn installation_choice_changed(&mut self, emulator_id: &str) {
+        forget_folders_found_for_old_choice(&mut self.dolphin_profiles, emulator_id);
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             retroarch_core_directory_override: crate::load_retroarch_core_directory_override(),
@@ -165,6 +184,34 @@ impl EmulatorReadinessState {
             launch_choices:
                 crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default(),
             ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After the Dolphin choice changes (Use this installation, Forget,
+    /// Browse, Clear, Start fresh) the cheat and texture folders are looked
+    /// for again, so nothing keeps the old copy's folder; another
+    /// emulator's choice leaves them alone.
+    #[test]
+    fn a_dolphin_choice_change_makes_the_cheat_folders_be_looked_for_again() {
+        let ready = || {
+            DolphinProfilesState::Ready(archivefs_core::patch_manager::DolphinProfileDiscovery {
+                profiles: Vec::new(),
+                warnings: Vec::new(),
+                complete: true,
+            })
+        };
+        let mut profiles = ready();
+        forget_folders_found_for_old_choice(&mut profiles, "PCSX2");
+        assert!(matches!(profiles, DolphinProfilesState::Ready(_)));
+        for id in ["Dolphin", "dolphin"] {
+            let mut profiles = ready();
+            forget_folders_found_for_old_choice(&mut profiles, id);
+            assert!(matches!(profiles, DolphinProfilesState::NotScanned));
         }
     }
 }

@@ -265,6 +265,34 @@ impl RetroArchCheatSetupResult {
     }
 }
 
+impl RetroArchCheatSetupDiscovery {
+    /// The folder that holds the settings of the profile `profile_id`.
+    pub fn settings_folder(&self, profile_id: &str) -> Option<PathBuf> {
+        let index = self
+            .profiles
+            .iter()
+            .position(|profile| profile.profile_id == profile_id)?;
+        let folder = &self.environment.profiles.get(index)?.config_directory.path;
+        (!folder.lossy).then(|| PathBuf::from(&folder.display))
+    }
+
+    /// The file of the core `core_stem` in the profile `profile_id`.
+    pub fn core_file(&self, profile_id: &str, core_stem: &str) -> Option<PathBuf> {
+        let index = self
+            .profiles
+            .iter()
+            .position(|profile| profile.profile_id == profile_id)?;
+        let core = self
+            .environment
+            .profiles
+            .get(index)?
+            .cores
+            .iter()
+            .find(|core| core.core_stem == core_stem && !core.full_path.lossy)?;
+        Some(PathBuf::from(&core.full_path.display))
+    }
+}
+
 pub fn discover_retroarch_cheat_setup_profiles(
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
@@ -528,7 +556,7 @@ pub fn build_retroarch_cheat_setup_plan(
         warnings.push(RetroArchCheatSetupMessage {
             code: "replacement_not_allowed".to_string(),
             detail: format!(
-                "{different_existing_files} different existing cheat file(s) will be left untouched; use --replace-different to permit verified backup and replacement"
+                "{different_existing_files} different existing cheat file(s) will be left untouched; use --replace-different to add these cheats to them (your own are kept, and each file is backed up first)"
             ),
         });
     }

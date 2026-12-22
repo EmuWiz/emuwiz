@@ -26,8 +26,9 @@ override_dh_auto_build:
 
 override_dh_auto_test:
 	# Packaging does not re-run the workspace test suite; upstream CI owns
-	# that. Uncomment for a from-source rebuild that wants it:
-	# cargo test --release -p archivefs-gui -p archivefs-cli
+	# that. Uncomment for a from-source rebuild that wants it (a debug test
+	# build: the test-support feature refuses to compile into --release):
+	# cargo test -p archivefs-gui -p archivefs-cli
 
 override_dh_auto_install:
 	dh_auto_install

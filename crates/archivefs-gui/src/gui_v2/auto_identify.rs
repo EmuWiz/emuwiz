@@ -15,6 +15,7 @@ use archivefs_core::dat::auto_identify::{
 };
 use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
+use archivefs_core::dat::workflow_status::{GameCounts, HoldReason, LastCount, Work, WorkKind};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +94,8 @@ pub(super) struct Running {
     pub phase: Option<AutoPhase>,
     pub planned: usize,
     pub done: usize,
+    /// The system whose games are read now.
+    pub at: Option<String>,
 }
 
 pub(super) struct State {
@@ -110,6 +113,8 @@ pub(super) struct State {
     pub totals: Totals,
     /// Why the last pass could not run (shown until the next one does).
     pub problem: Option<String>,
+    /// The profile has no library yet (never scanned): not a problem.
+    pub nothing_scanned: bool,
     /// The exact technical reason behind `problem`, shown under Advanced.
     pub problem_details: Option<String>,
     /// The Activity entry of the running pass, so a background pass shows up
@@ -147,6 +152,10 @@ pub(super) struct State {
     /// The collection counted once (see [`CollectionCounts`]); kept while a
     /// newer count is being made so the line never blinks away.
     pub counts: Option<CollectionCounts>,
+    /// The same count as the shared status shows it.
+    status_counts: Option<LastCount>,
+    /// The last count of an earlier run, read from its small file.
+    last_count: Option<Receiver<Option<LastCount>>>,
     counts_error: Option<String>,
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
     /// Raised by Pause: the count under way gives up.
@@ -171,6 +180,7 @@ impl Default for State {
             running: None,
             totals: Totals::default(),
             problem: None,
+            nothing_scanned: false,
             problem_details: None,
             backup_taken: None,
             up_to_date: false,
@@ -189,6 +199,8 @@ impl Default for State {
             gaming_checked: None,
             gaming_look: None,
             counts: None,
+            status_counts: None,
+            last_count: None,
             counts_error: None,
             counts_receiver: None,
             counts_cancel: None,
@@ -441,7 +453,9 @@ impl State {
             && !frame.loading
             && !frame.others_busy
             && (!frame.gaming || self.allowed_beside())
-            && !self.busy()
+            // The first count of a run is made beside identification, which can
+            // take hours; later ones wait for it.
+            && (!self.busy() || self.counts.is_none())
             && self.counts_receiver.is_none()
             // Paused means nothing is read: Resume counts again.
             && !self.stopped_for_session
@@ -463,7 +477,25 @@ impl State {
         });
     }
 
+    /// Shows what an earlier run counted, until this one has counted.
+    pub(super) fn read_last_count(
+        &mut self,
+        read: impl FnOnce() -> Option<LastCount> + Send + 'static,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        self.last_count = Some(receiver);
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send(read());
+        });
+    }
+
     pub(super) fn poll_counts(&mut self) {
+        if let Some(receiver) = &self.last_count
+            && let Ok(last) = receiver.try_recv()
+            && self.status_counts.is_none()
+        {
+            self.status_counts = last;
+        }
         let Some(receiver) = self.counts_receiver.as_ref() else {
             return;
         };
@@ -480,12 +512,16 @@ impl State {
                 self.counts_receiver = None;
             }
             Ok(Ok(counts)) => {
+                self.status_counts = Some(LastCount::from_collection(&counts));
+                // A library that can be counted has been scanned.
+                self.nothing_scanned = false;
                 self.counts = Some(counts);
                 self.counts_error = None;
                 self.counts_receiver = None;
             }
             Ok(Err(error)) => {
-                self.counts_error = Some(error);
+                self.nothing_scanned = is_never_scanned(&error);
+                self.counts_error = (!self.nothing_scanned).then_some(error);
                 self.counts_receiver = None;
             }
             Err(TryRecvError::Disconnected) => {
@@ -510,6 +546,76 @@ impl State {
         self.counts_error
             .as_ref()
             .map(|error| format!("The collection could not be counted: {error}"))
+    }
+
+    /// Counts again, when the last count could not be made.
+    pub(super) fn count_again(&mut self) {
+        self.counts_error = None;
+        self.counts_stale = true;
+    }
+
+    /// Its part of the one status that the catalogue page and Activity show.
+    pub(super) fn status_part(&self) -> crate::workflow_status_view::Identification {
+        let work = self.running.as_ref().map(|running| Work {
+            kind: match running.phase {
+                Some(AutoPhase::Recheck) => WorkKind::CheckingSavedResults,
+                Some(AutoPhase::FirstMatch) => WorkKind::IdentifyingGames,
+                None => WorkKind::Other {
+                    what: "Finding out which games to identify".into(),
+                },
+            },
+            done: running.done,
+            total: (running.planned > 0).then_some(running.planned),
+            at: running.at.clone(),
+            can_cancel: true,
+            stopping: self.pausing(),
+        });
+        let hold = if work.is_some() {
+            None
+        } else if !self.enabled {
+            Some(HoldReason::SwitchedOff)
+        } else if self.stopped_for_session {
+            Some(HoldReason::PausedByYou)
+        } else if let Some(game) = self.held_by_game() {
+            Some(HoldReason::GameRunning { game: game.into() })
+        } else if let Some(why) = &self.problem {
+            Some(HoldReason::TriesAgain { why: why.clone() })
+        } else if self.waiting_for_other_work {
+            Some(HoldReason::OtherLibraryWork)
+        } else {
+            None
+        };
+        let last = self.status_counts.clone();
+        // Nothing is counted while paused, so nothing is on its way.
+        let updating = !self.stopped_for_session
+            && !self.nothing_scanned
+            && (self.counts.is_none() || self.counts_stale || self.counts_receiver.is_some());
+        let waits_for_game = updating
+            && self.counts_receiver.is_none()
+            && self.gaming.is_some()
+            && !self.allowed_beside();
+        crate::workflow_status_view::Identification {
+            work,
+            hold,
+            // Without a library there is nothing to count, and that is known.
+            games: if self.nothing_scanned {
+                Some(GameCounts::default())
+            } else {
+                last.as_ref().map(|last| GameCounts {
+                    checked_now: self.totals.read,
+                    verified_now: self.totals.verified,
+                    ..last.games.clone()
+                })
+            },
+            updating: updating && !waits_for_game,
+            waits_for_game,
+            last_known: self.counts.is_none() && last.is_some() && !self.nothing_scanned,
+            change: last.as_ref().and_then(|last| last.change),
+            systems_without_catalogue: last
+                .map(|last| last.systems_without_catalogue)
+                .unwrap_or_default(),
+            unreadable: self.counts_error.is_some(),
+        }
     }
 
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
@@ -560,7 +666,16 @@ impl State {
                             phase: Some(phase),
                             planned: games,
                             done: 0,
+                            at: None,
                         };
+                    }
+                }
+                Message::Progress(AutoPassProgress::Run(ReauditProgress::SetStarted {
+                    platform,
+                    ..
+                })) => {
+                    if let Some(running) = &mut self.running {
+                        running.at = Some(platform);
                     }
                 }
                 Message::Progress(AutoPassProgress::Run(ReauditProgress::SetSaved {
@@ -583,11 +698,14 @@ impl State {
     }
 
     fn finish(&mut self, now: Instant, result: Result<AutoPassReport, String>) {
+        // Finished, stopped or failed: a pass leaves much free memory behind.
+        super::free_later::hand_back_soon();
         self.receiver = None;
         self.cancel = None;
         self.running = None;
         match result {
             Ok(report) => {
+                self.nothing_scanned = false;
                 self.problem = None;
                 self.problem_details = None;
                 if let Some(backup) = &report.backup_taken {
@@ -633,7 +751,8 @@ impl State {
                 }
             }
             Err(error) => {
-                self.problem = Some(error);
+                self.nothing_scanned = is_never_scanned(&error);
+                self.problem = (!self.nothing_scanned).then_some(error);
                 self.problem_details = None;
                 self.ask(now + AFTER_REFUSAL);
             }
@@ -676,6 +795,9 @@ impl State {
         }
         if let Some(problem) = &self.problem {
             return format!("Waiting to try again: {problem}");
+        }
+        if self.nothing_scanned {
+            return NOTHING_SCANNED_SUMMARY.into();
         }
         if self.waiting_for_other_work {
             if let Some(game) = self.held_by_game() {
@@ -1006,12 +1128,32 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
     lines.into_iter().map(|(_, line)| line).take(12).collect()
 }
 
+/// What is said while the profile has not scanned a game folder.
+pub(super) const NOTHING_SCANNED_SUMMARY: &str =
+    "Nothing is scanned yet. This starts by itself once you add a game folder and scan it.";
+
+/// True when `error` is only "there is no library database" and nothing
+/// suggests a library ever existed: a profile that has not scanned yet. Any
+/// other error, or a library that may have gone missing, stays an error.
+fn is_never_scanned(error: &str) -> bool {
+    archivefs_core::default_database_path().is_ok_and(|path| never_scanned_at(error, &path))
+}
+
+fn never_scanned_at(error: &str, database: &std::path::Path) -> bool {
+    error.contains("library database does not exist")
+        && archivefs_core::library_absence(database) == archivefs_core::LibraryAbsence::NeverCreated
+}
+
 fn count(n: usize) -> String {
     super::job_card::count(n as u64)
 }
 
 /// The real pass: the person's library, catalogues and trusted roots, the
 /// journal-writer gate, on a worker thread at the lowest priority.
+fn last_count_path() -> Option<std::path::PathBuf> {
+    archivefs_core::app_dirs::data_path("last_game_count.json").ok()
+}
+
 fn production_pass(
     cancel: &AtomicBool,
     others: &AtomicBool,
@@ -1066,9 +1208,13 @@ fn production_pass(
 impl super::App {
     /// Other work a background pass must not run beside.
     fn other_library_work(&self) -> bool {
+        self.activity.library_work_active() || self.library_work_beside_activity()
+    }
+
+    /// Library work that Activity does not list, or not at once.
+    fn library_work_beside_activity(&self) -> bool {
         self.load_job.is_some()
             || self.scan_job.is_some()
-            || self.activity.library_work_active()
             || self.saved_recheck.busy()
             || self.game_dat_check.busy()
             || self.folder_check.busy()
@@ -1086,6 +1232,17 @@ impl super::App {
     /// with the pass, shows how many games are done, and ends with what
     /// happened. It is display only, so it never holds the pass back.
     fn sync_activity(&mut self) {
+        // "Pause" on the Activity card is the same Pause as everywhere else.
+        if let Some(job) = self.auto_identify.activity_job
+            && self
+                .activity
+                .jobs
+                .get(&job)
+                .is_some_and(|job| job.cancelling())
+            && !self.auto_identify.stopped_for_session
+        {
+            self.auto_identify.stop_for_session();
+        }
         let running = self
             .auto_identify
             .running
@@ -1093,10 +1250,10 @@ impl super::App {
             .map(|running| (running.done, running.planned));
         match (running, self.auto_identify.activity_job) {
             (Some(_), None) => {
-                let id = self.activity.queue(
+                let id = self.activity.queue_with(
                     "Identifying games in the background",
                     super::routes::Route::Section(super::routes::Section::OrganisationFamily),
-                    false,
+                    super::activity::CancelPolicy::Pause,
                 );
                 self.activity.not_library_work(id);
                 self.activity.start(id);
@@ -1110,7 +1267,7 @@ impl super::App {
             (Some((done, planned)), Some(id)) => {
                 if let Some(job) = self.activity.jobs.get_mut(&id) {
                     job.summary = format!(
-                        "{} of {} games. Runs at low priority; pause it from this page.",
+                        "{} of {} games. Runs at low priority.",
                         count(done),
                         count(planned)
                     );
@@ -1120,6 +1277,8 @@ impl super::App {
                 self.auto_identify.activity_job = None;
                 let summary = if self.auto_identify.stopped_for_session {
                     "Paused. Finished results are kept; resume it from Activity.".to_string()
+                } else if self.auto_identify.nothing_scanned {
+                    NOTHING_SCANNED_SUMMARY.to_string()
                 } else if let Some(problem) = &self.auto_identify.problem {
                     format!("Stopped: {problem}")
                 } else {
@@ -1135,6 +1294,24 @@ impl super::App {
             }
             (None, None) => {}
         }
+    }
+
+    /// Tells the worker that gives memory back whether this is a quiet moment.
+    /// A game being played is one, once its start is over.
+    pub(super) fn note_quiet(&self, ctx: &egui::Context) {
+        const STARTING: Duration = Duration::from_secs(30);
+        if ctx.input(|input| !input.raw.events.is_empty() || input.pointer.any_down()) {
+            super::free_later::note_input();
+        }
+        let launch = self.native_workflows.as_ref().and_then(|w| w.launch_job());
+        let job_running = self.activity.jobs.iter().any(|(id, job)| {
+            job.active() && job.library_work && !(Some(*id) == launch && job.elapsed() >= STARTING)
+        });
+        super::free_later::note_working(
+            job_running
+                || self.auto_identify.running.is_some()
+                || self.library_work_beside_activity(),
+        );
     }
 
     pub(super) fn poll_auto_identify(&mut self, ctx: &egui::Context) {
@@ -1158,17 +1335,31 @@ impl super::App {
         };
         self.sync_activity();
         self.auto_identify.poll_counts();
+        if self.auto_identify.last_count.is_none() && !cfg!(test) {
+            self.auto_identify
+                .read_last_count(|| LastCount::load(&last_count_path()?));
+        }
         if self.auto_identify.counts_wanted(frame) && !cfg!(test) {
             self.auto_identify.start_counts(|stop| {
                 let database =
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
-                archivefs_core::dat::collection_counts::collection_counts_unless_stopped(
-                    &database,
-                    snapshot.inputs(),
-                    stop,
-                )
+                let (note, counted) =
+                    archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
+                let counts =
+                    archivefs_core::dat::collection_counts::collection_counts_since_change(
+                        &database,
+                        snapshot.inputs(),
+                        stop,
+                        &note,
+                        &counted,
+                    )?;
+                // Only for the next start; without it that one counts first.
+                if let Some(path) = last_count_path() {
+                    let _ = LastCount::from_collection(&counts).save(&path);
+                }
+                Ok(counts)
             });
         }
         // Tests never read the person's library: they start passes explicitly.

@@ -508,8 +508,8 @@ pub fn to_restore(
         now_unix_seconds: Some(backup.manifest.snapshot_unix_seconds),
         emulator_use: EmulatorUseStatus::NotDetected,
     };
-    let made =
-        super::create_snapshot_from(whole.path(), &request, &closed).map_err(|e| e.to_string())?;
+    let made = super::create_snapshot_from(whole.path(), &request, &closed, None)
+        .map_err(|e| e.to_string())?;
     verify_snapshot(&made).map_err(|e| e.to_string())?;
     note_filled_from(&made, backup).map_err(|e| e.to_string())?;
     Ok(made)
@@ -658,7 +658,15 @@ fn explain(
 /// Why `folder` cannot be backed up, restored or undone just now, naming the
 /// emulator in the way. `None` when nothing is.
 pub fn in_use_why(folder: &Path, observer: &dyn QuiescenceProvider) -> Option<String> {
-    explain(KeptCopyUse::new(observer, None).check(&binding(folder)))
+    let checked = KeptCopyUse::new(observer, None).check(&binding(folder));
+    let unknown = checked.0 == EmulatorQuiescence::Unknown;
+    explain(checked).map(|why| {
+        if unknown {
+            crate::save_storage_guard::closure_unknown_words(folder, why)
+        } else {
+            why
+        }
+    })
 }
 
 impl QuiescenceProvider for KeptCopyUse<'_> {

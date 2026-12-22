@@ -160,10 +160,10 @@ struct Choice {
 
 /// Persisted *parsed* ecosystem, never a filename/header-name guess. Require
 /// one regular file: a folder can contain mixed arcade/computer catalogues.
-pub(super) fn arcade_label(entry: &DatSourceEntry) -> Option<String> {
+/// `file_is_same`: its file is there and as it was checked.
+pub(super) fn arcade_label(entry: &DatSourceEntry, file_is_same: bool) -> Option<String> {
     if entry.kind != DatSourceKind::File
-        || !entry.path.is_file()
-        || entry.health.is_stale_for(&entry.path, entry.kind)
+        || !file_is_same
         || !matches!(
             entry.health.state(),
             DatHealthState::Valid | DatHealthState::ValidWithWarnings
@@ -206,7 +206,7 @@ fn row_metadata_ready(row: &DatSourceRowView) -> bool {
 }
 
 fn row_ready(row: &DatSourceRowView) -> bool {
-    row_metadata_ready(row) && Path::new(&row.path).exists()
+    row_metadata_ready(row) && crate::storage_gate::facts_followed(Path::new(&row.path)).is_some()
 }
 
 /// Where arcade verification stands, for the card and the Identify page to
@@ -475,7 +475,8 @@ pub(super) fn show_with_inputs(
         {
             action = Some(DatSourcesPageAction::CancelJob);
         }
-        ui.ctx().request_repaint();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
     }
     const SETUP: &str = "EmuWiz could not finish reading or saving the setup. Your game files have not changed. Open Change setup, check the selected data and folder, then try again.";
     // The check itself stopped: say so, not "the setup", and point at the
@@ -744,7 +745,11 @@ pub(super) fn show_with_inputs(
             if primary_button(
                 ui,
                 "Verify Arcade Collection",
-                !view.background_busy && folder.as_ref().is_some_and(|p| p.is_dir()),
+                !view.background_busy
+                    && folder
+                        .as_ref()
+                        .and_then(|p| crate::storage_gate::facts_followed(p))
+                        .is_some_and(|facts| facts.is_dir()),
             )
             .clicked()
                 && let (Some(chosen), Some(folder)) = (chosen, folder)

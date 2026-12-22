@@ -1,0 +1,344 @@
+//! Draws the one status of catalogues and identification. The catalogue page
+//! and Activity both show exactly this, from the same facts.
+use std::path::PathBuf;
+
+use archivefs_core::dat::catalogue_change::ChangeTally;
+use archivefs_core::dat::catalogue_overview::ProblemKind;
+use archivefs_core::dat::workflow_status::{
+    GameCounts, HoldReason, Need, Step, SystemWithoutCatalogue, Work, WorkKind, WorkflowStatus,
+};
+use eframe::egui;
+
+use crate::ui::components as widgets;
+
+/// What automatic identification contributes to the status.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Identification {
+    pub(crate) work: Option<Work>,
+    pub(crate) hold: Option<HoldReason>,
+    /// `None` until counted.
+    pub(crate) games: Option<GameCounts>,
+    /// `games` is the last known count; a newer one is on its way.
+    pub(crate) updating: bool,
+    /// The newer count waits until the running game has ended.
+    pub(crate) waits_for_game: bool,
+    /// `games` was counted before EmuWiz was started this time.
+    pub(crate) last_known: bool,
+    pub(crate) systems_without_catalogue: Vec<SystemWithoutCatalogue>,
+    pub(crate) unreadable: bool,
+    pub(crate) change: Option<ChangeTally>,
+}
+
+/// What the person asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ask {
+    Step(Step),
+    Cancel,
+    Pause,
+    /// Show this catalogue in the full list.
+    FindCatalogue(String),
+    /// The file the person chose for this catalogue.
+    FileChosen {
+        id: String,
+        path: PathBuf,
+    },
+    /// The folder the person chose for the one that is gone.
+    FolderChosen {
+        gone: PathBuf,
+        chosen: PathBuf,
+    },
+    /// Put back what this removal took off the list.
+    UndoRemoval(String),
+    /// Stop using the pack that was just taken into use.
+    UndoPack,
+}
+
+/// Which list under the status is open.
+#[derive(Debug, Default)]
+pub(crate) struct StatusUi {
+    open: Option<Step>,
+    /// The old entries the person is asked about before they go.
+    removing: Option<PathBuf>,
+}
+
+/// These open a list right here instead of leading elsewhere.
+fn opens_here(step: &Step) -> bool {
+    matches!(step, Step::ShowCatalogueProblems | Step::GetCatalogues)
+}
+
+/// The height of a button.
+const HEADLINE_HEIGHT: f32 = 44.0;
+
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    status: &WorkflowStatus,
+    state: &mut StatusUi,
+) -> Option<Ask> {
+    let mut ask = None;
+    widgets::full_width_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            // As high with a button as without: nothing below moves away from
+            // under the pointer when work starts or ends.
+            ui.set_min_height(HEADLINE_HEIGHT);
+            ui.label(egui::RichText::new(&status.headline).size(20.0).strong());
+            let Some(work) = status
+                .work
+                .as_ref()
+                .filter(|work| work.can_cancel && !work.stopping)
+            else {
+                return;
+            };
+            let identifying = matches!(
+                work.kind,
+                WorkKind::IdentifyingGames | WorkKind::CheckingSavedResults
+            );
+            let (label, asked) = if identifying {
+                ("Pause", Ask::Pause)
+            } else {
+                ("Cancel", Ask::Cancel)
+            };
+            if widgets::action_button(ui, label, widgets::ActionStyle::Secondary, true).clicked() {
+                ask = Some(asked);
+            }
+        });
+        if let Some(work) = &status.work
+            && let Some(total) = work.total.filter(|total| *total > 0)
+        {
+            ui.add(egui::ProgressBar::new(work.done as f32 / total as f32).desired_height(12.0));
+        }
+        ui.add_space(4.0);
+        for line in status.count_lines() {
+            ui.label(line);
+        }
+        if let Some(line) = status.change_line() {
+            ui.label(line);
+        }
+        if let Some(games) = status.games.as_ref().filter(|games| games.checked_now > 0) {
+            ui.label(format!(
+                "Since EmuWiz was opened: {} checked, {} of them verified.",
+                games.checked_now, games.verified_now
+            ));
+        }
+        let next = status.next_step();
+        for (index, need) in status.needs.iter().enumerate() {
+            if need.in_details() {
+                continue;
+            }
+            // Why identification waits is the headline already.
+            let said = status.headline.contains(&need.sentence);
+            ui.push_id(("status-need", index), |ui| {
+                if !said {
+                    ui.separator();
+                }
+                if let Some(asked) = show_need(ui, status, state, need, next, said) {
+                    ask = Some(asked);
+                }
+            });
+        }
+    });
+    ask
+}
+
+/// What nobody has to do anything about, at the top of Details.
+pub(crate) fn show_details(
+    ui: &mut egui::Ui,
+    status: &WorkflowStatus,
+    state: &mut StatusUi,
+) -> Option<Ask> {
+    let mut ask = None;
+    if let Some(line) = status.list_line() {
+        ui.label(line);
+    }
+    for (index, need) in status.needs.iter().enumerate() {
+        if !need.in_details() {
+            continue;
+        }
+        ui.push_id(("status-detail", index), |ui| {
+            ui.separator();
+            if let Some(asked) = show_need(ui, status, state, need, None, false) {
+                ask = Some(asked);
+            }
+        });
+    }
+    ui.separator();
+    ask
+}
+
+/// One need with its buttons, and its list while that is open.
+fn show_need(
+    ui: &mut egui::Ui,
+    status: &WorkflowStatus,
+    state: &mut StatusUi,
+    need: &Need,
+    next: Option<&Step>,
+    said: bool,
+) -> Option<Ask> {
+    let mut ask = None;
+    ui.horizontal_wrapped(|ui| {
+        if !said {
+            ui.label(&need.sentence);
+        }
+        for step in std::iter::once(&need.step).chain(&need.or) {
+            let open = state.open.as_ref() == Some(step);
+            // One button stands out, the next thing that is needed.
+            let style = if next == Some(step) {
+                widgets::ActionStyle::Primary
+            } else {
+                widgets::ActionStyle::Secondary
+            };
+            let label = if open {
+                "Close the list".to_string()
+            } else {
+                step.label()
+            };
+            let clicked = widgets::action_button(ui, label, style, true).clicked();
+            match step {
+                Step::FindFile { id, name } => {
+                    if let Some(path) = crate::ui::picker::Dialog::new()
+                        .set_title(format!("Choose the file of {name}"))
+                        .of(id)
+                        .pick_file_if(ui.ctx(), clicked)
+                    {
+                        ask = Some(Ask::FileChosen {
+                            id: id.clone(),
+                            path,
+                        });
+                    }
+                }
+                Step::ChooseFolderAgain { folder } => {
+                    if let Some(chosen) = crate::ui::picker::Dialog::new()
+                        .set_title("Choose where this folder is now")
+                        .of(folder)
+                        .pick_folder_if(ui.ctx(), clicked)
+                    {
+                        ask = Some(Ask::FolderChosen {
+                            gone: folder.clone(),
+                            chosen,
+                        });
+                    }
+                }
+                Step::RemoveOldEntries { folder, .. } if clicked => {
+                    state.removing = Some(folder.clone());
+                }
+                _ if clicked && opens_here(step) => {
+                    state.open = (!open).then(|| step.clone());
+                }
+                _ if clicked => ask = Some(Ask::Step(step.clone())),
+                _ => {}
+            }
+        }
+    });
+    if let Step::RemoveOldEntries { folder, .. } = &need.step
+        && state.removing.as_ref() == Some(folder)
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                "Only the list changes; no file is touched. You can put them back later in History & Undo.",
+            );
+            if widgets::action_button(ui, "Remove", widgets::ActionStyle::Secondary, true).clicked()
+            {
+                state.removing = None;
+                ask = Some(Ask::Step(need.step.clone()));
+            }
+            if widgets::action_button(ui, "Keep", widgets::ActionStyle::Quiet, true).clicked() {
+                state.removing = None;
+            }
+        });
+    }
+    if state.open.as_ref() == Some(&need.step)
+        && let Some(asked) = show_list(ui, status, &need.step)
+    {
+        ask = Some(asked);
+    }
+    ask
+}
+
+/// What the last change of the list did, with the way back.
+pub(crate) fn show_way_back(
+    ui: &mut egui::Ui,
+    said: Option<&str>,
+    removed: Option<(String, usize)>,
+    used_pack: bool,
+) -> Option<Ask> {
+    let mut ask = None;
+    if said.is_none() && removed.is_none() {
+        return None;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(said) = said {
+            ui.label(said);
+        }
+        if used_pack
+            && widgets::action_button(ui, "Undo", widgets::ActionStyle::Secondary, true).clicked()
+        {
+            ask = Some(Ask::UndoPack);
+        }
+        if let Some((batch, removed)) = removed {
+            ui.label(if removed == 1 {
+                "1 catalogue was taken off the list. No file was touched.".to_string()
+            } else {
+                format!("{removed} catalogues were taken off the list. No file was touched.")
+            });
+            if widgets::action_button(ui, "Undo", widgets::ActionStyle::Secondary, true).clicked() {
+                ask = Some(Ask::UndoRemoval(batch));
+            }
+        }
+    });
+    ask
+}
+
+/// The list behind a step, drawn row by row as far as it can be seen.
+fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<Ask> {
+    let catalogues = status.catalogues.as_ref();
+    let mut ask = None;
+    egui::ScrollArea::vertical()
+        .id_salt("status-list")
+        .max_height(280.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| match step {
+            Step::ShowCatalogueProblems => {
+                for problem in catalogues.iter().flat_map(|c| &c.problems) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&problem.name);
+                        ui.label(match problem.what {
+                            ProblemKind::Missing => "Its file is not there.",
+                            ProblemKind::Unusable => "Its file could not be read as a catalogue.",
+                            ProblemKind::WrongSystem => {
+                                "It names something else than the system set for it."
+                            }
+                        });
+                        ui.weak(problem.path.display().to_string());
+                        if problem.what == ProblemKind::Missing {
+                            let clicked = ui.button("Find the file").clicked();
+                            if let Some(path) = crate::ui::picker::Dialog::new()
+                                .set_title(format!("Choose the file of {}", problem.name))
+                                .of(&problem.id)
+                                .pick_file_if(ui.ctx(), clicked)
+                            {
+                                ask = Some(Ask::FileChosen {
+                                    id: problem.id.clone(),
+                                    path,
+                                });
+                            }
+                        } else if ui.button("Open it").clicked() {
+                            ask = Some(Ask::FindCatalogue(problem.name.clone()));
+                        }
+                    });
+                }
+            }
+            Step::GetCatalogues => {
+                for system in &status.systems_without_catalogue {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&system.system);
+                        ui.label(if system.games == 1 {
+                            "1 game".to_string()
+                        } else {
+                            format!("{} games", system.games)
+                        });
+                    });
+                }
+            }
+            _ => {}
+        });
+    ask
+}

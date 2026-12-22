@@ -47,11 +47,17 @@ const MAX_CONCURRENT: usize = 2;
 const REVALIDATE_EVERY: Duration = Duration::from_secs(2);
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The least time between two asks of a program, even a changed one.
+const CHANGED_PROGRAM_MIN_GAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub(crate) struct ArcadeSetProbe {
     pub(crate) set: String,
-    pub(crate) resolution: SetResolution,
+    /// What MAME said about the set's files. `None` is "not known": the check
+    /// gave no answer (timed out, stopped, MAME could not run), which says
+    /// nothing about the set and must never make a complete set look
+    /// incomplete. Readers fall back to the catalogue's own state.
+    pub(crate) resolution: Option<SetResolution>,
     pub(crate) verdict: ArcadeMameVerdict,
     /// Playable, or which kind of problem it is.
     pub(crate) condition: ArcadeSetCondition,
@@ -102,6 +108,9 @@ struct Entry {
 }
 
 struct Failure {
+    /// The MAME program that failed: a new or replaced one is tried at once
+    /// rather than after the back-off.
+    emulator: Vec<Stamp>,
     at: Instant,
     attempts: u32,
     probe: Arc<ArcadeSetProbe>,
@@ -117,6 +126,11 @@ struct State {
     done: HashMap<Id, Entry>,
     failed: HashMap<Id, Failure>,
     inflight: HashMap<Id, Inflight>,
+    /// Answers being re-validated on a worker (never on the window thread).
+    revalidating: std::collections::HashSet<Id>,
+    /// Answers dropped because the folder changed: until MAME is asked again,
+    /// a start that relied on the old answer is refused.
+    dropped: std::collections::HashSet<Id>,
     running: usize,
 }
 
@@ -371,6 +385,20 @@ pub(crate) fn lookup(executable: &Path, set_dir: &Path) -> Option<Lookup> {
     lookup_with(executable, set_dir, &extras, &diagnostics)
 }
 
+/// How many times a held answer was dropped (its folder, parent, BIOS set or
+/// MAME program changed, or a recheck was asked for). The drawn launch input
+/// is rebuilt when this moves, so the card asks MAME again by itself instead of
+/// staying on an answer that is gone.
+static ANSWERS_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_answer_dropped() {
+    ANSWERS_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn answers_dropped() -> u64 {
+    ANSWERS_DROPPED.load(Ordering::Relaxed)
+}
+
 /// As [`lookup`] but NEVER starts a probe: only reports an answer or a probe
 /// that the catalogue-gated readiness build already started. Click-time code
 /// uses this so it cannot probe an uncatalogued folder.
@@ -408,6 +436,45 @@ fn lookup_inner(
             if entry.validated.elapsed() < REVALIDATE_EVERY {
                 return Some(Lookup::Done(entry.probe.clone()));
             }
+            if blocking.is_none() {
+                // The window thread never lists or stats the set folder: the
+                // answer already held is returned now, and a worker checks
+                // that it is still current (a changed folder drops it, so the
+                // next lookup asks MAME again).
+                let held = entry.probe.clone();
+                let known = entry.fingerprint.clone();
+                let dep_names = entry.dep_names.clone();
+                if state.revalidating.insert(id.clone()) {
+                    let held = held.clone();
+                    let (executable, set_dir, extras) = (
+                        executable.to_path_buf(),
+                        set_dir.to_path_buf(),
+                        extras.to_vec(),
+                    );
+                    let id = id.clone();
+                    std::thread::spawn(move || {
+                        let now = fingerprint(&executable, &set_dir, &extras, &dep_names);
+                        let bios_current = held
+                            .bios_evidence
+                            .as_ref()
+                            .is_none_or(|evidence| evidence.is_current());
+                        if let Ok(mut state) = manager().state.lock() {
+                            state.revalidating.remove(&id);
+                            if now == known && bios_current {
+                                if let Some(entry) = state.done.get_mut(&id) {
+                                    entry.validated = Instant::now();
+                                }
+                            } else {
+                                state.done.remove(&id);
+                                state.dropped.insert(id.clone());
+                                note_answer_dropped();
+                            }
+                        }
+                        wake_ui();
+                    });
+                }
+                return Some(Lookup::Done(held));
+            }
             let now = fingerprint(executable, set_dir, extras, &entry.dep_names);
             // Throttled to REVALIDATE_EVERY; re-lists and re-hashes only the
             // recorded ini folders and files, and only for a verdict that
@@ -422,6 +489,15 @@ fn lookup_inner(
                 return Some(Lookup::Done(entry.probe.clone()));
             }
             state.done.remove(&id);
+        }
+        // A program that changed since it failed is tried at once, but never
+        // faster than the minimum gap: a launcher that rewrites itself on
+        // every run would otherwise be asked again on every look.
+        if state.failed.get(&id).is_some_and(|failure| {
+            failure.at.elapsed() >= CHANGED_PROGRAM_MIN_GAP
+                && failure.emulator != emulator_stamps(executable)
+        }) {
+            state.failed.remove(&id);
         }
         if let Some(failure) = state.failed.get(&id) {
             let wait = (BACKOFF_BASE * 2u32.saturating_pow(failure.attempts.saturating_sub(1)))
@@ -448,7 +524,8 @@ fn lookup_inner(
         if !may_start {
             return None;
         }
-        // Nothing cached or running: start it.
+        // Nothing cached or running: start it. A dropped answer is replaced.
+        state.dropped.remove(&id);
         let cancel = Arc::new(AtomicBool::new(false));
         state.inflight.insert(
             id.clone(),
@@ -510,31 +587,36 @@ struct Job {
 fn answer(job: &Job, verdict: ArcadeMameVerdict) -> ArcadeSetProbe {
     let (_, set_dir, extras) = &job.id;
     let blocked = verdict.readiness == ArcadeReadiness::Blocked;
-    ArcadeSetProbe {
-        resolution: SetResolution {
-            identity: SetIdentity {
-                source_id: "mame-installed".to_string(),
-                game_name: job.set.clone(),
-            },
-            archive_path: set_dir.clone(),
-            state: if blocked {
-                SetState::Incomplete
-            } else {
-                SetState::Complete
-            },
-            members_required: Vec::new(),
-            members_verified: Vec::new(),
-            members_bad: Vec::new(),
-            members_optional: Vec::new(),
-            members_borrowed: Vec::new(),
-            disks_required: Vec::new(),
-            disks_identity_matched: Vec::new(),
-            disks_parent_required: Vec::new(),
-            dependencies: SetDependencyReport {
-                state: DependencyState::NotApplicable,
-                requirements: Vec::new(),
-            },
+    // No answer from MAME says nothing about the set: its state is not known.
+    let unknown = verdict
+        .block_reason
+        .is_some_and(ArcadeBlockReason::is_no_answer);
+    let resolution = SetResolution {
+        identity: SetIdentity {
+            source_id: "mame-installed".to_string(),
+            game_name: job.set.clone(),
         },
+        archive_path: set_dir.clone(),
+        state: if blocked {
+            SetState::Incomplete
+        } else {
+            SetState::Complete
+        },
+        members_required: Vec::new(),
+        members_verified: Vec::new(),
+        members_bad: Vec::new(),
+        members_optional: Vec::new(),
+        members_borrowed: Vec::new(),
+        disks_required: Vec::new(),
+        disks_identity_matched: Vec::new(),
+        disks_parent_required: Vec::new(),
+        dependencies: SetDependencyReport {
+            state: DependencyState::NotApplicable,
+            requirements: Vec::new(),
+        },
+    };
+    ArcadeSetProbe {
+        resolution: (!unknown).then_some(resolution),
         set: job.set.clone(),
         verdict,
         condition: ArcadeSetCondition::Ready,
@@ -670,8 +752,11 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
     let listings = correction::listings();
     let corrected = correction::correct(job, probe, cancel, &slot);
     let probe = corrected.probe;
-    let failed =
-        corrected.unfinished || probe.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed);
+    let failed = corrected.unfinished
+        || probe
+            .verdict
+            .block_reason
+            .is_some_and(ArcadeBlockReason::is_no_answer);
     let blocked = probe.verdict.readiness == ArcadeReadiness::Blocked;
     let dep_names = {
         use archivefs_core::arcade_mame_routing::VerifyProblemKind;
@@ -750,6 +835,7 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
             state.failed.insert(
                 job.id.clone(),
                 Failure {
+                    emulator: fp.emulator.clone(),
                     at: Instant::now(),
                     attempts,
                     probe: result.clone(),
@@ -787,7 +873,75 @@ pub(crate) fn invalidate_path(set_dir: &Path) {
         }
         state.done.retain(|id, _| id.1 != set_dir);
         state.failed.retain(|id, _| id.1 != set_dir);
+        note_answer_dropped();
+        // Asking again replaces a dropped answer: a start that relied on the
+        // old one is no longer refused for ever.
+        state.dropped.retain(|id| id.1 != set_dir);
     }
+}
+
+/// Closing EmuWiz: stops every running MAME check and gives each a moment
+/// (its process group is killed within ~10 ms of the flag) so none is left
+/// behind. A cancelled check leaves no trace in the caches.
+pub(crate) fn cancel_all() {
+    if let Ok(state) = manager().state.lock() {
+        for flight in state.inflight.values() {
+            flight.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline
+        && manager()
+            .state
+            .lock()
+            .is_ok_and(|state| !state.inflight.is_empty())
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Right before MAME starts, on the worker: whether the answer held for this
+/// set folder still describes it. The window may have returned a held answer
+/// while a worker was still re-validating it; a folder that changed since is
+/// refused here with a reason, and its answer is dropped so the next Play asks
+/// MAME again. A ZIP set is held the same way (its size and time are in the
+/// fingerprint), so an exchanged ZIP is refused too. A set judged without the
+/// probe holds no answer and is not refused here.
+pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), String> {
+    let (extras, _) = configured_extra_rompaths();
+    let id: Id = (
+        executable.to_path_buf(),
+        set_dir.to_path_buf(),
+        extras.clone(),
+    );
+    let (held, was_dropped) = manager().state.lock().map_or((None, false), |state| {
+        (
+            state
+                .done
+                .get(&id)
+                .map(|entry| (entry.fingerprint.clone(), entry.dep_names.clone())),
+            state.dropped.contains(&id),
+        )
+    });
+    let changed = "The game's files or MAME changed since EmuWiz checked it with MAME. Press Play again and it will be checked again.";
+    let Some((known, dep_names)) = held else {
+        // No answer is held. A folder that was never probed (judged another
+        // way) is not this check's to refuse; one whose answer was dropped is.
+        return if was_dropped {
+            Err(changed.into())
+        } else {
+            Ok(())
+        };
+    };
+    if fingerprint(executable, set_dir, &extras, &dep_names) == known {
+        return Ok(());
+    }
+    if let Ok(mut state) = manager().state.lock() {
+        state.done.remove(&id);
+        state.dropped.insert(id);
+        note_answer_dropped();
+    }
+    Err(changed.into())
 }
 
 /// Stops foreground probes for any folder other than `keep`.
@@ -810,6 +964,11 @@ pub(crate) fn blocker_for(probe: &ArcadeSetProbe) -> LaunchBlocker {
         }
         Some(ArcadeBlockReason::UnknownSet) => LaunchBlockerKind::MameSetUnknown,
         Some(ArcadeBlockReason::BiosOrDeviceMissing) => LaunchBlockerKind::MameDependencyBlocked,
+        // No answer from MAME (timed out, cancelled, could not run): not a
+        // refusal, so it must not read as one.
+        Some(ArcadeBlockReason::CheckFailed) => LaunchBlockerKind::MameCheckDidNotFinish,
+        Some(ArcadeBlockReason::MameCouldNotRun) => LaunchBlockerKind::MameCouldNotRun,
+        Some(ArcadeBlockReason::SetFolderNotUsable) => LaunchBlockerKind::MameSetFolderNotUsable,
         _ => LaunchBlockerKind::MameSetVerdictUnavailable,
     };
     let mut detail = verdict.blockers.join("; ");
@@ -903,7 +1062,13 @@ pub(crate) fn apply_verdict(
         candidate.content.provenance = "this set, as judged by the installed MAME".into();
         if blocked {
             let mut blocker = blocker_for(probe);
-            if catalogue == Some(SetState::Complete) {
+            // Only a real answer from MAME may say it cannot start the set.
+            if catalogue == Some(SetState::Complete)
+                && !probe
+                    .verdict
+                    .block_reason
+                    .is_some_and(ArcadeBlockReason::is_no_answer)
+            {
                 blocker.detail.push_str(
                     ". Your DAT catalogue identifies this set as complete, but the installed MAME cannot start it as it is",
                 );
@@ -915,6 +1080,9 @@ pub(crate) fn apply_verdict(
                         | LaunchBlockerKind::MameSetUnknown
                         | LaunchBlockerKind::MameDependencyBlocked
                         | LaunchBlockerKind::MameSetVerdictUnavailable
+                        | LaunchBlockerKind::MameCheckDidNotFinish
+                        | LaunchBlockerKind::MameCouldNotRun
+                        | LaunchBlockerKind::MameSetFolderNotUsable
                 )
             });
             candidate.blockers.insert(0, blocker);
@@ -933,4 +1101,4 @@ pub(crate) fn apply_verdict(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

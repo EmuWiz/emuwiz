@@ -707,6 +707,7 @@ fn compact_view(
         fix,
         pending,
         more_findings: 0,
+        held_actions: Vec::new(),
     }
 }
 

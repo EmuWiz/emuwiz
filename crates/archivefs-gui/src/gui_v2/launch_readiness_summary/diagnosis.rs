@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Cause {
     InspectionIncomplete,
+    /// MAME gave no answer about an arcade game (too slow, stopped): says
+    /// nothing against the game, and Play may ask again.
+    ArcadeCheckDidNotFinish,
     GameFileUnavailable,
     /// An arcade set that MAME cannot use because files of it are missing.
     ArcadeSetIncomplete,
@@ -54,6 +57,9 @@ fn classify(kind: LaunchBlockerKind) -> Cause {
     use LaunchBlockerKind::*;
     match kind {
         InspectionIncomplete => Cause::InspectionIncomplete,
+        MameCheckDidNotFinish => Cause::ArcadeCheckDidNotFinish,
+        MameCouldNotRun => Cause::EmulatorSetupIncomplete,
+        MameSetFolderNotUsable => Cause::GameFileUnavailable,
         ContentNotResolved => Cause::GameFileUnavailable,
         MediaTopologyBlocked => Cause::DiscSetProblem,
         MediaTopologyReviewRequired => Cause::DiscSetNeedsReview,
@@ -114,6 +120,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "Rescan to finish checking this game",
             "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
             Some(ReadinessAction::CheckGamesFolder),
+        ),
+        Cause::ArcadeCheckDidNotFinish => (
+            "MAME took too long to check this game",
+            "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
+            Some(ReadinessAction::RecheckReadiness),
         ),
         Cause::ArcadeSetIncomplete => (
             "This arcade set is incomplete",
@@ -208,6 +219,30 @@ const ARCADE_NOT_VERIFIED: Wording = Wording {
     title: "This arcade game is not verified yet",
     why: "The game's files are there, but it has not been checked against your MAME catalogue. Verifying only reads the files and never changes them.",
     fix: Some(ReadinessAction::SetUpArcadeVerification),
+};
+
+/// MAME gave no answer: too slow, stopped, or could not be run. Not a verdict.
+const ARCADE_CHECK_DID_NOT_FINISH: Wording = Wording {
+    cause: Cause::ArcadeCheckDidNotFinish,
+    title: "MAME took too long to check this game",
+    why: "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
+/// MAME itself could not be started to ask it about the game.
+const ARCADE_MAME_COULD_NOT_RUN: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz couldn't start MAME",
+    why: "EmuWiz tried to ask MAME about this game, and MAME would not start. Check the MAME that EmuWiz is set to use. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+/// The set's folder cannot be handed to MAME as it is named or placed.
+const ARCADE_FOLDER_NOT_USABLE: Wording = Wording {
+    cause: Cause::GameFileUnavailable,
+    title: "MAME can't be given this game's folder",
+    why: "The folder's name or place has a character MAME cannot accept (for example a semicolon). Rename or move the folder, then check again. Your files are unchanged.",
+    fix: Some(ReadinessAction::RecheckReadiness),
 };
 
 const ARCADE_NEEDS_REVIEW: Wording = Wording {
@@ -344,6 +379,9 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
     use LaunchBlockerKind::*;
     Some(match kind {
         ContentNotResolved if adapter == Some("mame") => ARCADE_CATALOGUE_NEEDED,
+        MameCheckDidNotFinish => ARCADE_CHECK_DID_NOT_FINISH,
+        MameCouldNotRun => ARCADE_MAME_COULD_NOT_RUN,
+        MameSetFolderNotUsable => ARCADE_FOLDER_NOT_USABLE,
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,
@@ -418,6 +456,71 @@ const CHOSEN_COPY_AWAY: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+impl Finding {
+    /// Whether this is Play's refusal of a chosen emulator copy it cannot
+    /// use (gone, on a drive that isn't available, or not ready).
+    fn is_chosen_copy_refusal(&self) -> bool {
+        [
+            CHOSEN_COPY_GONE,
+            CHOSEN_COPY_AWAY,
+            CHOSEN_COPY_NOT_READY,
+            CHOSEN_FLATPAK_NOT_STARTABLE,
+        ]
+        .iter()
+        .any(|wording| wording.cause == self.cause && wording.title == self.title)
+    }
+
+    /// The fixes offered for this finding, in order, with their button
+    /// labels. A chosen copy that can't be found, or whose drive isn't
+    /// available, offers "Choose another" (Emulator Setup) and "Look again"
+    /// (check again: the drive may only need connecting).
+    #[must_use]
+    pub(crate) fn fixes(&self) -> Vec<(ReadinessAction, String)> {
+        let Some(fix) = self.fix else {
+            return Vec::new();
+        };
+        if !self.is_chosen_copy_refusal() {
+            return vec![(fix, super::action_label(fix).to_owned())];
+        }
+        // A chosen Flatpak that can't be started yet: one button, to the
+        // one other installed copy, saved only when it is pressed.
+        let choose_another = (ReadinessAction::SetUpEmulator, "Choose another".to_owned());
+        if self.title == CHOSEN_FLATPAK_NOT_STARTABLE.title {
+            return match self.use_other_copy() {
+                Some((action, label)) => vec![(action, label)],
+                None => vec![choose_another],
+            };
+        }
+        // A chosen copy that has gone, with one other copy installed (an
+        // AppImage an update renamed, say): the same button first.
+        let mut fixes: Vec<(ReadinessAction, String)> = self.use_other_copy().into_iter().collect();
+        fixes.push(choose_another);
+        if self.title != CHOSEN_COPY_NOT_READY.title {
+            fixes.push((ReadinessAction::RecheckReadiness, "Look again".to_owned()));
+        }
+        fixes
+    }
+
+    /// "Use <other copy> instead", when this is the refusal of a chosen
+    /// Flatpak that can't be started yet, or of a chosen copy that has gone,
+    /// and one other copy is installed.
+    fn use_other_copy(&self) -> Option<(ReadinessAction, String)> {
+        if !self.is_chosen_copy_refusal() {
+            return None;
+        }
+        let (choice_id, label) =
+            crate::emulator_setup::chosen_copy::use_other_copy(self.missing.as_deref()?)?;
+        Some((ReadinessAction::UseOtherCopy(choice_id), label))
+    }
+}
+
+const CHOSEN_FLATPAK_NOT_STARTABLE: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz can't start the Flatpak copy you chose yet",
+    why: "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your choice is only changed if you press the button. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const AMIBERRY_REFUSES_FILE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "Amiberry will not start this game file as it is",
@@ -437,14 +540,19 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
             AMIBERRY_REFUSES_FILE
         }
         LaunchBlockerKind::ProfileIneligible
-            if adapter == Some("amiberry") && blocker.detail != PROFILE_NOT_ELIGIBLE =>
+            if adapter == Some("amiberry")
+                && blocker.detail != PROFILE_NOT_ELIGIBLE
+                && !crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail) =>
         {
             AMIBERRY_OWN_REASON
         }
         LaunchBlockerKind::ProfileIneligible
             if crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail) =>
         {
-            if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {
+            if crate::emulator_setup::chosen_copy::flatpak_not_startable(&blocker.detail).is_some()
+            {
+                CHOSEN_FLATPAK_NOT_STARTABLE
+            } else if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {
                 CHOSEN_COPY_AWAY
             } else if crate::emulator_setup::chosen_copy::is_not_ready(&blocker.detail) {
                 CHOSEN_COPY_NOT_READY
@@ -567,7 +675,7 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 Some(wording) => (wording.title, wording.why, wording.fix),
                 None => describe(cause),
             };
-            Finding {
+            let mut finding = Finding {
                 cause,
                 title,
                 why,
@@ -580,7 +688,14 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                         .flatten(),
                 },
                 technical,
+            };
+            // The card's own button for a chosen Flatpak that can't be
+            // started yet, or a chosen copy that has gone, is the switch to
+            // the other copy, when there is one.
+            if let Some((action, _)) = finding.use_other_copy() {
+                finding.fix = Some(action);
             }
+            finding
         })
         .collect()
 }

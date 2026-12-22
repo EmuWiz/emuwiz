@@ -64,6 +64,17 @@ fn nothing_starts_before_the_library_and_preferences_are_ready_or_before_the_del
 }
 
 #[test]
+fn a_pass_that_ends_asks_to_give_its_free_memory_back() {
+    let asked = || crate::gui_v2::free_later::ASKED.with(std::cell::Cell::get);
+    let mut state = State::default();
+    let before = asked();
+    run(&mut state, Instant::now(), |_, _, _| Ok(report(1, 1, 0)));
+    assert_eq!(asked(), before + 1, "finished");
+    run(&mut state, Instant::now(), |_, _, _| Err("stopped".into()));
+    assert_eq!(asked(), before + 2, "stopped or failed");
+}
+
+#[test]
 fn switched_off_or_stopped_for_the_session_it_never_starts() {
     let t0 = Instant::now();
     let later = t0 + FIRST_DELAY * 10;
@@ -733,6 +744,48 @@ fn pause_says_pausing_until_the_pass_and_the_count_have_really_stopped() {
 }
 
 #[test]
+fn a_profile_that_has_not_scanned_is_not_a_problem_but_a_lost_library_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("library.sqlite3");
+    let error = "database error: library database does not exist at /x/library.sqlite3";
+    assert!(never_scanned_at(error, &database));
+    // Any other error stays an error.
+    assert!(!never_scanned_at("database error: disk is full", &database));
+    // A library that may have existed keeps the warning.
+    std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+    assert!(!never_scanned_at(error, &database));
+}
+
+#[test]
+fn nothing_scanned_goes_away_once_a_count_or_a_pass_succeeds() {
+    let now = Instant::now();
+    let mut state = State {
+        nothing_scanned: true,
+        ..State::default()
+    };
+    assert!(state.status_line().starts_with("Nothing is scanned yet"));
+    let part = state.status_part();
+    assert!(!part.updating, "nothing is on its way");
+    assert_eq!(part.games.map(|games| games.games), Some(0));
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.nothing_scanned {
+        assert!(Instant::now() < deadline, "a good count never cleared it");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(!state.status_line().starts_with("Nothing is scanned yet"));
+
+    let mut pass = State {
+        nothing_scanned: true,
+        ..State::default()
+    };
+    pass.finish(now, Ok(AutoPassReport::default()));
+    assert!(!pass.nothing_scanned);
+    assert!(!pass.status_line().starts_with("Nothing is scanned yet"));
+}
+
+#[test]
 fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     let now = Instant::now();
     let mut state = State::default();
@@ -762,6 +815,37 @@ fn the_person_can_identify_beside_a_running_game_until_it_ends() {
 }
 
 #[test]
+fn the_shared_status_says_why_identification_waits() {
+    let now = Instant::now();
+    let mut state = State::default();
+    assert_eq!(state.status_part().hold, None);
+    state.waiting_for_other_work = true;
+    assert_eq!(state.status_part().hold, Some(HoldReason::OtherLibraryWork));
+    state.note_gaming(Some("Sonic".into()));
+    assert_eq!(
+        state.status_part().hold,
+        Some(HoldReason::GameRunning {
+            game: "Sonic".into()
+        })
+    );
+    state.identify_anyway(now);
+    assert_ne!(
+        state.status_part().hold,
+        Some(HoldReason::GameRunning {
+            game: "Sonic".into()
+        })
+    );
+    state.stop_for_session();
+    assert_eq!(state.status_part().hold, Some(HoldReason::PausedByYou));
+    state.set_enabled(false, now);
+    assert_eq!(state.status_part().hold, Some(HoldReason::SwitchedOff));
+    assert!(
+        state.status_part().games.is_none(),
+        "not counted is no zero"
+    );
+}
+
+#[test]
 fn a_look_for_a_running_game_that_hangs_holds_nothing_up() {
     let now = Instant::now();
     let mut state = State::default();
@@ -782,4 +866,57 @@ fn a_look_for_a_running_game_that_hangs_holds_nothing_up() {
         std::thread::sleep(Duration::from_millis(5));
         state.look_for_game(now, || None);
     }
+}
+
+#[test]
+fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let last = LastCount {
+        games: GameCounts {
+            games: 20,
+            verified: 15,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let known = last.clone();
+    state.read_last_count(move || Some(known));
+    let begun = Instant::now();
+    while state.status_counts.is_none() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never read");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    let part = state.status_part();
+    assert_eq!(part.games.unwrap().verified, 15);
+    assert!(part.updating && part.last_known);
+    state.note_gaming(Some("Sonic".into()));
+    let part = state.status_part();
+    assert!(part.waits_for_game && part.last_known && !part.updating);
+    state.note_gaming(None);
+
+    let (release, held) = mpsc::channel::<()>();
+    state.start_with(move |_, _, _| {
+        let _ = held.recv();
+        Ok(AutoPassReport::default())
+    });
+    assert!(state.busy());
+    assert!(state.counts_wanted(ready()), "beside identification");
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    while state.counts.is_none() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never counted");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(!state.status_part().updating && !state.status_part().last_known);
+    // Later counts wait for it again.
+    state.count_again();
+    assert!(!state.counts_wanted(ready()));
+    release.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+    assert!(state.counts_wanted(ready()));
 }

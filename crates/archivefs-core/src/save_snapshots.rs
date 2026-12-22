@@ -124,6 +124,13 @@ pub struct SaveSnapshotManifest {
     pub source_size_bytes: u64,
     pub artifacts: Vec<SaveArtifact>,
     pub completeness: SaveSnapshotCompleteness,
+    /// Made on a drive where EmuWiz could not tell whether the game was open
+    /// (owner 2026-12-22): the save was read twice and both readings matched,
+    /// which cannot prove the game was not partway through saving. Kept for
+    /// good and shown wherever the snapshot is. Absent (false) in every other
+    /// snapshot, so older EmuWiz versions read these manifests unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made_while_unsure: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -537,8 +544,80 @@ pub fn create_snapshot_checked(
     request: &SaveSnapshotRequest,
     still_consistent: &dyn Fn() -> bool,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
-    create_snapshot_from(&request.location.path, request, still_consistent)
+    create_snapshot_from(&request.location.path, request, still_consistent, None)
 }
+
+/// The words shown with a snapshot made while EmuWiz could not tell whether
+/// the game was open, in the list and when it is restored.
+pub const MADE_WHILE_UNSURE: &str = "Made while EmuWiz couldn't tell whether the game was open. EmuWiz read the save twice and both readings matched, which shows only that the contents were the same at those two moments. It doesn't prove the save was complete or that the emulator was closed.";
+
+/// Where checked copies are kept: a folder of their own beside the snapshot
+/// folder (owner 2026-12-22), so that only the Save pages, which read both,
+/// ever list them. Automatic steps and older EmuWiz versions read only the
+/// snapshot folder and never mistake one for a backup made while the
+/// emulator was closed.
+pub fn checked_copy_root_beside(snapshot_root: &Path) -> PathBuf {
+    snapshot_root.with_file_name("save-checked-copies")
+}
+
+/// The two kinds of snapshot, as a player tells them apart (owner
+/// 2026-12-22): a readable, unchanged copy versus a backup proven safe while
+/// the emulator was closed. A checked copy never replaces, clears out or
+/// outranks a safe backup.
+pub const CHECKED_COPY: &str = "Checked copy: the game may have been open";
+pub const SAFE_BACKUP: &str = "Backup: the emulator was closed on this computer";
+/// Said on the page where checked copies can be made.
+pub const CHECKED_COPIES_KEPT: &str = "EmuWiz never removes checked copies by itself. They are kept in a folder of their own, apart from your other backups, and each takes as much space as the save until you remove it from that folder.";
+/// Said on the Create snapshot button where only a checked copy can be made.
+pub const CHECKED_COPY_HOVER: &str = "EmuWiz can't tell whether the game is open on this drive. It reads the save twice and keeps the snapshot only if both readings match, marked as a checked copy. Your save is only read.";
+
+/// A snapshot of a save on a drive where EmuWiz cannot tell whether the game
+/// is open (owner 2026-12-22: "Preserve safe, verified backups wherever
+/// possible"). Only the save is read, never changed. It is read in full
+/// before the copy and again after it, through the same reading as the
+/// working copy ([`crate::save_storage_guard::fingerprint_save`]); the copy
+/// must match the first reading and the two readings must be identical (the
+/// same files, none added or missing, each the same file with the same size,
+/// time and SHA-256). Otherwise nothing is kept and `SourceChanged` says so.
+/// The snapshot is marked [`SaveSnapshotManifest::made_while_unsure`].
+///
+/// Callers come here only when the closure check answered "not known" on such
+/// a drive; a running emulator or a save in use is refused as always. This
+/// never makes a restore or Undo possible: those still refuse there.
+pub(crate) fn create_snapshot_while_unsure(
+    request: &SaveSnapshotRequest,
+) -> Result<SaveSnapshot, SaveSnapshotError> {
+    let path = &request.location.path;
+    let before = crate::save_storage_guard::fingerprint_save(path).map_err(|detail| {
+        SaveSnapshotError::InvalidPath {
+            path: path.clone(),
+            detail: format!("the save could not be read: {detail}"),
+        }
+    })?;
+    #[cfg(test)]
+    unsure_tests::BETWEEN_READS.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+    let unchanged = |artifacts: &[SaveArtifact]| {
+        #[cfg(test)]
+        unsure_tests::AFTER_COPY.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        artifacts.len() == before.0.len()
+            && artifacts.iter().all(|artifact| {
+                before.sha256_of(&artifact.relative_path) == Some(artifact.sha256.as_str())
+            })
+            && crate::save_storage_guard::fingerprint_save(path).as_ref() == Ok(&before)
+    };
+    create_snapshot_from(path, request, &|| true, Some(&unchanged))
+}
+
+#[cfg(test)]
+pub(crate) mod unsure_tests;
 
 /// A snapshot recorded for `request.location` whose bytes are taken from
 /// another file, `source` (only read): the copy a carry-over restores to the
@@ -549,22 +628,28 @@ pub fn create_snapshot_of_file_for(
     source: &Path,
     request: &SaveSnapshotRequest,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
-    create_snapshot_from(source, request, &|| true)
+    create_snapshot_from(source, request, &|| true, None)
 }
 
 /// [`create_snapshot_checked`] of `request.location`, with its files taken from
 /// `source`.
+/// Decides, from what was copied, whether the save stayed the same throughout.
+type StayedTheSame<'a> = dyn Fn(&[SaveArtifact]) -> bool + 'a;
+
+/// `unsure`: only from [`create_snapshot_while_unsure`], which then decides,
+/// from what was copied, whether the save stayed the same throughout.
 fn create_snapshot_from(
     source: &Path,
     request: &SaveSnapshotRequest,
     still_consistent: &dyn Fn() -> bool,
+    unsure: Option<&StayedTheSame<'_>>,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
     let source = validate_source(source)?;
-    match request.emulator_use {
-        EmulatorUseStatus::Running => return Err(SaveSnapshotError::EmulatorRunning),
-        EmulatorUseStatus::CardInUse => return Err(SaveSnapshotError::CardInUse),
-        EmulatorUseStatus::Unknown => return Err(SaveSnapshotError::EmulatorUseUnknown),
-        EmulatorUseStatus::NotDetected => {}
+    match (request.emulator_use, unsure.is_some()) {
+        (EmulatorUseStatus::Running, _) => return Err(SaveSnapshotError::EmulatorRunning),
+        (EmulatorUseStatus::CardInUse, _) => return Err(SaveSnapshotError::CardInUse),
+        (EmulatorUseStatus::Unknown, false) => return Err(SaveSnapshotError::EmulatorUseUnknown),
+        (EmulatorUseStatus::Unknown, true) | (EmulatorUseStatus::NotDetected, _) => {}
     }
     let entries = collect_files(&source)?;
     let source_size = entries
@@ -626,11 +711,12 @@ fn create_snapshot_from(
                 source_size_bytes: source_size,
                 artifacts,
                 completeness: SaveSnapshotCompleteness::Complete,
+                made_while_unsure: unsure.is_some(),
             };
             let bytes = serde_json::to_vec_pretty(&manifest)
                 .map_err(|error| SaveSnapshotError::Serialization(error.to_string()))?;
             write_file(&staging.join("manifest.json"), &bytes)?;
-            if !still_consistent() {
+            if !still_consistent() || unsure.is_some_and(|same| !same(&manifest.artifacts)) {
                 return Err(SaveSnapshotError::SourceChanged(
                     request.location.path.clone(),
                 ))
@@ -1474,6 +1560,7 @@ fn undo_single_file_restore_inner(
             return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
         }
     }
+    mark_undo_not_finished(receipt)?;
     mark_undone(receipt)?;
     if receipt.target_was_missing {
         if !live_is_what_was_kept() {
@@ -1494,6 +1581,7 @@ fn undo_single_file_restore_inner(
             path: target.clone(),
             detail: error,
         })?;
+        mark_undo_finished(receipt);
         return Ok(newer_kept);
     }
     let backup_root = receipt
@@ -1526,6 +1614,31 @@ fn undo_single_file_restore_inner(
     remove_owned_stale_stages(parent, &prefix);
     let stage = parent.join(unique_stage_name(&prefix));
     copy_and_verify(&backup, &stage, &backup_hash)?;
+    // The file put back keeps the permissions of the one it replaces, as
+    // far as the system allows: never a reason for an Undo to fail (the
+    // copy has the usual permissions of a new file if it cannot).
+    if let Ok(live) = fs::symlink_metadata(target)
+        && live.is_file()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::Permissions::from_mode(live.permissions().mode() & 0o7777);
+        let _ = fs::set_permissions(&stage, mode);
+        // The same group as the file it replaces, where the system allows
+        // it. An exchanged image (an Xbox drive) must end up with the same
+        // owner and group, exactly as its restore requires: refused before
+        // anything changes when that is impossible.
+        use std::os::unix::fs::MetadataExt;
+        let _ = std::os::unix::fs::chown(&stage, None, Some(live.gid()));
+        let owner = |m: &fs::Metadata| (m.uid(), m.gid());
+        let same = fs::symlink_metadata(&stage).is_ok_and(|staged| owner(&staged) == owner(&live));
+        if !same && large_file_swap::is_swap_receipt(receipt) {
+            let _ = fs::remove_file(&stage);
+            return Err(SaveRestoreError::Io {
+                path: target.clone(),
+                detail: "the drive belongs to another user account or group, so EmuWiz cannot put the earlier one back with the same owner".into(),
+            });
+        }
+    }
     if !still_safe() {
         let _ = fs::remove_file(&stage);
         return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
@@ -1543,6 +1656,13 @@ fn undo_single_file_restore_inner(
             detail: format!("atomic undo publication failed: {error}"),
         });
     }
+    #[cfg(test)]
+    if UNDO_FAILS_AFTER_RENAME.with(|fail| fail.replace(false)) {
+        return Err(SaveRestoreError::Io {
+            path: parent.to_path_buf(),
+            detail: "test: stopped after the rename".into(),
+        });
+    }
     sync_parent(parent).map_err(|error| SaveRestoreError::Io {
         path: parent.to_path_buf(),
         detail: error,
@@ -1555,11 +1675,81 @@ fn undo_single_file_restore_inner(
             SaveRestoreRefusal::PostWriteVerificationFailed,
         ));
     }
+    mark_undo_finished(receipt);
     Ok(newer_kept)
 }
 
 fn undone_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
     receipt.receipt_path.with_extension("undone")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: the next single-file Undo fails right after its rename.
+    pub(crate) static UNDO_FAILS_AFTER_RENAME: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Test only: the next verified copy fails part way, as a full disk does.
+    pub(crate) static COPY_FAILS_MIDWAY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Written before an Undo starts (before `.undone`) and removed only once it
+/// has put the earlier save back and checked it; also written when a restore
+/// writes a receipt that an earlier Undo marked `.undone`. So `.undone`
+/// without it is a finished Undo, which is also how every record an older
+/// EmuWiz left (`.undone` alone, after its Undo) is read; `.undone` with it
+/// is an Undo that did not finish, or a restore made again since.
+fn undo_not_finished_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
+    receipt.receipt_path.with_extension("undo-not-finished")
+}
+
+fn mark_undo_not_finished(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
+    let marker = undo_not_finished_marker(receipt);
+    fs::File::create(&marker)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| SaveRestoreError::Io {
+            path: marker.clone(),
+            detail: format!("could not record the Undo: {error}"),
+        })?;
+    if let Some(parent) = marker.parent() {
+        sync_parent(parent).map_err(|error| SaveRestoreError::Io {
+            path: parent.to_path_buf(),
+            detail: error,
+        })?;
+    }
+    Ok(())
+}
+
+/// After an Undo put the earlier save back and it was checked. Best effort:
+/// the Undo has already happened, so failing to record it is not reported
+/// as a failure (the restore is then offered again only through the
+/// explained played-since step, which keeps a verified copy first).
+fn mark_undo_finished(receipt: &SaveRestoreReceipt) {
+    let marker = undo_not_finished_marker(receipt);
+    if fs::remove_file(&marker).is_ok()
+        && let Some(parent) = marker.parent()
+    {
+        let _ = sync_parent(parent);
+    }
+}
+
+/// Settles an Undo that put the earlier save back but could not record it
+/// (a crash between the rename and the record, a record that could not be
+/// written): when the save is seen holding exactly the bytes from before the
+/// restore, that Undo is recorded as finished. Changes nothing otherwise.
+pub fn settle_undo_from_save(receipt: &SaveRestoreReceipt, live_sha256: &str) {
+    if single_file_restore_undone(receipt)
+        && receipt.pre_restore_target_sha256.as_deref() == Some(live_sha256)
+    {
+        mark_undo_finished(receipt);
+    }
+}
+
+/// Whether an Undo of this restore really finished (the earlier save was put
+/// back and verified), including an Undo an older EmuWiz finished.
+pub fn single_file_restore_undo_finished(receipt: &SaveRestoreReceipt) -> bool {
+    single_file_restore_undone(receipt)
+        && fs::symlink_metadata(undo_not_finished_marker(receipt)).is_err()
 }
 
 fn mark_undone(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
@@ -1736,13 +1926,27 @@ fn copy_and_verify(
             path: destination.to_path_buf(),
             detail: error.to_string(),
         })?;
-    let result = copy_into(
-        &mut input,
-        &mut output,
-        source,
-        destination,
-        expected_sha256,
-    );
+    // Test only: a disk filling part way, through the same clean-up below.
+    #[cfg(test)]
+    let fails_midway = COPY_FAILS_MIDWAY.with(|fail| fail.replace(false));
+    #[cfg(not(test))]
+    let fails_midway = false;
+    let result = if fails_midway {
+        use std::io::Write;
+        let _ = output.write_all(b"partial");
+        Err(SaveRestoreError::Io {
+            path: destination.to_path_buf(),
+            detail: std::io::Error::from_raw_os_error(28).to_string(),
+        })
+    } else {
+        copy_into(
+            &mut input,
+            &mut output,
+            source,
+            destination,
+            expected_sha256,
+        )
+    };
     if result.is_err() {
         drop(output);
         let _ = fs::remove_file(destination);
@@ -1900,6 +2104,11 @@ fn rollback_after_failed_restore(
 }
 
 fn persist_receipt(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
+    // A restore writing this receipt again is not undone, whatever an
+    // earlier Undo of the same record finished.
+    if single_file_restore_undone(receipt) {
+        mark_undo_not_finished(receipt)?;
+    }
     let bytes = serde_json::to_vec_pretty(receipt).map_err(|error| SaveRestoreError::Io {
         path: receipt.receipt_path.clone(),
         detail: error.to_string(),
@@ -1968,7 +2177,9 @@ fn validate_source(path: &Path) -> Result<PathBuf, SaveSnapshotError> {
     Ok(path.to_path_buf())
 }
 
-fn collect_files(source: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, SaveSnapshotError> {
+pub(crate) fn collect_files(
+    source: &Path,
+) -> Result<Vec<(PathBuf, fs::Metadata)>, SaveSnapshotError> {
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if metadata.is_file() {
         return Ok(vec![(
