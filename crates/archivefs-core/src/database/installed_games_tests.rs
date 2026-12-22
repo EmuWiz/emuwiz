@@ -479,7 +479,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // (3 with the ignored scale benchmark, which reads a scratch library.)
     ("dat/rom_organisation/name_sources.rs", 3),
     // 39th: the MAME ZIP set audit lookup; read-only and `archive_kind = 'zip'`.
-    ("database.rs", 39),
+    // 40th: `reported_as_xbox`, read-only and by one archive id, deciding only
+    // whether a scan reads an Xbox disc's title ID again.
+    ("database.rs", 40),
     ("database/amiga_adf_identity.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),

@@ -691,6 +691,9 @@ impl App {
             .map(|command| (command, false))
             .collect();
         commands.extend(state.pad_commands(now, open));
+        if !commands.is_empty() {
+            super::free_later::note_input();
+        }
         if focused {
             // Taken even when closed, so a key held while a game runs or in
             // the grace period after it does not act on Big Picture. The Launch

@@ -388,7 +388,7 @@ impl App {
                     ui.label("Ready · browsing does not change your game files");
                 } else {
                     if running > 0 {
-                        ui.spinner();
+                        super::busy_symbol::show(ui);
                     }
                     ui.label(format!(
                         "{} active jobs · {running} running · {queued} waiting",
