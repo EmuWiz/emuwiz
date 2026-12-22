@@ -117,8 +117,6 @@ fn a_saved_program_is_the_installation_and_settings_play_uses() {
     assert_eq!(facts.launch, LaunchInstallation::Native);
     assert_eq!(facts.settings_folder, machine.native_settings);
     assert_eq!(facts.profile_id, id);
-    assert!(facts.notes.is_empty(), "{:?}", facts.notes);
-    assert!(!facts.confirm_before_start);
 }
 
 #[test]
@@ -156,7 +154,6 @@ fn a_saved_flatpak_beside_a_native_copy_is_the_flatpak_and_its_own_settings() {
     );
     assert_eq!(facts.settings_folder, machine.flatpak_settings);
     assert_eq!(facts.display_name, "PCSX2, Flatpak");
-    assert!(facts.notes.is_empty(), "{:?}", facts.notes);
     // With the Flatpak chosen, the native settings folder no longer has a
     // program Play would start, so no panel may write there for Play.
     assert!(
@@ -166,34 +163,20 @@ fn a_saved_flatpak_beside_a_native_copy_is_the_flatpak_and_its_own_settings() {
 }
 
 #[test]
-fn a_saved_copy_that_has_gone_is_refused_kept_or_not_and_no_other_copy_starts() {
+fn a_saved_copy_that_has_gone_is_refused_and_no_other_copy_starts() {
     let _guard = test_guard();
     let machine = machine(false);
     let gone_program = PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt");
     let native = profile_id(&machine, Pcsx2InstallationType::Native);
     set_in_memory_for_test("PCSX2", Some(Choice::Path { path: gone_program }));
-    crate::installation_keep::set_for_test(Some(Ok(Default::default())));
     let fallback = pcsx2(&native, &machine.roots);
-    crate::installation_keep::set_for_test(Some(Ok(["pcsx2".to_string()].into())));
-    let kept = pcsx2(&native, &machine.roots);
-    crate::installation_keep::set_for_test(Some(Err(crate::installation_keep::UnreadableKeep {
-        file: "/x/installation_keep.json".into(),
-    })));
-    let unreadable = pcsx2(&native, &machine.roots);
-    crate::installation_keep::set_for_test(None);
     set_in_memory_for_test("PCSX2", None);
 
     // The finders keep only the chosen copy (#1189), so a gone choice
-    // leaves nothing to start: Play refuses and the player chooses again,
-    // whether or not the choice was kept, and with the keep list unreadable.
+    // leaves nothing to start: Play refuses and the player chooses again.
     assert!(
         matches!(fallback, PlayInstallation::Gone { .. }),
         "{fallback:?}"
-    );
-    assert!(matches!(kept, PlayInstallation::Gone { .. }), "{kept:?}");
-    assert!(
-        matches!(unreadable, PlayInstallation::Gone { .. }),
-        "{unreadable:?}"
     );
 }
 
@@ -394,7 +377,6 @@ fn a_chosen_xemu_kvm_is_play_s_program_with_its_own_drive_and_eeprom() {
     assert_eq!(facts.program, xbox.kvm);
     assert_eq!(facts.display_name, "xemu-kvm");
     assert_eq!(facts.kind, InstallKind::Native);
-    assert!(facts.notes.is_empty(), "{:?}", facts.notes);
     assert!(facts.save_folders.contains(&SaveFolder {
         kind: SaveFolderKind::DriveImage,
         path: xbox.kvm_drive.clone(),
@@ -446,7 +428,7 @@ fn the_flatpak_settings_folder_never_answers_with_xemu_kvm_or_its_drive() {
 }
 
 #[test]
-fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
+fn a_listed_copy_is_answered_plainly_while_the_chosen_copy_is_missing() {
     let _guard = test_guard();
     let machine = machine(false);
     let native = profile_id(&machine, Pcsx2InstallationType::Native);
@@ -456,12 +438,10 @@ fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
             path: PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt"),
         }),
     );
-    crate::installation_keep::set_for_test(Some(Ok(["pcsx2".to_string()].into())));
     let for_play = pcsx2(&native, &machine.roots);
     let listed = super::listed(|| pcsx2(&native, &machine.roots));
-    crate::installation_keep::set_for_test(None);
     set_in_memory_for_test("PCSX2", None);
-    // Play: the kept choice is missing, so nothing else starts by itself.
+    // Play: the chosen copy is missing, so nothing else starts by itself.
     assert!(
         matches!(for_play, PlayInstallation::Gone { .. }),
         "{for_play:?}"
@@ -469,8 +449,6 @@ fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
     // The same copy, listed (to move saves, say): just the facts.
     let facts = exact(listed);
     assert_eq!(facts.program, machine.native);
-    assert!(facts.notes.is_empty());
-    assert!(!facts.confirm_before_start);
 }
 
 #[test]
