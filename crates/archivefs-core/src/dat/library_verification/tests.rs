@@ -1107,6 +1107,74 @@ fn a_verified_game_in_an_archive_has_its_own_checksum_not_the_archives() {
     assert!(!e.content_sha1.contains_key(&3));
 }
 
+/// A state recorded during Play carries the SHA-256 of the ROM inside a zip;
+/// the projection gives that, never the zip's (#1240 review, 2026-12-22).
+#[test]
+fn a_verified_game_in_an_archive_has_its_own_sha256_when_the_catalogue_lists_it() {
+    let mut f = Fixture::new();
+    f.write_dat("Sinclair ZX Spectrum - Games - [TAP]");
+    let game = "d755ca91351a15339526436ef242c1c74cbf6ebce9aa63113474c6efd3e9072e";
+    let text = std::fs::read_to_string(&f.dat).unwrap().replace(
+        "size=\"23\" sha1=",
+        &format!("size=\"23\" sha256=\"{game}\" sha1="),
+    );
+    std::fs::write(&f.dat, text).unwrap();
+    f.add(
+        1,
+        "a.tap",
+        Some(b"matching synthetic tape"),
+        Some("ZX Spectrum"),
+    );
+    f.add(2, "b.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip("b.zip", "b.tap", b"matching synthetic tape");
+    f.run();
+    let e = f.evidence();
+    // The member's comes from its catalogue entry; the loose file matched on
+    // SHA-1 has none (the audit computed no SHA-256 and keeps no entry
+    // checksums for a loose file): a known limit, never guessed.
+    assert_eq!(
+        e.content_sha256.get(&2).map(String::as_str),
+        Some(game),
+        "{e:?}"
+    );
+    assert_eq!(e.content_sha256.get(&1), None, "{e:?}");
+    assert_ne!(e.exact_hashes[&2].sha256.as_deref(), Some(game));
+}
+
+/// A loose file's SHA-256 is only its own audited one, whatever the match
+/// was on: never taken from elsewhere (ORACLE, #1240).
+#[test]
+fn a_loose_file_has_only_its_own_audited_sha256() {
+    let f = Fixture::new();
+    f.add(
+        1,
+        "a.tap",
+        Some(b"matching synthetic tape"),
+        Some("ZX Spectrum"),
+    );
+    f.run();
+    let mut saved = Database::open_read_only(&f.db)
+        .unwrap()
+        .library_dat_identity_for_item(1, "synthetic")
+        .unwrap()
+        .expect("a saved result");
+    for algorithm in ["SHA-1", "MD5", "CRC32"] {
+        saved.hash_evidence.matched_algorithm = Some(algorithm.into());
+        saved.audited_hashes.sha256 = None;
+        assert_eq!(
+            crate::database::verified_content_sha256(&saved),
+            None,
+            "{algorithm}"
+        );
+        saved.audited_hashes.sha256 = Some("AB".repeat(32));
+        assert_eq!(
+            crate::database::verified_content_sha256(&saved).as_deref(),
+            Some("ab".repeat(32).as_str()),
+            "{algorithm}"
+        );
+    }
+}
+
 #[test]
 fn current_hashes_cover_no_match_rows_but_never_mark_them_exact() {
     let f = Fixture::new();
@@ -1925,3 +1993,301 @@ fn a_pc_engine_catalogue_checks_turbografx_16_games() {
 
 // The member identity a game carries, read from saved evidence alone.
 mod member_keys;
+
+// ---- Raw X68000 disks against a TOSEC list of DIM images.
+
+fn raw_disk(seed: u8) -> Vec<u8> {
+    body(77 * 2 * 8 * 1024, seed)
+}
+fn crc_of(bytes: &[u8]) -> u32 {
+    let mut crc = crate::identity_source::hashing::Crc32::new();
+    crc.update(bytes);
+    u32::from_str_radix(&crc.finish_hex(), 16).unwrap()
+}
+/// A catalogue entry: name, listed size, CRC32 and SHA-1.
+type Listed = (&'static str, &'static str, usize, u32, String);
+fn as_dim(name: &'static str, disk: &[u8]) -> Listed {
+    let dim = [&crate::dat::dim_contents::header()[..], disk].concat();
+    (name, "dim", dim.len(), crc_of(&dim), sha1_hex(&dim))
+}
+impl Fixture {
+    fn x68000(games: &[Listed]) -> Self {
+        let f = Self::new();
+        let header = "Sharp X68000 - Games - [DIM]";
+        let games: String = games
+            .iter()
+            .map(|(name, ext, size, crc, sha1)| {
+                format!("<game name=\"{name}\"><rom name=\"{name}.{ext}\" size=\"{size}\" crc=\"{crc:08x}\" sha1=\"{sha1}\"/></game>")
+            })
+            .collect();
+        std::fs::write(&f.dat, format!("<datafile><header><name>{header}</name><description>{header}</description><version>synthetic-1</version><author>TOSEC</author></header>{games}</datafile>")).unwrap();
+        f
+    }
+    /// Adds a zip of disks as the only game and checks it.
+    fn check_disks(&self, disks: &[(&str, &[u8])]) -> VerificationTotals {
+        self.add(1, "game.zip", Some(b"placeholder"), Some("Sharp X68000"));
+        self.zip_members("game.zip", disks);
+        let before = std::fs::read(self.root.join("game.zip")).unwrap();
+        let totals = self.run_for("Sharp X68000");
+        assert_eq!(std::fs::read(self.root.join("game.zip")).unwrap(), before);
+        let files: Vec<_> = std::fs::read_dir(&self.root).unwrap().collect();
+        assert_eq!(files.len(), 1, "nothing is written beside the game");
+        totals
+    }
+}
+
+const ONE_DISK: &str = "Game (1990)(Maker)";
+const DISK_1: &str = "Game (1990)(Maker)(Disk 1 of 2)(Disk A)";
+const DISK_2: &str = "Game (1990)(Maker)(Disk 2 of 2)(Disk B)[a]";
+
+#[test]
+fn a_raw_x68000_disk_is_verified_as_the_disk_inside_a_dim_image() {
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    let t = f.check_disks(&[("Game.hdm", &disk), ("read me.txt", b"hello")]);
+    assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+    let (state, facts) = f.saved_state(1).unwrap();
+    assert_eq!(state, "verified_single_match");
+    assert!(
+        facts.contains(crate::dat::dim_contents::ALGORITHM),
+        "{facts}"
+    );
+
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    f.add(1, "Game.hdm", Some(&disk), Some("Sharp X68000"));
+    let t = f.run_for("Sharp X68000");
+    assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(
+        facts.contains(crate::dat::dim_contents::ALGORITHM),
+        "{facts}"
+    );
+    assert_eq!(std::fs::read(f.root.join("Game.hdm")).unwrap(), disk);
+}
+
+#[test]
+fn an_x68000_disk_that_is_not_exactly_the_listed_one_is_never_verified() {
+    let disk = raw_disk(3);
+    let mut changed = disk.clone();
+    changed[500_000] ^= 1;
+    let listed = [as_dim(ONE_DISK, &disk)];
+    assert_eq!(
+        Fixture::x68000(&listed)
+            .check_disks(&[("Game.hdm", &changed)])
+            .verified,
+        0
+    );
+
+    // The CRC32 agrees, the SHA-1 does not.
+    let mut other = as_dim(ONE_DISK, &disk);
+    other.4 = sha1_hex(b"something else");
+    assert_eq!(
+        Fixture::x68000(&[other])
+            .check_disks(&[("Game.hdm", &disk)])
+            .verified,
+        0
+    );
+
+    // Another size never gets the header.
+    let long = [disk.as_slice(), &[0; 1024]].concat();
+    assert_eq!(
+        Fixture::x68000(&[as_dim(ONE_DISK, &long)])
+            .check_disks(&[("Game.hdm", &long)])
+            .verified,
+        0
+    );
+}
+
+#[test]
+fn an_x68000_game_counts_only_with_every_disk() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let listed = [as_dim(DISK_1, &one), as_dim(DISK_2, &two)];
+    let t = Fixture::x68000(&listed).check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+    assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+
+    let f = Fixture::x68000(&listed);
+    let t = f.check_disks(&[("a.hdm", &one)]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(
+        facts.contains("disk 1 of 2 match, disk 2 not found"),
+        "{facts}"
+    );
+
+    let f = Fixture::x68000(&listed);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &raw_disk(9))]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(facts.contains("not in this catalogue: b.hdm"), "{facts}");
+}
+
+#[test]
+fn an_x68000_disk_behind_an_unknown_header_is_only_likely() {
+    let disk = raw_disk(3);
+    for change in crate::dat::dim_contents::OTHER_CRC_CHANGES {
+        let (name, ext, size, ..) = as_dim(ONE_DISK, &disk);
+        let listed = (
+            name,
+            ext,
+            size,
+            crc_of(&disk) ^ change,
+            sha1_hex(b"unknown"),
+        );
+        let f = Fixture::x68000(&[listed]);
+        let t = f.check_disks(&[("Game.hdm", &disk)]);
+        assert_eq!(t.verified, 0);
+        assert_eq!(f.saved_state(1).unwrap().0, "probable");
+    }
+}
+
+#[test]
+fn a_raw_disk_the_catalogue_lists_itself_keeps_its_ordinary_match() {
+    let disk = raw_disk(3);
+    let raw = (
+        "Raw (1990)(Maker)",
+        "hdm",
+        disk.len(),
+        crc_of(&disk),
+        sha1_hex(&disk),
+    );
+    let f = Fixture::x68000(&[raw, as_dim(ONE_DISK, &disk)]);
+    let t = f.check_disks(&[("Game.hdm", &disk)]);
+    assert_eq!(t.verified, 1, "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(facts.contains("Raw (1990)(Maker)"), "{facts}");
+    assert!(
+        !facts.contains(crate::dat::dim_contents::ALGORITHM),
+        "{facts}"
+    );
+}
+
+#[test]
+fn an_x68000_disk_listed_for_two_games_is_ambiguous() {
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[
+        as_dim(ONE_DISK, &disk),
+        as_dim("Other (1991)(Maker)", &disk),
+    ]);
+    let t = f.check_disks(&[("Game.hdm", &disk)]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+}
+
+/// Adds a second file to the first game a catalogue lists.
+fn list_another_file(f: &Fixture, (name, ext, size, crc, sha1): Listed) {
+    let dat = std::fs::read_to_string(&f.dat).unwrap();
+    let rom = format!(
+        "<rom name=\"{name}.{ext}\" size=\"{size}\" crc=\"{crc:08x}\" sha1=\"{sha1}\"/></game>"
+    );
+    std::fs::write(&f.dat, dat.replacen("</game>", &rom, 1)).unwrap();
+}
+
+#[test]
+fn an_x68000_entry_with_two_files_is_never_verified_by_one_of_them() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let dim = [&crate::dat::dim_contents::header()[..], &one].concat();
+    // The raw disk behind the added header, and the DIM image itself, which
+    // matches directly.
+    for (name, body) in [("Game.hdm", &one), ("Game.dim", &dim)] {
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &one)]);
+        list_another_file(&f, as_dim("Second file", &two));
+        let t = f.check_disks(&[(name, body)]);
+        assert_eq!(
+            (t.verified, t.ambiguous),
+            (0, 1),
+            "{name}: {:?}",
+            t.unchecked
+        );
+        let (_, facts) = f.saved_state(1).unwrap();
+        assert!(facts.contains(crate::dat::dim_contents::PARTLY), "{facts}");
+        assert!(facts.contains("also lists Second file.dim"), "{facts}");
+    }
+
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &one)]);
+    list_another_file(&f, as_dim("Second file", &two));
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+    assert_eq!((t.verified, t.ambiguous), (1, 0), "{:?}", t.unchecked);
+}
+
+#[test]
+fn two_whole_x68000_games_in_one_zip_are_not_one_game() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &one), as_dim("Other (1991)(Maker)", &two)]);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+    assert_eq!((t.verified, t.no_match, t.saved), (0, 0, 0));
+    assert!(f.saved_state(1).is_none());
+}
+
+#[test]
+fn the_same_x68000_disk_twice_is_one_disk() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let f = Fixture::x68000(&[as_dim(DISK_1, &one), as_dim(DISK_2, &two)]);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &one)]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(facts.contains("disk 2 not found"), "{facts}");
+}
+
+/// The disk keeps its own extension: the catalogue's `.dim` name is not one
+/// a raw image may get.
+#[test]
+fn a_loose_x68000_disk_matched_as_dim_is_not_offered_the_dim_name() {
+    use crate::dat::rename_plan::{ProposalState, RenamePlanContext, build_rename_plan};
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    f.add(1, "my disk.hdm", Some(&disk), Some("Sharp X68000"));
+    let read =
+        preview_library_verification(f.resolved(), f.db.clone(), "Sharp X68000".into(), None)
+            .unwrap()
+            .evaluate(
+                &TrustedRoots::none(),
+                &AtomicBool::new(false),
+                &|_| {},
+                AuditCacheConfig::Disabled,
+                true,
+            )
+            .unwrap();
+    assert_eq!(read.totals.verified, 1);
+    let plan = build_rename_plan(
+        &read.outcome,
+        &RenamePlanContext { generation: 1 },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let states: Vec<_> = plan.proposals.iter().map(|p| p.state).collect();
+    assert_eq!(states, [ProposalState::Unsupported]);
+}
+
+/// Two members with one exact name: the check hashes both, but neither can
+/// be read again by name.
+fn zip_with_a_disk_that_cannot_be_read_again(f: &Fixture, disk: &[u8]) {
+    f.add(1, "game.zip", Some(b"placeholder"), Some("Sharp X68000"));
+    f.zip_members("game.zip", &[("Game1.hdm", disk), ("Game2.hdm", disk)]);
+    let path = f.root.join("game.zip");
+    let mut zip = std::fs::read(&path).unwrap();
+    let mut renamed = 0;
+    for at in 0..zip.len() - 9 {
+        if &zip[at..at + 9] == b"Game2.hdm" {
+            zip[at + 4] = b'1';
+            renamed += 1;
+        }
+    }
+    assert_eq!(renamed, 2, "the local and the central name");
+    std::fs::write(&path, zip).unwrap();
+}
+
+#[test]
+fn an_x68000_disk_that_cannot_be_read_again_is_not_called_unlisted() {
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    zip_with_a_disk_that_cannot_be_read_again(&f, &disk);
+    let t = f.run_for("Sharp X68000");
+    assert_eq!((t.verified, t.no_match, t.ambiguous, t.saved), (0, 0, 0, 0));
+    assert_eq!(t.unchecked.len(), 1);
+    assert!(
+        t.unchecked[0]
+            .reason
+            .starts_with("Could not read content: "),
+        "{}",
+        t.unchecked[0].reason
+    );
+}

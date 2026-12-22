@@ -22,6 +22,11 @@ pub struct CurrentLibraryDatEvidence {
     /// game inside an archive the matched member's, where `exact_hashes` has
     /// the archive's. Absent when it is not known or two rows disagree.
     pub content_sha1: HashMap<i64, String>,
+    /// The SHA-256 of the game itself, by the same rules as `content_sha1`:
+    /// for a game inside an archive the matched catalogue entry's (when the
+    /// catalogue lists one), never the archive's. Absent when not known or
+    /// two rows disagree.
+    pub content_sha256: HashMap<i64, String>,
     /// The catalogue entries behind each exact match in `exact`.
     pub exact_entries: HashMap<i64, Vec<crate::editions::VerifiedEntry>>,
     /// The one system a current SHA-1 or SHA-256 match establishes, where it
@@ -282,21 +287,42 @@ fn weak_storage_match(
 pub(super) fn verified_content_sha1(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
 ) -> Option<String> {
+    verified_content_hash(saved, "SHA-1", saved.audited_hashes.sha1.as_ref())
+}
+
+/// The SHA-256 of the game's own bytes, by the rules of `verified_content_sha1`.
+pub(crate) fn verified_content_sha256(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+) -> Option<String> {
+    verified_content_hash(saved, "SHA-256", saved.audited_hashes.sha256.as_ref())
+}
+
+/// A checksum of the game itself, never an archive's. For a game inside an
+/// archive: the one matched catalogue entry's (member audits keep the
+/// entry's checksums). For a loose file: only its own audited value. Loose
+/// audits keep no entry checksums, and the audit need not have computed
+/// every algorithm, so a loose file matched on SHA-1 has no SHA-256 here.
+fn verified_content_hash(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    name: &str,
+    own: Option<&String>,
+) -> Option<String> {
     let algorithm = saved.hash_evidence.matched_algorithm.as_deref()?;
     if algorithm == crate::dat::chd_track_audit::TRACK_SHA1 || algorithm.contains("header") {
         return None;
     }
-    let sha1 = if saved.archive_member.is_none() {
-        saved.audited_hashes.sha1.clone()
+    let value = if saved.archive_member.is_none() {
+        own.cloned()
     } else if let [entry] = saved.matched_entries.as_slice() {
         (entry.checksums.iter())
-            .find(|(name, _)| name.eq_ignore_ascii_case("SHA-1"))
+            .find(|(label, _)| label.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
     } else {
         None
     };
-    sha1.map(|sha1| sha1.trim().to_ascii_lowercase())
-        .filter(|sha1| !sha1.is_empty())
+    value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
 }
 
 /// The state of the file `saved` is about, and whether its storage could show
@@ -428,6 +454,48 @@ impl Database {
             .map_err(|error| db_error("failed to list unlisted DAT results", error))?
             .collect::<std::result::Result<_, _>>()
             .map_err(|error| db_error("failed to read unlisted DAT result list", error))
+    }
+
+    /// Of [`Self::saved_dat_unlisted_sources`], the X68000 results saved
+    /// before raw disks were compared with DIM images, with the digest of the
+    /// catalogue they are about: `(game, catalogue, digest)`.
+    pub(crate) fn unlisted_before_raw_disks_as_dim(
+        &self,
+    ) -> Result<std::collections::HashSet<(i64, String, String)>> {
+        let platforms: Vec<String> = self
+            .connection
+            .prepare("SELECT DISTINCT platform FROM platform_assignments WHERE is_current = 1")
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .map_err(|error| db_error("failed to list the library's systems", error))?;
+        let mut found = std::collections::HashSet::new();
+        for platform in platforms
+            .iter()
+            .filter(|platform| crate::dat::dim_contents::is_x68000(Some(platform)))
+        {
+            let rows: Vec<(i64, String, Option<String>)> = self
+                .connection
+                .prepare(&format!(
+                    "SELECT d.archive_id, d.dat_source_id, \
+                            json_extract(CAST(d.facts_json AS TEXT), '$.source.catalogue_sha256') \
+                     FROM library_dat_identities d JOIN platform_assignments p \
+                       ON p.archive_id = d.archive_id AND p.is_current = 1 \
+                     WHERE p.platform = ?1 AND d.verification_state IN {UNLISTED_STATES} \
+                     AND json_extract(CAST(d.facts_json AS TEXT), '$.raw_disks_as_dim') IS NOT 1"
+                ))
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([platform], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?
+                        .collect()
+                })
+                .map_err(|error| db_error("failed to read older X68000 results", error))?;
+            found.extend(
+                rows.into_iter()
+                    .filter_map(|(game, catalogue, sha)| Some((game, catalogue, sha?))),
+            );
+        }
+        Ok(found)
     }
 
     /// Every saved DAT row with why it is or is not current. Reads saved rows
@@ -572,6 +640,7 @@ impl Database {
         let mut conflicting_hashes = std::collections::HashSet::new();
         let mut conflicting_current = std::collections::HashSet::new();
         let mut conflicting_content = std::collections::HashSet::new();
+        let mut conflicting_content_sha256 = std::collections::HashSet::new();
         let mut system_unsettled = std::collections::HashSet::new();
         let mut unconfirmed: HashMap<i64, (PathBuf, Vec<(String, _)>)> = HashMap::new();
         let mut statement = self.connection.prepare(
@@ -717,6 +786,15 @@ impl Database {
                         .or_default()
                         .push(entry);
                 }
+                if let Some(sha256) = verified_content_sha256(&saved) {
+                    let kept = result
+                        .content_sha256
+                        .entry(archive_id)
+                        .or_insert_with(|| sha256.clone());
+                    if *kept != sha256 {
+                        conflicting_content_sha256.insert(archive_id);
+                    }
+                }
                 if let Some(sha1) = verified_content_sha1(&saved) {
                     let kept = result
                         .content_sha1
@@ -742,6 +820,9 @@ impl Database {
         result
             .content_sha1
             .retain(|id, _| !conflicting_content.contains(id));
+        result
+            .content_sha256
+            .retain(|id, _| !conflicting_content_sha256.contains(id));
         result
             .verified_systems
             .retain(|id, _| !system_unsettled.contains(id) && !conflicting_hashes.contains(id));
@@ -784,6 +865,16 @@ impl Database {
             return Ok(());
         }
         let now = now_utc_string();
+        use crate::dat::dim_contents::{PLATFORM, answer_digest};
+        let saved_under =
+            |row: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity| {
+                let sha = row.source.catalogue_sha256.clone()?;
+                Some(if row.raw_disks_as_dim {
+                    answer_digest(PLATFORM, &sha)
+                } else {
+                    sha
+                })
+            };
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -797,7 +888,7 @@ impl Database {
                     |row| {
                         (row.audit_file.is_some() || !row.disc_members.is_empty())
                             && catalogue_sha256.is_some()
-                            && row.source.catalogue_sha256.as_deref() == catalogue_sha256
+                            && saved_under(&row).as_deref() == catalogue_sha256
                     },
                 );
             if saved_by_this_check {
@@ -1240,11 +1331,16 @@ impl CatalogueSet {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
+        let mut set = serde_json::json!({
             "platform": self.platform,
             "catalogues": self.catalogues,
-        }))
-        .unwrap_or_default()
+        });
+        // Raw disks are compared with DIM images now: an answer saved before
+        // that is not the answer the same lists give today.
+        if crate::dat::dim_contents::is_x68000(Some(&self.platform)) {
+            set["raw_disks_as_dim"] = true.into();
+        }
+        serde_json::to_vec(&set).unwrap_or_default()
     }
 
     pub fn sha256(&self) -> String {
