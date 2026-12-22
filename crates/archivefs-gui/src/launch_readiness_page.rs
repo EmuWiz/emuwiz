@@ -1553,12 +1553,20 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
     if requests.is_empty()
         && let mut preferred_candidates = plan.candidates.iter().filter(preferred)
         && let (Some(only), None) = (preferred_candidates.next(), preferred_candidates.next())
+        // A blocked candidate has its own blocker (above); a file inside an
+        // archive or a disc image is "media this route cannot take", which
+        // the card words itself.
+        && only.readiness != LaunchReadiness::Blocked
+        && only.content.container == Some(LaunchContainerKind::PlainFile)
         && let Some(reason) = declined_by_builder(plan, only)
     {
-        return GamerPlayAction::BlockedTyped(GamerBlocker::new(
-            GamerBlockerKind::NoSafeEmulator,
-            reason,
-        ));
+        // The game's own file is still being checked off this thread: that is
+        // "checking", never a refusal.
+        return GamerPlayAction::BlockedTyped(if reason == row_link::CHECKING {
+            GamerBlocker::new(GamerBlockerKind::CheckingGame, reason)
+        } else {
+            GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
+        });
     }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(

@@ -175,6 +175,8 @@ pub(super) struct NativeWorkflows {
     waiting_for_source: bool,
     /// A pressed Play is waiting for MAME's answer (shown on the card).
     waiting_for_arcade_check: bool,
+    /// The pressed Play is the one that asks MAME again.
+    rechecking_arcade: bool,
     /// The last Play was refused because its storage is not delivering the
     /// file: the card says so, and the Launch page is not opened for it.
     source_refused: bool,
@@ -750,6 +752,7 @@ impl NativeWorkflows {
             reload_when_open: None,
             waiting_for_source: false,
             waiting_for_arcade_check: false,
+            rechecking_arcade: false,
             source_refused: false,
             launch_input_memo: Default::default(),
             context: context.clone(),
@@ -1758,6 +1761,7 @@ impl NativeWorkflows {
             self.pending_play = None;
             self.pending_on_card = false;
             self.waiting_for_arcade_check = false;
+            self.rechecking_arcade = false;
             self.play_asked = None;
             return None;
         }
@@ -1772,7 +1776,11 @@ impl NativeWorkflows {
             self.app.emulator_readiness.emulator_setup_focus =
                 Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
         }
-        if action == ReadinessAction::Play && self.arcade_check_unfinished(game_id) {
+        // Only a Play pressed on a game whose MAME check gave no answer waits
+        // on its card for the new answer; every other Play is as before.
+        self.rechecking_arcade =
+            action == ReadinessAction::Play && self.arcade_check_unfinished(game_id);
+        if self.rechecking_arcade {
             // No answer from MAME yet: ask again now (never trusting the
             // failed answer). The launch builder still refuses without an
             // accepted answer.
@@ -1988,7 +1996,7 @@ impl NativeWorkflows {
             }
             GamerPlayAction::BlockedTyped(blocker) if still_checking(blocker.kind) => {
                 // MAME's own answer is what is awaited: the card shows it.
-                self.waiting_for_arcade_check = true;
+                self.waiting_for_arcade_check = self.rechecking_arcade;
                 PlayOutcome::Waiting
             }
             // The whole-file check this press asked for has not answered yet.
