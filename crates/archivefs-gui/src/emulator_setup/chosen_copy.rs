@@ -2785,7 +2785,15 @@ mod tests {
             );
             assert_eq!(found.len(), 1, "{found:?}");
             assert_eq!(found[0].adapter_id, "xemu");
-            assert!(held(&plan), "{problem:?}: {plan:?}");
+            // No other route plays Xbox, so nothing carries a "held" warning:
+            // the only candidate is the chosen xemu, blocked by its own reason,
+            // and the card below comes from that.
+            assert!(
+                plan.candidates
+                    .iter()
+                    .all(|candidate| candidate.readiness == LaunchReadiness::Blocked),
+                "{problem:?}: {plan:?}"
+            );
             assert_eq!(automatic(&plan), None, "{problem:?}: {plan:?}");
             let card = held_choice(&plan).expect("held card");
             assert!(
