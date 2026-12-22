@@ -114,13 +114,7 @@ fn profile(
 }
 
 pub fn discover_desmume_profiles(roots: &DesmumeProfileDiscoveryRoots) -> DesmumeProfileDiscovery {
-    let mut paths: Vec<(PathBuf, DesmumeInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .take(DESMUME_MAX_EXPLICIT_EXECUTABLES)
-        .cloned()
-        .map(|p| (p, DesmumeInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, DesmumeInstallationType)> = Vec::new();
     if let Some(path_env) = &roots.path_env {
         // Absolute `PATH` entries only: an empty, `.` or relative entry would
         // make a `desmume` in the working directory a "native installation"
@@ -136,8 +130,24 @@ pub fn discover_desmume_profiles(roots: &DesmumeProfileDiscoveryRoots) -> Desmum
                 }),
         );
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "DeSmuME",
+        &roots.explicit_executables[..roots
+            .explicit_executables
+            .len()
+            .min(DESMUME_MAX_EXPLICIT_EXECUTABLES)],
+        &paths,
+        DesmumeInstallationType::Explicit,
+        DesmumeInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
-    paths.dedup();
+    // One profile per program. A program both set by hand and found on PATH
+    // keeps its Native profile (sorted first): two eligible profiles for one
+    // program made Play refuse to pick one.
+    paths.dedup_by(|later, kept| later.0 == kept.0);
     let paths =
         crate::emulator_install_choice::prefer_chosen("DeSmuME", paths, |entry| entry.0.as_path());
 
@@ -213,16 +223,26 @@ mod tests {
         mark_exec(&executable);
         let found = discover_desmume_profiles(&DesmumeProfileDiscoveryRoots {
             path_env: Some(dir.path().as_os_str().to_owned()),
-            explicit_executables: vec![executable],
+            explicit_executables: vec![executable.clone()],
             ..Default::default()
         });
+        // The same program named both ways is one profile (its Native one):
+        // two eligible profiles for one program left Play unable to choose.
+        let eligible: Vec<_> = found
+            .profiles
+            .iter()
+            .filter(|profile| profile.eligible)
+            .collect();
+        assert_eq!(eligible.len(), 1, "{found:?}");
         assert_eq!(
-            found
-                .profiles
-                .iter()
-                .filter(|profile| profile.eligible)
-                .count(),
-            2
+            eligible[0].installation_type,
+            DesmumeInstallationType::Native
+        );
+        assert_eq!(
+            resolve_desmume_native_launch_binding(eligible[0])
+                .unwrap()
+                .executable,
+            executable
         );
     }
     #[test]

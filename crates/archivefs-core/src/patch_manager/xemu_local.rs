@@ -740,6 +740,11 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
         .filter(|path| is_regular_file(path))
         .filter(|path| !is_flatpak_wrapper_script(path))
         .map(|path| XemuExecutable {
+            // Unlike the other finders (see
+            // `emulator_install_choice::set_by_hand`), xemu keeps the chosen
+            // program `Explicit`: it types every AppImage `Portable`, which
+            // its ordinary (Native) profile refuses, and that profile already
+            // accepts `Explicit`. A chosen xemu AppImage starts only this way.
             installation_type: if roots.explicit_executables.contains(&path) {
                 XemuInstallationType::Explicit
             } else if roots

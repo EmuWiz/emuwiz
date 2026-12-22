@@ -477,6 +477,19 @@ fn kind_of(
     }
 }
 
+/// [`pcsx2`] on a test's own roots, for the agreement tests in other crates
+/// (Mr Wizzy and Saves name exactly these facts). Never reads the real
+/// environment.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use]
+pub fn pcsx2_installation_on_roots(
+    profile_id: &str,
+    roots: &Pcsx2ProfileDiscoveryRoots,
+) -> PlayInstallation {
+    pcsx2(profile_id, roots)
+}
+
 /// PCSX2: the same discovery and binding as Play's PCSX2 launch
 /// (`launch_readiness_page::pcsx2_launch_request` and
 /// [`crate::launch::pcsx2_execution`]).
