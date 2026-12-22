@@ -61,18 +61,100 @@ impl Choice {
 static CACHE: Mutex<Option<BTreeMap<String, Choice>>> = Mutex::new(None);
 
 #[must_use]
+/// The saved choices, or an empty map when there are none or the file cannot
+/// be read. Prefer [`load_checked`], which tells the two apart.
 pub fn load_at(file: &Path) -> BTreeMap<String, Choice> {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    load_checked(file).unwrap_or_default()
 }
 
+/// The choices file exists but cannot be read as choices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableChoices;
+
+/// The saved choices. A missing file is no choices; a file that exists but
+/// cannot be read or parsed is an error, never silently "no choices".
+pub fn load_checked(file: &Path) -> Result<BTreeMap<String, Choice>, UnreadableChoices> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text).map_err(|_| UnreadableChoices),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(_) => Err(UnreadableChoices),
+    }
+}
+
+/// Copies an unreadable choices file aside, never over an earlier copy, and
+/// returns where it went. The original stays where it is.
+pub fn keep_unreadable_copy(file: &Path) -> Option<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let name = file.file_name()?.to_string_lossy().into_owned();
+    let copy = file.with_file_name(format!("{name}.unreadable-{stamp}"));
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&copy)
+        .ok()?;
+    let mut source = std::fs::File::open(file).ok()?;
+    std::io::copy(&mut source, &mut target).ok()?;
+    target.sync_all().ok()?;
+    Some(copy)
+}
+
+/// Writes the choices so a crash leaves either the old file or the new one:
+/// the new text is flushed to disk before it replaces the old file.
 pub fn save_at(file: &Path, choices: &BTreeMap<String, Choice>) -> std::io::Result<()> {
+    use std::io::Write;
     let text = serde_json::to_string_pretty(choices).map_err(std::io::Error::other)?;
     let temporary = file.with_extension("json.part");
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, file)
+    let mut part = std::fs::File::create(&temporary)?;
+    part.write_all(text.as_bytes())?;
+    part.sync_all()?;
+    drop(part);
+    std::fs::rename(&temporary, file)?;
+    if let Some(folder) = file.parent()
+        && let Ok(folder) = std::fs::File::open(folder)
+    {
+        let _ = folder.sync_all();
+    }
+    Ok(())
+}
+
+/// After the player has been told about an unreadable choices file and a
+/// copy of it is kept, starts a new choices file from the choices made in
+/// this run. Refused (returns `false`) when no copy could be kept.
+pub fn start_fresh_choices() -> bool {
+    let mut unreadable = UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(kept) = unreadable.as_ref() else {
+        return true;
+    };
+    let Ok(file) = crate::app_dirs::config_path(FILE_NAME) else {
+        return false;
+    };
+    if *kept == file {
+        return false;
+    }
+    *unreadable = None;
+    drop(unreadable);
+    let _ = save_at(&file, &all());
+    true
+}
+
+/// Set when the choices file could not be read: the player is told, and no
+/// save may replace it until they have dealt with it.
+static UNREADABLE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// When the saved choices could not be read: where a copy of that file was
+/// kept (or the file itself, if no copy could be made). EmuWiz then works
+/// without the choices and never saves over the file.
+#[must_use]
+pub fn unreadable_choices_file() -> Option<PathBuf> {
+    UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 fn key(emulator_id: &str) -> String {
@@ -80,9 +162,19 @@ fn key(emulator_id: &str) -> String {
 }
 
 fn load_saved() -> BTreeMap<String, Choice> {
-    crate::app_dirs::config_path(FILE_NAME)
-        .map(|file| load_at(&file))
-        .unwrap_or_default()
+    let Ok(file) = crate::app_dirs::config_path(FILE_NAME) else {
+        return BTreeMap::new();
+    };
+    match load_checked(&file) {
+        Ok(choices) => choices,
+        Err(UnreadableChoices) => {
+            let kept = keep_unreadable_copy(&file).unwrap_or(file);
+            *UNREADABLE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(kept);
+            BTreeMap::new()
+        }
+    }
 }
 
 /// Every saved choice, keyed by lower-case emulator id.
@@ -302,7 +394,10 @@ pub fn set(emulator_id: &str, choice: Option<Choice>) {
         Some(choice) => choices.insert(key(emulator_id), choice),
         None => choices.remove(&key(emulator_id)),
     };
-    if let Ok(file) = crate::app_dirs::config_path(FILE_NAME) {
+    // An unreadable file is never saved over: the choice holds for this run.
+    if unreadable_choices_file().is_none()
+        && let Ok(file) = crate::app_dirs::config_path(FILE_NAME)
+    {
         let _ = save_at(&file, &choices);
     }
     *cache = Some(choices);
@@ -521,6 +616,56 @@ mod tests {
         assert_eq!(setup, items.to_vec());
         assert_eq!(after, vec![Found::Flatpak("net.pcsx2.PCSX2")]);
         assert_eq!(unchosen, items.to_vec());
+    }
+
+    #[test]
+    fn a_damaged_choices_file_is_an_error_kept_aside_not_an_empty_list() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let file = folder.path().join(FILE_NAME);
+        let mut choices = BTreeMap::new();
+        choices.insert(
+            "pcsx2".to_string(),
+            Choice::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            },
+        );
+        save_at(&file, &choices).unwrap();
+        assert_eq!(load_checked(&file), Ok(choices));
+        assert_eq!(
+            load_checked(&folder.path().join("missing.json")),
+            Ok(BTreeMap::new())
+        );
+
+        std::fs::write(
+            &file,
+            b"{\"pcsx2\": {\"kind\": \"flatpak\", \"app_id\": \"net.pc",
+        )
+        .unwrap();
+        assert_eq!(load_checked(&file), Err(UnreadableChoices));
+        let copy = keep_unreadable_copy(&file).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&file).unwrap());
+        // A second copy never replaces the first.
+        let again = keep_unreadable_copy(&file);
+        assert_ne!(again.as_deref(), Some(copy.as_path()));
+    }
+
+    /// Entries saved with extra fields (a later version's `chosen_at`, `by`)
+    /// still read as the same choice, so a rollback keeps every choice.
+    #[test]
+    fn extra_fields_in_an_entry_are_ignored_on_reading() {
+        let text = r#"{"xemu": {"kind": "flatpak", "app_id": "app.xemu.xemu", "chosen_at": 1, "by": "player"},
+                       "mame": {"kind": "path", "path": "/a/mame", "by": "player"}}"#;
+        let choices: BTreeMap<String, Choice> = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            choices.get("xemu"),
+            Some(&Choice::Flatpak {
+                app_id: "app.xemu.xemu".into()
+            })
+        );
+        assert_eq!(
+            choices.get("mame").and_then(Choice::path),
+            Some(Path::new("/a/mame"))
+        );
     }
 
     #[test]

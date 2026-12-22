@@ -6330,6 +6330,23 @@ fn lifecycle_setup_panel(
 ) {
     ui.heading("Emulator lifecycle health");
     ui.label("Each emulator shows every installation EmuWiz found and which one is in use. Press Use this installation to change it; EmuWiz never runs package-manager updates here.");
+    if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
+        ui.colored_label(
+            egui::Color32::from_rgb(235, 120, 100),
+            format!(
+                "EmuWiz could not read your saved installation choices, so each emulator uses the installation it finds. A copy of that file is kept at {}. Choices you make now last until EmuWiz closes.",
+                copy.display()
+            ),
+        );
+        if ui
+            .button("Start fresh")
+            .on_hover_text("Saves the choices you make from now on. The copy of the old file stays where it is.")
+            .clicked()
+            && !crate::emulator_install_choice::start_fresh_choices()
+        {
+            ui.label("EmuWiz could not keep a copy of the old file, so it will not save over it.");
+        }
+    }
     // Your own choice shows at once, before the next setup check.
     let mut view = projections.to_vec();
     crate::emulator_install_choice::apply(&mut view, &crate::emulator_install_choice::all());
