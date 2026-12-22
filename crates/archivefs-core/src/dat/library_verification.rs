@@ -37,6 +37,9 @@ pub const NOT_IN_CATALOGUE_FORMATS: &str =
     "Format not represented by this catalogue or unsupported container";
 pub const MEMBERS_WITHOUT_RESULT: &str =
     "Archive member evidence is ambiguous, partial, weak or outside this catalogue's formats";
+/// Everything that counts in an archive is in the catalogue, by exact content,
+/// yet nothing in the catalogue says that this is all of one game.
+pub const EXACT_NOT_WHOLE: &str = "Every game file in it matches the catalogue exactly, but the catalogue cannot confirm that this is the whole game";
 /// A game on network or archive-mounted storage, skipped by a check of many
 /// games. It was not read: it neither failed nor is it unmatched.
 pub const REMOTE_NOT_READ: &str = "On network or archive-mounted storage: skipped by a check of many games (check it from its own page, or include such games)";
@@ -1273,6 +1276,8 @@ impl VerificationPreview {
                     })
                 {
                     "Archive content was unreadable, unsupported or incompletely inspected".into()
+                } else if super::library_identity_projection::only_exact_members(archive) {
+                    EXACT_NOT_WHOLE.into()
                 } else {
                     MEMBERS_WITHOUT_RESULT.into()
                 }

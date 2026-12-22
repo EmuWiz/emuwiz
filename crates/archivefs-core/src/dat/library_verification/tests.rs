@@ -2571,6 +2571,24 @@ fn one_disk_of_several_is_never_verified_by_the_downloaded_list() {
 }
 
 #[test]
+fn exact_files_that_may_not_be_the_whole_game_are_said_to_be_that() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    let both: [(&str, &[u8]); 3] = [("a.hdm", &one), ("b.hdm", &two), ("read me.txt", b"hello")];
+    for disks in [&both[..1], &both[..]] {
+        let t = Fixture::own_list(&list).check_disks(disks);
+        assert_eq!((t.verified, t.unchecked.len()), (0, 1));
+        assert_eq!(t.unchecked[0].reason, EXACT_NOT_WHOLE);
+    }
+    // Not when something in it is not in the list.
+    let t = Fixture::own_list(&list).check_disks(&[("a.hdm", &one), ("b.hdm", &raw_disk(9))]);
+    assert_ne!(t.unchecked[0].reason, EXACT_NOT_WHOLE);
+}
+
+#[test]
 fn parts_that_only_show_beside_each_other_are_never_verified() {
     let (one, two) = (raw_disk(3), raw_disk(4));
     let list = libretro_list(&[

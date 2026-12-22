@@ -345,15 +345,26 @@ pub(super) fn finding(totals: &VerificationTotals) -> Finding {
 }
 
 impl Finding {
-    /// The file was read, and this catalogue does not list it: another one of
-    /// the system may.
+    /// How much a check that verified nothing still tells about the game.
+    fn weight(&self) -> u8 {
+        use archivefs_core::dat::library_verification::EXACT_NOT_WHOLE;
+        match self {
+            Self::NotChecked(reason) if reason == EXACT_NOT_WHOLE => 2,
+            Self::NoMatch => 1,
+            _ => 0,
+        }
+    }
+
+    /// The file was read, and this catalogue does not list it as a whole game:
+    /// another one of the system may.
     fn not_in_this_catalogue(&self) -> bool {
         use archivefs_core::dat::library_verification::{
-            MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+            EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
         };
         match self {
             Self::NoMatch => true,
             Self::NotChecked(reason) => [
+                EXACT_NOT_WHOLE,
                 NOT_IN_CATALOGUE_FORMATS,
                 MEMBERS_WITHOUT_RESULT,
                 NO_DEFINITIVE_RESULT,
@@ -688,12 +699,14 @@ impl State {
                             let finding = finding(&totals);
                             self.assignable = assignable_after(&finding, self.executing.take());
                             if finding.not_in_this_catalogue() {
-                                // Keep the first catalogue's answer, a no
-                                // match before any other; try the next ready
-                                // catalogue for this system.
-                                let better = self.held.as_ref().is_none_or(|held| {
-                                    held.finding != Finding::NoMatch && finding == Finding::NoMatch
-                                });
+                                // Keep the first catalogue's answer: exact
+                                // files before a no match, that before any
+                                // other; try the next ready catalogue for
+                                // this system.
+                                let better = self
+                                    .held
+                                    .as_ref()
+                                    .is_none_or(|held| finding.weight() > held.finding.weight());
                                 if better {
                                     self.held = Some(Box::new(Finished {
                                         finding,

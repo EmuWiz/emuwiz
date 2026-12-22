@@ -313,6 +313,21 @@ pub(super) fn is_ancillary_name(name: &str) -> bool {
     })
 }
 
+/// Whether every member of a completely read archive that counts as part of a
+/// game is an exact match, of whatever entry, and there is at least one.
+pub(super) fn only_exact_members(archive: &DatArchiveAudit) -> bool {
+    let exact =
+        |member: &DatArchiveMemberAudit| matches!(member.verdict, Some(AuditVerdict::Exact { .. }));
+    matches!(archive.completion, ArchivePassCompletion::Complete)
+        && archive.members.iter().any(exact)
+        && archive.members.iter().all(|member| {
+            !member.evidence.is_nested_archive
+                && (exact(member)
+                    || matches!(member.evidence.status, ArchiveMemberStatus::EmptyFile)
+                    || is_ancillary_name(&member.evidence.member_name_display))
+        })
+}
+
 /// The one member whose exact identity may stand for the whole ZIP/7z, or
 /// `None` (fail closed) unless *every* member is accounted for: a complete,
 /// stable pass; no nested archive or unsafe name; each member either exact
