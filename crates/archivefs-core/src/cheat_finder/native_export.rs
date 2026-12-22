@@ -315,20 +315,16 @@ pub fn core_own_name(
         Ok::<_, std::io::Error>(name)
     });
     match asked {
-        Some(Ok(Ok(name))) => Ok(name),
-        Some(Err(why)) => Err(format!("RetroArch's {shown} could not be read: {why}")),
-        Some(Ok(Err(ProbeError::IsolationUnavailable(why)))) => Err(format!(
-            "{ISOLATION_MISSING} Nothing was changed. You can still copy the code and add it in \
-             RetroArch yourself. (Core: {shown}. Details: {why}.)"
+        Ok(Ok(Ok(name))) => Ok(name),
+        Ok(Err(why)) => Err(format!("RetroArch's {shown} could not be read: {why}")),
+        Ok(Ok(Err(ProbeError::IsolationUnavailable(why)))) => Err(format!(
+            "{ISOLATION_MISSING} Nothing was changed. (Core: {shown}. Details: {why}.)"
         )),
-        Some(Ok(Err(why))) => Err(format!(
+        Ok(Ok(Err(why))) => Err(format!(
             "EmuWiz could not ask RetroArch's {shown} which cheat folder it uses, so nothing was \
              changed ({why:?})."
         )),
-        None => Err(format!(
-            "The drive with RetroArch's {shown} is not answering, so EmuWiz could not check which \
-             cheat folder it uses. Nothing was changed. Reconnect the drive, then try again."
-        )),
+        Err(why) => Err(why.said(&format!("RetroArch's {shown}"))),
     }
 }
 
@@ -355,16 +351,41 @@ impl crate::launch::libretro_probe::ProbeLauncher for Helper {
 
 /// The helper itself ends after 5 seconds; the rest is for a slow drive.
 const ASK_TIME: std::time::Duration = std::time::Duration::from_secs(15);
+/// For finding RetroArch's setup and cores, which looks in several folders.
+const FIND_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 /// Questions that may be open at once, those stuck on a drive included.
 const MAX_ASKING: usize = 4;
 static ASKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Runs `work` on its own thread and waits no longer than `limit`: `None` when
-/// it did not answer, or when too many earlier ones still have not.
+/// Why a question got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoAnswer {
+    /// Not within the limit.
+    Late,
+    /// Not asked: too many earlier ones are still stuck, on whatever drive.
+    Busy,
+}
+
+impl NoAnswer {
+    fn said(self, what: &str) -> String {
+        match self {
+            Self::Late => format!(
+                "The drive with {what} is not answering, so EmuWiz could not check which cheat \
+                 folder to use. Nothing was changed. Reconnect the drive, then try again."
+            ),
+            Self::Busy => "EmuWiz is still waiting for a drive that did not answer earlier, so it \
+                 could not check which cheat folder to use. Nothing was changed. Check that your \
+                 drives are connected, then try again or restart EmuWiz."
+                .into(),
+        }
+    }
+}
+
+/// Runs `work` on its own thread and waits no longer than `limit`.
 fn in_time<T: Send + 'static>(
     limit: std::time::Duration,
     work: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
+) -> Result<T, NoAnswer> {
     use std::sync::atomic::Ordering::SeqCst;
     struct Asking;
     impl Drop for Asking {
@@ -375,7 +396,7 @@ fn in_time<T: Send + 'static>(
     let before = ASKING.fetch_add(1, SeqCst);
     let asking = Asking;
     if before >= MAX_ASKING {
-        return None;
+        return Err(NoAnswer::Busy);
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -383,7 +404,7 @@ fn in_time<T: Send + 'static>(
         drop(asking);
         let _ = sender.send(answer);
     });
-    receiver.recv_timeout(limit).ok()
+    receiver.recv_timeout(limit).map_err(|_| NoAnswer::Late)
 }
 
 /// Refuses a core that does not read `folder`.
@@ -399,8 +420,7 @@ pub fn core_reads_folder(
     Err(format!(
         "The {} in your RetroArch calls itself {own}, not {folder}: it is another core, or a \
          version with a new name. This cheat was tested in {folder}, and RetroArch would not read \
-         it from that core's folder, so nothing was changed. You can still copy the code and try \
-         it in RetroArch yourself.",
+         it from that core's folder, so nothing was changed.",
         core_file.file_name().unwrap_or_default().to_string_lossy()
     ))
 }
@@ -438,8 +458,14 @@ fn linked_cores(folder: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// The one RetroArch setup EmuWiz can use (the same discovery and choice as
-/// the RetroArch cheat setup); refused when there is none or more than one.
+/// the RetroArch cheat setup); refused when there is none or more than one, and
+/// when a drive does not answer in time.
 pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
+    in_time(FIND_TIME, move || find_target(rule))
+        .unwrap_or_else(|why| Err(why.said("RetroArch's folders")))
+}
+
+fn find_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
     use crate::patch_manager::{
         discover_retroarch_cheat_setup_profiles, resolve_retroarch_cheat_setup_profile,

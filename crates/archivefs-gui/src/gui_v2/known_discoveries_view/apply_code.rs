@@ -4,6 +4,8 @@
 //! Undo is on the same card (and in History). The checking, writing and Undo are
 //! `archivefs_core::cheat_finder::{code_export, native_undo}`, off the UI thread.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -28,11 +30,21 @@ enum Step {
     Checking(Answer<(CodePlan, Option<bool>)>),
     /// Shown to the player, waiting for a yes.
     Ready(Box<CodePlan>),
-    Writing(Box<CodePlan>, Answer<Written>),
+    Writing(Box<CodePlan>, Answer<Written>, Arc<AtomicU8>),
     /// Written by this run.
     Added(Box<CodePlan>, Written),
     Undoing(Answer<String>),
     Said(Result<String, String>),
+}
+
+/// Whether a write may still be left: whoever moves it from `ASKING` first, the
+/// worker or Cancel, decides.
+const ASKING: u8 = 0;
+const SAVING: u8 = 1;
+const LEFT: u8 = 2;
+
+fn first(state: &AtomicU8, to: u8) -> bool {
+    (state.compare_exchange(ASKING, to, Ordering::SeqCst, Ordering::SeqCst)).is_ok()
 }
 
 struct Written {
@@ -133,10 +145,10 @@ impl CodeApply {
                 Err(TryRecvError::Empty) => Step::Checking(answer),
                 Err(TryRecvError::Disconnected) => Step::Said(stopped()),
             },
-            Step::Writing(plan, answer) => match answer.try_recv() {
+            Step::Writing(plan, answer, state) => match answer.try_recv() {
                 Ok(Ok(written)) => Step::Added(plan, written),
                 Ok(Err(why)) => Step::Said(Err(why)),
-                Err(TryRecvError::Empty) => Step::Writing(plan, answer),
+                Err(TryRecvError::Empty) => Step::Writing(plan, answer, state),
                 Err(TryRecvError::Disconnected) => Step::Said(stopped()),
             },
             Step::Undoing(answer) => match answer.try_recv() {
@@ -246,10 +258,15 @@ impl CodeApply {
 
     fn write(&mut self, ctx: &egui::Context, plan: Box<CodePlan>) {
         let (checked, entry) = (plan.clone(), self.checked.clone());
+        let state = Arc::new(AtomicU8::new(ASKING));
+        let worker = state.clone();
         let answer = self.spawn(ctx, move |source| {
             // Again: the core may have been replaced while the player was reading.
             let entry = entry.ok_or("This code was not checked, so nothing was changed.")?;
             core_reads(source, &entry, checked.core_folder)?;
+            if !first(&worker, SAVING) {
+                return Err("Cancelled. Nothing was changed.".into());
+            }
             let work = match checked.now {
                 Now::Already { .. } => code_export::switch,
                 _ => code_export::apply,
@@ -258,7 +275,7 @@ impl CodeApply {
             let warning = code_export::started_meanwhile(&checked, &source.idle);
             Ok(Written { run, warning })
         });
-        self.step = Step::Writing(plan, answer);
+        self.step = Step::Writing(plan, answer, state);
     }
 
     fn undo(&mut self, ctx: &egui::Context, run: String) {
@@ -285,7 +302,9 @@ fn core_reads(source: &Source, entry: &KnownDiscovery, folder: &str) -> Result<(
                  Updater, Core Downloader. You can also copy the code and add it yourself."
             )
         })?;
-    (source.reads_folder)(core, folder)
+    (source.reads_folder)(core, folder).map_err(|why| {
+        format!("{why} You can still copy the code and add it in RetroArch yourself.")
+    })
 }
 
 fn small(ui: &mut egui::Ui, text: impl Into<String>) {
@@ -486,9 +505,23 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                 code.step = Step::Checking(answer);
             }
         }
-        Step::Writing(plan, answer) => {
-            body(ui, "Saving the cheat file…");
-            code.step = Step::Writing(plan, answer);
+        Step::Writing(plan, answer, state) => {
+            let asking = state.load(Ordering::SeqCst) == ASKING;
+            body(
+                ui,
+                if asking {
+                    "Checking RetroArch's core once more…"
+                } else {
+                    "Saving the cheat file…"
+                },
+            );
+            // Until saving starts it can be left; nothing is written then.
+            let left = asking && kit::secondary_button(ui, "Cancel").clicked();
+            code.step = if left && first(&state, LEFT) {
+                Step::Said(Ok("Cancelled. Nothing was changed.".into()))
+            } else {
+                Step::Writing(plan, answer, state)
+            };
         }
         Step::Undoing(answer) => {
             body(ui, "Undoing…");
@@ -992,6 +1025,46 @@ mod tests {
         };
         draw(&entry("verified"), &mut code, Some("Cancel"));
         assert!(!code.busy());
+    }
+
+    /// Cancel works until saving starts, and then nothing is written.
+    #[test]
+    fn adding_can_be_cancelled_until_saving_starts() {
+        static GO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        let folder = dir.path().join("cheats");
+        code.start_pressed(&egui::Context::default(), || {
+            PlaysIn::Core("genesis_plus_gx".into(), Some(folder))
+        });
+        wait(&mut code);
+        code.test_source.as_mut().unwrap().reads_folder = |_, _| {
+            drop(GO.lock());
+            Ok(())
+        };
+        let stuck = GO.lock().unwrap();
+        draw(&entry, &mut code, Some("Yes, add it"));
+        let Step::Writing(_, _, state) = &code.step else {
+            panic!("not adding")
+        };
+        let state = state.clone();
+        draw(&entry, &mut code, Some("Cancel"));
+        assert!(!code.busy());
+        drop(stuck);
+        for _ in 0..400 {
+            if Arc::strong_count(&state) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(Arc::strong_count(&state), 1, "the worker has ended");
+        assert!(!file.exists());
+
+        state.store(SAVING, Ordering::SeqCst);
+        assert!(!first(&state, LEFT), "too late to cancel");
     }
 
     #[test]

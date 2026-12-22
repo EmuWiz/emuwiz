@@ -411,7 +411,9 @@ impl AddToRetroArch {
                         _ => "Undoing…",
                     });
                 });
-                next = Some(step);
+                // Checking writes nothing, so it can simply be left.
+                let left = matches!(step, Step::Checking(_)) && ui.button("Cancel").clicked();
+                next = Some(if left { Step::Idle } else { step });
             }
             Step::Ready(checked) => {
                 let mut cancel = false;
