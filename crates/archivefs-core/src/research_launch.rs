@@ -733,7 +733,11 @@ fn read_exact_game(
         let found = game_sha1(system.core, &rom);
         (Some(rom), extension, found)
     };
-    if found != launch.rom_sha1.trim().to_ascii_lowercase() {
+    let named = launch.rom_sha1.trim().to_ascii_lowercase();
+    // About half of the NES recipes name the whole file, header included.
+    let whole =
+        is_nes(system.core) && (rom.as_ref()).is_some_and(|rom| hex(&Sha1::digest(rom)) == named);
+    if found != named && !whole {
         return Err(Refusal::RomMismatch { found });
     }
     Ok((rom, extension))
@@ -1056,6 +1060,32 @@ mod tests {
         assert_ne!(game_sha1("snes9x_libretro", &headered), bare);
         headered[20] ^= 1;
         assert_ne!(game_sha1(NES_CORE, &headered), bare);
+    }
+
+    /// The discoveries list names some NES games by the whole file and others by
+    /// the file without its header; both are the exact game, another is not.
+    #[test]
+    fn a_nes_recipe_may_name_the_file_with_or_without_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Game.nes");
+        let mut file = b"NES\x1a".to_vec();
+        file.extend_from_slice(&[7u8; 76]);
+        std::fs::write(&game, &file).unwrap();
+        for (core, folder) in [(NES_CORE, "FCEUmm"), (MESEN_CORE, "Mesen")] {
+            for named in [&file[..], &file[16..]] {
+                let recipe = serde_json::json!({
+                    "core": core,
+                    "rom_sha1": hex(&Sha1::digest(named)),
+                });
+                let launch: KnownLaunch = serde_json::from_value(recipe).unwrap();
+                let found = cheat_folder_for_exact_game(&launch, &game);
+                assert_eq!(found, Ok(folder));
+                std::fs::write(&game, [&file[..], b"!"].concat()).unwrap();
+                let other = cheat_folder_for_exact_game(&launch, &game);
+                assert!(matches!(other, Err(Refusal::RomMismatch { .. })));
+                std::fs::write(&game, &file).unwrap();
+            }
+        }
     }
 
     #[test]
