@@ -80,6 +80,19 @@ pub(super) struct SavesStatesState {
     pub(super) tracking: super::save_tracking::State,
 }
 
+/// The card line for a save the player confirmed: their statement, not
+/// something EmuWiz observed. It names the game file they confirmed, since
+/// Save Centre shows the card without a game.
+pub(super) fn adopted_card_line(cartridge: &std::path::Path) -> String {
+    let game = cartridge.file_stem().map_or_else(
+        || cartridge.display().to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    format!(
+        "You confirmed this save belongs to {game}. That is your confirmation, not something EmuWiz observed."
+    )
+}
+
 /// What an empty tab says: the kind of record it lists, in plain words.
 fn none_found_title(filter: Filter) -> &'static str {
     match filter {
@@ -1838,7 +1851,16 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                         .color(crate::ui::theme::blue::SECONDARY_TEXT),
                 );
                 ui.label(egui::RichText::new(kind.description()).size(page_kit::BODY));
-                if row.game.is_none() && matches!(kind, SaveKind::GameSave | SaveKind::SaveState) {
+                // A save the player confirmed is theirs to vouch for: its card
+                // says so (below) instead of "Not matched" (real run 2026-12-22).
+                let confirmed_by_player = record
+                    .sram_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.adopted.is_some());
+                if row.game.is_none()
+                    && !confirmed_by_player
+                    && matches!(kind, SaveKind::GameSave | SaveKind::SaveState)
+                {
                     ui.colored_label(
                         theme::warning(ui),
                         "Not matched to a game yet. EmuWiz never guesses from a file name.",
@@ -1850,14 +1872,15 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 if let Some(origin) = record.sram_origin.as_ref() {
                     let (label, good) = match origin.state {
                         _ if origin.adopted.is_some() => {
-                            ("You confirmed this save belongs to its game", true)
+                            (adopted_card_line(&origin.context.cartridge.path), true)
                         }
                         archivefs_core::sram_provenance::OriginState::Associated => {
-                            ("EmuWiz watched this game write it", true)
+                            ("EmuWiz watched this game write it".to_string(), true)
                         }
-                        archivefs_core::sram_provenance::OriginState::NeedsReview => {
-                            ("Needs a look: what tied it to its game has changed", false)
-                        }
+                        archivefs_core::sram_provenance::OriginState::NeedsReview => (
+                            "Needs a look: what tied it to its game has changed".to_string(),
+                            false,
+                        ),
                     };
                     let colour = if good {
                         theme::muted(ui)
