@@ -10,31 +10,32 @@ use archivefs_core::dat::tosec_release_pack::suggest::PackRefresh;
 
 impl DatSourcesPageState {
     /// Adopts each refreshed list whose pack still holds the list the check
-    /// started from. Returns how many packs were updated. Refuses while the
-    /// page is busy or its pack file could not be read.
-    pub(crate) fn apply_background_pack_refreshes(&mut self, refreshes: &[PackRefresh]) -> usize {
-        if self.is_busy() || self.tosec_load_error.is_some() {
-            return 0;
+    /// started from. Returns how many packs were updated, or why none could be:
+    /// the page is busy, or its pack file could not be read or saved.
+    pub(crate) fn apply_background_pack_refreshes(
+        &mut self,
+        refreshes: &[PackRefresh],
+    ) -> Result<usize, String> {
+        if let Some(error) = &self.tosec_load_error {
+            return Err(error.clone());
+        }
+        if self.is_busy() {
+            return Err("other catalogue work was running".into());
         }
         let mut next = self.tosec_packs.clone();
         let mut updated = 0;
         for done in refreshes {
-            if let Some(pack) = next.iter_mut().find(|p| p.pack_id == done.pack.pack_id)
-                && pack.dats.len() == done.before
-            {
-                *pack = done.pack.clone();
-                updated += 1;
-            }
+            updated += usize::from(next.iter_mut().any(|pack| done.apply_to(pack)));
         }
         if updated == 0 {
-            return 0;
+            return Ok(0);
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
             Ok(()) => {
                 self.tosec_packs = next;
-                updated
+                Ok(updated)
             }
-            Err(_) => 0,
+            Err(error) => Err(error.to_string()),
         }
     }
 }

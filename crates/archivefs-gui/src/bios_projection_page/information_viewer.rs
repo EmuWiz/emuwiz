@@ -60,6 +60,9 @@ pub(crate) struct FirmwareInformationViewer {
     installed_generation: u64,
     cache: Option<(ViewKey, PlatformFirmwareView)>,
     navigation: Option<FirmwareNavigation>,
+    /// The game this page was last opened for from its "Check BIOS /
+    /// Firmware", so the platform is chosen once and the player can switch.
+    opened_for: Option<i64>,
 }
 
 impl Default for FirmwareInformationViewer {
@@ -73,6 +76,7 @@ impl Default for FirmwareInformationViewer {
             installed_generation: 0,
             cache: None,
             navigation: None,
+            opened_for: None,
         }
     }
 }
@@ -154,6 +158,14 @@ impl FirmwareInformationViewer {
         self.catalogue = None;
         self.catalogue_generation += 1;
         self.import_error = None;
+    }
+
+    /// Opens on `key` the first time the page is shown for `game`.
+    pub(crate) fn show_platform_once(&mut self, game: i64, key: &'static str) {
+        if self.opened_for != Some(game) {
+            self.opened_for = Some(game);
+            self.select_platform(key);
+        }
     }
 
     fn select_platform(&mut self, key: &'static str) {
@@ -256,16 +268,16 @@ impl FirmwareInformationViewer {
 
     fn show_catalogue_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if crate::widgets::action_button(
+            let pick_clicked = crate::widgets::action_button(
                 ui,
                 "Import RetroBIOS Metadata…",
                 crate::widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("RetroBIOS metadata", &["json"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .add_filter("RetroBIOS metadata", &["json"])
+                .pick_file_if(ui.ctx(), pick_clicked)
             {
                 self.import(&path);
             }

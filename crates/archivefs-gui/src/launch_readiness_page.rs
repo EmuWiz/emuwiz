@@ -3421,6 +3421,27 @@ impl RetroArchLaunchState {
         }
     }
 
+    /// What this page knows about how the launch that just ended went, for
+    /// the play-session record: whether the person's confirmed force-close
+    /// request reached RetroArch, and the failed write RetroArch's own
+    /// output proved, if any. `None` while nothing has ended.
+    pub(crate) fn session_marks(
+        &self,
+    ) -> Option<archivefs_core::save_continuity::session::EmuWizMarks> {
+        let (stop, saves) = match &self.tracked {
+            Some((_, RetroArchLaunchStage::Exited { stop, saves, .. }))
+            | Some((_, RetroArchLaunchStage::ExitedCheats { stop, saves, .. })) => (stop, saves),
+            _ => return None,
+        };
+        Some(archivefs_core::save_continuity::session::EmuWizMarks {
+            forced_close: stop.forced(),
+            save_write_failed: match saves {
+                SaveCheck::WriteFailed { headline, .. } => Some(headline.clone()),
+                _ => None,
+            },
+        })
+    }
+
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, RetroArchLaunchStage::Failed { error })) => Some(format!("{error:?}")),

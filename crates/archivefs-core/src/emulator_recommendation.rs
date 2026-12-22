@@ -175,7 +175,9 @@ pub fn supports(core: &str, feature: &Feature) -> Support {
 }
 
 /// The recommendation for `game` and `feature`, given what is on the machine
-/// and the player's preference. Synchronous and cheap: no disk access.
+/// and the player's preference. `candidates` are best first (see
+/// [`crate::emulator_candidates::candidates_for`]). Synchronous and cheap: no
+/// disk access.
 /// `None` when no candidate can do the job.
 #[must_use]
 pub fn recommend(
@@ -199,8 +201,11 @@ pub fn recommend(
         .map(str::to_string);
     let recommended = match preferred.filter(|p| p.installed && works(p)) {
         Some(p) => p,
+        // Candidates come best first; `max_by_key` keeps the last of equal
+        // keys, so search from the end to keep the best of equals.
         None => candidates
             .iter()
+            .rev()
             .filter(|c| works(c))
             .max_by_key(|c| (c.installed, !c.needs_update))?,
     };

@@ -466,6 +466,15 @@ fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// The game whose page is open, if any. Ask Mr Wizzy answers "why won't this
+/// game start?" for that game only.
+fn open_game(route: &Route) -> Option<i64> {
+    match route {
+        Route::Game(id) | Route::BrowsePlayGame(id) => Some(*id),
+        _ => None,
+    }
+}
+
 fn facts_topic_id() -> egui::Id {
     egui::Id::new("ask_wizzy_fact_topic")
 }
@@ -715,6 +724,12 @@ impl App {
                         if let Some(route) = facts_section(ui, page, &current) {
                             go = Some(route);
                         }
+                        if let Some(game) = open_game(&current) {
+                            ui.separator();
+                            ui.strong("Why won't this game start?");
+                            ui.small("This is what EmuWiz already knows about this game.");
+                            self.show_game_doctor_open(ui, game);
+                        }
                         if let Some(provider) = &provider {
                             ai_section(ui, provider, page_label, page.unwrap_or(""), &ai_box);
                         } else if ai_known_missing {
@@ -759,6 +774,14 @@ mod tests {
         let known = grounded_prompt(&redactor, "Cheats", "cheats", "Are cheats safe to use?");
         assert!(known.contains("I don't know that yet"));
         assert!(known.contains("- "), "{known}");
+    }
+
+    #[test]
+    fn the_start_question_is_offered_only_on_a_game_page() {
+        assert_eq!(open_game(&Route::Game(7)), Some(7));
+        assert_eq!(open_game(&Route::BrowsePlayGame(9)), Some(9));
+        assert_eq!(open_game(&Route::Home), None);
+        assert_eq!(open_game(&Route::RenameGames), None);
     }
 
     #[test]

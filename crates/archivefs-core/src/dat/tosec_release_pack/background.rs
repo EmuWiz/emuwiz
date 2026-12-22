@@ -125,7 +125,11 @@ pub fn check_registered_packs(
         }
         match refresh_pack(pack) {
             Ok(done) => {
-                if let Some((dat_files, newest)) = current {
+                if !done.unreadable.is_empty() {
+                    // Making a file readable again changes neither its time
+                    // nor the count, so look again at the next start.
+                    stamps.remove(&pack.pack_id);
+                } else if let Some((dat_files, newest)) = current {
                     stamps.insert(
                         pack.pack_id.clone(),
                         FolderStamp {
@@ -138,6 +142,10 @@ pub fn check_registered_packs(
                 let offers = new_offers(pack, &done.pack.dats, owned_platforms);
                 if !offers.is_empty() {
                     report.offers.push((pack.pack_id.clone(), offers));
+                }
+                if !done.unreadable.is_empty() {
+                    let text = super::suggest::unreadable_text(&done.unreadable);
+                    report.problems.push(format!("{}: {text}.", pack.pack_id));
                 }
                 if done.pack != *pack {
                     report.refreshes.push(done);
@@ -160,12 +168,7 @@ pub fn apply_refreshes_to_file(
     let mut packs = super::load_tosec_packs(packs_path)?;
     let mut updated = 0;
     for done in refreshes {
-        if let Some(pack) = packs.iter_mut().find(|p| p.pack_id == done.pack.pack_id)
-            && pack.dats.len() == done.before
-        {
-            *pack = done.pack.clone();
-            updated += 1;
-        }
+        updated += usize::from(packs.iter_mut().any(|pack| done.apply_to(pack)));
     }
     if updated > 0 {
         super::save_tosec_packs(packs_path, &packs)?;

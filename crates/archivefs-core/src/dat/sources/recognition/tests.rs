@@ -1347,6 +1347,9 @@ mod tosec_release_pack_bulk {
                 root_path: inventory.pack_root.clone(),
                 imported_unix_seconds: 1_700_000_000,
                 selections: Default::default(),
+                ticked_dats: Default::default(),
+                away_dats: Default::default(),
+                news: Vec::new(),
                 dats: inventory.dats.clone(),
             };
             pack.selections = pack.dats.iter().map(|dat| dat.selection_key()).collect();

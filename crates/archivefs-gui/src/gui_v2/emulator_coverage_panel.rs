@@ -31,7 +31,11 @@ pub(super) fn installed_set(environment: &EnvironmentSnapshot) -> InstalledSet {
     InstalledSet {
         standalone,
         retroarch,
-        cores: environment.retroarch_cores.clone(),
+        // Only the cores the RetroArch EmuWiz starts can load.
+        cores: archivefs_core::emulator_candidates::cores_of_used_retroarch(
+            &environment.lifecycle,
+            &environment.retroarch_cores_by_install,
+        ),
         missing_rom_zip: missing_rom_zips(),
     }
 }

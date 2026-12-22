@@ -4445,7 +4445,7 @@ fn write_journal_once(
     Ok(path)
 }
 
-fn read_journal(path: &Path) -> Result<SharedApplyJournal, SharedApplyFailure> {
+pub(super) fn read_journal(path: &Path) -> Result<SharedApplyJournal, SharedApplyFailure> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         failure(
             SharedApplyFailureKind::InvalidJournal,

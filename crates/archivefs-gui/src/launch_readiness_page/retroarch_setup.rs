@@ -76,7 +76,7 @@ pub(super) fn show(
                 .flat_map(|p| &p.cores)
                 .collect();
             if context.environment.profiles.is_empty() {
-                ui.label("No usable RetroArch installation was discovered. Install RetroArch through your Linux distribution or choose an existing native installation in Emulator Setup.");
+                ui.label("No usable RetroArch installation was discovered. Install RetroArch from retroarch.com, Flathub (org.libretro.RetroArch) or your Linux distribution, or choose an existing installation in Emulator Setup.");
             } else if cores.is_empty() {
                 ui.label("RetroArch was found, but no installed cores were found in its configured core folder. Use RetroArch's own Core Downloader where available, or your distribution's libretro core packages, then scan again. Emulator Setup can point EmuWiz to an existing core folder without editing retroarch.cfg.");
             } else {

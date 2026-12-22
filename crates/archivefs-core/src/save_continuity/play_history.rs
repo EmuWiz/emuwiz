@@ -528,6 +528,10 @@ impl TitleVisibility {
 pub fn safety_outcome(record: &SessionRecord) -> &'static str {
     match (&record.state, &record.end) {
         (SessionState::Requested | SessionState::Started, _) => "Session in progress",
+        // The person forced the close through EmuWiz: the last in-game save
+        // may not have been written. Never "cleanly", never just "unknown".
+        _ if record.forced_by_emuwiz() => "Closed by force",
+        _ if record.save_write_failed().is_some() => "A save was not written",
         (SessionState::Ended, Some(SessionEnd::Clean)) if record.saves_after.is_some() => {
             "Shut down cleanly"
         }

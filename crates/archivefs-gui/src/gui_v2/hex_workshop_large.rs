@@ -818,66 +818,91 @@ pub(super) fn show(ui: &mut egui::Ui, large: &mut Large, page_busy: bool) {
         ui.horizontal_wrapped(|ui| {
             let can_write = idle && differing.unwrap_or(0) > 0;
             let source = large.document.source();
-            if action_button(ui, "Save a copy…", ActionStyle::Primary, can_write).clicked() {
-                actions.write = rfd::FileDialog::new()
+            let clicked =
+                action_button(ui, "Save a copy…", ActionStyle::Primary, can_write).clicked();
+            if can_write
+                && let Some(path) = crate::ui::picker::Dialog::new()
+                    .of(source)
                     .set_title("Save the edited copy as a new file")
                     .set_file_name(suggested_name(source, "-edited.bin"))
-                    .save_file()
-                    .map(|path| (path, Output::Copy));
+                    .save_file_if(ui.ctx(), clicked)
+            {
+                actions.write = Some((path, Output::Copy));
             }
             for kind in [PatchKind::Bps, PatchKind::Ips] {
                 let possible = kind == PatchKind::Bps || length <= IPS_LIMIT;
                 let label = format!("Export {} patch…", kind.extension().to_uppercase());
-                if action_button(ui, label, ActionStyle::Secondary, can_write && possible).clicked()
-                {
-                    actions.write = rfd::FileDialog::new()
+                let can_export = can_write && possible;
+                let clicked =
+                    action_button(ui, label, ActionStyle::Secondary, can_export).clicked();
+                if can_export
+                    && let Some(path) = crate::ui::picker::Dialog::new()
+                        .of((source, kind.extension()))
                         .set_title("Export the changes as a patch")
                         .set_file_name(suggested_name(source, &format!(".{}", kind.extension())))
-                        .save_file()
-                        .map(|path| (path, Output::Patch(kind)));
+                        .save_file_if(ui.ctx(), clicked)
+                {
+                    actions.write = Some((path, Output::Patch(kind)));
                 }
             }
-            if action_button(
+            let can_xdelta = can_write && large.xdelta;
+            let clicked = action_button(
                 ui,
                 "Export xdelta patch…",
                 ActionStyle::Secondary,
-                can_write && large.xdelta,
+                can_xdelta,
             )
-            .clicked()
-            {
-                actions.write = rfd::FileDialog::new()
+            .clicked();
+            if can_xdelta
+                && let Some(path) = crate::ui::picker::Dialog::new()
+                    .of(source)
                     .set_title("Export the changes as an xdelta patch")
                     .set_file_name(suggested_name(source, ".xdelta"))
-                    .save_file()
-                    .map(|path| (path, Output::Xdelta));
+                    .save_file_if(ui.ctx(), clicked)
+            {
+                actions.write = Some((path, Output::Xdelta));
             }
-            if action_button(
+            let can_apply = idle && source.is_some();
+            let clicked = action_button(
                 ui,
                 "Apply a patch to a copy…",
                 ActionStyle::Quiet,
-                idle && source.is_some(),
+                can_apply,
             )
-            .clicked()
+            .clicked();
             {
-                // The second dialog opens only once a patch was chosen.
-                if let Some(patch) = rfd::FileDialog::new()
+                // The second dialog opens only once a patch was chosen, and
+                // both answers belong to this file.
+                let patch_id = egui::Id::new(("hex-large-apply-patch", source));
+                let patch = crate::ui::picker::Dialog::new()
+                    .of(source)
                     .set_title("Choose a BPS or xdelta patch for this file")
                     .add_filter("BPS or xdelta patch", &["bps", "xdelta", "vcdiff", "delta"])
-                    .pick_file()
+                    .pick_file_if(ui.ctx(), clicked);
+                let ask_place = patch.is_some();
+                if let Some(patch) = patch {
+                    ui.ctx().data_mut(|data| data.insert_temp(patch_id, patch));
+                }
+                if let Some(destination) = crate::ui::picker::Dialog::new()
+                    .of(source)
+                    .set_title("Save the patched copy as a new file")
+                    .set_file_name(suggested_name(source, "-patched.bin"))
+                    .save_file_if(ui.ctx(), ask_place)
+                    && can_apply
+                    && let Some(patch) = ui
+                        .ctx()
+                        .data_mut(|data| data.remove_temp::<PathBuf>(patch_id))
                 {
-                    actions.apply = rfd::FileDialog::new()
-                        .set_title("Save the patched copy as a new file")
-                        .set_file_name(suggested_name(source, "-patched.bin"))
-                        .save_file()
-                        .map(|destination| (patch, destination));
+                    actions.apply = Some((patch, destination));
                 }
             }
-            if action_button(ui, "Compare with another file…", ActionStyle::Quiet, idle).clicked()
-            {
-                actions.compare = rfd::FileDialog::new()
-                    .set_title("Choose a file to compare with")
-                    .pick_file();
-            }
+            let clicked =
+                action_button(ui, "Compare with another file…", ActionStyle::Quiet, idle).clicked();
+            actions.compare = crate::ui::picker::Dialog::new()
+                .of(source)
+                .set_title("Choose a file to compare with")
+                .pick_file_if(ui.ctx(), clicked)
+                .filter(|_| idle);
         });
         ui.label(limits_text(large.xdelta));
     });

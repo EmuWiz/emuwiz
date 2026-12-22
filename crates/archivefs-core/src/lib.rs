@@ -85,6 +85,7 @@ mod database;
 pub mod diagnostics;
 pub mod dragon_coco_tape;
 pub mod emulator_archive_support;
+pub mod emulator_candidates;
 pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
@@ -274,7 +275,10 @@ pub use database::{
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
-pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
+pub use database::{
+    VerifiedLibraryBackup, create_verified_library_backup,
+    create_verified_library_backup_unless_stopped,
+};
 
 mod inspector;
 pub use inspector::{

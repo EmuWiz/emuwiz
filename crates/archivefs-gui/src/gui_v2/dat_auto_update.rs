@@ -121,25 +121,47 @@ fn production_pack_check() -> PackCheck {
 /// The one line Activity shows for a pack check that found something.
 pub(super) fn pack_check_summary(
     report: &archivefs_core::dat::tosec_release_pack::background::PackCheckReport,
-    applied: usize,
+    applied: &Result<usize, String>,
 ) -> String {
     let offered: usize = report.offers.iter().map(|(_, offers)| offers.len()).sum();
     let mut parts = Vec::new();
-    if applied > 0 {
+    let adopted = matches!(applied, Ok(count) if *count > 0);
+    if let Ok(applied) = applied
+        && adopted
+    {
         parts.push(format!(
             "{applied} TOSEC pack list(s) brought up to date with the folder"
         ));
     }
-    if offered > 0 {
+    if let Err(error) = applied {
+        parts.push(format!(
+            "The TOSEC pack list has changed, but could not be updated ({error}). Use Refresh catalogues under DATs & Verification"
+        ));
+    }
+    if adopted {
+        for done in &report.refreshes {
+            parts.extend(done.ticks.notes());
+        }
+    }
+    if offered > 0 && adopted {
+        parts.push(format!(
+            "{offered} of the new catalogue(s) are for systems in your library"
+        ));
+    } else if offered > 0 {
         parts.push(format!(
             "{offered} new catalogue(s) for your library are in your TOSEC pack: open DATs & Verification and use Refresh catalogues to see what each can verify"
         ));
     }
     if !report.problems.is_empty() {
         parts.push(format!(
-            "{} pack(s) could not be checked",
-            report.problems.len()
+            "{} pack(s) could not be checked in full: {}",
+            report.problems.len(),
+            report.problems.join(" ")
         ));
+    }
+    if parts.is_empty() {
+        // The list changed again while it was being read.
+        parts.push("The TOSEC packs were checked; nothing was changed".into());
     }
     format!("{}.", parts.join("; "))
 }
@@ -276,6 +298,7 @@ impl super::App {
             }
         }
         self.poll_pack_check();
+        self.poll_pack_notes();
         self.poll_auto_catalogues();
         let Some(receiver) = &self.dat_auto_update.receiver else {
             return false;
@@ -338,23 +361,21 @@ impl super::App {
             return;
         }
         let applied = if report.refreshes.is_empty() {
-            0
+            Ok(0)
         } else if let Some(workflows) = self.native_workflows.as_mut() {
             match workflows.app.sources_ui.dat_sources_page.as_mut() {
                 Some(page) => page.apply_background_pack_refreshes(&report.refreshes),
                 None => archivefs_core::dat::tosec_release_pack::default_tosec_packs_path()
-                    .ok()
                     .and_then(|path| {
                         archivefs_core::dat::tosec_release_pack::background::apply_refreshes_to_file(
                             &path,
                             &report.refreshes,
                         )
-                        .ok()
                     })
-                    .unwrap_or(0),
+                    .map_err(|error| error.to_string()),
             }
         } else {
-            0
+            Ok(0)
         };
         let job = self.activity.queue(
             "TOSEC catalogue packs",
@@ -363,7 +384,28 @@ impl super::App {
         );
         self.activity.start(job);
         self.activity
-            .finish(job, pack_check_summary(&report, applied), None);
+            .finish(job, pack_check_summary(&report, &applied), None);
+    }
+
+    /// Shows in Activity what a pack import or refresh on the DAT page did to
+    /// the person's choices, so it is still there after the page moves on.
+    fn poll_pack_notes(&mut self) {
+        let Some(page) = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_mut())
+        else {
+            return;
+        };
+        for note in page.take_activity_notes() {
+            let job = self.activity.queue(
+                "TOSEC catalogue packs",
+                super::routes::Route::Section(super::routes::Section::Setup),
+                false,
+            );
+            self.activity.start(job);
+            self.activity.finish(job, note, None);
+        }
     }
 
     /// Takes the automatic catalogue run's answer: each list it registered
