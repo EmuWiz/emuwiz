@@ -62,6 +62,8 @@ impl PlayPick {
 
 /// Refuses `target` unless Play uses that RetroArch and core now. Reads the
 /// saved choice and the folders again, so call it from a worker.
+// Tests pass their own answer: this one reads the person's own folders.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn plays_here(target: &Target) -> Result<(), String> {
     match &target.plays.0 {
         Some(candidate) => same_as_play(target, &installation_for_play(candidate)),
