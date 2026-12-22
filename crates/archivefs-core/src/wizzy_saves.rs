@@ -70,7 +70,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-fn spot_line(spot: &SaveSpot, copy: &PlayCopy) -> String {
+fn spot_line(spot: &SaveSpot) -> String {
     let mut counts = Vec::new();
     if spot.card_saves > 0 {
         counts.push(plural(spot.card_saves, "save", "saves"));
@@ -91,23 +91,25 @@ fn spot_line(spot: &SaveSpot, copy: &PlayCopy) -> String {
         .newest_unix
         .map(|t| format!(", newest {}", day_of(t)))
         .unwrap_or_default();
-    let reads = match copy {
-        PlayCopy::Known if spot.installation.is_some() => {
-            if spot.play_uses {
-                " (the copy Play starts)"
-            } else {
-                " (not the copy Play starts)"
-            }
-        }
-        _ => "",
+    // Only a place inside the save folders of the copy Play starts is said to
+    // be read by it; for any other place nothing is claimed.
+    let reads = if spot.play_uses {
+        " (the copy Play starts)"
+    } else {
+        ""
     };
     let what = if spot.certainty == Certainty::Unknown {
         "Seen, not matched to this game"
     } else {
         "Found"
     };
+    let unsure = if spot.play_uses {
+        ""
+    } else {
+        " I can't tell whether the copy Play uses reads this."
+    };
     format!(
-        "{what}: {counts} for {whose}{reads}{newest} ({}).",
+        "{what}: {counts} for {whose}{reads}{newest} ({}).{unsure}",
         how_sure(spot.certainty)
     )
 }
@@ -141,7 +143,7 @@ pub fn saves_text(answer: Option<&SavesAnswer>, copy: &PlayCopy) -> SavesText {
         details.push(reason.trim().to_string());
     }
     for spot in answer.spots.iter().take(SHOWN_SPOTS) {
-        lines.push(spot_line(spot, copy));
+        lines.push(spot_line(spot));
     }
     if answer.spots.len() > SHOWN_SPOTS {
         lines.push(format!(
@@ -155,9 +157,6 @@ pub fn saves_text(answer: Option<&SavesAnswer>, copy: &PlayCopy) -> SavesText {
             spot.path.display(),
             spot.why.trim_end_matches('.')
         ));
-    }
-    if !answer.spots.is_empty() && *copy == PlayCopy::Unknown {
-        lines.push("I can't tell yet whether the copy Play uses reads these.".into());
     }
     if answer
         .spots
@@ -286,25 +285,27 @@ mod tests {
     }
 
     #[test]
-    fn a_known_copy_says_whether_play_reads_each_place() {
+    fn a_place_outside_play_s_folders_claims_nothing_about_play_s_copy() {
         let mut mine = spot("/a", Certainty::Confirmed);
         mine.installation = Some("PCSX2, Flatpak".into());
         mine.play_uses = true;
-        let mut other = spot("/b", Certainty::Confirmed);
-        other.installation = Some("PCSX2".into());
-        let text = saves_text(Some(&answer(vec![mine, other])), &PlayCopy::Known);
-        let all = front(&text);
-        assert!(all.contains("the copy Play starts"));
-        assert!(all.contains("not the copy Play starts"));
+        // Play starts the Flatpak copy; this card lives in the native copy.
+        let mut native = spot("/b", Certainty::Confirmed);
+        native.installation = None;
+        let text = saves_text(Some(&answer(vec![mine, native])), &PlayCopy::Known);
+        assert!(text.lines[0].contains("(the copy Play starts)"));
+        assert!(!text.lines[0].contains("can't tell whether"));
+        assert!(text.lines[1].contains("I can't tell whether the copy Play uses reads this"));
+        assert!(!text.lines[1].contains("the copy Play starts)"));
     }
 
     #[test]
-    fn an_unknown_copy_says_it_cannot_tell_and_never_claims_none() {
+    fn with_no_copy_known_every_place_says_it_cannot_tell_and_none_is_never_certain() {
         let with = saves_text(
             Some(&answer(vec![spot("/a", Certainty::Confirmed)])),
             &PlayCopy::Unknown,
         );
-        assert!(front(&with).contains("can't tell yet whether the copy Play uses reads these"));
+        assert!(front(&with).contains("I can't tell whether the copy Play uses reads this"));
         let none = saves_text(Some(&answer(Vec::new())), &PlayCopy::Unknown);
         assert!(none.headline.contains("can't rule one out"));
     }

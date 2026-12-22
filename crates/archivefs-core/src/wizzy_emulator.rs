@@ -88,6 +88,16 @@ fn text(headline: impl Into<String>, lines: Vec<String>, button: Option<Button>)
     }
 }
 
+/// The copy's name without a path in front: a portable copy is named
+/// "PCSX2, portable (/some/folder)"; the folder belongs under Details.
+#[must_use]
+pub fn short_name(facts: &crate::launch::play_installation::PlayInstallationFacts) -> String {
+    match (&facts.kind, facts.display_name.rfind(" (")) {
+        (InstallKind::Portable, Some(at)) => facts.display_name[..at].to_string(),
+        _ => facts.display_name.clone(),
+    }
+}
+
 fn kind_word(kind: &InstallKind) -> &'static str {
     match kind {
         InstallKind::Native => "installed on this computer",
@@ -148,7 +158,7 @@ pub fn emulator_text(held: &Held<'_>, name: impl Fn(&str) -> String) -> Emulator
         ),
         Held::Answer(PlayInstallation::Exact(facts)) => {
             let mut out = text(
-                format!("Play starts {} for this game.", facts.display_name),
+                format!("Play starts {} for this game.", short_name(facts)),
                 vec![format!("It is {}.", kind_word(&facts.kind))],
                 Some(Button::SetUp),
             );

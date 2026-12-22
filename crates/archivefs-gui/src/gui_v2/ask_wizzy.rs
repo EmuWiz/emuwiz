@@ -321,6 +321,10 @@ struct AiBox(Arc<Mutex<AiState>>);
 struct EmuState {
     key: Option<EmuKey>,
     result: Option<archivefs_core::launch::play_installation::PlayInstallation>,
+    /// The save folders of the exact copy, each as named and as resolved on
+    /// the worker (a symlinked folder is found under either), for the saves
+    /// answer. Never read while drawing.
+    play_folders: Vec<std::path::PathBuf>,
     /// When the current look began, for the "taking longer" note.
     since: Option<std::time::Instant>,
     /// A look is running; only one at a time, so hung looks never pile up.
@@ -338,11 +342,15 @@ struct EmuKey {
 struct EmuBox(Arc<Mutex<EmuState>>);
 
 impl EmuBox {
-    /// What is held about the copy Play starts for `game`, and its folders as
-    /// a label for the saves answer when the copy is exactly known.
+    /// What is held about the copy Play starts for `game`, and its save
+    /// folders as a label for the saves answer. Only the copy's own save
+    /// folders are used, never its settings folder, and only while Play's
+    /// current route is still a candidate (`current`). No folders named
+    /// means no label: every place then says it cannot tell.
     fn play_copy(
         &self,
         game: i64,
+        current: bool,
     ) -> (
         archivefs_core::wizzy_saves::PlayCopy,
         Vec<archivefs_core::save_library::by_game::InstallationLabel>,
@@ -350,24 +358,26 @@ impl EmuBox {
         use archivefs_core::launch::play_installation::{PlayInstallation, SaveFoldersState};
         use archivefs_core::wizzy_saves::PlayCopy;
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.key.as_ref().map(|key| key.game) != Some(game) {
+        if !current || state.key.as_ref().map(|key| key.game) != Some(game) {
             return (PlayCopy::Unknown, Vec::new());
         }
         match &state.result {
             Some(PlayInstallation::Exact(facts)) => {
-                let mut folders = vec![facts.settings_folder.clone()];
-                folders.extend(facts.save_folders.iter().map(|f| f.path.clone()));
-                let label = archivefs_core::save_library::by_game::InstallationLabel {
-                    emulator: facts.emulator.clone(),
-                    display_name: facts.display_name.clone(),
-                    folders,
-                    play_uses: true,
+                let labels = if state.play_folders.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![archivefs_core::save_library::by_game::InstallationLabel {
+                        emulator: facts.emulator.clone(),
+                        display_name: archivefs_core::wizzy_emulator::short_name(facts),
+                        folders: state.play_folders.clone(),
+                        play_uses: true,
+                    }]
                 };
                 let copy = match &facts.save_folders_state {
                     SaveFoldersState::Known => PlayCopy::Known,
                     SaveFoldersState::CannotTell(reason) => PlayCopy::FoldersUnsure(reason.clone()),
                 };
-                (copy, vec![label])
+                (copy, labels)
             }
             _ => (PlayCopy::Unknown, Vec::new()),
         }
@@ -379,6 +389,7 @@ impl EmuBox {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.key = None;
         state.result = None;
+        state.play_folders.clear();
         state.since = None;
     }
 }
@@ -391,6 +402,23 @@ impl Drop for LookGuard {
         let mut state = (self.0).0.lock().unwrap_or_else(|e| e.into_inner());
         state.busy = false;
     }
+}
+
+/// Each save folder as named and, when it differs, as resolved (a symlinked
+/// folder is found under either). Blocking: worker threads only.
+fn resolved_save_folders(
+    folders: &[archivefs_core::launch::play_installation::SaveFolder],
+) -> Vec<std::path::PathBuf> {
+    let mut all = Vec::new();
+    for folder in folders {
+        all.push(folder.path.clone());
+        if let Ok(real) = std::fs::canonicalize(&folder.path) {
+            if real != folder.path {
+                all.push(real);
+            }
+        }
+    }
+    all
 }
 
 fn emu_id() -> egui::Id {
@@ -463,6 +491,7 @@ fn emulator_for(
             if state.key.as_ref() != Some(&want) {
                 state.key = Some(want);
                 state.result = None;
+                state.play_folders.clear();
                 state.since = Some(std::time::Instant::now());
             }
             if state.result.is_none() && !state.busy {
@@ -474,9 +503,17 @@ fn emulator_for(
                     let answer = asked
                         .as_ref()
                         .map(|key| installation_for_play(&key.candidate));
+                    // Resolve the save folders here, on the worker, never while drawing.
+                    let folders = match &answer {
+                        Some(PlayInstallation::Exact(facts)) => {
+                            resolved_save_folders(&facts.save_folders)
+                        }
+                        _ => Vec::new(),
+                    };
                     let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     if state.key == asked {
                         state.result = answer;
+                        state.play_folders = folders;
                     }
                     drop(state);
                     ctx.request_repaint();
@@ -1060,7 +1097,13 @@ impl App {
                                 ui.separator();
                                 ui.strong("Where are my saves?");
                                 // Held data only: nothing is read from the Ask page.
-                                let (copy, labels) = emu_box.play_copy(game);
+                                let (copy, labels) = emu_box.play_copy(
+                                    game,
+                                    matches!(
+                                        source,
+                                        super::native_workflows::PlaySource::Candidate { .. }
+                                    ),
+                                );
                                 let held_saves =
                                     self.tools.save_manager.where_are_saves(game, &labels);
                                 let saves = archivefs_core::wizzy_saves::saves_text(
@@ -1236,6 +1279,24 @@ mod tests {
             play_source_from(&summary, &input, None),
             PlaySource::Card { .. }
         ));
+    }
+
+    #[test]
+    fn a_symlinked_save_folder_is_found_under_its_name_and_its_target() {
+        use archivefs_core::launch::play_installation::{SaveFolder, SaveFolderKind};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let all = resolved_save_folders(&[SaveFolder {
+            kind: SaveFolderKind::MemoryCards,
+            path: link.clone(),
+        }]);
+        assert!(all.contains(&link));
+        assert!(all.contains(&std::fs::canonicalize(&real).unwrap()));
+        // No folders named (PCSX2 today): nothing to label with.
+        assert!(resolved_save_folders(&[]).is_empty());
     }
 
     #[test]
