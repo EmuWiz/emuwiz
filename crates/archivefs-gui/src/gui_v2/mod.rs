@@ -3749,9 +3749,19 @@ impl eframe::App for App {
         }
         self.mods.poll();
         copy_button::deliver_pending(ui.ctx());
-        if let Some(game) = self.cheats_centre.known.take_open_cheats() {
-            self.cheats_centre.pick(game);
-            self.go(Route::Section(Section::CheatsMods));
+        // The Museum's cheat-list card: straight to this game's codes in
+        // Cheats & Mods (the route the Cheats Centre's "Find codes" card
+        // takes), or to Cheats & Mods itself where the list is downloaded.
+        if let Some((game, has_codes)) = self.cheats_centre.known.take_open_cheats() {
+            self.mods.select_cheats();
+            self.go(if has_codes {
+                Route::Task {
+                    section: Section::Mods,
+                    game,
+                }
+            } else {
+                Route::Section(Section::Mods)
+            });
         }
         // Follow the running Flycast launch's listener (set when it starts,
         // cleared when the game closes).

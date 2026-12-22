@@ -11,16 +11,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::patch_manager::{
     CheatCandidateArchive, CheatCandidateEvidenceKind, CheatCandidateOptions,
-    build_cheat_candidates, default_cheat_source_cache_root, inspect_retroarch_cheat_source,
-    load_cheat_catalogue_snapshot, trusted_retroarch_cheat_sources,
+    CheatCatalogueSnapshot, build_cheat_candidates, default_cheat_source_cache_root,
+    inspect_retroarch_cheat_source, load_cheat_catalogue_snapshot, trusted_retroarch_cheat_sources,
 };
 use eframe::egui;
 
 use super::library::Game;
+use crate::ui::page_kit as kit;
 
 /// What the installed list says about one game.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,10 +33,9 @@ pub(super) enum Lead {
     Unreadable,
     /// A list is installed and has nothing for this game.
     NoMatch,
-    /// A list is installed and has `sets` file(s) with `cheats` codes for it.
+    /// A list is installed and has `sets` file(s) that may fit this game.
     Found {
         sets: usize,
-        cheats: usize,
         /// A set declares this game's own fingerprint. Never true for a name match.
         exact: bool,
         /// The list of matches hit its size limit, so there may be more.
@@ -42,38 +43,51 @@ pub(super) enum Lead {
     },
 }
 
-/// The words shown for `lead`. Never says a code works.
+/// The one plain sentence shown for `lead`. Never says a code works.
 pub(super) fn lead_line(lead: &Lead) -> String {
     match lead {
-        Lead::NoList => "A public list of cheat codes (libretro, CC BY-SA 4.0) can be downloaded in Cheats & Mods. Until it is, EmuWiz cannot say whether it has codes for this game.".to_string(),
-        Lead::Unreadable => "The public cheat list (libretro, CC BY-SA 4.0) is installed but could not be read, so EmuWiz cannot say whether it has codes for this game. Check it in Cheats & Mods.".to_string(),
-        Lead::NoMatch => "The installed public cheat list (libretro, CC BY-SA 4.0) has no codes for this game.".to_string(),
-        Lead::Found { sets, cheats, exact, at_least } => format!(
-            "Untested lead: the public cheat list (libretro, CC BY-SA 4.0) has {}{cheats} code{} for this game in {}{sets} file{}. Not tested by EmuWiz.{}",
-            if *at_least { "at least " } else { "" },
-            if *cheats == 1 && !*at_least { "" } else { "s" },
-            if *at_least { "at least " } else { "" },
+        Lead::NoList => "EmuWiz has not downloaded the public cheat list yet, so it cannot say whether it has codes for this game.".to_string(),
+        Lead::Unreadable => "The public cheat list is installed but could not be read, so EmuWiz cannot say whether it has codes for this game.".to_string(),
+        Lead::NoMatch => "The public cheat list has no codes for this game.".to_string(),
+        Lead::Found { sets, at_least, .. } => format!(
+            "{}{sets} cheat file{} in the public list may fit this game. EmuWiz hasn't tested them.",
+            if *at_least { "At least " } else { "" },
             if *sets == 1 && !*at_least { "" } else { "s" },
-            if *exact {
-                " The file names this game's own fingerprint."
-            } else {
-                " Matched by name and system only, so it may differ per version."
-            }
         ),
+    }
+}
+
+/// The button's label for `lead`.
+pub(super) fn lead_button(lead: &Lead) -> &'static str {
+    match lead {
+        Lead::Found { .. } => "See the codes",
+        Lead::NoList => "Download the list",
+        Lead::NoMatch | Lead::Unreadable => "Open Cheats & Mods",
+    }
+}
+
+/// Under Details: how well the list matched this game.
+pub(super) fn lead_details(lead: &Lead) -> String {
+    match lead {
+        Lead::Found { exact, .. } => if *exact {
+            "A file names this game's own fingerprint."
+        } else {
+            "Matched by name and system only, so a code may differ per version of the game."
+        }
+        .to_string(),
+        _ => "Looking this up reads the list on this computer; nothing is downloaded or changed."
+            .to_string(),
     }
 }
 
 /// Looks the game up in the catalogue folder `catalogue_root`. Read-only.
 pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) -> Lead {
-    let snapshot =
-        load_cheat_catalogue_snapshot(&HostReadOnlyFilesystem, "trusted-catalogue", catalogue_root);
+    let snapshot = snapshot_of(catalogue_root);
     let list = build_cheat_candidates(&snapshot, archive, &CheatCandidateOptions::default());
     let mut sets = 0;
-    let mut cheats = 0;
     let mut exact = false;
     for candidate in list.candidates.iter().filter(|c| c.manually_selectable) {
         sets += 1;
-        cheats += candidate.cheat_count;
         exact |= candidate.evidence.iter().any(|e| {
             matches!(
                 e.kind,
@@ -87,11 +101,31 @@ pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) ->
     } else {
         Lead::Found {
             sets,
-            cheats,
             exact,
             at_least: list.truncated,
         }
     }
+}
+
+/// The parsed catalogue, kept for as long as the list is the same. A list
+/// update is a new snapshot folder, so a different path loads afresh; every
+/// game page after the first reuses this instead of reading the whole list.
+fn snapshot_of(catalogue_root: &Path) -> Arc<CheatCatalogueSnapshot> {
+    static KEPT: Mutex<Option<(PathBuf, Arc<CheatCatalogueSnapshot>)>> = Mutex::new(None);
+    // Held while loading so two game pages never both read the whole list.
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((root, snapshot)) = kept.as_ref()
+        && root == catalogue_root
+    {
+        return snapshot.clone();
+    }
+    let snapshot = Arc::new(load_cheat_catalogue_snapshot(
+        &HostReadOnlyFilesystem,
+        "trusted-catalogue",
+        catalogue_root,
+    ));
+    *kept = Some((catalogue_root.to_path_buf(), snapshot.clone()));
+    snapshot
 }
 
 /// Finds the installed catalogue under `cache_root` and looks the game up.
@@ -136,7 +170,8 @@ fn archive_for(game: &Game) -> CheatCandidateArchive {
 pub(super) struct UntestedLeads {
     known: HashMap<i64, Lead>,
     asking: HashMap<i64, Receiver<Lead>>,
-    open_cheats: Option<i64>,
+    /// The game whose button was pressed, and whether to open at its codes.
+    open_cheats: Option<(i64, bool)>,
     cache_root: Option<PathBuf>,
 }
 
@@ -147,8 +182,8 @@ impl UntestedLeads {
         self.asking.clear();
     }
 
-    /// The game whose "Open in Cheats" was pressed, once.
-    pub(super) fn take_open_cheats(&mut self) -> Option<i64> {
+    /// The game whose button was pressed and whether the list has its codes, once.
+    pub(super) fn take_open_cheats(&mut self) -> Option<(i64, bool)> {
         self.open_cheats.take()
     }
 
@@ -196,15 +231,23 @@ impl UntestedLeads {
             }
             Some(lead) => {
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(lead_line(lead));
-                    let label = match lead {
-                        Lead::Found { .. } => "Open in Cheats",
-                        _ => "Open Cheats & Mods",
-                    };
-                    if ui.button(label).clicked() {
-                        self.open_cheats = Some(id);
-                    }
+                kit::card_frame(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(lead_line(lead));
+                        if kit::secondary_button(ui, lead_button(lead)).clicked() {
+                            self.open_cheats = Some((id, matches!(lead, Lead::Found { .. })));
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("Source: libretro cheat database, CC BY-SA 4.0.")
+                            .size(kit::SMALL)
+                            .weak(),
+                    );
+                    egui::CollapsingHeader::new("Details")
+                        .id_salt(("untested_leads_details", id))
+                        .show(ui, |ui| {
+                            ui.label(lead_details(lead));
+                        });
                 });
             }
         }
