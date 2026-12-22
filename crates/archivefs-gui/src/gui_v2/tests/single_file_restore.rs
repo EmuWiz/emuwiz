@@ -931,7 +931,6 @@ fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_
         "Copy the save to a drive in this computer first",
         "Copy this save to this computer",
         "Advanced details",
-        "Preview restore",
     ] {
         assert!(has(&strings, expected), "missing {expected}: {strings:?}");
     }
@@ -941,8 +940,14 @@ fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_
             .any(|line| line.to_lowercase().contains("close it")),
         "{strings:?}"
     );
+    // The button itself is shown (not just the help sentence naming it).
+    let output = game_page(&context, &mut app);
+    assert!(
+        !super::text_bounds(&output, "Preview restore…").is_empty(),
+        "{strings:?}"
+    );
     // The disabled Preview restore starts nothing.
-    click(&context, &mut app, "Preview restore");
+    click(&context, &mut app, "Preview restore…");
     assert!(app.saves_states.single_file.job.is_none());
     assert!(matches!(app.saves_states.single_file.flow, Flow::Idle));
     assert!(!has(&shown(&context, &mut app), "Review this restore"));
