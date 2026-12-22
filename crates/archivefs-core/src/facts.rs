@@ -401,7 +401,14 @@ pub fn grounding(ctx: &PageContext<'_>, question: &str, max: usize) -> Vec<Strin
             let hits = wanted.iter().filter(|w| have.contains(w)).count();
             // One shared word is not a match: two are needed, or no fact is
             // given at all.
-            (hits >= MIN_SHARED_WORDS).then_some((hits, r))
+            // A fact about exactly this game is already narrow, so one shared
+            // word is enough for it; every other fact needs two.
+            let needed = if r.kind.as_deref() == Some("game-specific") {
+                1
+            } else {
+                MIN_SHARED_WORDS
+            };
+            (hits >= needed).then_some((hits, r))
         })
         .collect();
     // Most matching words first; the id keeps equal scores in a fixed order.
