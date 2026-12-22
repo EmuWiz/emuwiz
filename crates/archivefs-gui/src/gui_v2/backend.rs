@@ -390,6 +390,71 @@ impl Command {
     /// command still waiting, though never alongside one (Night Watch S11-04).
     /// They are all small, and a person asking to put something back should
     /// not wait behind a long preview queued earlier.
+    /// The command's name, for the worker's timing line in the log.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Command::ReconcileLibrary { .. } => "ReconcileLibrary",
+            Command::ReconcileHash { .. } => "ReconcileHash",
+            Command::ReconcileSupportCheck { .. } => "ReconcileSupportCheck",
+            Command::Load { .. } => "Load",
+            Command::EnvironmentCheck => "EnvironmentCheck",
+            Command::LoadRommLibrary => "LoadRommLibrary",
+            Command::NativeRomm(..) => "NativeRomm",
+            Command::RommOperation { .. } => "RommOperation",
+            Command::Filter { .. } => "Filter",
+            Command::BuildProblemSummary { .. } => "BuildProblemSummary",
+            Command::Detail { .. } => "Detail",
+            Command::Verify { .. } => "Verify",
+            Command::ScanDuplicates { .. } => "ScanDuplicates",
+            Command::LoadIdentityKnowledge { .. } => "LoadIdentityKnowledge",
+            Command::AssignSystem { .. } => "AssignSystem",
+            Command::FolderSystems { .. } => "FolderSystems",
+            Command::LibraryFolders { .. } => "LibraryFolders",
+            Command::ClearSystem { .. } => "ClearSystem",
+            Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
+            Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
+            Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
+            Command::LoadRepairHistory => "LoadRepairHistory",
+            Command::LooseChecksums { .. } => "LooseChecksums",
+            Command::ZipLooseScan { .. } => "ZipLooseScan",
+            Command::EquivalentScan { .. } => "EquivalentScan",
+            Command::EquivalentApply { .. } => "EquivalentApply",
+            Command::StorageReview { .. } => "StorageReview",
+            Command::Recompress { .. } => "Recompress",
+            Command::RecompressUndo { .. } => "RecompressUndo",
+            Command::MediaSetReview { .. } => "MediaSetReview",
+            Command::DiscLookup { .. } => "DiscLookup",
+            Command::ConfirmDiscOrder { .. } => "ConfirmDiscOrder",
+            Command::RemoveDiscOrder { .. } => "RemoveDiscOrder",
+            Command::MissingPreview => "MissingPreview",
+            Command::MissingGone { .. } => "MissingGone",
+            Command::MissingApply { .. } => "MissingApply",
+            Command::MissingUndo { .. } => "MissingUndo",
+            Command::MissingReceipts => "MissingReceipts",
+            Command::OpenFolder(..) => "OpenFolder",
+            Command::CreateStarterConfig { .. } => "CreateStarterConfig",
+            Command::CreateMountRoot { .. } => "CreateMountRoot",
+            Command::DoctorSummary => "DoctorSummary",
+            Command::OpenDocument { .. } => "OpenDocument",
+            Command::Save(..) => "Save",
+            Command::Restore => "Restore",
+            Command::PlayingLibraryPreview { .. } => "PlayingLibraryPreview",
+            Command::PlayingLibraryApply { .. } => "PlayingLibraryApply",
+            Command::PlayingLibrarySpecial { .. } => "PlayingLibrarySpecial",
+            Command::CanonicalOrganisation { .. } => "CanonicalOrganisation",
+            Command::PersistentStateInventory { .. } => "PersistentStateInventory",
+            Command::SaveSnapshotHistory { .. } => "SaveSnapshotHistory",
+            Command::CreateSaveSnapshot { .. } => "CreateSaveSnapshot",
+            Command::CardRestore(..) => "CardRestore",
+            Command::SaveTracking(..) => "SaveTracking",
+            Command::SingleFileRestore(..) => "SingleFileRestore",
+            Command::XboxSaves(..) => "XboxSaves",
+            Command::SaveLocalCopy { .. } => "SaveLocalCopy",
+            #[cfg(test)]
+            Command::Block(..) => "Block",
+        }
+    }
+
     pub(super) fn is_recovery(&self) -> bool {
         matches!(
             self,
@@ -595,6 +660,9 @@ impl Queues {
             .pop_front()
             .or_else(|| self.ordinary.pop_front())
     }
+    fn waiting(&self) -> usize {
+        self.recovery.len() + self.ordinary.len()
+    }
 }
 
 pub(super) struct Backend {
@@ -722,6 +790,14 @@ impl Backend {
                     break;
                 }
                 context.request_repaint();
+                // What the worker does and for how long: a page waiting for
+                // its answer waits for everything queued before it.
+                let label = command.label();
+                let began = std::time::Instant::now();
+                let behind = worker_queues
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .waiting();
                 // It can read for a long time and needs nothing the other commands
                 // change, so browsing and searching do not wait behind it.
                 if matches!(
@@ -771,6 +847,10 @@ impl Backend {
                     execute(id, command, &answers)
                 }))
                 .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
+                log::debug!(
+                    "Background worker: {label} took {} ms ({behind} more waiting)",
+                    began.elapsed().as_millis()
+                );
                 if answers.send(Event::Finished { id, outcome }).is_err() {
                     break;
                 }

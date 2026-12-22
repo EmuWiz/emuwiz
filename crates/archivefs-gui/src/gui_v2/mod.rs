@@ -548,6 +548,8 @@ pub(super) struct App {
     rename_rule: rename_by_rule::RuleState,
     filter_generation: u64,
     filter_inflight: bool,
+    /// When the filter in flight was sent (for the timing line in the log).
+    filter_sent: Option<Instant>,
     big_picture: Option<Box<big_picture::BigPicture>>,
     pad_shell: Option<Box<pad_shell::PadShell>>,
     filter_dirty: Option<Instant>,
@@ -763,6 +765,7 @@ impl App {
             rename_rule: Default::default(),
             filter_generation: 0,
             filter_inflight: false,
+            filter_sent: None,
             big_picture: None,
             pad_shell: None,
             filter_dirty: None,
@@ -3086,6 +3089,13 @@ impl App {
                                     generation,
                                 } => {
                                     self.filter_inflight = false;
+                                    if let Some(sent) = self.filter_sent.take() {
+                                        log::debug!(
+                                            "Game list: filter answered after {} ms ({} games)",
+                                            sent.elapsed().as_millis(),
+                                            indices.len()
+                                        );
+                                    }
                                     if generation == self.filter_generation {
                                         self.indices = indices;
                                         self.drop_selection_the_list_no_longer_has();
@@ -3491,6 +3501,7 @@ impl App {
         {
             self.filter_dirty = None;
             self.filter_inflight = true;
+            self.filter_sent = Some(Instant::now());
             self.send(
                 0,
                 Command::Filter {

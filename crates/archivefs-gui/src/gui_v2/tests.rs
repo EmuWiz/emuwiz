@@ -117,6 +117,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
+        filter_sent: None,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,
