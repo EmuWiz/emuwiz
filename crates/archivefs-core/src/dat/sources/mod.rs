@@ -303,6 +303,9 @@ pub struct DatSourceHealth {
     /// The catalogue header this validation read, for recognising which
     /// system the catalogue describes. File sources only.
     pub header: Option<RecordedDatHeader>,
+    /// Whether any entry has a checksum game files can be compared with.
+    /// `None` for a record written before this was kept.
+    pub comparable_checksums: Option<bool>,
 }
 
 /// The header `<name>` and parsed ecosystem one validation read from a DAT

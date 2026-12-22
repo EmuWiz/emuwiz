@@ -3,19 +3,37 @@
 //! removed. Kept for this session. Pack updates have their own Undo.
 use super::*;
 
+/// What a list is used as: its system, file and name.
+type Used = (Option<String>, PathBuf, String);
+
 /// One catalogue as it was before the last such change.
 #[derive(Debug, Clone)]
 pub(super) struct PutBack {
     before: DatSourceEntry,
-    /// Its system and file right after the change; `None` when removed. The
-    /// offer stands only while that is still so.
-    after: Option<(Option<String>, PathBuf)>,
+    /// How it was used right after the change; `None` when removed. The offer
+    /// stands only while that is still so.
+    after: Option<Used>,
 }
 
-fn state_of(registry: &DatSourceRegistry, id: &str) -> Option<(Option<String>, PathBuf)> {
-    registry
-        .get(id)
-        .map(|entry| (entry.platform.clone(), entry.path.clone()))
+fn state_of(registry: &DatSourceRegistry, id: &str) -> Option<Used> {
+    registry.get(id).map(|entry| {
+        (
+            entry.platform.clone(),
+            entry.path.clone(),
+            entry.display_name.clone(),
+        )
+    })
+}
+
+fn is_no_intro_pack_list(entry: &DatSourceEntry) -> bool {
+    entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
+}
+
+/// Whether the file is readable and still the one its last check saw.
+fn same_file(entry: &DatSourceEntry) -> bool {
+    entry.health.observed_size_bytes.is_some()
+        && std::fs::File::open(&entry.path).is_ok()
+        && !entry.health.is_stale_for(&entry.path, entry.kind)
 }
 
 fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<(), String> {
@@ -24,6 +42,7 @@ fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<
             .add(before.clone())
             .map_err(|error| error.to_string());
     };
+    entry.display_name = before.display_name.clone();
     entry.platform = before.platform.clone();
     entry.platform_recognised_from = before.platform_recognised_from.clone();
     entry.recognition_receipt = before.recognition_receipt.clone();
@@ -40,13 +59,27 @@ fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<
 impl DatSourcesPageState {
     /// Notes what the save from `before` to the present list took away. A
     /// save that took nothing away leaves an earlier offer standing.
+    ///
+    /// A No-Intro pack import or rollback swaps the whole pack, and its ids
+    /// come from positions in the pack, so one can name another system's list
+    /// afterwards. Its lists are never put back one by one: the pack has its
+    /// own rollback.
     pub(super) fn remember_way_back(&mut self, before: &DatSourceRegistry) {
+        let pack_swapped = self.saved.entries().iter().any(|entry| {
+            is_no_intro_pack_list(entry)
+                && !before.entries().iter().any(|old| old.path == entry.path)
+        });
+        if pack_swapped {
+            self.put_back
+                .retain(|item| !is_no_intro_pack_list(&item.before));
+        }
         let lost: Vec<PutBack> = before
             .entries()
             .iter()
+            .filter(|entry| !(pack_swapped && is_no_intro_pack_list(entry)))
             .filter_map(|entry| {
                 let after = state_of(&self.saved, &entry.id);
-                let kept = after.as_ref().is_some_and(|(platform, path)| {
+                let kept = after.as_ref().is_some_and(|(platform, path, _)| {
                     *path == entry.path && (entry.platform.is_none() || *platform == entry.platform)
                 });
                 (!kept).then(|| PutBack {
@@ -73,7 +106,7 @@ impl DatSourcesPageState {
                 let name = &item.before.display_name;
                 match (&item.after, item.before.platform_display()) {
                     (None, _) => format!("\u{201c}{name}\u{201d} was removed."),
-                    (Some((_, path)), _) if *path != item.before.path => {
+                    (Some((_, path, _)), _) if *path != item.before.path => {
                         format!("\u{201c}{name}\u{201d} now uses another file.")
                     }
                     (Some(_), Some(system)) => {
@@ -102,9 +135,15 @@ impl DatSourcesPageState {
                 return;
             }
         }
+        // A removed list whose file is unchanged keeps its results as they are.
+        let unchanged: Vec<String> = items
+            .iter()
+            .filter(|item| item.after.is_none() && same_file(&item.before))
+            .map(|item| item.before.id.clone())
+            .collect();
         self.action_error = None;
         self.put_back.clear();
-        if self.save_registry(saved) {
+        if self.save_registry(saved, &unchanged) {
             for item in &items {
                 self.validations.remove(&item.before.id);
                 self.diagnostic_groups.remove(&item.before.id);

@@ -157,6 +157,8 @@ pub(crate) struct ValidationSummary {
     /// Readable, but no system's games are checked against it.
     pub(crate) not_used: usize,
     pub(crate) switched_off: usize,
+    /// Readable, but with a change that only counts once it is saved.
+    pub(crate) unsaved: usize,
     pub(crate) attention: Vec<AttentionRow>,
     pub(crate) unused: Vec<AttentionRow>,
 }
@@ -175,6 +177,9 @@ impl ValidationSummary {
         if self.switched_off > 0 {
             line.push_str(&format!(" \u{b7} {} switched off", self.switched_off));
         }
+        if self.unsaved > 0 {
+            line.push_str(&format!(" \u{b7} {} after you save", self.unsaved));
+        }
         line
     }
 }
@@ -187,6 +192,10 @@ pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary
             continue;
         }
         let reason = match row.health_state {
+            DatHealthState::Valid | DatHealthState::ValidWithWarnings if row.use_unsaved => {
+                summary.unsaved += 1;
+                continue;
+            }
             DatHealthState::Valid | DatHealthState::ValidWithWarnings => {
                 let reason = match &row.catalogue_use {
                     CatalogueUse::InUse => {
@@ -212,6 +221,7 @@ pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary
                     CatalogueUse::NoSystem => "No system is set. Find it in the catalogue list \
                          below and press \u{201c}Choose its system\u{2026}\u{201d}"
                         .to_string(),
+                    CatalogueUse::NoChecksums => NO_CHECKSUMS.trim_end_matches('.').to_string(),
                     CatalogueUse::Refused { says } => format!(
                         "It can\u{2019}t be used for {}: the catalogue says {says}",
                         row.platform_display.as_deref().unwrap_or("its system"),

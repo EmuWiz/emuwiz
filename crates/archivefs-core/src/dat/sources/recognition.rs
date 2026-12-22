@@ -23,6 +23,7 @@ use super::{
     RecognitionReceipt,
 };
 use crate::dat::catalogue_recognition::{CatalogueRecognition, recognise_catalogue, same_platform};
+use crate::dat::model::DatEcosystem;
 
 /// How far recognition got for one catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +91,10 @@ pub struct RecognitionRow {
     /// Who set the system, as saved.
     pub origin: PlatformProvenance,
     pub group: RecognitionGroup,
+    /// It has no checksum game files can be compared with, so it verifies
+    /// nothing. Never set for arcade lists, which have their own check, nor
+    /// for a list last checked before this was recorded.
+    pub no_checksums: bool,
 }
 
 /// Recognition for one catalogue from its last validation, without reading
@@ -204,6 +209,11 @@ pub fn recognition_rows(registry: &DatSourceRegistry) -> Vec<RecognitionRow> {
                 assigned_by_recognition: assigned_by_recognition(entry),
                 origin: entry.platform_provenance(),
                 group: group(entry, &state),
+                no_checksums: entry.health.comparable_checksums == Some(false)
+                    && !matches!(
+                        entry.health.current_header().and_then(|h| h.ecosystem),
+                        Some(DatEcosystem::MAMEArcade | DatEcosystem::FBNeo)
+                    ),
                 state,
             }
         })
@@ -231,6 +241,8 @@ pub enum CatalogueUse {
     /// A system is set, but the header rules it out: no game is checked
     /// against it. Holds what the header says.
     Refused { says: String },
+    /// A system is set, but no entry has a checksum to compare games with.
+    NoChecksums,
     /// Its file must be checked first.
     NotChecked,
 }
@@ -243,6 +255,7 @@ impl RecognitionRow {
         match self.group {
             // A folder is read as a whole; it is never one system's list.
             _ if self.state == RecognitionState::Folder => CatalogueUse::NoSystem,
+            RecognitionGroup::AlreadySet if self.no_checksums => CatalogueUse::NoChecksums,
             RecognitionGroup::AlreadySet => CatalogueUse::InUse,
             RecognitionGroup::NeedsCheck => CatalogueUse::NotChecked,
             RecognitionGroup::Conflict => CatalogueUse::Refused {

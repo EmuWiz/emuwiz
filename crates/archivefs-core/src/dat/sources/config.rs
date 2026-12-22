@@ -167,6 +167,10 @@ pub struct DatSourceConfigEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_header_observed: Option<String>,
 
+    /// `false` when no entry has a checksum game files can be compared with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_comparable_checksums: Option<bool>,
+
     /// Keys inside this entry that a newer build wrote.
     #[serde(flatten)]
     pub unknown_fields: toml::Table,
@@ -236,6 +240,7 @@ impl DatSourceConfigEntry {
                         ecosystem: self.health_header_ecosystem,
                         observed,
                     }),
+                comparable_checksums: self.health_comparable_checksums,
             },
             unknown_fields: self.unknown_fields,
         }
@@ -293,6 +298,7 @@ impl DatSourceConfigEntry {
                 .header
                 .as_ref()
                 .map(|header| header.observed.clone()),
+            health_comparable_checksums: entry.health.comparable_checksums,
             unknown_fields: entry.unknown_fields.clone(),
         }
     }

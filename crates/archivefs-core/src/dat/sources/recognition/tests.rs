@@ -1590,3 +1590,53 @@ fn a_catalogue_changed_since_its_check_is_not_set_by_itself() {
     assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
     assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
 }
+
+/// The game check refuses a list with no MD5 or SHA-1 for a game file, so the
+/// page must not call it in use.
+#[test]
+fn a_list_without_comparable_checksums_is_not_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    for (rom, in_use) in [
+        (
+            r#"name="g.gb" sha1="a94a8fe5ccb19ba61c4c0873d391e987982fbbd3""#,
+            true,
+        ),
+        (r#"name="g.gb" crc="0c7e7fd8""#, false),
+        (
+            r#"name="g" sha1="a94a8fe5ccb19ba61c4c0873d391e987982fbbd3""#,
+            false,
+        ),
+    ] {
+        let path = dir.path().join("gb.dat");
+        std::fs::write(
+            &path,
+            format!(
+                "<datafile><header><name>Nintendo - Game Boy</name><version>1</version></header>\
+                 <game name=\"G\"><rom size=\"4\" {rom}/></game></datafile>"
+            ),
+        )
+        .unwrap();
+        let mut entry =
+            DatSourceEntry::new("gb".into(), "gb".into(), path.clone(), DatSourceKind::File);
+        entry.set_platform_by_person(Some("Game Boy".into()));
+        let (report, _) = crate::dat::sources::validate_dat_source(
+            &entry,
+            crate::dat::limits::DatLimits::default(),
+        );
+        entry.health = report.to_health(&path, DatSourceKind::File);
+        let mut registry = DatSourceRegistry::new();
+        registry.add(entry).unwrap();
+        // The answer is kept with the settings.
+        let (registry, _) = DatSourceRegistry::from_config(&registry.to_config());
+        let expected = if in_use {
+            CatalogueUse::InUse
+        } else {
+            CatalogueUse::NoChecksums
+        };
+        assert_eq!(
+            recognition_rows(&registry)[0].catalogue_use(),
+            expected,
+            "{rom}"
+        );
+    }
+}

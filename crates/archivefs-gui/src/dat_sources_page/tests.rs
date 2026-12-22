@@ -148,6 +148,7 @@ fn row_for_visibility(
         current_file_missing_or_invalid: false,
         mame_replacement_checking: false,
         mame_replacement_candidate: None,
+        ..Default::default()
     }
 }
 
@@ -1290,6 +1291,146 @@ fn a_cleared_or_removed_list_can_be_put_back_on_the_page() {
     assert!(page.view().put_back.is_empty());
 }
 
+/// The settings file was changed by something else: nothing is written over
+/// it, and the way back is not lost.
+#[test]
+fn putting_back_never_overwrites_settings_changed_elsewhere() {
+    let fixture = Fixture::new();
+    let dat = fixture.write("no-intro.dat", LOGIQX);
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
+    run_to_completion(&mut page);
+    let id = "no-intro".to_string();
+    page.apply(DatSourcesPageAction::Remove { id: id.clone() });
+    page.apply(DatSourcesPageAction::Save);
+    let mut elsewhere = std::fs::read_to_string(&fixture.config_path).unwrap();
+    elsewhere.push_str("\n# changed elsewhere\n");
+    std::fs::write(&fixture.config_path, &elsewhere).unwrap();
+
+    page.apply(DatSourcesPageAction::PutBackCatalogues);
+    assert!(matches!(page.save_state, DatSaveState::Failed(_)));
+    assert_eq!(
+        std::fs::read_to_string(&fixture.config_path).unwrap(),
+        elsewhere
+    );
+    assert!(page.saved.get(&id).is_none() && page.draft.get(&id).is_none());
+    assert_eq!(page.view().put_back.len(), 1, "still offered");
+
+    page.apply(DatSourcesPageAction::ReloadSetup);
+    page.apply(DatSourcesPageAction::PutBackCatalogues);
+    assert!(page.saved.get(&id).is_some());
+}
+
+/// Results stay current when a removed list returns with the same file, and
+/// are looked at again when that file has changed or cannot be read.
+#[test]
+fn a_removed_list_put_back_keeps_its_results_only_with_the_same_file() {
+    for (what, change, stale) in [
+        ("same file", None, 0),
+        ("changed file", Some(true), 1),
+        ("missing file", Some(false), 1),
+    ] {
+        let fixture = Fixture::new();
+        let dat = fixture.write("no-intro.dat", LOGIQX);
+        let database = fixture.root.join("library.sqlite3");
+        archivefs_core::Database::open_or_create(&database).unwrap();
+        let mut page = fixture.page();
+        page.database_path = Some(database.clone());
+        page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat.clone() });
+        run_to_completion(&mut page);
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute(
+                "INSERT INTO dat_set_audit_results (archive_id, archive_path, source_id, \
+                 game_name, platform, set_state_json, dependency_state_json, audited_at, stale, \
+                 exhaustive) VALUES (NULL, x'31', 'no-intro', 'game', 'Game Boy', \
+                 '\"complete\"', '\"satisfied\"', 'now', 0, 1)",
+                [],
+            )
+            .unwrap();
+        page.apply(DatSourcesPageAction::Remove {
+            id: "no-intro".into(),
+        });
+        page.apply(DatSourcesPageAction::Save);
+        match change {
+            Some(true) => std::fs::write(&dat, format!("{LOGIQX}\n")).unwrap(),
+            Some(false) => std::fs::remove_file(&dat).unwrap(),
+            None => {}
+        }
+        page.apply(DatSourcesPageAction::PutBackCatalogues);
+        assert!(page.saved.get("no-intro").is_some(), "{what}");
+        let marked: i64 = connection
+            .query_row("SELECT stale FROM dat_set_audit_results", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(marked, stale, "{what}");
+    }
+}
+
+/// Pack ids come from positions in the pack, so putting one list back after
+/// the pack was swapped could mix two packs.
+#[test]
+fn a_no_intro_pack_import_or_rollback_offers_no_list_by_list_way_back() {
+    use archivefs_core::identity_source::managed_snapshot::VerificationFreshness;
+    use archivefs_core::identity_source::no_intro::{
+        NoIntroPackActivationReport, NoIntroPackImportReport, NoIntroPackImportStatus,
+        import_no_intro_dat,
+    };
+    let fixture = Fixture::new();
+    let pack = |folder: &str, systems: &[&str]| NoIntroPackActivationReport {
+        import: NoIntroPackImportReport {
+            status: NoIntroPackImportStatus::Updated,
+            pack_sha256: "0".repeat(64),
+            snapshot_path: fixture.root.join(folder),
+            accepted: systems
+                .iter()
+                .enumerate()
+                .map(|(at, system)| {
+                    let path = fixture.write(
+                        &format!("{folder}/{at}.dat"),
+                        &LOGIQX
+                            .replace("Test No-Intro Collection", system)
+                            .replace("</header>", "<author>No-Intro</author></header>"),
+                    );
+                    import_no_intro_dat(&path).unwrap()
+                })
+                .collect(),
+            rejected: Vec::new(),
+        },
+        verification: VerificationFreshness::NeedsRecheck,
+    };
+    let mut page = fixture.page();
+    let first = pack("first", &["Nintendo - Game Boy", "Sega - Game Gear"]);
+    page.finish_no_intro_activation(Ok(first.clone()));
+    run_to_completion(&mut page);
+    assert_eq!(page.saved.entries().len(), 2);
+
+    // One pack list removed by hand is offered, until the pack is swapped.
+    let id = page.saved.entries()[1].id.clone();
+    page.apply(DatSourcesPageAction::Remove { id });
+    page.apply(DatSourcesPageAction::Save);
+    assert_eq!(page.view().put_back.len(), 1);
+
+    page.finish_no_intro_activation(Ok(pack("second", &["Nintendo - Game Boy Color"])));
+    run_to_completion(&mut page);
+    assert_eq!(page.saved.entries().len(), 1);
+    assert_eq!(
+        page.view().put_back,
+        Vec::<String>::new(),
+        "after an import"
+    );
+
+    page.finish_no_intro_rollback(Ok(first));
+    run_to_completion(&mut page);
+    assert_eq!(page.saved.entries().len(), 2);
+    assert_eq!(
+        page.view().put_back,
+        Vec::<String>::new(),
+        "after a rollback"
+    );
+}
+
 #[test]
 fn a_hand_imported_dat_that_fails_its_check_is_not_saved() {
     let fixture = Fixture::new();
@@ -2310,6 +2451,7 @@ fn page_with_report(
         formats: vec!["Logiqx XML".to_string()],
         path_refusal: None,
         parsed_observation: None,
+        comparable_checksums: None,
     };
     page.validations.insert(id.clone(), report.clone());
     if let Some(entry) = page.draft.get_mut(&id) {
@@ -3067,6 +3209,7 @@ fn expanding_a_group_on_one_source_does_not_open_the_same_group_on_another() {
             formats: vec!["Logiqx XML".to_string()],
             path_refusal: None,
             parsed_observation: None,
+            comparable_checksums: None,
         };
         page.validations.insert(id, report);
         pages.push(page);
@@ -9506,6 +9649,7 @@ mod persist_expected_inventory {
             formats: vec!["Logiqx XML".to_string()],
             path_refusal: None,
             parsed_observation: None,
+            comparable_checksums: None,
         }
     }
 

@@ -276,6 +276,9 @@ pub(crate) struct DatSourceRowView {
     pub(crate) mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Whether the library's games are checked against it, and why not.
     pub(crate) catalogue_use: CatalogueUse,
+    /// `catalogue_use` is what it will be after Save: the list, its file, its
+    /// system or its switch has an unsaved change.
+    pub(crate) use_unsaved: bool,
 }
 
 impl Default for DatSourceRowView {
@@ -311,6 +314,7 @@ impl Default for DatSourceRowView {
             mame_replacement_checking: false,
             mame_replacement_candidate: None,
             catalogue_use: CatalogueUse::default(),
+            use_unsaved: false,
         }
     }
 }
@@ -558,7 +562,7 @@ impl DatSourceRowView {
         ) && !self.health_stale
             && matches!(
                 self.catalogue_use,
-                CatalogueUse::NoSystem | CatalogueUse::Refused { .. }
+                CatalogueUse::NoSystem | CatalogueUse::Refused { .. } | CatalogueUse::NoChecksums
             )
     }
 
@@ -6030,7 +6034,12 @@ impl DatSourcesPageState {
                 return;
             }
         };
-        match rollback_no_intro_pack_at(&root) {
+        let result = rollback_no_intro_pack_at(&root).map_err(|error| error.to_string());
+        self.finish_no_intro_rollback(result);
+    }
+
+    fn finish_no_intro_rollback(&mut self, result: Result<NoIntroPackActivationReport, String>) {
+        match result {
             Ok(report) => {
                 self.no_intro_import_status = Some(report.import.status);
                 self.start_no_intro_check();
@@ -6077,7 +6086,7 @@ impl DatSourcesPageState {
                 }
                 self.save();
             }
-            Err(error) => self.no_intro_action_error = Some(error.to_string()),
+            Err(error) => self.no_intro_action_error = Some(error),
         }
     }
 
@@ -7233,12 +7242,13 @@ impl DatSourcesPageState {
             );
             return;
         }
-        self.save_registry(self.draft.clone());
+        self.save_registry(self.draft.clone(), &[]);
     }
 
     /// Saves `next` as the catalogue list, marks the results of the lists it
-    /// changes for another look, and says whether it was saved.
-    fn save_registry(&mut self, next: DatSourceRegistry) -> bool {
+    /// changes for another look, and says whether it was saved. `same_file`
+    /// names lists returning with exactly the file their results came from.
+    fn save_registry(&mut self, next: DatSourceRegistry, same_file: &[String]) -> bool {
         let stale_sources = next
             .entries()
             .iter()
@@ -7247,7 +7257,7 @@ impl DatSourcesPageState {
                     .saved
                     .get(&after.id)
                     .map(|before| source_requires_dat_identity_stale_mark(before, after))
-                    .unwrap_or(true);
+                    .unwrap_or_else(|| !same_file.contains(&after.id));
                 should_stale.then_some(after.id.clone())
             })
             .collect::<Vec<_>>();
@@ -9185,6 +9195,10 @@ impl DatSourcesPageState {
                 .cloned(),
             // Filled in by the page view, from the recognition it shows.
             catalogue_use: CatalogueUse::default(),
+            use_unsaved: saved.is_none_or(|saved| {
+                (saved.enabled, &saved.path, &saved.platform)
+                    != (entry.enabled, &entry.path, &entry.platform)
+            }),
         }
     }
 
@@ -13435,7 +13449,7 @@ fn show_toolbar(
         {
             ui.add_space(6.0);
             ui.push_id("last_import", |ui| {
-                if row.catalogue_use == CatalogueUse::InUse && !row.changed {
+                if row.catalogue_use == CatalogueUse::InUse && !row.use_unsaved {
                     ui.label(format!(
                         "\u{201c}{}\u{201d} is now used for {}.",
                         row.display_name,
@@ -13911,6 +13925,10 @@ fn show_mame_replacement_candidate(
 /// and no game is checked against it.
 pub(crate) const NOT_USED_YET: &str = "Readable, not used yet";
 
+/// For a list the game check cannot use whatever system it is given.
+const NO_CHECKSUMS: &str =
+    "EmuWiz can\u{2019}t check games against it: it has no MD5 or SHA-1 checksums for game files.";
+
 fn health_label(row: &DatSourceRowView) -> String {
     if row.readable_but_unused() {
         return NOT_USED_YET.to_string();
@@ -14211,6 +14229,10 @@ fn show_platform_control(
                 row.platform_display.as_deref().unwrap_or("this system"),
             ),
         );
+    }
+
+    if row.catalogue_use == CatalogueUse::NoChecksums {
+        ui.colored_label(widgets::StatusTone::Warning.color(ui), NO_CHECKSUMS);
     }
 
     if !is_open || action.is_some() {

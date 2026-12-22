@@ -188,6 +188,15 @@ fn ext(path: &Path) -> String {
         .unwrap_or("")
         .to_ascii_lowercase()
 }
+/// Whether a game file can be compared with this entry: an ordinary file with
+/// an MD5 or SHA-1. A catalogue with no such entry verifies nothing.
+pub(crate) fn has_comparable_checksum(game: &super::model::DatGameEntry) -> bool {
+    game.roms.iter().any(|r| {
+        r.loadflag.is_none()
+            && (r.md5.is_some() || r.sha1.is_some())
+            && !ext(Path::new(&r.name)).is_empty()
+    })
+}
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -286,11 +295,7 @@ fn catalogue_fits(
             "Use the existing MAME collection health workflow for arcade set verification.".into(),
         );
     }
-    if !parsed.games.iter().flat_map(|g| &g.roms).any(|r| {
-        r.loadflag.is_none()
-            && (r.md5.is_some() || r.sha1.is_some())
-            && !ext(Path::new(&r.name)).is_empty()
-    }) {
+    if !parsed.games.iter().any(has_comparable_checksum) {
         return Err("This catalogue has no supported ROM content hashes. Names, CRC-only, SHA-256-only and disk-only catalogues cannot provide this verification.".into());
     }
     Ok(())

@@ -237,12 +237,17 @@ fn a_catalogue_no_system_uses_is_never_counted_as_in_use() {
             },
         ),
         row("off", CatalogueUse::SwitchedOff),
+        row("no checksums", CatalogueUse::NoChecksums),
+        DatSourceRowView {
+            use_unsaved: true,
+            ..row("not saved yet", CatalogueUse::InUse)
+        },
     ];
     let summary = validation_summary(&rows);
     assert_eq!(
         summary.line(),
         "1 in use \u{b7} 0 in use, with notes \u{b7} 0 need attention \u{b7} 0 not checked yet \
-         \u{b7} 2 imported, not used by any system yet \u{b7} 1 switched off"
+         \u{b7} 3 imported, not used by any system yet \u{b7} 1 switched off \u{b7} 1 after you save"
     );
     assert_eq!(summary.unused[0].name, "no system");
     assert!(summary.unused[0].reason.contains("Choose its system"));

@@ -1328,6 +1328,7 @@ fn bare_config_entry(id: &str, path: &str) -> DatSourceConfigEntry {
         health_header_name: None,
         health_header_ecosystem: None,
         health_header_observed: None,
+        health_comparable_checksums: None,
         unknown_fields: toml::Table::new(),
     }
 }
