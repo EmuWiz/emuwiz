@@ -100,6 +100,33 @@ fn binding_a_running_game_stops_it_for_the_look_and_lets_it_run_again() {
 }
 
 #[test]
+fn binding_a_running_game_with_the_wrong_program_leaves_it_running_and_says_which() {
+    let mut backend = Rpcs3Backend::new(GdbRemote::connect(game()).unwrap(), "TEST00001");
+    backend.probe().unwrap();
+    backend.resume().unwrap();
+    backend.pretend_other_program();
+    let mut w = Rpcs3Work::new(backend, "TEST00001", "build-1");
+    let why = w.write_binding("s1", PROFILE_ID).unwrap_err();
+    assert!(
+        why.contains("not running the game this session started"),
+        "{why}"
+    );
+    assert!(!w.is_paused().unwrap(), "the game runs on");
+}
+
+#[test]
+fn a_lost_reply_during_the_binding_look_ends_with_the_game_told_to_run_and_a_true_message() {
+    let mut backend = Rpcs3Backend::new(GdbRemote::connect(game()).unwrap(), "TEST00001");
+    backend.probe().unwrap();
+    backend.resume().unwrap();
+    let mut w = Rpcs3Work::new(backend, "TEST00001", "build-1");
+    w.backend_mut().stream_mut().lose_reply_to = Some("m10000");
+    let why = w.write_binding("s1", PROFILE_ID).unwrap_err();
+    assert!(why.contains("press Resume"), "{why}");
+    assert!(!w.is_paused().unwrap(), "the game was told to run");
+}
+
+#[test]
 fn only_the_games_memory_big_endian_and_at_most_32_bits_is_changed() {
     let mut w = bound();
     // A stack, memory above the heap, and a gap: outside the allowlist.
@@ -399,5 +426,124 @@ fn live_rpcs3_closed_in_the_middle_gives_a_clear_failure_in_bounded_time() {
             "RPCS3 was never closed"
         );
         std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// How long the look stops the game, and every way out leaves it running,
+/// except a game the player had stopped themself, which stays stopped.
+#[test]
+#[ignore = "needs a sandboxed RPCS3 with a game booting"]
+fn live_rpcs3_the_look_is_short_and_every_way_out_runs_the_game() {
+    use std::os::unix::net::UnixStream;
+    let path = std::env::var("EMUWIZ_RPCS3_GDB").unwrap();
+    let boot: u64 = std::env::var("EMUWIZ_RPCS3_BOOT_SECS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(boot));
+    let stream = UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut b = Rpcs3Backend::new(GdbRemote::connect(stream).unwrap(), "LIVE");
+    b.resume().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    b.probe().unwrap();
+    b.remember_program().unwrap();
+    // 1. How long the stop lasts, 30 looks.
+    let mut ms = Vec::new();
+    for _ in 0..30 {
+        let at = std::time::Instant::now();
+        b.confirm_program().unwrap();
+        ms.push(at.elapsed().as_secs_f64() * 1000.0);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "LOOK-MS min {:.1} median {:.1} max {:.1}",
+        ms[0], ms[15], ms[29]
+    );
+    assert!(!b.is_paused().unwrap(), "runs after the look");
+    // 2. The wrong program: refused, and the game runs on.
+    b.pretend_other_program();
+    assert!(b.confirm_program().is_err());
+    assert!(!b.is_paused().unwrap(), "runs after a wrong program");
+    println!("WRONG-PROGRAM: refused, game runs");
+    // 3. A game stopped through the debugger stays stopped after a look.
+    b.pause().unwrap();
+    b.confirm_program().unwrap_err();
+    assert!(
+        b.is_paused().unwrap(),
+        "it was stopped before and stays stopped"
+    );
+    println!("PAUSED-STAYS-PAUSED: yes (debugger stop)");
+    b.resume().unwrap();
+}
+
+/// EmuWiz dying in the middle of a look: the process stops the game and
+/// exits without letting go. A second test then says what is left.
+#[test]
+#[ignore = "needs a sandboxed RPCS3 with a game booting"]
+fn live_rpcs3_emuwiz_dies_in_the_middle_of_the_look() {
+    use std::os::unix::net::UnixStream;
+    let path = std::env::var("EMUWIZ_RPCS3_GDB").unwrap();
+    let boot: u64 = std::env::var("EMUWIZ_RPCS3_BOOT_SECS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(boot));
+    let stream = UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut b = Rpcs3Backend::new(GdbRemote::connect(stream).unwrap(), "LIVE");
+    b.resume().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    b.probe().unwrap();
+    b.pause().unwrap();
+    println!("STOPPED-THEN-DYING");
+    std::process::abort();
+}
+
+/// After the death above: can EmuWiz connect again, and is the game stopped?
+#[test]
+#[ignore = "needs a sandboxed RPCS3 after the death test"]
+fn live_rpcs3_after_the_death_what_is_left() {
+    use std::os::unix::net::UnixStream;
+    let path = std::env::var("EMUWIZ_RPCS3_GDB").unwrap();
+    let stream = match UnixStream::connect(path) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("AFTER-DEATH: cannot connect at all: {e}");
+            return;
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    match GdbRemote::connect(stream) {
+        Err(e) => println!("AFTER-DEATH: connected but no answer: {e}"),
+        Ok(g) => {
+            let mut b = Rpcs3Backend::new(g, "LIVE");
+            match b.probe() {
+                Err(e) => println!("AFTER-DEATH: connected, probe failed: {e}"),
+                Ok(_) => {
+                    let a = b.read(0x3000_0000, 4096).unwrap().bytes;
+                    b.resume().unwrap();
+                    std::thread::sleep(Duration::from_secs(3));
+                    b.pause().unwrap();
+                    let c = b.read(0x3000_0000, 4096).unwrap().bytes;
+                    println!(
+                        "AFTER-DEATH: reconnected; game {} after a resume",
+                        if a != c {
+                            "ADVANCED (was runnable)"
+                        } else {
+                            "did not change"
+                        }
+                    );
+                    b.resume().unwrap();
+                }
+            }
+        }
     }
 }

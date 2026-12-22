@@ -75,6 +75,11 @@ pub struct Rpcs3Work<S: Read + Write> {
 }
 
 impl<S: Read + Write> Rpcs3Work<S> {
+    #[cfg(test)]
+    pub(crate) fn backend_mut(&mut self) -> &mut Rpcs3Backend<S> {
+        &mut self.backend
+    }
+
     pub fn new(backend: Rpcs3Backend<S>, title_id: &str, build: &str) -> Self {
         Self {
             backend,
@@ -277,9 +282,15 @@ impl<S: Read + Write> WorkSession for Rpcs3Work<S> {
             self.backend
                 .remember_program()
                 .map_err(|e| format!("RPCS3 does not hold this session's game ({e})"))?;
-            self.backend
-                .confirm_program()
-                .map_err(|e| format!("RPCS3 does not hold this session's game ({e:?})"))
+            self.backend.confirm_program().map_err(|e| match e {
+                ChangeError::OtherGame(what) => {
+                    format!("RPCS3 is not running the game this session started ({what})")
+                }
+                ChangeError::Refused(why) => why,
+                ChangeError::Answer { why, .. } => format!(
+                    "EmuWiz could not check the game ({why}). The game may be paused in RPCS3: press Resume there."
+                ),
+            })
         })();
         match result {
             Ok(()) => {

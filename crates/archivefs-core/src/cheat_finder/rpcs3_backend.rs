@@ -41,6 +41,8 @@ const PACKET_READ: usize = 64 * 1024;
 /// The most one read returns.
 pub const MAX_READ: usize = 1024 * 1024;
 /// Where a PS3 program is loaded, and how it begins.
+/// The longest the game may be stopped for one look at its program.
+const LOOK_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 const PROGRAM_BASE: u64 = 0x0001_0000;
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 
@@ -102,6 +104,19 @@ impl<S: Read + Write> Rpcs3Backend<S> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn stream_mut(&mut self) -> &mut S {
+        self.gdb.stream_mut()
+    }
+
+    /// Pretends another program was recorded (a test of the wrong-game path).
+    #[cfg(test)]
+    pub(crate) fn pretend_other_program(&mut self) {
+        if let Some(p) = self.program.as_mut() {
+            p[8] ^= 0xff;
+        }
+    }
+
     /// Swaps the connection (a test pretends another machine answers).
     #[cfg(test)]
     pub(crate) fn replace_connection(&mut self, stream: S) {
@@ -124,11 +139,22 @@ impl<S: Read + Write> Rpcs3Backend<S> {
 
     /// Whether the game now running is the one first seen. Stops a running
     /// game for the look and lets it run again.
+    ///
+    /// The whole look is limited to [`LOOK_LIMIT`]: a look that took longer
+    /// is reported (the game has been told to run again by then).
     pub fn confirm_program(&mut self) -> Result<(), ChangeError> {
-        match self.stopped(|this| Ok(this.holds_game())) {
+        let began = Instant::now();
+        let answer = match self.stopped(|this| Ok(this.holds_game())) {
             Ok(answer) => answer,
-            Err(e) => Err(ChangeError::answer(e.to_string(), None)),
+            Err(e) => return Err(ChangeError::answer(e.to_string(), None)),
+        };
+        if began.elapsed() > LOOK_LIMIT {
+            return Err(ChangeError::answer(
+                format!("the look at the game took {:?}", began.elapsed()),
+                None,
+            ));
         }
+        answer
     }
 
     /// Whether a game is loaded and is the one first seen.
@@ -249,7 +275,18 @@ impl<S: Read + Write> Rpcs3Backend<S> {
             }
             return Err(e);
         }
-        let out = with(self);
+        // A panic in the look must not leave the game stopped: it is told to
+        // run (only if this look stopped it) and the panic goes on.
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with(self)));
+        let out = match out {
+            Ok(out) => out,
+            Err(panic) => {
+                if ran {
+                    let _ = self.gdb.resume();
+                }
+                std::panic::resume_unwind(panic);
+            }
+        };
         if ran {
             self.gdb.resume()?;
         }

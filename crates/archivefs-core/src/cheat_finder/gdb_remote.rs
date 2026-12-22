@@ -115,6 +115,11 @@ impl<S: Read + Write> GdbRemote<S> {
         &self.stream
     }
 
+    #[cfg(test)]
+    pub(super) fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
     /// Whether the machine may be running: it was resumed and no stop has
     /// been confirmed since (a stop that was not confirmed counts as running).
     pub fn is_running(&self) -> bool {

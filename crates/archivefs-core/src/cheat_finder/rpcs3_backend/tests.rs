@@ -165,6 +165,24 @@ fn another_game_is_refused_and_nothing_is_written() {
 }
 
 #[test]
+fn a_panic_in_the_look_still_runs_the_game_again() {
+    let mut b = probed(game());
+    b.resume().unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = b.stopped(|_| -> Result<(), BackendError> { panic!("boom") });
+    }));
+    assert!(caught.is_err());
+    assert!(!b.is_paused().unwrap(), "the game runs again");
+}
+
+#[test]
+fn a_game_the_player_had_stopped_stays_stopped_after_the_look() {
+    let mut b = probed(game());
+    b.confirm_program().unwrap();
+    assert!(b.is_paused().unwrap());
+}
+
+#[test]
 fn a_lost_reply_stops_the_session_but_the_game_is_told_to_run() {
     let mut fake = game();
     fake.lose_reply_to = Some("m30000010");
