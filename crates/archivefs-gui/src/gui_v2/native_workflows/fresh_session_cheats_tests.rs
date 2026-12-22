@@ -203,6 +203,30 @@ fn the_cheats_page_takes_the_core_play_prefers() {
     frame(&context, &mut workflows, &game);
     let pick = workflows.app.cheat_play_pick(&first);
     assert_eq!(pick.core(), Some("swanstation"), "{pick:?}");
+    // The planner was given this game's own library row and identity, not
+    // the previous game's.
+    assert_eq!(
+        workflows
+            .app
+            .catalogued_platform_hint
+            .as_ref()
+            .map(|(path, system)| (path.as_path(), system.as_str())),
+        Some((first.as_path(), "PlayStation"))
+    );
+    assert!(workflows.catalogue_identity_report.is_none());
+    let second = game_file(&root, "second.chd");
+    let mut other = row(&second, "PlayStation 2");
+    other.id = 2;
+    other.identity_report = None;
+    frame(&context, &mut workflows, &Game::from_archive(other));
+    assert_eq!(
+        workflows
+            .app
+            .catalogued_platform_hint
+            .as_ref()
+            .map(|(path, system)| (path.as_path(), system.as_str())),
+        Some((second.as_path(), "PlayStation 2"))
+    );
 }
 
 #[test]

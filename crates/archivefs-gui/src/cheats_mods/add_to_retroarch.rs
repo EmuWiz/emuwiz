@@ -125,11 +125,10 @@ fn answer<T>(from: &Answer<T>) -> Option<Result<T, String>> {
     }
 }
 
-/// The file `target`'s core reads; the core is asked for its folder's name,
-/// and Play must use that RetroArch and core for this game. Asked for the
-/// preview and again just before every write.
+/// The file `target`'s core reads; the core is asked for its folder's name.
+/// Showing and switching off what is there needs nothing more: it is the
+/// player's own file. Whatever ADDS or switches ON asks [`Place::plays`] too.
 fn place_of(target: &Target, place: &Place) -> Result<ChtPlace, String> {
-    (place.plays)(target)?;
     let core = target.core_file.as_deref().ok_or(
         "The RetroArch core that plays this game was not found, so EmuWiz cannot tell which \
          cheat folder it reads. Nothing was changed.",
@@ -138,8 +137,19 @@ fn place_of(target: &Target, place: &Place) -> Result<ChtPlace, String> {
 }
 
 /// Asks again just before a change: the core may have been replaced since.
-fn still_there(target: Option<&Target>, shown: &ChtPlace, place: &Place) -> Result<(), String> {
-    let now = place_of(target.ok_or("No game is selected.")?, place)?;
+/// `adding`: the change adds or switches on a cheat, which only goes to the
+/// RetroArch and core Play starts the game in.
+fn still_there(
+    target: Option<&Target>,
+    shown: &ChtPlace,
+    place: &Place,
+    adding: bool,
+) -> Result<(), String> {
+    let target = target.ok_or("No game is selected.")?;
+    if adding {
+        (place.plays)(target)?;
+    }
+    let now = place_of(target, place)?;
     if now == *shown {
         return Ok(());
     }
@@ -197,7 +207,7 @@ impl GameCheats {
         let target = self.target.clone();
         self.start(ctx, move |here| {
             let Listed { place, cheats, .. } = listed;
-            let said = still_there(target.as_ref(), &place, here)
+            let said = still_there(target.as_ref(), &place, here, on)
                 .and_then(|()| {
                     cht_add::switch(&place, &cheats, index, on, &here.data_dir, &here.idle)
                 })
@@ -325,6 +335,7 @@ impl AddToRetroArch {
         let to = target.clone();
         self.step = Step::Checking(self.spawn(ctx, move |place| {
             let cheats = cheats()?;
+            (place.plays)(&to)?;
             let plan = cht_add::plan(&cheats, &place_of(&to, place)?)?;
             Ok(Checked {
                 plan,
@@ -415,7 +426,7 @@ impl AddToRetroArch {
             Step::Ready(checked) if !checked.plan.added.is_empty() => {
                 let (plan, target) = (checked.plan.clone(), self.target.clone());
                 let answer = self.spawn(ctx, move |place| {
-                    still_there(target.as_ref(), &plan.place, place)?;
+                    still_there(target.as_ref(), &plan.place, place, true)?;
                     match cht_add::apply(&plan, "cheat page", &place.data_dir, &place.idle) {
                         Err(why) if plan.is_written() => Ok(Err(why)),
                         done => done.map(Ok),
@@ -807,5 +818,104 @@ mod tests {
         assert_eq!(ended(Err(why()), false), NOT_ADDED);
         assert_eq!(ended(Ok(Err(why())), true), UNDONE_WITH_TROUBLE);
         assert_eq!(ended(Err(why()), true), "still added");
+    }
+
+    /// Play's choice only matters where a cheat is ADDED or switched ON: the
+    /// list and switching off work whatever Play says (dev.10.4 behaviour).
+    #[test]
+    fn a_play_that_refuses_still_lets_the_list_show_and_switch_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("cheats/Core")).unwrap();
+        let file = root.join("cheats/Core/ff7.cht");
+        let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"AA\"\n\
+                    cheat0_enable = true\n";
+        std::fs::write(&file, mine).unwrap();
+        let target = Target {
+            request: CheatDestinationRequest {
+                profile_cheat_root: root.join("cheats"),
+                retroarch_core: Some("core".into()),
+                retroarch_core_required: true,
+                platform: None,
+                content_basename: Some("ff7".into()),
+                playlist_name: None,
+                catalogue_name: "ff7".into(),
+            },
+            core_file: Some("/cores/core_libretro.so".into()),
+            configuration: None,
+            settings_folder: None,
+            plays: super::super::play_pick::PlayPick::Tie,
+        };
+        let place = Place {
+            data_dir: root.join("data"),
+            own_name: |_| Ok("Core".into()),
+            idle: |_| Ok(()),
+            plays: |_| Err("Play starts another copy".into()),
+        };
+        let ctx = egui::Context::default();
+        let wait = |cheats: &mut GameCheats| {
+            for _ in 0..600 {
+                cheats.poll();
+                if !cheats.busy() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the worker did not finish");
+        };
+        let mut cheats = GameCheats::default();
+        cheats.test_place = Some(place.clone());
+        // The list is shown.
+        cheats.look(&ctx, target.clone());
+        wait(&mut cheats);
+        let Some(Ok(listed)) = cheats.shown.take() else {
+            panic!(
+                "the list was not shown: {:?}",
+                cheats.shown.as_ref().map(|s| s.is_ok())
+            );
+        };
+        let index = listed.cheats.iter().next().map(|(i, _)| *i).unwrap();
+        // Switching off works and says Undo is in History.
+        cheats.switch(&ctx, listed, index, false);
+        wait(&mut cheats);
+        let Some(Ok(listed)) = cheats.shown.take() else {
+            panic!("no list after switching off");
+        };
+        assert!(
+            matches!(&listed.said, Some(Ok(said)) if said.contains("Undo is in History")),
+            "{:?}",
+            listed.said
+        );
+        let off = std::fs::read(&file).unwrap();
+        assert_ne!(off, mine.as_bytes());
+        // Switching on is refused with Play's reason; the file is byte-identical.
+        cheats.switch(&ctx, listed, index, true);
+        wait(&mut cheats);
+        let Some(Ok(listed)) = cheats.shown.take() else {
+            panic!("no list after switching on");
+        };
+        assert!(
+            matches!(&listed.said, Some(Err(why)) if why.contains("Play starts another copy")),
+            "{:?}",
+            listed.said
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), off);
+        // Adding is refused too, and writes nothing.
+        let mut add = AddToRetroArch::default();
+        add.test_place = Some(place);
+        let new = ChtInstallEntry {
+            description: "New".into(),
+            code: "BB".into(),
+            enabled: true,
+            extra_fields: Vec::new(),
+        };
+        add.check(&ctx, target, move || Ok(vec![new]));
+        add.settle();
+        assert!(
+            matches!(add.said(), Some(Err(why)) if why.contains("Play starts another copy")),
+            "{:?}",
+            add.said()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), off);
     }
 }
