@@ -3253,7 +3253,10 @@ mod tests {
             Fault::FailPersist(UpdateTransactionState::Published),
             || run(&f, stopped).unwrap_err(),
         );
-        assert!(matches!(err, UpdateExecutionError::NeedsReconciliation(_)));
+        assert!(
+            matches!(err, UpdateExecutionError::NeedsReconciliation(_)),
+            "the first update did not stop for reconciliation: {err:?}"
+        );
         let records = discover_update_records(&f.installation.installation_root);
         assert_eq!(records.len(), 1);
         // The record says it was DuckStation's.
