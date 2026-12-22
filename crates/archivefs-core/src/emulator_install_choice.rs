@@ -260,8 +260,8 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
 /// refusal and Emulator Setup's explanation all follow this one list; a
 /// test checks that each finder named here really asks with its id.
 pub const PROGRAM_CHOICE_EMULATORS: &[&str] = &[
-    "Amiberry", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX", "RMG",
-    "SameBoy", "Snes9x", "Stella", "VICE", "Vita3K",
+    "Amiberry", "Azahar", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX",
+    "RMG", "SameBoy", "Snes9x", "Stella", "VICE", "Vita3K",
 ];
 
 /// How far EmuWiz can start one emulator's Flatpak yet.
@@ -280,7 +280,7 @@ pub enum FlatpakStart {
 /// cannot disagree. A saved Flatpak choice for one of these keeps no
 /// program from its finder (Amiberry's floppy route starts the Flatpak by
 /// itself).
-pub const FLATPAK_NOT_STARTABLE: [(&str, &str, FlatpakStart); 4] = [
+pub const FLATPAK_NOT_STARTABLE: [(&str, &str, FlatpakStart); 5] = [
     (
         "Amiberry",
         "com.blitterstudio.amiberry",
@@ -289,6 +289,9 @@ pub const FLATPAK_NOT_STARTABLE: [(&str, &str, FlatpakStart); 4] = [
     ("Flycast", "org.flycast.Flycast", FlatpakStart::NotYet),
     ("mGBA", "io.mgba.mGBA", FlatpakStart::NotYet),
     ("RMG", "com.github.Rosalie241.RMG", FlatpakStart::NotYet),
+    // Azahar's Play finds a program only (the chosen one, or `azahar` on
+    // PATH); its settings are `~/.config/azahar`, never the Flatpak's.
+    ("Azahar", "org.azahar_emu.Azahar", FlatpakStart::NotYet),
 ];
 
 /// How far EmuWiz can start `emulator_id`'s Flatpak `app_id`: `None` when it
@@ -405,6 +408,13 @@ pub fn other_programs(emulator_id: &str) -> Vec<PathBuf> {
             .flat_map(|profile| profile.executable_candidates)
             .map(|executable| executable.path)
             .collect::<Vec<_>>(),
+        "azahar" => crate::patch_manager::discover_azahar_executables(
+            &crate::patch_manager::AzaharDiscoveryRoots {
+                explicit_executable: None,
+                path: std::env::var_os("PATH"),
+                config_root: None,
+            },
+        ),
         "amiberry" => AmigaProfileDiscoveryRoots::from_environment()
             .map(|roots| {
                 discover_amiga_profiles(&roots)
@@ -422,6 +432,67 @@ pub fn other_programs(emulator_id: &str) -> Vec<PathBuf> {
     found.sort();
     found.dedup();
     found
+}
+
+/// When the chosen program was an AppImage that has gone, the one other
+/// AppImage of the same emulator in the same folder (an update that renamed
+/// it: `RMG-v0.9.1.AppImage` -> `RMG-v0.9.2.AppImage`). `None` when the
+/// chosen program is there, is not an AppImage, or there are none or several
+/// such files. Reads one folder's names (at most 512 entries); never runs
+/// anything.
+#[must_use]
+pub fn renamed_appimage(chosen: &Path) -> Option<PathBuf> {
+    if chosen.exists() {
+        return None;
+    }
+    let folder = chosen.parent()?;
+    let siblings: Vec<PathBuf> = std::fs::read_dir(folder)
+        .ok()?
+        .take(512)
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    renamed_appimage_among(chosen, &siblings)
+}
+
+/// [`renamed_appimage`]'s choice among `siblings` (the files beside the
+/// gone `chosen`): the single other `.AppImage` whose name begins with the
+/// same emulator name (the chosen name up to its first `-`, `_`, `.` or
+/// space, compared without case).
+#[must_use]
+pub fn renamed_appimage_among(chosen: &Path, siblings: &[PathBuf]) -> Option<PathBuf> {
+    let is_appimage = |path: &Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
+    };
+    if !is_appimage(chosen) {
+        return None;
+    }
+    let stem = |path: &Path| -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        let end = name
+            .find(|c: char| matches!(c, '-' | '_' | '.' | ' '))
+            .unwrap_or(name.len());
+        let stem = name[..end].to_ascii_lowercase();
+        (!stem.is_empty()).then_some(stem)
+    };
+    let wanted = stem(chosen)?;
+    let found: Vec<&PathBuf> = siblings
+        .iter()
+        .filter(|path| path.as_path() != chosen && path.parent() == chosen.parent())
+        .filter(|path| is_appimage(path))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with(&wanted))
+        })
+        .collect();
+    match found.as_slice() {
+        [one] => Some((*one).clone()),
+        _ => None,
+    }
 }
 
 /// The one rule behind [`prefer_chosen`] and [`prefer_chosen_installation`].
@@ -889,7 +960,7 @@ mod tests {
     #[test]
     fn a_chosen_flatpak_that_play_cannot_start_keeps_nothing_and_says_why() {
         use crate::launch::installation_known::{
-            AMIBERRY, FLYCAST, KnownInstallRoots, MGBA, RMG, flatpak_installed,
+            AMIBERRY, AZAHAR, FLYCAST, KnownInstallRoots, MGBA, RMG, flatpak_installed,
         };
         let _guard = test_guard();
         let folder = tempfile::TempDir::new().unwrap();
@@ -899,7 +970,7 @@ mod tests {
             system_data: folder.path().join("var/lib"),
             path_dirs: Vec::new(),
         };
-        let known = [&AMIBERRY, &FLYCAST, &MGBA, &RMG];
+        let known = [&AMIBERRY, &FLYCAST, &MGBA, &RMG, &AZAHAR];
         for ((id, app_id, _), def) in FLATPAK_NOT_STARTABLE.iter().zip(known) {
             assert_eq!(def.id, *id);
             assert_eq!(def.flatpak_ids, [*app_id], "{id}");
@@ -1011,6 +1082,7 @@ mod tests {
                 "Amiberry",
                 include_str!("patch_manager/amiga_whdload_local.rs"),
             ),
+            ("Azahar", include_str!("patch_manager/azahar_local.rs")),
             ("DeSmuME", include_str!("launch/desmume_profile.rs")),
             (
                 "FS-UAE",
@@ -1037,6 +1109,36 @@ mod tests {
                 "{id}'s finder does not keep only the chosen program"
             );
         }
+    }
+
+    /// An AppImage an update renamed in its folder is the one offered in
+    /// place of the gone choice; never a different emulator, never one of
+    /// two, and never for a program that is not an AppImage.
+    #[test]
+    fn a_renamed_appimage_beside_the_gone_choice_is_the_one_offered() {
+        let gone = Path::new("/apps/RMG/RMG-Portable-Linux64-v0.9.1.AppImage");
+        let update = PathBuf::from("/apps/RMG/RMG-Portable-Linux64-v0.9.2.AppImage");
+        let other_emulator = PathBuf::from("/apps/RMG/mGBA.AppImage");
+        let notes = PathBuf::from("/apps/RMG/RMG-readme.txt");
+        assert_eq!(
+            renamed_appimage_among(gone, &[update.clone(), other_emulator.clone(), notes]),
+            Some(update.clone())
+        );
+        let second = PathBuf::from("/apps/RMG/rmg-nightly.AppImage");
+        assert_eq!(
+            renamed_appimage_among(gone, &[update.clone(), second]),
+            None
+        );
+        assert_eq!(renamed_appimage_among(gone, &[other_emulator]), None);
+        assert_eq!(
+            renamed_appimage_among(Path::new("/apps/RMG/RMG"), &[update.clone()]),
+            None
+        );
+        // Only from the same folder.
+        assert_eq!(
+            renamed_appimage_among(gone, &[PathBuf::from("/elsewhere/RMG-v1.AppImage")]),
+            None
+        );
     }
 
     fn native(path: &str) -> ExactBinding {

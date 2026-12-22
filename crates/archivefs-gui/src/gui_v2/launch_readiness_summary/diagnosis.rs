@@ -446,13 +446,17 @@ impl Finding {
         }
         // A chosen Flatpak that can't be started yet: one button, to the
         // one other installed copy, saved only when it is pressed.
+        let choose_another = (ReadinessAction::SetUpEmulator, "Choose another".to_owned());
         if self.title == CHOSEN_FLATPAK_NOT_STARTABLE.title {
             return match self.use_other_copy() {
                 Some((action, label)) => vec![(action, label)],
-                None => vec![(fix, "Choose another".to_owned())],
+                None => vec![choose_another],
             };
         }
-        let mut fixes = vec![(fix, "Choose another".to_owned())];
+        // A chosen copy that has gone, with one other copy installed (an
+        // AppImage an update renamed, say): the same button first.
+        let mut fixes: Vec<(ReadinessAction, String)> = self.use_other_copy().into_iter().collect();
+        fixes.push(choose_another);
         if self.title != CHOSEN_COPY_NOT_READY.title {
             fixes.push((ReadinessAction::RecheckReadiness, "Look again".to_owned()));
         }
@@ -460,11 +464,15 @@ impl Finding {
     }
 
     /// "Use <other copy> instead", when this is the refusal of a chosen
-    /// Flatpak that can't be started yet and one other copy is installed.
+    /// Flatpak that can't be started yet, or of a chosen copy that has gone,
+    /// and one other copy is installed.
     fn use_other_copy(&self) -> Option<(ReadinessAction, String)> {
+        if !self.is_chosen_copy_refusal() {
+            return None;
+        }
         let (choice_id, label) =
-            crate::emulator_setup::chosen_copy::flatpak_not_startable(self.missing.as_deref()?)?;
-        Some((ReadinessAction::UseOtherCopy(choice_id), label?))
+            crate::emulator_setup::chosen_copy::use_other_copy(self.missing.as_deref()?)?;
+        Some((ReadinessAction::UseOtherCopy(choice_id), label))
     }
 }
 
@@ -644,7 +652,8 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 technical,
             };
             // The card's own button for a chosen Flatpak that can't be
-            // started yet is the switch to the other copy, when there is one.
+            // started yet, or a chosen copy that has gone, is the switch to
+            // the other copy, when there is one.
             if let Some((action, _)) = finding.use_other_copy() {
                 finding.fix = Some(action);
             }

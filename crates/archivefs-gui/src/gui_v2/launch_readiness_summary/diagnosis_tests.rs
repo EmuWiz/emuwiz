@@ -1103,6 +1103,7 @@ fn a_chosen_copy_that_has_gone_says_so_and_offers_emulator_setup() {
             &archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone,
             None,
         ),
+        ..Default::default()
     }];
     crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
     let findings = super::diagnosis::findings_for(&candidates[0]);
@@ -1188,6 +1189,7 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
         let found = [crate::emulator_setup::chosen_copy::Unusable {
             adapter_id: "duckstation",
             sentence: crate::emulator_setup::chosen_copy::sentence("DuckStation", &problem, None),
+            ..Default::default()
         }];
         crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
         let findings = super::diagnosis::findings_for(&candidates[0]);

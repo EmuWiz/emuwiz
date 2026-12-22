@@ -158,6 +158,9 @@ pub(super) struct NativeWorkflows {
     disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
+    /// The game whose "Use … instead" saved nothing, because the copies
+    /// changed after the button was drawn.
+    copies_changed: Option<i64>,
     /// Stage B: the next Play is plain, without the cheats ("Play without
     /// cheats"). Consumed by that Play.
     plain_next: bool,
@@ -748,6 +751,7 @@ impl NativeWorkflows {
             disc_check: None,
             disc_choice: None,
             play_check_failed: None,
+            copies_changed: None,
             plain_next: false,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
@@ -1147,6 +1151,14 @@ impl NativeWorkflows {
                     ui.spinner();
                     ui.label(CHECKING_BIOS);
                 });
+            }
+            if self.copies_changed == Some(game_id) {
+                crate::ui::components::banner(
+                    ui,
+                    crate::emulator_setup::chosen_copy::COPIES_CHANGED,
+                    "Nothing was saved. The card now shows the copies EmuWiz finds.",
+                    crate::ui::components::StatusTone::Warning,
+                );
             }
             if self.play_check_failed == Some(game_id) {
                 crate::ui::components::banner(
@@ -1771,15 +1783,22 @@ impl NativeWorkflows {
         }
         if let ReadinessAction::UseOtherCopy(emulator_id) = action {
             // Saved only now, when the player pressed it, through Emulator
-            // Setup's own choice; then the game is checked again.
-            let others = crate::emulator_setup::chosen_copy::other_copy(emulator_id);
-            if let Some(path) = others {
-                choose_binding(
+            // Setup's own choice, and only the very copy the button named;
+            // then the game is checked again.
+            let shown = shown_other_copy(&self.shown_launch_input().input, emulator_id);
+            let confirmed = crate::emulator_setup::chosen_copy::confirm_other_copy(
+                shown.as_deref(),
+                crate::emulator_setup::chosen_copy::other_copy(emulator_id),
+            );
+            self.copies_changed = None;
+            match confirmed {
+                Some(path) => choose_binding(
                     &mut self.app,
                     context.clone(),
                     emulator_id,
                     &archivefs_core::emulator_lifecycle::ExactBinding::NativeExecutable { path },
-                );
+                ),
+                None => self.copies_changed = Some(game_id),
             }
             self.recheck_readiness_in_place(context);
         }
@@ -5402,6 +5421,13 @@ impl NativeWorkflows {
         shown
     }
 
+    /// "The copies changed; look again." for `game_id`, when its "Use …
+    /// instead" saved nothing because the copies changed.
+    pub(super) fn copies_changed_note(&self, game_id: i64) -> Option<&'static str> {
+        (self.copies_changed == Some(game_id))
+            .then_some(crate::emulator_setup::chosen_copy::COPIES_CHANGED)
+    }
+
     /// How many launch inputs have been built, for drawing or for an action.
     #[cfg(test)]
     pub(super) fn launch_input_builds(&self) -> u64 {
@@ -7109,6 +7135,23 @@ fn choose_binding(
     } else if let Some(emulator) = overridable_emulator(emulator_id) {
         app.emulator_readiness.choose_program(emulator, path);
     }
+}
+
+/// The other copy the shown game's "Use … instead" button names for
+/// `emulator_id`, read from the refusal it was drawn from.
+fn shown_other_copy(
+    input: &launch_readiness_page::LaunchReadinessInput,
+    emulator_id: &str,
+) -> Option<PathBuf> {
+    let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input else {
+        return None;
+    };
+    plan.candidates
+        .iter()
+        .flat_map(|candidate| &candidate.blockers)
+        .filter_map(|blocker| crate::emulator_setup::chosen_copy::offered_copy(&blocker.detail))
+        .find(|(choice_id, _)| *choice_id == emulator_id)
+        .map(|(_, path)| path)
 }
 
 fn lifecycle_executable_path(
