@@ -216,6 +216,18 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut CheatExtrasState) {
                         .strong()
                         .color(blue::PRIMARY_TEXT),
                 );
+                super::copy_button::copy_button(ui, "Copy code", code);
+                // Pasted here, so nothing is known about where it was tested.
+                super::known_discoveries_view::where_it_goes(
+                    ui,
+                    &format!("genie-{index}"),
+                    archivefs_core::cheat_placement::CodeFacts {
+                        format: "game_genie",
+                        tested_core: None,
+                    },
+                    code,
+                    false,
+                );
                 for line in lines {
                     ui.add(
                         egui::Label::new(RichText::new(line).size(13.0).color(blue::BODY_TEXT))

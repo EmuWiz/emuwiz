@@ -242,6 +242,8 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
 
 fn main() -> ExitCode {
     use archivefs_core::dat::rename_apply::writer_gate;
+    // A child started to ask a RetroArch core its name does only that.
+    archivefs_core::launch::libretro_probe::dispatch_if_probe_child();
     // Registered before any journal work so a running Blue never mistakes
     // this command-line tool for an older build. A read-only command never
     // falls back to writing the data directory: without a private runtime

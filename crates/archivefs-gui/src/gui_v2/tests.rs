@@ -10,6 +10,8 @@ mod database_recovery;
 mod first_start_preferences;
 #[path = "tests/launch_refusal.rs"]
 mod launch_refusal;
+#[path = "tests/scheduled_maintenance.rs"]
+mod scheduled_maintenance;
 #[path = "tests/visual_polish.rs"]
 mod visual_polish;
 
@@ -105,6 +107,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         indices: Vec::new(),
         filter: Filter::default(),
         collections: Default::default(),
+        bulk_setup: Default::default(),
+        emulator_scheduler: Default::default(),
         game_rename: Default::default(),
         rename_rule: Default::default(),
         rename_games: Default::default(),
@@ -9296,10 +9300,7 @@ fn informational_findings_are_not_attention_and_have_no_fix_button() {
     let context = egui::Context::default();
     let mut app = problem_app_with_library(&context);
     let info = super::problems::tests::sample_problem(ProblemKind::NoReferenceSource);
-    let summary = Arc::new(ProblemSummary {
-        category_indices: [(info.category, vec![0])].into_iter().collect(),
-        problems: vec![info],
-    });
+    let summary = Arc::new(ProblemSummary::from_problems(vec![info]));
     assert_eq!(summary.attention_count(), 0);
     assert_eq!(summary.actionable_count(), 0);
     assert_eq!(summary.count(Severity::Informational), 1);
@@ -9345,17 +9346,7 @@ fn actionable_findings_show_their_primary_and_secondary_buttons() {
     .into_iter()
     .map(super::problems::tests::sample_problem)
     .collect();
-    let mut category_indices = std::collections::BTreeMap::new();
-    for (index, problem) in problems.iter().enumerate() {
-        category_indices
-            .entry(problem.category)
-            .or_insert_with(Vec::new)
-            .push(index);
-    }
-    app.problem_summary = Some(Arc::new(ProblemSummary {
-        problems,
-        category_indices,
-    }));
+    app.problem_summary = Some(Arc::new(ProblemSummary::from_problems(problems)));
     app.router.current = Route::Section(Section::Problems);
     let strings = text(&frame(&context, &mut app, [1280.0, 1600.0]));
     for label in [
@@ -11738,6 +11729,9 @@ fn the_history_page_lists_retroarch_cheat_files_with_undo() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.retroarch_cheat_history.test_source = Some(Source {
+        applies_on_load: None,
+        cores: Vec::new(),
+        reads_folder: |_, _| Ok(()),
         data_dir: dir.path().join("data"),
         target_root: Ok(dir.path().join("cheats")),
         idle: |_| Ok(()),
@@ -12316,6 +12310,7 @@ mod game_context;
 mod game_detail_facts;
 mod hasheous_check;
 mod history_records;
+mod installed_games_retry;
 mod organisation_outcomes;
 mod ready_filter_consistency;
 mod simple_shell_ui;

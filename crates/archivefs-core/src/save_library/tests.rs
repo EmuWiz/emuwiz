@@ -2080,3 +2080,56 @@ fn dreamcast_saves_are_listed_and_grouped_by_their_file() {
     assert_eq!(games[0].vmu_file.as_deref(), Some("EMUWIZ__DEMO"));
     assert_eq!(games[0].title, "Animated test sv");
 }
+
+/// RetroArch's save states are not read: their folders (the usual one and
+/// the one its settings name) are listed as not read, and settings that
+/// cannot be read are a problem, so neither is ever taken for "no saves".
+#[test]
+fn retroarch_states_and_unreadable_settings_are_named_not_taken_for_none() {
+    let mut world = world();
+    world.roots.guard.fixed = Some(storage::Mounts::parse(
+        "1 1 0:1 / / rw - ext4 /dev/a rw\n".as_bytes(),
+    ));
+    let config = world.path("emulators/home/.config/retroarch");
+    let usual = config.join("states");
+    let elsewhere = world.path("elsewhere/states");
+    fs::create_dir_all(&usual).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(
+        config.join("retroarch.cfg"),
+        format!("savestate_directory = \"{}\"\n", elsewhere.display()),
+    )
+    .unwrap();
+    let library = load(&world.roots);
+    for folder in [&usual, &elsewhere] {
+        assert!(
+            library
+                .not_read
+                .iter()
+                .any(|named| named.path == *folder && named.because == RETROARCH_STATES_NOT_READ),
+            "{folder:?} in {:?}",
+            library.not_read
+        );
+    }
+    assert!(
+        !library
+            .problems
+            .iter()
+            .any(|problem| problem.starts_with("RetroArch settings")),
+        "{:?}",
+        library.problems
+    );
+
+    fs::remove_file(config.join("retroarch.cfg")).unwrap();
+    fs::create_dir(config.join("retroarch.cfg")).unwrap();
+    let library = load(&world.roots);
+    assert!(
+        library
+            .problems
+            .iter()
+            .any(|problem| problem.starts_with("RetroArch settings could not be read")),
+        "{:?}",
+        library.problems
+    );
+    assert!(library.not_read.iter().any(|named| named.path == usual));
+}
