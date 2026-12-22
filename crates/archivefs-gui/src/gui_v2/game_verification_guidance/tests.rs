@@ -414,7 +414,7 @@ fn navigation_discards_pending_and_loaded_game_guidance() {
     let mut state = State {
         game: Some(1),
         result: Some(unavailable()),
-        receiver: None,
+        ..State::default()
     };
     state.invalidate();
     assert!(state.game.is_none() && state.result.is_none() && state.receiver.is_none());
