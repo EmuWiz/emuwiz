@@ -527,9 +527,7 @@ impl KnownView {
             first,
             &entry.game,
             PICTURE_HEIGHT,
-            copies
-                .and_then(|copies| copies.cover_game(entry))
-                .zip(artwork),
+            artwork.zip(copies.and_then(|copies| copies.cover_game(entry))),
         );
         if let Some(it) = &entry.restoration {
             super::restoration::origin_chip(ui, it);

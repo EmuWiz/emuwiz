@@ -556,12 +556,12 @@ mod tests {
     #[test]
     fn the_cover_comes_from_the_players_own_exact_copy_first() {
         let list = list("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
-        let mut library = library("MegaDrive", &["Zed (USA)", "Zed (Europe)"]);
-        let entry = list.search("", 1)[0].clone();
-        assert_eq!(look(&library, &list).copies.cover_game(&entry), Some(1));
-        identify(&mut library.games[1], SHA);
-        assert_eq!(look(&library, &list).copies.cover_game(&entry), Some(2));
         let none = library("MegaDrive", &["Other game"]);
+        let mut games = library("MegaDrive", &["Zed (USA)", "Zed (Europe)"]);
+        let entry = list.search("", 1)[0].clone();
+        assert_eq!(look(&games, &list).copies.cover_game(&entry), Some(1));
+        identify(&mut games.games[1], SHA);
+        assert_eq!(look(&games, &list).copies.cover_game(&entry), Some(2));
         assert_eq!(look(&none, &list).copies.cover_game(&entry), None);
     }
 
