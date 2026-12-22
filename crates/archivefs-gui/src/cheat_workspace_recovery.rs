@@ -13,8 +13,8 @@
 //!   file, save or emulator setting.
 use archivefs_core::launch::cheat_runtime::{
     CheatRuntimeRoots, CleanupError, DEFAULT_STALE_GRACE_SECS, WorkspaceDisposition,
-    WorkspaceMarker, WorkspaceScanEntry, cleanup_stale_workspace, kept_folder_note,
-    scan_cheat_runtime_workspaces,
+    WorkspaceMarker, WorkspaceScanEntry, cleanup_stale_workspace, scan_cheat_runtime_workspaces,
+    temporary_kept_folder_note,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -223,7 +223,7 @@ impl State {
                                 );
                                 if let Some(path) = kept {
                                     said.push(' ');
-                                    said.push_str(&kept_folder_note(&path));
+                                    said.push_str(&temporary_kept_folder_note(&path));
                                 }
                                 said
                             }
