@@ -520,10 +520,13 @@ fn discover_executables_all(roots: &FlycastProfileDiscoveryRoots) -> Vec<Flycast
     paths
         .into_iter()
         .filter(|path| is_regular_file(path))
+        // A copy chosen in Emulator Setup keeps the type its location gives
+        // it (Portable beside `$APPIMAGE`, Native otherwise): no profile is
+        // ever `Explicit` unless a settings folder was given explicitly, so
+        // typing the chosen program `Explicit` left it bound to nothing and
+        // choosing Flycast stopped it from starting.
         .map(|path| FlycastExecutable {
-            installation_type: if roots.explicit_executables.contains(&path) {
-                FlycastInstallationType::Explicit
-            } else if roots
+            installation_type: if roots
                 .appimage_directory
                 .as_ref()
                 .is_some_and(|root| path.starts_with(root))
@@ -1326,6 +1329,48 @@ mod tests {
                 .executable,
             image
         );
+    }
+    /// Choosing the AppImage in Emulator Setup keeps it Play's binding: it
+    /// was typed `Explicit`, which no profile is, and Play was refused with
+    /// "no discovered executable is associated with this profile".
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_flycast_appimage_still_binds_the_native_profile() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let t = TempDir::new().unwrap();
+        let mut r = roots(&t);
+        let dir = r.home.join("Applications/Flycast");
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("flycast-x86_64-2.7.AppImage");
+        let mut bytes = b"\x7fELF\x02\x01\x01\x00AI\x02".to_vec();
+        bytes.resize(64, 0);
+        fs::write(&image, &bytes).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        write(&r.xdg_config_home.join("flycast"), "[config]\n");
+        set_in_memory_for_test(
+            "Flycast",
+            Some(Choice::Path {
+                path: image.clone(),
+            }),
+        );
+        // What `from_environment` reads from the choice.
+        r.explicit_executables = vec![image.clone()];
+        let discovery = discover_flycast_profiles(&r);
+        let native = discovery
+            .profiles
+            .iter()
+            .find(|p| p.installation_type == FlycastInstallationType::Native)
+            .unwrap();
+        assert!(native.eligible);
+        assert_eq!(
+            resolve_flycast_native_launch_binding(native)
+                .unwrap()
+                .executable,
+            image
+        );
+        set_in_memory_for_test("Flycast", None);
     }
     /// Flycast's pages (cheats, BIOS guidance and Play all take the profile
     /// Play binds) never use the native Flycast folder for a chosen Flatpak:
