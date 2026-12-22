@@ -492,7 +492,7 @@ impl DatSourcesPageState {
             return;
         }
         self.tosec_action_error = None;
-        let packs = self.tosec_packs.clone();
+        let packs = self.tosec_packs.to_vec();
         let database_path = self.database_path.clone();
         self.start_tosec_worker(
             "Reading your catalogue packs' folders. The window stays usable.",
@@ -506,16 +506,16 @@ impl DatSourcesPageState {
     }
 
     pub(super) fn finish_tosec_refresh(&mut self, done: RefreshedPacks) {
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         for refresh in &done.refreshes {
             next.iter_mut().any(|pack| refresh.apply_to(pack));
         }
-        if next != self.tosec_packs {
+        if next != *self.tosec_packs {
             match archivefs_core::dat::tosec_release_pack::save_tosec_packs(
                 &self.tosec_packs_path,
                 &next,
             ) {
-                Ok(()) => self.tosec_packs = next,
+                Ok(()) => self.tosec_packs = next.into(),
                 Err(error) => {
                     self.tosec_action_error = Some(error.to_string());
                     return;
@@ -593,7 +593,7 @@ impl DatSourcesPageState {
             decided,
             update_note,
         } = registered;
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         let Some(pack) = next.iter_mut().find(|p| p.pack_id == pack_id) else {
             return;
         };
@@ -617,7 +617,7 @@ impl DatSourcesPageState {
         {
             return;
         }
-        self.tosec_packs = next;
+        self.tosec_packs = next.into();
         let dirty = self.is_dirty();
         self.update_all.pack_notice = Some(if suggested.is_empty() && !decided.is_empty() {
             format!("Imported {total} TOSEC catalogues; {ticked} are ticked, as before.")
