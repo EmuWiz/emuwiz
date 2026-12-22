@@ -8,131 +8,198 @@
 //! never as this game's save. Nothing here tells the person to move, rename or
 //! reorganise anything.
 
-/// How sure EmuWiz is that a file belongs to this game.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sureness {
-    Confirmed,
-    Likely,
-    Unknown,
-}
+use crate::save_library::by_game::{Certainty, SavesAnswer};
 
-/// One place a save was seen.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Spot {
-    pub path: String,
-    /// The installation's display name, such as "xemu-kvm".
-    pub installation: String,
-    /// True when this is the installation Play starts.
-    pub play_uses: bool,
-    pub sureness: Sureness,
-}
-
-/// What the person is told, with the facts it was built from.
+/// What the person is told, and whether the Saves page is the next step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavesText {
     pub headline: String,
     pub lines: Vec<String>,
+    /// Offer a button to the Saves page (nothing has been looked at yet, or
+    /// there are saves the person can check or link there).
+    pub offer_saves_page: bool,
 }
 
-/// Plain-English answer. `not_covered` is the reason discovery does not read
-/// this system yet; it is said instead of "no saves".
+fn how_sure(certainty: Certainty) -> &'static str {
+    match certainty {
+        Certainty::Confirmed => "confirmed",
+        Certainty::Likely => "likely",
+        Certainty::Unknown => "not confirmed",
+    }
+}
+
+/// Plain-English answer from the held look at saves. `None` means no look
+/// has finished yet: say so and point at Saves, never "no saves". Which
+/// installation Play uses is left out until the shared answer supplies it.
 #[must_use]
-pub fn saves_text(spots: &[Spot], not_covered: Option<&str>) -> SavesText {
-    let solid: Vec<&Spot> = spots
-        .iter()
-        .filter(|s| s.sureness != Sureness::Unknown)
-        .collect();
-    let unsure: Vec<&Spot> = spots
-        .iter()
-        .filter(|s| s.sureness == Sureness::Unknown)
-        .collect();
+pub fn saves_text(answer: Option<&SavesAnswer>) -> SavesText {
+    let Some(answer) = answer else {
+        return SavesText {
+            headline: "I have not looked for saves yet.".into(),
+            lines: vec!["Open Saves first and I can tell you where this game's are.".into()],
+            offer_saves_page: true,
+        };
+    };
+    if !answer.covered {
+        return SavesText {
+            headline: "I can't look for saves on this system yet.".into(),
+            lines: vec!["That is not the same as having none.".into()],
+            offer_saves_page: false,
+        };
+    }
     let mut lines = Vec::new();
-    for spot in &solid {
-        let how = if spot.sureness == Sureness::Confirmed {
-            "confirmed"
+    for spot in &answer.spots {
+        let what = if spot.certainty == Certainty::Unknown {
+            "Seen, but not matched to this game"
         } else {
-            "likely"
-        };
-        let used = if spot.play_uses {
-            "the installation Play starts"
-        } else {
-            "a different installation from the one Play starts"
+            "Save"
         };
         lines.push(format!(
-            "{} ({how}): {}, {used}.",
-            spot.path, spot.installation
+            "{what} ({}): {} {}.",
+            how_sure(spot.certainty),
+            spot.path.display(),
+            spot.why
         ));
     }
-    for spot in &unsure {
+    if answer
+        .spots
+        .iter()
+        .any(|s| s.certainty == Certainty::Likely)
+    {
+        lines.push(
+            "Likely means linked by you or recorded under an earlier name or location; \
+             EmuWiz has not checked it."
+                .into(),
+        );
+    }
+    for place in &answer.not_looked {
+        lines.push(format!("Not looked in: {place}."));
+    }
+    if answer.unmatched_saves > 0 {
         lines.push(format!(
-            "Seen but not matched to this game: {} ({}).",
-            spot.path, spot.installation
+            "I also found {} on this system that I couldn't match to a game; one may be \
+             this game's. You can check or link them on the Saves page.",
+            plural_saves(answer.unmatched_saves)
         ));
     }
-    let headline = if !solid.is_empty() {
-        "EmuWiz found where this game's saves are."
-    } else if let Some(reason) = not_covered {
-        lines.push(reason.to_string());
-        "EmuWiz cannot say yet."
-    } else if !unsure.is_empty() {
-        "EmuWiz cannot tell which of these is this game's."
+    let uncertain = !answer.not_looked.is_empty() || answer.unmatched_saves > 0;
+    let headline = if answer.exists {
+        "I found where this game's saves are."
+    } else if !answer.spots.is_empty() {
+        "I can't tell which of these is this game's."
+    } else if uncertain {
+        "I haven't found a save for this game, but I can't rule one out."
     } else {
-        "EmuWiz has not found a save for this game."
+        "I haven't found a save for this game."
     };
     SavesText {
-        headline: headline.to_string(),
+        headline: headline.into(),
         lines,
+        offer_saves_page: answer.unmatched_saves > 0 || !answer.spots.is_empty(),
+    }
+}
+
+fn plural_saves(n: usize) -> String {
+    if n == 1 {
+        "1 save".to_string()
+    } else {
+        format!("{n} saves")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save_library::by_game::SaveSpot;
+    use std::path::PathBuf;
 
-    fn spot(path: &str, play_uses: bool, sureness: Sureness) -> Spot {
-        Spot {
-            path: path.to_string(),
-            installation: "xemu-kvm".to_string(),
-            play_uses,
-            sureness,
+    fn spot(path: &str, certainty: Certainty) -> SaveSpot {
+        SaveSpot {
+            path: PathBuf::from(path),
+            emulator: "xemu".into(),
+            installation: None,
+            play_uses: false,
+            card_saves: 1,
+            save_states: 0,
+            newest_unix: None,
+            certainty,
+            why: "matched by its disc code",
+        }
+    }
+
+    fn answer(spots: Vec<SaveSpot>) -> SavesAnswer {
+        SavesAnswer {
+            covered: true,
+            exists: spots.iter().any(|s| s.certainty != Certainty::Unknown),
+            certainty: spots
+                .iter()
+                .map(|s| s.certainty)
+                .max()
+                .unwrap_or(Certainty::Unknown),
+            spots,
+            not_looked: Vec::new(),
+            unmatched_saves: 0,
         }
     }
 
     #[test]
-    fn a_confirmed_save_is_named_with_its_installation() {
-        let text = saves_text(&[spot("/saves/a", true, Sureness::Confirmed)], None);
-        assert!(text.headline.contains("found"));
+    fn before_any_look_it_says_open_saves_and_never_no_saves() {
+        let text = saves_text(None);
+        assert!(text.headline.contains("not looked"));
+        assert!(text.offer_saves_page);
+        assert!(!text.headline.to_lowercase().contains("no save"));
+    }
+
+    #[test]
+    fn a_system_not_covered_is_not_reported_as_no_saves() {
+        let text = saves_text(Some(&SavesAnswer::not_covered()));
+        assert!(text.headline.contains("can't look"));
+        assert!(!text.headline.contains("haven't found"));
+    }
+
+    #[test]
+    fn a_confirmed_save_is_named_with_how_sure() {
+        let text = saves_text(Some(&answer(vec![spot("/saves/a", Certainty::Confirmed)])));
+        assert!(text.headline.contains("found where"));
         assert!(text.lines[0].contains("confirmed"));
-        assert!(text.lines[0].contains("the installation Play starts"));
+        assert!(text.lines[0].contains("/saves/a"));
     }
 
     #[test]
-    fn a_save_in_another_installation_says_so() {
-        let text = saves_text(&[spot("/saves/a", false, Sureness::Likely)], None);
-        assert!(text.lines[0].contains("likely"));
-        assert!(text.lines[0].contains("different installation"));
-    }
-
-    #[test]
-    fn an_unknown_match_is_never_called_this_games_save() {
-        let text = saves_text(&[spot("/saves/a", true, Sureness::Unknown)], None);
-        assert!(text.headline.contains("cannot tell"));
+    fn a_not_confirmed_match_is_never_called_this_games_save() {
+        let text = saves_text(Some(&answer(vec![spot("/saves/a", Certainty::Unknown)])));
+        assert!(text.headline.contains("can't tell"));
         assert!(text.lines[0].contains("not matched"));
         assert!(!text.headline.contains("found where"));
     }
 
     #[test]
-    fn an_unread_system_is_not_reported_as_no_saves() {
-        let reason = "EmuWiz cannot look for Switch saves yet.";
-        let text = saves_text(&[], Some(reason));
-        assert_eq!(text.headline, "EmuWiz cannot say yet.");
-        assert_eq!(text.lines, vec![reason.to_string()]);
+    fn likely_mentions_earlier_names_and_locations() {
+        let text = saves_text(Some(&answer(vec![spot("/saves/a", Certainty::Likely)])));
+        assert!(
+            text.lines
+                .iter()
+                .any(|l| l.contains("earlier name or location"))
+        );
     }
 
     #[test]
-    fn nothing_found_is_said_plainly_and_never_asks_for_changes() {
-        let text = saves_text(&[], None);
-        assert!(text.headline.contains("not found a save"));
+    fn unmatched_saves_and_unsearched_places_stop_it_saying_none() {
+        let mut a = answer(Vec::new());
+        a.unmatched_saves = 2;
+        a.not_looked = vec!["RetroArch save states: /x (not read)".into()];
+        let text = saves_text(Some(&a));
+        assert!(text.headline.contains("can't rule one out"));
+        let all = text.lines.join(" ");
+        assert!(all.contains("2 saves"));
+        assert!(all.contains("Not looked in: RetroArch save states"));
+        assert!(text.offer_saves_page);
+    }
+
+    #[test]
+    fn nothing_found_and_nothing_unread_is_said_plainly_without_asking_for_changes() {
+        let text = saves_text(Some(&answer(Vec::new())));
+        assert_eq!(text.headline, "I haven't found a save for this game.");
         let all = text.lines.join(" ").to_lowercase();
         assert!(!all.contains("rename") && !all.contains("move "));
     }

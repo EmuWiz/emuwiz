@@ -768,6 +768,7 @@ impl App {
         let mut go = None;
         let mut set_up_ai = false;
         let mut set_up_emulator: Option<i64> = None;
+        let mut open_saves = false;
         let emu_box: EmuBox =
             ctx.data_mut(|data| data.get_temp_mut_or_default::<EmuBox>(emu_id()).clone());
         let mut now_open = open;
@@ -923,6 +924,19 @@ impl App {
                                 if text.offer_setup && ui.button("Set up emulator").clicked() {
                                     set_up_emulator = Some(game);
                                 }
+                                ui.separator();
+                                ui.strong("Where are my saves?");
+                                // Held data only: nothing is read from the Ask page.
+                                let saves = archivefs_core::wizzy_saves::saves_text(
+                                    self.tools.save_manager.where_are_saves(game, &[]).as_ref(),
+                                );
+                                ui.label(&saves.headline);
+                                for line in &saves.lines {
+                                    ui.small(line);
+                                }
+                                if saves.offer_saves_page && ui.button("Open Saves").clicked() {
+                                    open_saves = true;
+                                }
                             }
                         }
                         if let Some(provider) = &provider {
@@ -950,6 +964,10 @@ impl App {
             self.rosetta.setup_from_research = true;
             ctx.data_mut(|data| data.insert_temp(open_id(), false));
             self.go(Route::Section(Section::Settings));
+        }
+        if open_saves {
+            ctx.data_mut(|data| data.insert_temp(open_id(), false));
+            self.go(Route::Section(Section::Saves));
         }
         if let Some(game) = set_up_emulator {
             let route = self.native_workflows.as_mut().and_then(|workflows| {
