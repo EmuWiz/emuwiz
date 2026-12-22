@@ -594,12 +594,21 @@ fn usable(
 /// The prompt the person reviews: the question plus Mr Wizzy's verified facts
 /// that fit it, so the model answers from them or says it does not know. Pure
 /// and offline; the person still sees exactly this text before anything is sent.
-fn grounded_prompt(redactor: &AiRedactor, page: &str, page_id: &str, question: &str) -> String {
+fn grounded_prompt(
+    redactor: &AiRedactor,
+    page: &str,
+    page_id: &str,
+    question: &str,
+    held: &[String],
+) -> String {
     let ctx = facts::PageContext {
         page_id,
         ..Default::default()
     };
-    let known = facts::grounding(&ctx, question, 4);
+    let mut known = facts::grounding(&ctx, question, 4);
+    // What EmuWiz found for the open game (why it will not start): the model
+    // may word it, and is told to answer only from the facts it is given.
+    known.extend(held.iter().cloned());
     ask_ai::redacted_prompt_with_facts(redactor, page, question, &known)
 }
 
@@ -638,6 +647,7 @@ fn ai_section(
     page: &str,
     page_id: &str,
     shared: &AiBox,
+    held: &[String],
 ) -> bool {
     let ctx = ui.ctx().clone();
     let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -698,6 +708,7 @@ fn ai_section(
                     page,
                     page_id,
                     &state.input,
+                    held,
                 )));
             }
         }
@@ -806,6 +817,50 @@ fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
         Some("rosetta-museum") => &[("museum", "The Museum")],
         _ => &[],
     }
+}
+
+/// "Why won't this game start?" for the open game: the card's own refusal,
+/// said plainly with where it came from and the existing buttons that fix it.
+/// A game Play can start has nothing to explain.
+pub(super) fn why_wont_start_for(
+    action: &crate::launch_readiness_page::GamerPlayAction,
+) -> Option<crate::why_wont_start::WhyWontStart> {
+    match action {
+        crate::launch_readiness_page::GamerPlayAction::BlockedTyped(blocker) => {
+            Some(crate::why_wont_start::why_wont_start(blocker))
+        }
+        crate::launch_readiness_page::GamerPlayAction::Launch(_) => None,
+    }
+}
+
+/// The facts that go with a question on this page: only the open game's own,
+/// and none on any other page.
+fn facts_for_page(
+    current: &Route,
+    answer: Option<&crate::why_wont_start::WhyWontStart>,
+) -> Vec<String> {
+    match (open_game(current), answer) {
+        (Some(_), Some(answer)) => crate::why_wont_start::known_facts(answer),
+        _ => Vec::new(),
+    }
+}
+
+/// The buttons of an answer: only existing pages, none for the page already open.
+fn why_buttons(
+    answer: &crate::why_wont_start::WhyWontStart,
+    current: &Route,
+) -> Vec<(String, Route)> {
+    answer
+        .next
+        .iter()
+        .filter_map(|next| {
+            let route = match &next.target {
+                facts::Target::Nav(id) => nav_groups::entry(id).and_then(|entry| entry.route()),
+                facts::Target::Action(id) => super::cheat_assistant_kit::action_route(id, None),
+            }?;
+            (route != *current).then(|| (next.label.clone(), route))
+        })
+        .collect()
 }
 
 /// The game whose page is open, if any. Ask Mr Wizzy answers "why won't this
@@ -1080,10 +1135,29 @@ impl App {
                         if let Some(route) = facts_section(ui, page, &current) {
                             go = Some(route);
                         }
+                        let mut why_facts: Vec<String> = Vec::new();
                         if let Some(game) = open_game(&current) {
                             ui.separator();
                             ui.strong("Why won't this game start?");
                             ui.small("This is what EmuWiz already knows about this game.");
+                            let answer = self.library.game(game).and_then(|found| {
+                                self.native_workflows.as_ref().and_then(|workflows| {
+                                    workflows
+                                        .why_wont_start_answer(game, &found.archive.absolute_path)
+                                })
+                            });
+                            // Only this open game's facts ever reach the question.
+                            why_facts = facts_for_page(&current, answer.as_ref());
+                            if let Some(answer) = &answer {
+                                ui.label(&answer.reason);
+                                ui.small(format!("Source: {}", answer.source));
+                                for (label, route) in why_buttons(answer, &current) {
+                                    if ui.button(label).clicked() {
+                                        go = Some(route);
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
                             self.show_game_doctor_open(ui, game);
                             if let Some(found) = self.library.game(game) {
                                 ui.separator();
@@ -1156,7 +1230,14 @@ impl App {
                             }
                         }
                         if let Some(provider) = &provider {
-                            if ai_section(ui, provider, page_label, page.unwrap_or(""), &ai_box) {
+                            if ai_section(
+                                ui,
+                                provider,
+                                page_label,
+                                page.unwrap_or(""),
+                                &ai_box,
+                                &why_facts,
+                            ) {
                                 set_up_ai = true;
                             }
                         } else if ai_known_missing {
@@ -1404,11 +1485,17 @@ mod tests {
     #[test]
     fn a_question_with_no_matching_fact_is_told_to_say_it_does_not_know() {
         let redactor = AiRedactor::for_current_user();
-        let prompt = grounded_prompt(&redactor, "Cheats", "cheats", "zxqv plorf wibble");
+        let prompt = grounded_prompt(&redactor, "Cheats", "cheats", "zxqv plorf wibble", &[]);
         assert!(prompt.contains("I don't know that yet"), "{prompt}");
         assert!(prompt.contains("zxqv plorf wibble"));
         // A question the facts cover carries a fact and the same rule.
-        let known = grounded_prompt(&redactor, "Cheats", "cheats", "Are cheats safe to use?");
+        let known = grounded_prompt(
+            &redactor,
+            "Cheats",
+            "cheats",
+            "Are cheats safe to use?",
+            &[],
+        );
         assert!(known.contains("I don't know that yet"));
         assert!(known.contains("- "), "{known}");
     }
@@ -1529,5 +1616,112 @@ mod tests {
             let text = answer.answer.to_lowercase();
             assert!(!text.contains("i will delete") && !text.contains("i will change"));
         }
+    }
+    fn blocked(
+        kind: crate::launch_readiness_page::GamerBlockerKind,
+        emulator: Option<&str>,
+    ) -> crate::launch_readiness_page::GamerPlayAction {
+        crate::launch_readiness_page::GamerPlayAction::BlockedTyped(
+            crate::launch_readiness_page::GamerBlocker {
+                kind,
+                emulator: emulator.map(str::to_string),
+                detail: "no emulator found".to_string(),
+            },
+        )
+    }
+
+    fn ready() -> crate::launch_readiness_page::GamerPlayAction {
+        let request = archivefs_core::launch::RetroArchLaunchRequest {
+            launch_choice: None,
+            selected_content_path: std::path::PathBuf::from("/games/a.sfc"),
+            expected_platform_id: "SNES".to_string(),
+            expected_game_key: "game".to_string(),
+            profile: archivefs_core::emulator_environment::retroarch::ProfileRef {
+                profile_kind: archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
+                scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
+            },
+            core_stem: "snes9x".to_string(),
+            saturn_core_selection: None,
+            expected_snapshot_evidence: None,
+            expected_appimage_executable: None,
+            expected_executable_binding: None,
+            expected_configuration_file: None,
+        };
+        crate::launch_readiness_page::GamerPlayAction::Launch(Box::new(
+            crate::launch_readiness_page::TypedLaunchRequest::RetroArch(request, None),
+        ))
+    }
+
+    #[test]
+    fn a_blocked_game_shows_the_answer_its_source_and_the_existing_button() {
+        let action = blocked(
+            crate::launch_readiness_page::GamerBlockerKind::EmulatorNotInstalled,
+            Some("PCSX2"),
+        );
+        let answer = why_wont_start_for(&action).expect("a blocked game has an answer");
+        assert!(answer.reason.contains("PCSX2"), "{}", answer.reason);
+        assert!(!answer.source.is_empty());
+        // From a game page the fix is one existing page away, with a label.
+        let buttons = why_buttons(&answer, &Route::Game(7));
+        assert!(!buttons.is_empty() && buttons.iter().all(|(label, _)| !label.is_empty()));
+        // The page already open gets no button for itself.
+        let (_, route) = buttons[0].clone();
+        assert!(
+            why_buttons(&answer, &route)
+                .iter()
+                .all(|(_, to)| *to != route)
+        );
+    }
+
+    #[test]
+    fn a_game_play_can_start_shows_nothing() {
+        assert!(why_wont_start_for(&ready()).is_none());
+    }
+
+    #[test]
+    fn the_found_facts_go_to_the_optional_ai_and_add_no_cause() {
+        let action = blocked(
+            crate::launch_readiness_page::GamerBlockerKind::EmulatorNotInstalled,
+            Some("PCSX2"),
+        );
+        let answer = why_wont_start_for(&action).expect("answer");
+        let held = crate::why_wont_start::known_facts(&answer);
+        let redactor = AiRedactor::for_current_user();
+        let with = grounded_prompt(&redactor, "Game", "game-details", "why", &held);
+        assert!(with.contains(&answer.reason), "{with}");
+        let without = grounded_prompt(&redactor, "Game", "game-details", "why", &[]);
+        assert!(!without.contains(&answer.reason));
+    }
+    #[test]
+    fn a_blocked_games_facts_never_reach_a_question_on_another_page() {
+        let action = blocked(
+            crate::launch_readiness_page::GamerBlockerKind::EmulatorNotInstalled,
+            Some("PCSX2"),
+        );
+        let answer = why_wont_start_for(&action).expect("answer");
+        assert!(!facts_for_page(&Route::Game(7), Some(&answer)).is_empty());
+        assert!(facts_for_page(&Route::Section(Section::CheatsMods), Some(&answer)).is_empty());
+        assert!(facts_for_page(&Route::Home, Some(&answer)).is_empty());
+    }
+
+    #[test]
+    fn a_path_in_the_planners_detail_is_redacted_before_the_ai_sees_it() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let action = crate::launch_readiness_page::GamerPlayAction::BlockedTyped(
+            crate::launch_readiness_page::GamerBlocker {
+                kind: crate::launch_readiness_page::GamerBlockerKind::ContentNeedsPreparation,
+                emulator: None,
+                detail: format!("cannot read {home}/games/secret.iso for me@example.com"),
+            },
+        );
+        let answer = why_wont_start_for(&action).expect("answer");
+        let held = crate::why_wont_start::known_facts(&answer);
+        let redactor = AiRedactor::for_current_user();
+        let prompt = grounded_prompt(&redactor, "Game", "game-details", "why", &held);
+        if home.len() > 3 {
+            assert!(!prompt.contains(&home), "{prompt}");
+        }
+        assert!(!prompt.contains("me@example.com"), "{prompt}");
+        assert!(prompt.contains("cannot read"), "{prompt}");
     }
 }
