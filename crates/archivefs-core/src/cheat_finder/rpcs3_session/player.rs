@@ -353,7 +353,7 @@ pub fn start_for_player(
         (false, true) => Output::Silent,
         _ => Output::AsPlayed,
     };
-    let emulator = Rpcs3Emulator::new(
+    let mut emulator = Rpcs3Emulator::new(
         Rpcs3Flatpak {
             flatpak: PathBuf::from("/usr/bin/flatpak"),
             user_dir,
