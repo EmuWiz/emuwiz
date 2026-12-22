@@ -118,6 +118,53 @@ fn blocker(kind: LaunchBlockerKind, detail: impl Into<String>) -> LaunchBlocker 
     LaunchBlocker::new(kind, detail)
 }
 
+/// Said for every check that fails because the game is not identified, so one
+/// cause is one sentence.
+pub(super) const NOT_IDENTIFIED: &str = "EmuWiz has not identified this game for certain, so it \
+     cannot tell which start-up file belongs to it. Identify the game first, then press Play again.";
+
+/// Said for every check that fails because no single emulator program is known.
+pub(super) fn no_program(emulator: AmigaEmulatorKind) -> String {
+    let name = emulator_name(emulator);
+    format!(
+        "EmuWiz could not settle on one {name} program: none was found, or more than one. Install \
+         {name}, or keep only the one you use, then press Play again."
+    )
+}
+
+/// Said for every check that fails because FS-UAE has no settings file.
+pub(super) const NO_FSUAE_SETTINGS: &str = "FS-UAE has no readable fs-uae.conf to start with. \
+     Launcher.ini holds the FS-UAE Launcher's own settings and is never used. Save an fs-uae.conf \
+     from FS-UAE (with your Amiga model and Kickstart), then press Play again.";
+
+pub(super) const NO_PACKAGE: &str = "EmuWiz has no checked game file to start. Check that the \
+     drive the game is on is connected, then open the game again.";
+
+fn emulator_name(emulator: AmigaEmulatorKind) -> &'static str {
+    match emulator {
+        AmigaEmulatorKind::FsUae => "FS-UAE",
+        AmigaEmulatorKind::Amiberry => "Amiberry",
+    }
+}
+
+/// Why a WHDLoad game does not start, for the player: each reason once, one
+/// per line when there are several.
+pub(super) fn blocked_message(blockers: &[LaunchBlocker]) -> String {
+    let mut reasons: Vec<&str> = Vec::new();
+    for blocker in blockers {
+        if !reasons.contains(&blocker.detail.as_str()) {
+            reasons.push(&blocker.detail);
+        }
+    }
+    match reasons.as_slice() {
+        [] => "WHDLoad launch blocked: EmuWiz has no reason on record. Open the game again, then \
+               press Play."
+            .into(),
+        [only] => format!("WHDLoad launch blocked: {only}"),
+        several => format!("WHDLoad launch blocked:\n- {}", several.join("\n- ")),
+    }
+}
+
 fn common_blockers(input: &WHDLoadLaunchInput, emulator: AmigaEmulatorKind) -> Vec<LaunchBlocker> {
     let mut blockers = Vec::new();
     match &input.identity {
@@ -125,45 +172,64 @@ fn common_blockers(input: &WHDLoadLaunchInput, emulator: AmigaEmulatorKind) -> V
             if identity.platform_id == AMIGA_PLATFORM_ID => {}
         CanonicalIdentityStatus::Resolved(identity) => blockers.push(blocker(
             LaunchBlockerKind::AmiberryPlatformMismatch,
-            format!("resolved platform is {}, not Amiga", identity.platform_id),
+            format!(
+                "This file was identified as a game for {}, not for the Amiga. Choose an emulator \
+                 for that system.",
+                identity.platform_id
+            ),
         )),
         CanonicalIdentityStatus::Unknown => blockers.push(blocker(
             LaunchBlockerKind::IdentityUnresolved,
-            "verified Amiga identity is unavailable",
+            NOT_IDENTIFIED,
         )),
         CanonicalIdentityStatus::Conflicting => blockers.push(blocker(
             LaunchBlockerKind::IdentityConflict,
-            "verified Amiga identity is conflicting",
+            "This file matches more than one game, so EmuWiz cannot tell which one to start. Settle \
+             which game it is first, then press Play again.",
         )),
     }
     if input.profile.emulator != emulator {
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadProfileMissing,
-            "selected profile belongs to a different Amiga emulator",
+            format!(
+                "The settings found belong to another Amiga emulator, not to {}. Choose the \
+                 emulator for this game again.",
+                emulator_name(emulator)
+            ),
         ));
     }
     if input.profile.candidate_count != 1 {
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadProfileAmbiguous,
-            "exactly one eligible emulator profile is required",
+            format!(
+                "EmuWiz found {} sets of {} settings and needs exactly one, so that it never \
+                 guesses. Keep only the one you use, then press Play again.",
+                input.profile.candidate_count,
+                emulator_name(emulator)
+            ),
         ));
     }
     if !input.profile.eligible {
         blockers.push(blocker(
             LaunchBlockerKind::ProfileIneligible,
-            "selected emulator profile is not eligible",
+            format!(
+                "The {} settings folder is missing or cannot be used safely. Start {} once by \
+                 itself so that it makes its folder, then press Play again.",
+                emulator_name(emulator),
+                emulator_name(emulator)
+            ),
         ));
     }
     if input.profile.verified_identity.trim().is_empty() {
         blockers.push(blocker(
             LaunchBlockerKind::IdentityUnresolved,
-            "profile has no verified WHDLoad identity binding",
+            NOT_IDENTIFIED,
         ));
     }
     if input.profile.executable.is_none() {
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadExecutableMissing,
-            "emulator executable is missing",
+            no_program(emulator),
         ));
     }
     // A configuration is passed positionally, so it must be an absolute
@@ -178,12 +244,11 @@ fn common_blockers(input: &WHDLoadLaunchInput, emulator: AmigaEmulatorKind) -> V
             LaunchBlockerKind::WhdloadProfileMissing,
             match input.profile.emulator {
                 AmigaEmulatorKind::FsUae => {
-                    "FS-UAE has no readable fs-uae.conf to start with. Launcher.ini holds the \
-                     FS-UAE Launcher's own settings and is never used; save an fs-uae.conf from \
-                     FS-UAE (with your Amiga model and Kickstart), then check again."
+                    NO_FSUAE_SETTINGS
                 }
                 AmigaEmulatorKind::Amiberry => {
-                    "emulator configuration is missing or not an absolute path"
+                    "Amiberry has no settings file EmuWiz can start with. Save your settings in Amiberry \
+                     (with your Amiga model and Kickstart), then press Play again."
                 }
             },
         ));
@@ -203,22 +268,36 @@ fn common_blockers(input: &WHDLoadLaunchInput, emulator: AmigaEmulatorKind) -> V
                 | AmigaKickstartState::NotConfigured
         )
     {
+        let name = emulator_name(emulator);
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadKickstartUnavailable,
-            "required Kickstart readiness gate is not satisfied",
+            match input.profile.kickstart {
+                AmigaKickstartState::NotConfigured => format!(
+                    "{name} has no Kickstart file set. Choose your Kickstart file in {name}'s \
+                     settings, then press Play again."
+                ),
+                AmigaKickstartState::Missing => format!(
+                    "The Kickstart file {name} is set to use is not there. Put it back, or choose \
+                     another one in {name}'s settings, then press Play again."
+                ),
+                _ => format!(
+                    "The Kickstart file {name} is set to use cannot be read. Check the file, or \
+                     choose another one in {name}'s settings, then press Play again."
+                ),
+            },
         ));
     }
     let Some(target) = input.target.as_ref() else {
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadTargetMissing,
-            "no verified WHDLoad package target was supplied",
+            NO_PACKAGE,
         ));
         return blockers;
     };
     if !target.package_path.is_absolute() || target.package_path.as_os_str().is_empty() {
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadTargetMissing,
-            "verified WHDLoad package path must be an absolute path",
+            NO_PACKAGE,
         ));
     }
     match (target.format, emulator) {
@@ -227,14 +306,16 @@ fn common_blockers(input: &WHDLoadLaunchInput, emulator: AmigaEmulatorKind) -> V
         (WhdloadPackageFormat::InstalledDirectory, AmigaEmulatorKind::Amiberry) => {
             blockers.push(blocker(
                 LaunchBlockerKind::WhdloadTargetUnsupported,
-                "Amiberry has no proven launch contract for an installed WHDLoad folder",
+                "EmuWiz starts Amiberry with packed WHDLoad games (.lha or .lzh) only, and this one is \
+                 an unpacked folder. Use the packed version of this game.",
             ))
         }
     }
     let Some(slave) = input.slave.as_ref() else {
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadSlaveMissing,
-            "a selected WHDLoad slave is required",
+            "EmuWiz found no start-up file (.slave) for this game, so it may be incomplete. Try another \
+             copy of the game.",
         ));
         return blockers;
     };
@@ -245,7 +326,8 @@ fn common_blockers(input: &WHDLoadLaunchInput, emulator: AmigaEmulatorKind) -> V
     {
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadSlaveNotBound,
-            "selected slave must be an explicit basename bound to an absolute artifact path",
+            "The start-up file (.slave) EmuWiz knows for this game is not where it should be. Open the \
+             game again, then press Play.",
         ));
     }
     if target.format == WhdloadPackageFormat::InstalledDirectory
@@ -254,7 +336,8 @@ fn common_blockers(input: &WHDLoadLaunchInput, emulator: AmigaEmulatorKind) -> V
     {
         blockers.push(blocker(
             LaunchBlockerKind::WhdloadSlaveNotBound,
-            "the selected slave must be a file directly inside the installed WHDLoad folder",
+            "The start-up file (.slave) EmuWiz knows for this game is not where it should be. Open the \
+             game again, then press Play.",
         ));
     }
     blockers

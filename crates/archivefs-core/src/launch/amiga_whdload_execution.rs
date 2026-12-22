@@ -69,7 +69,7 @@ pub fn preflight_amiga_whdload_launch(
         .command
         .as_ref()
         .ok_or_else(|| AmigaWHDLoadLaunchError {
-            detail: format!("WHDLoad launch blocked: {:?}", plan.blockers),
+            detail: super::amiga_whdload_command::blocked_message(&plan.blockers),
         })?;
     regular_file(&command.executable, "emulator executable")?;
     regular_file(&command.profile_configuration, "WHDLoad emulator profile")?;
