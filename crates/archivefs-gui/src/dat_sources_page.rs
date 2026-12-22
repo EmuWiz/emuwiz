@@ -283,6 +283,8 @@ pub(crate) struct DatSourceRowView {
     pub(crate) catalogue_use: CatalogueUse,
     /// For one whose header rules its system out: the system it names.
     pub(crate) named_system: Option<&'static str>,
+    /// What tells it from the others of its name.
+    pub(crate) told_apart: Option<String>,
     /// `catalogue_use` is what it will be after Save: the list, its file, its
     /// system or its switch has an unsaved change.
     pub(crate) use_unsaved: bool,
@@ -322,6 +324,7 @@ impl Default for DatSourceRowView {
             mame_replacement_candidate: None,
             catalogue_use: CatalogueUse::default(),
             named_system: None,
+            told_apart: None,
             use_unsaved: false,
         }
     }
@@ -2609,6 +2612,11 @@ pub(crate) enum DatSourcesPageAction {
         id: String,
         platform: String,
     },
+    /// The person agreed to the one system that the header of each of these
+    /// catalogues names: its id and that system. Saved at once.
+    UseSuggestedSystems(Vec<(String, String)>),
+    /// Takes all of those back that were not changed since.
+    UndoSuggestedSystems,
     /// Undoes the last saved change that stopped catalogues being used as
     /// they were (see `put_back.rs`), saved at once and alone.
     PutBackCatalogues,
@@ -3800,6 +3808,9 @@ pub(crate) struct DatSourcesPageState {
     load_problems: Vec<String>,
     save_state: DatSaveState,
     platform_assignment: Option<Result<String, String>>,
+    /// Each catalogue as it was before the suggested systems were set for all
+    /// at once, and the system it got.
+    suggested_before: Vec<(DatSourceEntry, String)>,
     save_results: BTreeMap<(DatSaveOperation, String), DatSaveResult>,
     /// Sources validated this session whose next step, an Audit, has not run
     /// yet. Only used to point at that step; nothing runs automatically.
@@ -5341,6 +5352,12 @@ impl DatSourcesPageState {
                 } else if let Err(error) = self.assign_platform_now(&id, &platform, true) {
                     self.action_error = Some(error);
                 }
+            }
+            DatSourcesPageAction::UseSuggestedSystems(choices) => {
+                self.platform_assignment = Some(self.use_suggested_systems(&choices));
+            }
+            DatSourcesPageAction::UndoSuggestedSystems => {
+                self.platform_assignment = Some(self.undo_suggested_systems());
             }
             DatSourcesPageAction::PutBackCatalogues => self.put_back_catalogues(),
             DatSourcesPageAction::Remove { id } => {
@@ -7634,6 +7651,76 @@ impl DatSourcesPageState {
         Ok(format!("Saved: {name} is now used for {platform}."))
     }
 
+    /// Sets all of `choices` in one save, or none.
+    fn use_suggested_systems(&mut self, choices: &[(String, String)]) -> Result<String, String> {
+        if self.load_error.is_some() {
+            return Err("Not saved: the existing catalogue list could not be read.".into());
+        }
+        if self.is_dirty() {
+            return Err("Not saved: save or discard the other changes first.".into());
+        }
+        let mut next = self.saved.clone();
+        let mut before = Vec::new();
+        for (id, platform) in choices {
+            // One that got a system meanwhile keeps it.
+            if archivefs_core::canonical_platform_for_alias(platform) == Some(platform.as_str())
+                && let Some(entry) = next.get_mut(id)
+                && entry.platform.is_none()
+            {
+                before.push((entry.clone(), platform.clone()));
+                entry.set_platform_by_person(Some(platform.clone()));
+            }
+        }
+        if before.is_empty() {
+            return Err("Nothing was changed: these catalogues have a system by now.".into());
+        }
+        self.save_checked(&next)
+            .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+        self.draft = next.clone();
+        self.take_saved(next);
+        let set = before.len();
+        self.suggested_before = before;
+        Ok(format!("Saved: {set} catalogues are now used for the systems they name."))
+    }
+
+    /// Those of the last [`Self::use_suggested_systems`] that are still as it
+    /// set them, as they were before it.
+    fn suggested_to_undo(&self) -> impl Iterator<Item = &DatSourceEntry> {
+        self.suggested_before
+            .iter()
+            .filter(|(before, platform)| {
+                self.saved.get(&before.id).is_some_and(|now| {
+                    now.platform_chosen_by_person && now.platform.as_ref() == Some(platform)
+                })
+            })
+            .map(|(before, _)| before)
+    }
+
+    fn undo_suggested_systems(&mut self) -> Result<String, String> {
+        let back: Vec<DatSourceEntry> = self.suggested_to_undo().cloned().collect();
+        if back.is_empty() {
+            return Err("There is nothing to undo.".into());
+        }
+        let restore = |list: &mut DatSourceRegistry| {
+            for before in &back {
+                if let Some(entry) = list.get_mut(&before.id) {
+                    entry.set_platform_by_person(None);
+                    // It was no "no" to a system that proves itself later.
+                    entry.automatic_system_declined = before.automatic_system_declined;
+                }
+            }
+        };
+        let mut next = self.saved.clone();
+        restore(&mut next);
+        self.save_checked(&next)
+            .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+        self.take_saved(next);
+        // Other changes that wait for Save stay.
+        restore(&mut self.draft);
+        self.suggested_before.clear();
+        Ok(format!("Saved: {} catalogues are without a system again.", back.len()))
+    }
+
     fn save(&mut self) {
         if self.load_error.is_some() {
             self.save_state = DatSaveState::Failed(
@@ -9633,6 +9720,7 @@ impl DatSourcesPageState {
             // Filled in by the page view, from the recognition it shows.
             catalogue_use: CatalogueUse::default(),
             named_system: None,
+            told_apart: None,
             use_unsaved: saved.is_none_or(|saved| {
                 (saved.enabled, &saved.path, &saved.platform)
                     != (entry.enabled, &entry.path, &entry.platform)
