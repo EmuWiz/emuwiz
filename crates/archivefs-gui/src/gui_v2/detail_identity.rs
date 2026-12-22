@@ -484,6 +484,11 @@ pub(super) fn identity_wording(
                 "Several possible matches",
                 "More than one trusted entry fits this file. EmuWiz will not guess.",
             ),
+            ReviewState::Conflict { detail } if super::identity_review::partly(detail) => wording(
+                Confidence::Ambiguous,
+                "Partly matched",
+                "Some of this game's disks are in the identification data, not all of them.",
+            ),
             ReviewState::Conflict { .. } => wording(
                 Confidence::Ambiguous,
                 "Evidence disagrees",

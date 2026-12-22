@@ -1240,11 +1240,16 @@ impl CatalogueSet {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
+        let mut set = serde_json::json!({
             "platform": self.platform,
             "catalogues": self.catalogues,
-        }))
-        .unwrap_or_default()
+        });
+        // Raw disks are compared with DIM images now: an answer saved before
+        // that is not the answer the same lists give today.
+        if crate::dat::dim_contents::is_x68000(Some(&self.platform)) {
+            set["raw_disks_as_dim"] = true.into();
+        }
+        serde_json::to_vec(&set).unwrap_or_default()
     }
 
     pub fn sha256(&self) -> String {

@@ -103,7 +103,7 @@ fn a_list_whose_formats_overlap_the_owned_ones_is_added_journalled_and_not_fetch
 fn a_list_of_formats_the_person_does_not_own_is_left_out_and_not_downloaded_again() {
     let setup = Setup::new();
     let fake = Fake::default();
-    let report = setup.run(&["hdm", "hdf", "d88"], &fake);
+    let report = setup.run(&["hdf", "d88"], &fake);
     assert!(report.added.is_empty());
     assert_eq!(report.declined.len(), 1);
     assert!(report.declined[0].1.contains(".dim"), "{report:?}");
@@ -113,10 +113,11 @@ fn a_list_of_formats_the_person_does_not_own_is_left_out_and_not_downloaded_agai
             .unwrap_or(true)
     );
     // Same owned formats: judged once, never fetched again.
-    setup.run(&["hdm", "hdf", "d88"], &fake);
+    setup.run(&["hdf", "d88"], &fake);
     assert_eq!(*fake.fetches.borrow(), 1);
     // The person's files changed to include .dim: judged again.
-    let later = setup.run(&["dim"], &fake);
+    // A raw .hdm disk is compared with a DIM image too.
+    let later = setup.run(&["hdm"], &fake);
     assert_eq!(later.added.len(), 1);
 }
 

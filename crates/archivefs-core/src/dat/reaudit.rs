@@ -1104,7 +1104,7 @@ fn catalogues_for(
                 source_id,
                 name,
                 sha256,
-                kinds: rom_kinds(&resolved),
+                kinds: rom_kinds(&resolved, platform),
             });
         }
         Err(CatalogueResolveError::NoCatalogueForPlatform { .. }) => {
@@ -1156,7 +1156,7 @@ fn catalogues_for(
             continue;
         }
         let rank = naming_rank(resolved.ecosystem, &name);
-        let kinds = rom_kinds(&resolved);
+        let kinds = rom_kinds(&resolved, platform);
         pool.push(PoolCatalogue {
             source_id,
             display_name: name,
@@ -1679,6 +1679,8 @@ enum Seen {
     Probable(Option<String>),
     /// Several entries fit, or the evidence conflicts.
     Ambiguous,
+    /// Some of the game's disks match, and which; not the whole game.
+    Partly(String),
     /// A definitive "not in this catalogue", with its proof.
     NoMatch(Box<PersistedLibraryDatIdentity>),
     /// The catalogue was usable and the game was read, or its format is not
@@ -1694,6 +1696,11 @@ impl Seen {
         match identity.verification_state {
             DatVerificationState::VerifiedSingleMatch { .. } => Self::Verified(Box::new(identity)),
             DatVerificationState::Probable => Self::Probable(name),
+            DatVerificationState::Conflicting { detail }
+                if detail.starts_with(super::dim_contents::PARTLY) =>
+            {
+                Self::Partly(detail)
+            }
             DatVerificationState::AmbiguousMultipleCandidates { .. }
             | DatVerificationState::Conflicting { .. } => Self::Ambiguous,
             DatVerificationState::NoMatch => Self::NoMatch(Box::new(identity)),
@@ -1765,6 +1772,7 @@ fn reason_is_definitive(reason: &str) -> bool {
     ]
     .contains(&reason)
         || reason.starts_with(CATALOGUES_DISAGREE)
+        || reason.starts_with(super::dim_contents::PARTLY)
         || reason.ends_with(LISTED_MORE_THAN_ONCE)
         || (reason.starts_with("Not settled by ")
             && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
@@ -1823,8 +1831,8 @@ enum Settled {
 }
 
 /// The lower-case extensions of the entries a catalogue lists.
-fn rom_kinds(resolved: &ResolvedCatalogue) -> BTreeSet<String> {
-    resolved
+fn rom_kinds(resolved: &ResolvedCatalogue, platform: &str) -> BTreeSet<String> {
+    let kinds = resolved
         .parsed
         .games
         .iter()
@@ -1834,7 +1842,12 @@ fn rom_kinds(resolved: &ResolvedCatalogue) -> BTreeSet<String> {
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
         })
-        .collect()
+        .collect();
+    if super::dim_contents::is_x68000(Some(platform)) {
+        super::dim_contents::with_raw_disks(kinds)
+    } else {
+        kinds
+    }
 }
 
 /// File kinds that hold a whole installed game or a set of disks and that no
@@ -2071,6 +2084,14 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         }
         return Settled::Match(verified);
     }
+    // One list has the whole game when it verified above; otherwise the
+    // first list with a part of it says what is missing.
+    if let Some(detail) = seen.iter().find_map(|s| match s {
+        Seen::Partly(detail) => Some(detail),
+        _ => None,
+    }) {
+        return Settled::Ambiguous(detail.clone());
+    }
     // No catalogue matched. A definitive "listed in none" needs at least one
     // proof-bearing negative, and every negative must be about the same
     // content read from the same file object.
@@ -2175,7 +2196,7 @@ fn same_result(
 /// verified or ambiguous (#501).
 fn seen_for_finding(identity: PersistedLibraryDatIdentity, member_hit: bool) -> Seen {
     match Seen::of(identity) {
-        seen @ (Seen::Verified(_) | Seen::Ambiguous) => seen,
+        seen @ (Seen::Verified(_) | Seen::Ambiguous | Seen::Partly(_)) => seen,
         _ if member_hit => Seen::Ambiguous,
         seen => seen,
     }
