@@ -283,13 +283,24 @@ impl NativeWorkflows {
                     let roots =
                     archivefs_core::patch_manager::PpssppProfileDiscoveryRoots::from_environment()
                         .ok()?;
-                    archivefs_core::patch_manager::discover_ppsspp_profiles(&roots)
-                        .profiles
-                        .into_iter()
-                        .find(|profile| profile.eligible)
+                    // The settings folder Play would start: the one a
+                    // program binds to (with a saved choice, only the
+                    // chosen copy binds). Several: no guess.
+                    let mut bound: Vec<_> =
+                        archivefs_core::patch_manager::discover_ppsspp_profiles(&roots)
+                            .profiles
+                            .into_iter()
+                            .filter(|profile| {
+                                archivefs_core::patch_manager::resolve_ppsspp_native_launch_binding(
+                                    profile,
+                                )
+                                .is_ok()
+                            })
+                            .collect();
+                    (bound.len() == 1).then(|| bound.remove(0))
                 });
         let Some(profile) = profile else {
-            ui.label("No usable PPSSPP profile was found, so texture packs are unavailable. Nothing was created.");
+            ui.label("EmuWiz can't tell which PPSSPP Play uses (none was found, or more than one is set up and none is chosen in Emulator Setup), so texture packs are unavailable. Nothing was created.");
             return;
         };
         crate::ppsspp_texture_mod_page::show_ppsspp_texture_mod_panel(

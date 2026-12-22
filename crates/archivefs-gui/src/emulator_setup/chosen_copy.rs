@@ -33,6 +33,9 @@ pub(crate) fn sentence(display_name: &str, problem: &ChosenCopyProblem) -> Strin
         ChosenCopyProblem::Gone => format!(
             "The copy of {display_name} you chose can't be found. Open Emulator Setup to choose again."
         ),
+        ChosenCopyProblem::NotReady => format!(
+            "The copy of {display_name} you chose isn't ready to play yet (a copy that has never been opened has no settings folder). Open it once on its own, or open Emulator Setup to choose another copy."
+        ),
         ChosenCopyProblem::PlaceUnavailable { folder } => format!(
             "The copy of {display_name} you chose is in {}, which isn't available. Connect that drive, or open Emulator Setup to choose another copy.",
             folder.display()
@@ -51,6 +54,13 @@ pub(crate) fn is_refusal(detail: &str) -> bool {
 #[must_use]
 pub(crate) fn is_place_unavailable(detail: &str) -> bool {
     is_refusal(detail) && detail.contains(", which isn't available.")
+}
+
+/// Whether such a refusal is about a chosen copy that is there but cannot
+/// be started yet.
+#[must_use]
+pub(crate) fn is_not_ready(detail: &str) -> bool {
+    is_refusal(detail) && detail.contains(" you chose isn't ready to play yet")
 }
 
 /// The emulators, among those offered in `profiles`, for which Play has no
@@ -179,6 +189,9 @@ mod tests {
         assert!(!away.contains("can't be found"));
         assert!(is_refusal(&gone) && is_refusal(&away));
         assert!(is_place_unavailable(&away) && !is_place_unavailable(&gone));
+        let unopened = sentence("PCSX2", &ChosenCopyProblem::NotReady);
+        assert!(is_refusal(&unopened) && is_not_ready(&unopened));
+        assert!(!is_not_ready(&gone) && !unopened.contains("can't be found"));
     }
 
     #[test]

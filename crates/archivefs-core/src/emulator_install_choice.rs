@@ -342,17 +342,20 @@ pub enum ChosenCopyProblem {
     /// The folder or drive holding the chosen program is not available (an
     /// unplugged drive): the choice is kept for when it returns.
     PlaceUnavailable { folder: PathBuf },
+    /// The chosen copy is there, but Play cannot start it yet (a Flatpak
+    /// that has never been opened has no settings folder, for example).
+    NotReady,
 }
 
-/// The reason, if any, that `emulator_id`'s saved choice explains Play
-/// having nothing to start. `None` when nothing is chosen, or the chosen
-/// copy is still there (Play's own refusal then speaks for itself).
+/// Why `emulator_id`'s saved choice leaves Play nothing to start. Call it
+/// only when no settings folder of that emulator can be started. `None`
+/// when nothing is chosen.
 #[must_use]
 pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
     match get(emulator_id)? {
         Choice::Path { path } => {
             if path.is_file() {
-                return None;
+                return Some(ChosenCopyProblem::NotReady);
             }
             match path.parent() {
                 Some(folder) if !folder.is_dir() => Some(ChosenCopyProblem::PlaceUnavailable {
@@ -363,9 +366,15 @@ pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
         }
         Choice::Flatpak { app_id } => {
             let roots = crate::launch::installation_known::KnownInstallRoots::from_environment()?;
-            crate::launch::installation_known::resolve_flatpak_launch(&app_id, &roots)
-                .is_err()
-                .then_some(ChosenCopyProblem::Gone)
+            Some(
+                if crate::launch::installation_known::resolve_flatpak_launch(&app_id, &roots)
+                    .is_err()
+                {
+                    ChosenCopyProblem::Gone
+                } else {
+                    ChosenCopyProblem::NotReady
+                },
+            )
         }
     }
 }
