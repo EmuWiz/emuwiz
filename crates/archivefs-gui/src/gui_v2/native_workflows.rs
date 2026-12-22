@@ -70,6 +70,9 @@ pub(super) struct NativeWorkflows {
     lookup_online_requested: bool,
     /// Set by an explicit "Check again": the library is read again too.
     library_reload_requested: bool,
+    /// The last scan run seen here (None: not looked yet), so a scan started
+    /// from Sources reaches the Library and the other pages.
+    scan_run_seen: Option<Option<i64>>,
     /// Set by the Launch page's "Confirm for this folder…" shortcut: the
     /// folder and system for the Folder systems page to tick.
     folder_confirm_requested: Option<(PathBuf, String)>,
@@ -134,6 +137,9 @@ pub(super) struct NativeWorkflows {
     /// The pass number is the last egui pass this game's Launch page was
     /// drawn in: see [`pending_play_is_live`].
     pending_play: Option<(i64, u64)>,
+    /// The game whose "Set up emulator" or "Check BIOS / Firmware" opened
+    /// Emulators or Firmware, so those pages can name it and lead back.
+    pub(super) setup_for_game: Option<i64>,
     /// The pending Play waits on the card it was pressed on, not on the
     /// Launch page: only its BIOS check is unfinished.
     pending_on_card: bool,
@@ -696,6 +702,7 @@ impl NativeWorkflows {
             app,
             lookup_online_requested: false,
             library_reload_requested: false,
+            scan_run_seen: None,
             folder_confirm_requested: None,
             romm_title_setting: None,
             romm_title_setting_error: None,
@@ -732,6 +739,7 @@ impl NativeWorkflows {
             launch_refusal_new: false,
             shown_readiness: None,
             pending_play: None,
+            setup_for_game: None,
             pending_on_card: false,
             play_asked: None,
             waiting_for_bios: false,
@@ -874,7 +882,11 @@ impl NativeWorkflows {
             let failure = error
                 .clone()
                 .map(|error| self.launch_failure_in_words(error));
-            self.session_tracking.launch_finished(error.clone());
+            let marks = match self.launch_kind {
+                Some(LaunchKind::RetroArch) => self.app.launch_retroarch.session_marks(),
+                _ => None,
+            };
+            self.session_tracking.launch_finished(error.clone(), marks);
             super::kept_copies::session_ended(self.launch_played.take());
             self.launches_finished = self.launches_finished.wrapping_add(1);
             self.launch_refusal_new = failure.is_some();
@@ -1739,6 +1751,14 @@ impl NativeWorkflows {
         action: ReadinessAction,
         game_id: i64,
     ) -> Option<Route> {
+        if matches!(
+            action,
+            ReadinessAction::SetUpEmulator
+                | ReadinessAction::CheckFirmware
+                | ReadinessAction::AddArcadeFolder
+        ) {
+            self.setup_for_game = Some(game_id);
+        }
         if action == ReadinessAction::PlayWithoutCheats {
             return self.play_without_cheats(context, game_id);
         }
@@ -2026,6 +2046,23 @@ impl NativeWorkflows {
     /// read again.
     pub(super) fn take_library_reload(&mut self) -> bool {
         std::mem::take(&mut self.library_reload_requested)
+    }
+
+    /// True once after a scan finished here (its run id changed): the pages
+    /// that keep their own read of the library must read it again. The first
+    /// look only records the current run.
+    pub(super) fn take_scan_finished(&mut self) -> bool {
+        let now = match &self.app.database_state {
+            crate::DatabaseState::Ready {
+                last_scan_summary: Some(summary),
+                ..
+            } => Some(summary.scan_run_id),
+            _ => None,
+        };
+        match self.scan_run_seen.replace(now) {
+            None => false,
+            Some(before) => before != now && now.is_some(),
+        }
     }
 
     /// True once after the card's "Check Hasheous…" shortcut was pressed.
@@ -6372,6 +6409,17 @@ fn lifecycle_setup_panel(
                     egui::Color32::from_rgb(235, 120, 100),
                     "Your selected installation can no longer be found.",
                 );
+                // Without this the old choice stayed for ever: nothing else
+                // clears it, and every page kept reporting it as broken.
+                if ui
+                    .button("Forget this choice")
+                    .on_hover_text(
+                        "EmuWiz goes back to the installation it finds. Choose another one below at any time.",
+                    )
+                    .clicked()
+                {
+                    crate::emulator_install_choice::set(&projection.emulator_id, None);
+                }
             }
             if let Some(notice) =
                 lifecycle_selection_notice(projection.state, projection.selected.is_some())

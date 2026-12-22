@@ -26,7 +26,7 @@
 
 use archivefs_core::launch::process_log::{self, StartedProcess};
 use archivefs_core::save_continuity::ContinuityError;
-use archivefs_core::save_continuity::session::{ProcFs, SessionGame, SessionState};
+use archivefs_core::save_continuity::session::{EmuWizMarks, ProcFs, SessionGame, SessionState};
 use archivefs_core::save_continuity::tracker::{
     Baseline, LaunchTracker, classify_started, saves_known_for,
 };
@@ -78,6 +78,9 @@ enum Message {
     },
     Finished {
         failure: Option<String>,
+        /// What the launch page knew as it ended (a forced close, a failed
+        /// save write), when it knows anything.
+        marks: Option<EmuWizMarks>,
         /// Processes started from this sequence on came after this launch
         /// was over and belong to a later one.
         until_sequence: u64,
@@ -240,9 +243,10 @@ impl SessionTracking {
 
     /// Blue's launch activity is over (the process it started has ended, or
     /// none could be started).
-    pub(super) fn launch_finished(&mut self, failure: Option<String>) {
+    pub(super) fn launch_finished(&mut self, failure: Option<String>, marks: Option<EmuWizMarks>) {
         self.send(Message::Finished {
             failure,
+            marks,
             until_sequence: process_log::next_sequence(),
         });
     }
@@ -303,6 +307,8 @@ struct Open {
     waited_for_emulator: u32,
     /// Blue reported the launch over.
     over: Option<Option<String>>,
+    /// What the launch page knew as it ended; written once, before the end.
+    marks: Option<EmuWizMarks>,
     /// The launcher's exit has been passed on; the emulator may live on.
     launcher_done: bool,
     waited_for_status: u32,
@@ -390,6 +396,7 @@ fn take(tracker: &LaunchTracker, sessions: &mut Vec<Open>, message: Message) {
                     bound: None,
                     waited_for_emulator: 0,
                     over: None,
+                    marks: None,
                     launcher_done: false,
                     waited_for_status: 0,
                 });
@@ -397,12 +404,14 @@ fn take(tracker: &LaunchTracker, sessions: &mut Vec<Open>, message: Message) {
         }
         Message::Finished {
             failure,
+            marks,
             until_sequence,
         } => {
             // The launch that is over is the oldest one not yet over:
             // launches do not overlap, and messages arrive in order.
             if let Some(session) = sessions.iter_mut().find(|session| session.over.is_none()) {
                 session.over = Some(failure);
+                session.marks = marks;
                 session.until_sequence = Some(until_sequence);
             }
         }
@@ -499,6 +508,11 @@ fn follow(tracker: &LaunchTracker, session: &mut Open, started_since: StartedSin
         // launch end. Wait for it rather than record "not available".
         session.waited_for_status += 1;
         return true;
+    }
+    if let Some(marks) = session.marks.take() {
+        // Before the end is written, so the ended record carries them. A
+        // failure here leaves the record without marks: "not known".
+        let _ = tracker.note_emuwiz_marks(&session.session_id, &marks);
     }
     match tracker.finished(&session.session_id, exit, failure.as_deref()) {
         Ok(record) if record.state == SessionState::Started => {
@@ -632,6 +646,7 @@ mod tests {
         worker
             .send(Message::Finished {
                 failure: None,
+                marks: None,
                 until_sequence: u64::MAX,
             })
             .unwrap();
@@ -653,6 +668,91 @@ mod tests {
             "{:?}",
             ended.end
         );
+        // Blue knew nothing more: the record carries no marks, so nothing
+        // is claimed about a forced close or a save.
+        assert_eq!(ended.emuwiz_marks, None);
+        assert!(!ended.forced_by_emuwiz());
+    }
+
+    /// Ends one launch of `sleep` (status 1, as RetroArch ends after a
+    /// force-close request) with `marks` from the launch page.
+    fn launch_ending_with(sequence: u64, marks: Option<EmuWizMarks>) -> SessionRecord {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, home) = (dir.path().join("continuity"), dir.path().join("home"));
+        std::fs::create_dir_all(&home).unwrap();
+        let worker = tracking(&root, &home, Duration::from_millis(50));
+        worker
+            .send(Message::Began {
+                after_sequence: sequence,
+                game: game(),
+                emulator: "RetroArch".into(),
+            })
+            .unwrap();
+        until("the request is recorded", || sessions(&root).len() == 1);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut process = StartedProcess {
+            sequence,
+            pid: child.id(),
+            start_ticks: ticks(child.id()),
+            executable: PathBuf::from("/usr/bin/sleep"),
+            arguments: vec!["30".into()],
+            exit: None,
+            gate_token: None,
+        };
+        report(process.clone());
+        until("the process is recorded", || {
+            sessions(&root)[0].state == SessionState::Started
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        process.exit = Some(ExitSummary::Code(1));
+        report(process);
+        worker
+            .send(Message::Finished {
+                failure: None,
+                marks,
+                until_sequence: u64::MAX,
+            })
+            .unwrap();
+        until("the end is recorded", || {
+            sessions(&root)[0].state == SessionState::Ended
+        });
+        sessions(&root).remove(0)
+    }
+
+    #[test]
+    fn a_close_forced_through_blue_is_kept_on_the_ended_session() {
+        let ended = launch_ending_with(
+            9_000_101,
+            Some(EmuWizMarks {
+                forced_close: true,
+                save_write_failed: None,
+            }),
+        );
+        assert!(ended.forced_by_emuwiz(), "{ended:?}");
+        assert_eq!(
+            ended.status_line(),
+            "You closed this by force. The last in-game save may not have been written"
+        );
+        assert!(ended.needs_attention());
+    }
+
+    #[test]
+    fn a_launch_page_that_knew_nothing_leaves_the_session_as_before() {
+        let plain = launch_ending_with(9_000_102, None);
+        let empty = launch_ending_with(9_000_103, Some(EmuWizMarks::default()));
+        for ended in [plain, empty] {
+            assert_eq!(ended.emuwiz_marks, None);
+            assert!(!ended.forced_by_emuwiz());
+            assert!(
+                !ended.status_line().contains("force"),
+                "{}",
+                ended.status_line()
+            );
+        }
     }
 
     #[test]
@@ -671,6 +771,7 @@ mod tests {
         worker
             .send(Message::Finished {
                 failure: Some("the core is missing".into()),
+                marks: None,
                 until_sequence: 9_000_002,
             })
             .unwrap();
@@ -726,6 +827,7 @@ mod tests {
         worker
             .send(Message::Finished {
                 failure: Some("the BIOS is missing".into()),
+                marks: None,
                 // Over before the process with this number was started.
                 until_sequence: SEQUENCE,
             })
@@ -773,6 +875,7 @@ mod tests {
             worker
                 .send(Message::Finished {
                     failure: None,
+                    marks: None,
                     until_sequence: u64::MAX,
                 })
                 .unwrap();
@@ -900,6 +1003,7 @@ mod tests {
         worker
             .send(Message::Finished {
                 failure: None,
+                marks: None,
                 until_sequence: u64::MAX,
             })
             .unwrap();

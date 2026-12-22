@@ -806,6 +806,7 @@ pub fn plan_first_matching_in(
 ) -> Result<FirstMatchPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
+    let unlisted = db.saved_dat_unlisted_sources().map_err(|e| e.to_string())?;
     // (game, catalogue): what a previous run that saved nothing found.
     let tried: HashMap<(i64, String), crate::database::DatRecheckAttempt> = db
         .dat_recheck_attempts()
@@ -904,9 +905,16 @@ pub fn plan_first_matching_in(
             }
         };
         // Already has a result from this very catalogue (or one of the set):
-        // the re-check's job.
+        // the re-check's job. But "not in this catalogue" from one of several
+        // is no answer from the others (one may have been added since), so
+        // that game is matched against the whole set; the set's own "listed
+        // in none" record below then stops it being read again.
         if saved_here.is_some_and(|sources| {
-            sources.contains(&source_id) || pool.iter().any(|c| sources.contains(&c.source_id))
+            sources.contains(&source_id)
+                || pool.iter().any(|c| {
+                    sources.contains(&c.source_id)
+                        && !unlisted.contains(&(archive.id, c.source_id.clone()))
+                })
         }) {
             first.already_checked += 1;
             continue;
@@ -2190,6 +2198,38 @@ enum PoolFailure {
     },
 }
 
+/// Puts the hashes an earlier check saved for `rows` into the run's hash
+/// cache, so screening does not read those files again. Only a loose file
+/// that is still the very object that was hashed counts (path, size, times,
+/// device and inode; the cache checks this again on use and never trusts
+/// storage that cannot show a change). A save still reads the file afresh.
+/// Whatever cannot be reused is simply read.
+fn reuse_saved_hashes(db: &Database, rows: &BTreeMap<i64, PathBuf>, hash_cache: &Path) {
+    let mut cache = super::sources::audit_cache::AuditHashCache::load(hash_cache.to_path_buf());
+    let mut reused = false;
+    for (id, path) in rows {
+        let Ok(saved) = db.library_dat_identities_for_item(*id) else {
+            continue;
+        };
+        for identity in saved {
+            let hashes = identity.audited_hashes;
+            let (Some(file), Some(crc32), Some(md5), Some(sha1)) =
+                (identity.audit_file, hashes.crc32, hashes.md5, hashes.sha1)
+            else {
+                continue;
+            };
+            if &file.path == path && identity.disc_members.is_empty() && file.still_current() {
+                cache.insert(path, &file, crc32, md5, sha1);
+                reused = true;
+                break;
+            }
+        }
+    }
+    if reused {
+        let _ = cache.save();
+    }
+}
+
 /// Reads `rows` against every catalogue of the group's set. Nothing is
 /// saved. Fails as a whole when any catalogue cannot be read or a file
 /// changes during the reads: a partial read never settles anything.
@@ -2208,9 +2248,9 @@ fn screen_pool(
         reason,
         changed: Vec::new(),
     };
-    let library = Database::open_read_only(database_path)
-        .and_then(|db| db.load_archives())
-        .map_err(|e| set_failure(e.to_string()))?;
+    let db = Database::open_read_only(database_path).map_err(|e| set_failure(e.to_string()))?;
+    let library = db.load_archives().map_err(|e| set_failure(e.to_string()))?;
+    reuse_saved_hashes(&db, rows, hash_cache);
     let by_path: HashMap<&Path, i64> = rows.iter().map(|(id, p)| (p.as_path(), *id)).collect();
     let mut screen = PoolScreen {
         seen: rows.keys().map(|id| (*id, Vec::new())).collect(),

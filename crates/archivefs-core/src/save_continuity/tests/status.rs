@@ -82,9 +82,19 @@ impl World {
 }
 
 fn capture(bench: &Bench, file: &Path, time: i64, preceding: PrecedingSession) -> CaptureOutcome {
+    capture_by(bench, file, time, preceding, &CLOSED)
+}
+
+fn capture_by(
+    bench: &Bench,
+    file: &Path,
+    time: i64,
+    preceding: PrecedingSession,
+    observer: &dyn InUseObserver,
+) -> CaptureOutcome {
     let mut ask = request(DEVICE, &[file], time);
     ask.preceding_session = preceding;
-    bench.store.capture(&ask, &CLOSED).unwrap()
+    bench.store.capture(&ask, observer).unwrap()
 }
 
 #[test]
@@ -102,7 +112,8 @@ fn after_a_clean_exit_the_snapshot_says_so_and_still_does_not_call_the_save_good
     assert_eq!(
         preceding,
         PrecedingSession::CleanExit {
-            session_id: session.session_id
+            session_id: session.session_id,
+            save_write_failed: None,
         }
     );
     assert_eq!(preceding.advisory(), Advisory::None);
@@ -544,6 +555,7 @@ fn the_same_bytes_after_a_crash_are_a_separate_snapshot_and_nothing_is_replaced(
         10,
         PrecedingSession::CleanExit {
             session_id: "s1".into(),
+            save_write_failed: None,
         },
     );
     let after_crash = capture(
@@ -582,16 +594,24 @@ fn the_same_bytes_after_a_crash_are_a_separate_snapshot_and_nothing_is_replaced(
 
 #[test]
 fn pruning_never_proposes_the_newest_clean_recovery_point() {
+    // On storage with the kernel watch, and on storage without it.
+    pruning_keeps_the_clean_point(&CLOSED);
+    pruning_keeps_the_clean_point(&super::Unwatched(InUse::NotDetected));
+}
+
+fn pruning_keeps_the_clean_point(observer: &dyn InUseObserver) {
     let bench = Bench::new();
     let file = bench.file("save.srm", b"0");
     fs::write(&file, b"good").unwrap();
-    let good = capture(
+    let good = capture_by(
         &bench,
         &file,
         1,
         PrecedingSession::CleanExit {
             session_id: "s1".into(),
+            save_write_failed: None,
         },
+        observer,
     )
     .manifest()
     .snapshot_id
@@ -599,7 +619,7 @@ fn pruning_never_proposes_the_newest_clean_recovery_point() {
     // Then five suspect snapshots, each different.
     for round in 2..=6 {
         fs::write(&file, format!("suspect {round}")).unwrap();
-        capture(
+        capture_by(
             &bench,
             &file,
             round,
@@ -607,6 +627,7 @@ fn pruning_never_proposes_the_newest_clean_recovery_point() {
                 session_id: format!("s{round}"),
                 signal: 11,
             },
+            observer,
         );
     }
     let before = tree(bench.store.root());
@@ -744,6 +765,7 @@ fn structure_results_claim_only_what_was_checked() {
     };
     ask.preceding_session = PrecedingSession::CleanExit {
         session_id: "s".into(),
+        save_write_failed: None,
     };
     let manifest = bench
         .store
@@ -872,6 +894,7 @@ fn copy_safety_is_decided_before_and_independently_of_any_exit_classification() 
     for preceding in [
         PrecedingSession::CleanExit {
             session_id: "s".into(),
+            save_write_failed: None,
         },
         PrecedingSession::FatalSignal {
             session_id: "s".into(),

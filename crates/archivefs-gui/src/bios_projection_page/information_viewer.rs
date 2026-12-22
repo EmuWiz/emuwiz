@@ -60,6 +60,9 @@ pub(crate) struct FirmwareInformationViewer {
     installed_generation: u64,
     cache: Option<(ViewKey, PlatformFirmwareView)>,
     navigation: Option<FirmwareNavigation>,
+    /// The game this page was last opened for from its "Check BIOS /
+    /// Firmware", so the platform is chosen once and the player can switch.
+    opened_for: Option<i64>,
 }
 
 impl Default for FirmwareInformationViewer {
@@ -73,6 +76,7 @@ impl Default for FirmwareInformationViewer {
             installed_generation: 0,
             cache: None,
             navigation: None,
+            opened_for: None,
         }
     }
 }
@@ -154,6 +158,14 @@ impl FirmwareInformationViewer {
         self.catalogue = None;
         self.catalogue_generation += 1;
         self.import_error = None;
+    }
+
+    /// Opens on `key` the first time the page is shown for `game`.
+    pub(crate) fn show_platform_once(&mut self, game: i64, key: &'static str) {
+        if self.opened_for != Some(game) {
+            self.opened_for = Some(game);
+            self.select_platform(key);
+        }
     }
 
     fn select_platform(&mut self, key: &'static str) {
