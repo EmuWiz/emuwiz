@@ -119,16 +119,15 @@ impl NativeWorkflows {
         let _ = activity;
         match engine {
             Engine::Dolphin => self.show_dolphin_packs(ui),
-            Engine::Pcsx2 => return self.show_pcsx2_packs(ui),
-            Engine::Ppsspp => return self.show_ppsspp_packs(ui),
+            Engine::Pcsx2 => self.show_pcsx2_packs(ui),
+            Engine::Ppsspp => self.show_ppsspp_packs(ui),
         }
-        None
     }
 
-    fn show_dolphin_packs(&mut self, ui: &mut egui::Ui) {
-        let Some(workflow) = self.app.cheat_workflow.as_mut() else {
-            return;
-        };
+    /// Dolphin texture packs go only into the Dolphin Play uses; returns
+    /// Emulator Setup when the player asks to choose there.
+    fn show_dolphin_packs(&mut self, ui: &mut egui::Ui) -> Option<Route> {
+        let workflow = self.app.cheat_workflow.as_mut()?;
         match &self.app.emulator_readiness.dolphin_profiles {
             DolphinProfilesState::NotScanned | DolphinProfilesState::Error(_) => {
                 if let DolphinProfilesState::Error(message) =
@@ -153,7 +152,17 @@ impl NativeWorkflows {
             DolphinProfilesState::Ready(discovery) => {
                 if discovery.profiles.is_empty() {
                     ui.label("No Dolphin profile was found, so texture packs are unavailable. Nothing was created.");
-                    return;
+                    return None;
+                }
+                if let Some(reason) = crate::cheats_mods::dolphin::not_play_copy_reason(discovery)
+                    && crate::ui::components::empty_state(
+                        ui,
+                        "Texture packs go only into the Dolphin Play uses",
+                        reason,
+                        Some(crate::emulator_setup::play_copy::OPEN_SETUP),
+                    )
+                {
+                    return Some(Route::Section(Section::Emulators));
                 }
                 let chosen = workflow.selected_dolphin_profile_id.clone();
                 if chosen.as_deref().is_none_or(|id| {
@@ -186,7 +195,7 @@ impl NativeWorkflows {
                                 .find(|profile| profile.eligible && profile.profile_id == id)
                         })
                 else {
-                    return;
+                    return None;
                 };
                 crate::dolphin_texture_mod_page::show_dolphin_texture_mod_panel(
                     ui,
@@ -197,6 +206,10 @@ impl NativeWorkflows {
                 );
             }
         }
+        self.app
+            .dolphin_texture_mod
+            .take_open_emulator_setup()
+            .then_some(Route::Section(Section::Emulators))
     }
 
     /// The PCSX2 Play uses, found on a worker with Play's own inputs (never

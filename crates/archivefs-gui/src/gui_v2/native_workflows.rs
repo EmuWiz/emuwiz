@@ -3912,6 +3912,12 @@ impl NativeWorkflows {
             local_dolphin.as_ref(),
             local_xenia.as_ref(),
         );
+        // A Dolphin install refused for another copy offers Emulator Setup.
+        let action = if self.app.user_cheat_import_page.take_open_emulator_setup() {
+            Some(crate::CheatWorkflowAction::OpenEmulatorSetup)
+        } else {
+            action
+        };
         let destination = action.and_then(|action| self.handle_cheat_action(&context, action));
         self.observe_cheat_activity(activity);
         destination
@@ -7123,6 +7129,7 @@ fn lifecycle_setup_panel(
             .clicked()
         {
             let failed = crate::emulator_install_choice::start_fresh_choices().err();
+            app.emulator_readiness.installation_choice_changed("dolphin");
             ui.data_mut(|data| {
                 if let Some(reason) = failed {
                     data.insert_temp(failed_id, reason);
@@ -7213,6 +7220,8 @@ fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String>
     if let Err(reason) = crate::emulator_install_choice::forget(emulator_id) {
         return Some(reason);
     }
+    app.emulator_readiness
+        .installation_choice_changed(emulator_id);
     if let Some(emulator) = lifecycle_program_setting_emulator(emulator_id) {
         app.emulator_readiness.choose_program(emulator, None);
     }
@@ -7633,6 +7642,8 @@ fn choose_binding(
         return;
     };
     crate::emulator_install_choice::set(emulator_id, Some(choice));
+    app.emulator_readiness
+        .installation_choice_changed(emulator_id);
     let path = lifecycle_executable_path(binding).map(|path| path.to_path_buf());
     if emulator_id == "RetroArch" {
         if let Some(path) = path {

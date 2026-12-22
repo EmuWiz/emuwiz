@@ -108,6 +108,42 @@ pub(crate) fn writes_into_play_copy(
     }
 }
 
+/// An answer for tests: Play uses the Dolphin AppImage whose `User/`
+/// folder is `folder`.
+#[cfg(test)]
+pub(crate) fn play_copy_for_test(folder: &Path) -> PlayCopy<DolphinLocalProfile> {
+    use archivefs_core::launch::installation::LaunchInstallation;
+    use archivefs_core::patch_manager::DolphinLocalInstallationType;
+    let program = folder.with_file_name("Dolphin.AppImage");
+    let profile = DolphinLocalProfile {
+        profile_id: format!("dolphin:appimage:{}", folder.display()),
+        installation_type: DolphinLocalInstallationType::AppImage,
+        configuration_root: folder.to_path_buf(),
+        data_root: folder.to_path_buf(),
+        eligible: true,
+        blocker: None,
+        executable_candidates: Vec::new(),
+        dolphin_ini_path: folder.join("Config/Dolphin.ini"),
+        graphics_ini_path: folder.join("GFX.ini"),
+        game_settings_path: folder.join("GameSettings"),
+        textures_path: folder.join("Load/Textures"),
+        memory_cards_path: folder.join("GC"),
+        wii_data_path: folder.join("Wii"),
+        save_states_path: folder.join("StateSaves"),
+    };
+    PlayCopy::Exact(
+        profile,
+        play_copy::SameCopy {
+            folder: folder.to_path_buf(),
+            program,
+            launch: LaunchInstallation::AppImage {
+                extract_and_run: false,
+            },
+            data: None,
+        },
+    )
+}
+
 #[cfg(test)]
 #[path = "dolphin/tests.rs"]
 mod tests;

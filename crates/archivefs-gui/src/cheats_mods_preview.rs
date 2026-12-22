@@ -2032,6 +2032,9 @@ pub(crate) fn show_cheats_mods_page(
                             profile,
                             identity_report,
                         );
+                        if dolphin_texture_mod.take_open_emulator_setup() {
+                            action = Some(CheatWorkflowAction::OpenEmulatorSetup);
+                        }
                     }
                     None => {
                         widgets::section_header(ui, "Dolphin texture mod", None);

@@ -638,6 +638,9 @@ pub(crate) struct UserCheatImportPageState {
     pub(crate) onframe_install: OnFrameInstallSession,
     /// (profile ID, configuration path) the OnFrame session was bound under.
     onframe_profile_key: Option<(String, PathBuf)>,
+    /// "Open Emulator Setup" was pressed (a Dolphin install refused because
+    /// its folder is not the Dolphin Play uses); the host takes it.
+    open_emulator_setup: bool,
     action_replay_input: String,
     action_replay_target: CheatTargetPlatform,
     action_replay_result: Option<CheatCodeDecodeResult>,
@@ -1234,6 +1237,7 @@ impl UserCheatImportPageState {
         let configuration_path = context.configuration_path.clone();
         let profile_id = context.profile_id.clone();
         let session = &mut self.onframe_install;
+        let mut open_emulator_setup = false;
         widgets::card(ui, |ui| {
             ui.strong("Install a Dolphin OnFrame cheat");
             ui.label(
@@ -1380,6 +1384,13 @@ impl UserCheatImportPageState {
                         message,
                         widgets::StatusTone::Blocked,
                     );
+                    if session.needs_emulator_setup
+                        && ui
+                            .button(crate::emulator_setup::play_copy::OPEN_SETUP)
+                            .clicked()
+                    {
+                        open_emulator_setup = true;
+                    }
                 }
                 _ => {}
             }
@@ -1394,6 +1405,14 @@ impl UserCheatImportPageState {
                 }
             }
         });
+        if open_emulator_setup {
+            self.open_emulator_setup = true;
+        }
+    }
+
+    /// Whether "Open Emulator Setup" was pressed since the last call.
+    pub(crate) fn take_open_emulator_setup(&mut self) -> bool {
+        std::mem::take(&mut self.open_emulator_setup)
     }
 
     /// Dolphin's local-file entry point: unlike RetroArch/PCSX2, Dolphin

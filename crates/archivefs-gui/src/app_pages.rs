@@ -927,6 +927,9 @@ pub(crate) fn show_pages(
                             local_dolphin_install_context.as_ref(),
                             local_xenia_install_context.as_ref(),
                         );
+                        if app.user_cheat_import_page.take_open_emulator_setup() {
+                            open_emulator_setup = true;
+                        }
                         ui.add_space(theme::SECTION_GAP);
                         let cheatbase_action = cheatbase_page::show_cheatbase_page(
                             ui,
