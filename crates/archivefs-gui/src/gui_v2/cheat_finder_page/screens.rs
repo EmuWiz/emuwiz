@@ -389,7 +389,16 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
     }
     match &page.screen {
         Screen::Before => before(ui, page, &mut click),
-        Screen::Starting if page.closing => {}
+        Screen::Starting if page.closing => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if page.ps3.is_some() {
+                    "Stopping as soon as RPCS3 has started…"
+                } else {
+                    "Stopping as soon as the game has started…"
+                });
+            });
+        }
         Screen::Starting => {
             ui.horizontal(|ui| {
                 ui.spinner();
