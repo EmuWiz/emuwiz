@@ -1381,6 +1381,10 @@ impl ReadinessSources<'_> {
         // ever read the profile's own global config and `bios/` directory
         // - so an all-`None` `Pcsx2GameRequest` here is a genuine,
         // honest inspection, not a placeholder.
+        // Per profile: the words for "PCSX2 will choose a BIOS itself", put on
+        // the card's note below.
+        let mut pcsx2_choice_words: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let pcsx2_standalone_profiles: Vec<archivefs_core::launch::StandaloneProfileInput> =
             pcsx2_context
                 .as_ref()
@@ -1399,7 +1403,7 @@ impl ReadinessSources<'_> {
                             let profiles = context.discovery.profiles.clone();
                             let evidence = context.firmware_evidence.clone();
                             move |index: usize| {
-                                archivefs_core::patch_manager::pcsx2_profile_bios_verification(
+                                archivefs_core::patch_manager::pcsx2_profile_bios_answer(
                                     &profiles[index],
                                     &evidence,
                                 )
@@ -1414,7 +1418,11 @@ impl ReadinessSources<'_> {
                         .map(|(index, profile)| {
                             // Not answered yet: the BIOS is being checked on
                             // another thread. Unknown, never a refusal.
-                            let verification = verifications.get(index).copied();
+                            let answer = verifications.get(index);
+                            let verification = answer.map(|answer| answer.state);
+                            if let Some(words) = answer.and_then(|answer| answer.words.clone()) {
+                                pcsx2_choice_words.insert(profile.profile_id.clone(), words);
+                            }
                             archivefs_core::launch::StandaloneProfileInput {
                                 adapter_id: "pcsx2",
                                 profile_id: profile.profile_id.clone(),
@@ -2269,6 +2277,25 @@ impl ReadinessSources<'_> {
                 )
             });
             hatari_dat::say_how_it_starts(path, &mut plan);
+        }
+        // "PCSX2 will choose a BIOS itself": the card's note names the file set
+        // in PCSX2, that it is not in the folder, and where to choose one.
+        for candidate in &mut plan.candidates {
+            let archivefs_core::launch::LaunchTarget::Standalone {
+                adapter_id: "pcsx2",
+                profile_id,
+                ..
+            } = &candidate.target
+            else {
+                continue;
+            };
+            if let Some(words) = pcsx2_choice_words.get(profile_id) {
+                for warning in &mut candidate.warnings {
+                    if warning.kind == archivefs_core::launch::LaunchWarningKind::Pcsx2ChoosesBios {
+                        warning.detail = words.clone();
+                    }
+                }
+            }
         }
         // The emulators whose unusable chosen copy holds this game's other
         // routes: only one that would have been its automatic route with a

@@ -340,10 +340,17 @@ fn resolve_in_folder(
         return match fs::symlink_metadata(&wanted) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let outcome = fallback_choice(bios_root, evidence);
-                let picks_itself = matches!(
-                    &outcome,
-                    Pcsx2BiosVerificationOutcome::Ambiguous { detail } if !detail.contains("more than")
-                );
+                // The set file is absent. Several BIOS-sized files, or exactly one
+                // that is not in the catalogue: PCSX2 starts with one of them
+                // itself, and EmuWiz cannot call it verified. (Exactly one that
+                // IS in the catalogue is the verified fallback, as before.)
+                let picks_itself = match &outcome {
+                    Pcsx2BiosVerificationOutcome::Ambiguous { detail } => {
+                        !detail.contains("more than")
+                    }
+                    Pcsx2BiosVerificationOutcome::Unknown { .. } => true,
+                    _ => false,
+                };
                 Resolved {
                     outcome,
                     fallback: true,
@@ -549,6 +556,14 @@ impl Pcsx2BiosSelection {
 
     /// One sentence for a page: what is wrong and what to do.
     pub fn summary(&self) -> String {
+        if self.picks_itself
+            && self.fallback
+            && let Some(name) = &self.configured_name
+        {
+            return format!(
+                "PCSX2 will choose a BIOS itself: the BIOS it is set to, \"{name}\", is not in its BIOS folder."
+            );
+        }
         match self.finding() {
             Pcsx2BiosFinding::Verified | Pcsx2BiosFinding::VerifiedThroughFallback => {
                 "The PS2 BIOS is ready.".to_string()
@@ -604,6 +619,19 @@ impl Pcsx2BiosSelection {
             ),
             Pcsx2BiosVerificationOutcome::Verified(v) => {
                 format!("It is there and matches the catalogue ({}).", tidy(&v.path))
+            }
+            Pcsx2BiosVerificationOutcome::Unknown { path } if self.fallback => {
+                let place = match &self.elsewhere {
+                    Some(path) => format!(
+                        " A file with that name is in {} (only the name was compared, not the contents).",
+                        tidy(path)
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "That file is not in the folder, so PCSX2 will use the only BIOS-sized file there, {}, itself. It is not in the catalogue, so it is not verified.{place} {fix_choose}",
+                    tidy(path)
+                )
             }
             Pcsx2BiosVerificationOutcome::Unknown { path } => format!(
                 "The file {} is there but is not in the catalogue, so it is not verified.",
@@ -841,6 +869,29 @@ fn bios_folder_grant_is_safe(folder: &Path) -> Result<(), &'static str> {
         return Err("it is the top of a drive");
     }
     Ok(())
+}
+
+/// A profile's BIOS answer for the launch planner plus, when PCSX2 will choose
+/// a BIOS itself, the plain words about which file is set and where to choose
+/// one (`summary()` then `explain()`), so a card can show them without a click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pcsx2BiosAnswer {
+    pub state: Pcsx2BiosVerification,
+    pub words: Option<String>,
+}
+
+/// [`pcsx2_profile_bios_verification`] with its words. Worker threads only.
+pub fn pcsx2_profile_bios_answer(
+    profile: &Pcsx2Profile,
+    firmware_evidence: &[FirmwareIdentityRecord],
+) -> Pcsx2BiosAnswer {
+    let selection = pcsx2_profile_bios_selection(profile, firmware_evidence);
+    Pcsx2BiosAnswer {
+        state: selection.legacy_state(),
+        words: selection
+            .picks_itself
+            .then(|| format!("{} {}", selection.summary(), selection.explain())),
+    }
 }
 
 /// What a Flatpak PCSX2 must be given so that it can read the BIOS EmuWiz

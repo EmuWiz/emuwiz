@@ -916,6 +916,38 @@ fn a_file_with_the_configured_name_nearby_is_named_by_name_only() {
 }
 
 #[test]
+fn exactly_one_file_not_in_the_catalogue_with_the_set_file_absent_is_chosen_by_pcsx2() {
+    let root = fixture_root("fallback-one-unknown");
+    let a = big_bios(5);
+    write_bios(&root.join("bios"), "a.bin", &a);
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    // Not in the catalogue: PCSX2 starts with it; EmuWiz does not call it verified.
+    let selection = answer(&profile_at(&root), &[]);
+    assert!(
+        selection.fallback && selection.picks_itself,
+        "{selection:?}"
+    );
+    assert_eq!(
+        selection.legacy_state(),
+        Pcsx2BiosVerification::EmulatorChooses
+    );
+    let words = selection.explain();
+    assert!(
+        words.contains("gone.bin") && words.contains("is not verified") && words.contains("a.bin"),
+        "{words}"
+    );
+    // In the catalogue it stays the verified fallback, as before.
+    let verified = answer(&profile_at(&root), &[record_for("a", &a)]);
+    assert!(!verified.picks_itself);
+    assert_eq!(verified.legacy_state(), Pcsx2BiosVerification::Verified);
+    // A file that IS set and present but not in the catalogue is still not this case.
+    write_ini(&root, "[Filenames]\nBIOS = a.bin\n");
+    let present = answer(&profile_at(&root), &[]);
+    assert!(!present.picks_itself);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn nothing_in_the_folder_is_not_pcsx2_choosing_for_itself() {
     let root = fixture_root("fallback-none");
     fs::create_dir_all(root.join("bios")).unwrap();
