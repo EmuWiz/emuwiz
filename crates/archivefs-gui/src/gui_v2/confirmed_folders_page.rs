@@ -76,6 +76,31 @@ pub(super) struct FolderSystems {
 pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderSystems, String> {
     let store = folders::store_path(database_path);
     let mut stopped_part_way = None;
+    // A profile that has not scanned yet has no library, which is a normal
+    // starting state: show what is confirmed and no games, not an error. A
+    // library that may have existed keeps the real error below.
+    if matches!(action, FolderAction::Load | FolderAction::Review(..))
+        && archivefs_core::library_absence(database_path)
+            == archivefs_core::LibraryAbsence::NeverCreated
+    {
+        let rules = folders::load(&store)
+            .map_err(|e| e.to_string())?
+            .rules
+            .into_iter()
+            .map(|rule| {
+                let state = folders::state(&rule);
+                (rule, state)
+            })
+            .collect();
+        return Ok(FolderSystems {
+            rules,
+            candidates: Vec::new(),
+            note: None,
+            reasons: Vec::new(),
+            review: None,
+            stopped_part_way: None,
+        });
+    }
     let note = match action {
         FolderAction::Load => None,
         FolderAction::Confirm(chosen) => {
@@ -124,7 +149,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
                     let error = error.to_string();
                     let error = error.trim_start_matches("database error: ").to_string();
                     let text = format!(
-                        "Removing the confirmation stopped part-way ({error}). Some games went back and some did not; the list below shows which, and Undo can be pressed again. Your game files were not changed."
+                        "Removing the confirmation stopped part-way ({error}). Some games may have gone back; the list below shows which, and Undo can be pressed again. Your game files were not changed."
                     );
                     stopped_part_way = Some(error);
                     Some(text)
@@ -896,6 +921,25 @@ fn review_samples_ui(ui: &mut egui::Ui, samples: &folders::ReviewSamples) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_systems_before_any_scan_is_empty_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("library.sqlite3");
+        let found = run(&database, &FolderAction::Load).expect("a never-scanned profile is normal");
+        assert!(found.candidates.is_empty() && found.rules.is_empty());
+        // Nothing was created by looking.
+        assert!(!database.exists());
+    }
+
+    #[test]
+    fn a_library_that_may_have_existed_keeps_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("library.sqlite3");
+        std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+        let error = run(&database, &FolderAction::Load).expect_err("must warn");
+        assert!(error.contains("does not exist"), "{error}");
+    }
 
     fn candidate(games: usize, left_out: usize, conflicts: usize, mixed: usize) -> Candidate {
         Candidate {

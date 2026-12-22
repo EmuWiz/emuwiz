@@ -555,6 +555,8 @@ pub fn run() -> eframe::Result<()> {
         "EmuWiz",
         options,
         Box::new(|creation_context| {
+            // The window thread: the running check refuses to run here.
+            archivefs_core::memory_card_inventory::restore_guard::mark_window_thread();
             Ok(Box::new(ArchiveFsApp::new(
                 creation_context.egui_ctx.clone(),
             )))
