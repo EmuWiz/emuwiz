@@ -69,6 +69,8 @@ impl Fixture {
             quiescence: SaveQuiescenceRequirement::ConfirmedClosed,
             space,
             still_safe,
+            after_place_safe: &|| true,
+            link_backup: true,
         }
     }
 
@@ -567,5 +569,62 @@ fn an_emulator_that_starts_during_a_cross_filesystem_copy_stops_the_swap() {
     assert_eq!(
         fs::read(&fixture.request.staged_image).unwrap(),
         b"merged image"
+    );
+}
+
+/// A refusal after a hard-link backup was made removes that link again, so
+/// the player's image is left with one name (a kernel lease can be taken on
+/// it again). Without this, one refused swap locked the image out of every
+/// later lease-backed step.
+#[test]
+fn a_refused_swap_leaves_the_image_with_one_name() {
+    use std::os::unix::fs::MetadataExt;
+    let s = Fixture::new(b"old drive", b"new drive");
+    let refused = swap_in(
+        &s.request,
+        &ReplaceDecision::player_confirmed(&s.request),
+        &s.options(&PLENTY, &|| false),
+    );
+    assert!(refused.is_err());
+    assert!(!refused.unwrap_err().may_have_replaced());
+    assert_eq!(fs::metadata(&s.request.player_image).unwrap().nlink(), 1);
+}
+
+/// Without permission to link, the backup is a verified copy and the image
+/// never gets a second name, even for a moment.
+#[test]
+fn without_links_the_backup_is_a_copy() {
+    use std::os::unix::fs::MetadataExt;
+    let s = Fixture::new(b"old drive", b"new drive");
+    let options = ImageSwapOptions {
+        link_backup: false,
+        ..s.options(&PLENTY, &|| true)
+    };
+    let done = swap_in(
+        &s.request,
+        &ReplaceDecision::player_confirmed(&s.request),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(done.backup_method, BackupMethod::Copied);
+    assert_eq!(fs::metadata(&s.request.player_image).unwrap().nlink(), 1);
+}
+
+/// After the new image is in place, a failure never claims "nothing
+/// changed", and the old image is never put back over one a program may
+/// have opened: only with closure proved again.
+#[test]
+fn after_the_exchange_errors_say_the_image_was_replaced() {
+    let s = Fixture::new(b"old drive", b"new drive");
+    STOP.set(Some(Stop::AfterPlace));
+    let error = s.swap().unwrap_err();
+    assert!(
+        matches!(error, ImageSwapError::ReplacedNotRecorded(_)),
+        "{error}"
+    );
+    assert!(error.may_have_replaced());
+    assert_eq!(
+        hash_large_file(&s.request.player_image).unwrap().sha256,
+        s.request.staged_sha256
     );
 }

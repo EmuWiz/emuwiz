@@ -1013,6 +1013,15 @@ pub(crate) fn real_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+/// EmuWiz's data folder, made (private) when this is the first thing kept in it.
+pub(super) fn data_folder(data: &Path) -> Result<(), String> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data)
+        .map_err(|e| format!("{} could not be created: {e}", data.display()))
+}
+
 /// Opens without waiting: a named pipe opens at once, and callers refuse
 /// whatever is not a plain file.
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
@@ -1080,11 +1089,7 @@ impl CheatStore {
 
     pub fn open(root: &Path) -> Result<Self, String> {
         if let Some(data) = root.parent() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(data)
-                .map_err(|e| format!("{} could not be created: {e}", data.display()))?;
+            data_folder(data)?;
         }
         real_dir(root)?;
         real_dir(&root.join("games"))?;

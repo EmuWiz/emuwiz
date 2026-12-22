@@ -11736,6 +11736,7 @@ fn the_history_page_lists_retroarch_cheat_files_with_undo() {
         applies_on_load: None,
         cores: Vec::new(),
         reads_folder: |_, _| Ok(()),
+        own_name: |_| Err("not asked".into()),
         data_dir: dir.path().join("data"),
         target_root: Ok(dir.path().join("cheats")),
         idle: |_| Ok(()),

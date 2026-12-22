@@ -366,6 +366,7 @@ pub(super) enum Command {
     CardRestore(Box<super::card_restore::Job>),
     SaveTracking(super::save_tracking::Job),
     SingleFileRestore(Box<super::single_file_restore::Job>),
+    XboxSaves(Box<super::xbox_saves::Job>),
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
     #[cfg(test)]
@@ -508,6 +509,7 @@ pub(super) enum Payload {
     },
     CardRestore(Box<super::card_restore::Outcome>),
     SingleFileRestore(Box<super::single_file_restore::Outcome>),
+    XboxSaves(Box<super::xbox_saves::Outcome>),
 }
 
 #[derive(Clone, Debug)]
@@ -1454,6 +1456,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
+        Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),

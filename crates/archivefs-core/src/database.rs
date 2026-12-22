@@ -5459,6 +5459,27 @@ impl PlatformProvenanceClass {
             _ => Self::Unknown,
         }
     }
+
+    /// Whether a system set this way is strong enough to read an Original
+    /// Xbox disc's XBE title ID as verified identity (the key its saves are
+    /// matched by): the file's own header, an exact catalogue match, or the
+    /// person's own choice for the game, its source or its folder. A system
+    /// guessed from a path or folder name never is: Xbox and Xbox 360 discs
+    /// share XDVDFS, so a guess must not vouch for an identity (see
+    /// `game_identity`).
+    #[must_use]
+    pub fn vouches_for_disc_identity(self) -> bool {
+        matches!(self, Self::Header | Self::Verified | Self::Person)
+    }
+}
+
+/// [`PlatformProvenanceClass::vouches_for_disc_identity`] for a recorded
+/// source. A folder the person confirmed ("Detect Systems") is their own
+/// choice too, so it vouches like a choice for the single game.
+#[must_use]
+pub fn platform_source_vouches_for_disc_identity(source: &str) -> bool {
+    source == CONFIRMED_FOLDER_SOURCE
+        || PlatformProvenanceClass::of(source).vouches_for_disc_identity()
 }
 
 /// A system an exact catalogue match disagrees with, left unchanged.
@@ -8602,16 +8623,27 @@ impl Database {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, relative_path, size_bytes, modified_time_unix_seconds, \
-                 last_verified_missing_at FROM archives WHERE source_folder_id = ?1",
+                "SELECT a.id, a.relative_path, a.size_bytes, a.modified_time_unix_seconds, \
+                 a.last_verified_missing_at, a.identity_report_json IS NULL, p.platform, p.source \
+                 FROM archives a LEFT JOIN platform_assignments p \
+                 ON p.archive_id = a.id AND p.is_current = 1 \
+                 WHERE a.source_folder_id = ?1",
             )
             .map_err(|error| {
                 db_error("failed to prepare unchanged-source reconciliation", error)
             })?;
         let mut catalogue = HashMap::<Vec<u8>, (i64, Option<i64>, Option<i64>, bool)>::new();
+        // Rows never read whose system was vouched as Xbox after the last
+        // full scan (the player confirmed it): read here, one disc at a time.
+        let mut unread_xbox = HashSet::<i64>::new();
         let rows = statement
             .query_map(params![source_folder_id], |row| {
                 let path: Vec<u8> = row.get(1)?;
+                let unreported: bool = row.get(5)?;
+                let assignment = match (row.get(6)?, row.get(7)?) {
+                    (Some(platform), Some(source)) => Some((platform, source)),
+                    _ => None,
+                };
                 Ok((
                     path,
                     (
@@ -8620,12 +8652,16 @@ impl Database {
                         row.get(3)?,
                         row.get::<_, Option<String>>(4)?.is_some(),
                     ),
+                    unreported && is_vouched_xbox(assignment.as_ref()),
                 ))
             })
             .map_err(|error| db_error("failed to query unchanged-source catalogue", error))?;
         for row in rows {
-            let (path, values) =
+            let (path, values, unread) =
                 row.map_err(|error| db_error("failed to read unchanged-source catalogue", error))?;
+            if unread {
+                unread_xbox.insert(values.0);
+            }
             catalogue.insert(path, values);
         }
         drop(statement);
@@ -8662,6 +8698,21 @@ impl Database {
             seen_ids.push(*archive_id);
             seen_paths.insert(key);
             assign_platform_for_scanned_archive(self, folder, archive, *archive_id, true)?;
+            // Only an Xbox disc confirmed since the last full scan is read
+            // here; every other row stays untouched. Checked again after the
+            // assignment above, which may have changed it.
+            if archive.kind == ArchiveKind::DirectGameImage && unread_xbox.contains(archive_id) {
+                let assignment = self.current_platform_assignment(*archive_id)?;
+                if is_vouched_xbox(assignment.as_ref()) {
+                    record_disc_identity(
+                        self,
+                        folder,
+                        archive,
+                        *archive_id,
+                        assignment.as_ref().map(|(platform, _)| platform.as_str()),
+                    )?;
+                }
+            }
         }
 
         // A source can contain catalogue rows no longer present in the
@@ -12930,22 +12981,21 @@ fn persist_one_folder(
         }
 
         if archive.kind == ArchiveKind::DirectGameImage {
-            let effective_platform = database.current_platform_for_archive(outcome.archive_id)?;
-            let identity_platform = IdentityPlatform::from_catalogue(effective_platform.as_deref());
+            let assignment = database.current_platform_assignment(outcome.archive_id)?;
+            let identity_platform =
+                IdentityPlatform::from_catalogue(assignment.as_ref().map(|(p, _)| p.as_str()));
             if matches!(
                 identity_platform,
                 IdentityPlatform::PlayStation2 | IdentityPlatform::Wii
-            ) {
-                // A game reached through a library link is read through it
-                // (read-only; see `TrustedRoots::with_library_links`).
-                let trusted =
-                    crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
-                let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
-                    &archive.path,
-                    effective_platform.as_deref(),
-                    &trusted,
-                );
-                database.persist_identity_report(outcome.archive_id, archive, Some(&report))?;
+            ) || is_vouched_xbox(assignment.as_ref())
+            {
+                record_disc_identity(
+                    database,
+                    folder,
+                    archive,
+                    outcome.archive_id,
+                    assignment.as_ref().map(|(platform, _)| platform.as_str()),
+                )?;
             } else {
                 // Never replay evidence after an effective platform change.
                 database.persist_identity_report(outcome.archive_id, archive, None)?;
@@ -12963,6 +13013,37 @@ fn persist_one_folder(
     }
 
     Ok(counts)
+}
+
+/// Whether a current platform assignment is the original Xbox, chosen by a
+/// source that vouches for the disc's identity (never a folder-name guess).
+fn is_vouched_xbox(assignment: Option<&(String, String)>) -> bool {
+    assignment.is_some_and(|(platform, source)| {
+        IdentityPlatform::from_catalogue(Some(platform)) == IdentityPlatform::Xbox
+            && platform_source_vouches_for_disc_identity(source)
+    })
+}
+
+/// Reads one disc's identity and keeps the report, whatever it says: a disc
+/// that cannot be read keeps a report saying so, which is history for as
+/// long as the file's size and time match, so it is not read again on every
+/// scan. Never fails the scan for an unreadable disc.
+fn record_disc_identity(
+    database: &mut Database,
+    folder: &RegisteredSourceFolder,
+    archive: &Archive,
+    archive_id: i64,
+    effective_platform: Option<&str>,
+) -> Result<()> {
+    // A game reached through a library link is read through it (read-only;
+    // see `TrustedRoots::with_library_links`).
+    let trusted = crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
+    let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
+        &archive.path,
+        effective_platform,
+        &trusted,
+    );
+    database.persist_identity_report(archive_id, archive, Some(&report))
 }
 
 /// Applies the current platform-assignment precedence to one already-scanned
@@ -17111,6 +17192,143 @@ mod tests {
         assert_eq!(
             archive.platform_source.as_deref(),
             Some(MANUAL_PLATFORM_SOURCE)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Says whether a file was opened since the watch began (inotify).
+    struct OpenWatch(std::fs::File);
+
+    impl OpenWatch {
+        fn new(path: &Path) -> Self {
+            use std::os::fd::FromRawFd;
+            // SAFETY: plain inotify syscalls on a descriptor owned here.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0);
+            // SAFETY: `fd` was just returned by `inotify_init1`.
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a valid inotify fd and a NUL-terminated path.
+            let watch = unsafe {
+                libc::inotify_add_watch(
+                    std::os::fd::AsRawFd::as_raw_fd(&file),
+                    name.as_ptr(),
+                    libc::IN_OPEN,
+                )
+            };
+            assert!(watch >= 0);
+            Self(file)
+        }
+
+        fn opened(&self) -> bool {
+            let mut storage = [0u64; 64];
+            // SAFETY: reading into a local buffer from a non-blocking inotify fd.
+            let count = unsafe {
+                libc::read(
+                    std::os::fd::AsRawFd::as_raw_fd(&self.0),
+                    storage.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&storage),
+                )
+            };
+            count > 0
+        }
+    }
+
+    /// The scan records an Xbox title ID only when the system is vouched
+    /// for. A game first recognised by its folder name is read once the
+    /// player confirms it, by the next scan even when nothing changed, and
+    /// only that disc: a PS2 disc beside it is not read again, the confirmed
+    /// disc is not read again on later scans, and one that cannot be read
+    /// keeps a report saying so without failing the scan.
+    #[test]
+    fn a_scan_records_an_xbox_title_id_only_for_a_vouched_system() {
+        use crate::executable_signatures::XBE_CERTIFICATE_READ_BYTES;
+        let base = 0x10000_u32;
+        let certificate = 0x200_usize;
+        let mut xbe = vec![0_u8; certificate + XBE_CERTIFICATE_READ_BYTES];
+        xbe[0..4].copy_from_slice(b"XBEH");
+        xbe[0x104..0x108].copy_from_slice(&base.to_le_bytes());
+        xbe[0x118..0x11C].copy_from_slice(&(base + certificate as u32).to_le_bytes());
+        xbe[certificate + 8..certificate + 12].copy_from_slice(&0x4D53_0058_u32.to_le_bytes());
+        let disc = crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image(
+            "DEFAULT.XBE",
+            &xbe,
+        );
+
+        let root = temp_dir("xbox-title-id-vouched");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        let game = write_archive_file(&source, "xbox/Some Game (USA).iso", &disc);
+        let broken = write_archive_file(&source, "xbox/Broken (USA).iso", &[0x5A; 64 * 1024]);
+        let ps2 = write_archive_file(&source, "ps2/Neighbour (USA).iso", &[0x11; 64 * 1024]);
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        let ps2_first = OpenWatch::new(&ps2);
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        assert!(
+            ps2_first.opened(),
+            "sanity: a full scan reads the PS2 disc, so the watch can see it"
+        );
+        let lookup = |database: &Database, path: &str| {
+            find_archive(&database.load_archives().unwrap(), path).clone()
+        };
+        let title = |archive: &PersistedArchive| {
+            archive
+                .identity_report
+                .as_ref()
+                .and_then(GameIdentityReport::verified_xbox_title_id)
+                .map(str::to_string)
+        };
+        let archive = lookup(&database, "xbox/Some Game (USA).iso");
+        assert_eq!(
+            archive.platform.as_deref(),
+            Some("Xbox"),
+            "the folder suggests Xbox"
+        );
+        assert!(
+            !PlatformProvenanceClass::of(archive.platform_source.as_deref().unwrap())
+                .vouches_for_disc_identity(),
+            "sanity: the system was guessed from the folder name"
+        );
+        assert_eq!(
+            title(&archive),
+            None,
+            "a guessed system must not vouch for an Xbox identity"
+        );
+
+        // The player confirms both discs; nothing on disk changes.
+        database.set_manual_platform(archive.id, "Xbox").unwrap();
+        let broken_id = lookup(&database, "xbox/Broken (USA).iso").id;
+        database.set_manual_platform(broken_id, "Xbox").unwrap();
+        let (game_read, ps2_read) = (OpenWatch::new(&game), OpenWatch::new(&ps2));
+        scan_and_persist(&mut database, &config, "rescan").unwrap();
+        assert!(
+            game_read.opened(),
+            "the confirmed disc is read by the next scan"
+        );
+        assert!(
+            !ps2_read.opened(),
+            "the PS2 disc beside it is not read again"
+        );
+        assert_eq!(
+            title(&lookup(&database, "xbox/Some Game (USA).iso")).as_deref(),
+            Some("4D530058"),
+            "a confirmed Xbox disc has its title ID recorded"
+        );
+        let unreadable = lookup(&database, "xbox/Broken (USA).iso");
+        assert!(
+            unreadable.identity_report.is_some() && title(&unreadable).is_none(),
+            "a disc that cannot be read keeps a report saying so"
+        );
+
+        // Unchanged again: neither disc is read a second time.
+        let (game_again, broken_again) = (OpenWatch::new(&game), OpenWatch::new(&broken));
+        scan_and_persist(&mut database, &config, "third-scan").unwrap();
+        assert!(!game_again.opened() && !broken_again.opened());
+        assert_eq!(
+            title(&lookup(&database, "xbox/Some Game (USA).iso")).as_deref(),
+            Some("4D530058")
         );
 
         let _ = fs::remove_dir_all(&root);
