@@ -534,6 +534,26 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     }
     assert_eq!(listed(&settled(&context, &mut app)), three);
 
+    // With another edit waiting, both are saved where the line says so.
+    app.catalogue_page().unwrap().apply(
+        crate::dat_sources_page::DatSourcesPageAction::SetEnabled {
+            id: "6".into(),
+            enabled: false,
+        },
+    );
+    settled(&context, &mut app);
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    settled(&context, &mut app);
+    assert!(app.catalogue_page().unwrap().is_dirty());
+    press(&context, &mut app, "Save now");
+    settled(&context, &mut app);
+    let page = app.catalogue_page().unwrap();
+    assert!(!page.is_dirty());
+    let rows = page.view().rows;
+    let row = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row("1").platform_id.as_deref(), Some("Dreamcast"));
+    assert!(!row("6").enabled);
+
     press(&context, &mut app, "Show all");
     let output = settled(&context, &mut app);
     assert_eq!(listed(&output), Vec::<String>::new());

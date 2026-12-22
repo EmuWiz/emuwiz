@@ -752,7 +752,7 @@ impl super::App {
             .is_none_or(|page| !page.list_changes_over())
     }
 
-    fn catalogue_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
+    pub(super) fn catalogue_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
         self.native_workflows
             .as_mut()
             .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_mut())

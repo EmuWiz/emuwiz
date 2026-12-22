@@ -14106,7 +14106,13 @@ fn show_needs_system_line(
         ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
     }
     if view.dirty {
-        ui.label("Other changes wait for Save, so a system chosen here is saved with them.");
+        let save = ui.horizontal_wrapped(|ui| {
+            ui.label("Other changes wait for Save, so a system chosen here is saved with them.");
+            ui.button("Save now").clicked()
+        });
+        if save.inner {
+            return Some(DatSourcesPageAction::Save);
+        }
     }
     let chosen = view.rows.iter().find(|row| {
         row.platform_id.is_some() && ui_state.system_chosen_for.as_ref() == Some(&row.id)
